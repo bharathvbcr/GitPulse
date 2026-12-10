@@ -9,7 +9,6 @@
     Upload,
   } from "@lucide/svelte";
   import { hostPlatform } from "../stores/platformStore";
-  import { isMacOS } from "../platform";
   import {
     KEY_ACTION_CATALOG,
     canonicalAction,
@@ -213,7 +212,7 @@
 
       {#if recordError}
         <div class="gp-notice" data-tone="warn" role="alert" data-testid="keybindings-record-error">
-          <AlertTriangle size={13} class="shrink-0" />
+          <TriangleAlert size={13} class="shrink-0" />
           <div class="text-micro">{recordError}</div>
         </div>
       {/if}
