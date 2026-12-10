@@ -9,10 +9,16 @@ vi.mock("../stores/modalStore", () => ({
 }));
 
 import { createCommitDraftStore } from "../stores/commitDraftStore";
+import { savePersistedWorkspace, WORKSPACE_VERSION, type StorageLike } from "./persist";
 import { createSession, createProjectionCache } from "./projection";
 import { createSessionBook } from "./sessionBook";
 import type { InternalState, RepoSession } from "./storeTypes";
-import { createTabActions, openRefusalMessage } from "./tabActions";
+import {
+  createTabActions,
+  openRefusalMessage,
+  RESTORE_HYDRATE_CONCURRENCY,
+  RESTORE_RESOLVE_CONCURRENCY,
+} from "./tabActions";
 import { emptyWorkspace, openTab, setTabGroup } from "./tabModel";
 import { sameRepo, type PathIdentityOptions } from "./paths";
 
@@ -431,5 +437,276 @@ describe("revoking trust says what it does for the repository's scope", () => {
     await harness.actions.revokeTrust(harness.getInternal().workspace.tabs[0].id);
     expect(calls).toEqual(["cmd_repository_trust"]);
     expect(harness.getInternal().workspace.tabs).toHaveLength(1);
+  });
+});
+
+describe("restoreWorkspace bounded parallelism", () => {
+  function memoryStorage(): StorageLike {
+    const map = new Map<string, string>();
+    return {
+      getItem: (key) => map.get(key) ?? null,
+      setItem: (key, value) => {
+        map.set(key, value);
+      },
+      removeItem: (key) => {
+        map.delete(key);
+      },
+    };
+  }
+
+  function createDeferred<T = void>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  }
+
+  function buildRestoreHarness(opts: {
+    storage: StorageLike;
+    resolvePath: (path: string) => Promise<{ path: string; name: string; is_bare: boolean; common_dir: string | null }>;
+    acquireWatch?: (id: string, path: string, foreground: boolean) => Promise<void>;
+    hydrate?: (id: string, path: string, generation: number) => Promise<void>;
+  }) {
+    let internal: InternalState = {
+      workspace: emptyWorkspace(),
+      sessions: {},
+      workspaceError: null,
+    };
+    const sessionBook = createSessionBook((a, b) => sameRepo(a, b, OPTIONS));
+    let openEpoch = 0;
+
+    const actions = createTabActions({
+      invoke: (async () => null) as never,
+      storage: opts.storage,
+      options: OPTIONS,
+      graph: {
+        showRepo: vi.fn(),
+        loadGraph: vi.fn(async () => {}),
+        evict: vi.fn(),
+      },
+      terminals: {
+        countFor: () => 0,
+      },
+      projection: createProjectionCache(),
+      sessionBook,
+      commitDrafts: createCommitDraftStore(),
+      watchCoordinator: {
+        noteTabActivated: vi.fn(async () => {}),
+        admitWatch: vi.fn(() => ({ admitted: true, evicted: null })),
+        hasWatch: vi.fn(() => true),
+        acquireWatch: opts.acquireWatch ?? vi.fn(async () => {}),
+        unwatch: vi.fn(async () => {}),
+        refreshOwedFor: vi.fn(() => false),
+        onActivated: vi.fn(),
+      },
+      hydration: {
+        resolvePath: opts.resolvePath,
+        resolvedFields: (_id, r) => ({
+          path: r.path,
+          name: r.name,
+          isBare: r.is_bare,
+          commonDir: r.common_dir ?? null,
+        }),
+        snapshotIsFresh: () => false,
+        hydrate:
+          opts.hydrate ??
+          (async (id, _path, generation) => {
+            const live = internal.sessions[id];
+            if (live && live.generation === generation) {
+              internal = {
+                ...internal,
+                sessions: {
+                  ...internal.sessions,
+                  [id]: { ...live, hasHydrated: true, isLoading: false },
+                },
+              };
+            }
+          }),
+      },
+      statusPoller: {
+        ensure: vi.fn(),
+        stop: vi.fn(),
+        rearm: vi.fn(),
+        resetDuration: vi.fn(),
+      },
+      getInternal: () => internal,
+      setWorkspaceError: (workspaceError) => {
+        internal = { ...internal, workspaceError };
+      },
+      setSessions: (sessions) => {
+        internal = { ...internal, sessions };
+      },
+      replaceWorkspace: (workspace) => {
+        internal = { ...internal, workspace };
+      },
+      putSession: (session) => {
+        internal = {
+          ...internal,
+          sessions: { ...internal.sessions, [session.id]: session },
+        };
+      },
+      activeSession: () => {
+        const id = internal.workspace.activeId;
+        return id ? internal.sessions[id] : undefined;
+      },
+      applyToSession: (id, generation, patchOrFn) => {
+        const live = internal.sessions[id];
+        if (!live || live.generation !== generation) return false;
+        const patch = typeof patchOrFn === "function" ? patchOrFn(live) : patchOrFn;
+        internal = {
+          ...internal,
+          sessions: { ...internal.sessions, [id]: { ...live, ...patch } },
+        };
+        return true;
+      },
+      bumped: (session: RepoSession) => ({
+        ...session,
+        generation: session.generation + 1,
+        statsPending: false,
+      }),
+      resolveTarget: () => null,
+      syncFilterFromSession: vi.fn(),
+      revealGraph: vi.fn(),
+      publish: vi.fn(),
+      holdPublish: () => () => {},
+      commitEdit: vi.fn(),
+      flushPersist: vi.fn(),
+      suspendPersist: () => () => {},
+      resetLoadedWorkspace: () => {},
+      getOpenEpoch: () => openEpoch,
+      bumpOpenEpoch: () => ++openEpoch,
+      setError: vi.fn(),
+      forgetRepository: vi.fn(),
+    });
+
+    return { actions, getInternal: () => internal };
+  }
+
+  it("resolves persisted tabs concurrently up to RESTORE_RESOLVE_CONCURRENCY while preserving persisted order and groups", async () => {
+    const paths = ["/repo/0", "/repo/1", "/repo/2", "/repo/3", "/repo/4", "/repo/5"];
+    const storage = memoryStorage();
+    savePersistedWorkspace(storage, {
+      version: WORKSPACE_VERSION,
+      tabs: paths.map((path, i) => ({
+        path,
+        pinned: i === 1,
+        group: i < 3 ? "alpha" : "beta",
+        viewTab: "work" as const,
+        terminalOpen: false,
+        searchQuery: "",
+        selectedBranch: null,
+      })),
+      activePath: "/repo/0",
+      recents: [],
+      lastClosed: [],
+    });
+
+    const gates = new Map(paths.map((p) => [p, createDeferred<void>()]));
+    let inFlight = 0;
+    let peak = 0;
+
+    const h = buildRestoreHarness({
+      storage,
+      resolvePath: async (path) => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await gates.get(path)!.promise;
+        inFlight -= 1;
+        return { path, name: path.split("/").pop()!, is_bare: false, common_dir: null };
+      },
+    });
+
+    const restoring = h.actions.restoreWorkspace();
+    await vi.waitFor(() => expect(inFlight).toBe(RESTORE_RESOLVE_CONCURRENCY));
+    expect(peak).toBe(RESTORE_RESOLVE_CONCURRENCY);
+
+    // Release in reverse order within the first batch, then release the rest out of order.
+    gates.get("/repo/2")!.resolve();
+    gates.get("/repo/1")!.resolve();
+    gates.get("/repo/0")!.resolve();
+    await vi.waitFor(() => expect(inFlight).toBe(RESTORE_RESOLVE_CONCURRENCY));
+    gates.get("/repo/5")!.resolve();
+    gates.get("/repo/4")!.resolve();
+    gates.get("/repo/3")!.resolve();
+
+    await restoring;
+    expect(peak).toBe(RESTORE_RESOLVE_CONCURRENCY);
+    expect(h.getInternal().workspace.tabs.map((t) => t.path)).toEqual(paths);
+    expect(h.getInternal().workspace.tabs.map((t) => t.group)).toEqual([
+      "alpha",
+      "alpha",
+      "alpha",
+      "beta",
+      "beta",
+      "beta",
+    ]);
+    expect(h.getInternal().workspace.tabs[1].pinned).toBe(true);
+  });
+
+  it("acquires watches and hydrates background tabs concurrently up to RESTORE_HYDRATE_CONCURRENCY before resolving", async () => {
+    const paths = ["/repo/active", "/repo/bg1", "/repo/bg2", "/repo/bg3", "/repo/bg4", "/repo/bg5"];
+    const storage = memoryStorage();
+    savePersistedWorkspace(storage, {
+      version: WORKSPACE_VERSION,
+      tabs: paths.map((path) => ({
+        path,
+        pinned: false,
+        viewTab: "work" as const,
+        terminalOpen: false,
+        searchQuery: "",
+        selectedBranch: null,
+      })),
+      activePath: "/repo/active",
+      recents: [],
+      lastClosed: [],
+    });
+
+    const bgPaths = paths.slice(1);
+    const gates = new Map(bgPaths.map((p) => [p, createDeferred<void>()]));
+    const hydrated: string[] = [];
+    let bgInFlight = 0;
+    let bgPeak = 0;
+
+    let h!: ReturnType<typeof buildRestoreHarness>;
+    h = buildRestoreHarness({
+      storage,
+      resolvePath: async (path) => ({
+        path,
+        name: path.split("/").pop()!,
+        is_bare: false,
+        common_dir: null,
+      }),
+      hydrate: async (id, path, generation) => {
+        if (path !== "/repo/active") {
+          bgInFlight += 1;
+          bgPeak = Math.max(bgPeak, bgInFlight);
+          await gates.get(path)!.promise;
+          bgInFlight -= 1;
+        }
+        hydrated.push(path);
+        const live = h.getInternal().sessions[id];
+        if (live && live.generation === generation) {
+          live.hasHydrated = true;
+          live.isLoading = false;
+        }
+      },
+    });
+
+    let settled = false;
+    const restoring = h.actions.restoreWorkspace().then(() => {
+      settled = true;
+    });
+
+    await vi.waitFor(() => expect(bgInFlight).toBe(RESTORE_HYDRATE_CONCURRENCY));
+    expect(bgPeak).toBe(RESTORE_HYDRATE_CONCURRENCY);
+    expect(settled).toBe(false);
+
+    for (const p of bgPaths) gates.get(p)!.resolve();
+    await restoring;
+
+    expect(settled).toBe(true);
+    expect(bgPeak).toBe(RESTORE_HYDRATE_CONCURRENCY);
+    expect(hydrated.sort()).toEqual([...paths].sort());
   });
 });

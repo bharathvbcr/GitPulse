@@ -1,4 +1,5 @@
 import { get } from "svelte/store";
+import { mapItems } from "../async/pool";
 import type { createCommitDraftStore } from "../stores/commitDraftStore";
 import type { InvokeFn } from "../stores/graphStore";
 import { harnessStore } from "../stores/harnessStore";
@@ -80,6 +81,20 @@ import {
 import { confirmTerminalLoss } from "./terminalLoss";
 import type { createWatchCoordinator } from "./watchCoordinator";
 import { WATCH_PARKED } from "./watchState";
+
+/**
+ * Max concurrent `cmd_resolve_repo` calls during workspace restore.
+ * Bounded so multi-tab startups do not saturate the Rust blocking pool or
+ * file-descriptor budget while still cutting sequential resolution latency.
+ */
+export const RESTORE_RESOLVE_CONCURRENCY = 3;
+
+/**
+ * Max concurrent background tab watch + hydrate workers during workspace
+ * restore. Each hydration runs multiple snapshot IPCs, so capping at 3 keeps
+ * disk and git subprocess contention low.
+ */
+export const RESTORE_HYDRATE_CONCURRENCY = 3;
 
 /** What a person reads when a tab cannot be opened at all. */
 export function openRefusalMessage(reason: "invalid" | "capacity"): string {
@@ -344,27 +359,50 @@ export function createTabActions(deps: TabActionsDeps) {
     return true;
   }
 
+  type OpenRepoExtras = {
+    allowBroken?: boolean;
+    onReady?: (canonicalPath: string) => void;
+    activate?: boolean;
+    pinned?: boolean;
+    group?: string | null;
+    color?: TabColor | null;
+    keepEpoch?: boolean;
+    skipHydrate?: boolean;
+    deferTrust?: boolean;
+    restore?: {
+      viewTab?: ViewTab;
+      viewSections?: Record<string, string>;
+      historyList?: HistoryList;
+      searchQuery?: string;
+      selectedBranch?: string | null;
+      terminalOpen?: boolean;
+    };
+  };
+
+  type OpenRepoResolution = {
+    resolved: ResolvedRepo | null;
+    deferredTrustMessage: string | null;
+  };
+
+  async function resolveForRestore(rawPath: string): Promise<OpenRepoResolution> {
+    try {
+      return {
+        resolved: await hydration.resolvePath(rawPath),
+        deferredTrustMessage: null,
+      };
+    } catch (err: unknown) {
+      return {
+        resolved: null,
+        deferredTrustMessage: repositoryTrustRefused(err)
+          ? describeError(err, "repo")
+          : null,
+      };
+    }
+  }
+
   async function openRepo(
     rawPath: string,
-    extras: {
-      allowBroken?: boolean;
-      onReady?: (canonicalPath: string) => void;
-      activate?: boolean;
-      pinned?: boolean;
-      group?: string | null;
-      color?: TabColor | null;
-      keepEpoch?: boolean;
-      skipHydrate?: boolean;
-      deferTrust?: boolean;
-      restore?: {
-        viewTab?: ViewTab;
-        viewSections?: Record<string, string>;
-        historyList?: HistoryList;
-        searchQuery?: string;
-        selectedBranch?: string | null;
-        terminalOpen?: boolean;
-      };
-    } = {},
+    extras: OpenRepoExtras = {},
   ): Promise<boolean> {
     const requestId =
       extras.activate === false ? deps.getOpenEpoch() : deps.bumpOpenEpoch();
@@ -394,6 +432,17 @@ export function createTabActions(deps: TabActionsDeps) {
         return false;
       }
     }
+    return commitOpenedRepo(rawPath, { resolved, deferredTrustMessage }, requestId, extras);
+  }
+
+  async function commitOpenedRepo(
+    rawPath: string,
+    resolution: OpenRepoResolution,
+    requestId: number,
+    extras: OpenRepoExtras,
+  ): Promise<boolean> {
+    const { resolved, deferredTrustMessage } = resolution;
+    deps.setWorkspaceError(null);
     const path = resolved?.path ?? rawPath;
     const activate = extras.activate === false ? false : requestId === deps.getOpenEpoch();
     let workspace = deps.getInternal().workspace;
@@ -992,10 +1041,16 @@ export function createTabActions(deps: TabActionsDeps) {
           await activateTab(id, { force: true });
         };
 
+        const resolutions = await mapItems(
+          ordered,
+          RESTORE_RESOLVE_CONCURRENCY,
+          (tab) => resolveForRestore(tab.path),
+        );
         const releasePublish = deps.holdPublish();
         try {
-          for (const tab of ordered) {
-            await openRepo(tab.path, {
+          for (let i = 0; i < ordered.length; i += 1) {
+            const tab = ordered[i];
+            await commitOpenedRepo(tab.path, resolutions[i], deps.getOpenEpoch(), {
               allowBroken: true,
               deferTrust: true,
               keepEpoch: true,
@@ -1083,7 +1138,7 @@ export function createTabActions(deps: TabActionsDeps) {
         } finally {
           releaseParking();
         }
-        for (const id of toRead) {
+        await mapItems(toRead, RESTORE_HYDRATE_CONCURRENCY, async (id) => {
           const session = deps.getInternal().sessions[id];
           if (
             !session ||
@@ -1091,7 +1146,7 @@ export function createTabActions(deps: TabActionsDeps) {
             session.error ||
             session.trustRequired
           ) {
-            continue;
+            return;
           }
           await watchCoordinator.acquireWatch(id, session.path, false);
           if (watchCoordinator.hasWatch(id)) {
@@ -1099,7 +1154,7 @@ export function createTabActions(deps: TabActionsDeps) {
           } else {
             deps.applyToSession(id, session.generation, { isLoading: false });
           }
-        }
+        });
         statusPoller.ensure();
       } finally {
         resumePersist();

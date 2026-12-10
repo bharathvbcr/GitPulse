@@ -9,6 +9,7 @@ import {
   ensureToolsStatus,
   finishSetup,
   markOnboardingComplete,
+  needsFirstRunToolProbe,
   onboardingStore,
   openSetupWizard,
   refreshToolsStatus,
@@ -535,5 +536,34 @@ describe("bestInstallRung & stack install", () => {
     const installCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_external_tool_install");
     expect(installCalls).toHaveLength(1);
     expect(get(onboardingStore.stackInstall).failed).toEqual({ tool: "devmap", reason: "cargo failed" });
+  });
+});
+
+describe("needsFirstRunToolProbe", () => {
+  const makeView = (onboarding: { dismissed: boolean; completed_at?: string | null }) =>
+    ({
+      config: {
+        version: 1,
+        devmap: {},
+        manvi: {},
+        onboarding: {
+          skipped_tools: [],
+          dismissed: onboarding.dismissed,
+          ...(onboarding.completed_at !== undefined ? { completed_at: onboarding.completed_at } : {}),
+        },
+      },
+      path: "/tmp/tools.json",
+      stale: [],
+    }) as never;
+
+  it("returns false when config is missing, dismissed, or completed", () => {
+    expect(needsFirstRunToolProbe(null)).toBe(false);
+    expect(needsFirstRunToolProbe(makeView({ dismissed: true }))).toBe(false);
+    expect(needsFirstRunToolProbe(makeView({ dismissed: false, completed_at: "2026-01-01T00:00:00Z" }))).toBe(false);
+  });
+
+  it("returns true only when onboarding is neither dismissed nor completed", () => {
+    expect(needsFirstRunToolProbe(makeView({ dismissed: false }))).toBe(true);
+    expect(needsFirstRunToolProbe(makeView({ dismissed: false, completed_at: null }))).toBe(true);
   });
 });

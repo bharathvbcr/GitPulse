@@ -92,6 +92,17 @@ let progressListener: Promise<UnlistenFn> | null = null;
 // since switched away from is dropped instead of installed against.
 let ladderTicket = 0;
 
+/**
+ * True when onboarding is still active (neither dismissed nor completed), so
+ * the first-run card needs external-tool availability to decide whether to
+ * render. Returning users skip mount-time tool probing and let surfaces read
+ * lazily via `ensureToolsStatus()` or `refreshToolsStatus()`.
+ */
+export function needsFirstRunToolProbe(view: ToolConfigView | null): boolean {
+  if (!view) return false;
+  return !view.config.onboarding.dismissed && !view.config.onboarding.completed_at;
+}
+
 export const onboardingStore = {
   wizard,
   status,
@@ -109,9 +120,7 @@ export const onboardingStore = {
   actionError,
   /** True when either tool is missing and onboarding was not dismissed. */
   showFirstRunCard: derived([status, config], ([$status, $config]) => {
-    if (!$status || !$config) return false;
-    if ($config.config.onboarding.dismissed) return false;
-    if ($config.config.onboarding.completed_at) return false;
+    if (!$status || !needsFirstRunToolProbe($config)) return false;
     return !$status.devmap.installed || !$status.manvi.installed;
   }),
 };

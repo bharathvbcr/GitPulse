@@ -572,4 +572,12 @@ describe("title-bar overflow", () => {
     expect(gate).toContain("!(isPromptOpen() && blockedWhilePrompting(event.id))");
     expect(gate.indexOf("blockedWhilePrompting")).toBeLessThan(gate.indexOf("canDispatchMenuEvent("));
   });
+
+  it("defers external tool status probing on mount unless onboarding is still active", () => {
+    const { script } = scriptAndTemplate(source);
+    expect(script).not.toContain("refreshToolsStatus");
+    expect(script).toContain("refreshToolConfig().then((view) =>");
+    expect(script).toContain("needsFirstRunToolProbe(view)");
+    expect(script).toContain("ensureToolsStatus()");
+  });
 });
