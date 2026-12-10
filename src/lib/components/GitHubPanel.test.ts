@@ -152,3 +152,23 @@ describe("GitHubPanel live-poll lifecycle contracts", () => {
     expect(source).toContain("driver.dispose()");
   });
 });
+
+describe("GitHubPanel unified forge parity and decoupled FirebasePanel", () => {
+  it("renders FirebasePanel even without a loaded forge context", () => {
+    const { body } = render(GitHubPanel);
+    expect(body).toContain('data-panel="firebase"');
+  });
+
+  it("removes the redundant non-github-forge-banner and keeps Forge & Trackers header button", () => {
+    expect(source).not.toContain("non-github-forge-banner");
+    expect(source).toContain('data-testid="remote-forge-modal-btn"');
+  });
+
+  it("wires ForgeRequestDetail, skips cmd_github_workflows on non-GitHub, and polls via loadForgePipelines", () => {
+    expect(source).toContain("<ForgeRequestDetail");
+    expect(source).toContain("loadForgePipelines(activeForgeRef)");
+    expect(source).toContain('if (forge && forge.kind !== "git_hub")');
+    expect(source).toContain("checkoutForgeBranchInPlace");
+    expect(source).toContain("openForgeBranchWorktree");
+  });
+});

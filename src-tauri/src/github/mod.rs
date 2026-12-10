@@ -175,6 +175,10 @@ pub struct GitHubContext {
     /// shape change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Active forge provider when loaded via the unified forge dispatcher.
+    /// Absent for GitHub payloads so existing GitHub JSON shapes stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_kind: Option<forge::ForgeKind>,
 }
 
 /// Just the workflow-run listing, for the live poll.
@@ -3167,6 +3171,11 @@ pub fn run_pr_action(repo_path: &str, argv: &[String]) -> Result<String, Command
 }
 
 pub fn load_github_context(repo_path: &str) -> GitHubContext {
+    if let Ok(Some(forge_ref)) = forge::discover_forge_remote(repo_path) {
+        if forge_ref.kind != forge::ForgeKind::GitHub {
+            return forge::load_non_github_forge_context(&forge_ref);
+        }
+    }
     let gh = probe_gh_cli();
     let cli_present = gh_cli_reported_present(&gh);
     let remote = match discover_github_remote(repo_path) {
@@ -3193,6 +3202,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 releases_error: None,
                 error: Some("No GitHub remote configured".into()),
                 warnings: Vec::new(),
+                forge_kind: None,
             };
         }
         Err(e) => {
@@ -3217,6 +3227,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 releases_error: None,
                 error: Some(e.into_message()),
                 warnings: Vec::new(),
+                forge_kind: None,
             };
         }
     };
@@ -3243,6 +3254,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             releases_error: None,
             error: Some(reason),
             warnings: Vec::new(),
+            forge_kind: None,
         };
     }
 
@@ -3383,6 +3395,7 @@ fn assemble_github_context(
         releases_error: releases_error.map(CommandError::into_message),
         error: error.map(CommandError::into_message),
         warnings,
+        forge_kind: None,
     }
 }
 

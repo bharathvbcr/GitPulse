@@ -593,6 +593,55 @@ pub async fn cmd_forge_post_note(
     .await
 }
 
+/// Fetch per-file diffstat for a GitLab MR or Bitbucket PR.
+#[tauri::command(async)]
+pub async fn cmd_forge_diffstat(
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+) -> Result<Vec<crate::github::forge::ForgeDiffStatEntry>, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{
+            bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeDiffStatEntry, ForgeKind,
+        };
+        match repo.kind {
+            ForgeKind::GitLab => GitLabProvider::new().fetch_mr_diffstat(&repo, pr_number),
+            ForgeKind::Bitbucket => BitbucketProvider::new()
+                .fetch_pr_diffstat(&repo, pr_number)
+                .map(|entries| entries.into_iter().map(ForgeDiffStatEntry::from).collect()),
+            ForgeKind::GitHub => Err(CommandError::plain(
+                "Use GitHub CLI actions for GitHub pull requests.",
+            )),
+        }
+    })
+    .await
+}
+
+/// Poll CI pipelines for a GitLab or Bitbucket repository.
+#[tauri::command(async)]
+pub async fn cmd_forge_pipelines(
+    repo: crate::github::forge::ForgeRepoRef,
+) -> crate::github::GitHubRunsReport {
+    off_thread(move || {
+        Ok::<_, String>(crate::github::forge::load_non_github_forge_runs_report(
+            &repo,
+        ))
+        .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| crate::github::GitHubRunsReport {
+        available: false,
+        checked: false,
+        cli_present: true,
+        owner: String::new(),
+        repo: String::new(),
+        runs: Vec::new(),
+        truncated: false,
+        error: Some(e),
+        went_red: Vec::new(),
+    })
+}
+
 /// Import issues from Linear GraphQL using local keychain or `LINEAR_API_KEY`.
 #[tauri::command(async)]
 pub async fn cmd_tracker_import_linear(

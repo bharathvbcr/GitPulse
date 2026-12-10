@@ -105,7 +105,13 @@ impl ForgeProvider for BitbucketProvider {
 
     fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
         let body = self.get_json(repo, "pipelines/?pagelen=20&sort=-created_on")?;
-        parse_bitbucket_pipelines(&body)
+        let mut runs = parse_bitbucket_pipelines(&body)?;
+        for run in &mut runs {
+            if run.url.is_empty() && run.id > 0 {
+                run.url = format!("{}/pipelines/results/{}", repo.html_url(), run.id);
+            }
+        }
+        Ok(runs)
     }
 
     fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError> {

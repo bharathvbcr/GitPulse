@@ -32,6 +32,7 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
             releases_error: None,
             releases_truncated: false,
             warnings: Vec::new(),
+            forge_kind: None,
         })
 }
 

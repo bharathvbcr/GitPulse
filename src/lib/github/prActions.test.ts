@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  checkoutForgeBranchInPlace,
   checkoutPullRequestInPlace,
   describePrAction,
   describePrWorktree,
+  openForgeBranchWorktree,
   openPullRequestWorktree,
   type PrWorktreeOpened,
 } from "./prActions";
@@ -159,5 +161,35 @@ describe("opening a pull request", () => {
   it("rejects with the backend's refusal and records nothing", async () => {
     invoke.mockRejectedValue(new Error("Worktree path already exists: /x"));
     await expect(openPullRequestWorktree("/repo", 7)).rejects.toThrow("already exists");
+  });
+
+  it("checks out a non-GitHub forge branch via cmd_fetch + cmd_checkout_branch without calling gh", async () => {
+    invoke
+      .mockResolvedValueOnce({ policy: null, output: "fetched" })
+      .mockResolvedValueOnce({ policy: null, output: { branch: "feat/gl" } });
+    const result = await checkoutForgeBranchInPlace("/repo", "feat/gl");
+    expect(result.output).toContain("feat/gl");
+    expect(invoke).toHaveBeenNthCalledWith(1, "cmd_fetch", { repoPath: "/repo", remote: null });
+    expect(invoke).toHaveBeenNthCalledWith(2, "cmd_checkout_branch", { repoPath: "/repo", branchName: "feat/gl" });
+    expect(invoke.mock.calls.every(([cmd]) => !String(cmd).startsWith("cmd_github_"))).toBe(true);
+  });
+
+  it("opens a non-GitHub forge branch in a worktree via cmd_fetch + cmd_add_worktree without calling gh", async () => {
+    invoke
+      .mockResolvedValueOnce({ policy: null, output: "fetched" })
+      .mockResolvedValueOnce({ policy: null, output: { path: "/repo.mr-42", cache_error: null, hook_error: null } });
+    const result = await openForgeBranchWorktree("/repo", "feat/gl", 42, "mr");
+    expect(result.output.path).toBe("/repo.mr-42");
+    expect(invoke).toHaveBeenNthCalledWith(1, "cmd_fetch", { repoPath: "/repo", remote: null });
+    expect(invoke).toHaveBeenNthCalledWith(2, "cmd_add_worktree", {
+      repoPath: "/repo",
+      targetPath: "/repo.mr-42",
+      newBranch: null,
+      startPoint: "feat/gl",
+      detach: false,
+      cowCaches: true,
+      runHooks: false,
+    });
+    expect(invoke.mock.calls.every(([cmd]) => !String(cmd).startsWith("cmd_github_"))).toBe(true);
   });
 });

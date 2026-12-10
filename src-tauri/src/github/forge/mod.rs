@@ -11,7 +11,8 @@ pub mod trackers;
 
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::github::{
-    is_github_host, outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo,
+    is_github_host, outcome, GitHubContext, GitHubRunsReport, IssueInfo, PullRequestInfo,
+    WorkflowRunInfo,
 };
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
@@ -189,6 +190,26 @@ pub struct ForgeNoteReceipt {
     pub id: String,
     pub url: Option<String>,
     pub body: String,
+}
+
+/// Unified per-file diffstat entry for a GitLab MR or Bitbucket PR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeDiffStatEntry {
+    pub path: String,
+    pub status: String,
+    pub lines_added: u64,
+    pub lines_removed: u64,
+}
+
+impl From<bitbucket::BitbucketDiffStatEntry> for ForgeDiffStatEntry {
+    fn from(entry: bitbucket::BitbucketDiffStatEntry) -> Self {
+        Self {
+            path: entry.path,
+            status: entry.status,
+            lines_added: entry.lines_added,
+            lines_removed: entry.lines_removed,
+        }
+    }
 }
 
 /// Common provider interface implemented by GitLab and Bitbucket (and extensible to GitHub).
@@ -407,6 +428,7 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
                 releases_error: None,
                 error: Some("Use GitHub provider for GitHub remotes".to_string()),
                 warnings: Vec::new(),
+                forge_kind: Some(ForgeKind::GitHub),
             };
         }
     };
@@ -465,7 +487,58 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
         releases_error: None,
         error: top_error,
         warnings,
+        forge_kind: Some(repo.kind),
     }
+}
+
+/// Polls CI pipelines for a GitLab or Bitbucket repository, folding into the
+/// shared run observer so `went_red` failure notices work identically to GitHub.
+pub fn load_non_github_forge_runs_report(repo: &ForgeRepoRef) -> GitHubRunsReport {
+    let requested_at = std::time::Instant::now();
+    let provider: Box<dyn ForgeProvider> = match repo.kind {
+        ForgeKind::GitLab => Box::new(gitlab::GitLabProvider::new()),
+        ForgeKind::Bitbucket => Box::new(bitbucket::BitbucketProvider::new()),
+        ForgeKind::GitHub => {
+            return GitHubRunsReport {
+                available: false,
+                checked: false,
+                cli_present: false,
+                owner: repo.owner.clone(),
+                repo: repo.name.clone(),
+                runs: Vec::new(),
+                truncated: false,
+                error: Some("Use cmd_github_runs for GitHub remotes".to_string()),
+                went_red: Vec::new(),
+            };
+        }
+    };
+
+    let mut report = match provider.list_pipelines(repo) {
+        Ok(runs) => GitHubRunsReport {
+            available: true,
+            checked: true,
+            cli_present: true,
+            owner: repo.owner.clone(),
+            repo: repo.name.clone(),
+            runs: runs.into_iter().map(WorkflowRunInfo::from).collect(),
+            truncated: false,
+            error: None,
+            went_red: Vec::new(),
+        },
+        Err(err) => GitHubRunsReport {
+            available: false,
+            checked: false,
+            cli_present: true,
+            owner: repo.owner.clone(),
+            repo: repo.name.clone(),
+            runs: Vec::new(),
+            truncated: false,
+            error: Some(err.into_message()),
+            went_red: Vec::new(),
+        },
+    };
+    report.went_red = outcome::went_red(&report, requested_at);
+    report
 }
 
 /// Validates an API base URL against SSRF, requiring `https://`, no embedded credentials,

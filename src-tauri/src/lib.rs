@@ -1089,6 +1089,8 @@ pub fn run() {
             cmd_forge_discover,
             cmd_forge_load_context,
             cmd_forge_post_note,
+            cmd_forge_diffstat,
+            cmd_forge_pipelines,
             cmd_tracker_import_linear,
             cmd_tracker_import_jira,
             cmd_runner_status,

@@ -1,5 +1,5 @@
 import { invoke } from "../ipc/invoke";
-import type { GitHubContext } from "../github/types";
+import type { GitHubContext, GitHubRunsReport } from "../github/types";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
@@ -17,6 +17,13 @@ export interface ForgeNoteReceipt {
   id: string;
   url: string | null;
   body: string;
+}
+
+export interface ForgeDiffStatEntry {
+  path: string;
+  status: string;
+  lines_added: number;
+  lines_removed: number;
 }
 
 export type TrackerKind = "linear" | "jira";
@@ -61,12 +68,44 @@ export function forgePrNoun(kind: ForgeKind): string {
   return kind === "git_lab" ? "Merge Request" : "Pull Request";
 }
 
+export function forgePrPrefix(kind: ForgeKind): string {
+  return kind === "git_lab" ? "!" : "#";
+}
+
+export function forgePipelinesUrl(kind: ForgeKind, htmlUrl: string): string {
+  const base = htmlUrl.trim().replace(/\/+$/, "");
+  if (!base) return "";
+  switch (kind) {
+    case "git_lab":
+      return `${base}/-/pipelines`;
+    case "bitbucket":
+      return `${base}/pipelines`;
+    case "git_hub":
+    default:
+      return `${base}/actions`;
+  }
+}
+
 export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | null> {
   return invoke<ForgeRepoRef | null>("cmd_forge_discover", { repoPath });
 }
 
 export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
   return invoke<GitHubContext>("cmd_forge_load_context", { repo });
+}
+
+export function fetchForgeDiffstat(
+  repo: ForgeRepoRef,
+  prNumber: number,
+): Promise<ForgeDiffStatEntry[]> {
+  return invoke<ForgeDiffStatEntry[]>("cmd_forge_diffstat", {
+    repo,
+    prNumber,
+  });
+}
+
+export function loadForgePipelines(repo: ForgeRepoRef): Promise<GitHubRunsReport> {
+  return invoke<GitHubRunsReport>("cmd_forge_pipelines", { repo });
 }
 
 export function postForgeNote(
