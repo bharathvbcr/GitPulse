@@ -376,12 +376,15 @@
     type ComposedBlastRadius,
   } from "../codeintel/blastCompose";
   import { capFanout, omittedLayeredImpact } from "../codeintel/fanout";
-  import { hedgedCount } from "../codeintel/blastGlance";
+  import { blastGlance, hedgedCount } from "../codeintel/blastGlance";
   import { rungParam } from "../codeintel/rungFilter";
   import { boundText, summarizeWalkIncomplete, tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
   import type { CodeintelRung, CodeintelRungHistogram } from "../codeintel/types";
   import BlastRadiusPanel from "./BlastRadiusPanel.svelte";
+  import CodeWorkspaceHeader, { type HeaderStatusPill } from "./CodeWorkspaceHeader.svelte";
+  import MissingToolNotice from "./MissingToolNotice.svelte";
   import RungFilterControl from "./RungFilterControl.svelte";
+  import WorkspaceInspectorDrawer from "./WorkspaceInspectorDrawer.svelte";
   import AgentCommitMenu from "./AgentCommitMenu.svelte";
   import { copyText } from "../desktop/clipboard";
   import { openInPreferredEditor, reportEditorFailure } from "../desktop/openInEditor";
@@ -542,7 +545,7 @@
   let searchInput = $state<HTMLInputElement>();
 
   let impactEdges = $state(0);
-  let impactAvailable = $state(true);
+  let impactAvailable = $state(false);
   let impactReason = $state<string | null>(null);
   let impactWalkIncomplete = $state<string | null>(null);
   let impactRungs = $state<CodeintelRungHistogram | null>(null);
@@ -553,21 +556,16 @@
   let changeSetBlast = $state<ComposedBlastRadius | null>(null);
   let changeSetBlastLoading = $state(false);
   let changeSetBlastGuard: AsyncGuard | null = null;
-  /**
-   * Collapsed until asked for, and held open once asked.
-   *
-   * The pane is remounted per view switch, so this is per-visit rather than a
-   * stored preference — the reader who opens it to study one change-set does
-   * not have to reopen it for every file in that change-set.
-   */
-  let blastOpen = $state(false);
+  /** Expanded inside the right-hand inspector drawer so details are visible on demand. */
+  let blastOpen = $state(true);
+  let inspectorOpen = $state(false);
   let impactWalkTitle = $derived(tooltipWalkIncomplete([impactWalkIncomplete]));
   let impactUnavailableTitle = $derived(
-    tooltipWalkIncomplete([impactReason, impactWalkIncomplete]) ?? "Impact unavailable",
+    tooltipWalkIncomplete([impactReason, impactWalkIncomplete, changeSetBlast?.reason]) ?? "Impact unavailable",
   );
   let impactEdgesTitle = $derived(
     boundText(
-      `${impactEdges} downstream callers/dependencies affected by this file in the code map — the panel below counts the whole change set${
+      `${impactEdges} downstream callers/dependencies affected by this file in the code map — open the Impact drawer for the whole change set${
         impactWalkTitle ? ` · walk incomplete: ${impactWalkTitle}` : ""
       }`,
     ),
@@ -614,7 +612,7 @@
     impactGuard?.cancel();
     if (!repoPath || !filePath) {
       impactEdges = 0;
-      impactAvailable = true;
+      impactAvailable = false;
       impactReason = null;
       impactWalkIncomplete = null;
       impactRungs = null;
@@ -2374,6 +2372,68 @@
     else if (commitId) void repoStore.selectCommitDiff(commitId);
     else if (path) void repoStore.selectFileDiff(path, staged);
   }
+
+  const fileImpactAvailable = $derived(Boolean(currentFilePath) && impactAvailable);
+  const impactStatusPills = $derived.by<HeaderStatusPill[]>(() => {
+    const hasFileUnavailable = Boolean(currentFilePath) && !impactAvailable;
+    const hasBlastUnavailable = changeSetBlast !== null && !changeSetBlast.available;
+    if (rail.entries.length === 0 && !hasFileUnavailable && !changeSetBlastLoading) return [];
+    if (changeSetBlastLoading) {
+      return [
+        {
+          id: "impact",
+          label: "Measuring impact…",
+          tone: "neutral",
+          active: inspectorOpen,
+          testId: "diff-impact-pill",
+          title: "Open impact inspector",
+          onclick: () => (inspectorOpen = !inspectorOpen),
+        },
+      ];
+    }
+    if (hasBlastUnavailable || hasFileUnavailable) {
+      return [
+        {
+          id: "impact",
+          label: "Impact unavailable",
+          tone: "warn",
+          attention: true,
+          active: inspectorOpen,
+          testId: "diff-impact-pill",
+          title: impactUnavailableTitle,
+          onclick: () => (inspectorOpen = !inspectorOpen),
+        },
+      ];
+    }
+    if (changeSetBlast?.available) {
+      const glance = blastGlance(changeSetBlast);
+      const degraded = glance.confidence === "partial" || glance.confidence === "unavailable";
+      return [
+        {
+          id: "impact",
+          label: "Impact",
+          badge: changeSetBlast.total_impacted > 0 ? changeSetBlast.total_impacted.toLocaleString() : null,
+          tone: degraded ? "warn" : "accent",
+          attention: degraded,
+          active: inspectorOpen,
+          testId: "diff-impact-pill",
+          title: glance.headline,
+          onclick: () => (inspectorOpen = !inspectorOpen),
+        },
+      ];
+    }
+    return [
+      {
+        id: "impact",
+        label: "Impact",
+        tone: "neutral",
+        active: inspectorOpen,
+        testId: "diff-impact-pill",
+        title: "Open impact inspector",
+        onclick: () => (inspectorOpen = !inspectorOpen),
+      },
+    ];
+  });
 </script>
 
 <!-- Root-level: `svelte:window` may not sit inside a block, and the
@@ -2381,75 +2441,55 @@
 <svelte:window onkeydown={onWindowKeydown} />
 
 <div bind:this={rootEl} class="flex h-full flex-1 flex-col overflow-hidden bg-background text-xs">
-  <!-- Identity: what is on screen, taken from the diff itself.
-
-       `flex-wrap` is the narrow-pane behaviour, not the normal one. Every
-       chip here is `shrink-0`, so below roughly 500px their combined width
-       exceeds the row and the tail — the stage button, the impact chip — ran
-       off the edge with no scrollbar to reach it. Measured in the impact
-       harness at 420px. Wrapping to a second line costs a line only when the
-       row genuinely cannot fit, and beats silently amputating the controls.
-
-       This is not the wrap that was removed: that one was a `<p>` of prose
-       reflowing its own text at EVERY width. Each item here still refuses to
-       wrap internally. -->
-  <div
-    class="flex shrink-0 select-none flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1.5 font-sans"
+  <CodeWorkspaceHeader
+    {title}
+    titleTooltip={`${title} — click to copy`}
+    onTitleClick={() => void copyText(title)}
+    statusPills={impactStatusPills}
+    testId="diff-workspace-header"
   >
-    {#if languagePath}
-      <LanguageLogo filePath={languagePath} size={15} class="shrink-0" />
-    {:else}
-      <FileCode size={15} class="shrink-0 text-accent" />
-    {/if}
-    <button
-      type="button"
-      class="min-w-0 truncate text-left font-medium text-textPrimary hover:text-accent"
-      title={`${title} — click to copy`}
-      onclick={() => void copyText(title)}
-    >
-      {title}
-    </button>
-    {#if singleSection}
-      <span
-        class="gp-chip shrink-0 font-mono"
-        data-kind="count"
-        data-tone={statusTone(sectionStatus(singleSection))}
-        title={singleSection.oldPath ? `renamed from ${singleSection.oldPath}` : undefined}
-      >
-        {sectionStatus(singleSection)}
-      </span>
-    {/if}
-    {#if churn}
-      <span class="shrink-0 font-mono text-micro tabular-nums text-textMuted">{churn}</span>
-    {/if}
-    {#if contentLineCount > 0}
-      <span class="shrink-0 text-micro text-textMuted">{contentLineCount.toLocaleString()} lines</span>
-    {/if}
-    {#if isWorkingTreeFile}
-      <span class="gp-chip shrink-0" data-kind="label" data-tone={isStaged ? "ok" : "neutral"}>
-        {isStaged ? "Staged" : "Unstaged"}
-      </span>
-    {/if}
-    {#if !impactAvailable}
-      <span class="gp-chip shrink-0" data-kind="label" data-tone="unknown" title={impactUnavailableTitle}>
-        Impact unavailable
-      </span>
-    {:else if impactEdges > 0}
-      <!-- Scope is stated on the chip because the panel below answers the same
-           question for the whole change set. Two unlabelled impact numbers on
-           one screen read as a contradiction rather than as two scopes.
-           The walk qualification rides in the wording ("at least N") instead
-           of a separate warning word beside it: same disclosure, one chip. -->
-      <span class="gp-chip shrink-0" data-kind="label" data-tone="accent" title={impactEdgesTitle}>
-        {hedgedCount(impactEdges, Boolean(impactWalkIncomplete), "caller")}
-        <span class="opacity-70">· this file</span>
-      </span>
-    {/if}
-    {#if impactAvailable}
-      <RungFilterControl bind:minRung histogram={impactRungs} layeredImpactActive={false} />
-    {/if}
+    {#snippet icon()}
+      {#if languagePath}
+        <LanguageLogo filePath={languagePath} size={15} class="shrink-0" />
+      {:else}
+        <FileCode size={15} class="shrink-0 text-accent" />
+      {/if}
+    {/snippet}
 
-    <div class="ml-auto flex shrink-0 items-center gap-2">
+    {#snippet meta()}
+      {#if singleSection}
+        <span
+          class="gp-chip shrink-0 font-mono"
+          data-kind="count"
+          data-tone={statusTone(sectionStatus(singleSection))}
+          title={singleSection.oldPath ? `renamed from ${singleSection.oldPath}` : undefined}
+        >
+          {sectionStatus(singleSection)}
+        </span>
+      {/if}
+      {#if churn}
+        <span class="shrink-0 font-mono text-micro tabular-nums text-textMuted">{churn}</span>
+      {/if}
+      {#if contentLineCount > 0}
+        <span class="shrink-0 text-micro text-textMuted">{contentLineCount.toLocaleString()} lines</span>
+      {/if}
+      {#if isWorkingTreeFile}
+        <span class="gp-chip shrink-0" data-kind="label" data-tone={isStaged ? "ok" : "neutral"}>
+          {isStaged ? "Staged" : "Unstaged"}
+        </span>
+      {/if}
+      {#if fileImpactAvailable && impactEdges > 0}
+        <span class="gp-chip shrink-0" data-kind="label" data-tone="accent" title={impactEdgesTitle}>
+          {hedgedCount(impactEdges, Boolean(impactWalkIncomplete), "caller")}
+          <span class="opacity-70">· this file</span>
+        </span>
+      {/if}
+      {#if fileImpactAvailable}
+        <RungFilterControl bind:minRung histogram={impactRungs} layeredImpactActive={false} />
+      {/if}
+    {/snippet}
+
+    {#snippet actions()}
       <!-- Step between the files of this commit (or of the working tree)
            without leaving the diff. Disabled rather than wrapping at the
            edges: silently jumping back to the first file reads as a broken
@@ -2499,16 +2539,9 @@
       {#if $repoStore.statuses.length > 0 && $repoStore.selectedCommitId === null}
         <AgentCommitMenu align="right" />
       {/if}
-    </div>
-  </div>
+    {/snippet}
 
-  <!-- Controls: how the diff is read. Separated from identity so neither row
-       has to shed labels at a narrow width. Wraps for the identity row's
-       reason: at a 420px pane the controls measured 694px wide and the
-       layout toggles ran off an edge no scrollbar reaches. -->
-  <div
-    class="flex shrink-0 select-none flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1 font-sans"
-  >
+    {#snippet subbar()}
     {#if !railOpen && hasRail}
       <button
         type="button"
@@ -2787,7 +2820,8 @@
         </button>
       {/if}
     </div>
-  </div>
+    {/snippet}
+  </CodeWorkspaceHeader>
 
   {#if !wrapAvailable && !showingImage && !showEmpty && !pending && !diffError}
     <div
@@ -2834,23 +2868,6 @@
           Diff exceeds {MAX_RENDER_LINES.toLocaleString()} lines — showing the first {MAX_RENDER_LINES.toLocaleString()}. Use the filter bar or open specific files instead of one massive commit.
         {/if}
       </span>
-    </div>
-  {/if}
-
-  {#if rail.entries.length > 0}
-    <div class="mx-3 mt-2 shrink-0">
-      <!-- Named by its scope, because the header chip answers the same
-           question for the open file alone. The count is the whole changed
-           set; seeds the fan-out cap skipped come back as unavailable seeds,
-           so the summary reports them rather than quietly shrinking. -->
-      <BlastRadiusPanel
-        blast={changeSetBlast}
-        loading={changeSetBlastLoading}
-        title={rail.entries.length === 1
-          ? "Blast radius · 1 changed file"
-          : `Blast radius · all ${rail.entries.length} changed files`}
-        bind:open={blastOpen}
-      />
     </div>
   {/if}
 
@@ -3080,6 +3097,34 @@
         {/if}
       </div>
     </div>
+
+    <WorkspaceInspectorDrawer
+      bind:open={inspectorOpen}
+      title="Change impact"
+      testId="diff-inspector-drawer"
+    >
+      {#snippet children()}
+        <div class="flex flex-col gap-3">
+          {#if rail.entries.length > 0}
+            <BlastRadiusPanel
+              blast={changeSetBlast}
+              loading={changeSetBlastLoading}
+              title={rail.entries.length === 1
+                ? "Blast radius · 1 changed file"
+                : `Blast radius · all ${rail.entries.length} changed files`}
+              bind:open={blastOpen}
+            />
+          {/if}
+          {#if !changeSetBlast && !changeSetBlastLoading && Boolean(currentFilePath) && !impactAvailable}
+            <MissingToolNotice
+              repoPath={$currentRepoPath}
+              reason={impactReason}
+              feature="impact for this file"
+            />
+          {/if}
+        </div>
+      {/snippet}
+    </WorkspaceInspectorDrawer>
   </div>
 
   <!-- Anchored comment composer -->

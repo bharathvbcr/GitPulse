@@ -264,6 +264,25 @@ describe("DiffFileRail tabs", () => {
     });
     expect(render(DiffFileRail, { props: props({ rail: compared }) }).body).toContain("Compared files");
   });
+
+  it("renders two compact header rows without a duplicate Changed files row or repeated count", () => {
+    const worktreeRail = buildFileRail({
+      selectionKind: "file",
+      commitFiles: null,
+      commitFilesTruncated: false,
+      commitFilesTotal: 0,
+      statuses: [
+        { path: "src/a.ts", status_code: "M", is_staged: false, additions: 3, deletions: 1 },
+        { path: "src/b.ts", status_code: "M", is_staged: false, additions: 2, deletions: 0 },
+      ],
+    });
+    const { body } = render(DiffFileRail, {
+      props: props({ rail: worktreeRail, history: historyBody, tab: "files" }),
+    });
+    const headerRows = body.match(/data-rail-header-row/g) ?? [];
+    expect(headerRows).toHaveLength(2);
+    expect(body).not.toContain("Changed files");
+  });
 });
 
 const graphRow = (id: string, over: Partial<VisualCommitRow> = {}): VisualCommitRow => ({

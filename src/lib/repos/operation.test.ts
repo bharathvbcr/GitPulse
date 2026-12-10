@@ -180,6 +180,19 @@ describe("nextStep", () => {
     expect(text).toContain("Work → Overview");
   });
 
+  it("directs users to resolve files in the current workspace when already in ConflictEditor", () => {
+    const plural = nextStep(op({ conflicted_total: 3, available: ["abort"] }), "conflict-editor");
+    expect(plural).toContain("3 files");
+    expect(plural).toContain("this workspace");
+    expect(plural).not.toContain("Work → Overview");
+
+    const singular = nextStep(op({ conflicted_total: 1, available: ["abort"] }), "conflict-editor");
+    expect(singular).toContain("1 file");
+    expect(singular).not.toContain("1 files");
+    expect(singular).toContain("this workspace");
+    expect(singular).not.toContain("Work → Overview");
+  });
+
   it("uses the singular for one file", () => {
     const text = nextStep(op({ conflicted_total: 1, available: ["abort"] }));
     expect(text).toContain("1 file");

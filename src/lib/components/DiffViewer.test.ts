@@ -188,4 +188,20 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain('event.key === "F12"');
     expect(source).toContain("pendingDiffGdPrefix");
   });
+
+  it("mounts CodeWorkspaceHeader and WorkspaceInspectorDrawer and gates RungFilterControl on open file and available impact", () => {
+    expect(source).toContain("<CodeWorkspaceHeader");
+    expect(source).toContain("<WorkspaceInspectorDrawer");
+    expect(source).toContain("const fileImpactAvailable = $derived(Boolean(currentFilePath) && impactAvailable);");
+    expect(source).toContain("{#if fileImpactAvailable}\n        <RungFilterControl");
+    expect(source).toContain("let impactAvailable = $state(false);");
+    const resetStart = source.indexOf("if (!repoPath || !filePath) {");
+    const resetEnd = source.indexOf("return;", resetStart);
+    expect(source.slice(resetStart, resetEnd)).toContain("impactAvailable = false;");
+    // BlastRadiusPanel lives inside the inspector drawer, not stacked above the file rail.
+    const drawerStart = source.indexOf("<WorkspaceInspectorDrawer");
+    const blastMount = source.indexOf("<BlastRadiusPanel");
+    expect(drawerStart).toBeGreaterThan(-1);
+    expect(blastMount).toBeGreaterThan(drawerStart);
+  });
 });

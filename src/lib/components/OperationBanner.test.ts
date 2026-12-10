@@ -45,6 +45,19 @@ describe("OperationBanner", () => {
     expect(body).toContain("Abort merge");
   });
 
+  it("directs users to the current workspace when rendered inside ConflictEditor", () => {
+    const { body } = render(OperationBanner, {
+      props: {
+        operationState: state({
+          operation: op({ conflicted_total: 2, available: ["abort"] }),
+        }),
+        context: "conflict-editor",
+      },
+    });
+    expect(body).toContain("Resolve 2 files in this workspace");
+    expect(body).not.toContain("Work → Overview");
+  });
+
   it("offers continue only once the backend allows it, and leads with it", () => {
     const blocked = render(OperationBanner, {
       props: {
