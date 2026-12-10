@@ -187,6 +187,94 @@ describe("a read is joined only within one generation", () => {
     void b.invoke("cmd_get_status", { repoPath: "/r" });
     expect(b.raw).toHaveBeenCalledTimes(2);
   });
+
+  it("invalidateSharedReads(repoPath) invalidates only that repository while other repositories keep coalescing", async () => {
+    const b = backend();
+    const a1 = b.invoke<string>("cmd_get_status", { repoPath: "/repo/a" });
+    const b1 = b.invoke<string>("cmd_get_status", { repoPath: "/repo/b" });
+    expect(b.raw).toHaveBeenCalledTimes(2);
+
+    invalidateSharedReads("/repo/a");
+
+    // Repo A cannot join the pre-event read; Repo B still joins its in-flight read.
+    const a2 = b.invoke<string>("cmd_get_status", { repoPath: "/repo/a" });
+    const b2 = b.invoke<string>("cmd_get_status", { repoPath: "/repo/b" });
+    expect(b.raw).toHaveBeenCalledTimes(3);
+
+    b.pending[0].answer("a-before");
+    b.pending[1].answer("b-shared");
+    b.pending[2].answer("a-after");
+    await expect(Promise.all([a1, a2, b1, b2])).resolves.toEqual([
+      "a-before",
+      "a-after",
+      "b-shared",
+      "b-shared",
+    ]);
+  });
+
+  it("a non-shared command carrying repoPath invalidates only that repository on send and settlement", async () => {
+    const b = backend();
+    void b.invoke("cmd_get_status", { repoPath: "/repo/a" });
+    void b.invoke("cmd_get_status", { repoPath: "/repo/b" });
+    expect(b.raw).toHaveBeenCalledTimes(2);
+
+    const write = b.invoke("cmd_commit", { repoPath: "/repo/a", message: "m" });
+    // After send: Repo A starts a new read; Repo B still joins.
+    void b.invoke("cmd_get_status", { repoPath: "/repo/a" });
+    void b.invoke("cmd_get_status", { repoPath: "/repo/b" });
+    expect(b.raw).toHaveBeenCalledTimes(4);
+
+    // After settlement: Repo A's mid-write read is invalidated; Repo B still joins.
+    b.pending[2].answer("done");
+    await write;
+    void b.invoke("cmd_get_status", { repoPath: "/repo/a" });
+    void b.invoke("cmd_get_status", { repoPath: "/repo/b" });
+    expect(b.raw).toHaveBeenCalledTimes(5);
+  });
+
+  it("a non-shared command without repoPath invalidates all repositories globally", async () => {
+    const b = backend();
+    void b.invoke("cmd_get_status", { repoPath: "/repo/a" });
+    void b.invoke("cmd_get_status", { repoPath: "/repo/b" });
+    expect(b.raw).toHaveBeenCalledTimes(2);
+
+    const globalCmd = b.invoke("cmd_global_action", { flag: true });
+    void b.invoke("cmd_get_status", { repoPath: "/repo/a" });
+    void b.invoke("cmd_get_status", { repoPath: "/repo/b" });
+    expect(b.raw).toHaveBeenCalledTimes(5);
+
+    b.pending[2].answer("ok");
+    await globalCmd;
+  });
+
+  it("normalizes repository paths across trailing slashes, dot segments, and platform case-sensitivity", () => {
+    const b = backend();
+    void b.invoke("cmd_get_status", { repoPath: "/repo/sub/../a/" });
+    void b.invoke("cmd_get_status", { repoPath: "/repo/b" });
+    expect(b.raw).toHaveBeenCalledTimes(2);
+
+    invalidateSharedReads("/repo/a");
+    void b.invoke("cmd_get_status", { repoPath: "/repo/sub/../a/" });
+    void b.invoke("cmd_get_status", { repoPath: "/repo/b" });
+    expect(b.raw).toHaveBeenCalledTimes(3);
+
+    // Simulate a case-insensitive host (macOS/Windows) so mixed-case spellings match.
+    const originalNavigator = globalThis.navigator;
+    vi.stubGlobal("navigator", { platform: "MacIntel", userAgent: "Mac OS X" });
+    try {
+      const b2 = backend();
+      void b2.invoke("cmd_get_status", { repoPath: "/Users/Dev/RepoA" });
+      void b2.invoke("cmd_get_status", { repoPath: "/Users/Dev/RepoB" });
+      expect(b2.raw).toHaveBeenCalledTimes(2);
+
+      invalidateSharedReads("/users/dev/repoa/");
+      void b2.invoke("cmd_get_status", { repoPath: "/Users/Dev/RepoA" });
+      void b2.invoke("cmd_get_status", { repoPath: "/Users/Dev/RepoB" });
+      expect(b2.raw).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.stubGlobal("navigator", originalNavigator);
+    }
+  });
 });
 
 describe("the shared-read allowlist", () => {
