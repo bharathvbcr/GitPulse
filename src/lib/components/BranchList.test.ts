@@ -63,7 +63,7 @@ describe("BranchList header", () => {
     // The section label is the sentence-case gp-label (design-lint rules 1 and
     // 2 refuse the uppercase + tracking + text-[10px] spelling).
     const titleRow = header.match(
-      /<div class="[^"]*\bgp-label\b[^"]*">\s*Branches \(\{\$repoStore\.branches\.length\}\)\s*<\/div>/
+      /<div class="[^"]*\bgp-label\b[^"]*">\s*Branches \(\{\$branchesStore\.length\}\)\s*<\/div>/
     );
     expect(header).not.toContain("uppercase");
     expect(titleRow).not.toBeNull();
@@ -658,7 +658,13 @@ describe("BranchList freshness badges", () => {
     expect(repo).not.toContain("$repoStore");
     expect(repo).toContain("freshnessStore.forRepo($currentRepoPath);");
     expect(source).toContain('const freshness = freshnessStore.consumer("branches");');
-    expect(source).toContain("const branchInfos = $derived($repoStore.branches);");
+    expect(source).toContain("const branchesStore = repoStore.branches;");
+    expect(source).toContain("const tagsStore = repoStore.tags;");
+    expect(source).toContain("const statusesStore = repoStore.statuses;");
+    expect(source).toContain("const branchInfos = $derived($branchesStore);");
+    expect(source).not.toMatch(/\$repoStore\.branches\b/);
+    expect(source).not.toMatch(/\$repoStore\.tags\b/);
+    expect(source).not.toMatch(/\$repoStore\.statuses\b/);
   });
 
   it("never resets the shared store unconditionally", () => {

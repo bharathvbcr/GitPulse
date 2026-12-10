@@ -84,7 +84,9 @@ describe("CommitTable keyboard parity for graph context", () => {
     // A second filter implementation on the client drifted from the
     // backend's and dropped rows AFTER lanes were solved, leaving every
     // survivor's edges as stubs. The payload is the view.
-    expect(source).toContain("let filteredRows = $derived($graphStore.rows);");
+    expect(source).toContain("const graphRowsStore = graphStore.rows;");
+    expect(source).toContain("let filteredRows = $derived($graphRowsStore);");
+    expect(source).not.toContain("$graphStore.rows");
     expect(source).not.toMatch(/filter\/(queryMemo|parseQuery)/);
     expect(source).not.toContain("createRowFilterMemo");
   });
@@ -132,7 +134,11 @@ describe("tag standing on graph chips", () => {
     // The graph reloads on every repo switch; a second command here would be a
     // per-load cost for a chip. repoStore.tags already carries the comparison.
     // How the standing attaches is graph/graphDecorations' (tested there).
-    expect(source).toContain("buildRefsByCommit($graphStore.refs, $repoStore.tags)");
+    expect(source).toContain("const graphRefsStore = graphStore.refs;");
+    expect(source).toContain("const repoTagsStore = repoStore.tags;");
+    expect(source).toContain("buildRefsByCommit($graphRefsStore, $repoTagsStore)");
+    expect(source).not.toContain("$graphStore.refs");
+    expect(source).not.toContain("$repoStore.tags");
     expect(source).not.toContain("cmd_tag_cleanup_plan");
     expect(source).not.toContain("cmd_list_tags");
   });
