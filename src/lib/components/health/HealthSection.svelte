@@ -1,8 +1,9 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { ChevronDown, ChevronRight } from "@lucide/svelte";
+  import { AlertTriangle, ChevronDown, ChevronRight } from "@lucide/svelte";
   import {
     healthSection,
+    healthSectionBodyId,
     healthSectionDomId,
     healthSectionHeadingId,
   } from "../../health/sections";
@@ -45,6 +46,8 @@
     open = $bindable<boolean | undefined>(undefined),
     /** Optional scope qualifier badge (e.g. "Machine-wide"). Defaults to the catalog's `scopeBadge`. */
     scopeBadge,
+    /** Called when the user (or a focus request) toggles a collapsible section. */
+    ontoggle,
     /** Controls for this section, rendered opposite the heading. */
     actions,
     children,
@@ -56,6 +59,7 @@
     collapsible?: boolean;
     open?: boolean;
     scopeBadge?: string | null;
+    ontoggle?: (open: boolean) => void;
     actions?: import("svelte").Snippet;
     children: import("svelte").Snippet;
   } = $props();
@@ -63,7 +67,7 @@
   const spec = $derived(healthSection(id));
   const domId = $derived(healthSectionDomId(id));
   const headingId = $derived(healthSectionHeadingId(id));
-  const bodyId = $derived(`${domId}-body`);
+  const bodyId = $derived(healthSectionBodyId(id));
   const bounded = $derived(count ? isBounded(count) : false);
   const isCollapsible = $derived(collapsible ?? Boolean(spec?.defaultCollapsed));
   const resolvedScopeBadge = $derived(scopeBadge !== undefined ? scopeBadge : (spec?.scopeBadge ?? null));
@@ -78,6 +82,8 @@
   function setOpen(next: boolean): void {
     if (open !== undefined) open = next;
     else internalOpen = next;
+    // A controlled parent (HealthPanel's domain filter / overrides) owns the state.
+    ontoggle?.(next);
   }
 
   function toggle(): void {
@@ -96,6 +102,7 @@
       target.focus({ preventScroll: true });
     });
   });
+  const isCollapsed = $derived(isCollapsible && !isOpen);
 </script>
 
 {#if spec}
@@ -110,8 +117,8 @@
     aria-labelledby={headingId}
     aria-describedby={`${headingId}-desc`}
     data-health-section={id}
-    data-collapsed={isCollapsible && !isOpen ? "true" : undefined}
-    class={isCollapsible && !isOpen
+    data-collapsed={isCollapsed ? "true" : undefined}
+    class={isCollapsed
       ? "scroll-mt-2 rounded-xl border border-edge bg-surface/60 px-3 py-2 focus:outline-hidden"
       : "scroll-mt-2 space-y-2 focus:outline-hidden"}
   >
@@ -144,6 +151,16 @@
             {#if resolvedScopeBadge}
               <span class="gp-chip self-center" data-kind="label" data-tone="neutral" data-testid="health-scope-badge">{resolvedScopeBadge}</span>
             {/if}
+            {#if isCollapsed && caveat}
+              <span
+                class="inline-flex items-center gap-1 text-meta font-normal normal-case tracking-normal text-warn truncate min-w-0"
+                data-health-section-caveat-indicator
+                title={caveat}
+              >
+                <AlertTriangle size={12} class="shrink-0" aria-hidden="true" />
+                <span class="truncate">{caveat}</span>
+              </span>
+            {/if}
           </button>
         {:else}
           <span>{spec.heading}</span>
@@ -162,7 +179,7 @@
       </h3>
       {@render actions?.()}
     </div>
-    <div id={bodyId} hidden={isCollapsible && !isOpen} class="space-y-2">
+    <div id={bodyId} hidden={isCollapsed} class="space-y-2">
       {#if caveat}
         <p class="text-meta text-warn leading-relaxed">{caveat}</p>
       {/if}

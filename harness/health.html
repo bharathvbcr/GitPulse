@@ -216,6 +216,7 @@
           case "cmd_codeintel_dead_symbols": return knobs.dead ? knobs.dead() : deadSymbols();
           case "cmd_codeintel_status": return codeintelStatus();
           case "cmd_scan_secrets": return knobs.secrets ? knobs.secrets() : secretsReport();
+          case "cmd_terminal_incidents": return [];
           // The host-load card reads its own status. Unset, it is unimplemented
           // exactly as before, so no other check reads a verdict it moved; the
           // host-load checks set `knobs.hostLoad` to a typed status fixture.
@@ -353,6 +354,79 @@
             return tops.every((top, i) => i === 0 || top >= tops[i - 1]);
           });
 
+          // ---- Collapsible sections and domain filter bar -------------------
+          check("Working-tree secrets starts collapsed as a single-line row", () => {
+            const node = section("secrets");
+            const toggle = node?.querySelector("h3 button[aria-expanded]");
+            return node?.dataset.collapsed === "true"
+              && toggle?.getAttribute("aria-expanded") === "false"
+              && node.getBoundingClientRect().height < 60;
+          });
+          // Terminal incidents and host load live in Insights → Host (#239), not here.
+          check("Packages starts collapsed as a single-line row", () => {
+            const node = section("packages");
+            const toggle = node?.querySelector("h3 button[aria-expanded]");
+            return node?.dataset.collapsed === "true"
+              && toggle?.getAttribute("aria-expanded") === "false"
+              && node.getBoundingClientRect().height < 60;
+          });
+          {
+            const toggle = section("secrets").querySelector("h3 button[aria-expanded]");
+            const collapsedHeight = section("secrets").getBoundingClientRect().height;
+            toggle.click();
+            await tick();
+            const expandedHeight = section("secrets").getBoundingClientRect().height;
+            check("clicking a collapsed section header toggles it open and updates aria-expanded", () =>
+              toggle.getAttribute("aria-expanded") === "true"
+                && section("secrets").dataset.collapsed !== "true"
+                && expandedHeight > collapsedHeight + 20);
+            toggle.click();
+            await tick();
+            check("clicking an expanded section header collapses it again", () =>
+              toggle.getAttribute("aria-expanded") === "false"
+                && section("secrets").dataset.collapsed === "true");
+          }
+          {
+            const filterBtn = id => root.querySelector(`[data-health-domain-filter="${id}"]`);
+            const collapseToggle = () => root.querySelector("[data-health-collapse-toggle]");
+            filterBtn("dependencies").click();
+            await tick();
+            check("selecting a domain filter shows only matching sections while keeping summary visible", () =>
+              !!section("summary")
+                && !!section("packages")
+                && !!section("outdated")
+                && !section("vulnerabilities")
+                && !section("secrets")
+                && !section("dead-code")
+                && section("packages").querySelector("h3 button[aria-expanded]")?.getAttribute("aria-expanded") === "true");
+            // Clicking a facet chip for a filtered-out & collapsed section clears
+            // the conflicting filter, expands the target, and moves keyboard focus.
+            const secretsChip = [...root.querySelectorAll('[aria-label="Health summary by area"] button')]
+              .find(node => has(node, "Secrets"));
+            secretsChip.click();
+            await tick();
+            await wait(80);
+            check("clicking a facet chip clears an excluding filter, expands a collapsed target, and focuses it", () =>
+              filterBtn("all").getAttribute("aria-pressed") === "true"
+                && !!section("secrets")
+                && section("secrets").querySelector("h3 button[aria-expanded]")?.getAttribute("aria-expanded") === "true"
+                && document.activeElement === section("secrets"));
+            // Collapse clear restores clear sections; Expand all opens them.
+            collapseToggle().click();
+            await tick();
+            check("Expand all expands every collapsed section", () =>
+              section("packages").querySelector("h3 button[aria-expanded]")?.getAttribute("aria-expanded") === "true"
+                && has(collapseToggle(), "Collapse clear"));
+            collapseToggle().click();
+            await tick();
+            check("Collapse clear collapses clear sections again", () =>
+              section("secrets").dataset.collapsed === "true"
+                && section("packages").dataset.collapsed === "true"
+                && has(collapseToggle(), "Expand all"));
+            scroller().scrollTop = 0;
+            await tick();
+          }
+
           // ---- The header stopped clipping its own summary -------------------
           check("the header does not clip its contents", () =>
             header().scrollWidth <= header().clientWidth + 1);
@@ -398,7 +472,8 @@
 
           // ---- Secondary sections collapsed by default & scope badges --------
           check("secondary sections start collapsed while security findings stay expanded", () => {
-            const expanded = ["summary", "vulnerabilities", "dependabot", "code-scanning", "secrets"];
+            // A clear Working-tree secrets section collapses (#730); findings stay open.
+            const expanded = ["summary", "vulnerabilities"];
             const collapsed = ["issues", "outdated", "packages", "code-graph", "dead-code"];
             return expanded.every(id => !section(id).hasAttribute("data-collapsed"))
               && collapsed.every(id => section(id).getAttribute("data-collapsed") === "true");

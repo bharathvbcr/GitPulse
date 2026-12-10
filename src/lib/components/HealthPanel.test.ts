@@ -137,7 +137,7 @@ describe("HealthPanel scan-failure banner", () => {
 
 describe("HealthPanel missing-code-map notice", () => {
   it("offers Set up / Build index on both cards when the graph is missing", () => {
-    const graphCard = source.slice(source.indexOf('<HealthSection id="code-graph">'), source.indexOf('id="dead-code"'));
+    const graphCard = source.slice(source.indexOf('id="code-graph"'), source.indexOf('id="dead-code"'));
     expect(graphCard).toContain("<MissingToolNotice");
     expect(graphCard).toContain("graph={codegraph}");
     const deadCard = source.slice(source.indexOf('id="dead-code"'), source.indexOf("</PageBody>"));
