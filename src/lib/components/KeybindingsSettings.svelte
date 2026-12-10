@@ -26,6 +26,7 @@
   import { copyText } from "../desktop/clipboard";
   import { formatError } from "../ui/formatError";
   import SettingSegment from "./SettingSegment.svelte";
+  import Textarea from "./Textarea.svelte";
 
   let {
     mode = "all",
@@ -307,12 +308,14 @@
         </div>
       </div>
 
-      <textarea
-        class="gp-field-multi w-full min-h-24 font-mono text-micro"
+      <Textarea
+        label="Waylode config JSON to import"
+        visuallyHidden
+        class="w-full min-h-24 font-mono text-micro"
         placeholder="Paste Waylode config JSON here to import…"
         bind:value={importJsonText}
-        data-testid="config-import-textarea"
-      ></textarea>
+        testId="config-import-textarea"
+      />
 
       <div class="flex items-center gap-2 flex-wrap">
         <button

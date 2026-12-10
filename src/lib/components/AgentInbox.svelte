@@ -11,6 +11,7 @@
    * Also provides thread-level messaging, ask withdrawal, and status rollups.
    */
   import { onMount, untrack } from "svelte";
+  import Textarea from "./Textarea.svelte";
   import {
     Bot,
     Check,
@@ -1435,12 +1436,14 @@
         class="gp-field w-full mt-2"
       />
       {#if newAskType === "decide"}
-        <textarea
-          rows="2"
+        <Textarea
+          label="Choices, one per line"
+          visuallyHidden
+          rows={2}
           placeholder="Choices, one per line (at least 2)…"
           bind:value={newAskOptionsText}
-          class="gp-field gp-field-multi w-full mt-2"
-        ></textarea>
+          class="w-full mt-2"
+        />
         <input
           type="text"
           placeholder="Recommended choice (optional)…"
@@ -1448,12 +1451,14 @@
           class="gp-field w-full mt-2"
         />
       {:else if newAskType === "do"}
-        <textarea
-          rows="3"
+        <Textarea
+          label="Checklist steps, one per line"
+          visuallyHidden
+          rows={3}
           placeholder="Checklist steps, one per line…"
           bind:value={newAskStepsText}
-          class="gp-field gp-field-multi w-full mt-2"
-        ></textarea>
+          class="w-full mt-2"
+        />
       {/if}
       <input
         type="text"
@@ -1509,12 +1514,14 @@
         bind:value={breakdownDescription}
         class="gp-field w-full mt-2"
       />
-      <textarea
-        rows="3"
+      <Textarea
+        label="Subtasks, one per line"
+        visuallyHidden
+        rows={3}
         placeholder="Subtasks, one per line…"
         bind:value={breakdownSubtasksText}
-        class="gp-field gp-field-multi w-full mt-2"
-      ></textarea>
+        class="w-full mt-2"
+      />
       {#if previewPlan.subtasks.length > 0}
         <div class="plan-preview">
           <span class="text-xs text-textMuted">
@@ -1982,13 +1989,15 @@
             <!-- Case 3: ANSWER -->
             {:else if currentAsk.ask_type === "answer"}
               <div class="answer-box">
-                <textarea
-                  rows="3"
+                <Textarea
+                  label="Answer for the agent"
+                  visuallyHidden
+                  rows={3}
                   placeholder="Type your answer for the agent…"
                   bind:value={textAnswer}
-                  class="gp-field gp-field-multi w-full mb-2"
-                  data-testid="answer-input"
-                ></textarea>
+                  class="w-full mb-2"
+                  testId="answer-input"
+                />
                 <div class="ask-actions">
                   <button
                     type="button"
@@ -2129,18 +2138,20 @@
         <!-- Quick Reply Composer -->
         <footer class="reply-composer">
           <div class="composer-inner">
-            <textarea
-              rows="2"
+            <Textarea
+              label="Message to thread"
+              visuallyHidden
+              rows={2}
               placeholder="Send message to thread…"
               bind:value={replyText}
-              class="gp-field gp-field-multi flex-1"
+              class="flex-1"
               onkeydown={(e) => {
                 if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                   e.preventDefault();
                   handleSendCustomReply();
                 }
               }}
-            ></textarea>
+            />
             <button
               type="button"
               class="gp-btn"

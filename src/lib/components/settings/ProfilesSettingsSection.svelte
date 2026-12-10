@@ -9,6 +9,7 @@
     validateProfileImport,
   } from "../../settings/profiles";
   import { exportToolsConfig, importToolsConfig } from "../../mods/modStore";
+  import Textarea from "../Textarea.svelte";
 
   /**
    * Which card to draw. Settings stamps each card as its own catalog row (one
@@ -150,20 +151,24 @@
     </div>
 
     {#if exportedJson}
-      <textarea
+      <Textarea
+        label="Exported profile JSON"
+        visuallyHidden
         readonly
         value={exportedJson}
         rows={6}
-        class="w-full rounded-lg border border-edge bg-background/60 p-2 font-mono text-micro text-textPrimary"
-      ></textarea>
+        class="w-full font-mono text-micro"
+      />
     {/if}
 
-    <textarea
+    <Textarea
+      label="Profile or tools JSON to import"
+      visuallyHidden
       bind:value={importJson}
       rows={4}
       placeholder="Paste waylode-profile/1 or waylode-tools-export/1 JSON to import…"
-      class="w-full rounded-lg border border-edge bg-background/60 p-2 font-mono text-micro text-textPrimary"
-    ></textarea>
+      class="w-full font-mono text-micro"
+    />
     <div class="flex items-center gap-2">
       <button
         type="button"

@@ -219,6 +219,10 @@
  *      `max-w-[N%]` and `max-w-[var(...)]`. A control that must stay narrow (one select, a
  *      truncating cell) opts out with `data-width-cap="<reason>"` on the same element.
  *      Running text takes `gp-prose`. Misses a cap in `style=` or a `<style>` block.
+ *   20 textarea label: a raw `<textarea>` without an accessible label — no non-empty
+ *      `aria-label` or `aria-labelledby`, not wrapped in an ancestor `<label>`, and not
+ *      paired via matching `id` with a `<label for>` in the same file. Use
+ *      `src/lib/components/Textarea.svelte` for form text areas or provide an explicit label.
  *
  * GATE. `--strict` (the `design:gate` script, a step of `bun run ci:local`) adds
  * what the ratchet alone does not say: every violation must be either fixed or
@@ -1958,6 +1962,67 @@ export const RULES = [
         if (cs.tag >= 0 && (m.attrs ?? []).some((a) => a.tag === cs.tag && a.name === "data-width-cap" && a.segs.some((s) => s.end > s.start))) return;
         report(t.start, `${t.util}: page content fills its pane; use gp-page-grid for a list of cards, gp-prose for running text, or data-width-cap="<reason>" on a single control (DESIGN_LANGUAGE 7a)`);
       });
+    },
+  },
+  {
+    id: 20,
+    name: "textarea-label",
+    summary: "raw <textarea> without aria-label, aria-labelledby, or an associated <label>",
+    svelte: true,
+    ts: false,
+    css: false,
+    run(m, report) {
+      const names = m.tagNames ?? [];
+      const parents = m.tagParents ?? [];
+      const attrs = m.attrs ?? [];
+      /** @param {Attr} a */
+      const attrKey = (a) =>
+        a.segs
+          .map((sg) =>
+            sg.type === "expr"
+              ? `{${m.src.slice(sg.start, sg.end).trim()}}`
+              : m.src.slice(sg.start, sg.end).trim(),
+          )
+          .join("");
+      /** @param {Attr} a */
+      const hasValue = (a) =>
+        a.segs.some((sg) => sg.type === "expr" || m.src.slice(sg.start, sg.end).trim() !== "");
+
+      /** @type {Set<string>} */
+      const labelFors = new Set();
+      for (const a of attrs) {
+        if (a.tagName === "label" && a.name === "for" && hasValue(a)) {
+          labelFors.add(attrKey(a));
+        }
+      }
+
+      for (let el = 0; el < names.length; el++) {
+        if (names[el] !== "textarea") continue;
+        const hasAria = attrs.some(
+          (a) => a.tag === el && (a.name === "aria-label" || a.name === "aria-labelledby") && hasValue(a),
+        );
+        if (hasAria) continue;
+
+        let wrapped = false;
+        let parent = parents[el] ?? -1;
+        while (parent >= 0) {
+          if (names[parent] === "label") {
+            wrapped = true;
+            break;
+          }
+          parent = parents[parent] ?? -1;
+        }
+        if (wrapped) continue;
+
+        const idAttr = attrs.find((a) => a.tag === el && a.name === "id" && hasValue(a));
+        if (idAttr && labelFors.has(attrKey(idAttr))) continue;
+
+        report(
+          m.tagStarts?.[el] ?? 0,
+          "<textarea> without an accessible label: use Textarea (src/lib/components/Textarea.svelte), wrap in <label>, pair with <label for>, or pass aria-label / aria-labelledby",
+          "<textarea>",
+        );
+      }
     },
   },
 ];

@@ -88,6 +88,7 @@
     revealTarget = null,
     onSendSelectionToAgent,
     agentSend,
+    editorAriaLabel,
   }: {
     filePath: string;
     content: string;
@@ -118,6 +119,8 @@
      * the active repository's.
      */
     agentSend?: { repoPath: string; checkout: string };
+    /** Optional accessible name override for the inline code editor textarea. */
+    editorAriaLabel?: string;
   } = $props();
 
   let ROW_HEIGHT = $derived(rowHeight("code", $densityStore));
@@ -1210,6 +1213,7 @@
         oninput={onEditInput}
         disabled={isSaving}
         spellcheck="false"
+        aria-label={editorAriaLabel ?? (filePath ? `Code editor for ${displayName(filePath)}` : "Code editor")}
         class="flex-1 w-full h-full p-4 bg-background font-mono text-xs text-textPrimary leading-relaxed focus:outline-hidden resize-none border-none {wordWrap ? 'whitespace-pre-wrap' : 'whitespace-pre overflow-x-auto'}"
         style="font-size: {0.75 * (zoomPercent / 100)}rem;"
       ></textarea>
