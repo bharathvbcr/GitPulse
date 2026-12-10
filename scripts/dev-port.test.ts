@@ -290,10 +290,12 @@ describe("tauri config helpers", () => {
    * Remote images are fetched on opt-in through Rust into local `blob:` URLs,
    * never loaded directly by the webview, so `img-src` admits only `'self'`,
    * `data:`, and `blob:` (matching `HTML_PREVIEW_SANDBOX_CSP`).
-   * Scripts, styles and connections stay same-origin; media plays only from
-   * this origin or an object URL the page minted (a video wallpaper).
+   * Click-to-load remote audio/video in rendered Markdown plays over https
+   * only — never plain http — and media omits `'self'` so relative paths
+   * cannot probe app-origin assets, while `blob:` keeps video wallpapers.
+   * Every other directive stays free of remote origins.
    */
-  it("forbids remote https images and all remote origins in every CSP directive", () => {
+  it("forbids remote https images and admits only click-to-load https media", () => {
     const conf = JSON.parse(
       readFileSync(path.join(repoRoot, "src-tauri/tauri.conf.json"), "utf8"),
     ) as { app: { security: { csp: Record<string, string>; devCsp: Record<string, string> } } };
@@ -301,10 +303,11 @@ describe("tauri config helpers", () => {
     for (const csp of policies) {
       const sources = (directive: string) => (csp[directive] ?? "").split(/\s+/).filter(Boolean);
       expect(sources("img-src")).toEqual(["'self'", "data:", "blob:"]);
-      // A video wallpaper plays from an object URL this page minted; media
-      // never comes from the network or a file path.
-      expect(sources("media-src")).toEqual(["'self'", "blob:"]);
+      // Video wallpapers play from blob: object URLs and user-activated
+      // Markdown media play over https:; 'self' is excluded.
+      expect(sources("media-src")).toEqual(["blob:", "https:"]);
       for (const [directive, value] of Object.entries(csp)) {
+        if (directive === "media-src") continue;
         const tokens = value.split(/\s+/);
         expect(tokens, directive).not.toContain("https:");
         expect(tokens, directive).not.toContain("*");

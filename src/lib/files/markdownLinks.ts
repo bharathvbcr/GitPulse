@@ -133,6 +133,8 @@ function closest(target: EventTarget | null, selector: string): Element | null {
 
 /** Withheld pictures: the renderer leaves `src="#"` and the address as data. */
 const WITHHELD_IMAGE = "img[data-withheld-src]";
+/** Withheld remote audio/video cards created by {@link prepareRenderedMarkdown}. */
+const WITHHELD_MEDIA = "button.gp-md-withheld-media[data-withheld-media-src]";
 
 /**
  * Repository Markdown is untrusted, and a remote picture is a request the
@@ -161,6 +163,30 @@ function loadWithheldImage(image: Element, report?: (message: string) => void): 
 }
 
 /**
+ * Replaces a withheld audio/video placeholder card with a native media player
+ * only after re-validating that the stored URL is a parsed `https:` address.
+ */
+function loadWithheldMedia(card: Element, report?: (message: string) => void): void {
+  const address = withheldAddress(card.getAttribute("data-withheld-media-src") ?? "");
+  if (!address) return;
+  if (isOfflineMode()) {
+    report?.("Waylode is in offline mode — turn off Offline mode in Settings to load remote media.");
+    return;
+  }
+  const kind = card.getAttribute("data-withheld-media-kind");
+  if (kind !== "audio" && kind !== "video") return;
+  const owner = card.ownerDocument;
+  if (!owner) return;
+  const player = owner.createElement(kind);
+  player.className = "media-embed";
+  player.setAttribute("controls", "");
+  if (kind === "video") player.setAttribute("playsinline", "");
+  player.setAttribute("referrerpolicy", "no-referrer");
+  player.setAttribute("src", address);
+  card.replaceWith(player);
+}
+
+/**
  * The address a withheld picture may load from, or null. Only https reaches
  * the network. A scheme-relative address would resolve against the app's own
  * scheme, so it is read as https; plain http is not loaded, as the renderer
@@ -180,13 +206,19 @@ function withheldAddress(raw: string): string | null {
   }
 }
 
-/** Enter or Space on a withheld picture loads it, as a click does. */
+/** Enter or Space on a withheld picture or media card loads it, as a click does. */
 export function handleMarkdownKeydown(event: KeyboardEvent): void {
   if (event.key !== "Enter" && event.key !== " ") return;
   const withheld = closest(event.target, WITHHELD_IMAGE);
-  if (!withheld) return;
+  if (withheld) {
+    event.preventDefault();
+    loadWithheldImage(withheld);
+    return;
+  }
+  const withheldMedia = closest(event.target, WITHHELD_MEDIA);
+  if (!withheldMedia) return;
   event.preventDefault();
-  loadWithheldImage(withheld);
+  loadWithheldMedia(withheldMedia);
 }
 
 /**
@@ -199,6 +231,12 @@ export function handleMarkdownClick(event: MouseEvent, context: MarkdownClickCon
   if (withheld) {
     event.preventDefault();
     loadWithheldImage(withheld, context.report);
+    return;
+  }
+  const withheldMedia = closest(event.target, WITHHELD_MEDIA);
+  if (withheldMedia) {
+    event.preventDefault();
+    loadWithheldMedia(withheldMedia, context.report);
     return;
   }
   const copyButton = closest(event.target, `.${COPY_CLASS}`);
@@ -360,6 +398,60 @@ export function prepareRenderedMarkdownFragment(
           : `Not shown: ${src} is a local picture, and this text is not a file in the repository.`,
     );
     picture.replaceWith(stand);
+  }
+  for (const media of root.querySelectorAll("audio, video")) {
+    if (!media.parentNode) continue;
+    const nestedSrc = media.querySelector("source[src]")?.getAttribute("src") ?? "";
+    for (const child of media.querySelectorAll("source, track")) {
+      child.remove();
+    }
+    const kind = media.tagName.toLowerCase() === "video" ? "video" : "audio";
+    const held = media.getAttribute("data-withheld-src");
+    const heldAddress = held === null ? null : withheldAddress(held);
+    if (heldAddress) {
+      const host = new URL(heldAddress).host;
+      const card = owner.createElement("button");
+      card.setAttribute("type", "button");
+      card.className = "gp-md-withheld-media";
+      card.setAttribute("data-withheld-media-src", heldAddress);
+      card.setAttribute("data-withheld-media-kind", kind);
+      card.setAttribute("title", `Remote ${kind} not loaded: ${heldAddress}. Click to load it.`);
+      const label = owner.createElement("span");
+      label.className = "gp-md-withheld-media-label";
+      label.textContent = `Remote ${kind} · ${host}`;
+      const action = owner.createElement("span");
+      action.className = "gp-md-withheld-media-action";
+      action.textContent = "Load";
+      card.append(label, action);
+      media.replaceWith(card);
+      continue;
+    }
+    const src = (held ?? media.getAttribute("src") ?? nestedSrc).trim();
+    const kindLabel = kind === "video" ? "Video" : "Audio";
+    const stand = owner.createElement("span");
+    stand.className = "gp-md-missing-media";
+    if (/^http:/i.test(src)) {
+      stand.textContent = `${kindLabel} not loaded (plain HTTP)`;
+      stand.setAttribute("title", `Not loaded: ${src} is served over plain http.`);
+    } else if (/^file:/i.test(src)) {
+      stand.textContent = `${kindLabel} not shown (local file)`;
+      stand.setAttribute("title", `Not shown: ${src} is a local ${kind} file and cannot play inline.`);
+    } else if (SCHEME.test(src)) {
+      stand.textContent = `${kindLabel} not loaded (unsupported source)`;
+      stand.setAttribute("title", `Not loaded: ${src} cannot play inline; only withheld https ${kind} embeds can load.`);
+    } else if (!src || src === "#") {
+      stand.textContent = `${kindLabel} not available`;
+      stand.setAttribute("title", `Not shown: this ${kind} embed has no playable https source.`);
+    } else {
+      stand.textContent = `${kindLabel} not shown (local file)`;
+      stand.setAttribute(
+        "title",
+        note
+          ? `Not shown: ${src} is a local ${kind} file inside this repository and cannot play inline.`
+          : `Not shown: ${src} is a local ${kind} file, and this text is not a file in the repository.`,
+      );
+    }
+    media.replaceWith(stand);
   }
   for (const anchor of root.querySelectorAll("a[href]")) {
     if (anchor.hasAttribute("title")) continue;
