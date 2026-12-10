@@ -140,8 +140,8 @@ pub fn apply_workspace_import(
             }
         })
         .collect();
-    let servers = crate::tool_config::merge_imported_mcp_servers(incoming)
-        .map_err(CommandError::plain)?;
+    let servers =
+        crate::tool_config::merge_imported_mcp_servers(incoming).map_err(CommandError::plain)?;
     Ok(WorkspaceImportApplyReceipt {
         saved_count,
         total_count: servers.len(),
@@ -1088,13 +1088,7 @@ fn scan_conductor_json(path: &Path, acc: &mut Accumulator) {
         .or_else(|| val.get("name"))
         .and_then(Value::as_str);
 
-    for key in [
-        "repositories",
-        "repos",
-        "projects",
-        "workspaces",
-        "folders",
-    ] {
+    for key in ["repositories", "repos", "projects", "workspaces", "folders"] {
         if let Some(arr) = val.get(key).and_then(Value::as_array) {
             for item in arr {
                 match item {
@@ -1110,10 +1104,7 @@ fn scan_conductor_json(path: &Path, acc: &mut Accumulator) {
                             .or_else(|| obj.get("root"))
                             .and_then(Value::as_str);
                         let name = obj.get("name").and_then(Value::as_str);
-                        let group = obj
-                            .get("group")
-                            .and_then(Value::as_str)
-                            .or(default_group);
+                        let group = obj.get("group").and_then(Value::as_str).or(default_group);
                         if let Some(raw) = raw {
                             if let Some(resolved) = normalize_repo_path(raw, base_dir) {
                                 acc.push_resolved_repo(&resolved, name, "conductor", group);
@@ -1554,27 +1545,36 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(home_preview.warnings.is_empty(), "{:?}", home_preview.warnings);
         assert!(
-            home_preview.repositories.iter().any(|r| r.source == "conductor"
-                && r.group.as_deref() == Some("backend")
-                && r.path == repo_a.to_string_lossy()
-                && r.exists),
+            home_preview.warnings.is_empty(),
+            "{:?}",
+            home_preview.warnings
+        );
+        assert!(
+            home_preview
+                .repositories
+                .iter()
+                .any(|r| r.source == "conductor"
+                    && r.group.as_deref() == Some("backend")
+                    && r.path == repo_a.to_string_lossy()
+                    && r.exists),
             "{:?}",
             home_preview.repositories
         );
         assert!(
-            home_preview.mcp_servers.iter().any(|m| m.source == "conductor"
-                && m.name == "waylode"
-                && m.command == "waylode-mcp"),
+            home_preview
+                .mcp_servers
+                .iter()
+                .any(|m| m.source == "conductor"
+                    && m.name == "waylode"
+                    && m.command == "waylode-mcp"),
             "{:?}",
             home_preview.mcp_servers
         );
 
         // 2. Custom path directory with .conductor/settings.local.toml and conductor.json
         std::fs::create_dir_all(repo_a.join(".conductor")).unwrap();
-        let local_toml =
-            "[mcp_servers.local_devmap]\ncommand = \"devmap\"\nargs = [\"mcp\"]\n";
+        let local_toml = "[mcp_servers.local_devmap]\ncommand = \"devmap\"\nargs = [\"mcp\"]\n";
         std::fs::write(repo_a.join(".conductor/settings.local.toml"), local_toml).unwrap();
 
         let conductor_json = format!(

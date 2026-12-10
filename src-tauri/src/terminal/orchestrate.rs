@@ -5725,71 +5725,73 @@ pub(crate) fn execute_with_shell_reads(
             let keep = keep_open.unwrap_or(true);
 
             let (target_id, spawned_new, effective_cwd, authorized_worktree_root, exec_repo) =
-                if let Some(cid) =
-                child_session_id
-            {
-                let resolved_cid = {
+                if let Some(cid) = child_session_id {
+                    let resolved_cid = {
+                        let inner = state.orchestration.lock();
+                        resolve_child_target(&inner, caller.parent_key(), &cid, &canonical_repo)?
+                    };
+                    let _ = settle_screen(state, &resolved_cid, SCREEN_SYNC_BUDGET);
                     let inner = state.orchestration.lock();
-                    resolve_child_target(&inner, caller.parent_key(), &cid, &canonical_repo)?
-                };
-                let _ = settle_screen(state, &resolved_cid, SCREEN_SYNC_BUDGET);
-                let inner = state.orchestration.lock();
-                let rec =
-                    authorize_child(&inner, caller.parent_key(), &resolved_cid, &canonical_repo)?;
-                if rec.ended {
-                    return Err("child terminal session has already ended".into());
-                }
-                if rec.launcher != "shell" {
-                    return Err(
+                    let rec = authorize_child(
+                        &inner,
+                        caller.parent_key(),
+                        &resolved_cid,
+                        &canonical_repo,
+                    )?;
+                    if rec.ended {
+                        return Err("child terminal session has already ended".into());
+                    }
+                    if rec.launcher != "shell" {
+                        return Err(
                             "exec targets only 'shell' child sessions; use spawn/send for agent launchers"
                                 .into(),
                         );
-                }
-                let tel = rec
-                    .telemetry
-                    .0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let dir = tel.cwd.clone().unwrap_or_else(|| rec.cwd.clone());
-                let wt_root = rec.authorized_worktree_root.clone();
-                let exec_repo = rec.repo_path.clone();
-                drop(tel);
-                drop(inner);
-                validate_live_cwd_within_worktree(&dir, &wt_root)?;
-                (resolved_cid, false, dir, wt_root, exec_repo)
-            } else {
-                let res = spawn_child_internal(
-                    state,
-                    ui,
-                    &caller,
-                    &repo_buf,
-                    &canonical_repo,
-                    SpawnParams {
-                        launcher: Some("shell".into()),
-                        cwd,
-                        command: None,
-                        prompt: None,
-                        title,
-                        split: Some(split.unwrap_or(keep)),
-                        rows: None,
-                        cols: None,
-                        agent: None,
-                        name: None,
-                        labels: None,
-                        outlive_parent: None,
-                        isolate_worktree,
-                        worktree_branch,
-                        pool_id: None,
-                    },
-                )?;
-                (
-                    res.child_session_id,
-                    true,
-                    res.cwd,
-                    res.authorized_worktree_root,
-                    canonical_repo.clone(),
-                )
-            };
+                    }
+                    let tel = rec
+                        .telemetry
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let dir = tel.cwd.clone().unwrap_or_else(|| rec.cwd.clone());
+                    let wt_root = rec.authorized_worktree_root.clone();
+                    let exec_repo = rec.repo_path.clone();
+                    drop(tel);
+                    drop(inner);
+                    validate_live_cwd_within_worktree(&dir, &wt_root)?;
+                    (resolved_cid, false, dir, wt_root, exec_repo)
+                } else {
+                    let res = spawn_child_internal(
+                        state,
+                        ui,
+                        &caller,
+                        &repo_buf,
+                        &canonical_repo,
+                        SpawnParams {
+                            launcher: Some("shell".into()),
+                            cwd,
+                            command: None,
+                            prompt: None,
+                            title,
+                            split: Some(split.unwrap_or(keep)),
+                            rows: None,
+                            cols: None,
+                            agent: None,
+                            name: None,
+                            labels: None,
+                            outlive_parent: None,
+                            isolate_worktree,
+                            worktree_branch,
+                            pool_id: None,
+                        },
+                    )?;
+                    (
+                        res.child_session_id,
+                        true,
+                        res.cwd,
+                        res.authorized_worktree_root,
+                        canonical_repo.clone(),
+                    )
+                };
 
             let (exec_launcher, exec_title, exec_alias) = {
                 let inner = state.orchestration.lock();

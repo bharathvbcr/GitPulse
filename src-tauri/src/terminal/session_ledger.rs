@@ -1978,7 +1978,10 @@ impl SessionLedger {
         self.view_in_context(&probe_context(configs, agy_homes))
     }
 
-    fn view_in_context(&self, ctx: &provider_recovery::TranscriptProbeContext) -> SessionLedgerView {
+    fn view_in_context(
+        &self,
+        ctx: &provider_recovery::TranscriptProbeContext,
+    ) -> SessionLedgerView {
         self.view_with_checkout(|provider, sid, cwd| {
             probe_cached_with_context(ctx, provider, sid, Some(cwd))
         })

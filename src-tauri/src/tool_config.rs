@@ -4980,8 +4980,7 @@ impl ImportedMcpServer {
         } else {
             if raw_source.len() > 64
                 || raw_source.chars().any(|c| {
-                    c.is_control()
-                        || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+                    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
                 })
             {
                 return Err(format!("MCP server '{id}' has an invalid source value."));
@@ -8440,10 +8439,7 @@ mod model_setting_tests {
                 id: "cursor:waylode".into(),
                 name: "waylode".into(),
                 command: "waylode-mcp".into(),
-                args: vec![
-                    "--token".into(),
-                    "sk-proj-secret1234567890abcdef".into(),
-                ],
+                args: vec!["--token".into(), "sk-proj-secret1234567890abcdef".into()],
                 source: "cursor".into(),
             };
             assert!(validate_imported_mcp_servers(&[srv_a.clone(), srv_a.clone()]).is_err());

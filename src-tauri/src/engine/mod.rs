@@ -81,8 +81,8 @@ pub use git_reader::{
     AuthorOwnership, BlameLine, BranchCounts, BranchInfo, BranchListQuery, BranchListScope,
     BranchPage, BranchStatsReport, BranchStatsUpdate, CodeAgeDistribution, CommitDetails,
     CommitFileChange, DoraReport, FileStatus, GitReader, KnowledgeReport, OrphanedFile,
-    PulseCommitSummary, PulseExtensionChurn, PulseFileChurn, PulseReport, ReflogEntry,
-    ReflogPage, RepoLanguageStat, TagInfo, TagList,
+    PulseCommitSummary, PulseExtensionChurn, PulseFileChurn, PulseReport, ReflogEntry, ReflogPage,
+    RepoLanguageStat, TagInfo, TagList,
 };
 pub use git_writer::{
     CommitOptions, CommitSigningConfig, CommitSigningMode, GitWriter, OpRefEntry, OpSnapshotList,
