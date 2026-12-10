@@ -143,36 +143,16 @@ fn write_grants_atomic(repo_root: &Path, grants: &[CapabilityGrant]) -> Result<(
 
     let body = serde_json::to_string_pretty(grants)
         .map_err(|e| format!("failed to serialize capability grants: {e}"))?;
-    let seq = GRANT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(
-        ".capability-grants.tmp-{}-{seq}",
-        std::process::id()
-    ));
-
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| format!("failed to open temp grants file {}: {e}", tmp.display()))?;
-        f.write_all(body.as_bytes())
-            .and_then(|()| f.sync_all())
-            .map_err(|e| format!("failed to write temp grants file {}: {e}", tmp.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&tmp, body.as_bytes())
-            .map_err(|e| format!("failed to write temp grants file {}: {e}", tmp.display()))?;
-    }
-
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("failed to commit capability grants {}: {e}", path.display())
-    })
+    crate::fs_entry::write_private_atomic(
+        &path,
+        body.as_bytes(),
+        crate::fs_entry::PrivateWriteOptions {
+            sync_file: true,
+            sync_parent: false,
+            create_parent: false,
+        },
+    )
+    .map_err(|e| format!("failed to commit capability grants {}: {e}", path.display()))
 }
 
 fn normalize_slash_path(raw: &str) -> String {

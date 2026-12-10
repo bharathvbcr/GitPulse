@@ -9,7 +9,7 @@ use crate::ipc_error::CommandError;
 use crate::ledger::{query_readonly_page, EventQuery};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 pub const SPEND_BREAKERS_FILE: &str = "spend-breakers.json";
@@ -50,37 +50,16 @@ pub(crate) fn write_private_file_atomic(
         .ok_or_else(|| format!("Invalid path for {label}"))?;
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("Could not create directory for {label}: {e}"))?;
-
-    let mut rand = [0u8; 8];
-    getrandom::fill(&mut rand)
-        .map_err(|e| format!("Could not generate temporary filename for {label}: {e}"))?;
-    let hex: String = rand.iter().map(|b| format!("{b:02x}")).collect();
-    let tmp = dir.join(format!(".{label}.{hex}.tmp"));
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = opts.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Could not write temporary {label}: {e}"));
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Could not commit {label}: {e}"));
-    }
-    Ok(())
+    crate::fs_entry::write_private_atomic(
+        path,
+        bytes,
+        crate::fs_entry::PrivateWriteOptions {
+            sync_file: true,
+            sync_parent: false,
+            create_parent: false,
+        },
+    )
+    .map_err(|e| format!("Could not commit {label}: {e}"))
 }
 
 /// USD per 1,000,000 tokens for one model from the `models.dev` catalog.

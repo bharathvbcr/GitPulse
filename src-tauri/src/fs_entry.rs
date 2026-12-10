@@ -1393,6 +1393,216 @@ pub(crate) fn open_private_record_readonly(path: &Path) -> Result<Option<std::fs
     Ok(Some(file))
 }
 
+/// Durability and directory-creation options for [`write_private_atomic`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrivateWriteOptions {
+    /// Call `File::sync_all` on the staged temporary file before renaming.
+    pub sync_file: bool,
+    /// Best-effort `sync_all` on the parent directory after renaming (Unix).
+    pub sync_parent: bool,
+    /// Create missing parent directories via `create_dir_all` before staging.
+    pub create_parent: bool,
+}
+
+/// Atomically writes `bytes` to `path` via a sibling `0o600` temporary file
+/// opened with `create_new(true)` and Unix `O_NOFOLLOW`, closing the handle
+/// before renaming over `path` and removing the temporary file on any error.
+pub(crate) fn write_private_atomic(
+    path: &Path,
+    bytes: &[u8],
+    options: PrivateWriteOptions,
+) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static PRIVATE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target path has no parent directory",
+        )
+    })?;
+    let Some(raw_name) = path.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target path has no file name",
+        ));
+    };
+    let effective_parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    if options.create_parent {
+        std::fs::create_dir_all(effective_parent)?;
+    }
+
+    let file_name = raw_name
+        .to_str()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("state");
+    let seq = PRIVATE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = effective_parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+
+    let mut file = open_opts.open(&tmp)?;
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        if options.sync_file {
+            file.sync_all()?;
+        }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if options.sync_parent {
+        #[cfg(unix)]
+        if let Ok(parent_fd) = std::fs::File::open(effective_parent) {
+            let _ = parent_fd.sync_all();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod private_write_tests {
+    use super::{write_private_atomic, PrivateWriteOptions};
+    use std::io;
+    use std::path::Path;
+
+    #[test]
+    fn writes_atomically_with_0600_mode_and_overwrites_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("state.json");
+
+        write_private_atomic(
+            &target,
+            b"first",
+            PrivateWriteOptions {
+                sync_file: true,
+                sync_parent: true,
+                create_parent: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        write_private_atomic(
+            &target,
+            b"second-payload",
+            PrivateWriteOptions {
+                sync_file: false,
+                sync_parent: false,
+                create_parent: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second-payload");
+
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1, "no leftover temp files should remain");
+    }
+
+    #[test]
+    fn respects_create_parent_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a").join("b").join("record.json");
+
+        let err = write_private_atomic(
+            &nested,
+            b"data",
+            PrivateWriteOptions {
+                sync_file: false,
+                sync_parent: false,
+                create_parent: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        write_private_atomic(
+            &nested,
+            b"data",
+            PrivateWriteOptions {
+                sync_file: true,
+                sync_parent: false,
+                create_parent: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&nested).unwrap(), b"data");
+    }
+
+    #[test]
+    fn cleans_up_temp_file_when_rename_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory at the target path causes rename(file, dir) to fail.
+        let target_dir = dir.path().join("occupied");
+        std::fs::create_dir(&target_dir).unwrap();
+
+        let err = write_private_atomic(
+            &target_dir,
+            b"cannot overwrite dir",
+            PrivateWriteOptions {
+                sync_file: true,
+                sync_parent: true,
+                create_parent: false,
+            },
+        )
+        .unwrap_err();
+        assert!(err.kind() != io::ErrorKind::NotFound);
+
+        let leftover: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "stale temp files were left behind: {leftover:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_path_without_parent_or_file_name() {
+        let opts = PrivateWriteOptions {
+            sync_file: false,
+            sync_parent: false,
+            create_parent: false,
+        };
+        let err = write_private_atomic(Path::new("/"), b"x", opts).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let err = write_private_atomic(Path::new("/tmp/.."), b"x", opts).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+}
+
 #[cfg(unix)]
 fn verify_private_owner(file: &std::fs::File, path: &Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;

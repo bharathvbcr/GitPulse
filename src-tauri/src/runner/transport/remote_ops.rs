@@ -677,49 +677,27 @@ pub fn write_file_atomic_0600(path: &Path, data: &[u8]) -> Result<(), RunnerRefu
     if let Ok(existing) = std::fs::symlink_metadata(path) {
         refuse_non_regular_metadata(&existing, "edit")?;
     }
-    let parent = path.parent().ok_or_else(|| {
+    let _parent = path.parent().ok_or_else(|| {
         RunnerRefusal::new(
             Code::InvalidConfig,
             "Target file path has no parent directory.",
         )
     })?;
-    let mut nonce = [0u8; 8];
-    getrandom::fill(&mut nonce).map_err(|_| {
-        RunnerRefusal::new(Code::RemoteFailed, "Failed to generate atomic temp nonce.")
-    })?;
-    let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-    let tmp = parent.join(format!(".waylode-edit.{}.{hex}.tmp", std::process::id()));
-
-    let write_res = (|| -> std::io::Result<()> {
-        use std::io::Write as _;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(RunnerRefusal::new(
-            Code::RemoteFailed,
-            format!("Failed to stage 0600 temp file: {err}"),
-        ));
-    }
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(RunnerRefusal::new(
+    crate::fs_entry::write_private_atomic(
+        path,
+        data,
+        crate::fs_entry::PrivateWriteOptions {
+            sync_file: true,
+            sync_parent: false,
+            create_parent: false,
+        },
+    )
+    .map_err(|err| {
+        RunnerRefusal::new(
             Code::RemoteFailed,
             format!("Failed to atomically swap edited file: {err}"),
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 
 fn refuse_non_regular_metadata(meta: &std::fs::Metadata, op: &str) -> Result<(), RunnerRefusal> {
