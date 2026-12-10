@@ -123,9 +123,10 @@ pub fn serve(repo: &str) -> Result<AppFacets, String> {
         // Background), so memory-pressure background shedding and the 48-token
         // background reserve do not starve MCP callers into fallback git scans.
         with_admission(Admission::Reactive, || {
-            serve_with(
+            serve_with_observer(
                 &reading,
-                &live_sessions::observe(),
+                live_sessions::observe_cached,
+                live_sessions::observe_fresh,
                 shared(),
                 APP_TTL,
                 budget,
@@ -443,9 +444,30 @@ fn unscanned(repo: String, reason: &str) -> AppFacets {
     }
 }
 
+#[cfg(test)]
 fn serve_with(
     repo: &str,
     observation: &live_sessions::Observation,
+    memo: &CollisionMemo,
+    ttl: Duration,
+    budget: Duration,
+    refresh_budget: Duration,
+) -> AppFacets {
+    serve_with_observer(
+        repo,
+        |_| (observation.clone(), Duration::ZERO),
+        || observation.clone(),
+        memo,
+        ttl,
+        budget,
+        refresh_budget,
+    )
+}
+
+fn serve_with_observer(
+    repo: &str,
+    initial_obs: impl FnOnce(Duration) -> (live_sessions::Observation, Duration),
+    fresh_obs: impl FnOnce() -> live_sessions::Observation,
     memo: &CollisionMemo,
     ttl: Duration,
     budget: Duration,
@@ -456,6 +478,8 @@ fn serve_with(
     // began within `ttl`, and nothing older. It ends `budget` after the ask.
     let floor = asked.checked_sub(ttl).unwrap_or(asked);
     let clock = ScanDeadline::after(floor, ttl + budget);
+    let (mut observation, mut obs_age) = initial_obs(ttl);
+    let mut obs_began = Instant::now().checked_sub(obs_age).unwrap_or(floor);
     let key = memo_key(repo);
     let (mut listing, mut list_age) = memo.listing(&key, repo);
     let mut listed_at = Instant::now();
@@ -493,18 +517,27 @@ fn serve_with(
         repo,
         &clock,
         MAX_SNAPSHOT_WORKTREES,
-        observation,
+        &observation,
         &read.listed,
         read.deadline_expired,
     );
 
     // A positive served from memory is read again where it was found before it
     // is believed. A party that was already read fresh for this ask needs no
-    // duplicate second read.
-    let parties: Vec<String> = positive_parties(&derived.collisions)
-        .into_iter()
+    // duplicate second read, while a cached live-session observation is always
+    // refreshed before a positive verdict is returned.
+    let positive = positive_parties(&derived.collisions);
+    let parties: Vec<String> = positive
+        .iter()
         .filter(|party| stamps.was_from_memory(party))
+        .cloned()
         .collect();
+    let refresh_obs = !parties.is_empty() || (!positive.is_empty() && obs_age > Duration::ZERO);
+    if refresh_obs {
+        obs_began = Instant::now();
+        observation = fresh_obs();
+        obs_age = Duration::ZERO;
+    }
     if !parties.is_empty() {
         if let Ok(list) = &mut read.listed {
             let reread = Reread::new(Instant::now(), refresh_budget.min(clock.remaining()));
@@ -546,17 +579,28 @@ fn serve_with(
                 repo,
                 &reread.deriving(&clock),
                 MAX_SNAPSHOT_WORKTREES,
-                observation,
+                &observation,
                 &read.listed,
                 read.deadline_expired,
             );
         }
+    } else if refresh_obs {
+        derived = derive_facets(
+            repo,
+            &clock,
+            MAX_SNAPSHOT_WORKTREES,
+            &observation,
+            &read.listed,
+            read.deadline_expired,
+        );
     }
 
     // Taken here, with the facets just derived, from the stamps of the reads
     // they stand on: nothing a concurrent asker does to the cache afterwards
     // can lower it.
-    let age = stamps.oldest(Instant::now(), list_began, &read.listed);
+    let age = stamps
+        .oldest(Instant::now(), list_began.min(obs_began), &read.listed)
+        .max(obs_age);
 
     let mut not_scanned = Vec::new();
     let mut gap = |facet: &str, reason: &str| {

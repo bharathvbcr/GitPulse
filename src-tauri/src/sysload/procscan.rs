@@ -4606,16 +4606,34 @@ mod os {
         Some((link, classified))
     }
 
+    struct SessionScanBuffers {
+        pids: Vec<i32>,
+        args_buf: Vec<u8>,
+    }
+
+    fn session_scan_buffers() -> &'static std::sync::Mutex<SessionScanBuffers> {
+        static BUFS: std::sync::OnceLock<std::sync::Mutex<SessionScanBuffers>> =
+            std::sync::OnceLock::new();
+        BUFS.get_or_init(|| {
+            std::sync::Mutex::new(SessionScanBuffers {
+                pids: Vec::with_capacity(4096),
+                args_buf: vec![0u8; argmax()],
+            })
+        })
+    }
+
     /// Classified agent processes only. `Err` when the pid list itself could
     /// not be read — never an empty list standing in for that failure.
     pub(super) fn read_session_rows() -> Result<super::SessionTable, String> {
-        let mut pids = Vec::new();
-        list_pids(&mut pids)?;
+        let mut guard = session_scan_buffers()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let SessionScanBuffers { pids, args_buf } = &mut *guard;
+        list_pids(pids)?;
         let me = uid();
-        let mut args_buf = vec![0u8; argmax()];
         let mut rows = Vec::new();
         let mut links = std::collections::HashMap::with_capacity(pids.len());
-        for pid in pids {
+        for &pid in pids.iter() {
             if pid <= 0 {
                 continue;
             }
@@ -4637,7 +4655,7 @@ mod os {
             let Some(probe) = super::session_probe(&info.name, || pidpath(pid)) else {
                 continue;
             };
-            let args = procargs(pid, &mut args_buf);
+            let args = procargs(pid, args_buf);
             if let Some(row) =
                 super::session_row(pid, info.ppid, info.start_us, probe, args, || pidpath(pid))
             {
@@ -4647,7 +4665,7 @@ mod os {
         let exclude_pid = i32::try_from(std::process::id()).ok().filter(|&p| p > 0);
         let (cwds, workspace_roots) =
             super::session_cwds_and_roots(&rows, &links, exclude_pid, &cwd, &mut |pid| {
-                hint_argv_of(pid, &mut args_buf)
+                hint_argv_of(pid, args_buf)
             });
         Ok(super::SessionTable {
             rows,

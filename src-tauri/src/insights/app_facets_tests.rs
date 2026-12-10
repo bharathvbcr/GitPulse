@@ -1020,3 +1020,70 @@ fn partial_app_facets_reuse_healthy_facets_and_scan_only_missing() {
     assert!(!expired.changes.ok, "{:?}", expired.changes);
     assert!(expired.deadline_expired);
 }
+
+#[test]
+fn cached_observation_age_is_folded_into_app_facets_and_positives_re_verify() {
+    let clean_farm = farm(2, false);
+    let memo = CollisionMemo::new(MEMO_TTL);
+    // Warm listing & status caches.
+    ask(&clean_farm, &memo);
+
+    // 1. Clean farm with a cached observation reports age_ms >= obs_age and
+    //    does not call fresh_obs.
+    let obs_age = Duration::from_millis(800);
+    let fresh_calls = std::cell::Cell::new(0usize);
+    let clean = serve_with_observer(
+        &clean_farm.repo,
+        |ttl| {
+            assert_eq!(ttl, APP_TTL);
+            (Vec::new(), obs_age)
+        },
+        || {
+            fresh_calls.set(fresh_calls.get() + 1);
+            Vec::new()
+        },
+        &memo,
+        APP_TTL,
+        APP_BUDGET,
+        APP_BUDGET,
+    );
+    assert_eq!(fresh_calls.get(), 0, "clean ask must not re-scan sessions");
+    assert!(
+        clean.age_ms >= obs_age.as_millis() as u64,
+        "age_ms {} understated observation age {}",
+        clean.age_ms,
+        obs_age.as_millis()
+    );
+
+    // 2. Dirty shared checkout (positive party) must call fresh_obs and clear
+    //    the stale shared-worktree positive when the second session has exited.
+    let dirty_farm = farm(2, false);
+    let dirty_memo = CollisionMemo::new(MEMO_TTL);
+    let stale_two = busy_main(&dirty_farm, true);
+    ask_observed(&dirty_farm, &stale_two, &dirty_memo);
+    let mut fresh_one = stale_two.clone();
+    fresh_one[0].live.truncate(1);
+    let fresh_calls = std::cell::Cell::new(0usize);
+    let verified = serve_with_observer(
+        &dirty_farm.repo,
+        |_| (stale_two.clone(), Duration::from_millis(600)),
+        || {
+            fresh_calls.set(fresh_calls.get() + 1);
+            fresh_one.clone()
+        },
+        &dirty_memo,
+        APP_TTL,
+        APP_BUDGET,
+        APP_BUDGET,
+    );
+    assert_eq!(
+        fresh_calls.get(),
+        1,
+        "positive shared worktree must trigger observe_fresh()"
+    );
+    let risk = verified.collisions.as_ref().expect("collisions scanned");
+    assert_eq!(
+        risk.shared_worktree_files, 0,
+        "stale shared worktree positive should clear after fresh re-verification: {risk:?}"
+    );
+}
