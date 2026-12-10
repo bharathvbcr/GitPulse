@@ -33,6 +33,7 @@
     hopsLabel,
   } from "../codeintel/suspectsQuery";
   import AuthorAvatar from "../authors/AuthorAvatar.svelte";
+  import SplitHandle from "./SplitHandle.svelte";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
@@ -396,30 +397,30 @@
   {@const sig = signatureLabel(details?.signature_check, details != null && details.signature_check === undefined)}
   <div
     bind:this={host}
-    class="shrink-0 bg-background flex flex-col font-sans select-none overflow-hidden"
+    class="shrink-0 bg-background flex flex-col font-sans select-none overflow-visible"
     style="height: {paneHeight}px;"
     data-commit-pane
   >
-    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <!-- Justified: the WAI-ARIA window-splitter pattern, as TerminalDock's
-         separator — a focusable `separator` carrying aria-valuenow/min/max,
-         which the spec defines as interactive because it is focusable. -->
-    <div
-      role="separator"
-      aria-orientation="horizontal"
-      aria-label="Resize the commit details pane"
-      aria-valuenow={paneHeight}
-      aria-valuemin={COMMIT_PANE_BOUNDS.min}
-      aria-valuemax={paneCeiling}
+    <SplitHandle
+      orientation="horizontal"
+      label="Resize the commit details pane"
+      valuenow={paneHeight}
+      valuemin={COMMIT_PANE_BOUNDS.min}
+      valuemax={paneCeiling}
       title="Drag to resize · ↑/↓ to nudge"
-      tabindex="0"
+      {dragging}
+      stepStartLabel="Make commit details pane taller"
+      stepEndLabel="Make commit details pane shorter"
+      canStepStart={paneHeight < paneCeiling}
+      canStepEnd={paneHeight > COMMIT_PANE_BOUNDS.min}
+      onStepStart={() =>
+        interfaceStore.setCommitPaneHeight(Math.min(paneCeiling, paneHeight + COMMIT_PANE_RESIZE_STEP))}
+      onStepEnd={() =>
+        interfaceStore.setCommitPaneHeight(Math.max(COMMIT_PANE_BOUNDS.min, paneHeight - COMMIT_PANE_RESIZE_STEP))}
       onpointerdown={startResize}
       onkeydown={handleResizeKey}
-      class="h-1.5 shrink-0 cursor-row-resize hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-hidden transition-colors {dragging
-        ? 'bg-accent/50'
-        : ''}"
-    ></div>
+      class="h-1.5 shrink-0 hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-hidden transition-colors"
+    />
     <div class="gp-header justify-between">
       <div class="flex items-center gap-3 min-w-0">
         <GitCommit size={16} class="text-accent shrink-0" />

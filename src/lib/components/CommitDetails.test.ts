@@ -41,9 +41,9 @@ describe("CommitDetails", () => {
 
   it("has a resizable top edge: an accessible separator, no fixed h-64", () => {
     expect(source).not.toContain("h-64");
-    expect(source).toContain('aria-label="Resize the commit details pane"');
-    expect(source).toContain('role="separator"');
-    expect(source).toContain("aria-valuemax={paneCeiling}");
+    expect(source).toContain("<SplitHandle");
+    expect(source).toContain('label="Resize the commit details pane"');
+    expect(source).toContain("valuemax={paneCeiling}");
     expect(source).toContain('title="Drag to resize · ↑/↓ to nudge"');
     expect(source).toContain("startPaneDrag(event, paneHeight, COMMIT_PANE_BOUNDS, {");
     expect(source).toContain("nudgedPaneHeight(event.key, paneHeight, COMMIT_PANE_RESIZE_STEP)");

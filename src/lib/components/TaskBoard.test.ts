@@ -87,4 +87,13 @@ describe("TaskBoard source contracts", () => {
     expect(source).toContain('data-testid="task-repo-sort-trigger"');
     expect(source).toContain('data-testid="task-repo-sort-menu"');
   });
+
+  it("renders inline Move up and Move down stepper buttons on Kanban cards wired to nudgeCard", () => {
+    expect(source).toContain('data-testid="task-card-move-up"');
+    expect(source).toContain('data-testid="task-card-move-down"');
+    expect(source).toContain("void nudgeCard(card, -1)");
+    expect(source).toContain("void nudgeCard(card, 1)");
+    expect(source).toContain('case "moveUp":');
+    expect(source).toContain('case "moveDown":');
+  });
 });

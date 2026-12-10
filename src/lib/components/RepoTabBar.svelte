@@ -17,6 +17,7 @@
   import { focusAdjacentToMenuOpener } from "../ui/focusTrap";
   import {
     ChevronDown,
+    ChevronLeft,
     ChevronRight,
     Download,
     Pin,
@@ -1439,6 +1440,40 @@
   {/if}
 {/snippet}
 
+{#snippet tabSteppers(tabId: string, label: string)}
+  <span
+    class="inline-flex items-center gap-0.5 shrink-0"
+    role="group"
+    aria-label={`Reorder ${label}`}
+  >
+    {#each [[-1, "left"], [1, "right"]] as const as [delta, dir]}
+      {@const allowed = repoStore.canMoveTab(tabId, delta)}
+      <button
+        type="button"
+        tabindex="-1"
+        draggable="false"
+        data-testid={`repo-tab-move-${dir}`}
+        aria-label={`Move ${label} ${dir}`}
+        title={`Move ${label} ${dir}`}
+        disabled={!allowed}
+        onpointerdown={(e) => e.stopPropagation()}
+        ondragstart={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+        onclick={(e) => {
+          e.stopPropagation();
+          moveFocusedTabBy(tabId, delta);
+        }}
+        class="gp-icon-btn shrink-0 disabled:opacity-35 disabled:cursor-not-allowed"
+        data-size="sm"
+      >
+        {#if delta < 0}<ChevronLeft size={12} aria-hidden="true" />{:else}<ChevronRight size={12} aria-hidden="true" />{/if}
+      </button>
+    {/each}
+  </span>
+{/snippet}
+
 {#snippet repoTab(item: TabItem)}
   {@const tab = item.tab}
   {@const index = item.index}
@@ -1580,6 +1615,9 @@
         onclick={() => void repoStore.previewUncommitted(tab.path)}>
         <span class="w-1.5 h-1.5 rounded-full bg-warn shadow-[0_0_6px_rgb(251_191_36/0.8)]"></span>
       </button>
+    {/if}
+    {#if tab.isActive}
+      {@render tabSteppers(tab.id, tab.label)}
     {/if}
     <button
       type="button"
@@ -1727,6 +1765,9 @@
           onclick={() => void repoStore.previewUncommitted(current.path)}>
           <span class="w-1.5 h-1.5 rounded-full bg-warn shadow-[0_0_6px_rgb(251_191_36/0.8)]"></span>
         </button>
+      {/if}
+      {#if info.hasActiveTab}
+        {@render tabSteppers(current.id, info.label)}
       {/if}
       <button
         type="button"
@@ -2191,8 +2232,32 @@
         }}
       />
       <span class="gp-menu-sep" aria-hidden="true"></span>
-      <!-- One step left or right is Ctrl+Shift+←/→, the palette, or a drag;
-           only the jumps to either end live here. -->
+      <button
+        role="menuitem"
+        class="gp-menu-item {canMoveLeft ? '' : 'opacity-40 pointer-events-none'}"
+        aria-disabled={!canMoveLeft}
+        onclick={() => {
+          if (!canMoveLeft) return;
+          moveFocusedTabBy(tab.id, -1);
+          closeMenu();
+        }}
+      >
+        <ChevronLeft size={12} class="shrink-0 text-textMuted" />
+        <span>Move left</span>
+      </button>
+      <button
+        role="menuitem"
+        class="gp-menu-item {canMoveRight ? '' : 'opacity-40 pointer-events-none'}"
+        aria-disabled={!canMoveRight}
+        onclick={() => {
+          if (!canMoveRight) return;
+          moveFocusedTabBy(tab.id, 1);
+          closeMenu();
+        }}
+      >
+        <ChevronRight size={12} class="shrink-0 text-textMuted" />
+        <span>Move right</span>
+      </button>
       <button
         role="menuitem"
         class="gp-menu-item {canMoveLeft ? '' : 'opacity-40 pointer-events-none'}"

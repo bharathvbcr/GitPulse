@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { get } from "svelte/store";
+  import SplitHandle from "../SplitHandle.svelte";
   import {
     Eye,
     Code,
@@ -1575,45 +1576,45 @@
         </div>
 
         {#if effectiveSplitDirection === "horizontal"}
-          <!-- Justified: WAI-ARIA 1.2 Window Splitter pattern requires a focusable separator with arrow-key resizing. -->
-          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-          <div
-            role="separator"
-            tabindex="0"
-            aria-orientation="vertical"
-            aria-label="Resize SVG code and preview panes (double-click to reset)"
-            aria-valuenow={Math.round(splitRatio)}
-            aria-valuemin={25}
-            aria-valuemax={75}
-            data-testid="svg-split-sash"
-            class="w-1.5 shrink-0 flex items-center justify-center cursor-col-resize select-none group"
+          <SplitHandle
+            orientation="vertical"
+            label="Resize SVG code and preview panes (double-click to reset)"
+            valuenow={Math.round(splitRatio)}
+            valuemin={25}
+            valuemax={75}
+            testId="svg-split-sash"
+            showLine
+            stepStartLabel="Narrow SVG code pane"
+            stepEndLabel="Widen SVG code pane"
+            canStepStart={splitRatio > 25}
+            canStepEnd={splitRatio < 75}
+            onStepStart={() => (splitRatio = Math.max(25, splitRatio - 5))}
+            onStepEnd={() => (splitRatio = Math.min(75, splitRatio + 5))}
+            class="w-1.5 shrink-0 flex items-center justify-center"
             onpointerdown={(e) => startSplitDrag(e, "horizontal")}
             ondblclick={() => (splitRatio = 50)}
             onkeydown={(e) => handleSplitSashKeydown(e, "horizontal")}
-          >
-            <span class="pointer-events-none w-px h-full transition-colors bg-border group-hover:bg-accent/70 group-hover:w-0.5 group-focus-visible:bg-accent"></span>
-          </div>
+          />
         {:else}
-          <!-- Justified: WAI-ARIA 1.2 Window Splitter pattern requires a focusable separator with arrow-key resizing. -->
-          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-          <div
-            role="separator"
-            tabindex="0"
-            aria-orientation="horizontal"
-            aria-label="Resize SVG code and preview panes vertically (double-click to reset)"
-            aria-valuenow={Math.round(splitVerticalRatio)}
-            aria-valuemin={25}
-            aria-valuemax={75}
-            data-testid="svg-split-sash"
-            class="h-1.5 shrink-0 flex items-center justify-center cursor-row-resize select-none group"
+          <SplitHandle
+            orientation="horizontal"
+            label="Resize SVG code and preview panes vertically (double-click to reset)"
+            valuenow={Math.round(splitVerticalRatio)}
+            valuemin={25}
+            valuemax={75}
+            testId="svg-split-sash"
+            showLine
+            stepStartLabel="Shrink SVG code pane height"
+            stepEndLabel="Grow SVG code pane height"
+            canStepStart={splitVerticalRatio > 25}
+            canStepEnd={splitVerticalRatio < 75}
+            onStepStart={() => (splitVerticalRatio = Math.max(25, splitVerticalRatio - 5))}
+            onStepEnd={() => (splitVerticalRatio = Math.min(75, splitVerticalRatio + 5))}
+            class="h-1.5 shrink-0 flex items-center justify-center"
             onpointerdown={(e) => startSplitDrag(e, "vertical")}
             ondblclick={() => (splitVerticalRatio = 50)}
             onkeydown={(e) => handleSplitSashKeydown(e, "vertical")}
-          >
-            <span class="pointer-events-none h-px w-full transition-colors bg-border group-hover:bg-accent/70 group-hover:h-0.5 group-focus-visible:bg-accent"></span>
-          </div>
+          />
         {/if}
 
         <div

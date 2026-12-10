@@ -59,6 +59,7 @@
   import { listFolderFiles } from "../files/repoListing";
   import { worktreeSetupNotices } from "../branches/types";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
+  import SplitHandle from "./SplitHandle.svelte";
   import {
     TERMINAL_DOCK_BOUNDS,
     TERMINAL_DOCK_MAX_HEIGHT,
@@ -547,33 +548,35 @@
   >
   <div
     bind:this={sheet}
-    class="gp-dock-motion flex flex-col flex-1 min-h-0 overflow-hidden rounded-t-lg bg-surfaceHover {overlay ? 'shadow-float' : ''}"
+    class="gp-dock-motion flex flex-col flex-1 min-h-0 overflow-visible rounded-t-lg bg-surfaceHover {overlay ? 'shadow-float' : ''}"
     style:--gp-dock-from={slideFrom === null ? undefined : `${slideFrom}px`}
     data-dock-sheet
     data-phase={phase}
   >
-    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <!-- Justified: the WAI-ARIA window-splitter pattern, the same one the
-         sidebar's resize handle uses — a focusable `separator` carrying
-         aria-valuenow/min/max, which the spec defines as interactive
-         precisely because it is focusable. The rule treats every `separator`
-         as non-interactive. -->
-    <div
-      role="separator"
-      aria-orientation="horizontal"
-      aria-label="Resize the dock"
-      aria-valuenow={height}
-      aria-valuemin={TERMINAL_DOCK_MIN_HEIGHT}
-      aria-valuemax={heightCeiling}
+    <SplitHandle
+      orientation="horizontal"
+      label="Resize the dock"
+      valuenow={height}
+      valuemin={TERMINAL_DOCK_MIN_HEIGHT}
+      valuemax={heightCeiling}
       title="Drag to resize · ↑/↓ to nudge"
-      tabindex="0"
+      {dragging}
+      stepStartLabel="Make terminal dock taller"
+      stepEndLabel="Make terminal dock shorter"
+      canStepStart={height < heightCeiling}
+      canStepEnd={height > TERMINAL_DOCK_MIN_HEIGHT}
+      onStepStart={() => {
+        if (expanded) expanded = false;
+        interfaceStore.setTerminalDockHeight(Math.min(heightCeiling, height + TERMINAL_DOCK_RESIZE_STEP));
+      }}
+      onStepEnd={() => {
+        if (expanded) expanded = false;
+        interfaceStore.setTerminalDockHeight(Math.max(TERMINAL_DOCK_MIN_HEIGHT, height - TERMINAL_DOCK_RESIZE_STEP));
+      }}
       onpointerdown={startDrag}
       onkeydown={handleSeparatorKey}
-      class="h-1.5 shrink-0 cursor-row-resize hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-hidden transition-colors {dragging
-        ? 'bg-accent/50'
-        : ''}"
-    ></div>
+      class="h-1.5 shrink-0 hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-hidden transition-colors"
+    />
 
     {#if hostedTabs.length === 0}
     <div class="h-7 shrink-0 px-2.5 flex items-center gap-2 select-none">
