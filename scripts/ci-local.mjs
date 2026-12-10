@@ -131,8 +131,8 @@ export const GATES = [
     name: "Vendored schema vs installed devmap",
     program: "bun",
     args: ["run", "check:vendor-schema"],
-    covers: ["bun run check:vendor-schema", "bun run check:vendor-schema -- --allow-missing-cli"],
-    why: "ci.yml, coverage.yml, test-parallel.yml, and release.yml run strict check:vendor-schema after building pinned devmap (release.yml also checks --allow-missing-cli before installing devmap)",
+    covers: ["bun run check:vendor-schema"],
+    why: "ci.yml, coverage.yml, and test-parallel.yml run strict check:vendor-schema after building pinned devmap",
   },
   {
     id: "workflow-lint",
@@ -290,11 +290,10 @@ export const GATES = [
     covers: [
       `cargo nextest run --manifest-path ${CARGO_MANIFEST} --locked --profile ci --no-fail-fast --partition hash:\${{ matrix.shard }}/3`,
       `cargo nextest run --manifest-path ${CARGO_MANIFEST} --locked --profile ci --no-fail-fast --partition hash:\${{ matrix.shard }}/4`,
-      `cargo test --manifest-path ${CARGO_MANIFEST} --locked --no-fail-fast -- --nocapture --test-threads=1`,
     ],
     produces: ["lcov.info"],
     scratch: [{ kind: "cargo-llvm-cov", manifest: CARGO_MANIFEST }],
-    why: "ci.yml runs the suite across all three OSes as serial nextest shards (3 on Linux/macOS, 4 on Windows), while release.yml preflight, coverage.yml, and test-parallel.yml run in-process cargo test / cargo llvm-cov; here every test is its own process, four at a time. Instrumented on an 18-core Mac (2026-11-04, runs interleaved nextest, cargo test, nextest): 908 s and 813 s against 4,300 s, line coverage 90.5% both ways. What this cannot see, in-process CI suites still do: a test that fails only beside another in the same process, and the doctests",
+    why: "ci.yml runs the suite across all three OSes as serial nextest shards (3 on Linux/macOS, 4 on Windows), while coverage.yml and test-parallel.yml run in-process cargo test / cargo llvm-cov; here every test is its own process, four at a time. Instrumented on an 18-core Mac (2026-11-04, runs interleaved nextest, cargo test, nextest): 908 s and 813 s against 4,300 s, line coverage 90.5% both ways. What this cannot see, in-process CI suites still do: a test that fails only beside another in the same process, and the doctests",
   },
   {
     id: "worktree-fmt",
