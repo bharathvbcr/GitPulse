@@ -62,6 +62,52 @@ pub struct ResolvedRepo {
     pub common_dir: Option<String>,
 }
 
+/// Per-entry failure payload returned by [`resolve_repo_batch_entry`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchResolveError {
+    pub kind: crate::ipc_error::IpcErrorKind,
+    pub message: String,
+    /// True when the path does not exist on disk (deleted or moved checkout).
+    pub missing: bool,
+}
+
+/// One item in the response of `cmd_resolve_repos_batch`, preserving input order.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BatchResolveEntry {
+    pub input_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<ResolvedRepo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<BatchResolveError>,
+}
+
+/// Validates and resolves one repository path for batched reconciliation,
+/// preferring filesystem `.git` inspection over `git rev-parse` via
+/// [`resolve_repo_git_safe`].
+pub fn resolve_repo_batch_entry(input_path: String) -> BatchResolveEntry {
+    match resolve_repo_git_safe(&input_path) {
+        Ok(resolved) => BatchResolveEntry {
+            input_path,
+            resolved: Some(resolved),
+            error: None,
+        },
+        Err(err) => {
+            let kind = err.kind();
+            let missing = kind != crate::ipc_error::IpcErrorKind::RepositoryTrustRequired
+                && !Path::new(&input_path).exists();
+            BatchResolveEntry {
+                input_path,
+                resolved: None,
+                error: Some(BatchResolveError {
+                    kind,
+                    message: err.into_message(),
+                    missing,
+                }),
+            }
+        }
+    }
+}
+
 /// Admits a Git work tree or bare repository a person trusted. The default for
 /// everything that is not plainly Git or a read: a script, an install, an agent,
 /// a copy of the repository's caches.
@@ -4924,5 +4970,121 @@ mod tests {
         assert!(!take_post_action_credit(&missing, Instant::now()));
         assert!(note_tab_activated("relative/path").is_err());
         assert!(note_tab_activated("").is_err());
+    }
+
+    #[test]
+    fn resolve_repo_batch_entry_resolves_without_spawning_rev_parse() {
+        let root = tempfile::tempdir().expect("tempdir");
+
+        // Standard repository
+        let standard = root.path().join("standard");
+        std::fs::create_dir_all(&standard).expect("create standard");
+        assert!(Command::new("git")
+            .args(["init", "-b", "main", "--quiet"])
+            .current_dir(&standard)
+            .status_locked()
+            .expect("git init")
+            .success());
+        assert!(Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&standard)
+            .status_locked()
+            .expect("config email")
+            .success());
+        assert!(Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&standard)
+            .status_locked()
+            .expect("config name")
+            .success());
+        assert!(Command::new("git")
+            .args(["commit", "--allow-empty", "-m", "init", "--quiet"])
+            .current_dir(&standard)
+            .status_locked()
+            .expect("initial commit")
+            .success());
+
+        // Linked worktree
+        let worktree = root.path().join("wt-feature");
+        assert!(Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "feature",
+                worktree.to_str().unwrap()
+            ])
+            .current_dir(&standard)
+            .status_locked()
+            .expect("worktree add")
+            .success());
+
+        // Bare repository
+        let bare = root.path().join("bare.git");
+        std::fs::create_dir_all(&bare).expect("create bare");
+        assert!(Command::new("git")
+            .args(["init", "--bare", "--quiet"])
+            .current_dir(&bare)
+            .status_locked()
+            .expect("git init --bare")
+            .success());
+
+        // Missing checkout
+        let missing = root.path().join("deleted-checkout");
+
+        // Untrusted repository
+        let untrusted = root.path().join("untrusted");
+        std::fs::create_dir_all(&untrusted).expect("create untrusted");
+        assert!(Command::new("git")
+            .args(["init", "-b", "main", "--quiet"])
+            .current_dir(&untrusted)
+            .status_locked()
+            .expect("git init untrusted")
+            .success());
+        crate::test_support::name_a_program(&untrusted);
+
+        let before_spawns = rev_parse_launches_from(RESOLVE_REPO_SOURCE);
+
+        let std_entry = resolve_repo_batch_entry(standard.to_string_lossy().into_owned());
+        let wt_entry = resolve_repo_batch_entry(worktree.to_string_lossy().into_owned());
+        let bare_entry = resolve_repo_batch_entry(bare.to_string_lossy().into_owned());
+        let missing_entry = resolve_repo_batch_entry(missing.to_string_lossy().into_owned());
+        let untrusted_entry = resolve_repo_batch_entry(untrusted.to_string_lossy().into_owned());
+
+        let after_spawns = rev_parse_launches_from(RESOLVE_REPO_SOURCE);
+        assert_eq!(
+            after_spawns, before_spawns,
+            "standard, worktree, and bare resolution must not spawn git rev-parse"
+        );
+
+        let std_res = std_entry.resolved.expect("standard resolved");
+        assert!(!std_res.is_bare);
+        assert_eq!(std_res.name, "standard");
+        assert!(std_res.common_dir.is_some());
+
+        let wt_res = wt_entry.resolved.expect("worktree resolved");
+        assert!(!wt_res.is_bare);
+        assert_eq!(wt_res.name, "wt-feature");
+        assert_eq!(wt_res.common_dir, std_res.common_dir);
+
+        let bare_res = bare_entry.resolved.expect("bare resolved");
+        assert!(bare_res.is_bare);
+        assert_eq!(bare_res.name, "bare.git");
+
+        assert!(missing_entry.resolved.is_none());
+        let missing_err = missing_entry.error.expect("missing error");
+        assert!(missing_err.missing);
+        assert_eq!(
+            missing_err.kind,
+            crate::ipc_error::IpcErrorKind::Unclassified
+        );
+
+        assert!(untrusted_entry.resolved.is_none());
+        let trust_err = untrusted_entry.error.expect("trust error");
+        assert!(!trust_err.missing);
+        assert_eq!(
+            trust_err.kind,
+            crate::ipc_error::IpcErrorKind::RepositoryTrustRequired
+        );
     }
 }

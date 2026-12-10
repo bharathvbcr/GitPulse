@@ -72,11 +72,11 @@ describe("runBootSequence", () => {
       "subscribe-native-shell",
       "track",
       "take-pending-open",
+      "listen-repo-changed",
+      "track",
       "restore-workspace",
       "open-repo:/repos/external",
       "sync-recent-menu:[/repos/alpha|/repos/beta]",
-      "listen-repo-changed",
-      "track",
     ]);
     expect(h.errors).toEqual([]);
     expect(h.tracked).toHaveLength(2);
