@@ -79,6 +79,69 @@ export function ipcErrorKind(error: unknown): IpcErrorKind {
   return readIpcError(error)?.kind ?? "unclassified";
 }
 
+/**
+ * Reviewed secret-scan override token produced by a `secret_scan_blocked`
+ * refusal and sent back on explicit human confirmation ("Commit anyway",
+ * "Push anyway", "Publish anyway"). Mirrors `OverrideApproval` in
+ * `src-tauri/src/leak_scan/staged.rs`.
+ */
+export interface SecretOverrideApproval {
+  gate: string;
+  object_digest: string;
+  target_ref?: string | null;
+  commit_oids?: string[];
+  hit_fingerprints: string[];
+  skip_fingerprints: string[];
+  hits_total: number;
+  skipped_total: number;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+/**
+ * Extracts a validated `SecretOverrideApproval` from a `secret_scan_blocked`
+ * error detail, or returns `null` when the error is not a secret-scan refusal
+ * or carries no override approval token (for example, a scan-execution failure).
+ */
+export function readSecretOverrideApproval(error: unknown): SecretOverrideApproval | null {
+  const ipc = readIpcError(error);
+  if (!ipc || ipc.kind !== "secret_scan_blocked") return null;
+  if (!ipc.detail || typeof ipc.detail !== "object") return null;
+  const raw = (ipc.detail as Record<string, unknown>).override_approval;
+  if (!raw || typeof raw !== "object") return null;
+  const candidate = raw as Record<string, unknown>;
+  if (typeof candidate.gate !== "string" || candidate.gate.length === 0) return null;
+  if (typeof candidate.object_digest !== "string" || candidate.object_digest.length === 0) return null;
+  if (!isStringArray(candidate.hit_fingerprints) || !isStringArray(candidate.skip_fingerprints)) {
+    return null;
+  }
+  if (typeof candidate.hits_total !== "number" || typeof candidate.skipped_total !== "number") {
+    return null;
+  }
+  if (
+    candidate.target_ref !== undefined &&
+    candidate.target_ref !== null &&
+    typeof candidate.target_ref !== "string"
+  ) {
+    return null;
+  }
+  if (candidate.commit_oids !== undefined && !isStringArray(candidate.commit_oids)) {
+    return null;
+  }
+  return {
+    gate: candidate.gate,
+    object_digest: candidate.object_digest,
+    ...(candidate.target_ref !== undefined ? { target_ref: candidate.target_ref } : {}),
+    ...(candidate.commit_oids !== undefined ? { commit_oids: candidate.commit_oids } : {}),
+    hit_fingerprints: candidate.hit_fingerprints,
+    skip_fingerprints: candidate.skip_fingerprints,
+    hits_total: candidate.hits_total,
+    skipped_total: candidate.skipped_total,
+  };
+}
+
 /** True when the rejection is the backend declining to start git under load. */
 function isDeferred(error: unknown): boolean {
   return ipcErrorKind(error) === "deferred_under_load";

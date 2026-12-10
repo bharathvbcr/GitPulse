@@ -18,7 +18,12 @@
   import { shortcutTextLabel } from "../ui/platformCopy";
   import HookRunNotice from "./HookRunNotice.svelte";
   import IdentityPrompt from "./IdentityPrompt.svelte";
-  import { ipcErrorKind, type IpcErrorKind } from "../ipc/invoke";
+  import {
+    ipcErrorKind,
+    readSecretOverrideApproval,
+    type IpcErrorKind,
+    type SecretOverrideApproval,
+  } from "../ipc/invoke";
   import MarkdownBody from "./MarkdownBody.svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { repoScope } from "../repos/repoScope.svelte";
@@ -73,7 +78,11 @@
   /** Per instance: a sidebar can keep more than one composer mounted, and ids must not collide. */
   const instanceId = $props.id();
   const keysId = `${instanceId}-commit-message-keys`;
-  let commitError = $state<{ message: string; kind: IpcErrorKind } | null>(null);
+  let commitError = $state<{
+    message: string;
+    kind: IpcErrorKind;
+    overrideApproval: SecretOverrideApproval | null;
+  } | null>(null);
   /** Whether the last commit attempt was a commit-all, so "Commit anyway" repeats that one. */
   let lastAttemptQuick = false;
   let isCommitting = $state(false);
@@ -221,7 +230,11 @@
     if (!outcome.ok) {
       // A refused commit keeps its message: the user has to change the action,
       // not retype the description of it.
-      commitError = { message: outcome.error ?? "The commit did not run.", kind: ipcErrorKind(outcome.cause) };
+      commitError = {
+        message: outcome.error ?? "The commit did not run.",
+        kind: ipcErrorKind(outcome.cause),
+        overrideApproval: readSecretOverrideApproval(outcome.cause),
+      };
       return;
     }
     commitDraft.set("");
@@ -230,11 +243,11 @@
   }
 
   /**
-   * `allowSecrets` only from the "Commit anyway" button under a
+   * `overrideApproval` only from the "Commit anyway" button under a
    * `secret_scan_blocked` refusal: the person has read what the scan found
-   * (or could not read) and commits past it.
+   * (or could not read) and commits past those exact reviewed findings.
    */
-  async function handleCommit(forceQuick = false, allowSecrets = false) {
+  async function handleCommit(forceQuick = false, overrideApproval?: SecretOverrideApproval) {
     const message = commitMessage.trim();
     const useQuick = (forceQuick || includeUnstaged) && !isAmending;
     lastAttemptQuick = useQuick;
@@ -247,8 +260,8 @@
     try {
       await finishCommit(
         useQuick
-          ? await repoStore.quickCommit(message, allowSecrets)
-          : await repoStore.commit(message, isAmending, allowSecrets),
+          ? await repoStore.quickCommit(message, overrideApproval)
+          : await repoStore.commit(message, isAmending, overrideApproval),
         epoch,
       );
     } finally {
@@ -486,19 +499,22 @@
   <!-- The refusal's text names shape, path and line only; the toast announces
        it like any commit error. -->
   {#if commitError?.kind === "secret_scan_blocked"}
+    {@const approval = commitError.overrideApproval}
     <div data-secret-scan-blocked class="flex flex-col gap-1.5">
       <div class="text-micro text-danger whitespace-pre-wrap font-mono leading-relaxed">{commitError.message}</div>
       <div class="flex items-center gap-1.5">
-        <button
-          type="button"
-          class="gp-btn"
-          data-size="sm"
-          data-variant="danger"
-          title="Commit without the secret scan's approval. Anything credential-shaped stays in history even after it is removed."
-          onclick={() => { commitError = null; void handleCommit(lastAttemptQuick, true); }}
-        >
-          Commit anyway
-        </button>
+        {#if approval}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-variant="danger"
+            title="Commit without the secret scan's approval. Anything credential-shaped stays in history even after it is removed."
+            onclick={() => { commitError = null; void handleCommit(lastAttemptQuick, approval); }}
+          >
+            Commit anyway
+          </button>
+        {/if}
         <button
           type="button"
           class="gp-btn"

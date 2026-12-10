@@ -2,17 +2,48 @@
 //! through, and that a scan which could not finish never reads as clean.
 
 use super::staged::{
-    scan_staged, Policy, BATCH_BLOB_BYTES, BATCH_BUDGET_BYTES, STREAM_BUDGET_BYTES,
+    scan_staged, OverrideApproval, Policy, BATCH_BLOB_BYTES, BATCH_BUDGET_BYTES,
+    STREAM_BUDGET_BYTES,
 };
 use super::tests::{aws_key_id, github_pat};
 use super::{scans_completed, SkipReason};
 use crate::engine::git_writer::GitWriter;
-use crate::ipc_error::IpcErrorKind;
+use crate::ipc_error::{CommandError, IpcErrorKind};
 use crate::procguard::LockedSpawn;
 use crate::test_support::{git_in, git_repo, write};
 use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
+
+fn approval_from(err: CommandError) -> OverrideApproval {
+    let ipc = crate::ipc_error::run_command(|| Err::<(), _>(err)).expect_err("refused");
+    assert_eq!(ipc.kind, IpcErrorKind::SecretScanBlocked);
+    let detail = ipc.detail.expect("secret scan refusal detail");
+    serde_json::from_value(detail["override_approval"].clone())
+        .expect("override_approval in refusal detail")
+}
+
+fn override_ledger_rows(repo: &Path) -> Vec<(String, String, Option<String>, String)> {
+    let db_path = repo.join(".devcouncil").join("ledger.sqlite");
+    let conn = rusqlite::Connection::open(&db_path).expect("ledger sqlite exists");
+    let mut stmt = conn
+        .prepare(
+            "SELECT actor_kind, outcome, object, COALESCE(detail_json, '') \
+             FROM events WHERE action = 'secret_scan.override' ORDER BY id ASC",
+        )
+        .expect("prepare");
+    stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })
+    .expect("query")
+    .map(|r| r.expect("row"))
+    .collect()
+}
 
 fn repo() -> TempDir {
     let dir = git_repo();
@@ -108,24 +139,37 @@ fn a_staged_token_blocks_the_commit_and_the_refusal_never_carries_it() {
 #[test]
 fn a_person_can_commit_past_the_refusal() {
     let dir = repo_with_commit();
+    let key = aws_key_id();
     write(
         dir.path(),
         "fixture.env",
-        &format!("AWS_ACCESS_KEY_ID={}\n", aws_key_id()),
+        &format!("AWS_ACCESS_KEY_ID={key}\n"),
     );
     git_in(dir.path(), &["add", "fixture.env"]);
-    assert!(GitWriter::commit(&path_of(&dir), "test: fixture", false).is_err());
+    let err = GitWriter::commit(&path_of(&dir), "test: fixture", false).expect_err("blocked");
+    let approval = approval_from(err);
+    assert_eq!(approval.gate, "commit");
+    assert_eq!(approval.object_digest, out(dir.path(), &["write-tree"]));
+    assert_eq!(approval.hits_total, 1);
+    assert_eq!(approval.hit_fingerprints.len(), 1);
     GitWriter::commit_with_policy(
         &path_of(&dir),
         "test: fixture",
         false,
-        Policy::HumanOverride,
+        Policy::HumanOverride(approval.clone()),
     )
     .expect("the override commits");
     assert_eq!(
         out(dir.path(), &["log", "-1", "--format=%s"]),
         "test: fixture"
     );
+    let rows = override_ledger_rows(dir.path());
+    assert_eq!(rows.len(), 1, "one accepted override logged");
+    assert_eq!(rows[0].0, "human");
+    assert_eq!(rows[0].1, "ok");
+    assert_eq!(rows[0].2.as_deref(), Some(approval.object_digest.as_str()));
+    assert!(rows[0].3.contains("fixture.env"), "{}", rows[0].3);
+    assert!(!rows[0].3.contains(&key), "raw secret must not be logged");
 }
 
 #[test]
@@ -142,8 +186,13 @@ fn quick_commit_scans_what_add_all_staged() {
     let err = GitWriter::quick_commit(&path_of(&dir), "chore: everything").expect_err("blocked");
     assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
     assert_eq!(head(&dir), before);
-    GitWriter::quick_commit_with_policy(&path_of(&dir), "chore: everything", Policy::HumanOverride)
-        .expect("override commits");
+    let approval = approval_from(err);
+    GitWriter::quick_commit_with_policy(
+        &path_of(&dir),
+        "chore: everything",
+        Policy::HumanOverride(approval),
+    )
+    .expect("override commits");
 }
 
 #[test]
@@ -297,7 +346,15 @@ fn removing_a_committed_token_is_not_blocked() {
         &format!("token={}\nkeep\n", github_pat()),
     );
     git_in(dir.path(), &["add", "old.cfg"]);
-    GitWriter::commit_with_policy(&path_of(&dir), "old", false, Policy::HumanOverride).unwrap();
+    let err = GitWriter::commit(&path_of(&dir), "old", false).expect_err("blocked");
+    let approval = approval_from(err);
+    GitWriter::commit_with_policy(
+        &path_of(&dir),
+        "old",
+        false,
+        Policy::HumanOverride(approval),
+    )
+    .unwrap();
     write(dir.path(), "old.cfg", "keep\n");
     git_in(dir.path(), &["add", "old.cfg"]);
     GitWriter::commit(&path_of(&dir), "remove the token", false)
@@ -534,4 +591,112 @@ fn a_nested_submodule_diff_in_the_users_configuration_cannot_add_sections() {
     git_in(dir.path(), &["config", "diff.submodule", "diff"]);
     let scan = scan_staged(dir.path(), &[]).expect("scan runs");
     assert!(scan.tally.is_clean(), "{:?}", scan.tally);
+}
+
+#[test]
+fn stale_tree_oid_is_rejected_and_logged_to_ledger() {
+    let dir = repo_with_commit();
+    let key = aws_key_id();
+    write(dir.path(), "a.env", &format!("AWS={key}\n"));
+    git_in(dir.path(), &["add", "a.env"]);
+    let before = head(&dir);
+    let err = GitWriter::commit(&path_of(&dir), "first", false).expect_err("blocked");
+    let stale_approval = approval_from(err);
+
+    // Stage an additional file after the refusal, changing the staged tree OID.
+    write(dir.path(), "extra.txt", "unreviewed\n");
+    git_in(dir.path(), &["add", "extra.txt"]);
+
+    let err2 = GitWriter::commit_with_policy(
+        &path_of(&dir),
+        "first",
+        false,
+        Policy::HumanOverride(stale_approval.clone()),
+    )
+    .expect_err("stale tree OID must be rejected");
+    assert_eq!(err2.kind(), IpcErrorKind::SecretScanBlocked);
+    assert_eq!(head(&dir), before, "nothing was committed");
+    let fresh_approval = approval_from(err2);
+    assert_ne!(fresh_approval.object_digest, stale_approval.object_digest);
+
+    let rows = override_ledger_rows(dir.path());
+    assert_eq!(rows.len(), 1, "one blocked override row logged");
+    assert_eq!(rows[0].0, "human");
+    assert_eq!(rows[0].1, "blocked");
+    assert_eq!(
+        rows[0].2.as_deref(),
+        Some(fresh_approval.object_digest.as_str())
+    );
+    assert!(rows[0].3.contains("object_oid_mismatch"), "{}", rows[0].3);
+    assert!(!rows[0].3.contains(&key), "raw secret must not be logged");
+}
+
+#[test]
+fn quick_commit_override_rejects_files_modified_or_created_after_refusal() {
+    let dir = repo_with_commit();
+    let token = github_pat();
+    let extra_key = aws_key_id();
+    write(dir.path(), "notes.txt", &format!("token={token}\n"));
+    let before = head(&dir);
+    let err = GitWriter::quick_commit(&path_of(&dir), "chore: quick").expect_err("blocked");
+    let stale_approval = approval_from(err);
+
+    // Create a new file on disk after the refusal (TOCTOU race window).
+    write(
+        dir.path(),
+        "leaked_later.env",
+        &format!("AWS={extra_key}\n"),
+    );
+
+    let err2 = GitWriter::quick_commit_with_policy(
+        &path_of(&dir),
+        "chore: quick",
+        Policy::HumanOverride(stale_approval.clone()),
+    )
+    .expect_err("quick_commit override must fail closed when working tree changed");
+    assert_eq!(err2.kind(), IpcErrorKind::SecretScanBlocked);
+    assert_eq!(head(&dir), before, "unscanned bytes must not commit");
+    let fresh_approval = approval_from(err2);
+    assert_ne!(fresh_approval.object_digest, stale_approval.object_digest);
+    assert_eq!(fresh_approval.hits_total, 2);
+
+    // Reviewing the fresh refusal and retrying without further edits succeeds.
+    GitWriter::quick_commit_with_policy(
+        &path_of(&dir),
+        "chore: quick",
+        Policy::HumanOverride(fresh_approval),
+    )
+    .expect("fresh approval commits");
+
+    let rows = override_ledger_rows(dir.path());
+    assert_eq!(rows.len(), 2, "one blocked + one ok override logged");
+    assert_eq!(rows[0].1, "blocked");
+    assert_eq!(rows[1].1, "ok");
+    for row in &rows {
+        assert!(!row.3.contains(&token), "raw token must not be logged");
+        assert!(!row.3.contains(&extra_key), "raw key must not be logged");
+    }
+}
+
+#[test]
+fn tampered_hit_fingerprints_are_rejected() {
+    let dir = repo_with_commit();
+    write(dir.path(), "a.env", &format!("AWS={}\n", aws_key_id()));
+    git_in(dir.path(), &["add", "a.env"]);
+    let err = GitWriter::commit(&path_of(&dir), "tampered", false).expect_err("blocked");
+    let mut tampered = approval_from(err);
+    tampered.hit_fingerprints.clear();
+
+    let err2 = GitWriter::commit_with_policy(
+        &path_of(&dir),
+        "tampered",
+        false,
+        Policy::HumanOverride(tampered),
+    )
+    .expect_err("missing hit fingerprint must be rejected");
+    assert_eq!(err2.kind(), IpcErrorKind::SecretScanBlocked);
+    let rows = override_ledger_rows(dir.path());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, "blocked");
+    assert!(rows[0].3.contains("findings_mismatch"), "{}", rows[0].3);
 }

@@ -169,15 +169,16 @@ pub async fn cmd_pull(
 /// harness's `command.force_push` hard rule catches.
 ///
 /// The commits the push would send are scanned for credentials first
-/// ([`crate::leak_scan::range`]); `allow_secrets` is the person's "Push
-/// anyway" after that scan refused (see `secret_policy`).
+/// ([`crate::leak_scan::range`]); `override_approval` is the reviewed approval
+/// carried by the person's "Push anyway" action after a refusal (see
+/// `secret_policy`).
 #[tauri::command(async)]
 pub async fn cmd_push(
     repo_path: String,
     remote: Option<String>,
     branch: Option<String>,
     force: Option<bool>,
-    allow_secrets: Option<bool>,
+    override_approval: Option<crate::engine::git_writer::OverrideApproval>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let force = force.unwrap_or(false);
@@ -193,7 +194,7 @@ pub async fn cmd_push(
         let output = GitWriter::push_planned_with_policy(
             &repo_path,
             &args,
-            super::staging::secret_policy(allow_secrets),
+            super::staging::secret_policy(override_approval),
         )?;
         Ok(Guarded { policy, output })
     })
