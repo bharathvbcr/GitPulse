@@ -1,6 +1,5 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { fade, fly } from "svelte/transition";
   import {
     AlertTriangle,
     CheckCircle2,
@@ -11,18 +10,14 @@
     GitCommit,
     Loader2,
     RefreshCw,
-    X,
   } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
   import { toastStore } from "../stores/toastStore";
   import { saveExport } from "../desktop/saveFile";
   import { displayName } from "../repos/paths";
   import { formatError } from "../ui/formatError";
-  import { LAYERS } from "../ui/layers";
-  import { trapFocus } from "../ui/focusTrap";
-  import { backdropFade, backdropFadeOut } from "../ui/transitions";
-  import { DURATION_MS, EXIT_MS } from "../motion/tokens";
   import Checkbox from "./Checkbox.svelte";
+  import Dialog from "./Dialog.svelte";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
   import OperationBanner from "./OperationBanner.svelte";
   import {
@@ -290,50 +285,26 @@
     }
   }
 
-  function handleKeydown(event: KeyboardEvent) {
-    if (event.key === "Escape" && isOpen) {
-      event.preventDefault();
-      onClose?.();
-    }
-  }
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
-
+<!-- The shared sheet shell owns the scrim, focus trap, Escape and transitions. -->
 {#if isOpen}
-  <div
-    class="fixed inset-0 flex justify-end"
-    style="z-index: {LAYERS.MODAL};"
-    role="presentation"
+  <Dialog
+    open={true}
+    size="sheet"
+    onclose={() => onClose?.()}
+    testid="patch-drawer"
+    cardClass="max-w-5xl! bg-surface text-textPrimary"
+    bodyClass="flex flex-1 flex-col min-h-0 p-0!"
   >
-    <!-- Backdrop -->
-    <button
-      type="button"
-      aria-label="Close patch drawer"
-      class="fixed inset-0 bg-black/45 cursor-default"
-      in:fade={backdropFade}
-      out:fade={backdropFadeOut}
-      onclick={() => onClose?.()}
-    ></button>
-
-    <!-- Slide-over Drawer -->
-    <div
-      use:trapFocus
-      role="dialog"
-      aria-modal="true"
-      aria-label="Patch drawer"
-      in:fly={{ x: 40, duration: DURATION_MS.fast }}
-      out:fly={{ x: 40, duration: EXIT_MS.fast }}
-      class="relative flex h-full w-full max-w-5xl flex-col bg-surface text-textPrimary shadow-float"
-    >
-      <!-- Header -->
-      <header class="flex items-center justify-between gap-3 bg-surface px-4 py-3 shrink-0">
-        <div class="flex items-center gap-3 min-w-0">
-          <div class="flex items-center gap-2 min-w-0">
-            <FileCode2 size={16} class="shrink-0 text-accent" />
-            <h2 class="text-sm font-semibold text-textPrimary truncate">Patches</h2>
-            <span class="gp-chip text-micro font-mono truncate">{repoLabel}</span>
-          </div>
+    {#snippet title()}
+      <span class="flex items-center gap-2 min-w-0">
+        <FileCode2 size={16} class="shrink-0 text-accent" />
+        <span class="text-sm font-semibold text-textPrimary truncate">Patches</span>
+        <span class="gp-chip text-micro font-mono truncate">{repoLabel}</span>
+      </span>
+    {/snippet}
+    {#snippet headerActions()}
           <div class="flex items-center rounded-md border border-border/65 bg-background p-0.5" role="tablist" aria-label="Patch workflow mode">
             <button
               type="button"
@@ -357,17 +328,7 @@
               {/if}
             </button>
           </div>
-        </div>
-        <button
-          type="button"
-          class="gp-btn"
-          data-size="sm"
-          aria-label="Close patch drawer"
-          onclick={() => onClose?.()}
-        >
-          <X size={14} />
-        </button>
-      </header>
+    {/snippet}
 
       {#if !repoPath}
         <div class="flex flex-1 items-center justify-center p-6 text-meta text-textMuted">
@@ -831,6 +792,5 @@
           </footer>
         </div>
       {/if}
-    </div>
-  </div>
+  </Dialog>
 {/if}

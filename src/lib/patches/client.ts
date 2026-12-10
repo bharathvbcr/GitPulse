@@ -1,5 +1,5 @@
 import { invoke } from "../ipc/invoke";
-import type { Guarded } from "../ipc/guarded";
+import type { Guarded } from "../stores/harnessStore";
 import type {
   PatchApplyMode,
   PatchApplyResult,

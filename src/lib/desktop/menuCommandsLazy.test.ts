@@ -16,7 +16,7 @@ import { createLazyMenuCommands, LAZY_MENU_COMMAND_NAMES, type LazyMenuCommands 
 type ArgTaking = {
   [K in keyof LazyMenuCommands as Parameters<LazyMenuCommands[K]> extends [] ? never : K]: Parameters<LazyMenuCommands[K]>;
 };
-const ARGUMENTS: ArgTaking = { activateRepo: ["/repo/x"] };
+const ARGUMENTS: ArgTaking = { activateRepo: ["/repo/x"], openPatchDrawer: ["apply"] };
 const argsOf = (name: string): string[] => (ARGUMENTS as Record<string, string[] | undefined>)[name] ?? [];
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
