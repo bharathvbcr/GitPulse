@@ -74,6 +74,33 @@ export const PLATFORM_INSTALLERS = Object.freeze({
 });
 
 /**
+ * The four headless CLI/daemon binaries shipped in each Linux headless `.tar.gz`
+ * bundle (`cargo build --release --locked --no-default-features`). The desktop
+ * GUI binary (`waylode`) is intentionally excluded so cloud/headless Linux hosts
+ * do not need WebKitGTK or desktop libraries.
+ *
+ * @type {readonly string[]}
+ */
+export const HEADLESS_BINARIES = Object.freeze([
+  "waylode-hook",
+  "waylode-mcp",
+  "wayloded",
+  "waylode-ptyd",
+]);
+
+/**
+ * Headless Linux `.tar.gz` bundles produced by the Linux legs of the release
+ * matrix alongside the desktop installers. Keyed by the same runner label as
+ * {@link PLATFORM_INSTALLERS}.
+ *
+ * @type {Readonly<Record<string, (version: string) => string[]>>}
+ */
+export const PLATFORM_HEADLESS_BUNDLES = Object.freeze({
+  "ubuntu-22.04": (version) => [`Waylode_${version}_linux_x86_64_headless.tar.gz`],
+  "ubuntu-22.04-arm": (version) => [`Waylode_${version}_linux_aarch64_headless.tar.gz`],
+});
+
+/**
  * Extra `tauri build` arguments for one release runner at `version`: on a
  * Linux leg building a beta, `--bundles deb,appimage`, so the bundler skips
  * the rpm it cannot build (see {@link rpmFor}); otherwise none, and
@@ -96,6 +123,27 @@ export function bundleArgs(platform, version) {
  */
 export function expectedInstallerNames(version) {
   return Object.values(PLATFORM_INSTALLERS).flatMap((names) => names(version)).sort();
+}
+
+/**
+ * Headless Linux `.tar.gz` bundle names expected for `version`.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedHeadlessBundleNames(version) {
+  return Object.values(PLATFORM_HEADLESS_BUNDLES).flatMap((names) => names(version)).sort();
+}
+
+/**
+ * Every build-produced release asset staged by the release matrix (all desktop
+ * installers plus the headless Linux bundles).
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedStagedNames(version) {
+  return [...expectedInstallerNames(version), ...expectedHeadlessBundleNames(version)].sort();
 }
 
 /**
@@ -141,13 +189,14 @@ export function supplementNames(version) {
 }
 
 /**
- * The complete published set: every installer plus every supplement.
+ * The complete published set: every staged release asset (desktop installers
+ * and headless Linux bundles) plus every supplement.
  *
  * @param {string} version
  * @returns {string[]}
  */
 export function expectedAssetNames(version) {
-  return [...expectedInstallerNames(version), ...Object.values(supplementNames(version))].sort();
+  return [...expectedStagedNames(version), ...Object.values(supplementNames(version))].sort();
 }
 
 /** @param {unknown} error */
@@ -1312,10 +1361,59 @@ export function inspectAppBundle({
   }
 }
 
+/**
+ * Inspects a headless Linux `.tar.gz` bundle built by a Linux release leg:
+ * requires exactly the four {@link HEADLESS_BINARIES} at archive root as
+ * regular executable ELF binaries matching the runner's architecture (`x64`
+ * for `ubuntu-22.04`, `arm64` for `ubuntu-22.04-arm`), rejects the desktop
+ * `waylode` binary and any unexpected entries, unsafe paths, or source maps.
+ *
+ * @param {{ archivePath: string, platform: string, maxUnpackedBytes?: number }} input
+ * @returns {{ ok: boolean, invalid: boolean, violations: string[] }}
+ */
+export function inspectHeadlessBundle({ archivePath, platform, maxUnpackedBytes = MAX_UNPACKED_BYTES }) {
+  if (!Object.hasOwn(PLATFORM_HEADLESS_BUNDLES, platform)) {
+    throw new Error(`unknown headless Linux platform ${JSON.stringify(platform)}`);
+  }
+  if (typeof archivePath !== "string" || archivePath.trim() === "") {
+    throw new Error("archivePath must be a non-empty string");
+  }
+  /** @type {"x64" | "arm64"} */
+  const arch = platform.endsWith("-arm") ? "arm64" : "x64";
+  try {
+    const size = statSync(archivePath).size;
+    if (size === 0 || size > MAX_BUNDLE_BYTES) {
+      throw new UnreadableBundle(`bundle size ${size} is outside 1..${MAX_BUNDLE_BYTES}`);
+    }
+    const archive = readFileSync(archivePath);
+    const entries = readTar(gunzipSync(archive, { maxOutputLength: maxUnpackedBytes }));
+    /** @type {string[]} */
+    const violations = [
+      ...unsafeTarPaths(entries),
+      ...judgeTarParents(entries, [...HEADLESS_BINARIES]),
+      ...judgeTarSourceMaps(entries),
+    ];
+    const allowed = new Set(HEADLESS_BINARIES);
+    for (const entry of entries) {
+      const normalized = normalizeTarPath(entry.path);
+      if (entry.type === "dir" && (normalized === "" || normalized === ".")) continue;
+      if (!allowed.has(normalized)) {
+        violations.push(`unexpected: ${normalized || entry.path}`);
+      }
+    }
+    for (const binary of HEADLESS_BINARIES) {
+      violations.push(...judgeTarBinary(entries, binary, binary, judgeElf(arch)));
+    }
+    return { ok: violations.length === 0, invalid: false, violations };
+  } catch (error) {
+    return { ok: false, invalid: true, violations: [`cannot be opened: ${errorMessage(error)}`] };
+  }
+}
+
 /** @param {string[]} argv */
 function parseArgs(argv) {
-  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, platform: string | null, contents: string | null, app: string | null, universal: boolean, bundleArgs: string | null }} */
-  const options = { tag: null, jsonPath: null, bundles: null, platform: null, contents: null, app: null, universal: false, bundleArgs: null };
+  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, headlessBundle: string | null, platform: string | null, contents: string | null, app: string | null, universal: boolean, bundleArgs: string | null }} */
+  const options = { tag: null, jsonPath: null, bundles: null, headlessBundle: null, platform: null, contents: null, app: null, universal: false, bundleArgs: null };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     if (flag === "--universal") {
@@ -1327,6 +1425,7 @@ function parseArgs(argv) {
     if (flag === "--tag") options.tag = value;
     else if (flag === "--json") options.jsonPath = path.resolve(value);
     else if (flag === "--bundles") options.bundles = value;
+    else if (flag === "--headless-bundle") options.headlessBundle = path.resolve(value);
     else if (flag === "--platform") options.platform = value;
     else if (flag === "--contents") options.contents = path.resolve(value);
     else if (flag === "--app") options.app = path.resolve(value);
@@ -1335,21 +1434,26 @@ function parseArgs(argv) {
     index += 1;
   }
   if (options.bundleArgs !== null) {
-    if (options.tag || options.jsonPath || options.bundles || options.platform || options.contents || options.app || options.universal) {
+    if (options.tag || options.jsonPath || options.bundles || options.headlessBundle || options.platform || options.contents || options.app || options.universal) {
       throw new Error("--bundle-args cannot be combined with another option");
     }
     return options;
   }
   if (options.app !== null) {
-    if (options.tag || options.jsonPath || options.bundles || options.platform || options.contents) {
-      throw new Error("--app cannot be combined with --tag, --json, --bundles, --platform or --contents");
+    if (options.tag || options.jsonPath || options.bundles || options.headlessBundle || options.platform || options.contents) {
+      throw new Error("--app cannot be combined with --tag, --json, --bundles, --headless-bundle, --platform or --contents");
     }
     return options;
   }
   if (options.universal) throw new Error("--universal requires --app");
   if (options.contents !== null) {
     if (!options.tag) throw new Error("--contents needs --tag");
-    if (options.jsonPath || options.bundles || options.platform) throw new Error("--contents cannot be combined with --json, --bundles or --platform");
+    if (options.jsonPath || options.bundles || options.headlessBundle || options.platform) throw new Error("--contents cannot be combined with --json, --bundles, --headless-bundle or --platform");
+    return options;
+  }
+  if (options.headlessBundle !== null) {
+    if (!options.platform) throw new Error("--headless-bundle and --platform are required together");
+    if (options.tag || options.jsonPath || options.bundles) throw new Error("--headless-bundle cannot be combined with --tag, --json or --bundles");
     return options;
   }
   if (options.bundles !== null || options.platform !== null) {
@@ -1385,6 +1489,7 @@ export function usage() {
       { flag: "--tag <tag>".replace(/^"|"$/g, ""), description: "release tag being verified" },
       { flag: "--json <path>".replace(/^"|"$/g, ""), description: "path to the release JSON from the GitHub API" },
       { flag: "--bundles <json> --platform <label>", description: "instead: check one runner's tauri-action artifactPaths against the installers it must upload, at the src-tauri/tauri.conf.json version" },
+      { flag: "--headless-bundle <path> --platform <label>", description: "instead: inspect a headless Linux .tar.gz bundle for exactly the four headless ELF binaries matching <label> (ubuntu-22.04 or ubuntu-22.04-arm) and no GUI binary or source maps" },
       { flag: "--contents <dir> --tag <tag>", description: "instead: open the macOS archive, debs, MSIs and NSIS installers in <dir> and require every src-tauri/Cargo.toml [[bin]] inside with no source maps (needs 7z; the dmg, rpm and AppImage are not opened)" },
       { flag: "--app <path> [--universal]", description: "instead: inspect a built macOS .app bundle directory on disk for every src-tauri/Cargo.toml [[bin]] and no source maps" },
       { flag: "--bundle-args <label>", description: "instead: print the extra `tauri build` arguments that release runner needs at the src-tauri/tauri.conf.json version (`--bundles deb,appimage` on a Linux leg building a beta, which ships no rpm; otherwise nothing)" },
@@ -1435,6 +1540,14 @@ export function main(argv = process.argv.slice(2)) {
       if (result.invalid) return 2;
       if (!result.ok) return 1;
       console.log("OK: every opened bundle holds every declared binary and no source maps");
+      return 0;
+    }
+    if (options.headlessBundle && options.platform) {
+      const result = inspectHeadlessBundle({ archivePath: options.headlessBundle, platform: options.platform });
+      for (const violation of result.violations) console.error(`FAIL: headless bundle ${violation}`);
+      if (result.invalid) return 2;
+      if (!result.ok) return 1;
+      console.log(`OK: ${path.basename(options.headlessBundle)} holds every headless binary for ${options.platform}`);
       return 0;
     }
     if (options.bundles && options.platform) {

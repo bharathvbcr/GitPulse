@@ -85,7 +85,7 @@ PROBE_TIMEOUT="${WAYLODE_MCP_PROBE_TIMEOUT:-20}"
 mcp="$(command -v waylode-mcp 2>/dev/null || true)"; mcp_legacy=""
 if [ -z "$mcp" ]; then mcp="$(command -v gitpulse-mcp 2>/dev/null || true)"; mcp_legacy=" (legacy gitpulse-mcp)"; fi
 if [ -z "$mcp" ]; then
-  NOTE="waylode-mcp (legacy gitpulse-mcp) is not installed on this host, and no Linux build is published, so the waylode_* tools are unavailable; docs/CLOUD_SESSIONS.md describes a headless build from source."
+  NOTE="waylode-mcp (legacy gitpulse-mcp) is not installed on this host, so the waylode_* tools are unavailable; scripts/cloud/setup.sh installs the headless Linux bundle when configured, or docs/CLOUD_SESSIONS.md describes building from source."
 else
   mcp_ver="$(bound 10 "$mcp" --version 2>&1 | head -n 1)"
   [ -n "$mcp_ver" ] || mcp_ver="$(basename "$mcp") (version unknown)"
@@ -131,6 +131,9 @@ done
 
 provenance=""
 case "$stamp" in
+  "release "*)
+    rel="${stamp#release }"
+    provenance=" Installed from verified prebuilt release (${rel%% *})." ;;
   "source "*)
     built="${stamp#source }"
     if [ -z "$pin" ]; then provenance=" Could not read the repo's pin from .github/workflows/ci.yml, so whether this build matches it is UNVERIFIED."

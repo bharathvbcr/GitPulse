@@ -9,6 +9,8 @@ import { gzipSync } from "node:zlib";
 import { afterAll, describe, expect, it } from "vitest";
 import {
   BudgetExhausted,
+  HEADLESS_BINARIES,
+  PLATFORM_HEADLESS_BUNDLES,
   PLATFORM_INSTALLERS,
   bundleArgs,
   bundleSpecs,
@@ -18,10 +20,13 @@ import {
   declaredBinaryNames,
   extractWithSevenZip,
   expectedAssetNames,
+  expectedHeadlessBundleNames,
   expectedInstallerNames,
+  expectedStagedNames,
   inspectAppBundle,
   inspectBundleContents,
   inspectBundles,
+  inspectHeadlessBundle,
   inspectReleaseAssets,
   supplementNames,
 } from "./check-release-assets.mjs";
@@ -140,7 +145,7 @@ describe("release asset completeness contract", () => {
     const arm = expectedInstallerNames("0.0.3").filter((name) => /aarch64|arm64/.test(name));
     expect(arm).toHaveLength(5);
     expect(result.violations.map((violation) => violation.slice("missing: ".length)).sort())
-      .toEqual([...arm, ...supplements].sort());
+      .toEqual([...arm, ...expectedHeadlessBundleNames("0.0.3"), ...supplements].sort());
     expect(result.actual).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name)));
   });
 
@@ -256,7 +261,7 @@ describe("a beta ships no rpm", () => {
     // Built from the stable set minus its rpms, not from the manifest under
     // test, so a manifest that still wanted rpms for a beta fails here.
     const betaDraft = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm")).map((name) => name.replace("0.2.0", beta));
-    expect(betaDraft).toHaveLength(13);
+    expect(betaDraft).toHaveLength(15);
     expect(inspectReleaseAssets({ tag: `v${beta}`, json: payload(beta, betaDraft) })).toMatchObject({ ok: true, violations: [] });
     const stable = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
     const result = inspectReleaseAssets({ tag: "v0.2.0", json: payload("0.2.0", stable) });
@@ -1427,5 +1432,88 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
 
     const universalOnlyErr = await execFileAsync(process.execPath, [scriptPath, "--universal"]).catch((error) => error);
     expect(universalOnlyErr.code).toBe(2);
+  });
+});
+
+describe("headless Linux bundle manifest and inspection", () => {
+  function makeElf(arch: "x64" | "arm64"): Buffer {
+    const buf = Buffer.alloc(64);
+    buf.writeUInt32BE(0x7f454c46, 0);
+    buf[4] = 2;
+    buf[5] = 1;
+    buf.writeUInt16LE(arch === "arm64" ? 0xb7 : 0x3e, 18);
+    return buf;
+  }
+
+  function buildTarGz(entries: Array<{ name: string; data: Buffer; mode?: number }>): Buffer {
+    const chunks: Buffer[] = [];
+    for (const { name, data, mode = 0o755 } of entries) {
+      const header = Buffer.alloc(512);
+      header.write(name, 0, 100, "utf8");
+      header.write(`${mode.toString(8).padStart(7, "0")}\0`, 100, 8, "latin1");
+      header.write("0000000\0", 108, 8, "latin1");
+      header.write("0000000\0", 116, 8, "latin1");
+      header.write(`${data.length.toString(8).padStart(11, "0")}\0`, 124, 12, "latin1");
+      header.write("00000000000\0", 136, 12, "latin1");
+      header.fill(0x20, 148, 156);
+      header[156] = 0x30;
+      header.write("ustar\0", 257, 6, "latin1");
+      header.write("00", 263, 2, "latin1");
+      let sum = 0;
+      for (let i = 0; i < 512; i += 1) sum += header[i];
+      header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, 8, "latin1");
+      chunks.push(header);
+      if (data.length > 0) {
+        chunks.push(data);
+        const pad = (512 - (data.length % 512)) % 512;
+        if (pad > 0) chunks.push(Buffer.alloc(pad));
+      }
+    }
+    chunks.push(Buffer.alloc(1024));
+    return gzipSync(Buffer.concat(chunks));
+  }
+
+  it("names both Linux headless bundles and includes them in staged assets", () => {
+    expect(expectedHeadlessBundleNames("0.2.6")).toEqual([
+      "Waylode_0.2.6_linux_aarch64_headless.tar.gz",
+      "Waylode_0.2.6_linux_x86_64_headless.tar.gz",
+    ]);
+    expect(Object.keys(PLATFORM_HEADLESS_BUNDLES).sort()).toEqual(["ubuntu-22.04", "ubuntu-22.04-arm"]);
+    expect(expectedStagedNames("0.2.6")).toEqual([
+      ...expectedInstallerNames("0.2.6"),
+      ...expectedHeadlessBundleNames("0.2.6"),
+    ].sort());
+  });
+
+  it("accepts valid x64 and arm64 headless bundles and rejects missing, wrong-arch, or GUI binaries", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-headless-"));
+    tempDirs.push(dir);
+    for (const [platform, arch] of [["ubuntu-22.04", "x64"], ["ubuntu-22.04-arm", "arm64"]] as const) {
+      const okArchive = path.join(dir, `ok-${arch}.tar.gz`);
+      writeFileSync(okArchive, buildTarGz(HEADLESS_BINARIES.map((name) => ({ name, data: makeElf(arch) }))));
+      expect(inspectHeadlessBundle({ archivePath: okArchive, platform })).toEqual({ ok: true, invalid: false, violations: [] });
+      const cli = await execFileAsync(process.execPath, [scriptPath, "--headless-bundle", okArchive, "--platform", platform]);
+      expect(cli.stdout).toContain("holds every headless binary");
+    }
+
+    const wrongArch = path.join(dir, "wrong-arch.tar.gz");
+    writeFileSync(wrongArch, buildTarGz(HEADLESS_BINARIES.map((name) => ({ name, data: makeElf("arm64") }))));
+    const wrongResult = inspectHeadlessBundle({ archivePath: wrongArch, platform: "ubuntu-22.04" });
+    expect(wrongResult.ok).toBe(false);
+    expect(wrongResult.violations).toContain("wrong-arch: waylode-mcp");
+
+    const withGui = path.join(dir, "with-gui.tar.gz");
+    writeFileSync(withGui, buildTarGz([...HEADLESS_BINARIES, "waylode"].map((name) => ({ name, data: makeElf("x64") }))));
+    const guiResult = inspectHeadlessBundle({ archivePath: withGui, platform: "ubuntu-22.04" });
+    expect(guiResult.ok).toBe(false);
+    expect(guiResult.violations).toContain("unexpected: waylode");
+
+    const missingOne = path.join(dir, "missing-one.tar.gz");
+    writeFileSync(missingOne, buildTarGz(HEADLESS_BINARIES.filter((n) => n !== "waylode-ptyd").map((name) => ({ name, data: makeElf("x64") }))));
+    const missingResult = inspectHeadlessBundle({ archivePath: missingOne, platform: "ubuntu-22.04" });
+    expect(missingResult.ok).toBe(false);
+    expect(missingResult.violations).toContain("missing: waylode-ptyd");
+
+    expect(() => inspectHeadlessBundle({ archivePath: wrongArch, platform: "macos-latest" })).toThrow(/unknown headless Linux platform/);
   });
 });

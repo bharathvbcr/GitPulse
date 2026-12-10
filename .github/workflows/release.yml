@@ -499,6 +499,36 @@ jobs:
         shell: bash
         run: node scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd
 
+      # Build the four headless Linux binaries without GUI/WebKitGTK features
+      # into a separate target directory so the desktop release outputs remain
+      # untouched, package them into a versioned `.tar.gz`, and verify the
+      # archive before staging it beside the desktop installers.
+      - name: Build and Verify Headless Linux Bundle
+        if: ${{ startsWith(matrix.platform, 'ubuntu-') }}
+        shell: bash
+        env:
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default-features \
+            --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd \
+            --target-dir src-tauri/target-headless
+          node --input-type=module - <<'NODE'
+          import { execFileSync } from "node:child_process";
+          import { mkdirSync, readFileSync } from "node:fs";
+          import path from "node:path";
+          import { HEADLESS_BINARIES, PLATFORM_HEADLESS_BUNDLES } from "./scripts/check-release-assets.mjs";
+
+          const platform = process.env.MATRIX_PLATFORM;
+          const version = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
+          const [bundleName] = PLATFORM_HEADLESS_BUNDLES[platform](version);
+          const outDir = path.join(process.env.RUNNER_TEMP, "headless-bundle");
+          mkdirSync(outDir, { recursive: true });
+          const archivePath = path.join(outDir, bundleName);
+          execFileSync("tar", ["-czf", archivePath, "-C", "src-tauri/target-headless/release", ...HEADLESS_BINARIES], { stdio: "inherit" });
+          execFileSync(process.execPath, ["scripts/check-release-assets.mjs", "--headless-bundle", archivePath, "--platform", platform], { stdio: "inherit" });
+          NODE
+
       - name: Stage Release Installers
         shell: bash
         env:
@@ -518,7 +548,13 @@ jobs:
           for (const src of installers) {
             fs.copyFileSync(src, path.join(outDir, path.basename(src)));
           }
-          console.log("Staged installers:", fs.readdirSync(outDir).sort().join(", "));
+          if (platform.startsWith("ubuntu-")) {
+            const headlessDir = path.join(process.env.RUNNER_TEMP, "headless-bundle");
+            const bundles = fs.readdirSync(headlessDir).filter((name) => name.endsWith("_headless.tar.gz"));
+            if (bundles.length !== 1) throw new Error(`Expected 1 headless bundle in ${headlessDir}, found ${bundles.length}`);
+            fs.copyFileSync(path.join(headlessDir, bundles[0]), path.join(outDir, bundles[0]));
+          }
+          console.log("Staged release assets:", fs.readdirSync(outDir).sort().join(", "));
           NODE
 
       - name: Upload Built Installers Artifact
@@ -956,7 +992,7 @@ jobs:
           import { readdirSync } from "node:fs";
           import path from "node:path";
           import { parseTag } from "./scripts/check-release-version.mjs";
-          import { expectedInstallerNames } from "./scripts/check-release-assets.mjs";
+          import { expectedStagedNames } from "./scripts/check-release-assets.mjs";
 
           const repo = process.env.GH_REPO;
           const releaseId = process.env.RELEASE_ID;
@@ -964,7 +1000,7 @@ jobs:
           const parsed = parseTag(process.env.RELEASE_TAG ?? "");
           if (!parsed.ok) throw new Error(parsed.reason);
 
-          const expected = expectedInstallerNames(parsed.version);
+          const expected = expectedStagedNames(parsed.version);
           const actual = readdirSync(assetsDir).sort();
           if (JSON.stringify(actual) !== JSON.stringify(expected)) {
             throw new Error(`Staged installer set mismatch.\nExpected: ${expected.join(", ")}\nActual:   ${actual.join(", ")}`);

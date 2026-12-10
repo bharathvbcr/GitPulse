@@ -648,3 +648,14 @@ it("verifies per-leg installer names, macOS app bundle integrity, release waylod
   expect(stateScript).toContain("verifyChecksumsMetadata(release)");
   expect(stateScript).toContain("verifyChecksumsManifest(");
 });
+
+it("builds, verifies, and stages headless Linux tarballs on Ubuntu legs and publishes all staged assets", () => {
+  const release = job("release");
+  expect(release).toContain("- name: Build and Verify Headless Linux Bundle");
+  expect(release).toContain("cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default-features");
+  expect(release).toContain("--bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd");
+  expect(release).toContain("--target-dir src-tauri/target-headless");
+  expect(release).toContain('execFileSync(process.execPath, ["scripts/check-release-assets.mjs", "--headless-bundle", archivePath, "--platform", platform]');
+  expect(release).toContain("_headless.tar.gz");
+  expect(job("publish")).toContain("expectedStagedNames");
+});

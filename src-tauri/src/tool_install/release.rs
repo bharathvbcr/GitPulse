@@ -1244,4 +1244,76 @@ mod tests {
             "a devmap pin ships a binary this build rejects"
         );
     }
+
+    #[test]
+    fn linux_pinned_releases_resolve_for_x86_64_and_aarch64() {
+        const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let pins = [
+            PinnedRelease {
+                tool: "devmap",
+                version: "v0.3.0",
+                target: "x86_64-unknown-linux-gnu",
+                asset_name: "devmap-cli-x86_64-unknown-linux-gnu.tar.xz",
+                format: AssetFormat::TarXz,
+                sha256: SHA,
+            },
+            PinnedRelease {
+                tool: "devmap",
+                version: "v0.3.0",
+                target: "aarch64-unknown-linux-gnu",
+                asset_name: "devmap-cli-aarch64-unknown-linux-gnu.tar.xz",
+                format: AssetFormat::TarXz,
+                sha256: SHA,
+            },
+            PinnedRelease {
+                tool: "manvi",
+                version: "v0.1.0",
+                target: "x86_64-unknown-linux-gnu",
+                asset_name: "manvi-linux-amd64",
+                format: AssetFormat::Raw,
+                sha256: SHA,
+            },
+            PinnedRelease {
+                tool: "manvi",
+                version: "v0.1.0",
+                target: "aarch64-unknown-linux-gnu",
+                asset_name: "manvi-linux-arm64",
+                format: AssetFormat::Raw,
+                sha256: SHA,
+            },
+        ];
+
+        for (tool, target, expected_asset) in [
+            (
+                ExternalTool::Devmap,
+                "x86_64-unknown-linux-gnu",
+                "devmap-cli-x86_64-unknown-linux-gnu.tar.xz",
+            ),
+            (
+                ExternalTool::Devmap,
+                "aarch64-unknown-linux-gnu",
+                "devmap-cli-aarch64-unknown-linux-gnu.tar.xz",
+            ),
+            (
+                ExternalTool::Manvi,
+                "x86_64-unknown-linux-gnu",
+                "manvi-linux-amd64",
+            ),
+            (
+                ExternalTool::Manvi,
+                "aarch64-unknown-linux-gnu",
+                "manvi-linux-arm64",
+            ),
+        ] {
+            match release_urls_in(&pins, tool, target, None) {
+                ReleaseAvailability::Available {
+                    asset_name, sha256, ..
+                } => {
+                    assert_eq!(asset_name, expected_asset);
+                    assert_eq!(sha256, SHA);
+                }
+                other => panic!("expected Available for {tool:?} on {target}, got {other:?}"),
+            }
+        }
+    }
 }

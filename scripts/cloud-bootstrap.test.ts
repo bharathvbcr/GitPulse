@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -303,8 +304,17 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh an
     s.installDevmap("true", `source ${PIN}`);
     const text = context(s.run(hook, [], { CLAUDE_CODE_REMOTE: "true" }).stdout);
     expect(text).toMatch(/waylode-mcp .*not installed/);
-    expect(text).toMatch(/no Linux build is published/);
-    expect(text).not.toMatch(/desktop-only|not available in remote sessions/);
+    expect(text).toMatch(/scripts\/cloud\/setup\.sh/);
+    expect(text).not.toMatch(/no Linux build is published|desktop-only|not available in remote sessions/);
+  });
+
+  it("recognizes a verified prebuilt release stamp as valid provenance", () => {
+    const s = sandbox();
+    s.installDevmap("true", `release v0.3.0 ${"a".repeat(64)}`);
+    const text = context(s.run(hook, [], { CLAUDE_CODE_REMOTE: "true" }).stdout);
+    expect(text).toMatch(/DevMap is available \(devmap 9\.9\.9\)/);
+    expect(text).toMatch(/Installed from verified prebuilt release \(v0\.3\.0\)/);
+    expect(text).not.toMatch(/WARNING|UNVERIFIED/);
   });
 
   it("reports the version and the probe's answer, and does not call that trusted", () => {
@@ -418,8 +428,8 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     const last = r.stdout.trim().split("\n").at(-1) ?? "";
     expect(last).toMatch(/^devmap: UNAVAILABLE: cargo not found/);
     expect(r.stdout).not.toMatch(/devmap: AVAILABLE/);
-    expect(r.stdout).toMatch(/waylode-mcp \(legacy gitpulse-mcp\): no published Linux build; not installed by this script/);
-    expect(r.stdout).not.toMatch(/desktop-only trust/);
+    expect(r.stdout).toMatch(/waylode-headless: not configured/);
+    expect(r.stdout).not.toMatch(/no published Linux build|desktop-only trust/);
     expect(existsSync(path.join(s.home, "bin/devmap"))).toBe(false);
     expect(s.run(setup, ["--strict"], {}, false).status).toBe(1);
   });
@@ -590,6 +600,106 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
 
   it("the devcontainer setup calls the same installer", () => {
     expect(readFileSync(path.join(root, ".devcontainer/setup.sh"), "utf8")).toContain("scripts/cloud/setup.sh");
+  });
+
+  it("installs a SHA-256 verified prebuilt waylode-headless bundle, stays idempotent, and rejects checksum mismatches", () => {
+    const s = sandbox();
+    const pkgDir = path.join(s.dir, "pkg");
+    mkdirSync(pkgDir, { recursive: true });
+    for (const bin of ["waylode-hook", "waylode-mcp", "wayloded", "waylode-ptyd"]) {
+      const p = path.join(pkgDir, bin);
+      writeFileSync(p, `#!/bin/bash\necho "${bin} 0.2.6"\n`);
+      chmodSync(p, 0o755);
+    }
+    const archive = path.join(s.dir, "Waylode_0.2.6_linux_x86_64_headless.tar.gz");
+    expect(spawnSync("tar", ["-czf", archive, "-C", pkgDir, "waylode-hook", "waylode-mcp", "wayloded", "waylode-ptyd"]).status).toBe(0);
+    const sha = createHash("sha256").update(readFileSync(archive)).digest("hex");
+    const curlLog = path.join(s.dir, "curl.log");
+    s.stub("curl", `echo "$*" >> "${curlLog}"\nout=""\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done\ncp "${archive}" "$out"`);
+    s.stub("cargo", cargoOk);
+
+    // Mismatched checksum must discard archive and not install binaries.
+    const bad = s.run(setup, [], {
+      WAYLODE_ARCH: "x86_64",
+      WAYLODE_HEADLESS_VERSION: "0.2.6",
+      WAYLODE_HEADLESS_SHA256: "f".repeat(64),
+    });
+    expect(bad.status).toBe(0);
+    expect(bad.stdout).toMatch(/waylode-headless: UNAVAILABLE: SHA-256 verification failed/);
+    expect(existsSync(path.join(s.home, "bin/waylode-mcp"))).toBe(false);
+
+    // Matching checksum installs all four binaries and stamps the release.
+    const good = s.run(setup, [], {
+      WAYLODE_ARCH: "x86_64",
+      WAYLODE_HEADLESS_VERSION: "0.2.6",
+      WAYLODE_HEADLESS_SHA256: sha,
+    });
+    expect(good.status).toBe(0);
+    expect(good.stdout).toMatch(/waylode-headless: AVAILABLE 0\.2\.6 .*installed from verified prebuilt release/);
+    for (const bin of ["waylode-hook", "waylode-mcp", "wayloded", "waylode-ptyd"]) {
+      const installed = path.join(s.home, "bin", bin);
+      expect(existsSync(installed)).toBe(true);
+      expect(lstatSync(installed).mode & 0o777).toBe(0o755);
+    }
+
+    // Second run is idempotent and does not re-download.
+    const callsBefore = readFileSync(curlLog, "utf8").trim().split("\n").length;
+    const second = s.run(setup, [], {
+      WAYLODE_ARCH: "x86_64",
+      WAYLODE_HEADLESS_VERSION: "0.2.6",
+      WAYLODE_HEADLESS_SHA256: sha,
+    });
+    expect(second.status).toBe(0);
+    expect(second.stdout).toMatch(/waylode-headless: AVAILABLE 0\.2\.6 .*already installed at pinned release/);
+    expect(readFileSync(curlLog, "utf8").trim().split("\n")).toHaveLength(callsBefore);
+  });
+
+  it("installs a SHA-256 verified prebuilt devmap release, refuses checksum mismatches, and falls back to cargo on download failure", () => {
+    const s = sandbox();
+    const pkgDir = path.join(s.dir, "devmap-pkg");
+    mkdirSync(pkgDir, { recursive: true });
+    writeFileSync(path.join(pkgDir, "devmap"), '#!/bin/bash\necho "devmap 0.3.0"\n');
+    chmodSync(path.join(pkgDir, "devmap"), 0o755);
+    const archive = path.join(s.dir, "devmap-cli-x86_64-unknown-linux-gnu.tar.gz");
+    expect(spawnSync("tar", ["-czf", archive, "-C", pkgDir, "devmap"]).status).toBe(0);
+    const sha = createHash("sha256").update(readFileSync(archive)).digest("hex");
+    const url = "https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-x86_64-unknown-linux-gnu.tar.gz";
+
+    s.stub("curl", `out=""\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done\ncp "${archive}" "$out"`);
+    // Checksum mismatch refuses install without falling back to cargo.
+    const bad = s.run(setup, [], {
+      WAYLODE_ARCH: "x86_64",
+      DEVMAP_RELEASE_TAG: "v0.3.0",
+      DEVMAP_RELEASE_SHA256: "0".repeat(64),
+      DEVMAP_RELEASE_URL: url,
+    });
+    expect(bad.status).toBe(0);
+    expect(lastLine(bad.stdout)).toMatch(/^devmap: UNAVAILABLE: prebuilt devmap v0\.3\.0 checksum mismatch/);
+    expect(existsSync(path.join(s.home, "bin/devmap"))).toBe(false);
+
+    // Matching checksum installs devmap without invoking cargo.
+    const ok = s.run(setup, [], {
+      WAYLODE_ARCH: "x86_64",
+      DEVMAP_RELEASE_TAG: "v0.3.0",
+      DEVMAP_RELEASE_SHA256: sha,
+      DEVMAP_RELEASE_URL: url,
+    });
+    expect(ok.status).toBe(0);
+    expect(lastLine(ok.stdout)).toMatch(/^devmap: AVAILABLE devmap 0\.3\.0 .*installed from verified prebuilt release v0\.3\.0/);
+    expect(readFileSync(path.join(s.home, "state/stamp"), "utf8").trim()).toBe(`release v0.3.0 ${sha}`);
+
+    // Download failure falls back to bounded cargo install.
+    const s2 = sandbox();
+    s2.stub("curl", "exit 22");
+    s2.stub("cargo", cargoOk);
+    const fallback = s2.run(setup, [], {
+      WAYLODE_ARCH: "x86_64",
+      DEVMAP_RELEASE_TAG: "v0.3.0",
+      DEVMAP_RELEASE_SHA256: sha,
+      DEVMAP_RELEASE_URL: url,
+    });
+    expect(fallback.status).toBe(0);
+    expect(lastLine(fallback.stdout)).toMatch(/^devmap: AVAILABLE devmap 9\.9\.9 .*built from source at pinned rev/);
   });
 });
 
