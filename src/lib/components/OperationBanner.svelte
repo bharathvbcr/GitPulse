@@ -294,7 +294,7 @@
     </div>
   {:else}
     <div
-      class="gp-card gp-pop rounded-xl bg-accent/6 px-3.5 py-3"
+      class="gp-card gp-pop gp-surface-tint rounded-xl px-3.5 py-3"
       role="status"
       aria-live="polite"
     >

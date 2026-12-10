@@ -83,15 +83,16 @@
       <button
         type="button"
         class="flex flex-col gap-1.5 rounded-lg border p-1.5 text-left transition-colors {active === null
-          ? 'border-accent bg-accent/10'
+          ? 'border-accent gp-surface-tint'
           : 'border-edge hover:bg-surfaceHover'}"
         aria-pressed={active === null}
+        data-selected={active === null ? "true" : undefined}
         title="The built-in palette, without a theme"
         data-preset="default"
         onclick={clear}
       >
         <span
-          class="flex aspect-[16/10] w-full items-center justify-center rounded-md border border-dashed border-edge text-micro text-textMuted"
+          class="flex aspect-[16/10] w-full items-center justify-center rounded-md border border-dashed border-edge text-micro {active === null ? 'text-textPrimary' : 'text-textMuted'}"
           aria-hidden="true"
         >
           No theme
@@ -106,9 +107,10 @@
         <button
           type="button"
           class="flex flex-col gap-1.5 rounded-lg border p-1.5 text-left transition-colors {picked
-            ? 'border-accent bg-accent/10'
+            ? 'border-accent gp-surface-tint'
             : 'border-edge hover:bg-surfaceHover'}"
           aria-pressed={picked}
+          data-selected={picked ? "true" : undefined}
           title={preset.description}
           data-preset={preset.id}
           onclick={() => apply(preset)}

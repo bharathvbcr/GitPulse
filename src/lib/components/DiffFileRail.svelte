@@ -496,10 +496,11 @@
       <button
         type="button"
         class="flex w-full items-center gap-1.5 py-0.5 pr-2 text-left text-meta hover:bg-surfaceHover {active
-          ? 'bg-accent/10 text-accent'
-          : isViewed ? 'text-textMuted/65' : 'text-textMuted'}"
+          ? 'gp-surface-tint text-accent'
+          : isViewed ? 'text-faint' : 'text-textMuted'}"
         style="height: {ROW_HEIGHT}px; padding-left: {8 + row.depth * 10}px"
         aria-current={active ? "true" : undefined}
+        data-selected={active ? "true" : undefined}
         title={marker ? `${row.title} — ${marker.title}` : row.title}
         onclick={() => onOpen(row.entry)}
       >
@@ -547,7 +548,7 @@
           <span class="shrink-0 text-micro text-ok">staged</span>
         {/if}
         {#if churn}
-          <span class="shrink-0 font-mono text-micro tabular-nums text-textMuted">{churn}</span>
+          <span class="shrink-0 font-mono text-micro tabular-nums {active ? 'text-textPrimary' : 'text-textMuted'}">{churn}</span>
         {/if}
       </button>
     {/if}

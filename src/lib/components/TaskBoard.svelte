@@ -3765,9 +3765,9 @@
   /* The card skin is gp-notice (app.css); this is only the row inside it. */
   .banner{display:flex;align-items:center;justify-content:space-between;gap:10px}
   .read-notes-banner{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
-  .read-notes{list-style:none;display:flex;flex-direction:column;gap:4px;flex:1;min-width:0;margin:0;padding:0;color:rgb(var(--c-text-muted))}
+  .read-notes{list-style:none;display:flex;flex-direction:column;gap:4px;flex:1;min-width:0;margin:0;padding:0}
   .read-notes li{display:flex;align-items:flex-start;gap:8px;font-size:var(--text-meta);line-height:1.45}
-  .read-notes li :global(svg){flex-shrink:0;margin-top:2px;color:rgb(var(--c-warn))}
+  .read-notes li :global(svg){flex-shrink:0;margin-top:2px;color:var(--gp-notice-ink)}
   .error{color:rgb(var(--c-danger))}
   .ghost{position:fixed;top:0;left:0;pointer-events:none;box-sizing:border-box;padding:8px 9px;font-size:var(--text-xs);font-weight:500;overflow:hidden;overflow-wrap:anywhere}
   .pad{padding:16px}

@@ -76,6 +76,18 @@ export const TAB_COLOR_ON_INK: Record<TabColor, string> = {
   pink: "#ffffff",
 };
 
+/** Lighter ink for icons and text painted directly over dark tab surfaces (>= 4.5:1 on dark surfaces). */
+export const TAB_COLOR_DARK_INK: Record<TabColor, string> = {
+  red: "#fb7185",
+  orange: "#fb923c",
+  amber: "#fbbf24",
+  green: "#34d399",
+  teal: "#2dd4bf",
+  blue: "#60a5fa",
+  violet: "#a78bfa",
+  pink: "#f472b6",
+};
+
 export interface GroupColor {
   readonly group: string;
   readonly color: TabColor;

@@ -73,6 +73,7 @@
     lookupGroupColor,
     normalizeTabColor,
     TAB_COLORS,
+    TAB_COLOR_DARK_INK,
     TAB_COLOR_INK,
     TAB_COLOR_LABEL,
     type TabColor,
@@ -1409,8 +1410,9 @@
           <ChevronDown size={12} class="shrink-0 text-textMuted group-hover:text-textPrimary transition-transform" />
         {/if}
         <span
-          class="inline-flex shrink-0 {info.color ? '' : info.hasActiveTab ? 'text-accent' : 'text-textMuted'}"
-          style:color={info.color ? TAB_COLOR_INK[info.color] : undefined}
+          class="inline-flex shrink-0 {info.color ? 'tab-group-ink' : info.hasActiveTab ? 'text-accent' : 'text-textMuted'}"
+          style:--tab-ink-light={info.color ? TAB_COLOR_INK[info.color] : undefined}
+          style:--tab-ink-dark={info.color ? TAB_COLOR_DARK_INK[info.color] : undefined}
         >
           <Folder size={12} />
         </span>
@@ -2690,3 +2692,12 @@
     />
   {/key}
 {/if}
+
+<style>
+  .tab-group-ink {
+    color: var(--tab-ink-light);
+  }
+  :global(html.dark) .tab-group-ink {
+    color: var(--tab-ink-dark);
+  }
+</style>

@@ -1079,10 +1079,11 @@
             <tr
               class="hover:bg-surfaceHover/60 focus-within:bg-surfaceHover/60 {row.presence ===
               'recent'
-                ? 'opacity-60'
+                ? 'bg-surface'
                 : ''}"
               data-testid="fleet-row"
               data-presence={row.presence}
+              data-inactive={row.presence === "recent" ? "true" : undefined}
               data-severity={row.severity}
             >
               <!-- Repository: stripe, label, branch, and why it is here. -->
@@ -1099,7 +1100,15 @@
                     ? `${row.path} — not open. Click to open it.`
                     : `${row.path} — click to switch to this repository.`}
                 >
-                  <span class="mt-1 h-3 w-1 rounded-full shrink-0 {SEVERITY_STRIPE[row.severity]}"></span>
+                  {#if row.presence === "recent"}
+                    <span
+                      aria-hidden="true"
+                      class="mt-0.5 self-stretch w-0.5 shrink-0"
+                      style="background-image: repeating-linear-gradient(to bottom, var(--gp-edge-strong) 0 3px, transparent 3px 6px)"
+                    ></span>
+                  {:else}
+                    <span class="mt-1 h-3 w-1 rounded-full shrink-0 {SEVERITY_STRIPE[row.severity]}"></span>
+                  {/if}
                   <span class="min-w-0">
                     <span class="flex items-center gap-1.5">
                       <span class="font-medium text-textPrimary truncate">{row.label}</span>

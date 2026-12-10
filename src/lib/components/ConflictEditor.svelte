@@ -924,9 +924,10 @@
   .file-search:focus-within { outline: 2px solid rgb(var(--c-accent)); }
   .file-list { overflow: auto; flex: 1; }
   .file-row { width: 100%; display: flex; align-items: center; gap: 9px; padding: 11px 9px; border-radius: var(--gp-r-sm); margin-bottom: 4px; text-align: left; color: rgb(var(--c-text-muted)); cursor: pointer; transition: background-color var(--gp-dur-instant) var(--gp-ease-effect); }
-  .file-row:hover:not(:disabled) { background-color: rgb(var(--c-accent) / .12); }
+  .file-row:hover:not(:disabled) { background-color: rgb(var(--c-surface)); background-image: linear-gradient(rgb(var(--c-accent) / 0.04), rgb(var(--c-accent) / 0.04)); }
   .file-row:disabled { opacity: .4; cursor: default; }
-  .file-row.current { color: rgb(var(--c-accent)); background: rgb(var(--c-accent) / .12); }
+  .file-row.current { color: rgb(var(--c-accent)); background-color: rgb(var(--c-surface)); background-image: linear-gradient(rgb(var(--c-accent) / 0.04), rgb(var(--c-accent) / 0.04)); }
+  .file-row:hover:not(:disabled) .file-name small, .file-row.current .file-name small { color: rgb(var(--c-text)); }
   .file-name { min-width: 0; flex: 1; }
   .file-name strong, .file-name small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .file-name strong { font-size: var(--text-xs); color: rgb(var(--c-text)); font-weight: 500; }

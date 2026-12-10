@@ -369,7 +369,7 @@
   /** Tile chrome: pressed tiles read as selected rather than merely hovered. */
   function tileClass(target: WorkFacet): string {
     return facet === target
-      ? "border-accent bg-accent/10 ring-1 ring-accent/30"
+      ? "border-accent gp-surface-tint ring-1 ring-accent/30"
       : "border-edge bg-surface hover:border-edgeStrong";
   }
 
@@ -529,6 +529,7 @@
   <button
     type="button"
     aria-pressed={facet === target}
+    data-selected={facet === target ? "true" : undefined}
     {disabled}
     onclick={() => toggleFacet(target)}
     class="text-left rounded-xl border px-3 py-2 transition-[border-color,background-color] duration-(--gp-dur-instant) disabled:cursor-default {tileClass(target)}"
@@ -537,7 +538,7 @@
       <Icon size={11} /> {label}
     </div>
     <div class="overview-metric-value {tone}">{value}</div>
-    <div class="text-micro text-textMuted truncate">{sub}</div>
+    <div class="text-micro {facet === target ? 'text-textPrimary' : 'text-textMuted'} truncate">{sub}</div>
   </button>
 {/snippet}
 

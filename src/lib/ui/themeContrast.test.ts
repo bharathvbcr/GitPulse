@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { tokenClass } from "../files/syntaxHighlight";
 import { BRANCH_PALETTE_LIGHT } from "../canvas/Palette";
-import { TAB_COLORS, TAB_COLOR_INK, TAB_COLOR_INK_HIGH_CONTRAST, TAB_COLOR_ON_INK } from "../repos/tabColors";
+import { TAB_COLORS, TAB_COLOR_DARK_INK, TAB_COLOR_INK, TAB_COLOR_INK_HIGH_CONTRAST, TAB_COLOR_ON_INK } from "../repos/tabColors";
 import { ACCENTS } from "./accents";
 import { TEXT_MIN, NON_TEXT_MIN } from "./color/guard";
 import { SHIPPED_BASE_HEX, SHIPPED_CONTRAST, deriveTokens, type TokenKey } from "./color/derive";
@@ -406,6 +406,50 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
         // The key is built from a name this test wrote, so a typo fails as undefined.
         expect(triplet(theme, name).join(" "), `--${name}`).toBe(result.tokens[`--${name}` as TokenKey]);
       }
+    });
+
+    it("keeps gp-surface-tint secondary text at 4.5:1 over its opaque 4% accent blend", () => {
+      const tintBlock = css.slice(css.indexOf("@utility gp-surface-tint"), css.indexOf("/* ---- Page layout"));
+      expect(tintBlock).toContain("background-color: rgb(var(--c-surface));");
+      expect(tintBlock).toContain("linear-gradient(rgb(var(--c-accent) / 0.04), rgb(var(--c-accent) / 0.04))");
+      const fill = over(triplet(theme, "c-accent"), triplet(theme, "c-surface"), 0.04);
+      expect(contrastRatio(triplet(theme, "c-text"), fill)).toBeGreaterThanOrEqual(TEXT_MIN);
+      expect(contrastRatio(triplet(theme, "c-text-muted"), fill)).toBeGreaterThanOrEqual(TEXT_MIN);
+    });
+  });
+
+  describe("TAB_COLOR_INK and TAB_COLOR_DARK_INK contrast", () => {
+    const WHITE: Rgb = [255, 255, 255];
+    const darkSurfaces = ["c-bg", "c-surface", "c-surface-hover"].map((name) => triplet("dark", name));
+
+    it.each(TAB_COLORS)("keeps TAB_COLOR_INK.%s at 4.5:1 against white for RepoLogo initials", (color) => {
+      const swatch = parseHex(TAB_COLOR_INK[color]);
+      expect(swatch, `invalid hex for TAB_COLOR_INK.${color}`).not.toBeNull();
+      expect(contrastRatio(WHITE, swatch!)).toBeGreaterThanOrEqual(TEXT_MIN);
+    });
+
+    it.each(TAB_COLORS)("keeps TAB_COLOR_DARK_INK.%s at 4.5:1 on every dark surface for RepoTabBar", (color) => {
+      const ink = parseHex(TAB_COLOR_DARK_INK[color]);
+      expect(ink, `invalid hex for TAB_COLOR_DARK_INK.${color}`).not.toBeNull();
+      for (const surface of darkSurfaces) {
+        expect(contrastRatio(ink!, surface)).toBeGreaterThanOrEqual(TEXT_MIN);
+      }
+    });
+  });
+
+  describe("no opacity dimming on readable text containers", () => {
+    it("does not apply opacity dimming to active text containers in FleetView, ConflictEditor, or ConflictComparison", () => {
+      const fleet = readFileSync(new URL("../components/FleetView.svelte", import.meta.url), "utf8");
+      const conflictEditor = readFileSync(new URL("../components/ConflictEditor.svelte", import.meta.url), "utf8");
+      const conflictComparison = readFileSync(new URL("../components/ConflictComparison.svelte", import.meta.url), "utf8");
+
+      // FleetView recent rows must use opaque inactive styling rather than opacity-60.
+      expect(fleet).not.toMatch(/row\.presence\s*===\s*['"]recent['"][^}]*opacity-/);
+
+      // ConflictEditor summary spans and ConflictComparison side-heading spans must use opaque text tokens.
+      expect(conflictEditor).not.toMatch(/\.custom-resolution\s+summary\s+span\s*\{[^}]*opacity\s*:/);
+      expect(conflictEditor).not.toMatch(/\.unchanged-context\s+summary\s+span\s*\{[^}]*opacity\s*:/);
+      expect(conflictComparison).not.toMatch(/\.side-heading\s+strong\s+span\s*\{[^}]*opacity\s*:/);
     });
   });
 
