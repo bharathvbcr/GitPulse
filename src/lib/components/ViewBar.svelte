@@ -21,7 +21,7 @@
    */
   import { onMount, untrack } from "svelte";
   import { fade } from "svelte/transition";
-  import { Bot, FileDiff, Focus, RefreshCw } from "@lucide/svelte";
+  import { ArrowUpRight, Bot, FileDiff, Focus, RefreshCw } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { focusModeStore } from "../stores/focusModeStore";
@@ -81,11 +81,11 @@
     });
   });
   const agentsLabel = $derived.by(() => {
-    if (agents.state === "unknown") return `Agents, ${agents.phrase.toLowerCase()}. ${agents.why} Open Agents for this repository`;
+    if (agents.state === "unknown") return `Agent Monitor, ${agents.phrase.toLowerCase()}. ${agents.why} Open Agent Monitor for this repository`;
     const live = agents.live > 0 ? `, ${plural(agents.live, "agent running", "agents running")}` : "";
     return agents.state === "attention"
-      ? `Agents, ${agents.phrase.toLowerCase()}${live}`
-      : `Agents${live}`;
+      ? `Agent Monitor, ${agents.phrase.toLowerCase()}${live}`
+      : `Agent Monitor${live}`;
   });
 
   // The repository-only controls (switcher, context slot, glance, pills,
@@ -186,7 +186,7 @@
        layout (after their fade) and the row pads past the surface's name, so
        the search field takes their room; the row's height never changes. -->
   <div
-    class="flex h-full min-w-0 flex-1 items-center gap-2 px-2"
+    class="flex h-full min-w-0 flex-1 items-center gap-1.5 px-2"
     style:padding-left={concealed ? "6rem" : undefined}
     data-viewbar-controls
   >
@@ -244,14 +244,13 @@
         onclick={openAgents}
       >
         <Bot size={12} aria-hidden="true" />
-        <span class="hidden @min-[1100px]:inline">{agents.state === "attention" || agents.state === "unknown" ? agents.phrase : "Agents"}</span>
+        <span class="hidden @min-[1100px]:inline">{agents.state === "attention" ? agents.phrase : agents.state === "unknown" ? "Unchecked" : "Agent Monitor"}</span>
         {#if agents.state === "unknown"}
-          <!-- Narrow rows keep the icon: the "?" stands for the word, and the
-               tooltip carries the cause. -->
-          <span class="@min-[1100px]:hidden" aria-hidden="true">?</span>
+          <span class="@min-[1100px]:hidden" aria-hidden="true">Unchecked</span>
         {:else if agents.live > 0}
           <span class="font-mono tabular-nums" aria-hidden="true">{agents.live}</span>
         {/if}
+        <ArrowUpRight size={11} class="shrink-0 opacity-65" aria-hidden="true" />
       </button>
     {/if}
 
@@ -264,15 +263,14 @@
       aria-pressed={$focusModeStore.active}
       title={$focusModeStore.active
         ? `Exit Agent Focus mode and restore hidden views (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`
-        : `Enter Agent Focus mode: keep Work, Mavi, and Terminal dock front and center (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`}
+        : `Enter Agent Focus mode: keep Work, Mavi Chat, and Terminal dock front and center (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`}
       onclick={() => focusModeStore.toggle()}
     >
       <Focus size={12} aria-hidden="true" />
-      <!-- Worded only from 1600px, with the view's own toolbar: below that the
-           search field needs the width (its copy degrades to "Search" at
-           1400px once a worded chip takes it), and the icon, aria-label and
-           tooltip still name the toggle. -->
-      <span class="hidden @min-[1600px]:inline">{$focusModeStore.active ? "Exit Focus" : "Focus"}</span>
+      <!-- Worded from 1200px so 1280px laptops keep Focus / Exit Focus legible
+           without hovering; below that the icon, aria-label and tooltip still
+           name the toggle. -->
+      <span class="hidden @min-[1200px]:inline">{$focusModeStore.active ? "Exit Focus" : "Focus"}</span>
     </button>
 
     <TerminalPill />

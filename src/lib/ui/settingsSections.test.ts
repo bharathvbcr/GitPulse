@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { isSettingsSectionId, SETTINGS_SECTION_IDS, SETTINGS_SECTIONS } from "./settingsSections";
+import {
+  isSettingsSectionId,
+  SETTINGS_RAIL_GROUPS,
+  SETTINGS_SECTION_IDS,
+  SETTINGS_SECTIONS,
+} from "./settingsSections";
 
 describe("isSettingsSectionId", () => {
   it("accepts every catalog id and refuses others", () => {
@@ -9,6 +14,15 @@ describe("isSettingsSectionId", () => {
     expect(isSettingsSectionId("nope")).toBe(false);
     expect(isSettingsSectionId(1)).toBe(false);
     expect(isSettingsSectionId(null)).toBe(false);
+  });
+
+  it("organizes all 16 sections under the four rail groups in catalog order", () => {
+    expect(SETTINGS_RAIL_GROUPS).toEqual(["Interface", "Repository", "Agents & Terminal", "System"]);
+    expect(SETTINGS_SECTIONS).toHaveLength(16);
+    expect(SETTINGS_SECTIONS.map((entry) => entry.id)).toEqual([...SETTINGS_SECTION_IDS]);
+    for (const group of SETTINGS_RAIL_GROUPS) {
+      expect(SETTINGS_SECTIONS.some((entry) => entry.group === group)).toBe(true);
+    }
   });
 });
 

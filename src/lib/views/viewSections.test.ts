@@ -206,5 +206,8 @@ describe("view sections", () => {
     // Declaration order is the order the segmented control renders, so the
     // catalog is the single place that decides it.
     expect(VIEW_REGISTRY.history.sections?.[0]?.label).toBe("Graph");
+    expect(VIEW_REGISTRY.work.sections?.find((s) => s.id === "tasks")?.label).toBe("Repo Tasks");
+    expect(VIEW_REGISTRY.mavi.label).toBe("Mavi Chat");
+    expect(describeDestination("work", "tasks")).toBe("Work → Repo Tasks");
   });
 });

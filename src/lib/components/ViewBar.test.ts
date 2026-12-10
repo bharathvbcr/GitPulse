@@ -155,6 +155,23 @@ describe("ViewBar", () => {
     expect(glanceAt).toBeLessThan(source.indexOf('data-testid="viewbar-agents"'));
   });
 
+  it("labels the Agents pill as Agent Monitor with Unchecked fallback and shows Focus at 1200px", () => {
+    const body = bar();
+    const agentsStart = body.indexOf('data-testid="viewbar-agents"');
+    const agentsEnd = body.indexOf("</button>", agentsStart);
+    const agentsChunk = body.slice(agentsStart, agentsEnd);
+    expect(agentsChunk).toContain("Unchecked");
+    expect(agentsChunk).not.toContain(">?<");
+    expect(source).toContain("Agent Monitor");
+    expect(source).toContain("ArrowUpRight");
+    expect(source).toContain("@min-[1200px]:inline");
+    expect(source).not.toContain("@min-[1600px]:inline");
+    const terminalMenu = readFileSync(new URL("./TerminalPillMenu.svelte", import.meta.url), "utf8");
+    expect(terminalMenu).toContain("Shell Terminals");
+    expect(terminalMenu).toContain("Active Mavi Chats");
+    expect(terminalMenu).toContain("Opens Mavi Chat");
+  });
+
   it("has no accessibility compiler warnings", () => {
     const { warnings } = compile(source, { generate: "client" });
     expect(warnings.filter(({ code }) => code.startsWith("a11y_"))).toEqual([]);

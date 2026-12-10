@@ -757,6 +757,7 @@
     {#if terminalPill.sessions.length > 0}
       <div class="gp-menu-sep" role="separator"></div>
       <div class="max-h-60 overflow-y-auto flex flex-col gap-0.5 py-0.5" data-testid="terminal-pill-session-list">
+        <span class="gp-label px-2.5 py-0.5" data-testid="terminal-pill-sessions-heading">Shell Terminals</span>
         {#each searchResults.sessions as session (session.key)}
           {@render sessionCard(session, undefined, false, undefined, false)}
         {/each}
@@ -784,13 +785,16 @@
     </div>
     {#if maviLive.length > 0}
       <div class="gp-menu-sep" role="separator"></div>
-      <div class="flex flex-col gap-0.5 py-0.5" role="group" aria-label="Mavi threads" data-testid="terminal-pill-mavi">
-        <span class="gp-label px-2.5 py-0.5">Mavi</span>
+      <div class="flex flex-col gap-0.5 py-0.5" role="group" aria-label="Active Mavi Chats" data-testid="terminal-pill-mavi">
+        <div class="flex items-center justify-between gap-2 px-2.5 py-0.5" data-testid="terminal-pill-mavi-heading">
+          <span class="gp-label">Active Mavi Chats</span>
+          <span class="text-micro text-textMuted">Opens Mavi Chat</span>
+        </div>
         {#each maviLive as thread (thread.key)}
           <button
             type="button"
             class="gp-menu-item text-meta"
-            title="Open this conversation in Mavi"
+            title="Switch to Mavi Chat and open this conversation"
             onclick={() => { closeMenu(); void showMaviThread(thread.key); }}
           >
             <MessagesSquare size={13} class="shrink-0 {thread.status === 'needs_you' ? 'text-warn' : 'text-accent'}" />
