@@ -6,6 +6,8 @@
   import { displayName, sameRepo, type PathIdentityOptions } from "../repos/paths";
   import type { LinkAction } from "../terminal/links";
   import type { ResolvedPathTarget } from "../files/explorerFolder";
+  import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
+  import { endedTail, forgetEndedTail } from "../terminal/endedBuffer";
 
   interface TermDims {
     cols: number;
@@ -305,6 +307,102 @@
     }
     return action.reason;
   }
+
+  export interface RetainedOutputLine {
+    isWrapped?: boolean;
+    translateToString(trimRight?: boolean): string;
+  }
+
+  export interface RetainedOutputBuffer {
+    length: number;
+    getLine(y: number): RetainedOutputLine | undefined;
+  }
+
+  /**
+   * Reads the active xterm buffer as joined logical lines, unwrapping soft-wrapped
+   * rows and trimming trailing blank lines at the bottom of the viewport.
+   */
+  export function readRetainedOutput(buffer: RetainedOutputBuffer | null | undefined): string {
+    if (!buffer) return "";
+    const lines: string[] = [];
+    for (let i = 0; i < buffer.length; i++) {
+      const line = buffer.getLine(i);
+      const next = buffer.getLine(i + 1);
+      lines.push((line?.translateToString(!next?.isWrapped) ?? "") + (next?.isWrapped ? "" : "\n"));
+    }
+    return lines.join("").trimEnd();
+  }
+
+  export interface RestorableTerminal {
+    reset(): void;
+    write(data: string, callback?: () => void): void;
+  }
+
+  export interface RestoreEndedScrollbackDeps {
+    peekVisual?: (id: string) => string | null;
+    takeVisual?: (id: string) => string | null;
+    forgetVisual?: (id: string) => void;
+    readTail?: (id: string) => string | undefined;
+    forgetTail?: (id: string) => void;
+    onComplete?: () => void;
+  }
+
+  export type RestoreEndedScrollbackResult = "visual" | "tail" | "kept" | "discarded";
+
+  /**
+   * Restores a previously released ended tab's scrollback when it returns on screen.
+   *
+   * `releaseEndedScrollback` trims scrollback above the viewport while keeping the
+   * final screen (including the exit banner). Because the viewport is non-empty,
+   * replaying onto it would duplicate the last screen; instead, when a saved visual
+   * snapshot or plain-text fallback exists, reset the xterm buffer first and write
+   * the saved history back. When neither cache has an entry (e.g. evicted past the
+   * 32-entry cap), skip the reset so the kept viewport screen stays intact.
+   *
+   * Checks `exited` before reading or consuming cached state so a restarted or
+   * resumed session never replays stale output and always drops old caches. Peeks
+   * before resetting and consumes the visual snapshot only after write is queued,
+   * so an aborted restore does not discard the stored snapshot.
+   */
+  export function restoreEndedScrollback(
+    term: RestorableTerminal,
+    id: string,
+    exited: boolean,
+    deps: RestoreEndedScrollbackDeps = {},
+  ): RestoreEndedScrollbackResult {
+    const peekVisual = deps.peekVisual ?? ((key) => scrollbackSnapshots.peek(key));
+    const takeVisual = deps.takeVisual ?? ((key) => scrollbackSnapshots.take(key));
+    const forgetVisual = deps.forgetVisual ?? ((key) => scrollbackSnapshots.forget(key));
+    const readTail = deps.readTail ?? endedTail;
+    const forgetTail = deps.forgetTail ?? forgetEndedTail;
+
+    if (!exited) {
+      forgetVisual(id);
+      forgetTail(id);
+      return "discarded";
+    }
+
+    const visual = peekVisual(id);
+    if (visual) {
+      term.reset();
+      if (deps.onComplete) term.write(visual, deps.onComplete);
+      else term.write(visual);
+      takeVisual(id);
+      return "visual";
+    }
+
+    const tail = readTail(id);
+    if (tail) {
+      term.reset();
+      // convertEol is off, and retainedOutput joins lines with a bare \n.
+      const normalized = tail.replace(/\r?\n/g, "\r\n");
+      if (deps.onComplete) term.write(normalized, deps.onComplete);
+      else term.write(normalized);
+      return "tail";
+    }
+
+    return "kept";
+  }
 </script>
 
 <script lang="ts">
@@ -339,7 +437,6 @@
   import { createPortRadarGate } from "../terminal/portRadarGate";
   import { createDevServerPreview, RECHECK_MS as DEV_SERVER_RECHECK_MS } from "../terminal/devServerPreview";
   import { createRafWriteQueue, ECHO_WINDOW_MS, LEADING_WRITE_MAX_BYTES, SLOW_LANE_GRACE_MS } from "../terminal/rafWriteQueue";
-  import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createSyncFrameWriter } from "../terminal/syncFrames";
   import { applyHelperTextareaHardening, createEraseGuard, describeTerminalControl, webkit229ChordEvent, type TerminalInputEvent } from "../terminal/eraseGuard";
   import { terminalSessions } from "../terminal/sessionRegistry";
@@ -386,8 +483,6 @@
   import { createFrameProbe, FRAME_PROBE_OSC, handleFrameProbeCommand } from "../diagnostics/frameProbe";
   import {
     clipEndedTail,
-    endedTail,
-    forgetEndedTail,
     releaseEndedScrollback,
     rememberEndedTail,
     shouldReleaseEndedBuffer,
@@ -2422,15 +2517,7 @@
   }
 
   export function retainedOutput(): string {
-    const buffer = term?.buffer.active;
-    if (!buffer) return "";
-    const lines: string[] = [];
-    for (let i = 0; i < buffer.length; i++) {
-      const line = buffer.getLine(i);
-      const next = buffer.getLine(i + 1);
-      lines.push((line?.translateToString(!next?.isWrapped) ?? "") + (next?.isWrapped ? "" : "\n"));
-    }
-    return lines.join("").trimEnd();
+    return readRetainedOutput(term?.buffer.active);
   }
 
   export async function copyOutput() {
@@ -3543,10 +3630,12 @@
   });
 
   /**
-   * An ended session nobody is looking at does not keep its scrollback.
-   * The last screen stays in the viewport. A plain-text tail is written back
-   * only when that viewport is empty, so it is not appended onto the screen
-   * the trim already kept. A live session, hidden or not, is not touched.
+   * An ended session nobody is looking at does not keep its xterm cell buffer.
+   * Before releasing scrollback down to the viewport, we capture a bounded ANSI
+   * snapshot and a plain-text fallback. On return, if either cache has an entry,
+   * the buffer is reset and the saved history is replayed without duplicating
+   * the kept viewport; if both caches evicted the tab, the reset is skipped so
+   * the last screen stays visible. A live session, hidden or not, is not touched.
    * The release restores the scrollback setting once the trim is done; it is
    * read untracked, so a settings change does not re-run the release.
    */
@@ -3574,18 +3663,9 @@
       if (!endedReleased || endedReplayed) return;
       endedReplayed = true;
       endedReleased = false;
-      // A restart or resume cleared the screen on purpose; the old tail is not
-      // this session's output.
-      const visual = scrollbackSnapshots.take(id);
-      if (!exited) { forgetEndedTail(id); return; }
-      if (retainedOutput().trim()) return;
-      if (visual) {
-        current.write(visual);
-        return;
-      }
-      const tail = endedTail(id);
-      // convertEol is off, and retainedOutput joins lines with a bare \n.
-      if (tail) current.write(tail.replace(/\r?\n/g, "\r\n"));
+      // A restart or resume cleared the screen on purpose; `restoreEndedScrollback`
+      // checks `exited` first and forgets both caches before touching the buffer.
+      restoreEndedScrollback(current, id, exited);
     });
   });
 
