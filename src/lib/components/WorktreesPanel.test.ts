@@ -533,6 +533,13 @@ describe("WorktreesPanel fork lane flow", () => {
       expect(block).toContain("forkingPath = null;");
     }
   });
+
+  it("offers a force-remove fallback only after a pre_remove hook failure on a scanned clean worktree", () => {
+    expect(source).toContain('data-testid="worktree-force-remove-fallback"');
+    expect(source).toContain(`failure.includes("Hook 'pre_remove'")`);
+    expect(source).toContain("wt.dirty_files === 0");
+    expect(source).toContain("repoStore.removeWorktree(pending.path, true, pending.target, true)");
+  });
 });
 
 describe("WorktreesPanel WCAG 2.5.8 target sizing", () => {

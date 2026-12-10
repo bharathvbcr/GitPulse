@@ -473,6 +473,8 @@ export interface WorktreeRemoval {
   cleanup_error?: string | null;
   /** As on {@link MergeTeardownResult.sweep_problems}. */
   sweep_problems?: string[];
+  /** A `pre_remove` hook failed during a forced removal; the worktree was still removed. */
+  hook_error?: string | null;
   /** Set when `pre_remove` hooks exist but were not approved, so none ran. */
   hook_notice?: string | null;
 }
@@ -613,9 +615,13 @@ export function worktreeSetupNotices(
   if (done.cache_error) notices.push(`The worktree was created, but its build caches were not copied: ${done.cache_error}`);
   if (when === "create" && done.clone_budget) notices.push(done.clone_budget);
   if (done.hook_error) {
-    notices.push(when === "create"
-      ? `The worktree was created, but its post-create hook did not finish, so it may not be set up: ${done.hook_error}`
-      : `The merge and teardown finished, but the post-merge hook did not: ${done.hook_error}`);
+    notices.push(
+      when === "create"
+        ? `The worktree was created, but its post-create hook did not finish, so it may not be set up: ${done.hook_error}`
+        : when === "remove"
+          ? `The worktree was removed, but its pre-remove hook did not finish: ${done.hook_error}`
+          : `The merge and teardown finished, but the post-merge hook did not: ${done.hook_error}`,
+    );
   }
   if (done.hook_notice) notices.push(done.hook_notice);
   if (when === "merge" && done.checkout_note) notices.push(done.checkout_note);

@@ -4955,6 +4955,7 @@ pub fn add_worktree_configured(
                     ("GITPULSE_BRANCH", branch_name),
                     ("GITPULSE_WORKTREE_PATH", &created.path),
                     ("ROOT_WORKTREE_PATH", &root_worktree_path),
+                    ("CONDUCTOR_ROOT_PATH", &root_worktree_path),
                 ],
             ) {
                 Ok(outcome) => created.hook_notice = outcome.skipped,
@@ -5139,6 +5140,7 @@ pub fn add_worktree_with_devmap(
                 ("GITPULSE_BRANCH", branch_name),
                 ("GITPULSE_WORKTREE_PATH", &created.path),
                 ("ROOT_WORKTREE_PATH", &root_worktree_path),
+                ("CONDUCTOR_ROOT_PATH", &root_worktree_path),
             ],
         ) {
             Ok(outcome) => created.hook_notice = outcome.skipped,
@@ -5986,6 +5988,7 @@ pub(crate) fn merge_and_teardown_configured(
                 ("GITPULSE_BRANCH", &branch),
                 ("GITPULSE_WORKTREE_PATH", &worktree.to_string_lossy()),
                 ("ROOT_WORKTREE_PATH", &root_worktree_path),
+                ("CONDUCTOR_ROOT_PATH", &root_worktree_path),
             ],
         )?
         .skipped,
@@ -6163,6 +6166,7 @@ pub(crate) fn merge_and_teardown_configured(
             ("GITPULSE_BRANCH", &branch),
             ("GITPULSE_TARGET_BRANCH", target),
             ("ROOT_WORKTREE_PATH", &root_worktree_path),
+            ("CONDUCTOR_ROOT_PATH", &root_worktree_path),
         ],
     ) {
         Ok(outcome) => hook_notices.extend(outcome.skipped),
@@ -7945,6 +7949,10 @@ pub struct WorktreeRemoval {
     /// [`MergeTeardownResult::sweep_problems`].
     #[serde(default)]
     pub sweep_problems: Vec<String>,
+    /// A `pre_remove` hook failed during a forced removal; the worktree was
+    /// still removed. A non-forced removal aborts on the failure instead.
+    #[serde(default)]
+    pub hook_error: Option<String>,
     /// Set when `pre_remove` hooks exist in the repository but were not
     /// approved, so none ran before deletion.
     #[serde(default)]
@@ -7992,7 +8000,7 @@ pub fn remove_worktree_with(
     }
     // Run approved `pre_remove` hooks while the checkout still exists and before
     // quiescing DevMap or taking the repository mutation lock.
-    let hook_notice = if Path::new(&target_plain).is_dir() {
+    let (hook_notice, hook_error) = if Path::new(&target_plain).is_dir() {
         let target_branch = worktree_entries
             .iter()
             .find(|entry| lane_identity(Path::new(&entry.path)) == target_identity)
@@ -8002,7 +8010,7 @@ pub fn remove_worktree_with(
             .first()
             .map(|primary| primary.path.clone())
             .unwrap_or_else(|| repo.to_string_lossy().into_owned());
-        run_repo_hooks(
+        match run_repo_hooks(
             &repo,
             Path::new(&target_plain),
             "pre_remove",
@@ -8012,11 +8020,18 @@ pub fn remove_worktree_with(
                 ("GITPULSE_BRANCH", target_branch),
                 ("GITPULSE_WORKTREE_PATH", &target_plain),
                 ("ROOT_WORKTREE_PATH", &root_worktree_path),
+                ("CONDUCTOR_ROOT_PATH", &root_worktree_path),
+                ("CONDUCTOR_WORKSPACE_PATH", &target_plain),
             ],
-        )?
-        .skipped
+        ) {
+            Ok(outcome) => (outcome.skipped, None),
+            // A forced removal is the fallback when teardown hooks fail: the
+            // failure is reported, and the worktree is still removed.
+            Err(e) if force => (None, Some(e.into_message())),
+            Err(e) => return Err(e),
+        }
     } else {
-        None
+        (None, None)
     };
     // A seeded background index refresh may still be writing into the target;
     // hold its writer slot, bounded, before anything is renamed or deleted.
@@ -8057,6 +8072,7 @@ pub fn remove_worktree_with(
     Ok(WorktreeRemoval {
         cleanup_error,
         sweep_problems,
+        hook_error,
         hook_notice,
     })
 }
@@ -20673,5 +20689,46 @@ mod idle_trim_tests {
 
         // Clean up the active test cell so it does not linger in the static table.
         status_cell::clear_test_cell(active_dir.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failing_pre_remove_hook_blocks_normal_remove_but_allows_force_fallback() {
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        let hooks_json = r#"{"worktree":{"pre_remove":["echo archive-boom >&2; exit 4"]}}"#;
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(repo.join(".waylode/hooks.json"), hooks_json).unwrap();
+        crate::engine::approve_worktree_hooks(repo, hooks_json).unwrap();
+
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_path = wt_parent.path().join("archive-fail-wt");
+        add_worktree_extended(
+            repo.to_str().unwrap(),
+            wt_path.to_str().unwrap(),
+            Some("archive-fail-branch"),
+            None,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+
+        let err = remove_worktree(repo.to_str().unwrap(), wt_path.to_str().unwrap(), false)
+            .expect_err("failing pre_remove hook must abort non-forced removal");
+        assert!(err.contains("archive-boom"), "{err}", err = err.message());
+        assert!(wt_path.exists(), "worktree directory must remain intact");
+
+        let forced = remove_worktree(repo.to_str().unwrap(), wt_path.to_str().unwrap(), true)
+            .expect("force remove fallback succeeds and reports hook error");
+        assert!(
+            forced
+                .hook_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("archive-boom")),
+            "{:?}",
+            forced.hook_error
+        );
+        assert!(!wt_path.exists(), "force remove must delete worktree");
     }
 }

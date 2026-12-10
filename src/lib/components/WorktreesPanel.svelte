@@ -105,6 +105,10 @@
   let createModalMounted = $state(false);
   let showLandReport = $state(false);
   let landReportMounted = $state(false);
+  // Offered after a non-forced removal of a scanned clean worktree failed in
+  // its `pre_remove` hook: a forced removal reports the hook failure and still
+  // removes the checkout. Never offered for an unscanned worktree.
+  let forceRemoveFallback = $state<{ path: string; target: MutationTarget; error: string } | null>(null);
 
   function launchCreateModal() {
     createModalMounted = true;
@@ -499,6 +503,7 @@
     // not a verified-clean one: never force-remove it. A scanned dirty
     // tree is force-removed only after the armed confirm named the cost.
     const force = typeof wt.dirty_files === "number" && wt.dirty_files > 0;
+    forceRemoveFallback = null;
     try {
       // The trust check can itself fail (the path is no longer a repository): said, not thrown away.
       let trusted: string | null;
@@ -516,7 +521,15 @@
         return;
       }
       const outcome = await repoStore.removeWorktree(targetPath, force, target, true);
-      if (!outcome.ok) return showFailure(outcome, "Couldn't remove the worktree", epoch);
+      if (!outcome.ok) {
+        // Only a failed `pre_remove` hook on a scanned clean worktree offers the
+        // forced fallback; an unscanned worktree is never force-removed.
+        const failure = outcome.error ?? "";
+        if (!force && wt.dirty_files === 0 && failure.includes("Hook 'pre_remove'")) {
+          forceRemoveFallback = { path: targetPath, target, error: failure };
+        }
+        return showFailure(outcome, "Couldn't remove the worktree", epoch);
+      }
       // The worktree is gone; files that could not be deleted after it are a notice, not a failure.
       for (const notice of worktreeSetupNotices(outcome.output ?? {}, "remove")) toastStore.warning(notice);
       // T-F09: a tab on the removed directory is stranded on a deleted path,
@@ -537,6 +550,22 @@
 
   function open(wt: WorktreeInfo) {
     void repoStore.openRepo(wt.path);
+  }
+
+  async function forceRemoveFailedWorktree() {
+    const pending = forceRemoveFallback;
+    if (!pending) return;
+    const epoch = tabScope.epoch;
+    forceRemoveFallback = null;
+    if (!repoStore.targetIsActive(pending.target)) return;
+    error = null;
+    const outcome = await repoStore.removeWorktree(pending.path, true, pending.target, true);
+    if (!outcome.ok) return showFailure(outcome, "Couldn't force-remove the worktree", epoch);
+    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "remove")) toastStore.warning(notice);
+    const stranded = $repoStore.openTabs.find((tab) => tab.path === pending.path);
+    if (stranded) await repoStore.closeTab(stranded.id);
+    if (!repoStore.targetIsActive(pending.target)) return;
+    await load();
   }
 
   function armFork(wt: WorktreeInfo) {
@@ -1092,9 +1121,24 @@
         retryLabel="Try again"
         retryTestId="worktrees-retry-btn"
         onRetry={() => void load()}
-        onDismiss={() => (error = null)}
+        onDismiss={() => {
+          error = null;
+          forceRemoveFallback = null;
+        }}
         testId="worktrees-panel-error"
       />
+      {#if forceRemoveFallback}
+        <button
+          type="button"
+          class="gp-btn mt-1"
+          data-size="sm"
+          onclick={forceRemoveFailedWorktree}
+          title={forceRemoveFallback.error}
+          data-testid="worktree-force-remove-fallback"
+        >
+          Force remove
+        </button>
+      {/if}
     </div>
   {/if}
 
