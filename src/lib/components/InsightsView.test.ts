@@ -2,11 +2,14 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { render } from "svelte/server";
+import InsightsView from "./InsightsView.svelte";
 import { sectionsFor } from "../views/viewRegistry";
 import { RETIRED_VIEWS, sanitizeViewSections } from "../repos/persist";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "InsightsView.svelte"), "utf8");
+const noopLoader = async () => ({ default: (() => {}) as never });
 
 describe("InsightsView", () => {
   it("hosts the scans that were separate header entries", () => {
@@ -64,5 +67,21 @@ describe("InsightsView", () => {
         section: id,
       });
     }
+  });
+
+  it("renders only ViewSectionPanel and repository measurement tabs without a pinned MCP toolbar", () => {
+    const { body } = render(InsightsView, {
+      props: {
+        loadPulse: noopLoader,
+        loadCoverage: noopLoader,
+        loadHealth: noopLoader,
+        loadStorage: noopLoader,
+      },
+    });
+    expect(body).not.toContain("Provenance &amp; MCP");
+    expect(body).not.toContain("insights-fts-toggle");
+    expect(body).not.toContain("insights-mcp-toggle");
+    expect(source).not.toContain("InsightsSearchInspector");
+    expect(source).not.toContain("Provenance &amp; MCP");
   });
 });

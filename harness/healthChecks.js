@@ -29,7 +29,7 @@ import { formatAuditCoverage, dependabotBadgeClass } from "../src/lib/health/for
 const REPO = "/fixture/GitPulse";
 
 export async function runHealthChecks(ctx) {
-  const { check, root, section, has, flat, wait, until, button, header, agentBar, rescan, ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS, setMode, setGithub } = ctx;
+  const { check, root, section, selectLens, has, flat, wait, until, button, header, agentBar, openAgentBar, rescan, ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS, setMode, setGithub } = ctx;
 
   const copied = [];
   const setClipboard = writeText => window.__gpStubs.set("clipboard", { writeText });
@@ -68,7 +68,7 @@ export async function runHealthChecks(ctx) {
   // so the request lands after that round trip, not on the click's own tick. Wait
   // for it (bounded); a launch that never arrives leaves the check after it to fail
   // and say so, rather than ending the page.
-  const startLaunch = async () => { runButton().click(); await until(() => get(terminalLaunchRequests) !== null).catch(() => {}); };
+  const startLaunch = async () => { await openAgentBar(); runButton().click(); await until(() => get(terminalLaunchRequests) !== null).catch(() => {}); };
 
   try {
     // The page leaves the GitPulse tab active in its last findings state.
@@ -318,6 +318,7 @@ export async function runHealthChecks(ctx) {
     await rescan("findings");
 
     // ---- Dead code: each answer is told apart -----------------------------------
+    await selectLens("code-map");
     const deadAnswer = over => () => ({ source_freshness: { fresh: true, generation_id: 12 }, available: true, reason: null, items: [], total: 0, shown: 0, truncated: false, rungs: { deterministic: 0, high: 0, speculative: 0, filtered_out: 0 }, ...over });
     knobs.dead = deadAnswer({ available: false, reason: "index is stale" });
     await rescan("findings");
@@ -341,6 +342,7 @@ export async function runHealthChecks(ctx) {
 
     // ---- Counts: observed totals, never the surviving rows ------------------------
     await rescan("huge");
+    await selectLens("security");
     const heading = id => flat(section(id).querySelector("h3"));
     check("the vulnerability heading carries the observed total and what it shows", () =>
       heading("vulnerabilities").includes(formatSectionCount({ shown: 400, total: 1200 })));
@@ -348,18 +350,23 @@ export async function runHealthChecks(ctx) {
     check("a capped scan's direct count is a floor, never a total", () =>
       heading("vulnerabilities").includes(formatSectionCount({ shown: 134, total: 134, atLeast: true, qualifier: "direct" })), () => heading("vulnerabilities"));
     root.querySelector('[aria-label="Vulnerability scope"] button:nth-child(1)').click(); await tick();
+    await selectLens("packages");
     check("the outdated heading counts the observed total", () => heading("outdated").includes(formatSectionCount({ shown: 400, total: 1200 })));
     await rescan("hostile");
     button("Copy report").click(); await until(() => copied.at(-1)?.includes("Repository: "));
     check("the copied report carries an incomplete dead-code walk", () => copied.at(-1).includes("170746 of 331397"));
     await rescan("findings");
+    await selectLens("packages");
     check("the outdated section is headed as npm-only", () => has(section("outdated").querySelector("h3"), "Outdated npm packages"));
+    await selectLens("security");
     check("the target census is worded by its owner in the vulnerabilities section", () =>
       flat(section("vulnerabilities").querySelector('[data-testid="audit-coverage"]')) === `${formatAuditCoverage({ found: 2, audited: 1, unaudited: ["cargo:Cargo.lock"] })}.`);
+    await selectLens("packages");
     check("an ecosystem is a definition list that says how many artifacts it is not showing", () => {
       const entries = [...section("packages").querySelectorAll("dl dd ul li")].map(flat);
       return flat(section("packages").querySelector("dl dt")) === "cargo" && entries.length === 5 && entries[4] === "+32 more" && entries.every(entry => !entry.includes(","));
     });
+    await selectLens("security");
     const failing = () => {
       const report = healthReport();
       return { ...report, scanners_ran: ["npm"], audit_complete: false, vulnerabilities: [], audit: { info: 0, low: 0, moderate: 0, high: 0, critical: 0, unknown: 0, total: 0 },

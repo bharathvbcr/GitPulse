@@ -251,6 +251,14 @@
   let requestedSettingsSection = $state<SettingsSectionId | null>(null);
   let isShortcutsOpen = $state(false);
   let isDiagnosticsOpen = $state(false);
+  let diagnosticsInitialTab = $state<"logs" | "system" | "agent-mcp">("logs");
+  let diagnosticsTabSeq = $state(0);
+
+  function showDiagnostics(tab: "logs" | "system" | "agent-mcp" = "logs") {
+    diagnosticsInitialTab = tab;
+    diagnosticsTabSeq += 1;
+    isDiagnosticsOpen = true;
+  }
 
   // The one route to a page of the project's GitHub site: the Help menu and the
   // Diagnostics modal's "Report an issue" both come through here.
@@ -789,9 +797,11 @@
       (error) => diagnostics.warn("boot:exit-listener", error),
     );
 
-    // The command palette opens Diagnostics through this window event.
-    const openDiagnostics = () => {
-      isDiagnosticsOpen = true;
+    // The command palette, HostLoadSegment, and InterruptedAgentsNotice open Diagnostics through this window event.
+    const openDiagnostics = (event?: Event) => {
+      const requested = (event as CustomEvent<{ tab?: string }> | undefined)?.detail?.tab;
+      const tab = requested === "system" || requested === "agent-mcp" || requested === "logs" ? requested : "logs";
+      showDiagnostics(tab);
     };
     window.addEventListener("gitpulse:diagnostics", openDiagnostics);
     track(() => window.removeEventListener("gitpulse:diagnostics", openDiagnostics));
@@ -1821,7 +1831,7 @@
            errors and warnings alike; the palette opens Diagnostics either way. -->
       {#if showsDiagnosticsButton($interfaceStore.diagnosticsButton, $diagnostics.length)}
       <button
-        onclick={() => (isDiagnosticsOpen = true)}
+        onclick={() => showDiagnostics("logs")}
         title="Diagnostics — errors, warnings and crash logs"
         aria-label="Open Diagnostics"
         data-waylode-protected="true"
@@ -2156,7 +2166,7 @@
   </div>
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("diagnostics", error)}>
     {#if diagnosticsMounted}
-      <LazyMount load={loadDiagnosticsModal} name="Diagnostics" props={{ isOpen: isDiagnosticsOpen, onClose: () => (isDiagnosticsOpen = false), onReportIssue: () => openHelpPage("issues/new/choose") }} />
+      <LazyMount load={loadDiagnosticsModal} name="Diagnostics" props={{ isOpen: isDiagnosticsOpen, initialTab: diagnosticsInitialTab, tabRequestSeq: diagnosticsTabSeq, onClose: () => (isDiagnosticsOpen = false), onReportIssue: () => openHelpPage("issues/new/choose") }} />
     {/if}
   </svelte:boundary>
   <Splash />

@@ -10,9 +10,6 @@
   import { onMount } from "svelte";
   import { RotateCw, X } from "@lucide/svelte";
   import { toastStore } from "../stores/toastStore";
-  import { repoStore } from "../stores/repoStore";
-  import { interfaceStore } from "../stores/interfaceStore";
-  import { repoStoreFocus } from "../terminal/sessionFocus";
   import {
     hasUndismissedInterrupted,
     interruptedNoticeText,
@@ -85,17 +82,8 @@
     }
   }
 
-  async function review() {
-    try {
-      interfaceStore.setGlobalSurface("repository");
-      if (!$repoStore.currentPath) {
-        const first = summary.agents.find((offer) => offer.repo_path);
-        if (first) await repoStoreFocus.openRepo(first.repo_path);
-      }
-      repoStore.setActiveTab("insights", "health");
-    } catch (error) {
-      toastStore.error(`Couldn't open Health. ${formatError(error)}`);
-    }
+  function review() {
+    window.dispatchEvent(new CustomEvent("gitpulse:diagnostics", { detail: { tab: "system" } }));
   }
 </script>
 
@@ -153,7 +141,7 @@
         </button>
       {/if}
       {#if agentsVisible}
-        <button type="button" class="gp-btn" data-size="sm" data-testid="interrupted-agents-review" onclick={() => void review()}>
+        <button type="button" class="gp-btn" data-size="sm" data-testid="interrupted-agents-review" onclick={review}>
           Review
         </button>
       {/if}

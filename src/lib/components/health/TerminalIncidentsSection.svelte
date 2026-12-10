@@ -1,6 +1,5 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import HealthSection from "./HealthSection.svelte";
   import { createListenerTracker } from "../../dom/listenerTracker";
   import { ShieldCheck, RotateCw } from "@lucide/svelte";
   import EmptyState from "../EmptyState.svelte";
@@ -119,7 +118,20 @@
   });
 </script>
 
-<HealthSection id="terminal-incidents">
+<section
+  id="diagnostics-section-terminal-incidents"
+  tabindex="-1"
+  aria-labelledby="diagnostics-heading-terminal-incidents"
+  aria-describedby="diagnostics-heading-terminal-incidents-desc"
+  data-diagnostics-section="terminal-incidents"
+  class="scroll-mt-2 space-y-2 focus:outline-hidden"
+>
+  <span id="diagnostics-heading-terminal-incidents-desc" class="sr-only">
+    Terminal sessions that were killed together from outside Waylode, and who sent the signal.
+  </span>
+  <div class="flex items-center justify-between gap-3 flex-wrap">
+    <h3 id="diagnostics-heading-terminal-incidents" class="gp-label">Terminal incidents</h3>
+  </div>
   {#if loadError}
     <div role="alert" class="gp-notice" data-tone="unknown">
       <div class="min-w-0 flex-1">{loadError}</div>
@@ -242,4 +254,4 @@
       compact
     />
   {/if}
-</HealthSection>
+</section>

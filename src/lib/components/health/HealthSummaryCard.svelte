@@ -35,12 +35,16 @@
      * but as text rather than as a control that would scroll nowhere.
      */
     rendered,
+    /** Optional hook invoked before scrolling, e.g. to switch Health lenses. */
+    onJump,
   }: {
     summary: HealthSummary;
     rendered: ReadonlySet<string>;
+    onJump?: (id: string) => void | Promise<void>;
   } = $props();
 
-  function jump(id: string) {
+  async function jump(id: string) {
+    await onJump?.(id);
     const target = document.getElementById(healthSectionDomId(id));
     if (!target) return;
     target.scrollIntoView({ behavior: "smooth", block: "start" });
