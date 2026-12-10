@@ -1,15 +1,20 @@
 //! Wire types for the MANVI host plane (`manvi serve`).
 //!
 //! The transport is NDJSON in both directions: one request object per line on
-//! the child's stdin, exactly one response object per line on its stdout. The
-//! harness ignores unknown request fields and we ignore unknown result fields,
-//! so a newer sidecar can add result fields without breaking this build.
+//! the child's stdin, exactly one response object per line on its stdout. We
+//! always ignore unknown response fields, so a newer sidecar can add result
+//! fields without breaking this build; request strictness is per operation and
+//! recorded in `contracts/serve.ops.schema.json`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Protocol major version this client was written against.
 pub const PROTOCOL_VERSION: i64 = 1;
+/// Lowest protocol major version this client can negotiate during `hello`.
+pub const MIN_PROTOCOL_VERSION: i64 = PROTOCOL_VERSION;
+/// Highest protocol major version this client can negotiate during `hello`.
+pub const MAX_PROTOCOL_VERSION: i64 = PROTOCOL_VERSION;
 
 pub const OP_HELLO: &str = "hello";
 pub const OP_POLICY_CHECK_FILE: &str = "policy.check.file";
@@ -61,6 +66,14 @@ impl std::fmt::Display for WireError {
 pub struct HelloResult {
     #[serde(default)]
     pub protocol: i64,
+    /// Lowest protocol major version the running harness supports. `None` means
+    /// a Manvi build that predates version-range negotiation.
+    #[serde(default)]
+    pub min_protocol: Option<i64>,
+    /// Highest protocol major version the running harness supports. `None` means
+    /// a Manvi build that predates version-range negotiation.
+    #[serde(default)]
+    pub max_protocol: Option<i64>,
     #[serde(default)]
     pub ops: Vec<String>,
     #[serde(default)]
@@ -204,6 +217,23 @@ mod managed_adapter_tests {
             codex_only.managed_adapter("claude"),
             both.managed_adapter("claude")
         );
+    }
+
+    #[test]
+    fn hello_result_reads_optional_protocol_bounds() {
+        let negotiated: HelloResult = serde_json::from_str(
+            r#"{"protocol":1,"min_protocol":1,"max_protocol":2,"ops":["hello"],"posture":"host"}"#,
+        )
+        .unwrap();
+        assert_eq!(negotiated.protocol, 1);
+        assert_eq!(negotiated.min_protocol, Some(1));
+        assert_eq!(negotiated.max_protocol, Some(2));
+
+        let legacy: HelloResult =
+            serde_json::from_str(r#"{"protocol":1,"ops":["hello"],"posture":"host"}"#).unwrap();
+        assert_eq!(legacy.protocol, 1);
+        assert_eq!(legacy.min_protocol, None);
+        assert_eq!(legacy.max_protocol, None);
     }
 
     /// Hostile and malformed handshakes, because this field decides whether a

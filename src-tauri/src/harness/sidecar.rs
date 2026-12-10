@@ -2144,6 +2144,50 @@ fn abandon_spawn(
     HarnessError::Unavailable(why.into())
 }
 
+fn validate_hello_protocol(hello: &HelloResult) -> Result<(), HarnessError> {
+    if let (Some(min), Some(max)) = (hello.min_protocol, hello.max_protocol) {
+        if min <= 0 || max < min || hello.protocol < min || hello.protocol > max {
+            return Err(HarnessError::Protocol(format!(
+                "sidecar reported inconsistent protocol {} with range {}..{}; refusing rather than \
+                 mis-reading a policy decision",
+                hello.protocol, min, max
+            )));
+        }
+        if max < MIN_PROTOCOL_VERSION || min > MAX_PROTOCOL_VERSION {
+            return Err(HarnessError::Protocol(format!(
+                "sidecar supports protocol range {}..{} and this build supports {}..{}; refusing \
+                 rather than mis-reading a policy decision",
+                min, max, MIN_PROTOCOL_VERSION, MAX_PROTOCOL_VERSION
+            )));
+        }
+    } else if let Some(min) = hello.min_protocol {
+        if min <= 0 || hello.protocol < min || min > MAX_PROTOCOL_VERSION {
+            return Err(HarnessError::Protocol(format!(
+                "sidecar protocol {} with min_protocol {} is incompatible with this build ({}..{}); \
+                 refusing rather than mis-reading a policy decision",
+                hello.protocol, min, MIN_PROTOCOL_VERSION, MAX_PROTOCOL_VERSION
+            )));
+        }
+    } else if let Some(max) = hello.max_protocol {
+        if max <= 0 || hello.protocol > max || max < MIN_PROTOCOL_VERSION {
+            return Err(HarnessError::Protocol(format!(
+                "sidecar protocol {} with max_protocol {} is incompatible with this build ({}..{}); \
+                 refusing rather than mis-reading a policy decision",
+                hello.protocol, max, MIN_PROTOCOL_VERSION, MAX_PROTOCOL_VERSION
+            )));
+        }
+    }
+
+    if hello.protocol < MIN_PROTOCOL_VERSION || hello.protocol > MAX_PROTOCOL_VERSION {
+        return Err(HarnessError::Protocol(format!(
+            "sidecar speaks protocol {} and this build speaks {}; refusing rather than \
+             mis-reading a policy decision",
+            hello.protocol, PROTOCOL_VERSION
+        )));
+    }
+    Ok(())
+}
+
 /// The handshake every connection makes, over a pipe or a socket: `hello`, the
 /// protocol this build speaks, and — when the process was given the Claude key
 /// — its promise to keep that key from what it starts. Returning an error
@@ -2154,19 +2198,18 @@ fn handshake_sidecar(
 ) -> Result<Sidecar, HarnessError> {
     let raw = sidecar.call(
         OP_HELLO,
-        Some(serde_json::json!({"protocol": PROTOCOL_VERSION, "host": "gitpulse"})),
+        Some(serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "min_protocol": MIN_PROTOCOL_VERSION,
+            "max_protocol": MAX_PROTOCOL_VERSION,
+            "host": "gitpulse"
+        })),
         hello_timeout(),
     )?;
     let hello: HelloResult = serde_json::from_value(raw)
         .map_err(|e| HarnessError::Protocol(format!("could not decode hello: {}", e)))?;
 
-    if hello.protocol != PROTOCOL_VERSION {
-        return Err(HarnessError::Protocol(format!(
-            "sidecar speaks protocol {} and this build speaks {}; refusing rather than \
-             mis-reading a policy decision",
-            hello.protocol, PROTOCOL_VERSION
-        )));
-    }
+    validate_hello_protocol(&hello)?;
     // The probe in `claude_credential_for` asked the binary on disk; this asks the
     // process that actually holds the key. Returning drops `sidecar`, which
     // stops the child.
@@ -6263,6 +6306,56 @@ while IFS= read -r line; do handle "$line" & done
             hello.op_limits.unwrap()["work.verify.task"].deadline_ms,
             60_000
         );
+    }
+
+    #[test]
+    fn validate_hello_protocol_handles_legacy_and_negotiated_bounds() {
+        let legacy = HelloResult {
+            protocol: PROTOCOL_VERSION,
+            ..HelloResult::default()
+        };
+        assert!(validate_hello_protocol(&legacy).is_ok());
+
+        let negotiated = HelloResult {
+            protocol: 1,
+            min_protocol: Some(1),
+            max_protocol: Some(2),
+            ..HelloResult::default()
+        };
+        assert!(validate_hello_protocol(&negotiated).is_ok());
+
+        let disjoint = HelloResult {
+            protocol: 2,
+            min_protocol: Some(2),
+            max_protocol: Some(3),
+            ..HelloResult::default()
+        };
+        assert!(matches!(
+            validate_hello_protocol(&disjoint),
+            Err(HarnessError::Protocol(_))
+        ));
+
+        let inverted = HelloResult {
+            protocol: 1,
+            min_protocol: Some(2),
+            max_protocol: Some(1),
+            ..HelloResult::default()
+        };
+        assert!(matches!(
+            validate_hello_protocol(&inverted),
+            Err(HarnessError::Protocol(_))
+        ));
+
+        let wrong_version = HelloResult {
+            protocol: 2,
+            min_protocol: Some(1),
+            max_protocol: Some(2),
+            ..HelloResult::default()
+        };
+        assert!(matches!(
+            validate_hello_protocol(&wrong_version),
+            Err(HarnessError::Protocol(_))
+        ));
     }
 
     /// The call is bounded by what Manvi advertised, not by the built-in table:
