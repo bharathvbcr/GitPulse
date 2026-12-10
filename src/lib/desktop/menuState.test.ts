@@ -200,6 +200,46 @@ it("keeps stage-all available for the remaining edits of a partially staged file
   expect(menuActionEnabled(state, "stage-all")).toBe(true);
 });
 
+it("gates patch export and apply actions on repo state and parked operations", () => {
+  const noRepo = model(empty());
+  expect(menuActionEnabled(noRepo, "export-commit-patch")).toBe(false);
+  expect(menuActionEnabled(noRepo, "export-diff-patch")).toBe(false);
+  expect(menuActionEnabled(noRepo, "apply-patch")).toBe(false);
+  expect(menuActionEnabled(noRepo, "apply-mailbox")).toBe(false);
+
+  const cleanRepo = model(loaded());
+  expect(menuActionEnabled(cleanRepo, "export-commit-patch")).toBe(true);
+  expect(menuActionEnabled(cleanRepo, "export-diff-patch")).toBe(false);
+  expect(menuActionEnabled(cleanRepo, "apply-patch")).toBe(true);
+  expect(menuActionEnabled(cleanRepo, "apply-mailbox")).toBe(true);
+
+  const dirtyRepo = model({
+    ...loaded(),
+    statuses: [{ path: "a.ts", status_code: "M", is_staged: false, is_conflicted: false, additions: 2, deletions: 1 }],
+  });
+  expect(menuActionEnabled(dirtyRepo, "export-diff-patch")).toBe(true);
+
+  const parkedRepo = model({
+    ...loaded(),
+    operation: {
+      probeFailed: false,
+      operation: {
+        kind: "ApplyMailbox",
+        current_step: 1,
+        total_steps: 2,
+        head_ref: "main",
+        incoming_ref: null,
+        conflicted_paths: ["a.ts"],
+        conflicted_total: 1,
+        available: ["continue", "skip", "abort"],
+      },
+    },
+  });
+  expect(menuActionEnabled(parkedRepo, "apply-patch")).toBe(false);
+  expect(menuActionEnabled(parkedRepo, "apply-mailbox")).toBe(false);
+  expect(menuActionEnabled(parkedRepo, "export-commit-patch")).toBe(true);
+});
+
 /**
  * The tray is the one surface that is on screen while GitPulse is not, so it is
  * where an agent blocked on the reader has to show. The count is the shared

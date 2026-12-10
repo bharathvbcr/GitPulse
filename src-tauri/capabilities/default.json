@@ -496,6 +496,12 @@
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",
-    "allow-cmd-export-diagnostics-bundle"
+    "allow-cmd-export-diagnostics-bundle",
+    "allow-cmd-export-commit-patch",
+    "allow-cmd-export-diff-patch",
+    "allow-cmd-pick-patch-file",
+    "allow-cmd-check-patch-session",
+    "allow-cmd-apply-patch-session",
+    "allow-cmd-discard-patch-session"
   ]
 }

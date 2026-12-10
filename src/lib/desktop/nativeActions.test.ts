@@ -55,6 +55,10 @@ function handlers(): NativeMenuHandlers & { calls: string[] } {
     stashPop: () => calls.push("stashPop"),
     rebase: () => calls.push("rebase"),
     quickCommit: () => calls.push("quickCommit"),
+    exportCommitPatch: () => calls.push("exportCommitPatch"),
+    exportDiffPatch: () => calls.push("exportDiffPatch"),
+    applyPatch: () => calls.push("applyPatch"),
+    applyMailbox: () => calls.push("applyMailbox"),
     palette: () => calls.push("palette"),
     focusFilter: () => calls.push("focusFilter"),
     openRecent: (path) => calls.push(`recent:${path}`),
@@ -117,7 +121,20 @@ describe("dispatchNativeMenu", () => {
     expect(dispatchNativeMenu({ id: "clone" }, h)).toBe(true);
     expect(dispatchNativeMenu({ id: "fetch" }, h)).toBe(true);
     expect(dispatchNativeMenu({ id: "quick-commit" }, h)).toBe(true);
-    expect(h.calls).toEqual(["open", "clone", "fetch", "quickCommit"]);
+    expect(dispatchNativeMenu({ id: "export-commit-patch" }, h)).toBe(true);
+    expect(dispatchNativeMenu({ id: "export-diff-patch" }, h)).toBe(true);
+    expect(dispatchNativeMenu({ id: "apply-patch" }, h)).toBe(true);
+    expect(dispatchNativeMenu({ id: "apply-mailbox" }, h)).toBe(true);
+    expect(h.calls).toEqual([
+      "open",
+      "clone",
+      "fetch",
+      "quickCommit",
+      "exportCommitPatch",
+      "exportDiffPatch",
+      "applyPatch",
+      "applyMailbox",
+    ]);
   });
 
   it("opens settings from the app menu", () => {
@@ -261,6 +278,10 @@ describe("dispatchNativeMenu — every id reaches its own handler", () => {
     ["stash-pop", "stashPop", "stashPop"],
     ["rebase", "rebase", "rebase"],
     ["quick-commit", "quickCommit", "quickCommit"],
+    ["export-commit-patch", "exportCommitPatch", "exportCommitPatch"],
+    ["export-diff-patch", "exportDiffPatch", "exportDiffPatch"],
+    ["apply-patch", "applyPatch", "applyPatch"],
+    ["apply-mailbox", "applyMailbox", "applyMailbox"],
     ["palette", "palette", "palette"],
     ["focus-filter", "focusFilter", "focusFilter"],
     // Workspace-scoped, so it is its own id rather than a `tab-*` one; this

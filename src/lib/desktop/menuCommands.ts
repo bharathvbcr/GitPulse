@@ -19,6 +19,13 @@ import { themeStore } from "../stores/themeStore";
 import { disabledFeatures } from "../features/featureStore";
 import { hostPlatform } from "../stores/platformStore";
 import { isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
+import {
+  exportCommitPatch as runExportCommitPatch,
+  exportDiffPatch as runExportDiffPatch,
+  suggestedCommitPatchName,
+  type PatchApplyMode,
+} from "../patches/patchActions";
+import { openApplyPatchDialog } from "../patches/applyPatchModalStore";
 
 /** Repository identity folds case on Windows and macOS, not on Linux. */
 const pathOptions = (): PathIdentityOptions => ({ caseInsensitive: isCaseInsensitiveFs() });
@@ -37,6 +44,9 @@ export interface MenuCommandDeps {
   reveal: typeof revealRepository;
   open: typeof openExternal;
   commitId: (path: string, ref: string) => Promise<string>;
+  exportCommitPatch?: (path: string, commitId: string, suggestedName?: string) => Promise<string | null>;
+  exportDiffPatch?: (path: string) => Promise<string | null>;
+  openApplyPatch?: (path: string, defaultMode: PatchApplyMode) => Promise<boolean>;
   error: (message: string) => void;
   success: (message: string) => void;
   activity: (path: string, id: string | null) => void;
@@ -49,6 +59,10 @@ export function defaultMenuCommandDeps(): MenuCommandDeps {
     quickCommit: () => promptQuickCommit(),
     askText, askConfirm, copy: copyText, reveal: revealRepository, open: openExternal,
     commitId: async (repoPath, ref) => ref === "HEAD" ? invoke<string>("cmd_get_head_id", { repoPath }) : ref,
+    exportCommitPatch: (repoPath, commitId, suggestedName) =>
+      runExportCommitPatch(repoPath, commitId, suggestedName),
+    exportDiffPatch: (repoPath) => runExportDiffPatch(repoPath, "head"),
+    openApplyPatch: (repoPath, defaultMode) => openApplyPatchDialog(repoPath, defaultMode),
     error: (message) => toastStore.error(message), success: (message) => toastStore.success(message),
     activity: (path, id) => menuActivity.update((activity) => {
       const next = { ...activity };
@@ -127,6 +141,28 @@ export function createMenuCommands(deps: MenuCommandDeps = defaultMenuCommandDep
         initialValue: branch, confirmLabel: "Rename" }))?.trim();
       if (!name || name === branch || !stillCurrent(state, "rename-branch")) return;
       await outcome(() => deps.repo.renameBranch(branch, name), `Renamed branch to ${name}`);
+    }),
+    exportCommitPatch: () => run("export-commit-patch", async (state) => {
+      if (!state.currentPath) return;
+      const oid = await deps.commitId(state.currentPath, state.selectedCommitId ?? "HEAD");
+      if (!stillCurrent(state, "export-commit-patch")) return;
+      const exportFn = deps.exportCommitPatch ?? ((path, id, name) => runExportCommitPatch(path, id, name));
+      await exportFn(state.currentPath, oid, suggestedCommitPatchName(oid));
+    }),
+    exportDiffPatch: () => run("export-diff-patch", async (state) => {
+      if (!state.currentPath) return;
+      const exportFn = deps.exportDiffPatch ?? ((path) => runExportDiffPatch(path, "head"));
+      await exportFn(state.currentPath);
+    }),
+    applyPatch: () => run("apply-patch", async (state) => {
+      if (!state.currentPath) return;
+      const openFn = deps.openApplyPatch ?? ((path, mode) => openApplyPatchDialog(path, mode));
+      await openFn(state.currentPath, "working_tree");
+    }),
+    applyMailbox: () => run("apply-mailbox", async (state) => {
+      if (!state.currentPath) return;
+      const openFn = deps.openApplyPatch ?? ((path, mode) => openApplyPatchDialog(path, mode));
+      await openFn(state.currentPath, "mailbox");
     }),
     operationContinue: operate("continue"), operationAbort: operate("abort"), operationSkip: operate("skip"),
     copyRepoPath: copy("copy-repo-path", "Repository path", async (state) => state.currentPath),

@@ -1,6 +1,8 @@
 import { get } from "svelte/store";
-import { Bot, Bug, Compass, MessagesSquare, CircleUserRound, Download, FileCode, FolderGit2, FolderOpen, GitBranch, GitCommit, Keyboard, Layers, LayoutGrid, Lock, Moon, Percent, Plug, Plus, RefreshCw, Search, Settings, SquareArrowOutUpRight, Terminal, Trash2, Upload, Wrench, X } from "@lucide/svelte";
+import { Bot, Bug, Compass, MessagesSquare, CircleUserRound, Download, FileCode, FileDown, FileUp, FolderGit2, FolderOpen, GitBranch, GitCommit, Keyboard, Layers, LayoutGrid, Lock, Moon, Percent, Plug, Plus, RefreshCw, Search, Settings, SquareArrowOutUpRight, Terminal, Trash2, Upload, Wrench, X } from "@lucide/svelte";
 import { repoStore, type MutationTarget, type RepoState } from "../stores/repoStore";
+import { exportCommitPatch, exportDiffPatch, suggestedCommitPatchName } from "../patches/patchActions";
+import { openApplyPatchDialog } from "../patches/applyPatchModalStore";
 import { themeStore } from "../stores/themeStore";
 import { interfaceStore } from "../stores/interfaceStore";
 import { askText } from "../stores/modalStore";
@@ -379,6 +381,31 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "clean_branches", label: "Clean stale / dead branches…", description: "Identify and safely prune merged and stale branches with deadbranch", category: "Git actions", icon: Trash2, closeBefore: true, disabledReason: unavailable, action: () => dispatch("gitpulse:branch-cleanup") },
     { id: "stash", label: "Stash working tree", category: "Git actions", icon: Layers, disabledReason: worktree ?? (state.statuses.length ? undefined : "The working tree is clean."), action: () => repoStore.stashSave(undefined, undefined, target) },
     { id: "stash_pop", label: "Pop stash", description: state.stashEntries[0]?.subject ?? "Apply and remove the latest stash", category: "Git actions", icon: Layers, disabledReason: worktree ?? (state.stashFailed ? "Stash status is unavailable. Refresh first." : !state.stashEntries.length ? "No stash entries in this repository." : undefined), action: () => repoStore.stashPop(target) },
+    { id: "export_commit_patch", label: "Export selected commit as patch", description: "Save git format-patch output for the selected commit as a .patch file", keywords: "patch export format-patch commit diff", category: "Git actions", icon: FileDown, closeBefore: true, disabledReason: unavailable ?? (!state.selectedCommitId ? "Select a commit first." : undefined), action: async () => {
+      checkOrigin();
+      const path = get(repoStore).currentPath;
+      const oid = state.selectedCommitId;
+      if (!path || !oid) return;
+      await exportCommitPatch(path, oid, suggestedCommitPatchName(oid));
+    } },
+    { id: "export_diff_patch", label: "Export working tree diff as patch", description: "Save local working-tree and staged changes as a .patch file", keywords: "patch export diff working tree unstaged staged", category: "Git actions", icon: FileDown, closeBefore: true, disabledReason: worktree ?? (state.statuses.length ? undefined : "The working tree is clean."), action: async () => {
+      checkOrigin();
+      const path = get(repoStore).currentPath;
+      if (!path) return;
+      await exportDiffPatch(path, "head");
+    } },
+    { id: "apply_patch", label: "Apply patch file", description: "Pick a .patch or .diff file, preview dry-run stats, and apply to working tree or index", keywords: "patch apply diff mbox import", category: "Git actions", icon: FileUp, closeBefore: true, disabledReason: worktree, action: async () => {
+      checkOrigin();
+      const path = get(repoStore).currentPath;
+      if (!path) return;
+      await openApplyPatchDialog(path, "working_tree", target);
+    } },
+    { id: "apply_mailbox", label: "Apply mailbox series (git am)", description: "Pick a .patch or .mbox file and apply commits with preserved author metadata", keywords: "patch apply mailbox mbox git am series import", category: "Git actions", icon: FileUp, closeBefore: true, disabledReason: worktree, action: async () => {
+      checkOrigin();
+      const path = get(repoStore).currentPath;
+      if (!path) return;
+      await openApplyPatchDialog(path, "mailbox", target);
+    } },
     ...views,
     ...explorerToggles,
     ...PALETTE_MODES.filter(entry => entry.mode !== "commands").map(entry => ({ id: `search:${entry.mode}`, label: `Search ${entry.label.toLowerCase()}`, description: entry.hint, category: "Search", icon: Search, keepOpen: true, action: () => changeMode(entry.mode) })),

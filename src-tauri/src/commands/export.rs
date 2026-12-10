@@ -38,6 +38,7 @@ pub enum ExportKind {
     TerminalOutput,
     Theme,
     PulseCard,
+    Patch,
 }
 
 /// The panel's fixed wording and the file type for one kind.
@@ -69,6 +70,12 @@ impl ExportKind {
                 filter: "SVG image",
                 extension: "svg",
                 default_stem: "gitpulse-pulse-card",
+            },
+            ExportKind::Patch => ExportFormat {
+                title: "Export patch",
+                filter: "Patch",
+                extension: "patch",
+                default_stem: "changes",
             },
         }
     }
@@ -260,6 +267,10 @@ mod export_tests {
             plan_export(ExportKind::TerminalOutput, "terminal-output.txt", 10).expect("plan");
         assert_eq!(terminal.format.extension, "txt");
         assert_eq!(terminal.file_name, "terminal-output.txt");
+        let patch = plan_export(ExportKind::Patch, "0001-fix.patch", 10).expect("plan");
+        assert_eq!(patch.format.extension, "patch");
+        assert_eq!(patch.format.filter, "Patch");
+        assert_eq!(patch.file_name, "0001-fix.patch");
     }
 
     #[test]
@@ -312,13 +323,15 @@ mod export_tests {
     #[test]
     fn the_kind_arrives_in_snake_case() {
         let kinds: Vec<ExportKind> =
-            serde_json::from_str(r#"["terminal_output","theme","pulse_card"]"#).expect("parse");
+            serde_json::from_str(r#"["terminal_output","theme","pulse_card","patch"]"#)
+                .expect("parse");
         assert_eq!(
             kinds,
             vec![
                 ExportKind::TerminalOutput,
                 ExportKind::Theme,
-                ExportKind::PulseCard
+                ExportKind::PulseCard,
+                ExportKind::Patch,
             ]
         );
         assert!(serde_json::from_str::<ExportKind>(r#""anything_else""#).is_err());

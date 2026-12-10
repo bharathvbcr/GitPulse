@@ -572,3 +572,80 @@ fn the_commit_graph_write_runs_the_previewed_and_judged_line() {
     let again = tauri::async_runtime::block_on(cmd_commit_graph_write(repo, preview.argv));
     assert!(again.is_err(), "a fresh graph offers no second write");
 }
+
+#[cfg(unix)]
+#[test]
+fn external_patch_apply_and_mailbox_run_the_judged_line_and_honor_denial() {
+    use crate::engine::PatchApplyMode;
+
+    let make_patch = |fx: &Fixture| -> Vec<u8> {
+        std::fs::write(fx.path().join("app.txt"), "one\ntwo\n").unwrap();
+        git(fx.path(), &["add", "app.txt"]);
+        git(fx.path(), &["commit", "-m", "feat: add two"]);
+        let patch = git_out(fx.path(), &["format-patch", "--stdout", "-1", "HEAD"]);
+        git(fx.path(), &["reset", "--hard", "HEAD~1"]);
+        patch.into_bytes()
+    };
+
+    // Denied: nothing mutates and git apply / git am is never spawned.
+    let fx = Fixture::new(DENY);
+    let patch = make_patch(&fx);
+    let store = PatchSessionStore::default();
+    let repo_root = validate_repo(&fx.repo).expect("repo");
+    let token = store.insert(repo_root, patch);
+    let (result, seen) = fx.observe(apply_patch_session_inner(
+        fx.repo.clone(),
+        token,
+        PatchApplyMode::WorkingTree,
+        false,
+        &store,
+    ));
+    assert_blocked(result);
+    seen.assert_nothing_mutated("denied external patch apply");
+    assert_eq!(
+        std::fs::read_to_string(fx.path().join("app.txt")).unwrap(),
+        "one\n"
+    );
+    drop(fx);
+
+    // Allowed: WorkingTree, Index, and Mailbox each spawn the exact judged line.
+    let fx = Fixture::new(ALLOW);
+    let patch = make_patch(&fx);
+    let store = PatchSessionStore::default();
+    let repo_root = validate_repo(&fx.repo).expect("repo");
+
+    let token_wt = store.insert(repo_root.clone(), patch.clone());
+    let (result, seen) = fx.observe(apply_patch_session_inner(
+        fx.repo.clone(),
+        token_wt,
+        PatchApplyMode::WorkingTree,
+        false,
+        &store,
+    ));
+    assert!(result.expect("working tree apply").output.applied);
+    seen.assert_run_as_judged("apply external patch to working tree", 1);
+    git(fx.path(), &["checkout", "--", "app.txt"]);
+
+    let token_idx = store.insert(repo_root.clone(), patch.clone());
+    let (result, seen) = fx.observe(apply_patch_session_inner(
+        fx.repo.clone(),
+        token_idx,
+        PatchApplyMode::Index,
+        true,
+        &store,
+    ));
+    assert!(result.expect("index apply").output.applied);
+    seen.assert_run_as_judged("apply external patch to index --3way", 1);
+    git(fx.path(), &["reset", "--hard", "HEAD"]);
+
+    let token_am = store.insert(repo_root, patch);
+    let (result, seen) = fx.observe(apply_patch_session_inner(
+        fx.repo.clone(),
+        token_am,
+        PatchApplyMode::Mailbox,
+        true,
+        &store,
+    ));
+    assert!(result.expect("mailbox apply").output.applied);
+    seen.assert_run_as_judged("apply mailbox series (git am --3way)", 1);
+}

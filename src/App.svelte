@@ -173,6 +173,8 @@
   // Opened from the first-run card, the tools panels and the palette, never
   // at startup; it renders nothing until `onboardingStore.wizard.open`.
   const loadSetupWizard = () => import("./lib/components/onboarding/SetupWizard.svelte");
+  const loadApplyPatchModal = () => import("./lib/components/ApplyPatchModal.svelte");
+  import { applyPatchModal } from "./lib/patches/applyPatchModalStore";
   import RepoTabBar from "./lib/components/RepoTabBar.svelte";
   import ViewBar from "./lib/components/ViewBar.svelte";
   import PromptModal from "./lib/components/PromptModal.svelte";
@@ -2152,6 +2154,9 @@
   <div data-waylode-protected="true" class="contents">
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>
       <PromptModal />
+      {#if $applyPatchModal}
+        <LazyMount load={loadApplyPatchModal} name="Apply patch" />
+      {/if}
     </svelte:boundary>
   </div>
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("diagnostics", error)}>
