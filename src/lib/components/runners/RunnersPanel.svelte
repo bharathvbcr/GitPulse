@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { untrack } from "svelte";
   import {
     Cloud,
     Cpu,
@@ -15,6 +15,7 @@
     Trash2,
     Wrench,
   } from "@lucide/svelte";
+  import Skeleton from "../Skeleton.svelte";
   import RunnerApprovals from "./RunnerApprovals.svelte";
   import RunnerProbeFindings from "./RunnerProbeFindings.svelte";
   import BringBackReview from "./BringBackReview.svelte";
@@ -23,67 +24,19 @@
     VM_SIZES,
     RUNNER_LAUNCHERS,
     RUNNER_PERMISSION_MODES,
-    addRunner,
-    bringBackRunnerSession,
-    cleanupRunnerSession,
-    createProvisionedVm,
     formatCentsUsd,
     formatRunnerBytes,
-    getCloudVmsConfig,
-    getProvisionStatus,
-    getRunnerStatus,
-    grantRunnerApproval,
-    isValidHostPublicKeyFormat,
-    listRunnerApprovals,
-    parseBudgetCapCents,
     parseHourlyEstimateCents,
     parseWholeNumber,
-    probeNotice,
-    removeRunnerMacSigninToken,
-    revokeRunnerApproval,
-    saveRunnerMacSigninToken,
-    setRunnerMacSignin,
-    listRunnerSessions,
-    listRunners,
-    probeRunner,
-    reconnectRunnerSession,
-    removeRunner,
-    saveCloudVmsConfig,
-    setProvisionBudget,
-    startRunnerSession,
-    stopRunnerSession,
-    teardownProvisionedVm,
-    type ApprovalList,
-    type ApprovalTier,
+    startSigninChoices,
     type CloudVmView,
-    type CloudVmsConfigInput,
-    type CloudVmsConfigView,
-    type ProvisionBudgetView,
     type RunnerLauncher,
     type RunnerPermissionMode,
-    type RunnerSession,
-    startSigninChoices,
-    type RunnerStatus,
-    type RunnerView,
-    type SnapshotReview,
   } from "../../runners/client";
+  import { runnersStore } from "../../runners/runnersStore.svelte";
   import { currentRepoPath } from "../../stores/repoStore";
-  import { formatError } from "../../ui/formatError";
 
   let { active = true }: { active?: boolean } = $props();
-
-  let status = $state<RunnerStatus | null>(null);
-  let runners = $state<RunnerView[]>([]);
-  let sessions = $state<RunnerSession[]>([]);
-  let budget = $state<ProvisionBudgetView | null>(null);
-  let approvals = $state<ApprovalList | null>(null);
-  // True until the first approvals read settles, so "couldn't be read" is never shown for "not read yet".
-  let approvalsPending = $state(true);
-  let cloudConfig = $state<CloudVmsConfigView | null>(null);
-  let loading = $state(false);
-  let error = $state<string | null>(null);
-  let notice = $state<string | null>(null);
-  let busyId = $state<string | null>(null);
 
   // Add runner form
   let newAlias = $state("");
@@ -97,17 +50,6 @@
   let startPrompt = $state("");
   /** A named sign-in account for this start; blank uses the host's own setting. */
   let startAccount = $state("");
-  /** The accounts this start can pick from; empty hides the picker. */
-  const startChoices = $derived(startSigninChoices(approvals, startRunnerId, startLauncher));
-  let lastBringBack = $state<SnapshotReview | null>(null);
-
-  // Cloud VMs config & budget form
-  let budgetCapDollars = $state("50");
-  let cfgRegion = $state("us-east-1");
-  let cfgProfile = $state("");
-  let cfgOwnerTag = $state("solo");
-  let cfgInstanceType = $state("t3.large");
-  let cfgIdleSeconds = $state("3600");
 
   // Provision VM form
   let vmAlias = $state("");
@@ -120,284 +62,72 @@
   let vmHourlyCents = $state<string | number | null>("");
   let teardownConfirmId = $state<string | null>(null);
 
-  async function refreshAll() {
-    loading = true;
-    error = null;
-    try {
-      const [nextStatus, nextRunners, nextSessions, nextBudget, nextCfg] = await Promise.all([
-        getRunnerStatus(),
-        listRunners(),
-        listRunnerSessions($currentRepoPath),
-        getProvisionStatus(),
-        getCloudVmsConfig(),
-      ]);
-      status = nextStatus;
-      runners = nextRunners;
-      sessions = nextSessions;
-      budget = nextBudget;
-      cloudConfig = nextCfg;
-      if (!startRunnerId && nextRunners[0]) {
-        startRunnerId = nextRunners[0].id;
-      }
-      if (nextCfg) {
-        cfgRegion = nextCfg.region || "us-east-1";
-        cfgProfile = nextCfg.profile || "";
-        cfgOwnerTag = nextCfg.owner_tag || "solo";
-        cfgInstanceType = nextCfg.instance_type ?? "t3.large";
-        cfgIdleSeconds = String(nextCfg.idle_destroy_after_s ?? 3600);
-        budgetCapDollars = String(Math.round((nextCfg.monthly_budget_cap_cents || nextBudget.monthly_cap_cents || 5000) / 100));
-      }
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      loading = false;
-    }
-    // After the rest has rendered: the approvals read asks ssh about every approved host.
-    void refreshApprovals();
-  }
+  const sessionSlice = $derived(runnersStore.getSessionsSlice($currentRepoPath));
+  const sessions = $derived(sessionSlice.sessions);
+  const lastBringBack = $derived(sessionSlice.lastBringBack);
+  /** The accounts this start can pick from; empty hides the picker. */
+  const startChoices = $derived(startSigninChoices(runnersStore.approvals, startRunnerId, startLauncher));
 
   $effect(() => {
-    if (active) void refreshAll();
+    if (!active) return;
+    untrack(() => {
+      void runnersStore.refreshGlobal();
+    });
   });
 
-  onMount(() => {
-    if (active && !status && !loading) void refreshAll();
+  $effect(() => {
+    if (!active) return;
+    const repo = $currentRepoPath;
+    untrack(() => {
+      void runnersStore.refreshSessions(repo);
+    });
+  });
+
+  $effect(() => {
+    if (!startRunnerId && runnersStore.runners[0]) {
+      startRunnerId = runnersStore.runners[0].id;
+    }
   });
 
   async function handleAddRunner(event: SubmitEvent) {
     event.preventDefault();
-    if (!newAlias.trim()) {
-      error = "Enter an ~/.ssh/config Host alias.";
-      return;
-    }
-    if (!isValidHostPublicKeyFormat(newHostKey)) {
-      error = "A pinned SSH host public key (<type> <base64>) is required — Waylode never trusts on first connection (no TOFU).";
-      return;
-    }
-    busyId = "add-runner";
-    error = null;
-    notice = null;
-    try {
-      const added = await addRunner(newAlias, newLabel || null, newHostKey);
-      runners = [...runners, added];
+    const added = await runnersStore.addRunner(newAlias, newLabel, newHostKey);
+    if (added) {
       if (!startRunnerId) startRunnerId = added.id;
       newAlias = "";
       newLabel = "";
       newHostKey = "";
-      notice = `Added SSH runner "${added.label}" with pinned host key.`;
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      busyId = null;
-    }
-  }
-
-  async function handleProbe(runnerId: string) {
-    busyId = `probe:${runnerId}`;
-    error = null;
-    notice = null;
-    try {
-      const probe = await probeRunner(runnerId);
-      runners = runners.map((r) => (r.id === runnerId ? { ...r, last_probe: probe } : r));
-      notice = probeNotice(probe);
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      busyId = null;
     }
   }
 
   async function handleRemoveRunner(runnerId: string) {
-    busyId = `remove:${runnerId}`;
-    error = null;
-    notice = null;
-    try {
-      await removeRunner(runnerId);
-      runners = runners.filter((r) => r.id !== runnerId);
-      if (startRunnerId === runnerId) startRunnerId = runners[0]?.id ?? "";
-      notice = "Removed runner.";
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      busyId = null;
+    const removed = await runnersStore.removeRunner(runnerId);
+    if (removed && startRunnerId === runnerId) {
+      startRunnerId = runnersStore.runners[0]?.id ?? "";
     }
   }
 
   async function handleStartSession(event: SubmitEvent) {
     event.preventDefault();
-    const repo = $currentRepoPath;
-    if (!repo) {
-      error = "Open a repository first to start a remote runner session.";
-      return;
-    }
-    if (!startRunnerId) {
-      error = "Select a runner first.";
-      return;
-    }
-    busyId = "start-session";
-    error = null;
-    notice = null;
-    try {
-      const started = await startRunnerSession({
-        repoPath: repo,
-        runnerId: startRunnerId,
-        launcher: startLauncher,
-        permissionMode: startMode,
-        acknowledged: false,
-        prompt: startPrompt || null,
-        // Only a name the picker still offers: one picked before the runner,
-        // launcher or switch changed, or since removed, is not sent.
-        signinAccount: startChoices.includes(startAccount) ? startAccount : null,
-      });
-      sessions = [started.session, ...sessions];
+    const repo = sessionSlice.repoPath ?? $currentRepoPath;
+    const started = await runnersStore.startSession({
+      repoPath: repo,
+      runnerId: startRunnerId,
+      launcher: startLauncher,
+      permissionMode: startMode,
+      prompt: startPrompt,
+      // Only a name the picker still offers: one picked before the runner,
+      // launcher or switch changed, or since removed, is not sent.
+      signinAccount: startChoices.includes(startAccount) ? startAccount : null,
+    });
+    if (started) {
       startPrompt = "";
-      notice = `Started remote ${started.session.launcher} session ${started.session.id} (tab ${started.terminal.id}).`;
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      busyId = null;
     }
   }
-
-  async function handleReconnect(sessionId: string) {
-    busyId = `reconnect:${sessionId}`;
-    error = null;
-    try {
-      const term = await reconnectRunnerSession({ sessionId });
-      notice = `Reconnected session ${sessionId} in terminal tab ${term.id}.`;
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      busyId = null;
-    }
-  }
-
-  async function handleStopSession(sessionId: string) {
-    busyId = `stop:${sessionId}`;
-    error = null;
-    try {
-      const outcome = await stopRunnerSession(sessionId);
-      notice = `${outcome.result}: ${outcome.detail}`;
-      sessions = await listRunnerSessions($currentRepoPath);
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      busyId = null;
-    }
-  }
-
-  async function handleBringBack(sessionId: string) {
-    busyId = `bringback:${sessionId}`;
-    error = null;
-    try {
-      const review = await bringBackRunnerSession(sessionId);
-      lastBringBack = review;
-      notice = `Brought back ${review.files_total} file(s) to quarantine ref ${review.quarantine_ref}${review.files_truncated ? " (the list shown is partial)" : ""}.`;
-      sessions = await listRunnerSessions($currentRepoPath);
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      busyId = null;
-    }
-  }
-
-  async function handleCleanup(sessionId: string) {
-    busyId = `cleanup:${sessionId}`;
-    error = null;
-    try {
-      await cleanupRunnerSession(sessionId);
-      sessions = sessions.filter((s) => s.id !== sessionId);
-      notice = `Cleaned up remote files for session ${sessionId}.`;
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      busyId = null;
-    }
-  }
-
-  async function refreshApprovals() {
-    // A failed read shows "could not be read", never an empty list.
-    approvals = await listRunnerApprovals().catch(() => null);
-    approvalsPending = false;
-  }
-
-  async function approvalAction(id: string, run: () => Promise<unknown>, done: string) {
-    busyId = id;
-    error = null;
-    notice = null;
-    try {
-      await run();
-      notice = done;
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      busyId = null;
-      await refreshApprovals();
-    }
-  }
-
-  const handleGrant = (runnerId: string, tier: ApprovalTier, remotePath: string | null) =>
-    approvalAction(
-      "approval-grant",
-      () => grantRunnerApproval(runnerId, tier, remotePath),
-      "Approved. The Mac confirmed it.",
-    );
-  const handleRevoke = (approvalId: string) =>
-    approvalAction(`revoke:${approvalId}`, () => revokeRunnerApproval(approvalId), "Approval revoked.");
-  const accountLabel = (account: string | null) => (account ? `the '${account}' account` : "the unnamed token");
-  const handleToggleSignin = (approvalId: string, enabled: boolean, account: string | null) =>
-    approvalAction(
-      `signin:${approvalId}`,
-      () => setRunnerMacSignin(approvalId, enabled, account),
-      enabled
-        ? `This host now uses your Mac's Claude sign-in (${accountLabel(account)}).`
-        : "This host no longer uses your Mac's Claude sign-in.",
-    );
-  // The notice never carries the token, and a failed save's message comes from the backend, which redacts it.
-  const handleSaveToken = (token: string, account: string | null) =>
-    approvalAction(
-      "token-save",
-      () => saveRunnerMacSigninToken(token, account),
-      `Sign-in token for ${accountLabel(account)} saved in the Keychain.`,
-    );
-  const handleRemoveToken = (account: string | null) =>
-    approvalAction(
-      `token-remove:${account ?? ""}`,
-      () => removeRunnerMacSigninToken(account),
-      `Sign-in token for ${accountLabel(account)} removed from the Keychain.`,
-    );
 
   async function handleSaveCloudConfig(event: SubmitEvent) {
     event.preventDefault();
-    const cap = parseBudgetCapCents(budgetCapDollars);
-    const idle = parseWholeNumber(cfgIdleSeconds, "an idle time in seconds", 60);
-    if (!cap.ok || !idle.ok) {
-      error = (!cap.ok ? cap.error : !idle.ok ? idle.error : "") || "Check the cloud settings.";
-      notice = null;
-      return;
-    }
-    const capCents = cap.value;
-    const input: CloudVmsConfigInput = {
-      provider: "aws",
-      region: cfgRegion.trim() || "us-east-1",
-      profile: cfgProfile.trim(),
-      owner_tag: cfgOwnerTag.trim() || "solo",
-      monthly_budget_cap_cents: capCents,
-      instance_type: cfgInstanceType.trim() || null,
-      idle_destroy_after_s: idle.value,
-    };
-    busyId = "save-cloud-cfg";
-    error = null;
-    notice = null;
-    try {
-      cloudConfig = await saveCloudVmsConfig(input);
-      budget = await setProvisionBudget(capCents);
-      notice = `Saved BYOK AWS cloud-vms.json (${cloudConfig.region}, cap ${formatCentsUsd(capCents)}/mo).`;
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      busyId = null;
-    }
+    await runnersStore.saveCloudConfig();
   }
 
   async function handleProvisionVm(event: SubmitEvent) {
@@ -406,31 +136,26 @@
     // Blank is allowed: Waylode prices the sizes it knows. A typed value must be a real one.
     const estimate = parseHourlyEstimateCents(vmHourlyCents);
     if (!idle.ok || !estimate.ok) {
-      error = (!idle.ok ? idle.error : !estimate.ok ? estimate.error : "") || "Check the VM settings.";
-      notice = null;
+      runnersStore.setError(
+        (!idle.ok ? idle.error : !estimate.ok ? estimate.error : "") || "Check the VM settings.",
+      );
       return;
     }
-    busyId = "provision-vm";
-    error = null;
-    notice = null;
-    try {
-      const created = await createProvisionedVm({
+    const created = await runnersStore.provisionVm(
+      {
         alias: vmAlias.trim(),
         label: vmLabel.trim(),
         kind: "aws-ec2",
         size: vmSize,
-        region: vmRegion.trim() || cfgRegion.trim() || "us-east-1",
+        region: vmRegion.trim() || runnersStore.draftCloudConfig.region.trim() || "us-east-1",
         idle_destroy_after_s: idle.value,
         estimated_hourly_cents: estimate.value,
-      });
+      },
+      sessionSlice.repoPath ?? $currentRepoPath,
+    );
+    if (created) {
       vmAlias = "";
       vmLabel = "";
-      notice = `Provisioned Cloud VM runner "${created.label}" (${created.alias}).`;
-      await refreshAll();
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      busyId = null;
     }
   }
 
@@ -439,18 +164,13 @@
       teardownConfirmId = vm.id;
       return;
     }
-    busyId = `teardown:${vm.id}`;
-    error = null;
-    notice = null;
-    try {
-      const out = await teardownProvisionedVm(vm.id, confirmed);
+    const done = await runnersStore.teardownVm(
+      vm.id,
+      confirmed,
+      sessionSlice.repoPath ?? $currentRepoPath,
+    );
+    if (done) {
       teardownConfirmId = null;
-      notice = `${out.result}: ${out.detail}`;
-      await refreshAll();
-    } catch (err) {
-      error = formatError(err);
-    } finally {
-      busyId = null;
     }
   }
 </script>
@@ -460,7 +180,12 @@
     <div class="flex items-center gap-2 min-w-0">
       <Server size={15} class="text-accent shrink-0" />
       <div>
-        <h3 class="text-xs font-semibold text-textPrimary">Remote SSH Runners &amp; Cloud VMs</h3>
+        <div class="flex items-center gap-2">
+          <h3 class="text-xs font-semibold text-textPrimary">Remote SSH Runners &amp; Cloud VMs</h3>
+          {#if runnersStore.syncing && runnersStore.globalLoaded}
+            <span class="gp-chip" data-tone="neutral" data-testid="runners-syncing-badge">Syncing…</span>
+          {/if}
+        </div>
         <p class="text-micro text-textMuted">
           Your own hosts and your own AWS account. No Waylode account, no relay; host keys are pinned.
         </p>
@@ -470,37 +195,37 @@
       type="button"
       class="gp-btn"
       data-size="sm"
-      disabled={loading}
-      onclick={() => void refreshAll()}
+      disabled={runnersStore.loading || runnersStore.syncing}
+      onclick={() => void runnersStore.refreshAll($currentRepoPath, { force: true })}
       data-testid="runners-refresh"
     >
-      <RefreshCw size={11} class={loading ? "animate-spin" : ""} />
+      <RefreshCw size={11} class={runnersStore.loading || runnersStore.syncing ? "animate-spin" : ""} />
       <span>Refresh</span>
     </button>
   </header>
 
-  {#if status}
+  {#if runnersStore.status}
     <div class="flex flex-wrap items-center gap-2 text-micro text-textMuted" data-testid="runners-status-strip">
-      <span class="gp-chip" data-tone={status.primary ? "ok" : "warn"}>
-        <ShieldCheck size={10} /> Primary ({status.build})
+      <span class="gp-chip" data-tone={runnersStore.status.primary ? "ok" : "warn"}>
+        <ShieldCheck size={10} /> Primary ({runnersStore.status.build})
       </span>
-      <span class="gp-chip" data-tone={status.platform_supported ? "neutral" : "warn"}>
-        {status.platform_supported ? "SSH transport supported" : "SSH transport unsupported on this OS"}
+      <span class="gp-chip" data-tone={runnersStore.status.platform_supported ? "neutral" : "warn"}>
+        {runnersStore.status.platform_supported ? "SSH transport supported" : "SSH transport unsupported on this OS"}
       </span>
-      <span class="gp-chip" data-tone={status.multiplexing ? "ok" : "neutral"} title={status.multiplexing_note ?? undefined}>
-        Multiplexing: {status.multiplexing ? "on" : "off"}
+      <span class="gp-chip" data-tone={runnersStore.status.multiplexing ? "ok" : "neutral"} title={runnersStore.status.multiplexing_note ?? undefined}>
+        Multiplexing: {runnersStore.status.multiplexing ? "on" : "off"}
       </span>
-      {#if status.problem || status.kill_switch_problem}
-        <span class="gp-chip" data-tone="danger">{status.problem ?? status.kill_switch_problem}</span>
+      {#if runnersStore.status.problem || runnersStore.status.kill_switch_problem}
+        <span class="gp-chip" data-tone="danger">{runnersStore.status.problem ?? runnersStore.status.kill_switch_problem}</span>
       {/if}
     </div>
   {/if}
 
-  {#if error}
-    <div class="gp-notice text-meta" data-tone="danger" role="alert" data-testid="runners-error">{error}</div>
+  {#if runnersStore.error}
+    <div class="gp-notice text-meta" data-tone="danger" role="alert" data-testid="runners-error">{runnersStore.error}</div>
   {/if}
-  {#if notice}
-    <div class="gp-notice text-meta" data-tone="ok" role="status" data-testid="runners-notice">{notice}</div>
+  {#if runnersStore.notice}
+    <div class="gp-notice text-meta" data-tone="ok" role="status" data-testid="runners-notice">{runnersStore.notice}</div>
   {/if}
 
   <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -508,7 +233,7 @@
     <div class="flex flex-col gap-3">
       <h4 class="gp-label flex items-center gap-1.5">
         <Server size={12} />
-        <span>BYOK SSH Runners ({runners.length})</span>
+        <span>BYOK SSH Runners ({runnersStore.runners.length})</span>
       </h4>
 
       <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={handleAddRunner}>
@@ -544,7 +269,7 @@
             class="gp-btn"
             data-variant="primary"
             data-size="sm"
-            disabled={busyId === "add-runner"}
+            disabled={runnersStore.busyId === "add-runner"}
             data-testid="runner-add-btn"
           >
             <Plus size={11} />
@@ -553,13 +278,17 @@
         </div>
       </form>
 
-      {#if runners.length === 0}
+      {#if runnersStore.loading && !runnersStore.globalLoaded}
+        <div data-testid="runners-loading-skeleton">
+          <Skeleton variant="card" count={2} />
+        </div>
+      {:else if runnersStore.runners.length === 0}
         <p class="text-meta text-textMuted" data-testid="runners-empty">
           No SSH runners registered yet. Add an <code class="font-mono">~/.ssh/config</code> host alias with a pinned host key above.
         </p>
       {:else}
         <ul class="flex flex-col gap-2">
-          {#each runners as runner (runner.id)}
+          {#each runnersStore.runners as runner (runner.id)}
             <li class="gp-card p-2.5 flex flex-col gap-1.5 bg-background/40" data-testid="runner-row">
               <div class="flex items-center justify-between gap-2">
                 <div class="min-w-0">
@@ -573,8 +302,8 @@
                     type="button"
                     class="gp-btn"
                     data-size="sm"
-                    disabled={busyId === `probe:${runner.id}`}
-                    onclick={() => void handleProbe(runner.id)}
+                    disabled={runnersStore.busyId === `probe:${runner.id}`}
+                    onclick={() => void runnersStore.probeRunner(runner.id)}
                     data-testid="runner-probe-btn"
                   >
                     <Wrench size={11} />
@@ -585,7 +314,7 @@
                     class="gp-icon-btn"
                     data-size="sm"
                     data-tone="danger"
-                    disabled={busyId === `remove:${runner.id}`}
+                    disabled={runnersStore.busyId === `remove:${runner.id}`}
                     onclick={() => void handleRemoveRunner(runner.id)}
                     aria-label={`Remove runner ${runner.label}`}
                   >
@@ -618,15 +347,15 @@
       {/if}
 
       <RunnerApprovals
-        list={approvals}
-        pending={approvalsPending}
-        {runners}
-        busy={busyId}
-        onGrant={handleGrant}
-        onRevoke={handleRevoke}
-        onToggleSignin={handleToggleSignin}
-        onSaveToken={handleSaveToken}
-        onRemoveToken={handleRemoveToken}
+        list={runnersStore.approvals}
+        pending={runnersStore.approvalsPending}
+        runners={runnersStore.runners}
+        busy={runnersStore.busyId}
+        onGrant={runnersStore.grantApproval}
+        onRevoke={runnersStore.revokeApproval}
+        onToggleSignin={runnersStore.toggleSignin}
+        onSaveToken={runnersStore.saveToken}
+        onRemoveToken={runnersStore.removeToken}
       />
 
       <!-- Start Remote Session -->
@@ -635,7 +364,7 @@
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
           <select class="gp-select" bind:value={startRunnerId} aria-label="Target runner" data-testid="runner-start-select">
             <option value="">Select runner…</option>
-            {#each runners as runner (runner.id)}
+            {#each runnersStore.runners as runner (runner.id)}
               <option value={runner.id}>{runner.label} ({runner.alias})</option>
             {/each}
           </select>
@@ -676,7 +405,7 @@
             class="gp-btn"
             data-variant="primary"
             data-size="sm"
-            disabled={!startRunnerId || !$currentRepoPath || busyId === "start-session"}
+            disabled={!startRunnerId || !$currentRepoPath || runnersStore.busyId === "start-session"}
             data-testid="runner-start-btn"
           >
             <Play size={11} />
@@ -693,21 +422,21 @@
         <span>Cloud VMs (BYOK AWS)</span>
       </h4>
 
-      {#if budget}
+      {#if runnersStore.budget}
         <div class="gp-card p-3 flex flex-col gap-1.5 bg-background/60" data-testid="cloud-budget-card">
           <div class="flex items-center justify-between text-meta">
             <span class="font-medium text-textPrimary">Committed hourly estimates / cap</span>
             <span class="font-mono text-textMuted">
-              {formatCentsUsd(budget.current_spend_cents)} / {budget.cap_set ? formatCentsUsd(budget.monthly_cap_cents) : "not set"}
-              ({formatCentsUsd(budget.remaining_cents)} remaining)
+              {formatCentsUsd(runnersStore.budget.current_spend_cents)} / {runnersStore.budget.cap_set ? formatCentsUsd(runnersStore.budget.monthly_cap_cents) : "not set"}
+              ({formatCentsUsd(runnersStore.budget.remaining_cents)} remaining)
             </span>
           </div>
           <div class="text-micro text-textMuted" data-testid="cloud-budget-honesty">
             A sum of one-hour estimates, one added per VM provisioned, from Waylode's price table or the value you typed. It is not AWS billing and does not grow while a VM runs.
           </div>
-          {#if cloudConfig}
+          {#if runnersStore.savedCloudConfig}
             <div class="text-micro text-textMuted">
-              Config: {cloudConfig.configured ? `${cloudConfig.provider} · ${cloudConfig.region} · profile "${cloudConfig.profile}"` : "cloud-vms.json not configured yet"}
+              Config: {runnersStore.savedCloudConfig.configured ? `${runnersStore.savedCloudConfig.provider} · ${runnersStore.savedCloudConfig.region} · profile "${runnersStore.savedCloudConfig.profile}"` : "cloud-vms.json not configured yet"}
             </div>
           {/if}
         </div>
@@ -715,18 +444,94 @@
 
       <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={handleSaveCloudConfig}>
         <div class="gp-label">BYOK AWS Config (<code class="font-mono">cloud-vms.json</code>)</div>
+        {#if runnersStore.hasRemoteConfigUpdate}
+          <div
+            class="gp-notice text-micro flex items-center justify-between gap-2 flex-wrap"
+            data-tone="warn"
+            role="status"
+            data-testid="cloud-config-conflict-banner"
+          >
+            <span>Saved Cloud VM config changed in the background while you were editing.</span>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                onclick={() => runnersStore.discardDraftCloudConfig()}
+                data-testid="cloud-config-discard-btn"
+              >
+                Discard
+              </button>
+              <button
+                type="submit"
+                class="gp-btn"
+                data-variant="primary"
+                data-size="sm"
+                disabled={runnersStore.busyId === "save-cloud-cfg"}
+                data-testid="cloud-config-conflict-save-btn"
+              >
+                Save
+              </button>
+            </div>
+          </div>
+        {/if}
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <input type="text" class="gp-field" placeholder="AWS CLI profile (no keys)" bind:value={cfgProfile} aria-label="AWS CLI profile" data-testid="cloud-profile-input" />
-          <input type="text" class="gp-field" placeholder="Region (us-east-1)" bind:value={cfgRegion} aria-label="AWS region" />
-          <input type="text" class="gp-field" placeholder="Owner tag" bind:value={cfgOwnerTag} aria-label="Owner tag" />
+          <input
+            type="text"
+            class="gp-field"
+            placeholder="AWS CLI profile (no keys)"
+            value={runnersStore.draftCloudConfig.profile}
+            oninput={(e) => runnersStore.updateDraftCloudConfig({ profile: e.currentTarget.value })}
+            aria-label="AWS CLI profile"
+            data-testid="cloud-profile-input"
+          />
+          <input
+            type="text"
+            class="gp-field"
+            placeholder="Region (us-east-1)"
+            value={runnersStore.draftCloudConfig.region}
+            oninput={(e) => runnersStore.updateDraftCloudConfig({ region: e.currentTarget.value })}
+            aria-label="AWS region"
+          />
+          <input
+            type="text"
+            class="gp-field"
+            placeholder="Owner tag"
+            value={runnersStore.draftCloudConfig.ownerTag}
+            oninput={(e) => runnersStore.updateDraftCloudConfig({ ownerTag: e.currentTarget.value })}
+            aria-label="Owner tag"
+          />
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <input type="text" class="gp-field" placeholder="Instance type (t3.large)" bind:value={cfgInstanceType} aria-label="Instance type" />
-          <input type="number" min="1" class="gp-field" placeholder="Monthly cap ($)" bind:value={budgetCapDollars} aria-label="Monthly budget cap USD" />
-          <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={cfgIdleSeconds} aria-label="Idle destroy seconds" />
+          <input
+            type="text"
+            class="gp-field"
+            placeholder="Instance type (t3.large)"
+            value={runnersStore.draftCloudConfig.instanceType}
+            oninput={(e) => runnersStore.updateDraftCloudConfig({ instanceType: e.currentTarget.value })}
+            aria-label="Instance type"
+          />
+          <input
+            type="number"
+            min="1"
+            class="gp-field"
+            placeholder="Monthly cap ($)"
+            value={runnersStore.draftCloudConfig.budgetCapDollars}
+            oninput={(e) => runnersStore.updateDraftCloudConfig({ budgetCapDollars: e.currentTarget.value })}
+            aria-label="Monthly budget cap USD"
+          />
+          <input
+            type="number"
+            min="60"
+            class="gp-field"
+            placeholder="Idle TTL (s)"
+            value={runnersStore.draftCloudConfig.idleSeconds}
+            oninput={(e) => runnersStore.updateDraftCloudConfig({ idleSeconds: e.currentTarget.value })}
+            aria-label="Idle destroy seconds"
+          />
         </div>
         <div class="flex justify-end">
-          <button type="submit" class="gp-btn" data-size="sm" disabled={busyId === "save-cloud-cfg"} data-testid="cloud-config-save">
+          <button type="submit" class="gp-btn" data-size="sm" disabled={runnersStore.busyId === "save-cloud-cfg"} data-testid="cloud-config-save">
             Save Cloud VM config
           </button>
         </div>
@@ -734,9 +539,9 @@
 
       <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={handleProvisionVm}>
         <div class="gp-label">Provision Cloud VM</div>
-        {#if cloudConfig?.instance_type}
+        {#if runnersStore.savedCloudConfig?.instance_type}
           <p class="text-micro text-textMuted" data-testid="vm-instance-override">
-            The configured instance type <code class="font-mono">{cloudConfig.instance_type}</code> is used for every VM; the size below applies only when none is configured.
+            The configured instance type <code class="font-mono">{runnersStore.savedCloudConfig.instance_type}</code> is used for every VM; the size below applies only when none is configured.
           </p>
         {/if}
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -759,7 +564,7 @@
             class="gp-btn"
             data-variant="primary"
             data-size="sm"
-            disabled={!vmAlias.trim() || !vmLabel.trim() || busyId === "provision-vm"}
+            disabled={!vmAlias.trim() || !vmLabel.trim() || runnersStore.busyId === "provision-vm"}
             data-testid="provision-create-btn"
           >
             <Cpu size={11} />
@@ -768,9 +573,9 @@
         </div>
       </form>
 
-      {#if budget && budget.vms.length > 0}
+      {#if runnersStore.budget && runnersStore.budget.vms.length > 0}
         <ul class="flex flex-col gap-2">
-          {#each budget.vms as vm (vm.id)}
+          {#each runnersStore.budget.vms as vm (vm.id)}
             <li class="gp-card p-2.5 flex flex-col gap-1.5 bg-background/40" data-testid="cloud-vm-row">
               <div class="flex items-center justify-between gap-2">
                 <div class="min-w-0">
@@ -801,7 +606,7 @@
                       type="button"
                       class="gp-btn"
                       data-size="sm"
-                      disabled={busyId === `teardown:${vm.id}`}
+                      disabled={runnersStore.busyId === `teardown:${vm.id}`}
                       onclick={() => void handleTeardownVm(vm, false)}
                       data-testid="vm-teardown-btn"
                     >
@@ -820,12 +625,25 @@
 
   <!-- Tracked Runner Sessions -->
   <div class="flex flex-col gap-2">
-    <h4 class="gp-label">Remote Sessions ({sessions.length})</h4>
-    {#if sessions.length === 0}
+    <div class="flex items-center gap-2">
+      <h4 class="gp-label">Remote Sessions ({sessions.length})</h4>
+      {#if sessionSlice.syncing && sessionSlice.loaded}
+        <span class="gp-chip" data-tone="neutral" data-testid="runner-sessions-syncing-badge">Syncing…</span>
+      {/if}
+    </div>
+    {#if sessionSlice.error}
+      <div class="gp-notice text-meta" data-tone="danger" role="alert" data-testid="runner-sessions-error">{sessionSlice.error}</div>
+    {/if}
+    {#if sessionSlice.loading && !sessionSlice.loaded}
+      <div data-testid="runner-sessions-loading-skeleton">
+        <Skeleton variant="card" count={2} />
+      </div>
+    {:else if sessions.length === 0}
       <p class="text-meta text-textMuted">No tracked remote runner sessions for this workspace.</p>
     {:else}
       <ul class="flex flex-col gap-1.5">
         {#each sessions as session (session.id)}
+          {@const sessionRepo = session.repo_path || sessionSlice.repoPath}
           <li class="gp-card p-2.5 flex items-center justify-between gap-2 flex-wrap bg-background/40" data-testid="runner-session-row">
             <div class="min-w-0">
               <div class="text-xs font-medium text-textPrimary">
@@ -841,19 +659,19 @@
               </div>
             </div>
             <div class="flex items-center gap-1 shrink-0">
-              <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleReconnect(session.id)} disabled={busyId === `reconnect:${session.id}`}>
+              <button type="button" class="gp-btn" data-size="sm" onclick={() => void runnersStore.reconnectSession(session.id)} disabled={runnersStore.busyId === `reconnect:${session.id}`}>
                 <RotateCcw size={11} />
                 <span>Reconnect</span>
               </button>
-              <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleStopSession(session.id)} disabled={busyId === `stop:${session.id}`}>
+              <button type="button" class="gp-btn" data-size="sm" onclick={() => void runnersStore.stopSession(sessionRepo, session.id)} disabled={runnersStore.busyId === `stop:${session.id}`}>
                 <Square size={11} />
                 <span>Stop</span>
               </button>
-              <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleBringBack(session.id)} disabled={busyId === `bringback:${session.id}`}>
+              <button type="button" class="gp-btn" data-size="sm" onclick={() => void runnersStore.bringBackSession(sessionRepo, session.id)} disabled={runnersStore.busyId === `bringback:${session.id}`}>
                 <Download size={11} />
                 <span>Bring back</span>
               </button>
-              <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleCleanup(session.id)} disabled={busyId === `cleanup:${session.id}`}>
+              <button type="button" class="gp-btn" data-size="sm" onclick={() => void runnersStore.cleanupSession(sessionRepo, session.id)} disabled={runnersStore.busyId === `cleanup:${session.id}`}>
                 <Trash2 size={11} />
                 <span>Cleanup</span>
               </button>
