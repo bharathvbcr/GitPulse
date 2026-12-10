@@ -77,4 +77,49 @@ describe("resizes in the log", () => {
     expect(f.log.entries().filter((entry) => entry.kind === "resize")).toMatchObject([{ cause: "unknown", to: { cols: 80, rows: 24 } }]);
     f.owner.dispose(); await flush();
   });
+
+  it("skips resizes whose clamped dimensions match the size already sent or started at", async () => {
+    const f = fixture();
+    await f.owner.start();
+    f.owner.startedAt(30, 100);
+    f.owner.resize(30, 100, "reveal");
+    f.owner.resize(30.2, 99.8, "observer");
+    await flush();
+    expect(f.transport.resize).not.toHaveBeenCalled();
+    expect(f.log.entries().filter((entry) => entry.kind === "resize")).toEqual([]);
+
+    f.owner.resize(40, 120, "split");
+    await flush();
+    f.owner.resize(40, 120, "reveal");
+    await flush();
+    expect(f.transport.resize).toHaveBeenCalledTimes(1);
+    expect(f.transport.resize).toHaveBeenCalledWith("native-r", 40, 120);
+    expect(f.log.entries().filter((entry) => entry.kind === "resize")).toHaveLength(1);
+    f.owner.dispose(); await flush();
+  });
+
+  it("keeps a failed resize retryable with the same dimensions", async () => {
+    let failNext = true;
+    const f = fixture(async () => {
+      if (failNext) {
+        failNext = false;
+        throw new Error("backend busy");
+      }
+    });
+    await f.owner.start();
+    f.owner.resize(30, 100, "reveal");
+    await flush();
+    expect(f.transport.resize).toHaveBeenCalledTimes(1);
+
+    // Same dimensions must retry because the first attempt failed and did not commit sentSize.
+    f.owner.resize(30, 100, "reveal");
+    await flush();
+    expect(f.transport.resize).toHaveBeenCalledTimes(2);
+
+    // Once succeeded, a third identical resize is deduplicated.
+    f.owner.resize(30, 100, "reveal");
+    await flush();
+    expect(f.transport.resize).toHaveBeenCalledTimes(2);
+    f.owner.dispose(); await flush();
+  });
 });

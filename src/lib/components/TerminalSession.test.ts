@@ -535,9 +535,9 @@ describe("TerminalSession bypass prompt and status announcements", () => {
   });
 
   it("keeps each effect's comment on the effect it describes", () => {
-    // The refit comment sits directly on the effect that reveals the tab.
+    // Tab activation reveals are owned by TerminalPanel; TerminalSession's active effect clears hover state on deactivation.
     expect(source).toMatch(
-      /terminal must not paint a stale grid in between\.\n   \*\/\n  \$effect\(\(\) => \{\n    if \(active\) reveal\(\);/,
+      /stale hover link left over from before the switch\.\n   \*\/\n  \$effect\(\(\) => \{\n    if \(!active\) \{/,
     );
   });
 

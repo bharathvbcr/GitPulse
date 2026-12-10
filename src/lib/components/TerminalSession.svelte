@@ -397,7 +397,7 @@
   import { isImeComposition } from "../keyboard/imeGuard";
   import { observeResize } from "../dom/observeResize";
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
-  import { createFitScheduler, FIT_FONT_SETTLE_MS, FIT_OBSERVER_DEFER_MS, FIT_UNZOOM_SETTLE_MS, FIT_WINDOW_SETTLE_MS } from "../terminal/fitSchedule";
+  import { createFitScheduler, FIT_FONT_SETTLE_MS, FIT_OBSERVER_DEFER_MS, FIT_UNZOOM_SETTLE_MS, FIT_WINDOW_SETTLE_MS, LAYOUT_HOLD_CAUSES } from "../terminal/fitSchedule";
   import { terminalResizeLog, type ResizeCause } from "../terminal/resizeLog";
   import { createCellSizeWatch, proposeGrid, readFitMetrics, type FitMetrics } from "../terminal/splitChildGrid";
   import { fitActionForRendererChange } from "../terminal/rendererFit";
@@ -2048,12 +2048,18 @@
           // A tab hidden before its shell starts measures as NaN; NaN becomes
           // `null` on the wire and the backend's u16 refuses the spawn.
           const boxed = hasRenderedBox(container);
-          const { rows, cols } = spawnGridSize(term ? proposeGrid(term) : undefined, boxed);
+          const hiddenAttach = !boxed && attachPending !== null;
+          // A hidden reattach preserves the emulator's existing grid instead of
+          // shrinking the live PTY to the 24x80 fallback and forcing a second resize on reveal.
+          const { rows, cols } = hiddenAttach && term
+            ? spawnGridSize({ rows: term.rows, cols: term.cols }, true)
+            : spawnGridSize(term ? proposeGrid(term) : undefined, boxed);
           // This grid supersedes a size queued while the lifecycle had no process: sent after the start, it
           // would leave the PTY at a grid the emulator has already left. Only a pane with a box is fitted to
           // it; a hidden start measures the 24x80 fallback while the emulator keeps the grid it was last
           // fitted to, so the queued size IS the emulator's grid and must still be sent.
           if (boxed) lifecycle?.startedAt(rows, cols);
+          else if (hiddenAttach) lifecycle?.startedAt(rows, cols);
           // The emulator holds the grid the PTY is started or taken over at. A pane warmed hidden is laid out
           // but unattended, so the renderer it took for this measurement (WebGL floors the cell, DOM does not)
           // never refitted it; the replay was then parsed at the old grid and reflowed on the first visible frame.
@@ -2745,6 +2751,13 @@
   /** `reveal` is deciding the renderer and fits right after; a swap inside it must not fit first. */
   let revealingGpu = false;
 
+  /** Focuses this pane's active control without refitting or bypassing a layout hold. */
+  export function focus() {
+    if (awaitingAcknowledgement) declineButton?.focus({ preventScroll: true });
+    else if (findOpen) findInput?.focus();
+    else term?.focus();
+  }
+
   export function reveal(cause: ResizeCause = "reveal") {
     // Decide the renderer first, then measure: a pane shown after its GPU hold
     // ran out would otherwise be fitted at DOM metrics and again, a frame later,
@@ -2755,16 +2768,20 @@
       revealingGpu = true;
       try { gpu.sync(enabled, enabled); } finally { revealingGpu = false; }
     }
-    // Measure immediately if the pane already has a layout box so the first
-    // visible frame paints the real grid rather than a 1-frame stale size;
-    // `fits.settle()` then confirms on the next animation frame.
-    // `cause` names why the pane is being refitted: a pane that was just shown is a
-    // reveal, but a zoom or a panel toggle beside a pane that stayed on screen is not.
-    fitNow(cause);
-    // After the layout that shows this pane (next frame, before it paints),
-    // once: the box has its real size by then, and the observer's own fit for
-    // the same change finds the grid already right.
-    fits.settle(undefined, cause);
+    // Respect active layout holds (unzoom, split) so the hold timer owns the
+    // single post-layout fit; non-layout holds (e.g. window-resize) still fit now.
+    if (!fits.isHeld(LAYOUT_HOLD_CAUSES)) {
+      // Measure immediately if the pane already has a layout box so the first
+      // visible frame paints the real grid rather than a 1-frame stale size;
+      // `fits.settle()` then confirms on the next animation frame.
+      // `cause` names why the pane is being refitted: a pane that was just shown is a
+      // reveal, but a zoom or a panel toggle beside a pane that stayed on screen is not.
+      fitNow(cause);
+      // After the layout that shows this pane (next frame, before it paints),
+      // once: the box has its real size by then, and the observer's own fit for
+      // the same change finds the grid already right.
+      fits.settle(undefined, cause);
+    }
     // The grid has no PTY behind it while the bypass prompt waits, so every
     // way back to this tab (Escape out of a menu, "View agent session", a
     // notification) lands on the prompt's safer answer instead.
@@ -3643,16 +3660,12 @@
   });
 
   /**
-   * A hidden container has no size, so xterm cannot lay out while inactive.
-   * Becoming active is therefore the moment to refit — the ResizeObserver
-   * fires too, but only once the browser has recomputed layout, and the
-   * terminal must not paint a stale grid in between.
+   * Tab activation reveals are owned by TerminalPanel's `revealedId` effect so
+   * one activation triggers one reveal; becoming inactive still clears any
+   * stale hover link left over from before the switch.
    */
   $effect(() => {
-    if (active) reveal();
-    // A hover label left over from before the switch names a link the pointer
-    // is no longer on, in a tab that may not even be visible.
-    else {
+    if (!active) {
       hoveredLink = null;
       hoveredLinkRaw = null;
       hoveredLinkRange = null;
