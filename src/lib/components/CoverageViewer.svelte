@@ -641,6 +641,11 @@
       recovery?: { note: string; limitation?: CoverageLimitation | null };
     }
   > = $state({});
+  let aiSteps = $derived.by<RunnablePlanStep[]>(() => {
+    if (!aiGeneration?.text) return [];
+    return buildRunnablePlanSteps(aiGeneration.text);
+  });
+
   /** Issued per command invocation; see `ScriptStatus.runId`. */
   let nextRunId = 0;
   let runningAll = $state(false);
@@ -782,11 +787,6 @@
         status: status.status === "no_data" ? ("no_data" as const) : ("failed" as const),
       })),
   );
-
-  let aiSteps = $derived.by<RunnablePlanStep[]>(() => {
-    if (!aiGeneration?.text) return [];
-    return buildRunnablePlanSteps(aiGeneration.text);
-  });
 
   function beginOps(): AsyncGuard {
     opsInflight?.cancel();
@@ -1898,7 +1898,7 @@
             class="gp-btn"
             data-variant="ghost"
             data-size="sm"
-            aria-label="Clear coverage baseline"
+            aria-label="Clear baseline for coverage"
             title="Clear before-and-after coverage baseline"
             onclick={clearBaseline}
           >Clear baseline</button>
@@ -1908,7 +1908,7 @@
       {#if activeDiffCoverage}
         {@const diffBaseline = activeDiffCoverage.mode === "branch" && activeDiffCoverage.base_ref ? `vs ${activeDiffCoverage.base_ref}` : "working tree"}
         <div
-          class="flex items-baseline gap-1.5 shrink-0 pl-2 border-l border-border/60"
+          class="flex items-baseline gap-1.5 shrink-0 pl-2"
           data-testid="coverage-diff-metric"
           title={activeDiffCoverage.totals.lines_found > 0
             ? `Diff coverage (${diffBaseline}): ${activeDiffCoverage.totals.lines_hit} of ${activeDiffCoverage.totals.lines_found} executable changed lines across ${activeDiffCoverage.files.length} files${activeDiffCoverage.uninstrumented_files.length > 0 ? ` · ${activeDiffCoverage.uninstrumented_files.length} uninstrumented` : ""}`

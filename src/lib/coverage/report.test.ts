@@ -1549,7 +1549,7 @@ describe("formatCoverageAgentPrompt — diff-coverage focus", () => {
       ],
     };
 
-    const prompt = formatCoverageAgentPrompt(report, "/repos/acme", [], false, null, undefined, diffFocus);
+    const prompt = formatCoverageAgentPrompt(report, "/repos/acme", [], false, undefined, undefined, diffFocus);
     expect(prompt).toContain("Improve test coverage for the uncovered changed lines in this Git diff");
     expect(prompt).toContain("Diff scope: Branch diff vs main. Diff coverage: 60.0% (3/5 executable changed lines covered).");
     expect(prompt).toContain("- src/worst.rs [M]: 33.3% (1/3 changed lines); uncovered changed blocks: 11–12");
