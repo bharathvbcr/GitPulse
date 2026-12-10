@@ -24,7 +24,7 @@
     activityHistoryPresentations,
     adoptionOffered,
   } from "../harness/policyPresentation";
-  import { ChevronRight, Clipboard, RotateCcwClock, Play, Plus, Shield, ShieldAlert, ShieldCheck, Trash } from "@lucide/svelte";
+  import { ChevronRight, Clipboard, RotateCcwClock, Play, Plus, Shield, ShieldAlert, ShieldCheck, Trash, X } from "@lucide/svelte";
   import {
     createCapabilityGrant,
     getActivePolicyBundle,
