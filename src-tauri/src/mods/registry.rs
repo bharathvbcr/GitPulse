@@ -563,7 +563,7 @@ mod tests {
     #[test]
     fn the_card_shows_all_of_the_css_that_would_apply() {
         let tmp = tempfile::tempdir().unwrap();
-        let css = ".gp-card { color: red }";
+        let css = "[data-waylode-region=\"workspace\"] { color: red }";
         write_css_mod(tmp.path(), css);
         let snap = ModRegistry::load(tmp.path()).snapshot(&[]);
         let view = &snap.mods[0];
@@ -574,8 +574,8 @@ mod tests {
             .unwrap()
             .contains("color: red"));
         let long = format!(
-            ".gp-card {{ color: red }}\n{}",
-            ".gp-card { color: blue }\n".repeat(100)
+            "[data-waylode-region=\"workspace\"] {{ color: red }}\n{}",
+            "[data-waylode-region=\"workspace\"] { color: blue }\n".repeat(100)
         );
         let tmp = tempfile::tempdir().unwrap();
         write_css_mod(tmp.path(), &long);

@@ -137,6 +137,7 @@
   class="mavi-approval gp-card overflow-hidden"
   aria-label="Permission request: {tool.name}"
   data-request={tool.approval?.requestId}
+  data-waylode-protected="true"
   tabindex="-1"
   onkeydown={handleKeydown}
 >

@@ -80,6 +80,19 @@ describe("recovery doors are outside what a mod can style", () => {
     }
   });
 
+  it("marks high-risk approval overlays inside moddable regions as protected", () => {
+    const maviApproval = read("src/lib/components/mavi/MaviApproval.svelte");
+    const terminalSession = read("src/lib/components/TerminalSession.svelte");
+    const agentDecisions = read("src/lib/components/AgentDecisions.svelte");
+    for (const [source, anchor] of [
+      [maviApproval, 'class="mavi-approval gp-card overflow-hidden"'],
+      [terminalSession, "data-terminal-acknowledge"],
+      [agentDecisions, 'class="agent-decisions gp-card"'],
+    ] as const) {
+      expect(tagAround(source, anchor), anchor).toContain('data-waylode-protected="true"');
+    }
+  });
+
   it("gives protected elements their own opaque colours, so a coloured region cannot hide their label", () => {
     const css = read("src/app.css");
     expect(css).toMatch(
@@ -154,7 +167,7 @@ describe("the protected rule resets every inheritable property a mod may set", (
   const rust = readFileSync(resolve(ROOT, "src-tauri/src/mods/css_sanitizer.rs"), "utf8");
   const body = rust.slice(rust.indexOf("fn property_allowed"));
   const literals = body.slice(body.indexOf("matches!("), body.indexOf(") {", body.indexOf("matches!(")));
-  const allowed = [...literals.matchAll(/"([a-z-]+)"/g)].map((m) => m[1]).slice(1);
+  const allowed = [...literals.matchAll(/"([a-z-]+)"/g)].map((m) => m[1]);
   const INHERITED = new Set([
     "color",
     "text-shadow",
