@@ -3,7 +3,7 @@
 //! Upstream `devmap_serve::mcp::TOOL_NAMES` is the published surface of the
 //! standalone `devmap mcp` server. Waylode does not vendor that crate (it
 //! pulls `hyper` / HTTP transport crates Waylode does not otherwise need);
-//! instead this module serves a subset of it (12 of upstream's tools) with
+//! instead this module serves a subset of it (15 of upstream's tools) with
 //! in-process dispatch through [`crate::codeintel`]. That every name served
 //! here is one upstream publishes is checked by `scripts/check-schema-parity.mjs`
 //! against `TOOL_NAMES` at the DevCouncil commit vendored in VENDOR.json.
@@ -42,6 +42,28 @@ pub const TOOL_NAMES: &[&str] = &[
     "devmap_explore",
     "devmap_affected_tests",
     "devmap_ask_evidence",
+    "devmap_blast",
+    "devmap_suspects",
+    "devmap_doc_drift",
+];
+
+/// Upstream `devmap_serve::mcp::TOOL_NAMES` tools intentionally omitted from
+/// `waylode-mcp`'s embedded DevMap subset, paired with the `devmap` CLI
+/// command that answers the same question.
+///
+/// Calling one of these returns an in-band `isError: true` tool execution error
+/// naming the CLI fallback and `WAYLODE_MCP_NO_DEVMAP=1`, whereas truly unknown
+/// tool names remain a JSON-RPC `-32602` protocol error.
+pub const UNSERVED_UPSTREAM_TOOLS: &[(&str, &str)] = &[
+    ("devmap_ask", "devmap ask"),
+    ("devmap_skeleton", "devmap skeleton"),
+    ("devmap_literals", "devmap literals"),
+    ("devmap_routes", "devmap routes"),
+    ("devmap_api_impact", "devmap api-impact"),
+    ("devmap_cypher", "devmap cypher"),
+    ("devmap_workspace_search", "devmap workspace search"),
+    ("devmap_workspace_links", "devmap workspace links"),
+    ("devmap_federate_impact", "devmap federate impact"),
 ];
 
 fn depth_spec() -> Spec {
@@ -97,6 +119,9 @@ tool_args! {
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
         min_rung: Option<String> = min_rung_spec(),
+        layers: Option<bool> = Spec::Bool {
+            desc: "Also band the reached symbols by hop distance (`blast_radius.layers`). Cannot be combined with `min_rung`.",
+        },
     }
 }
 
@@ -290,6 +315,52 @@ pub(super) fn attach_repository_attribution(mut payload: Value, repo_path: &str)
         });
     }
     payload
+}
+
+tool_args! {
+    pub(super) struct BlastArgs {
+        repo_path: String = repo_spec(),
+        since: Option<String> = path_spec("Base revision for diff range (`since..indexed_head`). Provide `since` or `at`, not both."),
+        at: Option<String> = path_spec("Explicit file or line location (`path[:start[-end]]`) at the indexed head. Provide `at` or `since`, not both."),
+        depth: Option<u32> = Spec::int(
+            "Maximum caller hop depth in code graph (default 3, max 10)",
+            1,
+            10,
+        ),
+    }
+}
+
+tool_args! {
+    pub(super) struct SuspectsArgs {
+        repo_path: String = repo_spec(),
+        symptom: String = path_spec("Symbol that is misbehaving — a qualified node id, or a bare name"),
+        since: String = path_spec("Revision the window opens at (a commit, tag or branch)"),
+        depth: Option<u32> = Spec::int(
+            "How many call edges out from the symptom to follow (default 3, max 10)",
+            1,
+            10,
+        ),
+    }
+}
+
+tool_args! {
+    pub(super) struct DocDriftArgs {
+        repo_path: String = repo_spec(),
+        paths: Option<Vec<String>> = Spec::chars_array(
+            "Repo-relative Markdown files or directory prefixes to scan. Omit for every indexed Markdown file.",
+            64,
+            MAX_ARG_CHARS as usize,
+        ),
+        exclude: Option<Vec<String>> = Spec::chars_array(
+            "Repo-relative prefixes to leave out.",
+            64,
+            MAX_ARG_CHARS as usize,
+        ),
+        default_excludes: Option<bool> = Spec::Bool {
+            desc: "Leave out docs/archive unless a path names something inside it (default true).",
+        },
+        budget: Option<u32> = budget_spec(),
+    }
 }
 
 /// The `CodeintelResponse<T>` envelope an agent reads before treating an empty
@@ -619,6 +690,94 @@ fn ask_evidence_output_schema() -> Value {
     )
 }
 
+fn impact_output_schema() -> Value {
+    // Supports both flat edge envelopes (`layers: false`/omitted) and layered
+    // blast-radius payloads (`layers: true`): the flat envelope's properties
+    // stay declared, but only `available` is required because the layered
+    // answer carries `edges` + `blast_radius` instead of top-level `items`.
+    let mut schema = envelope_schema(edge_schema());
+    if let Some(object) = schema.as_object_mut() {
+        if let Some(properties) = object.get_mut("properties").and_then(Value::as_object_mut) {
+            properties.insert("edges".into(), envelope_schema(edge_schema()));
+            properties.insert("blast_radius".into(), blast_radius_schema());
+        }
+        object.insert("required".into(), json!(["available"]));
+    }
+    schema
+}
+
+fn blast_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "response": envelope_schema(json!({ "type": "object" })),
+            "change": { "type": "string" },
+            "complete": { "type": "boolean" },
+            "seeds": { "type": "array" },
+            "unattributed": { "type": "array" },
+            "impacted": { "type": "array" },
+            "files": { "type": "array" },
+            "modules": { "type": "array" },
+            "affected_tests": { "type": "array" },
+            "owners": { "type": "array" },
+            "scope": { "type": ["object", "null"] }
+        },
+        "required": [
+            "response", "change", "complete", "seeds", "unattributed",
+            "impacted", "files", "modules", "affected_tests", "owners", "scope"
+        ]
+    })
+}
+
+fn suspects_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "response": envelope_schema(json!({ "type": "object" })),
+            "scope": {
+                "type": ["object", "null"],
+                "properties": {
+                    "indexed_head": { "type": "string" },
+                    "since": { "type": "string" },
+                    "cone_size": { "type": "integer" },
+                    "blamed_symbols": { "type": "integer" },
+                    "refusals": { "type": "array" }
+                },
+                "required": ["indexed_head", "since", "cone_size", "blamed_symbols", "refusals"]
+            }
+        },
+        "required": ["response", "scope"]
+    })
+}
+
+fn doc_drift_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "available": { "type": "boolean" },
+            "docs_scanned": { "type": "integer", "minimum": 0 },
+            "docs_total": { "type": "integer", "minimum": 0 },
+            "default_excludes": { "type": "array", "items": { "type": "string" } },
+            "docs_excluded_by_default": { "type": "integer", "minimum": 0 },
+            "scope_note": { "type": ["string", "null"] },
+            "references": { "type": "integer", "minimum": 0 },
+            "checked": { "type": "object" },
+            "skipped": { "type": "object" },
+            "findings": { "type": "array" },
+            "shown": { "type": "integer", "minimum": 0 },
+            "hidden": { "type": "integer", "minimum": 0 },
+            "total": { "type": "integer", "minimum": 0 },
+            "truncated": { "type": "boolean" },
+            "tokens_used": { "type": "integer", "minimum": 0 },
+            "walk_incomplete": { "type": ["string", "null"] }
+        },
+        "required": [
+            "available", "docs_scanned", "docs_total", "references", "checked",
+            "skipped", "findings", "shown", "hidden", "total", "truncated", "tokens_used"
+        ]
+    })
+}
+
 /// Tool definitions for the DevMap-parity surface, each requiring `repo_path`.
 pub fn tool_definitions() -> Vec<Value> {
     vec![
@@ -649,10 +808,10 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_impact",
             "DevMap impact",
-            "Downstream blast radius / affected callers for a symbol or file.",
+            "Downstream blast radius / affected callers for a symbol or file. Pass `layers: true` to band reached symbols by hop distance (`blast_radius.layers`); `layers: true` cannot be combined with `min_rung`.",
             ImpactArgs::properties(),
             &ImpactArgs::required(),
-            with_repository_output(envelope_schema(edge_schema())),
+            with_repository_output(impact_output_schema()),
         ),
         tool(
             "devmap_trace",
@@ -718,6 +877,30 @@ pub fn tool_definitions() -> Vec<Value> {
             &AskEvidenceArgs::required(),
             with_repository_output(ask_evidence_output_schema()),
         ),
+        tool(
+            "devmap_blast",
+            "DevMap blast",
+            "Forward blast radius from a revision range (`since`) or explicit location (`at`) to impacted symbols, files, modules, affected tests, and unattributed lines.",
+            BlastArgs::properties(),
+            &BlastArgs::required(),
+            with_repository_output(blast_output_schema()),
+        ),
+        tool(
+            "devmap_suspects",
+            "DevMap suspects",
+            "Commits since a known-good revision that touched symbols in a symptom's outbound dependency cone.",
+            SuspectsArgs::properties(),
+            &SuspectsArgs::required(),
+            with_repository_output(suspects_output_schema()),
+        ),
+        tool(
+            "devmap_doc_drift",
+            "DevMap doc drift",
+            "Markdown documentation references that name code which no longer exists or has moved.",
+            DocDriftArgs::properties(),
+            &DocDriftArgs::required(),
+            with_repository_output(doc_drift_output_schema()),
+        ),
     ]
 }
 
@@ -773,15 +956,33 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
         }
         "devmap_impact" => {
             let a: ImpactArgs = parse(name, arguments)?;
-            let out = json!(crate::codeintel::impact_at_rung(
-                &a.repo_path,
-                &a.target,
-                a.budget,
-                a.min_rung.as_deref(),
-                bounds(a.depth, a.min_confidence),
-                None
-            ));
-            (a.repo_path, out)
+            if a.layers == Some(true) {
+                if a.min_rung.is_some() {
+                    return Err(
+                        "devmap_impact: `layers: true` and `min_rung` cannot be combined: \
+                         distance bands are walked without a rung floor"
+                            .into(),
+                    );
+                }
+                let out = json!(crate::codeintel::impact_layered_with_bounds(
+                    &a.repo_path,
+                    &a.target,
+                    a.budget,
+                    bounds(a.depth, a.min_confidence),
+                    None
+                ));
+                (a.repo_path, out)
+            } else {
+                let out = json!(crate::codeintel::impact_at_rung(
+                    &a.repo_path,
+                    &a.target,
+                    a.budget,
+                    a.min_rung.as_deref(),
+                    bounds(a.depth, a.min_confidence),
+                    None
+                ));
+                (a.repo_path, out)
+            }
         }
         "devmap_trace" => {
             let a: TraceArgs = parse(name, arguments)?;
@@ -870,7 +1071,52 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
             ));
             (a.repo_path, out)
         }
-        _ => return Err(format!("Unknown tool: {name}").into()),
+        "devmap_blast" => {
+            let a: BlastArgs = parse(name, arguments)?;
+            let out = json!(crate::codeintel::blast::blast_report(
+                &a.repo_path,
+                a.since.as_deref(),
+                a.at.as_deref(),
+                a.depth,
+            ));
+            (a.repo_path, out)
+        }
+        "devmap_suspects" => {
+            let a: SuspectsArgs = parse(name, arguments)?;
+            let out = json!(crate::codeintel::suspects(
+                &a.repo_path,
+                &a.symptom,
+                &a.since,
+                a.depth,
+            ));
+            (a.repo_path, out)
+        }
+        "devmap_doc_drift" => {
+            let a: DocDriftArgs = parse(name, arguments)?;
+            let paths = a.paths.unwrap_or_default();
+            let exclude = a.exclude.unwrap_or_default();
+            let out = json!(crate::codeintel::doc_drift(
+                &a.repo_path,
+                &paths,
+                &exclude,
+                a.budget,
+                a.default_excludes.unwrap_or(true),
+            ));
+            (a.repo_path, out)
+        }
+        _ => {
+            if let Some((_, cli_cmd)) = UNSERVED_UPSTREAM_TOOLS
+                .iter()
+                .find(|(tool_name, _)| *tool_name == name)
+            {
+                return Err(format!(
+                    "Tool '{name}' is not served by waylode-mcp (embedded DevMap subset). \
+                     Run `{cli_cmd}` via the `devmap` CLI, or pair standalone `devmap mcp` with `WAYLODE_MCP_NO_DEVMAP=1`."
+                )
+                .into());
+            }
+            return Err(format!("Unknown tool: {name}").into());
+        }
     };
     Ok(attach_repository_attribution(payload, &repo_path))
 }
@@ -1020,7 +1266,7 @@ mod tests {
     use super::*;
 
     // Checks only that `tool_definitions()` advertises exactly this module's
-    // `TOOL_NAMES`, in order, and that there are 12. It cannot see upstream's
+    // `TOOL_NAMES`, in order, and that there are 15. It cannot see upstream's
     // list; that comparison is in `scripts/check-schema-parity.mjs`.
     #[test]
     fn advertised_names_match_upstream_tool_names() {
@@ -1030,7 +1276,98 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(advertised, TOOL_NAMES);
-        assert_eq!(TOOL_NAMES.len(), 12);
+        assert_eq!(TOOL_NAMES.len(), 15);
+    }
+
+    #[test]
+    fn impact_layers_returns_distance_bands_and_refuses_min_rung_pairing() {
+        let (_dir, root) = two_hop_repo();
+        let layered = ask(
+            "devmap_impact",
+            json!({ "repo_path": root, "target": "probe_island", "layers": true, "depth": 2 }),
+        );
+        assert_eq!(layered["available"], true, "{layered}");
+        let layers = layered["blast_radius"]["layers"]["items"]
+            .as_array()
+            .expect("blast_radius.layers.items");
+        assert!(!layers.is_empty(), "expected non-empty layers: {layered}");
+        assert_eq!(layers[0]["depth"], 1, "band 1 is direct callers: {layered}");
+
+        let err = handle(
+            "devmap_impact",
+            &json!({
+                "repo_path": root,
+                "target": "probe_island",
+                "layers": true,
+                "min_rung": "resolved"
+            }),
+        )
+        .expect_err("layers: true combined with min_rung must be refused");
+        assert!(
+            !err.message().starts_with("Unknown tool:"),
+            "refusal must be an in-band tool error, not a protocol error: {}",
+            err.message()
+        );
+        assert!(
+            err.message().contains("layers") && err.message().contains("min_rung"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn blast_suspects_and_doc_drift_dispatch_with_repo_scoped_validation() {
+        let (_dir, root) = two_hop_repo();
+
+        let blast = ask(
+            "devmap_blast",
+            json!({ "repo_path": root, "at": "src/callee.rs" }),
+        );
+        assert!(blast.get("complete").is_some(), "{blast}");
+        assert!(blast.get("unattributed").is_some(), "{blast}");
+
+        let suspects = ask(
+            "devmap_suspects",
+            json!({ "repo_path": root, "symptom": "probe_caller", "since": "HEAD~1" }),
+        );
+        assert!(suspects.get("response").is_some(), "{suspects}");
+        assert!(suspects.get("scope").is_some(), "{suspects}");
+
+        let drift = ask("devmap_doc_drift", json!({ "repo_path": root }));
+        assert_eq!(drift["available"], true, "{drift}");
+        assert!(drift["findings"].is_array(), "{drift}");
+    }
+
+    #[test]
+    fn unserved_upstream_tools_return_in_band_fallback_and_unknown_stays_unknown() {
+        for (name, cli_cmd) in UNSERVED_UPSTREAM_TOOLS {
+            assert!(
+                !TOOL_NAMES.contains(name),
+                "{name} cannot be both served and unserved"
+            );
+            let err = handle(name, &json!({})).expect_err("unserved tool must error");
+            let msg = err.message();
+            assert!(
+                !msg.starts_with("Unknown tool:"),
+                "{name} must not become a -32602 protocol error: {msg}"
+            );
+            assert!(
+                msg.contains(cli_cmd),
+                "{name} fallback must name `{cli_cmd}`: {msg}"
+            );
+            assert!(
+                msg.contains("WAYLODE_MCP_NO_DEVMAP=1"),
+                "{name} fallback must mention WAYLODE_MCP_NO_DEVMAP=1: {msg}"
+            );
+        }
+
+        let bogus =
+            handle("devmap_definitely_not_real", &json!({})).expect_err("bogus tool must error");
+        assert!(
+            bogus.message().starts_with("Unknown tool:"),
+            "arbitrary unknown tool must remain Unknown tool: {}",
+            bogus.message()
+        );
     }
 
     /// A two-hop chain behind one indexed generation: `probe_caller` calls
@@ -1902,6 +2239,15 @@ mod tests {
                 "devmap_ask_evidence",
                 json!({ "repo_path": root, "query": "probe_caller" }),
             ),
+            (
+                "devmap_blast",
+                json!({ "repo_path": root, "at": "src/callee.rs" }),
+            ),
+            (
+                "devmap_suspects",
+                json!({ "repo_path": root, "symptom": "probe_caller", "since": "HEAD~1" }),
+            ),
+            ("devmap_doc_drift", json!({ "repo_path": root })),
         ];
 
         assert_eq!(

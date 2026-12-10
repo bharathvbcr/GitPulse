@@ -98,11 +98,31 @@ fn path_of(repo: &tempfile::TempDir) -> &str {
     repo.path().to_str().expect("utf-8 path")
 }
 
+fn mcp_bin() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("WAYLODE_TEST_MCP_BIN") {
+        return path.into();
+    }
+    if let Some(path) = option_env!("CARGO_BIN_EXE_waylode-mcp") {
+        return path.into();
+    }
+    panic!("set WAYLODE_TEST_MCP_BIN or run via src-tauri integration tests");
+}
+
+fn hook_bin() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("WAYLODE_TEST_HOOK_BIN") {
+        return path.into();
+    }
+    if let Some(path) = option_env!("CARGO_BIN_EXE_waylode-hook") {
+        return path.into();
+    }
+    panic!("set WAYLODE_TEST_HOOK_BIN or run via src-tauri integration tests");
+}
+
 #[test]
 fn the_mcp_refusal_names_this_builds_trust_route() {
     let repo = hostile_repository();
     let log = tempfile::tempdir().expect("log dir");
-    let mut command = clean(Command::new(env!("CARGO_BIN_EXE_waylode-mcp")), log.path());
+    let mut command = clean(Command::new(mcp_bin()), log.path());
     command
         .args(["call", "waylode_status"])
         .arg(format!("repo_path={}", path_of(&repo)))
@@ -127,7 +147,7 @@ fn the_mcp_refusal_names_this_builds_trust_route() {
 fn the_worktree_hook_note_names_this_builds_trust_route() {
     let repo = hostile_repository();
     let log = tempfile::tempdir().expect("log dir");
-    let mut command = clean(Command::new(env!("CARGO_BIN_EXE_waylode-hook")), log.path());
+    let mut command = clean(Command::new(hook_bin()), log.path());
     command
         .arg("worktree-create")
         .stdin(Stdio::piped())
@@ -179,14 +199,14 @@ fn a_kickoff_on_a_host_with_no_desktop_says_no_desktop_on_host() {
     );
     let log = tempfile::tempdir().expect("log dir");
 
-    let mut trust = clean(Command::new(env!("CARGO_BIN_EXE_waylode-mcp")), log.path());
+    let mut trust = clean(Command::new(mcp_bin()), log.path());
     trust
         .args(["trust", "--yes", path_of(&repo)])
         .stdin(Stdio::null());
     let granted = trust.output_locked().expect("run waylode-mcp trust");
     assert_eq!(granted.status.code(), Some(0), "{}", text(&granted));
 
-    let mut kickoff = clean(Command::new(env!("CARGO_BIN_EXE_waylode-mcp")), log.path());
+    let mut kickoff = clean(Command::new(mcp_bin()), log.path());
     kickoff
         .args([
             "call",
@@ -219,7 +239,7 @@ fn the_write_hook_unscoped_note_names_this_builds_trust_route() {
     let repo = hostile_repository();
     let log = tempfile::tempdir().expect("log dir");
     let target = repo.path().join("probe.txt");
-    let mut command = clean(Command::new(env!("CARGO_BIN_EXE_waylode-hook")), log.path());
+    let mut command = clean(Command::new(hook_bin()), log.path());
     command
         .arg("collision-guard")
         .stdin(Stdio::piped())

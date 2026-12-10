@@ -13,7 +13,7 @@ use serde::Serialize;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const LOCK_FILE: &str = "wayloded.lock";
 pub const LEGACY_DIR: &str = "gitpulsed";
@@ -24,8 +24,13 @@ const MAX_RECORD: u64 = 256;
 
 /// A probe holds the lock for an instant; a daemon starting at that instant
 /// asks again before concluding someone else owns it.
-const RETRIES: u32 = 3;
 const RETRY_PAUSE: Duration = Duration::from_millis(40);
+/// Default retry budget for [`acquire_named`]: matches the legacy 3 attempts
+/// spaced by [`RETRY_PAUSE`] (~80 ms).
+pub const DEFAULT_RETRY_DEADLINE: Duration = Duration::from_millis(80);
+/// Longer retry budget for replacement daemon startup when a retiring host may
+/// still be finishing transcript shutdown.
+pub const REPLACEMENT_RETRY_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Whoever holds the lock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -167,18 +172,32 @@ pub fn acquire(dir: &Path, version: &str) -> Acquire {
 /// [`acquire`] for another one-owner process, under its own file name in
 /// `dir`: the terminal host takes one per protocol version.
 pub fn acquire_named(dir: &Path, file: &str, version: &str) -> Acquire {
+    acquire_named_within(dir, file, version, DEFAULT_RETRY_DEADLINE)
+}
+
+/// [`acquire_named`] with a configurable retry deadline before concluding
+/// another daemon holds the lock.
+pub fn acquire_named_within(
+    dir: &Path,
+    file: &str,
+    version: &str,
+    retry_deadline: Duration,
+) -> Acquire {
     if let Err(error) = std::fs::create_dir_all(dir) {
         return Acquire::Unavailable(format!("cannot create {}: {error}", dir.display()));
     }
     let path = dir.join(file);
-    for attempt in 0..RETRIES {
+    let deadline = Instant::now() + retry_deadline;
+    loop {
         let file = match open(&path) {
             Ok(file) => file,
             #[cfg(windows)]
             Err(_) if path.exists() => {
-                if attempt + 1 < RETRIES {
-                    std::thread::sleep(RETRY_PAUSE);
-                    continue;
+                if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                    if !remaining.is_zero() {
+                        std::thread::sleep(RETRY_PAUSE.min(remaining));
+                        continue;
+                    }
                 }
                 return Acquire::Occupied(read_owner(&path));
             }
@@ -203,14 +222,20 @@ pub fn acquire_named(dir: &Path, file: &str, version: &str) -> Acquire {
                 }
                 return Acquire::Held(DaemonLock { _file: file, path });
             }
-            Ok(false) if attempt + 1 < RETRIES => std::thread::sleep(RETRY_PAUSE),
-            Ok(false) => return Acquire::Occupied(read_owner(&path)),
+            Ok(false) => {
+                if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                    if !remaining.is_zero() {
+                        std::thread::sleep(RETRY_PAUSE.min(remaining));
+                        continue;
+                    }
+                }
+                return Acquire::Occupied(read_owner(&path));
+            }
             Err(error) => {
                 return Acquire::Unavailable(format!("cannot lock {}: {error}", path.display()))
             }
         }
     }
-    Acquire::Occupied(read_owner(&path))
 }
 
 /// The daemon running against `dir` right now, or `None` when nobody holds
@@ -462,5 +487,37 @@ mod tests {
         assert_eq!(detected.pid, Some(std::process::id()));
         assert_eq!(detected.version.as_deref(), Some("0.2.0"));
         drop(orphan);
+    }
+
+    #[test]
+    fn acquire_named_within_waits_for_retiring_owner_up_to_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = match acquire_named(dir.path(), "ptyd-v6.lock", "1.0.0") {
+            Acquire::Held(lock) => lock,
+            other => panic!("first lock failed: {other:?}"),
+        };
+        // Short deadline expires while lock is still held.
+        assert!(matches!(
+            acquire_named_within(
+                dir.path(),
+                "ptyd-v6.lock",
+                "1.1.0",
+                Duration::from_millis(50)
+            ),
+            Acquire::Occupied(_)
+        ));
+        // Release after 180ms (longer than DEFAULT_RETRY_DEADLINE=80ms) while a
+        // replacement acquires with a 1s retry deadline.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(180));
+            drop(first);
+        });
+        let replacement =
+            acquire_named_within(dir.path(), "ptyd-v6.lock", "1.1.0", Duration::from_secs(1));
+        releaser.join().unwrap();
+        assert!(
+            matches!(replacement, Acquire::Held(_)),
+            "replacement should acquire lock released within retry deadline: {replacement:?}"
+        );
     }
 }

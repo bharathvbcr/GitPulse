@@ -446,6 +446,7 @@ pub fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: &RunEvent) {
             // gone and take over, not hand its request to one that is leaving.
             #[cfg(target_os = "macos")]
             launch::shutdown();
+            crate::browser::shutdown_proxies();
             if let Some(workbench) = app.try_state::<crate::workbench::WorkbenchState>() {
                 workbench.shutdown();
             }
@@ -1068,12 +1069,16 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
     if !matches!(chosen_provider, "claude" | "agy" | "codex") {
         return Err(format!("unsupported kickoff provider '{chosen_provider}'"));
     }
+    if let Some(refusal) = crate::insights::spend::hook_refusal(repo, "") {
+        return Err(refusal);
+    }
     match mode {
         "terminal" => {
             let prompt_text = prompt
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
                 .ok_or("terminal kickoff spawn requires a non-empty prompt")?;
+            crate::mcp::kickoff_guard::check_terminal_rate_limit(repo)?;
             let payload = serde_json::json!({
                 "repo": repo,
                 "worktree_path": repo,
@@ -1614,6 +1619,26 @@ pub fn set_menu_state<R: Runtime>(app: &AppHandle<R>, next: MenuState) -> Result
     if tray::needs_apply(&previous, &next) {
         tray::apply(app, &next)?;
     }
+    let main_hidden = app.state::<DesktopState>().hibernation.lifecycle()
+        == hibernate::MainWindowLifecycle::Hidden;
+    if !next.show_status_icon && main_hidden {
+        reveal_main(app)?;
+    }
+    #[cfg(target_os = "macos")]
+    if next.show_status_icon && main_hidden {
+        let main_visible = app
+            .get_webview_window("main")
+            .and_then(|window| window.is_visible().ok())
+            .unwrap_or(false);
+        apply_dock_policy(
+            app,
+            dock_policy(
+                next.show_status_icon,
+                next.hide_dock_when_closed,
+                main_visible,
+            ),
+        );
+    }
     *app.state::<DesktopState>()
         .menu_state
         .lock()
@@ -1931,8 +1956,8 @@ pub fn cmd_exit_app(
     terminals: Option<String>,
     managed: Option<String>,
 ) -> Result<(), String> {
-    let sessions = app.state::<crate::terminal::TerminalSessions>();
-    // Both choices are validated before either is applied, so a refused
+    let _ = &app;
+    // Both choices are validated before either is staged, so a refused
     // request changes nothing.
     let leave_terminals = match terminals.as_deref() {
         None => None,
@@ -1950,14 +1975,13 @@ pub fn cmd_exit_app(
             ))
         }
     };
-    exit::approve(&app, || {
-        if let Some(leave) = leave_terminals {
-            sessions.set_leave_running(leave);
-        }
-        if let Some(choice) = managed_exit {
-            crate::harness::sidecar::set_managed_exit(choice);
-        }
-    });
+    exit::approve(
+        &app,
+        exit::ExitPlan {
+            leave_terminals,
+            managed_exit,
+        },
+    );
     Ok(())
 }
 
@@ -2378,6 +2402,55 @@ mod tests {
         assert_eq!(dock_policy(true, true, true), DockMode::Regular);
         assert_eq!(dock_policy(true, false, false), DockMode::Regular);
         assert_eq!(dock_policy(false, true, false), DockMode::Regular);
+    }
+
+    #[test]
+    fn set_menu_state_reveals_hidden_main_when_status_icon_stays_false() {
+        use tauri::{WebviewUrl, WebviewWindowBuilder};
+        let serial = crate::test_support::env::env_serial();
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", home.path())
+            .set("XDG_CONFIG_HOME", home.path().join(".config"));
+
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        install_menu(app.handle()).unwrap();
+        let _main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+            .visible(false)
+            .build()
+            .unwrap();
+
+        let desktop = app.state::<DesktopState>();
+        desktop
+            .hibernation
+            .set_lifecycle(hibernate::MainWindowLifecycle::Hidden);
+
+        // Unchanged MenuState::default() has show_status_icon == false and makes
+        // tray::needs_apply return false; set_menu_state must still reveal main.
+        let unchanged = MenuState::default();
+        assert!(!tray::needs_apply(&menu_state(app.handle()), &unchanged));
+        set_menu_state(app.handle(), unchanged).unwrap();
+        assert_eq!(
+            desktop.hibernation.lifecycle(),
+            hibernate::MainWindowLifecycle::Visible
+        );
+
+        // When tray::needs_apply is true with show_status_icon still false and
+        // no tray installed, tray::apply must also reveal a Hidden main window.
+        desktop
+            .hibernation
+            .set_lifecycle(hibernate::MainWindowLifecycle::Hidden);
+        let mut changed = MenuState::default();
+        changed.tray_summary.text = "Ready".into();
+        assert!(tray::needs_apply(&menu_state(app.handle()), &changed));
+        set_menu_state(app.handle(), changed).unwrap();
+        assert_eq!(
+            desktop.hibernation.lifecycle(),
+            hibernate::MainWindowLifecycle::Visible
+        );
     }
 
     #[test]

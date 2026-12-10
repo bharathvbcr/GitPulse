@@ -53,6 +53,7 @@ mod git_argv_injection_tests;
 mod handoff_tests;
 pub(crate) mod handoff_tools;
 pub mod inspector;
+pub(crate) mod kickoff_guard;
 #[cfg(test)]
 mod kickoff_placement_tests;
 #[cfg(test)]
@@ -121,8 +122,9 @@ pub(crate) fn read_caller_env<T>(read: impl FnOnce() -> T) -> T {
     read()
 }
 
-/// MCP 2.0 / 2026-07-28. The only modern version this build speaks.
-pub const PROTOCOL_VERSION: &str = "2026-07-28";
+/// MCP 2.0 / 2026-07-28. Owned by [`mcp_negotiation`] so Waylode and DevMap
+/// cannot drift apart on protocol versions.
+pub const PROTOCOL_VERSION: &str = mcp_negotiation::LATEST_MODERN_VERSION;
 pub const SERVER_NAME: &str = "waylode-mcp";
 
 /// Opt-in environment flag to advertise deprecated `gitpulse_*` tool aliases
@@ -146,12 +148,11 @@ pub(crate) fn suppress_devmap_tools() -> bool {
     crate::env_compat::is_truthy_compat(NO_DEVMAP_ENV, LEGACY_NO_DEVMAP_ENV)
 }
 
-/// Legacy handshake-based revisions this binary still answers, newest first.
-/// The first is what an `initialize` for any version not listed here is answered
-/// with: the lifecycle spec says the server "MUST respond with another protocol
-/// version it supports. This SHOULD be the *latest* version supported by the
-/// server", and it is the client's job to disconnect if it cannot use it.
-pub const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2024-11-05"];
+/// Legacy handshake-based revisions this binary answers, ordered oldest to
+/// newest (matching [`mcp_negotiation::HANDSHAKE_PROTOCOL_VERSIONS`]).
+/// An `initialize` asking for any unlisted or absent revision is counter-offered
+/// [`mcp_negotiation::LATEST_HANDSHAKE_VERSION`].
+pub const LEGACY_VERSIONS: &[&str] = mcp_negotiation::HANDSHAKE_PROTOCOL_VERSIONS;
 
 /// Largest single JSON-RPC message, in either direction, matching the harness
 /// sidecar's frame cap. The one owner of the figure: the transport refuses to
@@ -1015,7 +1016,7 @@ tool_args! {
         target_branch: Option<String> = path_spec("Target branch to receive changes (default: default branch)"),
         squash: Option<bool> = Spec::flag("Squash source branch commits into a single commit"),
         commit_message: Option<String> = Spec::chars("Optional commit message for the squashed commit", 1, 4096),
-        remove_worktree: Option<bool> = Spec::flag("Remove worktree and delete branch after successful merge (default false; respects gitpulse.lockedBranch and archive/ and writes a backup ref before branch deletion)"),
+        remove_worktree: Option<bool> = Spec::flag("Remove worktree and delete branch after successful merge (defaults to true for clean .gitpulse/worktrees/ agent lanes, false otherwise; pass false to retain; respects gitpulse.lockedBranch and archive/ and writes a backup ref before branch deletion)"),
     }
 }
 
@@ -2533,7 +2534,7 @@ tool_args! {
             item: MergeBatchLaneArg::object_schema,
         },
         remove_worktrees: Option<bool> = Spec::flag(
-            "Remove clean lane worktrees and delete their branches after landing (default false; respects lockedBranch/archive/ and creates backup refs)",
+            "Remove clean lane worktrees and delete their branches after landing (defaults to true for clean .gitpulse/worktrees/ agent lanes, false otherwise; pass false to retain; respects lockedBranch/archive/ and creates backup refs)",
         ),
     }
 }
@@ -4001,7 +4002,7 @@ fn build_tools() -> Vec<Value> {
         destructive_tool(
             "waylode_worktree_merge",
             "Merge worktree",
-            "Automated merge pipeline: 6-point check, quarantined 3-way conflict detection, squash or merge commit, and optional worktree/branch teardown (remove_worktree defaults to false). Protects gitpulse.lockedBranch and archive/* branches, creates a refs/gitpulse/backups/<branch>-<ts> backup ref before branch deletion, and keeps the worktree and its branch (`worktree_kept_reason` says why) whenever an attributed live agent session or spared process works in it",
+            "Automated merge pipeline: 6-point check, quarantined 3-way conflict detection, squash or merge commit, and optional worktree/branch teardown (remove_worktree defaults to true for clean .gitpulse/worktrees/ agent lanes and false otherwise). Protects gitpulse.lockedBranch and archive/* branches, creates a refs/gitpulse/backups/<branch>-<ts> backup ref before branch deletion, and keeps the worktree and its branch (`worktree_kept_reason` says why) whenever an attributed live agent session or spared process works in it",
             WorktreeMergeArgs::properties(),
             &WorktreeMergeArgs::required(),
             json!({
@@ -5561,7 +5562,7 @@ fn build_tools() -> Vec<Value> {
         destructive_tool(
             "waylode_worktree_merge_batch",
             "FIFO batched ODB merge landing across parallel worktree lanes",
-            "Coalesce and land 1..=32 parallel worktree branches into target_branch in FIFO order through the ODB batched land_queue (with AlreadyLanded/revert detection, optional verify_in_scratch, hot_files FIFO tickets, lockedBranch/archive/ protection, and backup refs before optional worktree/branch removal; remove_worktrees defaults to false)",
+            "Coalesce and land 1..=32 parallel worktree branches into target_branch in FIFO order through the ODB batched land_queue (with AlreadyLanded/revert detection, optional verify_in_scratch, hot_files FIFO tickets, lockedBranch/archive/ protection, and backup refs before optional worktree/branch removal; remove_worktrees defaults to true for clean .gitpulse/worktrees/ agent lanes and false otherwise)",
             WorktreeMergeBatchArgs::properties(),
             &WorktreeMergeBatchArgs::required(),
             json!({
@@ -5932,9 +5933,9 @@ fn discover_result(modern: bool) -> Value {
         envelope(
             modern,
             json!({
-                "supportedVersions": [PROTOCOL_VERSION],
+                "supportedVersions": mcp_negotiation::MODERN_PROTOCOL_VERSIONS,
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (92 canonical tools by default: 80 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Use `devmap_*` for code-graph queries (search, impact, dependencies, trace, dead symbols, neighbors, explore, affected tests, clones, preview, status, ask_evidence) and `waylode_codeintel_suspects` / `waylode_codeintel_blast` for Git-integrated analysis. Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_forge_snapshot, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_browser_list, waylode_browser_inspect, waylode_browser_snapshot, waylode_browser_session_list, waylode_browser_session_inspect, waylode_browser_session_snapshot, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_list_refs, waylode_codeintel_suspects, waylode_codeintel_blast, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_cache_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_browser_patch, waylode_browser_close, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (95 canonical tools by default: 80 waylode_* + 15 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Use `devmap_*` for code-graph queries (search, impact with optional `layers: true`, dependencies, trace, dead symbols, neighbors, explore, affected tests, clones, preview, status, ask_evidence, doc_drift) and `devmap_blast` / `devmap_suspects` (or `waylode_codeintel_blast` / `waylode_codeintel_suspects`) for Git-integrated analysis; other upstream `devmap_*` tools return an in-band error naming their `devmap` CLI fallback. Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_forge_snapshot, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_browser_list, waylode_browser_inspect, waylode_browser_snapshot, waylode_browser_session_list, waylode_browser_session_inspect, waylode_browser_session_snapshot, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_list_refs, waylode_codeintel_suspects, waylode_codeintel_blast, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_cache_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_browser_patch, waylode_browser_close, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -7454,13 +7455,19 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let a: WorktreeMergeArgs = parse(name, arguments)?;
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
+            let remove_worktree = a.remove_worktree.unwrap_or_else(|| {
+                crate::engine::worktree::default_remove_worktree_for_branch(
+                    &a.repo_path,
+                    &a.source_branch,
+                )
+            });
             let res = crate::engine::worktree::merge_worktree_pipeline(
                 &a.repo_path,
                 &a.source_branch,
                 a.target_branch.as_deref(),
                 a.squash.unwrap_or(true),
                 a.commit_message.as_deref(),
-                a.remove_worktree.unwrap_or(false),
+                remove_worktree,
             )
             .map_err(CommandError::into_message)?;
             Ok(json!({
@@ -8187,6 +8194,12 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 claimed_symbols: a.claimed_symbols.as_deref().unwrap_or(&[]),
                 handoff_id: &slug,
             })?;
+            // Fail-closed spend-breaker and terminal kickoff rate-cap guard:
+            // runs before worktree creation, task updates, or lane claims so a
+            // refused spawn leaves nothing behind.
+            if let Some(ref mode) = a.spawn {
+                kickoff_guard::check_kickoff_preflight(&a.repo_path, &a.from_agent, mode)?;
+            }
 
             // Provision or reuse an isolated worktree for `branch` when
             // `isolate_worktree` is enabled (default true) so delegated lanes
@@ -9088,7 +9101,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-    let remove_worktrees = a.remove_worktrees.unwrap_or(false);
+    let remove_worktrees = a.remove_worktrees;
 
     let mut outcomes: Vec<Option<Value>> = vec![None; a.lanes.len()];
     let mut queued_indices: Vec<usize> = Vec::new();
@@ -9223,53 +9236,89 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                     let mut backup_ref: Option<String> = None;
                     let mut note: Option<String> = None;
 
-                    if remove_worktrees {
-                        let mut safe_to_delete_branch = true;
-                        if let Some(wt_path) = lane
-                            .worktree_path
+                    let explicit_wt_path = lane
+                        .worktree_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let resolved_wt_path = explicit_wt_path.or_else(|| {
+                        crate::engine::worktree::linked_worktree_path_for_branch(
+                            &a.repo_path,
+                            branch,
+                        )
+                    });
+                    let should_remove = remove_worktrees.unwrap_or_else(|| {
+                        resolved_wt_path
                             .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            if let Some(hold) = crate::engine::worktree::agent_hold(
-                                &a.repo_path,
-                                wt_path,
-                                Some(branch),
-                                true,
-                            ) {
-                                note = Some(hold);
+                            .is_some_and(crate::engine::worktree::is_gitpulse_lane_path)
+                    });
+
+                    if should_remove {
+                        let mut safe_to_delete_branch = true;
+                        match crate::engine::worktree::check_branch_locked_in(&repo, branch) {
+                            Ok(Some(reason)) => {
+                                note = Some(format!("branch kept: {reason}"));
                                 safe_to_delete_branch = false;
-                            } else {
-                                let clean = crate::engine::worktree::user_changed_paths(wt_path)
-                                    .map(|(dirty, truncated)| dirty.is_empty() && !truncated)
-                                    .unwrap_or(false);
-                                if !clean {
-                                    note = Some(
-                                        "Worktree has uncommitted changes or could not be checked; kept."
-                                            .to_string(),
-                                    );
+                            }
+                            Err(err) => {
+                                note = Some(format!(
+                                    "branch kept: could not read locked branches: {}",
+                                    err.into_message()
+                                ));
+                                safe_to_delete_branch = false;
+                            }
+                            Ok(None) => {}
+                        }
+
+                        if safe_to_delete_branch {
+                            if let Some(wt_path) = resolved_wt_path.as_deref() {
+                                if let Some(hold) = crate::engine::worktree::agent_hold(
+                                    &a.repo_path,
+                                    wt_path,
+                                    Some(branch),
+                                    true,
+                                ) {
+                                    note = Some(hold);
                                     safe_to_delete_branch = false;
                                 } else {
-                                    let rm_argv = crate::engine::worktree::remove_worktree_argv(
-                                        wt_path, false,
-                                    );
-                                    let rm_refs: Vec<&str> =
-                                        rm_argv.iter().map(String::as_str).collect();
-                                    match crate::harness::guard_command(&a.repo_path, &rm_refs) {
-                                        Ok(_) => match crate::engine::worktree::remove_worktree(
-                                            &a.repo_path,
-                                            wt_path,
-                                            false,
-                                        ) {
-                                            Ok(_) => worktree_removed = true,
+                                    let clean =
+                                        crate::engine::worktree::user_changed_paths(wt_path)
+                                            .map(|(dirty, truncated)| {
+                                                dirty.is_empty() && !truncated
+                                            })
+                                            .unwrap_or(false);
+                                    if !clean {
+                                        note = Some(
+                                            "Worktree has uncommitted changes or could not be checked; kept."
+                                                .to_string(),
+                                        );
+                                        safe_to_delete_branch = false;
+                                    } else {
+                                        let rm_argv = crate::engine::worktree::remove_worktree_argv(
+                                            wt_path, false,
+                                        );
+                                        let rm_refs: Vec<&str> =
+                                            rm_argv.iter().map(String::as_str).collect();
+                                        match crate::harness::guard_command(&a.repo_path, &rm_refs)
+                                        {
+                                            Ok(_) => {
+                                                match crate::engine::worktree::remove_worktree(
+                                                    &a.repo_path,
+                                                    wt_path,
+                                                    false,
+                                                ) {
+                                                    Ok(_) => worktree_removed = true,
+                                                    Err(err) => {
+                                                        note = Some(err.into_message());
+                                                        safe_to_delete_branch = false;
+                                                    }
+                                                }
+                                            }
                                             Err(err) => {
-                                                note = Some(err.into_message());
+                                                note = Some(err);
                                                 safe_to_delete_branch = false;
                                             }
-                                        },
-                                        Err(err) => {
-                                            note = Some(err);
-                                            safe_to_delete_branch = false;
                                         }
                                     }
                                 }
@@ -9277,45 +9326,32 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         }
 
                         if safe_to_delete_branch {
-                            match crate::engine::worktree::check_branch_locked_in(&repo, branch) {
-                                Ok(Some(reason)) => {
-                                    note = Some(format!("branch kept: {reason}"));
+                            match crate::engine::worktree::create_branch_backup_ref(
+                                &repo,
+                                branch,
+                                &landed.source_oid,
+                            ) {
+                                Ok(ref_name) => {
+                                    backup_ref = Some(ref_name);
+                                    if crate::harness::guard_command(
+                                        &a.repo_path,
+                                        &["git", "branch", "-D", branch],
+                                    )
+                                    .is_ok()
+                                        && crate::engine::git_cli::git_text(
+                                            &repo,
+                                            &["branch", "-D", branch],
+                                        )
+                                        .is_ok()
+                                    {
+                                        branch_deleted = true;
+                                    }
                                 }
                                 Err(err) => {
                                     note = Some(format!(
-                                        "branch kept: could not read locked branches: {}",
+                                        "branch kept: backup ref failed: {}",
                                         err.into_message()
                                     ));
-                                }
-                                Ok(None) => {
-                                    match crate::engine::worktree::create_branch_backup_ref(
-                                        &repo,
-                                        branch,
-                                        &landed.source_oid,
-                                    ) {
-                                        Ok(ref_name) => {
-                                            backup_ref = Some(ref_name);
-                                            if crate::harness::guard_command(
-                                                &a.repo_path,
-                                                &["git", "branch", "-D", branch],
-                                            )
-                                            .is_ok()
-                                                && crate::engine::git_cli::git_text(
-                                                    &repo,
-                                                    &["branch", "-D", branch],
-                                                )
-                                                .is_ok()
-                                            {
-                                                branch_deleted = true;
-                                            }
-                                        }
-                                        Err(err) => {
-                                            note = Some(format!(
-                                                "branch kept: backup ref failed: {}",
-                                                err.into_message()
-                                            ));
-                                        }
-                                    }
                                 }
                             }
                         }
@@ -10040,49 +10076,13 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
     }))
 }
 
-fn meta_object(params: &Value) -> Option<&Value> {
-    params.get("_meta")
-}
-
-fn requested_version(params: &Value) -> Option<&str> {
-    meta_object(params)?
-        .get("io.modelcontextprotocol/protocolVersion")?
-        .as_str()
-}
-
-fn has_client_capabilities(params: &Value) -> bool {
-    meta_object(params)
-        .and_then(|m| m.get("io.modelcontextprotocol/clientCapabilities"))
-        .is_some()
-}
-
-fn is_modern_request(params: &Value) -> bool {
-    requested_version(params).is_some()
-}
-
-fn unsupported_version(id: Value, requested: &str) -> JsonRpcResponse {
+fn invalid_params(id: Value, message: impl Into<String>) -> JsonRpcResponse {
     err(
         id,
-        -32022,
-        "Unsupported protocol version",
-        Some(json!({
-            "supported": [PROTOCOL_VERSION],
-            "requested": requested
-        })),
-    )
-}
-
-fn missing_meta(id: Value, field: &str) -> JsonRpcResponse {
-    err(
-        id,
-        -32602,
-        format!("Invalid params: missing _meta.{field}"),
+        mcp_negotiation::codes::INVALID_PARAMS as i32,
+        message,
         None,
     )
-}
-
-fn invalid_params(id: Value, message: impl Into<String>) -> JsonRpcResponse {
-    err(id, -32602, message, None)
 }
 
 /// A request that cleared every header check and is ready to be executed.
@@ -10222,55 +10222,76 @@ pub fn accept(req: JsonRpcRequest, era: &mut Era) -> Accepted {
         ));
     }
 
-    if req.method == "initialize" {
-        *era = Era::Legacy;
-        // An absent version asks for nothing in particular, so it gets the same
-        // answer as an unknown one rather than being assumed to mean the oldest.
-        let requested = req.params["protocolVersion"].as_str().unwrap_or("");
-        let protocol_version = if LEGACY_VERSIONS.contains(&requested) {
-            requested
-        } else if requested == PROTOCOL_VERSION {
-            // A modern client that still sends initialize: answer the handshake
-            // they asked for so they are not stuck, and name the modern version.
-            PROTOCOL_VERSION
-        } else {
-            LEGACY_VERSIONS[0]
-        };
-        return Accepted::Answered(ok(
-            id,
-            json!({
-                "protocolVersion": protocol_version,
-                "capabilities": capabilities(),
-                "serverInfo": server_info()
-            }),
-        ));
-    }
-
-    let modern = is_modern_request(&req.params);
-    if modern {
-        *era = Era::Modern;
-        let version = requested_version(&req.params).unwrap_or("");
-        if version != PROTOCOL_VERSION {
-            return Accepted::Answered(unsupported_version(id, version));
+    let decision = match mcp_negotiation::decide_request(&req.method, Some(&req.params)) {
+        Ok(decision) => decision,
+        Err(refusal) => {
+            return Accepted::Answered(err(id, refusal.code as i32, refusal.message, refusal.data));
         }
-        if !has_client_capabilities(&req.params) {
-            return Accepted::Answered(missing_meta(
+    };
+
+    match decision {
+        mcp_negotiation::RequestDecision::Initialize { protocol_version } => {
+            *era = Era::Legacy;
+            Accepted::Answered(ok(
                 id,
-                "io.modelcontextprotocol/clientCapabilities",
-            ));
+                json!({
+                    "protocolVersion": protocol_version,
+                    "capabilities": capabilities(),
+                    "serverInfo": server_info()
+                }),
+            ))
         }
-    } else if *era != Era::Legacy && req.method != "notifications/initialized" {
-        // Modern clients must send _meta on every request. A dual-era process
-        // that already answered initialize may receive legacy calls without it.
-        return Accepted::Answered(missing_meta(id, "io.modelcontextprotocol/protocolVersion"));
+        mcp_negotiation::RequestDecision::Discover { era: req_era } => {
+            // `server/discover` is the stateless probe modern clients send before
+            // any other request (often without `_meta`). Preserve the legacy
+            // envelope-less shape when a legacy session calls it after `initialize`.
+            let modern = req_era == mcp_negotiation::ProtocolEra::Modern || *era != Era::Legacy;
+            if req_era == mcp_negotiation::ProtocolEra::Modern {
+                *era = Era::Modern;
+            }
+            Accepted::Ready(Ready {
+                id,
+                modern,
+                method: req.method,
+                params: req.params,
+            })
+        }
+        mcp_negotiation::RequestDecision::Dispatch {
+            era: mcp_negotiation::ProtocolEra::Modern,
+        } => {
+            *era = Era::Modern;
+            Accepted::Ready(Ready {
+                id,
+                modern: true,
+                method: req.method,
+                params: req.params,
+            })
+        }
+        mcp_negotiation::RequestDecision::Dispatch {
+            era: mcp_negotiation::ProtocolEra::Handshake,
+        } => {
+            if *era != Era::Legacy && req.method != "notifications/initialized" {
+                // Modern clients must send `_meta` on every request other than
+                // stateless `server/discover`. A dual-era process that already
+                // answered `initialize` may receive legacy calls without it.
+                return Accepted::Answered(err(
+                    id,
+                    mcp_negotiation::codes::INVALID_PARAMS as i32,
+                    format!(
+                        "Invalid params: missing _meta.{}",
+                        mcp_negotiation::META_PROTOCOL_VERSION
+                    ),
+                    None,
+                ));
+            }
+            Accepted::Ready(Ready {
+                id,
+                modern: false,
+                method: req.method,
+                params: req.params,
+            })
+        }
     }
-
-    Accepted::Ready(Ready {
-        id,
-        modern: modern || *era == Era::Modern,
-        method: req.method,
-        params: req.params,
-    })
 }
 
 /// Execute an accepted request. This is the half that reads git and SQLite, so
@@ -10291,10 +10312,9 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
     match method.as_str() {
         "server/discover" => ok(id, discover_result(modern)),
         "notifications/initialized" => ok(id, envelope(modern, json!({}))),
-        // Not a 2026-07-28 method, but 2025-11-25 and earlier have it and some
-        // legacy clients use it as a liveness check. Answering it in the legacy
-        // era only keeps those working without inventing a modern method.
-        "ping" if !modern => ok(id, json!({})),
+        // Answered in both eras: `{}` in legacy sessions and `{ resultType: "complete", _meta }`
+        // in modern requests, matching DevMap and DevCouncil (`negotiation.v1.json`).
+        "ping" => ok(id, envelope(modern, json!({}))),
         "tools/list" => match paged("tools", tools(), "tools", TOOLS_TTL_MS) {
             Ok(result) => ok(id, result),
             Err(error) => invalid_params(id, error.message()),
@@ -10389,8 +10409,12 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
                     );
                     ok(id, completed)
                 }
-                // Unknown tool is a protocol error: no argument the model could
-                // change would make the call succeed.
+                // Truly unknown tool names are protocol errors: no argument
+                // the model could change would make the call succeed. Known
+                // upstream `devmap_*` tools omitted from `waylode-mcp`'s
+                // embedded subset (`UNSERVED_UPSTREAM_TOOLS`) intentionally
+                // return a non-`Unknown tool:` hint from `devmap_parity::handle` so they fall through to
+                // `tool_exec_error` (`isError: true`) below.
                 Err(message) if message.starts_with("Unknown tool:") => {
                     inspector::record_failed_call(name, repo_path_arg, started.elapsed(), &message);
                     err(id, -32602, message, None)
@@ -10631,6 +10655,49 @@ mod tests {
     }
 
     #[test]
+    fn unserved_upstream_devmap_tool_returns_in_band_error_while_unknown_returns_minus_32602() {
+        let unserved = call(
+            "tools/call",
+            json!({
+                "name": "devmap_routes",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }),
+        );
+        assert!(
+            unserved.error.is_none(),
+            "unserved upstream devmap_* tool must not return JSON-RPC error: {unserved:?}"
+        );
+        let result = unserved.result.expect("in-band tool result");
+        assert_eq!(result["isError"], json!(true), "{result}");
+        let text = result["content"][0]["text"]
+            .as_str()
+            .expect("error message text");
+        assert!(text.contains("devmap routes"), "{text}");
+        assert!(text.contains("WAYLODE_MCP_NO_DEVMAP=1"), "{text}");
+
+        let unknown = call(
+            "tools/call",
+            json!({
+                "name": "devmap_not_in_any_catalog",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }),
+        );
+        assert_eq!(
+            unknown.error.expect("protocol error")["code"],
+            json!(-32602),
+            "unknown tool must remain JSON-RPC -32602"
+        );
+    }
+
+    #[test]
     fn missing_meta_is_invalid_params() {
         let resp = call("tools/list", json!({}));
         assert_eq!(resp.error.expect("error")["code"], -32602);
@@ -10765,13 +10832,13 @@ mod tests {
     #[test]
     fn an_unlisted_requested_version_is_answered_with_the_newest_supported() {
         assert!(
-            LEGACY_VERSIONS.windows(2).all(|pair| pair[0] > pair[1]),
-            "LEGACY_VERSIONS must be newest first: {LEGACY_VERSIONS:?}"
+            LEGACY_VERSIONS.windows(2).all(|pair| pair[0] < pair[1]),
+            "LEGACY_VERSIONS must be oldest first (matching mcp_negotiation::HANDSHAKE_PROTOCOL_VERSIONS): {LEGACY_VERSIONS:?}"
         );
         for requested in [
-            json!("2025-06-18"),
-            json!("2025-03-26"),
+            json!("2024-01-01"),
             json!("1999-01-01"),
+            json!(PROTOCOL_VERSION),
             json!(null),
         ] {
             let mut era = Era::Unknown;
@@ -10786,11 +10853,11 @@ mod tests {
             .expect("answered");
             assert_eq!(
                 resp.result.unwrap()["protocolVersion"],
-                LEGACY_VERSIONS[0],
+                mcp_negotiation::LATEST_HANDSHAKE_VERSION,
                 "requested {requested}"
             );
         }
-        // A listed version is still answered with itself.
+        // Every listed handshake revision (including 2025-03-26 and 2025-06-18) is honoured.
         for version in LEGACY_VERSIONS {
             let mut era = Era::Unknown;
             let resp = process_request(
@@ -10835,18 +10902,158 @@ mod tests {
     }
 
     #[test]
-    fn ping_answers_a_legacy_client_and_is_unknown_to_a_modern_one() {
+    fn ping_answers_both_legacy_and_modern_clients() {
         let mut era = Era::Unknown;
         process_request(request("initialize", Some(json!(0)), json!({})), &mut era);
-        assert!(
-            process_request(request("ping", Some(json!(1)), json!({})), &mut era)
-                .expect("answered")
-                .error
-                .is_none()
-        );
-        // `ping` is not a 2026-07-28 method; answering it there would be inventing one.
+        let legacy_ping = process_request(request("ping", Some(json!(1)), json!({})), &mut era)
+            .expect("answered");
+        assert!(legacy_ping.error.is_none());
+        assert_eq!(legacy_ping.result.unwrap(), json!({}));
+
+        // Modern ping is served statelessly with the modern envelope.
         let resp = call("ping", json!({ "_meta": modern_meta() }));
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+        let result = resp.result.expect("result");
+        assert_eq!(result["resultType"], "complete");
+        assert_eq!(
+            result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            SERVER_NAME
+        );
+    }
+
+    #[test]
+    fn server_discover_works_without_meta_on_fresh_connection() {
+        let mut era = Era::Unknown;
+        let resp = process_request(
+            request("server/discover", Some(json!(1)), json!({})),
+            &mut era,
+        )
+        .expect("answered");
+        assert!(resp.error.is_none(), "unexpected error: {:?}", resp.error);
+        let result = resp.result.expect("discover result");
+        assert_eq!(result["supportedVersions"][0], PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn initialize_under_modern_envelope_is_method_not_found() {
+        let resp = call("initialize", json!({ "_meta": modern_meta() }));
+        assert!(resp.result.is_none());
         assert_eq!(resp.error.expect("error")["code"], -32601);
+    }
+
+    #[test]
+    fn waylode_maps_every_mcp_negotiation_v1_conformance_case() {
+        // 1-3: Legacy revisions (oldest, middle, newest) are honoured and latch Era::Legacy.
+        for version in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
+            let mut era = Era::Unknown;
+            let resp = process_request(
+                request(
+                    "initialize",
+                    Some(json!(1)),
+                    json!({ "protocolVersion": version, "capabilities": {} }),
+                ),
+                &mut era,
+            )
+            .expect("answered");
+            assert_eq!(era, Era::Legacy);
+            assert_eq!(resp.result.unwrap()["protocolVersion"], version);
+        }
+
+        // 4-5: Unknown or absent protocolVersion is counter-offered 2025-11-25.
+        for params in [
+            json!({ "protocolVersion": "1999-01-01", "capabilities": {} }),
+            json!({}),
+        ] {
+            let mut era = Era::Unknown;
+            let resp = process_request(request("initialize", Some(json!(1)), params), &mut era)
+                .expect("answered");
+            assert_eq!(era, Era::Legacy);
+            assert_eq!(resp.result.unwrap()["protocolVersion"], "2025-11-25");
+        }
+
+        // 6: Stateless server/discover without _meta lists 2026-07-28.
+        let discover = call("server/discover", json!({}));
+        assert!(discover.error.is_none(), "{:?}", discover.error);
+        assert_eq!(
+            discover.result.unwrap()["supportedVersions"][0],
+            "2026-07-28"
+        );
+
+        // 7: Modern request with unsupported revision is refused with -32022 + supported/requested.
+        let unsupported = call(
+            "tools/list",
+            json!({
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "1900-01-01",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }),
+        );
+        let err = unsupported.error.expect("error");
+        assert_eq!(err["code"], -32022);
+        assert_eq!(err["data"]["supported"][0], "2026-07-28");
+        assert_eq!(err["data"]["requested"], "1900-01-01");
+
+        // 8: Modern request missing clientCapabilities is malformed (-32602).
+        let missing_caps = call(
+            "tools/list",
+            json!({
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+                }
+            }),
+        );
+        assert_eq!(missing_caps.error.expect("error")["code"], -32602);
+
+        // 8b: Modern request with non-string protocolVersion is malformed (-32602).
+        let bad_type = call(
+            "tools/list",
+            json!({
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": 20260728,
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }),
+        );
+        assert_eq!(bad_type.error.expect("error")["code"], -32602);
+
+        // 9: initialize under a modern envelope is Method not found (-32601).
+        let modern_init = call(
+            "initialize",
+            json!({
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }),
+        );
+        assert_eq!(modern_init.error.expect("error")["code"], -32601);
+
+        // 10: Modern tools/list is served statelessly with resultType: complete.
+        let modern_list = call(
+            "tools/list",
+            json!({
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }),
+        );
+        assert!(modern_list.error.is_none());
+        assert_eq!(modern_list.result.unwrap()["resultType"], "complete");
+
+        // 11: Modern ping is served statelessly with resultType: complete.
+        let modern_ping = call(
+            "ping",
+            json!({
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }),
+        );
+        assert!(modern_ping.error.is_none());
+        assert_eq!(modern_ping.result.unwrap()["resultType"], "complete");
     }
 
     #[test]
@@ -10861,6 +11068,36 @@ mod tests {
         );
         assert!(resp.result.is_none());
         assert_eq!(resp.error.expect("error")["code"], -32602);
+
+        let devmap_resp = call(
+            "tools/call",
+            json!({
+                "name": "devmap_not_a_tool",
+                "arguments": {},
+                "_meta": modern_meta()
+            }),
+        );
+        assert!(devmap_resp.result.is_none());
+        assert_eq!(devmap_resp.error.expect("error")["code"], -32602);
+    }
+
+    #[test]
+    fn unserved_upstream_devmap_tools_return_in_band_tool_error_with_fallback() {
+        for (tool_name, cli_cmd) in devmap_parity::UNSERVED_UPSTREAM_TOOLS {
+            let result = modern_call("tools/call", json!({ "name": tool_name, "arguments": {} }));
+            assert_eq!(result["isError"], true, "{tool_name}: {result}");
+            let text = result["content"][0]["text"]
+                .as_str()
+                .expect("in-band error text");
+            assert!(
+                text.contains(cli_cmd),
+                "{tool_name} must name `{cli_cmd}`: {text}"
+            );
+            assert!(
+                text.contains("WAYLODE_MCP_NO_DEVMAP=1"),
+                "{tool_name} must mention WAYLODE_MCP_NO_DEVMAP=1: {text}"
+            );
+        }
     }
 
     #[test]
@@ -17333,6 +17570,9 @@ mod tests {
             ("devmap_explore", dm::ExploreArgs),
             ("devmap_affected_tests", dm::AffectedTestsArgs),
             ("devmap_ask_evidence", dm::AskEvidenceArgs),
+            ("devmap_blast", dm::BlastArgs),
+            ("devmap_suspects", dm::SuspectsArgs),
+            ("devmap_doc_drift", dm::DocDriftArgs),
         ]
     }
 
@@ -17496,6 +17736,9 @@ mod tests {
                 ("devmap_explore", dm::ExploreArgs),
                 ("devmap_affected_tests", dm::AffectedTestsArgs),
                 ("devmap_ask_evidence", dm::AskEvidenceArgs),
+                ("devmap_blast", dm::BlastArgs),
+                ("devmap_suspects", dm::SuspectsArgs),
+                ("devmap_doc_drift", dm::DocDriftArgs),
             ]
         }
 
@@ -19491,6 +19734,101 @@ mod tests {
         assert!(!err, "{again}");
         assert_eq!(thread_rows(&repo, &thread).len(), before, "{again}");
     }
+
+    #[test]
+    fn waylode_kickoff_agent_refuses_terminal_and_managed_before_worktree_when_spend_breaker_tripped(
+    ) {
+        let serial = crate::test_support::env::env_serial();
+        let home = tempfile::tempdir().unwrap();
+        let cfg = home.path().join(".config").join("gitpulse");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", home.path())
+            .set("XDG_CONFIG_HOME", home.path().join(".config"))
+            .set("GITPULSE_CONFIG_DIR", &cfg);
+
+        let dir = crate::test_support::git_repo();
+        std::fs::write(dir.path().join("README.md"), "seed\n").unwrap();
+        crate::test_support::git_in(dir.path(), &["add", "README.md"]);
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "-m", "init"]);
+        crate::test_support::trust_repo(dir.path());
+        let repo = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let effective_cfg = crate::insights::spend::effective_config_dir()
+            .expect("effective_config_dir must be set");
+        crate::insights::spend::save_breaker_config_in_dir(
+            &effective_cfg,
+            &crate::insights::spend::SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(0.50),
+                session_cap_usd: Some(0.50),
+                active_waivers: Vec::new(),
+            },
+        )
+        .unwrap();
+        crate::ledger::append(crate::ledger::Draft {
+            repo_path: repo.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(crate::ledger::ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("claude-coordinator".into()),
+            outcome: Some(crate::ledger::Outcome::Ok),
+            detail_json: Some(
+                json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": {
+                        "input": 200_000,
+                        "output": 50_000,
+                        "cache_read": 0,
+                        "cache_creation": 0
+                    }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let before_wts = crate::engine::worktree::list_worktrees_lite(&repo).unwrap();
+        assert_eq!(before_wts.len(), 1);
+
+        for mode in ["terminal", "managed"] {
+            let (err, resp) = tool_json(
+                "waylode_kickoff_agent",
+                json!({
+                    "repo_path": repo,
+                    "from_agent": "claude-coordinator",
+                    "to_agent": "worker-1",
+                    "task_id": format!("spend-guard-{mode}"),
+                    "provider": "claude",
+                    "branch": format!("feat/spend-guard-{mode}"),
+                    "isolate_worktree": true,
+                    "spawn": mode,
+                    "instructions": "Should be refused before worktree creation."
+                }),
+            );
+            assert!(
+                err,
+                "expected {mode} kickoff to fail when spend breaker is tripped: {resp}"
+            );
+            let text = resp.to_string();
+            assert!(
+                text.contains("spend_breaker_tripped"),
+                "expected spend_breaker_tripped for {mode}, got: {text}"
+            );
+            let after_wts = crate::engine::worktree::list_worktrees_lite(&repo).unwrap();
+            assert_eq!(
+                after_wts.len(),
+                1,
+                "refused {mode} kickoff must not create a worktree: {after_wts:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -21052,6 +21390,262 @@ done
         assert_eq!(pruned["pruned_tmp_files"], 1, "{pruned}");
         assert!(pruned["pruned_blobs"].as_u64().unwrap() >= 2, "{pruned}");
         assert!(pruned["total_bytes"].as_u64().unwrap() <= 1024, "{pruned}");
+    }
+
+    #[test]
+    fn worktree_merge_defaults_to_teardown_for_agent_lanes_and_honors_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(dir.path()).unwrap();
+        let repo_p = root.join("repo");
+        std::fs::create_dir_all(&repo_p).unwrap();
+        let repo_path = repo_p.to_str().unwrap();
+
+        crate::engine::git_cli::git_global(&["init", "-q", "-b", "main", repo_path]).unwrap();
+        crate::engine::git_cli::git_text(&repo_p, &["config", "user.name", "Merge Tester"])
+            .unwrap();
+        crate::engine::git_cli::git_text(&repo_p, &["config", "user.email", "merge@example.com"])
+            .unwrap();
+        std::fs::write(repo_p.join("README.md"), "base\n").unwrap();
+        crate::engine::git_cli::git_text(&repo_p, &["add", "README.md"]).unwrap();
+        crate::engine::git_cli::git_text(&repo_p, &["commit", "-qm", "base"]).unwrap();
+        crate::engine::worktree::ensure_gitpulse_lane_excluded(&repo_p).unwrap();
+        crate::test_support::trust_repo(&repo_p);
+
+        let lane_dir = repo_p.join(".gitpulse/worktrees");
+        std::fs::create_dir_all(&lane_dir).unwrap();
+
+        let make_wt = |wt: &std::path::Path, branch: &str, file: &str| {
+            crate::engine::git_cli::git_text(
+                &repo_p,
+                &["worktree", "add", "-q", "-b", branch, wt.to_str().unwrap()],
+            )
+            .unwrap();
+            crate::test_support::trust_repo(wt);
+            std::fs::write(wt.join(file), format!("{branch}\n")).unwrap();
+            crate::engine::git_cli::git_text(wt, &["add", file]).unwrap();
+            crate::engine::git_cli::git_text(wt, &["commit", "-qm", branch]).unwrap();
+        };
+
+        // 1. Clean .gitpulse/worktrees/ lane with omitted remove_worktree -> removed by default.
+        let wt_clean = lane_dir.join("merge-clean");
+        make_wt(&wt_clean, "lane/merge-clean", "clean.txt");
+        let res_clean = handle_tool_call(
+            "waylode_worktree_merge",
+            &json!({
+                "repo_path": repo_path,
+                "source_branch": "lane/merge-clean",
+                "target_branch": "main",
+                "squash": true,
+            }),
+        )
+        .expect("clean agent lane merge");
+        assert_eq!(res_clean["ok"], true, "{res_clean}");
+        assert_eq!(res_clean["worktree_removed"], true, "{res_clean}");
+        assert!(!wt_clean.exists(), "clean agent lane must be removed");
+
+        // 2. Dirty .gitpulse/worktrees/ lane with omitted remove_worktree -> refused and preserved.
+        let wt_dirty = lane_dir.join("merge-dirty");
+        make_wt(&wt_dirty, "lane/merge-dirty", "dirty.txt");
+        std::fs::write(wt_dirty.join("uncommitted.txt"), "wip\n").unwrap();
+        let res_dirty = handle_tool_call(
+            "waylode_worktree_merge",
+            &json!({
+                "repo_path": repo_path,
+                "source_branch": "lane/merge-dirty",
+                "target_branch": "main",
+                "squash": true,
+            }),
+        );
+        assert!(
+            res_dirty.is_err(),
+            "dirty lane merge must refuse: {res_dirty:?}"
+        );
+        assert!(wt_dirty.exists(), "dirty agent lane must be preserved");
+
+        // 3. Locked-in branch in .gitpulse/worktrees/ with omitted remove_worktree -> merged, kept.
+        let wt_locked = lane_dir.join("merge-locked");
+        make_wt(&wt_locked, "archive/merge-locked", "locked.txt");
+        let res_locked = handle_tool_call(
+            "waylode_worktree_merge",
+            &json!({
+                "repo_path": repo_path,
+                "source_branch": "archive/merge-locked",
+                "target_branch": "main",
+                "squash": true,
+            }),
+        )
+        .expect("locked-in lane merge");
+        assert_eq!(res_locked["ok"], true, "{res_locked}");
+        assert_eq!(res_locked["worktree_removed"], false, "{res_locked}");
+        assert!(
+            res_locked["worktree_kept_reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("locked"),
+            "{res_locked}"
+        );
+        assert!(wt_locked.exists(), "locked agent lane must be preserved");
+
+        // 4. Non-agent sibling worktree with omitted remove_worktree -> merged, kept.
+        let wt_sibling = root.join("repo.sibling");
+        make_wt(&wt_sibling, "feat/sibling-merge", "sibling.txt");
+        let res_sibling = handle_tool_call(
+            "waylode_worktree_merge",
+            &json!({
+                "repo_path": repo_path,
+                "source_branch": "feat/sibling-merge",
+                "target_branch": "main",
+                "squash": true,
+            }),
+        )
+        .expect("sibling worktree merge");
+        assert_eq!(res_sibling["ok"], true, "{res_sibling}");
+        assert_eq!(res_sibling["worktree_removed"], false, "{res_sibling}");
+        assert!(
+            wt_sibling.exists(),
+            "non-agent worktree must be kept by default"
+        );
+
+        // 5. Clean .gitpulse/worktrees/ lane with explicit remove_worktree: false -> merged, kept.
+        let wt_keep = lane_dir.join("merge-keep");
+        make_wt(&wt_keep, "lane/merge-keep", "keep.txt");
+        let res_keep = handle_tool_call(
+            "waylode_worktree_merge",
+            &json!({
+                "repo_path": repo_path,
+                "source_branch": "lane/merge-keep",
+                "target_branch": "main",
+                "squash": true,
+                "remove_worktree": false,
+            }),
+        )
+        .expect("explicit keep merge");
+        assert_eq!(res_keep["ok"], true, "{res_keep}");
+        assert_eq!(res_keep["worktree_removed"], false, "{res_keep}");
+        assert!(
+            wt_keep.exists(),
+            "explicit remove_worktree: false must keep lane"
+        );
+    }
+
+    #[test]
+    fn worktree_merge_batch_defaults_to_teardown_for_agent_lanes_and_honors_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(dir.path()).unwrap();
+        let repo_p = root.join("repo");
+        std::fs::create_dir_all(&repo_p).unwrap();
+        let repo_path = repo_p.to_str().unwrap();
+
+        crate::engine::git_cli::git_global(&["init", "-q", "-b", "main", repo_path]).unwrap();
+        crate::engine::git_cli::git_text(&repo_p, &["config", "user.name", "Batch Tester"])
+            .unwrap();
+        crate::engine::git_cli::git_text(&repo_p, &["config", "user.email", "batch@example.com"])
+            .unwrap();
+        std::fs::write(repo_p.join("README.md"), "base\n").unwrap();
+        crate::engine::git_cli::git_text(&repo_p, &["add", "README.md"]).unwrap();
+        crate::engine::git_cli::git_text(&repo_p, &["commit", "-qm", "base"]).unwrap();
+        crate::engine::worktree::ensure_gitpulse_lane_excluded(&repo_p).unwrap();
+        crate::test_support::trust_repo(&repo_p);
+
+        let lane_dir = repo_p.join(".gitpulse/worktrees");
+        std::fs::create_dir_all(&lane_dir).unwrap();
+
+        let make_wt = |wt: &std::path::Path, branch: &str, file: &str| {
+            crate::engine::git_cli::git_text(
+                &repo_p,
+                &["worktree", "add", "-q", "-b", branch, wt.to_str().unwrap()],
+            )
+            .unwrap();
+            crate::test_support::trust_repo(wt);
+            std::fs::write(wt.join(file), format!("{branch}\n")).unwrap();
+            crate::engine::git_cli::git_text(wt, &["add", file]).unwrap();
+            crate::engine::git_cli::git_text(wt, &["commit", "-qm", branch]).unwrap();
+        };
+
+        let wt_clean = lane_dir.join("batch-clean");
+        make_wt(&wt_clean, "lane/batch-clean", "bclean.txt");
+
+        let wt_dirty = lane_dir.join("batch-dirty");
+        make_wt(&wt_dirty, "lane/batch-dirty", "bdirty.txt");
+        std::fs::write(wt_dirty.join("wip.txt"), "wip\n").unwrap();
+
+        let wt_locked = lane_dir.join("batch-locked");
+        make_wt(&wt_locked, "lane/batch-locked", "blocked.txt");
+        crate::engine::git_cli::git_text(
+            &repo_p,
+            &[
+                "worktree",
+                "lock",
+                "--reason",
+                "keep",
+                wt_locked.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let wt_sibling = root.join("repo.batch-sibling");
+        make_wt(&wt_sibling, "feat/batch-sibling", "bsibling.txt");
+
+        let wt_keep = lane_dir.join("batch-keep");
+        make_wt(&wt_keep, "lane/batch-keep", "bkeep.txt");
+
+        let res = handle_tool_call(
+            "waylode_worktree_merge_batch",
+            &json!({
+                "repo_path": repo_path,
+                "target_branch": "main",
+                "lanes": [
+                    { "branch": "lane/batch-clean", "worktree_path": wt_clean.to_str().unwrap(), "squash": true },
+                    { "branch": "lane/batch-dirty", "worktree_path": wt_dirty.to_str().unwrap(), "squash": true },
+                    { "branch": "lane/batch-locked", "worktree_path": wt_locked.to_str().unwrap(), "squash": true },
+                    { "branch": "feat/batch-sibling", "worktree_path": wt_sibling.to_str().unwrap(), "squash": true },
+                ],
+            }),
+        )
+        .expect("batch merge with omitted remove_worktrees");
+        assert_eq!(res["ok"], true, "{res}");
+        let outcomes = res["outcomes"].as_array().unwrap();
+        assert_eq!(outcomes.len(), 4);
+
+        // 0: clean agent lane -> removed and branch deleted
+        assert_eq!(outcomes[0]["worktree_removed"], true, "{:?}", outcomes[0]);
+        assert_eq!(outcomes[0]["branch_deleted"], true, "{:?}", outcomes[0]);
+        assert!(!wt_clean.exists());
+
+        // 1: dirty agent lane -> preserved with error note
+        assert_eq!(outcomes[1]["worktree_removed"], false, "{:?}", outcomes[1]);
+        assert_eq!(outcomes[1]["branch_deleted"], false, "{:?}", outcomes[1]);
+        assert!(outcomes[1]["error"].is_string(), "{:?}", outcomes[1]);
+        assert!(wt_dirty.exists());
+
+        // 2: locked agent lane -> preserved with error note
+        assert_eq!(outcomes[2]["worktree_removed"], false, "{:?}", outcomes[2]);
+        assert_eq!(outcomes[2]["branch_deleted"], false, "{:?}", outcomes[2]);
+        assert!(outcomes[2]["error"].is_string(), "{:?}", outcomes[2]);
+        assert!(wt_locked.exists());
+
+        // 3: non-agent sibling worktree -> kept by default
+        assert_eq!(outcomes[3]["worktree_removed"], false, "{:?}", outcomes[3]);
+        assert_eq!(outcomes[3]["branch_deleted"], false, "{:?}", outcomes[3]);
+        assert!(wt_sibling.exists());
+
+        // Explicit remove_worktrees: false retains clean agent lane
+        let kept = handle_tool_call(
+            "waylode_worktree_merge_batch",
+            &json!({
+                "repo_path": repo_path,
+                "target_branch": "main",
+                "lanes": [
+                    { "branch": "lane/batch-keep", "worktree_path": wt_keep.to_str().unwrap(), "squash": true },
+                ],
+                "remove_worktrees": false,
+            }),
+        )
+        .expect("batch merge with explicit remove_worktrees: false");
+        assert_eq!(kept["ok"], true, "{kept}");
+        assert_eq!(kept["outcomes"][0]["worktree_removed"], false, "{kept}");
+        assert_eq!(kept["outcomes"][0]["branch_deleted"], false, "{kept}");
+        assert!(wt_keep.exists());
     }
 }
 

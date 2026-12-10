@@ -104,7 +104,7 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const TTL: Duration = Duration::from_secs(300);
 const MAX_PLANS: usize = 4;
 
-struct Cancellation<'a>(&'a AtomicBool);
+pub(crate) struct Cancellation<'a>(pub(crate) &'a AtomicBool);
 impl ProcessObserver for Cancellation<'_> {
     fn cancelled(&self) -> bool {
         self.0.load(Ordering::Relaxed)

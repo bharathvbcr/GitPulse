@@ -26,4 +26,23 @@ describe("BrowserSession host focus escape", () => {
     expect(appSource).toContain("escapeBrowserFocus");
     expect(appSource).toContain("nextNeedsYouThread");
   });
+
+  it("guards openOutside with isLoopbackUrl before calling openExternal", () => {
+    const browserSource = readFileSync(new URL("./BrowserSession.svelte", import.meta.url), "utf8");
+    const openOutsideMatch = browserSource.match(/async function openOutside\(\)\s*\{[\s\S]*?\n  \}/);
+    expect(openOutsideMatch).not.toBeNull();
+    const openOutsideBody = openOutsideMatch![0];
+
+    const guardIdx = openOutsideBody.indexOf("isLoopbackUrl(url)");
+    const openIdx = openOutsideBody.indexOf("openExternal(url)");
+    expect(guardIdx).toBeGreaterThan(-1);
+    expect(openIdx).toBeGreaterThan(guardIdx);
+    expect(openOutsideBody).toContain("Blocked ");
+    expect(openOutsideBody).toContain("browser sessions open local development servers only.");
+  });
+
+  it("surfaces blocked external subresources reported by the egress proxy", () => {
+    const browserSource = readFileSync(new URL("./BrowserSession.svelte", import.meta.url), "utf8");
+    expect(browserSource).toContain('case "subresource_blocked":');
+  });
 });

@@ -72,6 +72,18 @@ export const STANDALONE_CRATES = Object.freeze([
 ]);
 
 /**
+ * Crate directories under `crates/` that carry a `Cargo.toml` but are not run
+ * by this script. `crates/waylode-headless-tests` is the GTK-free harness for
+ * the headless binaries' integration tests: its tests need the binaries built
+ * first and their paths passed in, so `scripts/check-headless-tests.mjs` runs
+ * it, and ci.yml's `rust-headless` job and ci:local's `headless-tests-*` gates
+ * lint it. The discovery contracts skip these directories.
+ *
+ * @type {readonly string[]}
+ */
+export const HARNESS_CRATE_DIRS = Object.freeze(["crates/waylode-headless-tests"]);
+
+/**
  * Crates eligible to run on `platform`. Unix-only crates are skipped on
  * Windows; cross-platform crates (such as `waylode-protocol`) run everywhere.
  *

@@ -367,8 +367,13 @@ export function schemasAt(devcouncil, rev, run = spawnSync, registry = SCHEMAS) 
 export const TOOL_NAMES_READER = "Waylode devmap tools (vs devmap-serve TOOL_NAMES)";
 export const ENVELOPE_PARITY_READER = "Waylode MCP envelope (vs devmap-serve budgeted_envelope)";
 export const STATUS_PARITY_READER = "Waylode MCP status readiness (vs devmap-serve status)";
+export const GUIDED_TOOLS_READER = "Waylode guided devmap_* tools & impact layers";
 const UPSTREAM_TOOLS_FILE = "devmap-serve/src/mcp.rs";
 const GITPULSE_TOOLS_FILE = path.join("src-tauri", "src", "mcp", "devmap_parity.rs");
+const GUIDED_DOC_FILES = [
+  path.join(".agents", "skills", "devmap", "SKILL.md"),
+  "AGENTS.md",
+];
 
 export const SHARED_ENVELOPE_KEYS = Object.freeze([
   "source_freshness",
@@ -669,6 +674,115 @@ export function toolNamesRowAt(devcouncil, rev, run = spawnSync) {
   }
   const names = upstreamToolNames(String(shown.stdout));
   return toolNamesRow(ours, names === null ? { error: `no TOOLS table in ${UPSTREAM_TOOLS_FILE} at ${rev.slice(0, 8)}` } : { names });
+}
+
+/**
+ * Extract unique `devmap_<name>` MCP tool references from a Markdown guide or
+ * skill file, excluding any line explicitly marked `standalone-only`.
+ *
+ * @param {string} markdown
+ * @returns {string[]}
+ */
+export function citedDevmapTools(markdown) {
+  /** @type {Set<string>} */
+  const cited = new Set();
+  for (const line of markdown.split(/\r?\n/)) {
+    if (/\bstandalone-only\b/i.test(line)) continue;
+    for (const match of line.matchAll(/\b(devmap_[a-z][a-z0-9_]*)\b/g)) {
+      cited.add(match[1]);
+    }
+  }
+  return [...cited].sort();
+}
+
+/**
+ * Whether `ImpactArgs` in `devmap_parity.rs` declares the `layers` parameter.
+ *
+ * @param {string} source
+ * @returns {boolean}
+ */
+export function impactHasLayers(source) {
+  const code = withoutComments(source);
+  const open = /\bstruct\s+ImpactArgs\s*\{/.exec(code);
+  if (open === null) return false;
+  const start = open.index + open[0].length;
+  const end = code.indexOf("}", start);
+  if (end === -1) return false;
+  return /\blayers\s*:/.test(code.slice(start, end));
+}
+
+/**
+ * Verify that every `devmap_*` tool cited in guided docs/skills (unless marked
+ * `standalone-only`) is served by `waylode-mcp`, and that `devmap_impact`
+ * exposes `layers`.
+ *
+ * @param {string | null} gitpulseSource
+ * @param {Array<{ label: string, text: string | null }>} docs
+ * @returns {Row}
+ */
+export function guidedToolsRow(gitpulseSource, docs) {
+  const reader = GUIDED_TOOLS_READER;
+  if (gitpulseSource === null) {
+    return { reader, verdict: "unverifiable", detail: `unreadable ${GITPULSE_TOOLS_FILE}` };
+  }
+  const ours = gitpulseToolNames(gitpulseSource);
+  if (ours === null) {
+    return { reader, verdict: "unverifiable", detail: `no tool list in ${GITPULSE_TOOLS_FILE}` };
+  }
+  const unreadable = docs.filter((d) => d.text === null).map((d) => d.label);
+  if (unreadable.length > 0) {
+    return { reader, verdict: "unverifiable", detail: `unreadable guided docs: ${unreadable.join(", ")}` };
+  }
+  const served = new Set(ours);
+  /** @type {string[]} */
+  const problems = [];
+  /** @type {Set<string>} */
+  const allCited = new Set();
+  for (const doc of docs) {
+    const cited = citedDevmapTools(/** @type {string} */ (doc.text));
+    for (const name of cited) {
+      allCited.add(name);
+      if (!served.has(name)) {
+        problems.push(`${name} (cited in ${doc.label}) is not in waylode-mcp TOOL_NAMES`);
+      }
+    }
+  }
+  if (!impactHasLayers(gitpulseSource)) {
+    problems.push("devmap_impact ImpactArgs does not expose layers");
+  }
+  if (problems.length > 0) {
+    return { reader, verdict: "stale", detail: problems.join("; ") };
+  }
+  return {
+    reader,
+    verdict: "match",
+    detail: `${allCited.size} guided tools served by waylode-mcp; devmap_impact exposes layers`,
+  };
+}
+
+/**
+ * Run {@link guidedToolsRow} against the repository's `devmap_parity.rs`,
+ * `.agents/skills/devmap/SKILL.md`, and `AGENTS.md`.
+ *
+ * @param {string} [repoRoot]
+ * @returns {Row}
+ */
+export function guidedToolsRowInRepo(repoRoot = REPO_ROOT) {
+  /** @type {string | null} */
+  let gitpulseSource = null;
+  try {
+    gitpulseSource = readFileSync(path.join(repoRoot, GITPULSE_TOOLS_FILE), "utf8");
+  } catch {
+    // reported as unverifiable
+  }
+  const docs = GUIDED_DOC_FILES.map((rel) => {
+    try {
+      return { label: rel, text: readFileSync(path.join(repoRoot, rel), "utf8") };
+    } catch {
+      return { label: rel, text: null };
+    }
+  });
+  return guidedToolsRow(gitpulseSource, docs);
 }
 
 /**
@@ -1084,6 +1198,7 @@ export async function collect({ app, timeoutMs, env = process.env }) {
   rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi));
   rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
   rows.push(...mcpContractParityRowsIn(devcouncil));
+  rows.push(guidedToolsRowInRepo());
   return { owner, ownerError: null, devcouncil, registry, rows };
 }
 

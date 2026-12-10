@@ -225,9 +225,14 @@ pub(crate) fn decide(facts: &Facts<'_>) -> Step {
         },
         Some(r) if r.state == STATE_COULD_NOT_RUN => {
             // A deferral stored by an older build is the same unasked
-            // question. A sidecar that was down, or any other cause, stays
-            // terminal: Verify on the card is what retries those.
-            if r.degraded.iter().any(|line| stored_question_unasked(line)) {
+            // question. A quota_exceeded hold, sidecar down, or any other cause
+            // stays terminal: Verify on the card is what retries those.
+            if !r
+                .degraded
+                .iter()
+                .any(|line| line.contains("quota_exceeded"))
+                && r.degraded.iter().any(|line| stored_question_unasked(line))
+            {
                 match facts.attempt {
                     Some((elapsed, _)) => waited(elapsed),
                     None => Step::Start,
@@ -440,9 +445,14 @@ impl Driver {
                     }
                     // Same class as a deferred head read: the base was not
                     // read, so there is no verdict to store.
-                    Err(why) if git_question_unasked(why.message()) => {}
-                    Err(why) => {
-                        self.could_not_run(store, card, id, target, why.message(), report);
+                    Err(StartError::Deferred) => {}
+                    Err(StartError::QuotaExceeded(reason)) => {
+                        let why = format!("quota_exceeded: {reason}");
+                        self.could_not_run(store, card, id, target, &why, report);
+                        self.attempts.remove(key);
+                    }
+                    Err(StartError::Other(why)) => {
+                        self.could_not_run(store, card, id, target, &why, report);
                     }
                 }
             }
@@ -543,6 +553,12 @@ impl Driver {
     }
 }
 
+enum StartError {
+    Deferred,
+    QuotaExceeded(String),
+    Other(String),
+}
+
 /// Ask Manvi to verify `target` for card `id`.
 fn start(
     store: &Store,
@@ -550,38 +566,52 @@ fn start(
     card: &Value,
     id: &str,
     target: &Target,
-) -> Result<(), CommandError> {
-    let identity = repository_identity(store, card).map_err(|e| e.message)?;
-    let local = intake::resolve(&target.worktree).map_err(|e| e.message)?;
+) -> Result<(), StartError> {
+    let identity = repository_identity(store, card).map_err(|e| StartError::Other(e.message))?;
+    let local = intake::resolve(&target.worktree).map_err(|e| StartError::Other(e.message))?;
     if local.identity != identity {
-        return Err("the claimed worktree belongs to another repository".into());
+        return Err(StartError::Other(
+            "the claimed worktree belongs to another repository".into(),
+        ));
     }
-    let base = backend.base_of(&target.worktree, &target.head)?;
+    let base = backend
+        .base_of(&target.worktree, &target.head)
+        .map_err(|e| {
+            if git_question_unasked(e.message()) {
+                StartError::Deferred
+            } else {
+                StartError::Other(e.into_message())
+            }
+        })?;
     if !gate::is_full_commit_id(&base) || !gate::is_full_commit_id(&target.head) {
-        return Err(format!(
+        return Err(StartError::Other(format!(
             "the verification base {base:?} or the claimed head {:?} is not a full commit id, so the range cannot be shown to be non-empty. The claim target is the repo_path passed to {TOOL_COMPLETE_TASK} ({})",
             target.head, target.worktree
-        )
-        .into());
+        )));
     }
     if base == target.head {
-        return Err(format!(
+        return Err(StartError::Other(format!(
             "the claim's range is empty (base and head are both {}), so there is nothing to verify. The claim target is the repo_path passed to {TOOL_COMPLETE_TASK} ({}); claim from the lane's own worktree",
             target.head.get(..12).unwrap_or(&target.head),
             target.worktree
-        )
-        .into());
+        )));
     }
     let input = json!({
         "id": id, "request_id": request_id(id, &target.head),
         "worktree": target.worktree, "base": base, "head": target.head,
     });
-    let params = gate::start_params(&input.to_string()).map_err(|e| e.message)?;
-    backend
-        .start(params)
-        .map(|_| ())
-        .map_err(|e| format!("the verification could not be started: {}", e.message))
-        .map_err(CommandError::from)
+    let params =
+        gate::start_params(&input.to_string()).map_err(|e| StartError::Other(e.message))?;
+    backend.start(params).map(|_| ()).map_err(|e| {
+        if e.code == "quota_exceeded" {
+            StartError::QuotaExceeded(e.message)
+        } else {
+            StartError::Other(format!(
+                "the verification could not be started: {}",
+                e.message
+            ))
+        }
+    })
 }
 
 /// The card's verdict as the board shows it, read from the store alone so it
@@ -756,7 +786,12 @@ pub(crate) fn run_now(
         intake::now_millis()
     );
     let input = json!({
-        "id": id, "request_id": request, "worktree": local.path, "base": base, "head": head,
+        "id": id,
+        "request_id": request,
+        "worktree": local.path,
+        "base": base,
+        "head": head,
+        "manual_override": true,
     });
     let params = gate::start_params(&input.to_string())?;
     backend.start(params)

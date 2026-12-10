@@ -222,28 +222,23 @@ jobs:
         shell: bash
         run: |
           bun install --frozen-lockfile --cwd packages/waylode-core
-          bun --cwd packages/waylode-core typecheck
-          bun --cwd packages/waylode-core test
+          bun run typecheck:core
+          bun run test:core
 
       - name: Mobile App Typecheck & Tests (apps/mobile)
         if: ${{ !cancelled() }}
         shell: bash
         run: |
           bun install --frozen-lockfile --cwd apps/mobile
-          bun --cwd apps/mobile typecheck
-          bun --cwd apps/mobile test
+          bun run typecheck:mobile
+          bun run test:mobile
 
       # tier1-feature-coverage.test.ts invokes Cargo and assumes sibling local
       # checkouts (DevCouncil), so hosted CI runs the portable tier2..tier5 E2E suites.
       - name: E2E Portable Suites (Vitest)
         if: ${{ !cancelled() }}
         shell: bash
-        run: |
-          bun x vitest run --config vitest.e2e.config.ts \
-            tests/e2e/tier2-boundary-corner.test.ts \
-            tests/e2e/tier3-cross-feature.test.ts \
-            tests/e2e/tier4-application-scenarios.test.ts \
-            tests/e2e/tier5-adversarial-hardening.test.ts
+        run: bun run test:e2e:portable
 
   # fmt and clippy of both Rust workspaces. Clippy builds `check` artifacts, not
   # the test profile's, so it shares nothing with the test job but dependencies,
@@ -345,8 +340,10 @@ jobs:
       # build with no Tauri in the graph (spec 004 T-25). The stand-ins that make
       # that possible (desktop_headless.rs, workbench/*_headless.rs) are compiled
       # only here, so without this step they drift from the real modules unnoticed.
+      # Linux runs these in the GTK-free rust-headless job below, so this matrix
+      # job keeps only the Windows run.
       - name: Headless Build Check
-        if: ${{ !cancelled() && runner.os != 'macOS' }}
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: bun run check:headless
 
       # check:headless only compiles. This runs the headless build's own tests
@@ -355,7 +352,7 @@ jobs:
       # that names it) and fails if none of them executed, so a cfg flip cannot
       # turn it into an empty pass.
       - name: Headless Tests
-        if: ${{ !cancelled() && runner.os != 'macOS' }}
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: bun run check:headless-tests
 
       # Standalone crates under crates/ and src-tauri/crates/ carry their own
@@ -377,6 +374,67 @@ jobs:
       - name: Wire Schema Parity Check
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: bun run check:wire-schemas
+
+  # Dedicated GTK-free Linux lane for headless builds and integration tests.
+  # Running these here without installing libgtk-3-dev or libwebkit2gtk-4.1-dev
+  # proves that neither the four headless binaries (waylode-hook, waylode-mcp,
+  # wayloded, waylode-ptyd) nor the standalone crates/waylode-headless-tests
+  # package pull desktop/GTK headers into their dependency graph.
+  rust-headless:
+    name: Rust Headless (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+          components: clippy, rustfmt
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            src-tauri
+            crates/waylode-headless-tests
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          shared-key: rust-headless-linux
+          cache-on-failure: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Headless Build Check
+        if: ${{ !cancelled() }}
+        run: bun run check:headless
+
+      - name: Headless Tests
+        if: ${{ !cancelled() }}
+        run: bun run check:headless-tests
+
+      - name: Headless Tests Crate Format Check
+        if: ${{ !cancelled() }}
+        run: cargo fmt --manifest-path crates/waylode-headless-tests/Cargo.toml -- --check
+
+      - name: Headless Tests Crate Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --manifest-path crates/waylode-headless-tests/Cargo.toml --locked --all-targets -- -D warnings
 
   # All three OSes run the Rust suite as serial `cargo nextest` shards
   # (`--partition hash:M/N`, `--profile ci` in src-tauri/.config/nextest.toml):
@@ -1886,3 +1944,61 @@ jobs:
 
       - name: Design Lint Gate
         run: bun run design:gate
+
+  # Runs the shared black-box MCP stdio conformance runner from DevCouncil
+  # against the headless waylode-mcp binary (no Tauri/GTK/WebKit dependencies).
+  mcp-conformance:
+    name: MCP Stdio Conformance (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout DevCouncil
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/DevCouncil
+          path: third_party/DevCouncil
+          persist-credentials: false
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3-mcp-conformance" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          cache-on-failure: true
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: third_party/DevCouncil/tools/mcp-conformance/go.mod
+          cache: false
+
+      - name: Build waylode-mcp (headless)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          touch dist/index.html
+          cargo build --manifest-path src-tauri/Cargo.toml --locked --no-default-features --bin waylode-mcp
+
+      - name: Run MCP stdio conformance against waylode-mcp
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd third_party/DevCouncil/tools/mcp-conformance && GOWORK=off go build -o "${RUNNER_TEMP}/mcp-conformance" .)
+          "${RUNNER_TEMP}/mcp-conformance" \
+            --transcript third_party/DevCouncil/protocols/mcp/negotiation.v1.json \
+            -- src-tauri/target/debug/waylode-mcp

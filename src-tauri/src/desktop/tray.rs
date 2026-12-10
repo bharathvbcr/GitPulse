@@ -579,9 +579,18 @@ fn dump_status_item_frames<R: Runtime>(tray: &tauri::tray::TrayIcon<R>) {
 /// Called on the main thread by the same owner as the application menu.
 pub fn apply<R: Runtime>(app: &AppHandle<R>, state: &MenuState) -> Result<(), String> {
     if !state.show_status_icon {
-        if app.tray_by_id(TRAY_ID).is_some() {
-            // Removing the last escape hatch must first make its window reachable.
+        let has_tray = app.tray_by_id(TRAY_ID).is_some();
+        let main_hidden = app
+            .try_state::<super::DesktopState>()
+            .is_some_and(|desktop| {
+                desktop.hibernation.lifecycle() == super::hibernate::MainWindowLifecycle::Hidden
+            });
+        if has_tray || main_hidden {
+            // Removing the last escape hatch (or confirming no tray exists while
+            // `"main"` is hidden) must first make its window reachable.
             super::reveal_main(app)?;
+        }
+        if has_tray {
             super::popover::hide(app)?;
             app.remove_tray_by_id(TRAY_ID);
             if let Ok(mut glyph) = app.state::<super::DesktopState>().tray_glyph.lock() {

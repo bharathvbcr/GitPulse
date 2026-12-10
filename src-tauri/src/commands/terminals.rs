@@ -720,6 +720,7 @@ pub async fn cmd_terminal_backend(
             backend: state.backend().to_owned(),
             trouble: state.host_trouble(),
             managed: crate::harness::sidecar::managed_hosting(),
+            cgroup_isolation: state.host_cgroup_isolation(),
         })
     })
     .await

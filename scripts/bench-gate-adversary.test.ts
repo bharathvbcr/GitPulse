@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -29,10 +29,57 @@ const perf = readFileSync(join(root, "docs", "PERFORMANCE.md"), "utf8");
 const workflow = readFileSync(join(root, ".github", "workflows", "benches.yml"), "utf8");
 
 describe("docs/PERFORMANCE.md says what benches.yml does", () => {
-  it("does not say the scheduled job fails on a runner with no committed baseline", () => {
-    // The compare step prints a notice and exits 0 when the file is absent (4797eb40).
-    expect(workflow).toMatch(/Bench baseline not committed[\s\S]*?exit 0/);
-    expect(perf).not.toMatch(/scheduled job fails loudly on those classes/);
+  it("compares dynamically against prior green artifacts on main without an exit 0 bypass", () => {
+    // No static-baseline exit 0 bypass remains in the workflow.
+    expect(workflow).not.toMatch(/Bench baseline not committed/);
+    expect(workflow).not.toMatch(/exit 0/);
+
+    // Read-only permissions: contents: read + actions: read, never contents: write.
+    expect(workflow).toMatch(/^permissions:\n(?:  [a-z-]+: read\n)+/m);
+    expect(workflow).toMatch(/^  contents: read$/m);
+    expect(workflow).toMatch(/^  actions: read$/m);
+    expect(workflow).not.toMatch(/^\s*contents:\s*write\b/m);
+
+    // Triggers stay on schedule + workflow_dispatch (with bootstrap_baseline), never pull_request.
+    const onBlock = /^on:\n([\s\S]*?)\nconcurrency:/m.exec(workflow)?.[1] ?? "";
+    expect(onBlock).toMatch(/^  schedule:/m);
+    expect(onBlock).toMatch(/^  workflow_dispatch:/m);
+    expect(onBlock).toMatch(/bootstrap_baseline:/);
+    expect(onBlock).not.toMatch(/^  pull_request/m);
+
+    // Fetches prior green artifact from main, builds /tmp/prior-baseline.json,
+    // fails closed with exit 2 when absent, and compares strictly unless
+    // workflow_dispatch explicitly sets bootstrap_baseline == true.
+    expect(workflow).toMatch(/workflows\/benches\.yml\/runs\?branch=main&status=success/);
+    expect(workflow).toMatch(/--write-baseline \/tmp\/prior-baseline\.json/);
+    expect(workflow).toMatch(/--results bench-results --baseline \/tmp\/prior-baseline\.json/);
+    expect(workflow).toMatch(/exit 2/);
+    expect(workflow).toMatch(
+      /!\(github\.event_name == 'workflow_dispatch' && inputs\.bootstrap_baseline == true\)/,
+    );
+
+    // docs/PERFORMANCE.md matches the dynamic-artifact and bootstrap_baseline contract.
+    expect(perf).toMatch(/bootstrap_baseline=true/);
+    expect(perf).toMatch(/\/tmp\/prior-baseline\.json/);
+    expect(perf).not.toMatch(/prints a notice that no baseline is committed, and compares\s+nothing/);
+    expect(perf).not.toMatch(/does not name\s+`graph_spawns` or `churn_spawns`/);
+  });
+
+  it("runs every shared-harness benchmark in benches.yml", () => {
+    const sharedHarnessBenches = readdirSync(benches)
+      .filter((name) => name.endsWith(".rs"))
+      .filter((name) => /\bmod common;/.test(readFileSync(join(benches, name), "utf8")))
+      .map((name) => name.replace(/\.rs$/, ""))
+      .sort();
+
+    const workflowBenches = (/^\s*BENCHES:\s*(.+)$/m.exec(workflow)?.[1] ?? "")
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .sort();
+
+    expect(sharedHarnessBenches).toHaveLength(21);
+    expect(workflowBenches).toEqual(sharedHarnessBenches);
   });
 
   it("gives the notify bench the card its own section is filed under", () => {

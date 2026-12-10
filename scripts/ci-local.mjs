@@ -74,6 +74,9 @@ import { formatUsage, wantsHelp } from "./usage.mjs";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const CARGO_MANIFEST = "src-tauri/Cargo.toml";
+// Standalone GTK-free integration-test harness for the headless binaries
+// (scripts/check-headless-tests.mjs runs its tests with the built binary paths).
+const HEADLESS_TESTS_MANIFEST = "crates/waylode-headless-tests/Cargo.toml";
 
 /**
  * The gates, in the order CI runs them.
@@ -240,51 +243,39 @@ export const GATES = [
     covers: ["bun run build"],
   },
   {
-    id: "waylode-core-typecheck",
+    id: "core-typecheck",
     name: "Core package typecheck (waylode-core)",
     program: "bun",
-    args: ["--cwd", "packages/waylode-core", "typecheck"],
-    covers: ["bun --cwd packages/waylode-core typecheck"],
+    args: ["run", "typecheck:core"],
+    covers: ["bun run typecheck:core"],
   },
   {
-    id: "waylode-core-tests",
+    id: "core-tests",
     name: "Core package tests (waylode-core)",
     program: "bun",
-    args: ["--cwd", "packages/waylode-core", "test"],
-    covers: ["bun --cwd packages/waylode-core test"],
+    args: ["run", "test:core"],
+    covers: ["bun run test:core"],
   },
   {
     id: "mobile-typecheck",
     name: "Mobile app typecheck (apps/mobile)",
     program: "bun",
-    args: ["--cwd", "apps/mobile", "typecheck"],
-    covers: ["bun --cwd apps/mobile typecheck"],
+    args: ["run", "typecheck:mobile"],
+    covers: ["bun run typecheck:mobile"],
   },
   {
     id: "mobile-tests",
     name: "Mobile app tests (apps/mobile)",
     program: "bun",
-    args: ["--cwd", "apps/mobile", "test"],
-    covers: ["bun --cwd apps/mobile test"],
+    args: ["run", "test:mobile"],
+    covers: ["bun run test:mobile"],
   },
   {
     id: "e2e-portable",
-    name: "E2E portable suites (tier2-tier5)",
+    name: "E2E portable suites (Vitest)",
     program: "bun",
-    args: [
-      "x",
-      "vitest",
-      "run",
-      "--config",
-      "vitest.e2e.config.ts",
-      "tests/e2e/tier2-boundary-corner.test.ts",
-      "tests/e2e/tier3-cross-feature.test.ts",
-      "tests/e2e/tier4-application-scenarios.test.ts",
-      "tests/e2e/tier5-adversarial-hardening.test.ts",
-    ],
-    covers: [
-      "bun x vitest run --config vitest.e2e.config.ts tests/e2e/tier2-boundary-corner.test.ts tests/e2e/tier3-cross-feature.test.ts tests/e2e/tier4-application-scenarios.test.ts tests/e2e/tier5-adversarial-hardening.test.ts",
-    ],
+    args: ["run", "test:e2e:portable"],
+    covers: ["bun run test:e2e:portable"],
   },
   {
     id: "cargo-fmt",
@@ -396,6 +387,20 @@ export const GATES = [
     args: ["run", "check:rust-crates:test"],
     covers: ["bun run check:rust-crates:test"],
     why: "scripts/check-rust-crates.mjs runs every standalone crate eligible for the host OS (waylode-gate-proxy, waylode-vt and waylode-protocol everywhere, waylode-worktree on Unix only) with --locked and --no-fail-fast; the waylode-vt forwarding contract reads vte's source from the cargo registry, so it needs the crate's dependencies fetched, which CI and a normal local build have",
+  },
+  {
+    id: "headless-tests-fmt",
+    name: "Headless tests crate format check",
+    program: "cargo",
+    args: ["fmt", "--manifest-path", HEADLESS_TESTS_MANIFEST, "--", "--check"],
+    covers: [`cargo fmt --manifest-path ${HEADLESS_TESTS_MANIFEST} -- --check`],
+  },
+  {
+    id: "headless-tests-clippy",
+    name: "Headless tests crate lint (clippy)",
+    program: "cargo",
+    args: ["clippy", "--manifest-path", HEADLESS_TESTS_MANIFEST, "--locked", "--all-targets", "--", "-D", "warnings"],
+    covers: [`cargo clippy --manifest-path ${HEADLESS_TESTS_MANIFEST} --locked --all-targets -- -D warnings`],
   },
   {
     id: "go-vet-test",

@@ -40,6 +40,7 @@
     createSnapshotDriftRefresher,
     cropSnapshotToElementBase64,
     hasPickSnapshotDrifted,
+    isLoopbackUrl,
     isOccluded,
     lastAddress,
     normalizeAddress,
@@ -118,6 +119,7 @@
   let pickSyncPending = $state(false);
   let pickSnapshotBaseline: PickSnapshotBaseline | null = null;
   let error = $state<string | null>(null);
+  let externalError = $state<string | null>(null);
   /** Nothing answered at the last address (`unreachable`): Reload loads it again. */
   let unreachable = $state(false);
   let opened = $state(false);
@@ -295,6 +297,7 @@
         unreachable = false;
         loading = true;
         error = null;
+        externalError = null;
         if (!editing) address = event.url;
         if (event.url !== "about:blank") onUrl?.(event.url);
         break;
@@ -315,6 +318,9 @@
         loading = false;
         unreachable = false;
         error = `Blocked ${event.url.slice(0, 200)}: browser sessions open local development servers only.`;
+        break;
+      case "subresource_blocked":
+        error = `Blocked external request to ${event.host.slice(0, 200)}: browser sessions allow local addresses only.`;
         break;
       case "unreachable":
         loading = false;
@@ -462,14 +468,19 @@
     await submit();
   }
 
-  /** The address bar's address in the system browser, for what this session cannot do. */
+  /** The address bar's address in the system browser, restricted to loopback URLs. */
   async function openOutside() {
     const url = normalizeAddress(address);
     if (!url) return;
+    if (!isLoopbackUrl(url)) {
+      externalError = `Blocked ${url.slice(0, 200)}: browser sessions open local development servers only.`;
+      return;
+    }
+    externalError = null;
     try {
       await openExternal(url);
     } catch (cause) {
-      error = `Couldn't open ${url} in your browser. ${describeError(cause, "browser")}`;
+      externalError = `Couldn't open ${url} in your browser. ${describeError(cause, "browser")}`;
     }
   }
 
@@ -805,14 +816,14 @@
       <span class="gp-keycap text-micro" data-testid="browser-escape-hint">{shortcutTextLabel("⌃`", $hostPlatform.os)}</span>
     </button>
   </form>
-  {#if error && !terminated}
+  {#if externalError || (error && !terminated)}
     <div class="shrink-0 px-3 py-1 bg-danger/10 text-danger text-meta flex items-start gap-1.5" role="alert" data-testid="browser-session-error">
       <CircleAlert size={12} class="shrink-0 mt-0.5" />
-      <span class="flex-1" style="overflow-wrap:anywhere">{error}</span>
-      {#if unreachable}
+      <span class="flex-1" style="overflow-wrap:anywhere">{externalError ?? error}</span>
+      {#if !externalError && unreachable}
         <button type="button" class="text-xs underline hover:text-textPrimary" data-testid="browser-session-retry" onclick={() => step("reload")}>Try again</button>
       {/if}
-      <button type="button" class="text-xs hover:text-textPrimary" aria-label="Dismiss" onclick={() => { error = null; unreachable = false; }}>✕</button>
+      <button type="button" class="text-xs hover:text-textPrimary" aria-label="Dismiss" onclick={() => { if (externalError) { externalError = null; } else { error = null; unreachable = false; } }}>✕</button>
     </div>
   {/if}
   <div bind:this={host} class="relative flex-1 min-h-0" data-browser-host>

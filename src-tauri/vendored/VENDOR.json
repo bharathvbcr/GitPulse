@@ -875,6 +875,33 @@
         "src/rename.rs": "3864ef82dcaca7c2b4271c52a865a93342543fce1ba043a611d89b887b35b1ec",
         "src/search.rs": "d98ad7b98f7176d7116993b51a8f54f38d53153ea8bff41ccc51693872529c5c"
       }
+    },
+    {
+      "name": "mcp-negotiation",
+      "origin": {
+        "repo": "devcouncil",
+        "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
+        "path": "rust/mcp-negotiation",
+        "commit": "8f7a172435a5c0f83a95c1815da6ca38d0342c4d"
+      },
+      "omitted": [
+        "tests/",
+        "[dev-dependencies]"
+      ],
+      "rewrites": [
+        "package.version = \"0.2.5\"",
+        "package.edition = \"2021\"",
+        "package.rust-version = \"1.100\"",
+        "package.license = \"MIT OR Apache-2.0\"",
+        "package.repository = \"https://github.com/bharathvbcr/DevCouncil\"",
+        "dependencies.serde from the workspace",
+        "dependencies.serde_json from the workspace",
+        "inlined [lints] from the workspace"
+      ],
+      "files": {
+        "Cargo.toml": "46fb4b14ce4ea37d3432e31018d1bfa6db8c2e0bc77e4570a9178bd9f2b620d4",
+        "src/lib.rs": "81d20cceb4c941bce6c5b2c8079f93e18c4dc978ef5660d5dca544718f3b97b0"
+      }
     }
   ],
   "contracts": {
@@ -882,11 +909,12 @@
       "repo": "devcouncil",
       "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
       "path": "backend/contracts",
-      "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+      "commit": "42ac73ba327e44aa063750b12f86652a9249c911"
     },
     "files": {
-      "CHECKSUMS": "4a5ba9511a851e326e7eb34ab756d008540a07a52a1bb92ade8d2668d812f299",
-      "README.md": "bd7cd4031d4be6ae091b260078d55e17d471997481bf638fe9155480dade1251",
+      "CHECKSUMS": "d038f941127d57a1cd32f70ea17df651ef40cefadc08c49c8dbe0704fe9c6fd7",
+      "README.md": "f4148d1db765b8a77954c68c9063c8a290502b6e93f111f347dfb6378a9b2ae1",
+      "completeness.schema.json": "3ba12b9e77d285dfdd55af8f140cb162179ec20736a6a3679a86975188715b7f",
       "dcgrep.stdio.v1.schema.json": "6dd6dac9b6e80e59dcca47daeea39f133223483a83c96a015977c9b55d5ab8c9",
       "dcstore.stdio.v1.schema.json": "b727daeba1535360bbced043c1d7d7d52caf2e1a6fca75cb1a0157bc4998665c",
       "dcverify.stdio.v1.schema.json": "33fddf1ae640a76d108bc2a0dd576172c2be5ed4b2b00b60ae3ba0c9c8a6ed2c",

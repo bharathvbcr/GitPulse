@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  HARNESS_CRATE_DIRS,
   STANDALONE_CRATES,
   cargoArgsForMode,
   eligibleCrates,
@@ -15,7 +16,8 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 
 /**
  * Scan `crates/<name>/Cargo.toml` and `src-tauri/crates/<name>/Cargo.toml`,
- * excluding any `fuzz/` subcrate, and return sorted repository-relative crate
+ * excluding any `fuzz/` subcrate and the HARNESS_CRATE_DIRS that
+ * scripts/check-headless-tests.mjs runs instead, and return sorted repository-relative crate
  * directories (e.g. `crates/waylode-worktree`, `src-tauri/crates/waylode-protocol`).
  */
 function discoverStandaloneCrates(root = REPO_ROOT): string[] {
@@ -27,6 +29,7 @@ function discoverStandaloneCrates(root = REPO_ROOT): string[] {
       if (entry === "fuzz") continue;
       const absDir = path.join(absParent, entry);
       if (!statSync(absDir).isDirectory()) continue;
+      if (HARNESS_CRATE_DIRS.includes(`${parent}/${entry}`)) continue;
       if (existsSync(path.join(absDir, "Cargo.toml"))) {
         found.push(`${parent}/${entry}`);
       }

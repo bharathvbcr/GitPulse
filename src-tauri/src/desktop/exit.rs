@@ -59,6 +59,34 @@ pub enum ExitAnswer {
     Cancel,
 }
 
+/// The user's quit choices for a single exit attempt, staged inside
+/// [`ExitGate`] and committed only once the quit is finally approved (after
+/// Keep Awake cleanup). If the quit is cancelled or refused, the plan is
+/// dropped without mutating global terminal or hosted-agent state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExitPlan {
+    /// Choice for terminal host sessions: `Some(true)` leaves them running,
+    /// `Some(false)` stops them, `None` keeps the backend default (leave).
+    pub leave_terminals: Option<bool>,
+    /// Choice for managed agent runs in a hosted Manvi server.
+    pub(crate) managed_exit: Option<crate::harness::hosted::ExitChoice>,
+}
+
+impl ExitPlan {
+    /// Applies the staged choices to `TerminalSessions` and hosted Manvi.
+    /// Called only from [`complete_quit_decision`] when `approve == true`.
+    pub fn commit_to(self, terminals: Option<&crate::terminal::TerminalSessions>) {
+        if let Some(leave) = self.leave_terminals {
+            if let Some(sessions) = terminals {
+                sessions.set_leave_running(leave);
+            }
+        }
+        if let Some(choice) = self.managed_exit {
+            crate::harness::sidecar::set_managed_exit(choice);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pending {
     id: u64,
@@ -72,6 +100,7 @@ pub struct ExitGate {
     armed: AtomicBool,
     next_id: AtomicU64,
     pending: Mutex<Option<Pending>>,
+    staged_plan: Mutex<Option<ExitPlan>>,
 }
 
 impl ExitGate {
@@ -94,6 +123,12 @@ impl ExitGate {
     fn slot(&self) -> std::sync::MutexGuard<'_, Option<Pending>> {
         // A panic while holding this lock must not wedge every later quit.
         self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn plan_slot(&self) -> std::sync::MutexGuard<'_, Option<ExitPlan>> {
+        self.staged_plan
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -135,16 +170,30 @@ impl ExitGate {
         self.slot().take()
     }
 
-    /// Takes the open request for an approved quit and runs `apply` (the
-    /// choices made for that quit) before the slot is released. A quit request
-    /// arriving meanwhile waits on the slot, then finds it empty: it can no
-    /// longer be held behind the request being approved, which is what made it
-    /// discard the choices `apply` had just set.
-    pub fn take_approved(&self, apply: impl FnOnce()) -> Option<Pending> {
+    /// Takes the open request for an approved quit and stages `plan` inside the
+    /// gate before the slot is released, without mutating any global exit flags.
+    /// `plan` is committed only in [`complete_quit_decision`] when `approve` is
+    /// `true`, and dropped automatically on refusal or cancellation.
+    pub fn take_approved(&self, plan: ExitPlan) -> Option<Pending> {
         let mut slot = self.slot();
         let pending = slot.take();
-        apply();
+        *self.plan_slot() = Some(plan);
         pending
+    }
+
+    /// Takes the staged [`ExitPlan`], if any, leaving the slot empty.
+    pub fn take_staged_plan(&self) -> Option<ExitPlan> {
+        self.plan_slot().take()
+    }
+
+    /// Drops any staged [`ExitPlan`] without committing it.
+    pub fn clear_staged_plan(&self) {
+        *self.plan_slot() = None;
+    }
+
+    /// Returns a copy of the currently staged [`ExitPlan`], if any.
+    pub fn staged_plan(&self) -> Option<ExitPlan> {
+        *self.plan_slot()
     }
 
     /// Takes request `id` only if it is still open and unacknowledged.
@@ -180,7 +229,28 @@ fn complete_quit_decision<R: Runtime>(
     approve: bool,
     awake_refused: bool,
 ) {
-    if !approve {
+    complete_quit_decision_with(app, origin, approve, awake_refused, |app| app.exit(0));
+}
+
+fn complete_quit_decision_with<R: Runtime>(
+    app: &AppHandle<R>,
+    origin: Origin,
+    approve: bool,
+    awake_refused: bool,
+    mut on_internal_exit: impl FnMut(&AppHandle<R>),
+) {
+    let plan = app
+        .try_state::<DesktopState>()
+        .and_then(|desktop| desktop.exit.take_staged_plan());
+    if approve {
+        if let Some(plan) = plan {
+            let terminals = app.try_state::<crate::terminal::TerminalSessions>();
+            plan.commit_to(terminals.as_deref());
+        }
+    } else {
+        // Discard `plan` uncommitted so TerminalSessions::leave_running stays at
+        // its safe default, and clear any legacy hosted exit choice.
+        let _ = plan;
         crate::harness::hosted::reset_exit_choice();
         if awake_refused {
             let _ = super::deliver_to_main(app, "awake-open-settings", "awake", true);
@@ -189,7 +259,7 @@ fn complete_quit_decision<R: Runtime>(
     match origin {
         Origin::Internal => {
             if approve {
-                app.exit(0);
+                on_internal_exit(app);
             }
         }
         Origin::AppKit => reply_to_appkit(app, approve),
@@ -244,6 +314,9 @@ fn finalize_with_awake_gate<R: Runtime>(app: &AppHandle<R>, origin: Origin) -> B
                     target: "awake",
                     "Refusing quit because Keep Awake cleanup is incomplete or a privileged command is still running"
                 );
+                if let Some(desktop) = app.try_state::<DesktopState>() {
+                    desktop.exit.clear_staged_plan();
+                }
                 crate::harness::hosted::reset_exit_choice();
                 let _ = super::deliver_to_main(app, "awake-open-settings", "awake", true);
                 Begin::AlreadyPending
@@ -294,8 +367,12 @@ pub fn begin<R: Runtime>(app: &AppHandle<R>, origin: Origin) -> Begin {
 
 /// Gives a taken request its final answer.
 pub fn settle<R: Runtime>(app: &AppHandle<R>, pending: Pending, approve: bool) {
+    settle_origin(app, pending.origin, approve);
+}
+
+fn settle_origin<R: Runtime>(app: &AppHandle<R>, origin: Origin, approve: bool) {
     if approve && super::awake::needs_quit_cleanup() {
-        if spawn_awake_quit_cleanup(app, pending.origin).is_ok() {
+        if spawn_awake_quit_cleanup(app, origin).is_ok() {
             return;
         }
         let ok = super::awake::prepare_for_quit();
@@ -305,10 +382,10 @@ pub fn settle<R: Runtime>(app: &AppHandle<R>, pending: Pending, approve: bool) {
                 "Refusing quit because Keep Awake cleanup is incomplete or a privileged command is still running"
             );
         }
-        complete_quit_decision(app, pending.origin, ok, !ok);
+        complete_quit_decision(app, origin, ok, !ok);
         return;
     }
-    complete_quit_decision(app, pending.origin, approve, false);
+    complete_quit_decision(app, origin, approve, false);
 }
 
 #[cfg(target_os = "macos")]
@@ -350,33 +427,16 @@ pub fn disarm<R: Runtime>(app: &AppHandle<R>, why: &str) {
     }
 }
 
-/// Completes a frontend-approved exit. `apply` records the choices made for
-/// this quit; it runs once the open request is taken (see
-/// [`ExitGate::take_approved`]), never while the request could still be held.
-pub fn approve<R: Runtime>(app: &AppHandle<R>, apply: impl FnOnce()) {
-    match app.state::<DesktopState>().exit.take_approved(apply) {
-        Some(pending) => settle(app, pending, true),
-        // No request is open: the frontend chose to quit on its own. An exit
-        // code distinguishes this from an OS/user quit request.
-        None => {
-            if super::awake::needs_quit_cleanup() {
-                if spawn_awake_quit_cleanup(app, Origin::Internal).is_err() {
-                    if super::awake::prepare_for_quit() {
-                        app.exit(0);
-                    } else {
-                        log::warn!(
-                            target: "awake",
-                            "Refusing quit because Keep Awake cleanup is incomplete or a privileged command is still running"
-                        );
-                        crate::harness::hosted::reset_exit_choice();
-                        let _ = super::deliver_to_main(app, "awake-open-settings", "awake", true);
-                    }
-                }
-                return;
-            }
-            app.exit(0);
-        }
-    }
+/// Completes a frontend-approved exit. `plan` records the choices made for
+/// this quit inside [`ExitGate`] (see [`ExitGate::take_approved`]) and is only
+/// committed inside [`complete_quit_decision`] once Keep Awake approves the quit.
+pub fn approve<R: Runtime>(app: &AppHandle<R>, plan: ExitPlan) {
+    let origin = match app.state::<DesktopState>().exit.take_approved(plan) {
+        Some(pending) => pending.origin,
+        // No request is open: the frontend chose to quit on its own.
+        None => Origin::Internal,
+    };
+    settle_origin(app, origin, true);
 }
 
 /// Applies the frontend's acknowledgement or cancellation.
@@ -426,36 +486,125 @@ mod tests {
         );
     }
 
-    /// The choices for an approved quit are applied once its request is taken.
-    /// Applied first, a code-less quit arriving in between is held behind the
-    /// request (`AlreadyPending`), which discards the choices just applied.
+    /// The choices for an approved quit are staged atomically once its request
+    /// is taken, without mutating global flags before final approval.
     #[test]
-    fn a_quit_arriving_while_an_approval_applies_its_choices_is_not_held_behind_it() {
-        use std::sync::{mpsc, Arc};
-        let gate = Arc::new(ExitGate::default());
+    fn a_quit_arriving_after_approval_takes_the_slot_finds_it_empty_and_preserves_plan() {
+        let gate = ExitGate::default();
         gate.arm();
         assert_eq!(gate.open(Origin::Internal).0, Begin::Deferred);
 
-        let (applying, applying_rx) = mpsc::channel();
-        let racer = {
-            let gate = Arc::clone(&gate);
-            std::thread::spawn(move || {
-                applying_rx.recv().expect("the approval started applying");
-                gate.open(Origin::Internal).0
-            })
+        let plan = ExitPlan {
+            leave_terminals: Some(false),
+            managed_exit: Some(crate::harness::hosted::ExitChoice::Stop),
         };
-        let taken = gate.take_approved(|| {
-            applying.send(()).unwrap();
-            // Long enough for the racing quit to reach the gate.
-            std::thread::sleep(Duration::from_millis(100));
-        });
+        let taken = gate.take_approved(plan);
 
         assert!(taken.is_some(), "the approved request is the one taken");
+        assert_eq!(gate.staged_plan(), Some(plan));
         assert_eq!(
-            racer.join().unwrap(),
+            gate.open(Origin::Internal).0,
             Begin::Deferred,
-            "the racing quit found the slot empty, not the approved request"
+            "a racing quit finds the slot empty, not the approved request"
         );
+        assert_eq!(
+            gate.staged_plan(),
+            Some(plan),
+            "opening a racing quit does not clobber the staged plan"
+        );
+    }
+
+    /// Staging an ExitPlan with `leave_terminals: Some(false)` must never
+    /// mutate `TerminalSessions::leaves_sessions_running()` until
+    /// `complete_quit_decision` runs with `approve == true`, even across
+    /// concurrent quit requests and Keep Awake refusals.
+    #[test]
+    fn terminal_leave_running_stays_true_until_complete_quit_decision_approves() {
+        use crate::harness::hosted::{exit_choice, reset_exit_choice, ExitChoice};
+
+        // The hosted exit choice is process-global; serialise with the other
+        // tests that read or reset it.
+        let _serial = crate::harness::sidecar::test_serial();
+        reset_exit_choice();
+        let app = tauri::test::mock_app();
+        app.manage(DesktopState::default());
+        app.manage(crate::terminal::TerminalSessions::default());
+        let handle = app.handle();
+
+        let desktop = handle.state::<DesktopState>();
+        let terminals = handle.state::<crate::terminal::TerminalSessions>();
+        desktop.exit.arm();
+
+        // Default is safe: leave sessions running.
+        assert!(terminals.leaves_sessions_running());
+        assert_eq!(exit_choice(), ExitChoice::Leave);
+
+        // User approves quit with "Stop Terminals" and "Stop Managed Runs".
+        assert_eq!(desktop.exit.open(Origin::Internal).0, Begin::Deferred);
+        let stop_plan = ExitPlan {
+            leave_terminals: Some(false),
+            managed_exit: Some(ExitChoice::Stop),
+        };
+        let taken = desktop.exit.take_approved(stop_plan);
+        assert!(taken.is_some());
+
+        // Before complete_quit_decision runs (e.g. while Keep Awake is checking),
+        // global state MUST NOT have mutated yet.
+        assert!(
+            terminals.leaves_sessions_running(),
+            "leaves_sessions_running must stay true before final approval"
+        );
+        assert_eq!(
+            exit_choice(),
+            ExitChoice::Leave,
+            "hosted exit_choice must stay Leave before final approval"
+        );
+
+        // A concurrent quit request arrives while Keep Awake is deciding.
+        assert_eq!(desktop.exit.open(Origin::Internal).0, Begin::Deferred);
+        assert_eq!(desktop.exit.open(Origin::Internal).0, Begin::AlreadyPending);
+
+        // Keep Awake refuses the first quit -> plan is dropped, globals stay safe.
+        let mut exited = false;
+        complete_quit_decision_with(handle, Origin::Internal, false, true, |_| {
+            exited = true;
+        });
+        assert!(!exited, "refused quit must not exit the app");
+        assert!(
+            desktop.exit.staged_plan().is_none(),
+            "refused quit must drop staged plan"
+        );
+        assert!(
+            terminals.leaves_sessions_running(),
+            "Keep Awake refusal must leave TerminalSessions::leaves_sessions_running() true"
+        );
+        assert_eq!(
+            exit_choice(),
+            ExitChoice::Leave,
+            "Keep Awake refusal must leave hosted exit_choice at Leave"
+        );
+
+        // Now approve the second quit and complete with approve == true ->
+        // only NOW should TerminalSessions and hosted exit_choice commit.
+        let taken2 = desktop.exit.take_approved(stop_plan);
+        assert!(taken2.is_some());
+        assert!(terminals.leaves_sessions_running());
+
+        complete_quit_decision_with(handle, Origin::Internal, true, false, |_| {
+            exited = true;
+        });
+        assert!(exited, "approved quit must trigger app exit");
+        assert!(desktop.exit.staged_plan().is_none());
+        assert!(
+            !terminals.leaves_sessions_running(),
+            "approved quit must commit leave_terminals=false"
+        );
+        assert_eq!(
+            exit_choice(),
+            ExitChoice::Stop,
+            "approved quit must commit managed_exit=Stop"
+        );
+        reset_exit_choice();
     }
 
     #[test]

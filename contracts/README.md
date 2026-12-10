@@ -26,6 +26,7 @@ cited DevCouncil path to a file that exists.
 | Ledger event | **GitPulse** — `GitPulse/src-tauri/src/ledger/mod.rs`; it owns the resident watcher and the UI | `event.schema.json` |
 | Task + lease store | **DevCouncil** — `rust/dc-store/src/schema.rs` owns the DDL; `rust/dc-store/src/bin/dcstore.rs` owns the stdio wire contract; Manvi builds it through a symlink | `lease.schema.md`, `dcstore.stdio.v1.schema.json` |
 | Code graph | **DevCouncil** — `rust/devmap-store/src/schema.rs` (`MIN_READER_SCHEMA_VERSION`), `rust/devmap-cli/src/stdio_schema_tests.rs` | `devmap.stdio.v1.schema.json` |
+| Graph completeness | **DevCouncil** — `rust/devmap-extract/src/completeness.rs`, `backend/go_orchestrator/dc/devmap/completeness.go` | `completeness.schema.json` |
 | Verification gates | **DevCouncil** — `rust/dc-verify/src/lib.rs`, `rust/dc-verify/src/bin/dcverify.rs`; Manvi runs it | `dcverify.stdio.v1.schema.json` |
 | Code search | **DevCouncil** — `rust/dc-grep/src/lib.rs`, `rust/dc-grep/src/bin/dcgrep.rs` | `dcgrep.stdio.v1.schema.json` |
 
@@ -98,6 +99,7 @@ contracts/
   dcstore.stdio.v1.schema.json     Draft 2020-12 stdio wire contract for dcstore (incl. serve framing mismatch)
   dcverify.stdio.v1.schema.json    Draft 2020-12 stdio wire contract for dcverify
   devmap.stdio.v1.schema.json      Draft 2020-12 stdio wire contract for devmap --json
+  completeness.schema.json         unified graph-query completeness envelope
   CHECKSUMS                        sha256 of each contract file
   tools/
     generate_verdict_cases.py      regenerates verdict.cases.json

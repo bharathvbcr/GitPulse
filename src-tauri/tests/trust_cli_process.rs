@@ -13,8 +13,18 @@ mod hermetic_env;
 use std::process::{Command, Output, Stdio};
 use waylode_lib::procguard::LockedSpawn;
 
+fn mcp_bin() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("WAYLODE_TEST_MCP_BIN") {
+        return path.into();
+    }
+    if let Some(path) = option_env!("CARGO_BIN_EXE_waylode-mcp") {
+        return path.into();
+    }
+    panic!("set WAYLODE_TEST_MCP_BIN or run via src-tauri integration tests");
+}
+
 fn mcp(args: &[&str], env: &[(&str, &str)]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_waylode-mcp"));
+    let mut command = Command::new(mcp_bin());
     command.args(args).stdin(Stdio::null());
     // The binary logs into a directory this call owns, never the user's real log.
     let log_dir = tempfile::tempdir().unwrap();
@@ -57,7 +67,7 @@ fn the_version_line_lists_trust_among_the_commands() {
 fn a_non_unicode_argument_exits_2_with_a_usage_message_in_every_build() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
-    let mut command = Command::new(env!("CARGO_BIN_EXE_waylode-mcp"));
+    let mut command = Command::new(mcp_bin());
     command
         .arg("trust")
         .arg(OsString::from_vec(b"/srv/repos/caf\xe9".to_vec()))

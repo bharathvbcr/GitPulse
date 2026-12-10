@@ -2574,6 +2574,34 @@ pub fn impact_layered_with_cancel(
     token_budget: Option<u32>,
     cancel: Option<Cancel>,
 ) -> CodeintelLayeredImpact {
+    impact_layered_with_bounds(
+        repo_path,
+        target,
+        token_budget,
+        WalkBounds::default(),
+        cancel,
+    )
+}
+
+/// Layered impact with explicit walk bounds and an optional cancel token.
+pub fn impact_layered_with_bounds(
+    repo_path: &str,
+    target: &str,
+    token_budget: Option<u32>,
+    bounds: WalkBounds,
+    cancel: Option<Cancel>,
+) -> CodeintelLayeredImpact {
+    let unavailable = |reason: String, unmatched: Vec<String>| CodeintelLayeredImpact {
+        available: false,
+        reason: Some(reason.clone()),
+        edges: CodeintelResponse::unavailable(reason.clone()),
+        blast_radius: CodeintelBlastRadius {
+            seeds: Vec::new(),
+            unmatched_targets: unmatched,
+            layers: CodeintelResponse::unavailable(reason),
+            total_impacted: 0,
+        },
+    };
     if let Err(e) = require_argument("target", target) {
         return CodeintelLayeredImpact {
             available: false,
@@ -2587,21 +2615,13 @@ pub fn impact_layered_with_cancel(
             },
         };
     }
+    let (min_confidence, max_depth) = match bounds.resolve() {
+        Ok(b) => b,
+        Err(e) => return unavailable(e, vec![target.to_string()]),
+    };
     let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
         Ok(pair) => pair,
-        Err(e) => {
-            return CodeintelLayeredImpact {
-                available: false,
-                reason: Some(e.message().to_string()),
-                edges: CodeintelResponse::unavailable(e.message().to_string()),
-                blast_radius: CodeintelBlastRadius {
-                    seeds: Vec::new(),
-                    unmatched_targets: vec![target.to_string()],
-                    layers: CodeintelResponse::unavailable(e.into_message()),
-                    total_impacted: 0,
-                },
-            }
-        }
+        Err(e) => return unavailable(e.into_message(), vec![target.to_string()]),
     };
     let mut engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
     if let Some(cancel) = cancel {
@@ -2610,8 +2630,8 @@ pub fn impact_layered_with_cancel(
     let req = Request {
         query: target.to_string(),
         token_budget: token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET),
-        min_confidence: 0.0,
-        max_depth: 10,
+        min_confidence,
+        max_depth,
     };
     match engine.impact_layered(req) {
         Ok(layered) => {
@@ -2625,17 +2645,48 @@ pub fn impact_layered_with_cancel(
                 edges,
             }
         }
-        Err(e) => CodeintelLayeredImpact {
-            available: false,
-            reason: Some(format!("layered impact failed: {e}")),
-            edges: CodeintelResponse::unavailable(format!("layered impact failed: {e}")),
-            blast_radius: CodeintelBlastRadius {
-                seeds: Vec::new(),
-                unmatched_targets: vec![target.to_string()],
-                layers: CodeintelResponse::unavailable(format!("layered impact failed: {e}")),
-                total_impacted: 0,
-            },
-        },
+        Err(e) => unavailable(
+            format!("layered impact failed: {e}"),
+            vec![target.to_string()],
+        ),
+    }
+}
+
+/// Markdown documentation drift against the indexed code graph and working tree.
+pub fn doc_drift(
+    repo_path: &str,
+    paths: &[String],
+    exclude: &[String],
+    token_budget: Option<u32>,
+    default_excludes: bool,
+) -> devmap_query::doc_drift::DocDriftReport {
+    let unavailable = |reason: String| devmap_query::doc_drift::DocDriftReport {
+        available: false,
+        docs_scanned: 0,
+        docs_total: 0,
+        default_excludes: Vec::new(),
+        docs_excluded_by_default: 0,
+        scope_note: None,
+        references: 0,
+        checked: std::collections::BTreeMap::new(),
+        skipped: std::collections::BTreeMap::new(),
+        findings: Vec::new(),
+        shown: 0,
+        hidden: 0,
+        total: 0,
+        truncated: false,
+        tokens_used: 0,
+        walk_incomplete: Some(reason),
+    };
+    let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
+        Ok(pair) => pair,
+        Err(e) => return unavailable(e.into_message()),
+    };
+    let engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
+    let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
+    match engine.doc_drift(paths, exclude, budget, default_excludes) {
+        Ok(report) => report,
+        Err(e) => unavailable(format!("doc_drift failed: {e}")),
     }
 }
 

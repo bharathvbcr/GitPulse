@@ -45,9 +45,15 @@ workspace tabs.
 - Use `devmap_affected_tests` / `devmap affected <target> --json` for candidate
   tests. Read `truncated`, `shown`, `total`, and `walk_incomplete`; partial
   results never justify skipping the full required checks.
-- Prefer the full `devmap_*` tool set on `waylode-mcp` (status, search,
-  dependencies, impact, trace, neighbors, dead_symbols, clones, preview,
-  explore, affected_tests), or pair `devmap mcp` with `WAYLODE_MCP_NO_DEVMAP=1`.
+- Prefer the embedded `devmap_*` tool subset on `waylode-mcp` (`devmap_status`,
+  `devmap_search`, `devmap_dependencies`, `devmap_impact`, `devmap_trace`,
+  `devmap_neighbors`, `devmap_dead_symbols`, `devmap_clones`, `devmap_preview`,
+  `devmap_explore`, `devmap_affected_tests`, `devmap_ask_evidence`,
+  `devmap_blast`, `devmap_suspects`, `devmap_doc_drift`), or pair standalone
+  `devmap mcp` with `WAYLODE_MCP_NO_DEVMAP=1` for the full 24-tool catalog.
+  Calling one of the other upstream `devmap_*` tools on `waylode-mcp` returns
+  an in-band tool error (`isError: true`) naming the matching `devmap` CLI
+  command; use that CLI command or the standalone server for those.
   Preview needs the parse frontend: when `waylode-mcp` reports it unavailable,
   use `devmap preview` or the global `devmap mcp` server.
 - If DevMap is unavailable or stale, state the reason and use source inspection
@@ -115,6 +121,18 @@ Run the full local contributor gate before opening a pull request or committing 
   - `cargo test --manifest-path src-tauri/Cargo.toml`
 - Shell scripts: run `bun run check:shell` after editing any tracked shell script (`.sh` files, `.githooks/*`, or extensionless shell wrappers such as `scripts/bin/codesign` and `scripts/bin/lipo`); it runs `shellcheck -x` and is enforced in both CI and `bun run ci:local`.
 
+Run `bun run ci:local` from the repository root to execute the local verification gates (contract checks, Svelte/TypeScript checks, frontend unit/timezone/browser tests, Vite build, subpackage typechecks and tests, portable E2E suites, Rust checks/tests, and coverage floors). It continues past failures to report all issues in one pass and prints `Tested-tree: <id>` only when every gate passes on an unchanged working tree.
+
+To run the subpackage and portable E2E suites individually from the repository root:
+
+- `bun run typecheck:core` — TypeScript check for `packages/waylode-core`
+- `bun run test:core` — Vitest suite for `packages/waylode-core`
+- `bun run typecheck:mobile` — TypeScript check for `apps/mobile`
+- `bun run test:mobile` — Vitest suite for `apps/mobile`
+- `bun run test:e2e:portable` — Portable E2E Vitest suites (`tier2`–`tier5`; excludes local-only `tier1-feature-coverage.test.ts`)
+
+If subpackage dependencies are not yet installed in a fresh worktree, install them first with `bun install --frozen-lockfile --cwd packages/waylode-core` and `bun install --frozen-lockfile --cwd apps/mobile` (`bun run ci:local` never runs `bun install`).
+
 Standalone Rust crates (`crates/waylode-worktree`, `crates/waylode-gate-proxy`, `src-tauri/crates/waylode-vt`, `src-tauri/crates/waylode-protocol`) each use their own `Cargo.lock` and are not `src-tauri` Cargo workspace members. `bun run ci:local`, CI and release pre-flight check them together through `scripts/check-rust-crates.mjs`:
 
 - `bun run check:rust-crates:fmt`
@@ -134,6 +152,44 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the complete verification suite, cont
 ## Local hooks and verification
 
 `bun install` (or `bun install --frozen-lockfile`) runs the `prepare` script (`scripts/setup-githooks.mjs`), which sets `core.hooksPath` to `.githooks` automatically in local clones and worktrees (skipped when `CI` is set or `--ignore-scripts` is passed). `.githooks/pre-commit` validates commit author/committer identities first, then runs `scripts/pre-commit-checks.mjs` to execute path-scoped checks (`bun run check`, `bun run design:gate`, `bun run check:workflows`, `bun run check:ipc`, `bun run check:types`, `bun run check:release`, and `cargo fmt --manifest-path <manifest> --all -- --check`) against staged files in one pass without short-circuiting. Run `bun run ci:local` for the full local CI suite before opening a pull request. Use `git commit --no-verify` only for an intentional exception.
+
+## Local coverage checks (companion crates)
+
+`bun run check:coverage` validates the default frontend (`coverage/lcov.info`) and `src-tauri` (`lcov.info`) reports used by `scripts/ci-local.mjs`. To measure and validate an individual standalone Rust crate locally against its named floor in `scripts/check-coverage-floor.mjs`, run `cargo llvm-cov --branch` with the pinned nightly toolchain (`nightly-2026-10-05`) and pass `--rust-only --crate <name>`:
+
+```bash
+# crates/waylode-gate-proxy (pure Rust)
+RUSTUP_TOOLCHAIN=nightly-2026-10-05 cargo llvm-cov --branch --manifest-path crates/waylode-gate-proxy/Cargo.toml --workspace --locked --lcov --output-path waylode-gate-proxy-lcov.info -- --test-threads=1
+node scripts/check-coverage-floor.mjs --rust-only --crate waylode-gate-proxy --rust waylode-gate-proxy-lcov.info
+
+# src-tauri/crates/waylode-vt (pure Rust)
+RUSTUP_TOOLCHAIN=nightly-2026-10-05 cargo llvm-cov --branch --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --workspace --locked --lcov --output-path waylode-vt-lcov.info -- --test-threads=1
+node scripts/check-coverage-floor.mjs --rust-only --crate waylode-vt --rust waylode-vt-lcov.info
+
+# crates/waylode-worktree (depends on src-tauri)
+RUSTUP_TOOLCHAIN=nightly-2026-10-05 cargo llvm-cov --branch --manifest-path crates/waylode-worktree/Cargo.toml --workspace --locked --lcov --output-path worktree-lcov.info -- --test-threads=1
+node scripts/check-coverage-floor.mjs --rust-only --crate waylode-worktree --rust worktree-lcov.info
+
+# src-tauri/crates/waylode-protocol (pure Rust)
+RUSTUP_TOOLCHAIN=nightly-2026-10-05 cargo llvm-cov --branch --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --workspace --locked --lcov --output-path protocol-lcov.info -- --test-threads=1
+node scripts/check-coverage-floor.mjs --rust-only --crate waylode-protocol --rust protocol-lcov.info
+```
+
+## Benchmarks and regression gate
+
+`.github/workflows/benches.yml` runs all 21 shared-harness benchmarks in smoke mode on `ubuntu-latest` and `macos-latest` (`schedule` and `workflow_dispatch` only, never `pull_request`). After uploading `bench-<os>`, it fetches the latest non-expired `bench-<os>` artifact from a successful `benches.yml` run on `main`, builds `/tmp/prior-baseline.json` with `node scripts/bench-compare.mjs --results <prior-dir> --write-baseline /tmp/prior-baseline.json`, and compares the current run against it. Scheduled runs fail closed with exit code `2` when no valid prior artifact exists, and exit code `1` on work-counter changes or gated timing regressions.
+
+To seed the first CI baseline artifact or recover after artifact retention expires, trigger `.github/workflows/benches.yml` via `workflow_dispatch` with `bootstrap_baseline=true` on `main` (skips comparison only for that dispatch while uploading a fresh `bench-<os>` artifact).
+
+For local developer comparisons against the committed `src-tauri/benches/baselines/local-macos-aarch64.json` baseline:
+
+```bash
+GITPULSE_BENCH_JSON_DIR="$PWD/bench-results" \
+  cargo bench --manifest-path src-tauri/Cargo.toml --bench <bench> -- --smoke
+node scripts/bench-compare.mjs \
+  --results bench-results \
+  --baseline src-tauri/benches/baselines/local-macos-aarch64.json
+```
 
 ## Pull request review (Sourcery)
 

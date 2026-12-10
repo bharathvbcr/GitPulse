@@ -1000,8 +1000,13 @@ is built to have no way back in:
 - **Loopback only.** Only `http`/`https` to `localhost`, `127.0.0.0/8` or `::1`
   (and `about:blank`) load. The rule is applied to every frame's navigations,
   so a remote iframe is refused too, and a refusal is shown in the session.
-  Subresource requests (`fetch`, images) are not navigations and are not
-  filtered.
+  Subresource requests (`fetch`, `XMLHttpRequest`, `WebSocket`, scripts,
+  stylesheets, images) are filtered natively by a compiled `WKContentRuleList`
+  attached to each pane's `WKUserContentController` before the initial URL
+  loads, blocking all external hosts and allowing only loopback
+  `http`/`https`/`ws`/`wss` origins; if compilation or attachment fails, pane
+  creation fails closed with `BrowserError::Native` rather than opening an
+  unfiltered pane.
 - **Its own storage.** Each session uses a non-persistent data store, so a page
   on the app's own dev origin cannot read Waylode's localStorage or cookies,
   and nothing is written to disk.

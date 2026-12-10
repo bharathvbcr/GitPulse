@@ -56,6 +56,9 @@ const SWEEP_EVERY: Duration = Duration::from_millis(250);
 const LONGEST_CALL: Duration = CALL_DEADLINE;
 /// A probe of another protocol's host.
 const PROBE_DEADLINE: Duration = Duration::from_secs(2);
+/// How long `try_retire_idle_socket` waits for the retiring daemon to close
+/// the control stream (EOF) after flushing transcripts and releasing its lock.
+const RETIRE_EOF_DEADLINE: Duration = Duration::from_secs(5);
 /// Session ids whose exit was recorded, kept to recognise a second report of it.
 const REMEMBERED_EXITS: usize = 1024;
 /// How long a spawn the host has not yet answered is vouched for to
@@ -1626,7 +1629,7 @@ impl Inner {
                 let stale_pid = hello.pid;
                 conn.close();
                 if try_retire_idle_socket(&socket) {
-                    wait_for_socket_gone(&socket);
+                    wait_for_host_gone(&self.config.dir, &socket, &super::lock_name(PROTOCOL));
                     log::info!(
                         target: "terminal",
                         "retired idle terminal host build {stale_build} (pid {stale_pid}) to start {}",
@@ -1731,7 +1734,7 @@ impl Inner {
         let result = match self.hello_on(stream) {
             Err(HelloFailure::Retiring) => {
                 let socket = self.config.dir.join(super::socket_name(PROTOCOL));
-                wait_for_socket_gone(&socket);
+                wait_for_host_gone(&self.config.dir, &socket, &super::lock_name(PROTOCOL));
                 self.start_host()
                     .inspect_err(|trouble| self.note_trouble(trouble.clone()))?;
                 let fresh = self.wait_for_socket(&socket)?;
@@ -2752,12 +2755,22 @@ impl HelloFailure {
     }
 }
 
-/// Waits, at most two seconds, until nothing accepts on `socket`: the host
-/// that held it has exited, so a new one can bind it.
-fn wait_for_socket_gone(socket: &std::path::Path) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        if UnixStream::connect(socket).is_err() {
+/// Waits, bounded by `RETIRE_EOF_DEADLINE`, until both nothing accepts on
+/// `socket` AND `daemon_lock::running_named(dir, lock_file)` reports `Ok(None)`.
+///
+/// When retiring a modern daemon that holds the `Retire` control stream open
+/// until teardown completes, the first check succeeds immediately with zero
+/// polling. When retiring a legacy daemon (or following `HelloFailure::Retiring`
+/// without a `Retire` stream), this provides a bounded lock-free fallback.
+fn wait_for_host_gone(dir: &std::path::Path, socket: &std::path::Path, lock_file: &str) {
+    let deadline = Instant::now() + RETIRE_EOF_DEADLINE;
+    loop {
+        let socket_gone = UnixStream::connect(socket).is_err();
+        let lock_free = matches!(crate::daemon_lock::running_named(dir, lock_file), Ok(None));
+        if socket_gone && lock_free {
+            break;
+        }
+        if Instant::now() >= deadline {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -2766,10 +2779,77 @@ fn wait_for_socket_gone(socket: &std::path::Path) {
 
 /// Sends `Request::Retire` to a terminal host socket and returns `true` when
 /// the host confirmed retirement (`sessions == 0` and no connected app).
+///
+/// Waits for control-stream EOF (sent by modern daemons only after transcript
+/// shutdown, socket unlink, listener drop, and lock release) and then verifies
+/// `daemon_lock::running_named` reports `Ok(None)` with a bounded fallback for
+/// older daemon builds that close the stream early.
 pub(crate) fn try_retire_idle_socket(path: &std::path::Path) -> bool {
-    probe(path, Request::Retire)
-        .and_then(|value| serde_json::from_value::<Retired>(value).map_err(|e| e.to_string()))
-        .is_ok_and(|retired| retired.retired)
+    use std::io::Read;
+
+    let Ok(mut stream) = UnixStream::connect(path) else {
+        return false;
+    };
+    if stream.set_read_timeout(Some(PROBE_DEADLINE)).is_err()
+        || stream.set_write_timeout(Some(PROBE_DEADLINE)).is_err()
+    {
+        return false;
+    }
+    if proto::write_frame(
+        &mut stream,
+        &Envelope {
+            id: 1,
+            request: Request::Retire,
+        },
+        &[],
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let Ok(Some((header, _))) = proto::read_frame(&mut stream) else {
+        return false;
+    };
+    let Ok(reply) = proto::decode::<serde_json::Value>(&header) else {
+        return false;
+    };
+    if reply.get("error").is_some() {
+        return false;
+    }
+    let retired = reply
+        .get("ok")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<Retired>(value).ok())
+        .is_some_and(|r| r.retired);
+    if !retired {
+        return false;
+    }
+    // Wait for control-stream EOF: modern daemons hold this connection open
+    // until transcripts have flushed, the socket is unlinked, and the lock is
+    // released.
+    let _ = stream.set_read_timeout(Some(RETIRE_EOF_DEADLINE));
+    let mut drain = [0u8; 64];
+    loop {
+        match stream.read(&mut drain) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    drop(stream);
+    // Verify lock freedom (immediate on modern daemons; bounded fallback when
+    // retiring an older daemon build that closed the stream before releasing
+    // its lock).
+    if let (Some(dir), Some(protocol)) = (
+        path.parent(),
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .and_then(super::socket_protocol),
+    ) {
+        wait_for_host_gone(dir, path, &super::lock_name(protocol));
+    }
+    true
 }
 
 fn skew(
