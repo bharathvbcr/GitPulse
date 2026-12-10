@@ -6340,20 +6340,20 @@
         </div>
         <div class="gp-menu-sep my-1"></div>
         <!-- Mavi is a view, not a session kind: this starts no process here. -->
-        <div class="flex flex-col gap-0.5" role="group" aria-label="Mavi">
+        <div class="flex flex-col gap-0.5" role="group" aria-label="Mavi Chat">
           <button
             type="button"
             class="gp-menu-item text-textMuted"
             data-testid="terminal-launcher-new-mavi"
             disabled={!repoPath}
-            title="Start a conversation with an agent in Mavi, the chat view for agents"
+            title="Start a conversation with an agent in Mavi Chat, the chat view for agents"
             onclick={() => {
               launcherMenuOpen = false;
               composeMaviThread();
             }}
           >
             <MessagesSquare size={13} class="text-accent shrink-0" />
-            <span class="truncate">New Mavi Thread</span>
+            <span class="truncate">New Mavi Chat Thread</span>
           </button>
         </div>
         <div class="gp-menu-sep my-1"></div>

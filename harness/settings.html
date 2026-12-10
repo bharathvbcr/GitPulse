@@ -557,7 +557,7 @@
           check("selecting Agents shows its panel and hides Appearance", !panel("agents").hidden && panel("appearance").hidden);
           const agents = panel("agents");
           check("Agents carries a Manvi policy card", heading(agents, "Manvi policy"));
-          check("Agents carries a Manvi system steward card", heading(agents, "Manvi system steward"));
+          check("Agents carries a System Steward (Manvi Policy) card", heading(agents, "System Steward (Manvi Policy)"));
           check("Agents carries a Capability boundary card", heading(agents, "Capability boundary"));
           check("Agents carries a Local model servers card", heading(agents, "Local model servers"));
           check("no card is called Harness & AI", !/Harness & AI|MANVI harness/.test(agents.textContent));

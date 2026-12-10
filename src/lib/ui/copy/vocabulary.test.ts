@@ -61,6 +61,34 @@ const EXAMPLES: Record<string, { hit: string[]; miss: string[] }> = {
     hit: ["The log could not be read", "Could not save", "COULD NOT RUN"],
     miss: ["The log couldn't be read", "Couldn't save", "could nothing", "discourse could notably"],
   },
+  GitPulse: {
+    hit: ["GitPulse Health", "Removes the GitPulse-owned binary", "No GitPulse hook was waiting"],
+    miss: ["Waylode Health", "bharathvbcr/GitPulse", ".gitpulse/scratch", "gitpulse_complete_task"],
+  },
+  "refs/gitpulse": {
+    hit: ["refs/gitpulse/proposals/1", "recorded under refs/gitpulse/ops", "REFS/GITPULSE/turns"],
+    miss: ["Proposal reference…", "Restorable agent snapshots", "refs/heads/main"],
+  },
+  ODB: {
+    hit: ["Pure-ODB conflict proposals", "Build resolved ODB tree", "odb snapshot"],
+    miss: ["Saved conflict proposals", "Build resolved snapshot", "nodbody"],
+  },
+  PTY: {
+    hit: ["Terminal PTY", "Open a new PTY", "Close all PTYs", "pty session"],
+    miss: ["Interactive terminal", "empty", "cryptic"],
+  },
+  Lappi: {
+    hit: ["Ask Lappi on ambiguous commit types", "Lappi", "lappi helper"],
+    miss: ["Commit type helper", "overlapping", "flapping"],
+  },
+  LAPPI_COLLECT: {
+    hit: ["LAPPI_COLLECT=0 is set", "Set LAPPI_COLLECT"],
+    miss: ["Recording is disabled by an environment variable", "lappi_collect_mode"],
+  },
+  SQLite: {
+    hit: ["Symbol-level SQLite code map", "Stored in sqlite"],
+    miss: ["Symbol-level code map", "local index"],
+  },
   please: { hit: ["Please wait", "Wait, please."], miss: ["pleasure", "displease"] },
   "exclamation mark": {
     hit: ["Done!", "Saved! ", 'Welcome!"', "Nice (really)! Yes"],
@@ -87,10 +115,16 @@ describe("BANNED_UI_TERMS contract", () => {
   it("is exactly the UI_RULES §3 banned line plus the glossary's never-say column", () => {
     expect(BANNED_UI_TERMS.map((banned) => banned.term).sort()).toEqual(
       [
+        "GitPulse",
+        "LAPPI_COLLECT",
+        "Lappi",
         "MANVI",
+        "ODB",
         "Options",
         "Oops",
+        "PTY",
         "Preferences",
+        "SQLite",
         "attempt",
         "code graph",
         "codeintel",
@@ -105,6 +139,7 @@ describe("BANNED_UI_TERMS contract", () => {
         "min rung",
         "posture",
         "project",
+        "refs/gitpulse",
         "repo",
         "repo map",
         "rung",

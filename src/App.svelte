@@ -610,7 +610,7 @@
       const omitted = agents.length > 5 ? `\n…and ${agents.length - 5} more` : "";
       const quit = await askConfirm({
         title: agents.length === 1 ? "Quit While an Agent Is Running?" : `Quit While ${agents.length} Agents Are Running?`,
-        message: `${listed}${omitted}\nQuitting Waylode ends ${agents.length === 1 ? "this agent" : "these agents"} and whatever ${agents.length === 1 ? "it is" : "they are"} in the middle of.${maviAgents.some((a) => a.resumable) ? "\nMavi threads can be resumed after you reopen Waylode." : ""}`,
+        message: `${listed}${omitted}\nQuitting Waylode ends ${agents.length === 1 ? "this agent" : "these agents"} and whatever ${agents.length === 1 ? "it is" : "they are"} in the middle of.${maviAgents.some((a) => a.resumable) ? "\nMavi Chat threads can be resumed after you reopen Waylode." : ""}`,
         confirmLabel: agents.length === 1 ? "Quit and End Agent" : "Quit and End Agents",
         cancelLabel: "Keep Working",
         destructive: true,
@@ -1961,7 +1961,7 @@
                   loadStack={loadCodeStackViewer}
                 />
               {:else if $repoStore.activeTab === "mavi"}
-                <LazyView load={loadMaviView} name="Mavi" />
+                <LazyView load={loadMaviView} name="Mavi Chat" />
               {:else if $repoStore.activeTab === "code"}
                 <LazyView
                   load={loadCodeView}
@@ -2026,9 +2026,9 @@
         style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
         role="status"
       >
-        <div class="text-xs font-semibold text-textPrimary mb-1">DevCouncil &amp; Manvi setup</div>
+        <div class="text-xs font-semibold text-textPrimary mb-1">DevCouncil &amp; Manvi Policy setup</div>
         <p class="text-meta text-textMuted leading-relaxed mb-2">
-          Install DevCouncil (DevMap + Analysis suite) and Manvi in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
+          Install DevCouncil (DevMap + Analysis suite) and Manvi Policy in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
         </p>
         <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
         <div class="flex items-center gap-2 mt-2">
@@ -2037,7 +2037,7 @@
             class="gp-btn text-meta px-2 py-0.5"
             onclick={() => openSetupWizard("devmap", "explain")}
           >
-            Install DevCouncil &amp; Manvi
+            Install DevCouncil &amp; Manvi Policy
           </button>
           <button
             type="button"

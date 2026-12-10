@@ -435,7 +435,7 @@
                 </div>
               </div>
               <p class="text-meta text-textMuted mt-1 leading-relaxed">
-                Symbol-level SQLite code map for <strong>Code → Map</strong>, callers, blast radius, and affected tests.
+                Symbol-level code map for <strong>Code → Map</strong>, callers, blast radius, and affected tests.
                 Choose <strong>Analysis suite</strong> to also install <span class="font-mono">dcstore</span>, <span class="font-mono">dcverify</span>, and <span class="font-mono">dcgrep</span> for Manvi.
               </p>
             </div>

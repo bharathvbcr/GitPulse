@@ -61,23 +61,23 @@
 </script>
 
 <div class="space-y-1 text-meta" data-testid="lappi-settings">
-  <h3 class="gp-label mb-1.5">Lappi</h3>
+  <h3 class="gp-label mb-1.5">Commit type helper</h3>
   <SettingToggle
-    label="Ask Lappi on ambiguous commit types"
-    description="Off by default. When the staged change has no clear type, the staged diff is sent to the local Lappi process on this computer, over a local socket. This is separate from AI commit-message generation, which has its own consent. Its answer can only pre-select the type in the draft you edit."
+    label="Suggest commit type locally"
+    description="Off by default. When the staged change has no clear type, the staged diff is sent to the local commit helper process on this computer, over a local socket. This is separate from AI commit-message generation, which has its own consent. Its answer can only pre-select the type in the draft you edit."
     checked={view.settings.ask_on_ambiguous_commit_type}
     disabled={busy || !view.transport_supported}
     onchange={(next) => void save({ ...view.settings, ask_on_ambiguous_commit_type: next })}
   />
   <SettingToggle
-    label="Record Lappi caller data (local only)"
-    description="Off by default. Keeps counts about ambiguous drafts and the type you committed — never the patch or the message — in Lappi's held-out folder on this computer. Nothing is uploaded."
+    label="Save local commit type statistics"
+    description="Off by default. Keeps counts about ambiguous drafts and the type you committed — never the patch or the message — in a local folder on this computer. Nothing is uploaded."
     checked={view.settings.record_caller_data}
     disabled={busy || !view.transport_supported}
     onchange={(next) => void save({ ...view.settings, record_caller_data: next })}
   />
   {#if view.collect_forced_off}
-    <p class="text-textMuted" data-testid="lappi-collect-off">LAPPI_COLLECT=0 is set, so nothing is recorded.</p>
+    <p class="text-textMuted" data-testid="lappi-collect-off">Recording is disabled by an environment variable on this computer.</p>
   {/if}
   {#if view.store}
     <p class="text-textMuted" data-testid="lappi-store-status">

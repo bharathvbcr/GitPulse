@@ -90,6 +90,40 @@ export const GLOSSARY: readonly GlossaryEntry[] = [
     say: "Settings",
     never: ["Preferences", "Options"],
   },
+  {
+    concept: "The app",
+    say: "Waylode",
+    never: ["GitPulse"],
+    note: "Legacy product name. Internal identifiers, package paths, and CLI binaries keep their names.",
+  },
+  {
+    concept: "Internal Git snapshot refs",
+    say: "saved proposals or agent snapshots",
+    never: ["refs/gitpulse"],
+    note: "Describe snapshots in plain language instead of exposing internal Git ref namespaces.",
+  },
+  {
+    concept: "Git object database snapshot",
+    say: "snapshot",
+    never: ["ODB"],
+  },
+  {
+    concept: "Terminal session",
+    say: "interactive terminal",
+    never: ["PTY"],
+  },
+  {
+    concept: "Local commit type helper",
+    say: "commit type helper",
+    never: ["Lappi", "LAPPI_COLLECT"],
+    note: "Do not expose the internal codename or raw environment variable name in user-visible copy.",
+  },
+  {
+    concept: "Local database storage",
+    say: "local index",
+    never: ["SQLite"],
+    note: "Drop the storage engine name from user-visible copy.",
+  },
 ];
 
 /** One action verb with its single meaning. */
@@ -348,6 +382,48 @@ export const BANNED_UI_TERMS: readonly BannedTerm[] = [
     pattern: /\bcould not\b/i,
     use: "Couldn't",
     note: 'The error voice is the contraction: "Couldn\'t read this file", "The log couldn\'t be read". Wire and protocol strings, text compared against Rust, comments and fixture data that mirrors a backend message keep their words; the lint reads user-string positions only, and a deliberate exception goes in the config allow list with a reason.',
+  },
+  {
+    term: "GitPulse",
+    pattern: /(?<![\w./-])GitPulse(?![\w/])/,
+    use: "Waylode",
+    note: "Legacy brand name. Case-sensitive and excludes path/repository segments (bharathvbcr/GitPulse, .gitpulse) and snake_case MCP tool names.",
+  },
+  {
+    term: "refs/gitpulse",
+    pattern: /\brefs\/gitpulse\b/i,
+    use: "Describe the snapshot or proposal in plain language",
+    note: "Internal Git ref namespace; do not expose in user-visible copy.",
+  },
+  {
+    term: "ODB",
+    pattern: /\bODB\b/i,
+    use: "snapshot",
+    note: "Internal Git object database abbreviation (also catches Pure-ODB).",
+  },
+  {
+    term: "PTY",
+    pattern: /\bPTYs?\b/i,
+    use: "interactive terminal",
+    note: "Internal pseudo-terminal abbreviation.",
+  },
+  {
+    term: "Lappi",
+    pattern: /\bLappi\b/i,
+    use: "commit type helper",
+    note: "Internal codename for the local commit type helper.",
+  },
+  {
+    term: "LAPPI_COLLECT",
+    pattern: /\bLAPPI_COLLECT\b/,
+    use: "an environment variable",
+    note: "Raw environment variable name; describe in plain language instead.",
+  },
+  {
+    term: "SQLite",
+    pattern: /\bSQLite\b/i,
+    use: "local index (or drop the storage engine name)",
+    note: "Implementation detail of local storage.",
   },
 ];
 

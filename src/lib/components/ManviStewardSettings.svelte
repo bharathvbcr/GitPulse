@@ -216,7 +216,7 @@
   <div class="flex items-center justify-between gap-2">
     <div class="flex items-center gap-2 min-w-0">
       <BrandMark mark="manvi" size={16} class="shrink-0" />
-      <h3 class="gp-label">Manvi system steward</h3>
+      <h3 class="gp-label">System Steward (Manvi Policy)</h3>
     </div>
     <button
       type="button"
@@ -225,7 +225,7 @@
       data-testid="manvi-steward-run-now"
       disabled={busy || runningCheck || view.running}
       onclick={() => void runCheckNow()}
-      title="Run one Manvi steward check immediately"
+      title="Run one Manvi Policy steward check immediately"
     >
       <RefreshCw size={12} class={runningCheck || view.running ? "animate-spin" : ""} />
       <span>Run check</span>
@@ -233,7 +233,7 @@
   </div>
 
   <p class="text-textMuted text-micro leading-snug">
-    Uses your configured Manvi model (cloud or local) every few minutes to watch memory pressure,
+    Uses your configured Manvi Policy model (cloud or local) every few minutes to watch memory pressure,
     CPU load, thermal state and free disk space. When agent sessions ignore normal guards, the
     steward messages active sessions. Slowing agents under critical load and reclaiming leftover
     build caches when disk space is critical stay off until you switch them on below, and apply
@@ -245,7 +245,7 @@
       <ShieldCheck size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
       <div class="min-w-0 flex-1 space-y-0.5">
         <div class="font-medium">
-          Manvi active ({view.manvi_mode === "cloud" ? "cloud" : "local"} · {view.manvi_model})
+          Manvi Policy active ({view.manvi_mode === "cloud" ? "cloud" : "local"} · {view.manvi_model})
         </div>
         {#if view.manvi_detail}
           <p class="text-textMuted text-micro break-all">{redactDiagnosticText(view.manvi_detail)}</p>
@@ -266,13 +266,13 @@
       <div class="min-w-0 flex-1 space-y-1">
         <div class="font-medium">
           {view.manvi_state === "unchecked"
-            ? "Manvi model not checked while steward is off"
-            : "Couldn't check Manvi model right now"}
+            ? "Manvi Policy model not checked while steward is off"
+            : "Couldn't check Manvi Policy model right now"}
         </div>
         <p class="text-textMuted text-micro leading-relaxed">
           {view.manvi_detail
             ? redactDiagnosticText(view.manvi_detail)
-            : "Couldn't query Manvi right now; press Run check once host load settles."}
+            : "Couldn't query Manvi Policy right now; press Run check once host load settles."}
         </p>
       </div>
     </div>
@@ -280,11 +280,11 @@
     <div class="gp-notice" data-tone="warn" data-testid="manvi-steward-model-unavailable">
       <ShieldAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
       <div class="min-w-0 flex-1 space-y-1">
-        <div class="font-medium">Manvi unavailable</div>
+        <div class="font-medium">Manvi Policy unavailable</div>
         <p class="text-textMuted text-micro leading-relaxed">
           {view.manvi_detail
             ? redactDiagnosticText(view.manvi_detail)
-            : "Install or update Manvi so the system steward can monitor this computer."}
+            : "Install or update Manvi Policy so the system steward can monitor this computer."}
         </p>
       </div>
     </div>
@@ -292,11 +292,11 @@
     <div class="gp-notice" data-tone="warn" data-testid="manvi-steward-model-missing">
       <ShieldAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
       <div class="min-w-0 flex-1 space-y-1.5">
-        <div class="font-medium">Manvi model not configured yet</div>
+        <div class="font-medium">Manvi Policy model not configured yet</div>
         <p class="text-textMuted text-micro leading-relaxed">
           {view.manvi_detail
             ? redactDiagnosticText(view.manvi_detail)
-            : "Choose a cloud Claude model or a local model server for Manvi so the steward can monitor this computer."}
+            : "Choose a cloud Claude model or a local model server for Manvi Policy so the steward can monitor this computer."}
         </p>
         <button
           type="button"
@@ -306,7 +306,7 @@
           title={manviFocusHint("model")}
           onclick={() => openManviFocus("model")}
         >
-          Choose Manvi model
+          Choose Manvi Policy model
         </button>
       </div>
     </div>

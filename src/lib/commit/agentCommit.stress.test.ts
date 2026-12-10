@@ -44,7 +44,7 @@ describe("agentCommit stress testing & hardening", () => {
     expect(prompt).toContain("Inspect the working directory changes and record an accurate Git commit.");
     expect(prompt).toContain("AGENTS.md / CLAUDE.md");
     expect(prompt).toContain("Repository:");
-    expect(prompt).toContain("[GitPulse context clipped; inspect the repository for the remaining details.]");
+    expect(prompt).toContain("[Waylode context clipped; inspect the repository for the remaining details.]");
 
     // No raw unescaped control characters or unhandled BiDi
     expect(prompt).not.toContain("\x00");
