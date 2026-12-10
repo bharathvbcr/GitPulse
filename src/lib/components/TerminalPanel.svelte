@@ -101,7 +101,7 @@
   import TerminalFilePane from "./TerminalFilePane.svelte";
   import ExplorerRail from "./files/ExplorerRail.svelte";
   import DockHeader from "./DockHeader.svelte";
-  import DockAgentsSection, { type DockAgentRow } from "./DockAgentsSection.svelte";
+  import type { DockAgentRow } from "../terminal/dockAgents";
   import DockConsoleSection, { type ConsoleExecutionEntry } from "./DockConsoleSection.svelte";
   import {
     clampExplorerSidebarWidth,
@@ -551,7 +551,7 @@
    * panes as off-screen exactly as the Console does). Every on-screen check
    * below reads this, so xterm fit and GPU slots follow the section.
    */
-  const mode = $derived<PtyMode>(section === "agents" || section === "console" ? "console" : "shell");
+  const mode = $derived<PtyMode>(section === "console" ? "console" : "shell");
   function setSection(next: DockSection) {
     if (next === "files") {
       showExplorer();
@@ -562,7 +562,7 @@
   }
   /** Bring the panes back on screen. */
   function showShell() {
-    if (section === "agents" || section === "console") setSection("shell");
+    if (section === "console") setSection("shell");
   }
   /** Whether a queued launch or task request will open this panel's first tab itself. */
   function requestWillOpenFirstTab(): boolean {
@@ -811,7 +811,7 @@
       requestSidebarExplorerFocus();
       return;
     }
-    const fromLens = section === "agents" || section === "console";
+    const fromLens = section === "console";
     if (fromLens) setSection("shell");
     if (!fromLens && explorerSidebarOpen) {
       terminalExplorerSidebar.setOpen(false);
@@ -8440,25 +8440,6 @@
         </div>
       </div>
     {/if}
-
-  {#if section === "agents"}
-    <div class="flex-1 min-h-0 min-w-0 overflow-hidden" data-testid="dock-agents-lens">
-      <DockAgentsSection
-        here={agentRowsHere}
-        elsewhere={agentRowsElsewhere}
-        launchers={agentLaunchers}
-        {followAgent}
-        canFollow={Boolean(repoPath)}
-        currentRepoPath={repoPath || null}
-        currentRepoName={checkoutInfo?.label.repository ?? (repoPath ? displayName(repoPath) : null)}
-        onOpenGlobalAgents={() => interfaceStore.setGlobalSurface("agents")}
-        onSelect={selectAgentRow}
-        onGoTo={goToAgentSession}
-        onLaunch={launchAgent}
-        onToggleFollow={() => { if (followAgent) stopFollowing(); else startFollowing(); }}
-      />
-    </div>
-  {/if}
 
   {#if section === "console"}
   <div class="px-3 py-1 min-h-7 shrink-0 flex items-center gap-1.5 text-micro text-textMuted" data-testid="console-caption"><Shield size={11} class="shrink-0" /><span class="min-w-0">One command per run · output capped · git commands policy-checked by Manvi · not a terminal</span></div>

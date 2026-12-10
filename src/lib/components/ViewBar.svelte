@@ -21,17 +21,15 @@
    */
   import { onMount, untrack } from "svelte";
   import { fade } from "svelte/transition";
-  import { Bot, FileDiff, Focus, RefreshCw } from "@lucide/svelte";
+  import { FileDiff, Focus, RefreshCw } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { focusModeStore } from "../stores/focusModeStore";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { isCaseInsensitiveFs } from "../repos/paths";
-  import { headerAgentPlane } from "../agents/headerPlane";
-  import { plural } from "../agents/plane";
   import { setAgentsRepositoryScope } from "../agents/scope";
-  import { ensurePlaneRead, repoAgentPill } from "../agents/repoAttention";
+  import { ensurePlaneRead } from "../agents/repoAttention";
   import { agentPlaneStore, sweepTargets } from "../agents/store";
   import { LAYERS } from "../ui/layers";
   import { backdropFade, backdropFadeOut } from "../ui/transitions";
@@ -45,7 +43,7 @@
 
   let { conflictedCount = 0 }: { conflictedCount?: number } = $props();
 
-  const SURFACE_LABEL = { fleet: "Fleet", agents: "Agents", tasks: "Tasks" } as const;
+  const SURFACE_LABEL = { fleet: "Fleet", agents: "Agents", tasks: "All Tasks" } as const;
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
 
   let bar: HTMLElement | undefined = $state();
@@ -57,15 +55,6 @@
   const surfaceLabel = $derived(surface === "repository" ? "" : SURFACE_LABEL[surface]);
 
   const repoPath = $derived($repoStore.currentPath ?? "");
-  const agents = $derived(
-    repoAgentPill({
-      plane: $headerAgentPlane.plane,
-      probes: $headerAgentPlane.probes,
-      repoPath,
-      paths: pathOpts,
-      scanning: $agentPlaneStore.scanning,
-    }),
-  );
 
   // Row 2 mounting on a repository the Agents read has not covered asks the
   // shared sweep for it (once per repository). Nothing here polls: after this
@@ -79,13 +68,6 @@
     untrack(() => {
       ensurePlaneRead({ store: agentPlaneStore, state, repoPath: path, targets, paths: pathOpts });
     });
-  });
-  const agentsLabel = $derived.by(() => {
-    if (agents.state === "unknown") return `Agents, ${agents.phrase.toLowerCase()}. ${agents.why} Open Agents for this repository`;
-    const live = agents.live > 0 ? `, ${plural(agents.live, "agent running", "agents running")}` : "";
-    return agents.state === "attention"
-      ? `Agents, ${agents.phrase.toLowerCase()}${live}`
-      : `Agents${live}`;
   });
 
   // The repository-only controls (switcher, context slot, glance, pills,
@@ -232,29 +214,6 @@
          the last fetch, the stash. Absent when there is nothing to say. -->
     {#if Glance}<Glance onOpenAgents={openAgents} />{/if}
 
-    {#if agents.state !== "none"}
-      <button
-        type="button"
-        class="gp-chip shrink-0 cursor-pointer"
-        data-tone={agents.tone ?? (agents.state === "unknown" ? "unknown" : "accent")}
-        data-testid="viewbar-agents"
-        data-agents-state={agents.state}
-        aria-label={agentsLabel}
-        title={agentsLabel}
-        onclick={openAgents}
-      >
-        <Bot size={12} aria-hidden="true" />
-        <span class="hidden @min-[1100px]:inline">{agents.state === "attention" || agents.state === "unknown" ? agents.phrase : "Agents"}</span>
-        {#if agents.state === "unknown"}
-          <!-- Narrow rows keep the icon: the "?" stands for the word, and the
-               tooltip carries the cause. -->
-          <span class="@min-[1100px]:hidden" aria-hidden="true">?</span>
-        {:else if agents.live > 0}
-          <span class="font-mono tabular-nums" aria-hidden="true">{agents.live}</span>
-        {/if}
-      </button>
-    {/if}
-
     <button
       type="button"
       class="gp-chip shrink-0 cursor-pointer"
@@ -264,7 +223,7 @@
       aria-pressed={$focusModeStore.active}
       title={$focusModeStore.active
         ? `Exit Agent Focus mode and restore hidden views (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`
-        : `Enter Agent Focus mode: keep Work, Mavi, and Terminal dock front and center (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`}
+        : `Enter Agent Focus mode: keep Work and Terminal dock front and center (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`}
       onclick={() => focusModeStore.toggle()}
     >
       <Focus size={12} aria-hidden="true" />

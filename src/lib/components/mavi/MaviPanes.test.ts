@@ -61,42 +61,19 @@ beforeEach(() => {
   maviStore.sharedContext = {};
 });
 
-describe("MaviView split panes", () => {
-  it("renders one conversation per pane, each with its own thread, and close buttons once split", () => {
+describe("MaviView unified master-detail rendering", () => {
+  it("renders all Mavi threads in the unified left roster and the active conversation in the right detail pane", () => {
     maviStore.panes = [
       { id: "p1", key: "a" },
-      { id: "p2", key: "b" },
     ];
-    maviStore.focusedPaneId = "p2";
-    const html = render(MaviView).body;
-    expect(count(html, 'data-testid="mavi-pane"')).toBe(2);
-    expect(html).toContain("Conversation: Map the parser");
-    expect(html).toContain("Conversation: Speed up the tokenizer");
-    expect(count(html, 'data-testid="mavi-close-pane-btn"')).toBe(2);
-    expect(count(html, 'data-testid="mavi-split-btn"')).toBe(2);
-    expect(count(html, 'data-testid="mavi-share-context-btn"')).toBe(2);
-    // One customize popover for the page, in the rightmost pane.
-    expect(count(html, 'data-testid="mavi-customize-btn"')).toBe(1);
-    expect(count(html, 'data-pane-focused="true"')).toBe(1);
-  });
-
-  it("has no close button with a single pane, and no split once the page is full", () => {
-    maviStore.panes = [{ id: "p1", key: "a" }];
     maviStore.focusedPaneId = "p1";
-    let html = render(MaviView).body;
+    const html = render(MaviView).body;
+    expect(html).toContain('data-testid="agents-master-detail"');
+    expect(html).toContain("Map the parser");
+    expect(html).toContain("Speed up the tokenizer");
     expect(count(html, 'data-testid="mavi-pane"')).toBe(1);
+    expect(count(html, 'data-testid="mavi-customize-btn"')).toBe(1);
     expect(html).not.toContain('data-testid="mavi-close-pane-btn"');
-
-    maviStore.panes = [
-      { id: "p1", key: "a" },
-      { id: "p2", key: "b" },
-      { id: "p3", key: null },
-      { id: "p4", key: null },
-    ];
-    html = render(MaviView).body;
-    expect(count(html, 'data-testid="mavi-pane"')).toBe(4);
-    expect(count(html, 'data-testid="mavi-split-btn"')).toBe(4);
-    expect(html.match(/data-testid="mavi-split-btn"[^>]*disabled/g) ?? html.match(/disabled[^>]*data-testid="mavi-split-btn"/g)).toHaveLength(4);
   });
 
   it("lists the context waiting for a thread's next message", () => {

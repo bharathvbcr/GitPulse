@@ -184,20 +184,20 @@ describe("tray and Go fallbacks", () => {
 describe("reconcileDisabled", () => {
   it("drops unknown, pinned, duplicate and non-string entries", () => {
     expect(
-      reconcileDisabled(["view:mavi", "view:mavi", "view:work", "view:nope", 3, "bg:ci-watch"]),
-    ).toEqual(["view:mavi", "bg:ci-watch"]);
-    expect(reconcileDisabled("view:mavi")).toEqual([]);
+      reconcileDisabled(["view:insights", "view:insights", "view:work", "view:nope", 3, "bg:ci-watch"]),
+    ).toEqual(["view:insights", "bg:ci-watch"]);
+    expect(reconcileDisabled("view:insights")).toEqual([]);
   });
 });
 
-describe("hand-added palette doors follow their view", () => {
+describe("hand-added palette doors follow their view or surface", () => {
   it.each([
     ["history:head-moves", "view:history"],
     ["history:suspects", "view:history"],
     ["code:search", "view:code"],
     ["code:blame", "view:code"],
-    ["mavi:new", "view:mavi"],
-    ["mavi:ask-file", "view:mavi"],
+    ["mavi:new", "surface:agents"],
+    ["mavi:ask-file", "surface:agents"],
   ])("%s is off with %s", (itemId, feature) => {
     live.disabled = [feature];
     const items = buildCommands(repoState("work"), () => {});

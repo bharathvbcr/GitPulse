@@ -37,16 +37,17 @@ describe("DockHeader section switcher", () => {
     expect(body).toContain('role="group"');
     expect(body).toContain('aria-label="Dock section"');
     expect(body).not.toContain('role="tablist"');
-    for (const id of ["shell", "agents", "files", "console"]) {
+    for (const id of ["shell", "files", "console"]) {
       expect(body).toContain(`data-testid="dock-section-${id}"`);
     }
+    expect(body).not.toContain('data-testid="dock-section-agents"');
   });
 
   it("marks only the current lens pressed, and the Explorer toggle only while its tree shows", () => {
-    for (const current of ["shell", "agents", "console"] as const) {
+    for (const current of ["shell", "console"] as const) {
       for (const explorerOpen of [false, true]) {
         const body = html({ section: current, explorerOpen });
-        for (const id of ["shell", "agents", "console"]) {
+        for (const id of ["shell", "console"]) {
           const tag = tagOf(body, `data-testid="dock-section-${id}"`);
           expect(tag).toContain(`aria-pressed="${id === current}"`);
           expect(tag).toContain(`data-active="${id === current}"`);
@@ -63,27 +64,25 @@ describe("DockHeader section switcher", () => {
     expect(tagOf(html(), 'data-testid="dock-section-files"')).not.toContain("disabled");
   });
 
-  it("draws Shell, Agents and Console as one track and the Explorer toggle on its own after it", () => {
+  it("draws Shell and Console as one track and the Explorer toggle on its own after it", () => {
     const body = html();
     const group = body.slice(body.indexOf('aria-label="Dock section"'));
     const firstTrackEnd = group.indexOf("</div>");
     const lenses = group.slice(0, firstTrackEnd);
-    for (const id of ["shell", "agents", "console"]) expect(lenses).toContain(`data-testid="dock-section-${id}"`);
+    for (const id of ["shell", "console"]) expect(lenses).toContain(`data-testid="dock-section-${id}"`);
     expect(lenses).not.toContain('data-testid="dock-section-files"');
     expect(group.indexOf('data-testid="dock-section-files"')).toBeGreaterThan(firstTrackEnd);
   });
 
   it("names the section's chord for the host in its tooltip", () => {
-    expect(tagOf(html({ os: "macos" }), 'data-testid="dock-section-agents"')).toContain("⌥⇧⌘2");
-    expect(tagOf(html({ os: "linux" }), 'data-testid="dock-section-files"')).toContain("Ctrl+Alt+Shift+3");
+    expect(tagOf(html({ os: "macos" }), 'data-testid="dock-section-console"')).toContain("⌥⇧⌘3");
+    expect(tagOf(html({ os: "linux" }), 'data-testid="dock-section-files"')).toContain("Ctrl+Alt+Shift+2");
   });
 
   it("names each section button by its label text and gives its chord as aria-keyshortcuts", () => {
     const mac = html({ os: "macos" });
     const other = html({ os: "linux" });
-    [["shell", "Shell"], ["agents", "Agents"], ["files", "Explorer"], ["console", "Console"]].forEach(([id, label], i) => {
-      // Named by its (visually collapsible) label text, never an aria-label,
-      // which would drop the Agents button's screen-reader attention count.
+    [["shell", "Shell"], ["files", "Explorer"], ["console", "Console"]].forEach(([id, label], i) => {
       expect(tagOf(mac, `data-testid="dock-section-${id}"`)).not.toContain("aria-label=");
       expect(mac).toContain(`<span class="@max-[34rem]:sr-only">${label}</span>`);
       expect(tagOf(mac, `data-testid="dock-section-${id}"`)).toContain(`aria-keyshortcuts="Alt+Shift+Meta+${i + 1}"`);
@@ -103,27 +102,9 @@ describe("DockHeader section switcher", () => {
     expect(source).toContain("onclick={() => onSection(entry.id)}");
   });
 
-  it("shows the attention dot and a spoken count only when an agent needs the reader", () => {
-    expect(html()).not.toContain("dock-agents-attention");
-    const one = html({ agentAttention: 1 });
-    expect(one).toContain("dock-agents-attention");
-    expect(one).toContain("1 agent needs you");
-    expect(html({ agentAttention: 3 })).toContain("3 agents need you");
-  });
-
-  it("shows a running spinner on Agents when agents are running and none need attention", () => {
-    expect(html({ agentsRunning: 0 })).not.toContain("dock-agents-running");
-    const running = html({ agentsRunning: 2, agentAttention: 0 });
-    expect(running).toContain("dock-agents-running");
-    expect(running).toContain('data-testid="dock-agents-running-count">2<');
-    expect(running).toContain("2 agents running");
-    expect(tagOf(running, 'data-testid="dock-section-agents"')).toContain("2 running");
-    // Attention dot takes precedence over the running indicator.
-    const both = html({ agentsRunning: 2, agentAttention: 1 });
-    expect(both).toContain("dock-agents-attention");
-    expect(both).not.toContain("dock-agents-running");
-    expect(both).toContain("1 agent needs you, 2 running");
-    expect(tagOf(both, 'data-testid="dock-section-agents"')).toContain("1 needs you, 2 running");
+  it("does not duplicate an Agents attention or running badge in the terminal dock", () => {
+    expect(html({ agentAttention: 3, agentsRunning: 2 })).not.toContain("dock-agents-attention");
+    expect(html({ agentAttention: 0, agentsRunning: 2 })).not.toContain("dock-agents-running");
   });
 });
 
@@ -172,20 +153,16 @@ describe("DockHeader context and status", () => {
     // Shell and Files both keep the active session on screen: the chip would repeat it.
     expect(html({ section: "shell", activeSession: session })).not.toContain("terminal-active-session-summary");
     expect(html({ section: "files", activeSession: session })).not.toContain("terminal-active-session-summary");
-    expect(html({ section: "agents", activeSession: null })).not.toContain("terminal-active-session-summary");
-    for (const section of ["agents", "console"]) {
-      const body = html({ section, activeSession: session });
-      expect(body).toContain('data-testid="terminal-active-session-summary"');
-      expect(body).toContain("→ Shell");
-    }
+    expect(html({ section: "console", activeSession: null })).not.toContain("terminal-active-session-summary");
+    const body = html({ section: "console", activeSession: session });
+    expect(body).toContain('data-testid="terminal-active-session-summary"');
+    expect(body).toContain("→ Shell");
   });
 });
 
-describe("DockHeader return chip in Agents", () => {
-  it("is dropped in Agents when the active session is already a listed row, but kept in Console", () => {
+describe("DockHeader return chip in Console", () => {
+  it("shows the return chip in Console with accent styling", () => {
     const session = { launcher: "claude" as const, launcherLabel: "Claude", primary: "Fix tests", fullTitle: "Fix tests" };
-    expect(html({ section: "agents", activeSession: session, activeSessionListed: true })).not.toContain("terminal-active-session-summary");
-    expect(html({ section: "agents", activeSession: session, activeSessionListed: false })).toContain("terminal-active-session-summary");
     const consoleBody = html({ section: "console", activeSession: session, activeSessionListed: true });
     const chip = tagOf(consoleBody, 'data-testid="terminal-active-session-summary"');
     expect(chip).toContain("gp-chip");

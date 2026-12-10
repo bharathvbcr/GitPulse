@@ -32,7 +32,7 @@ import { REGISTERED_VIEWS, sectionsFor, type ViewSection } from "./viewRegistry"
 // Mavi takes the next digit rather than the slot its header position would
 // suggest, so the chords people already know for Code, History and Insights
 // keep their digits.
-export const VIEW_DIGIT_ORDER: readonly ViewTab[] = ["code", "history", "insights", "mavi"];
+export const VIEW_DIGIT_ORDER: readonly ViewTab[] = ["code", "history", "insights"];
 
 export type ChordModifier = "ctrl" | "alt" | "shift" | "meta";
 

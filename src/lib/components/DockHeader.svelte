@@ -148,7 +148,7 @@
   }: Props = $props();
 
   const FOCUS_RING = "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
-  const SECTION_ICONS = { shell: SquareTerminal, agents: Bot, files: FolderTree, console: ListChecks } as const;
+  const SECTION_ICONS = { shell: SquareTerminal, files: FolderTree, console: ListChecks } as const;
 
   /** Lenses are pressed while showing; the Explorer toggle while its tree is on screen. */
   function pressed(id: DockSection): boolean {
@@ -157,17 +157,6 @@
 
   function sectionTitle(entry: (typeof DOCK_SECTIONS)[number]): string {
     const chord = dockSectionChordLabel(entry.id, os);
-    if (entry.id === "agents") {
-      if (agentAttention > 0 && agentsRunning > 0) {
-        return `${entry.hint} — ${agentAttention} ${agentAttention === 1 ? "needs" : "need"} you, ${agentsRunning} running (${chord})`;
-      }
-      if (agentAttention > 0) {
-        return `${entry.hint} — ${agentAttention} ${agentAttention === 1 ? "needs" : "need"} you (${chord})`;
-      }
-      if (agentsRunning > 0) {
-        return `${entry.hint} — ${agentsRunning} running (${chord})`;
-      }
-    }
     return `${entry.hint} (${chord})`;
   }
 
@@ -185,9 +174,7 @@
   });
 
   const hasClearItem = $derived(section === "shell" || (section === "console" && canClearOutput));
-  const showReturnChip = $derived(
-    Boolean(activeSession) && (section === "console" || (section === "agents" && !activeSessionListed)),
-  );
+  const showReturnChip = $derived(Boolean(activeSession) && section === "console");
 
   const menuPopover = $derived({
     anchor: { kind: "element" as const, element: overflowEl, gap: 6, align: "end" as const },

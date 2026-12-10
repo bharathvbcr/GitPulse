@@ -1124,9 +1124,8 @@
           case "view.work":
           case "view.code":
           case "view.history":
-          case "view.insights":
-          case "view.mavi": {
-            const tab = matched.id.slice("view.".length) as "work" | "code" | "history" | "insights" | "mavi";
+          case "view.insights": {
+            const tab = matched.id.slice("view.".length) as "work" | "code" | "history" | "insights";
             if ($repoStore.currentPath && !viewDisabled(tab, disabledFeatures)) {
               e.preventDefault();
               interfaceStore.setGlobalSurface("repository");
@@ -1134,6 +1133,11 @@
               return;
             }
             break;
+          }
+          case "view.mavi": {
+            e.preventDefault();
+            interfaceStore.setAgentsOpen(true);
+            return;
           }
           case "search.find":
             if (
@@ -1960,8 +1964,6 @@
                   loadGitHub={loadGitHubPanel}
                   loadStack={loadCodeStackViewer}
                 />
-              {:else if $repoStore.activeTab === "mavi"}
-                <LazyView load={loadMaviView} name="Mavi" />
               {:else if $repoStore.activeTab === "code"}
                 <LazyView
                   load={loadCodeView}

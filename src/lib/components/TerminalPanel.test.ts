@@ -181,23 +181,22 @@ describe("TerminalPanel session ownership", () => {
 });
 
 describe("TerminalPanel dock sections", () => {
-  it("derives the pane mode from the section, so Agents and Console both take the panes off screen", () => {
+  it("derives the pane mode from the section, so Console takes the panes off screen", () => {
     expect(source).toContain("let section = $state<DockSection>(untrack(() => {");
     // A dock saved in the old Files section opens in Shell with the Explorer showing.
     const init = source.slice(source.indexOf("let section = $state<DockSection>"), source.indexOf("const mode = $derived<PtyMode>"));
     expect(init).toContain('if (saved !== "files") return saved;');
     expect(init).toContain("terminalExplorerSidebar.setOpen(true);");
     expect(init).toContain('dockSection.set("shell");');
-    expect(source).toContain('const mode = $derived<PtyMode>(section === "agents" || section === "console" ? "console" : "shell");');
+    expect(source).toContain('const mode = $derived<PtyMode>(section === "console" ? "console" : "shell");');
     expect(source).not.toMatch(/\bmode = "(shell|console)"/);
     expect(source).toContain("dockSection.set(next);");
   });
 
-  it("hides the strip and the pane canvas in the lenses instead of unmounting them", () => {
+  it("hides the strip and the pane canvas in the Console lens instead of unmounting them, and omits the duplicate agents roster", () => {
     expect(source).toContain('class:hidden={mode !== "shell"}');
     expect(source).not.toMatch(/\{#if (section|mode) === "shell"\}\s*<div class="terminal-strip-row/);
-    expect(source).toContain("<DockAgentsSection");
-    expect(source).toContain('{#if section === "agents"}');
+    expect(source).not.toContain("<DockAgentsSection");
   });
 
   it("keeps the explorer's open-target row to the shared control, without a second Explorer title", () => {
@@ -309,8 +308,8 @@ describe("TerminalPanel dock sections", () => {
     expect(set).toContain('if (next === "files") {');
     expect(set).toContain("showExplorer();");
     const show = source.slice(source.indexOf("function showExplorer()"), source.indexOf("let selectedExplorerFile"));
-    // From a lens it brings Shell forward; in Shell it shows or hides the tree.
-    expect(show).toContain('const fromLens = section === "agents" || section === "console";');
+    // From Console it brings Shell forward; in Shell it shows or hides the tree.
+    expect(show).toContain('const fromLens = section === "console";');
     expect(show).toContain('if (fromLens) setSection("shell");');
     expect(show).toContain("terminalExplorerSidebar.setOpen(false);");
     expect(show).toContain("terminalExplorerSidebar.setOpen(true);");
@@ -355,7 +354,7 @@ describe("TerminalPanel rendering", () => {
     const { body } = render(TerminalPanel);
     expect(body).toContain('aria-label="Dock"');
     expect(body).toContain("Shell");
-    expect(body).toContain("Agents");
+    expect(body).not.toContain('data-testid="dock-section-agents"');
     expect(body).toContain("Explorer");
     expect(body).toContain("Console");
   });

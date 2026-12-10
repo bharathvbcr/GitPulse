@@ -10,10 +10,10 @@ function answer(over: Partial<FeaturesView> = {}): FeaturesView {
 describe("featureStore", () => {
   it("renders from the sanitized last-known copy before Rust answers", () => {
     const storage = memoryStorage({
-      [FEATURES_CACHE_KEY]: JSON.stringify(["view:mavi", "view:work", "view:nope"]),
+      [FEATURES_CACHE_KEY]: JSON.stringify(["view:insights", "view:work", "view:nope"]),
     });
     const store = createFeatureStore({ invoke: vi.fn(), storage });
-    expect(get(store).disabled).toEqual(["view:mavi"]);
+    expect(get(store).disabled).toEqual(["view:insights"]);
     expect(get(store).loaded).toBe(false);
   });
 
@@ -34,41 +34,41 @@ describe("featureStore", () => {
   });
 
   it("keeps the last-known state and says so when Rust fails", async () => {
-    const storage = memoryStorage({ [FEATURES_CACHE_KEY]: JSON.stringify(["view:mavi"]) });
+    const storage = memoryStorage({ [FEATURES_CACHE_KEY]: JSON.stringify(["view:insights"]) });
     const store = createFeatureStore({
       invoke: vi.fn().mockRejectedValue(new Error("boom")) as never,
       storage,
     });
     await store.load();
-    expect(get(store)).toMatchObject({ disabled: ["view:mavi"], error: "boom", loaded: false });
-    expect(storage.getItem(FEATURES_CACHE_KEY)).toBe(JSON.stringify(["view:mavi"]));
+    expect(get(store)).toMatchObject({ disabled: ["view:insights"], error: "boom", loaded: false });
+    expect(storage.getItem(FEATURES_CACHE_KEY)).toBe(JSON.stringify(["view:insights"]));
   });
 
   it("saves through cmd_features_save, preserving ids this build does not know", async () => {
     const invoke = vi
       .fn()
       .mockResolvedValueOnce(answer({ disabled: ["view:future"] }))
-      .mockResolvedValueOnce(answer({ disabled: ["view:mavi", "view:future"] }));
+      .mockResolvedValueOnce(answer({ disabled: ["view:insights", "view:future"] }));
     const store = createFeatureStore({ invoke: invoke as never, storage: memoryStorage() });
     await store.load();
-    expect(await store.save(["view:mavi", "view:work"])).toBe(true);
+    expect(await store.save(["view:insights", "view:work"])).toBe(true);
     expect(invoke).toHaveBeenLastCalledWith("cmd_features_save", {
-      disabled: ["view:mavi", "view:future"],
+      disabled: ["view:insights", "view:future"],
     });
-    expect(get(store).disabled).toEqual(["view:mavi"]);
+    expect(get(store).disabled).toEqual(["view:insights"]);
   });
 
   it("refuses to save while the block is unreadable, without calling Rust", async () => {
     const invoke = vi.fn().mockResolvedValueOnce(answer({ unreadable: true, error: "not an object" }));
     const store = createFeatureStore({ invoke: invoke as never, storage: memoryStorage() });
     await store.load();
-    expect(await store.save(["view:mavi"])).toBe(false);
+    expect(await store.save(["view:insights"])).toBe(false);
     expect(invoke).toHaveBeenCalledTimes(1);
     expect(get(store)).toMatchObject({ unreadable: true, error: "not an object" });
   });
 
   it("refuses to save before Rust has answered, without calling Rust", async () => {
-    const storage = memoryStorage({ [FEATURES_CACHE_KEY]: JSON.stringify(["view:mavi"]) });
+    const storage = memoryStorage({ [FEATURES_CACHE_KEY]: JSON.stringify(["view:insights"]) });
     const invoke = vi.fn().mockRejectedValueOnce(new Error("boom"));
     const store = createFeatureStore({ invoke: invoke as never, storage });
     await store.load();
@@ -76,7 +76,7 @@ describe("featureStore", () => {
     // Only the failed load reached Rust: the cached copy never overwrites its list.
     expect(invoke).toHaveBeenCalledTimes(1);
     expect(invoke).not.toHaveBeenCalledWith("cmd_features_save", expect.anything());
-    expect(get(store)).toMatchObject({ disabled: ["view:mavi"], loaded: false });
+    expect(get(store)).toMatchObject({ disabled: ["view:insights"], loaded: false });
     expect(get(store).error).toMatch(/not been read yet/);
   });
 
@@ -86,19 +86,19 @@ describe("featureStore", () => {
       .fn()
       .mockResolvedValueOnce(answer({ disabled: [] }))
       .mockImplementationOnce(() => new Promise<FeaturesView>((resolve) => (finishLoad = resolve)))
-      .mockResolvedValueOnce(answer({ disabled: ["view:mavi"] }));
+      .mockResolvedValueOnce(answer({ disabled: ["view:insights"] }));
     const store = createFeatureStore({ invoke: invoke as never, storage: memoryStorage() });
     await store.load();
     const reload = store.load();
-    const saved = store.save(["view:mavi"]);
+    const saved = store.save(["view:insights"]);
     await Promise.resolve();
     // The save waits for the load issued before it.
     expect(invoke).toHaveBeenCalledTimes(2);
     finishLoad(answer({ disabled: [] }));
     await reload;
     expect(await saved).toBe(true);
-    expect(invoke).toHaveBeenLastCalledWith("cmd_features_save", { disabled: ["view:mavi"] });
-    expect(get(store).disabled).toEqual(["view:mavi"]);
+    expect(invoke).toHaveBeenLastCalledWith("cmd_features_save", { disabled: ["view:insights"] });
+    expect(get(store).disabled).toEqual(["view:insights"]);
   });
 
   it("keeps both of two quick toggles made before the first answer", async () => {
@@ -110,14 +110,14 @@ describe("featureStore", () => {
       .mockImplementationOnce(async (_cmd: string, args: { disabled: string[] }) => answer({ disabled: args.disabled }));
     const store = createFeatureStore({ invoke: invoke as never, storage: memoryStorage() });
     await store.load();
-    const first = store.setFeature("view:mavi", false);
+    const first = store.setFeature("view:insights", false);
     const second = store.setFeature("bg:ci-watch", false);
     await Promise.resolve();
-    finishFirst(answer({ disabled: ["view:mavi"] }));
+    finishFirst(answer({ disabled: ["view:insights"] }));
     expect(await first).toBe(true);
     expect(await second).toBe(true);
-    expect(invoke).toHaveBeenLastCalledWith("cmd_features_save", { disabled: ["view:mavi", "bg:ci-watch"] });
-    expect(get(store).disabled).toEqual(["view:mavi", "bg:ci-watch"]);
+    expect(invoke).toHaveBeenLastCalledWith("cmd_features_save", { disabled: ["view:insights", "bg:ci-watch"] });
+    expect(get(store).disabled).toEqual(["view:insights", "bg:ci-watch"]);
   });
 
   it("surfaces a refused save and keeps the old set", async () => {

@@ -40,20 +40,17 @@ describe("view sections", () => {
     expect(activeSectionFor("history", {})).toBe("graph");
   });
 
-  it("reports no section for a view that renders one pane", () => {
+  it("reports no section for any view that renders one pane", () => {
     // Not "the first of none": callers branch on null to decide whether to
-    // draw a segmented control at all.
-    //
-    // Mavi is the single-pane view: its rail, conversation and changes are
-    // one subject, so it offers no lenses. Named here so the loop cannot pass
-    // vacuously if it ever gains sections or is removed.
+    // draw a segmented control at all. With Mavi unified into the global
+    // Agents workspace, every remaining repository view has sections.
     const singlePane = REGISTERED_VIEWS.filter((view) => (view.sections ?? []).length === 0);
     for (const view of singlePane) {
       expect(defaultSectionFor(view.id)).toBeNull();
       expect(sectionsFor(view.id)).toEqual([]);
       expect(activeSectionFor(view.id, { [view.id]: "anything" })).toBeNull();
     }
-    expect(singlePane.map((view) => view.id)).toEqual(["mavi"]);
+    expect(singlePane.map((view) => view.id)).toEqual([]);
   });
 
   it("falls back to the default for a section this build no longer offers", () => {

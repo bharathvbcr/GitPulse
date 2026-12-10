@@ -282,9 +282,8 @@ describe("MaviTimeline attachments", () => {
 });
 
 describe("MaviPane drop-zone and attachment wiring", () => {
-  it("renders one pane per layout entry, each owning its conversation's wiring", () => {
-    expect(viewSource).toContain("{#each maviStore.panes as pane, index (pane.id)}");
-    expect(viewSource).toContain("threadKey={pane.key}");
+  it("delegates MaviView to the unified AgentsView master-detail workspace, keeping drop-zone wiring in MaviPane", () => {
+    expect(viewSource).toContain("<AgentsView");
     expect(viewSource).not.toContain("terminalDropZones.register({");
   });
 

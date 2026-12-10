@@ -36,19 +36,10 @@ describe("ViewBar", () => {
     expect(refresh).toBeGreaterThan(terminal);
   });
 
-  it("puts the Agents pill nearest the content, before the Terminal pill", () => {
-    // Nothing has swept the plane in a test, so the repository reads as
-    // unknown: the pill shows "?" and says it was not read, never zero.
+  it("does not render a competing trailing Agents chip in Row 2", () => {
     const body = bar();
-    const agents = body.indexOf('data-testid="viewbar-agents"');
-    expect(agents).toBeGreaterThan(-1);
-    expect(agents).toBeLessThan(body.indexOf('data-testid="terminal-pill"'));
-    const tag = /<button\b[^>]*data-testid="viewbar-agents"[^>]*>/.exec(body)?.[0] ?? "";
-    expect(tag).toContain('data-agents-state="unknown"');
-    // The tooltip names the cause, not just the state.
-    expect(tag).toContain("not read");
-    expect(tag).toContain("has not covered this repository");
-    expect(tag).toContain('data-tone="unknown"');
+    expect(body).not.toContain('data-testid="viewbar-agents"');
+    expect(body).toContain('data-testid="terminal-pill"');
   });
 
   it("opens the Agents surface narrowed to this repository", () => {
@@ -76,7 +67,7 @@ describe("ViewBar", () => {
   // was inert and invisible. Now only the repository-only groups are; the
   // search field stays live as the repository palette.
   it("under a global surface stays mounted, its repository-only controls inert and hidden, the surface named, the search field live", () => {
-    for (const [surface, label] of [["fleet", "Fleet"], ["agents", "Agents"], ["tasks", "Tasks"]] as const) {
+    for (const [surface, label] of [["fleet", "Fleet"], ["agents", "Agents"], ["tasks", "All Tasks"]] as const) {
       interfaceStore.setGlobalSurface(surface);
       const body = bar();
       // Mounted at the same height: the nav and its controls are still there.
@@ -144,7 +135,7 @@ describe("ViewBar", () => {
     expect(scroll).toBeGreaterThan(-1);
   });
 
-  it("loads the glance as its own chunk on mount, after the drag spacer and before the Agents pill", () => {
+  it("loads the glance as its own chunk on mount, after the drag spacer and before the Terminal pill", () => {
     // A static import would put it in the entry chunk, which has no room for
     // it (vite.config.ts MAX_PRODUCTION_CHUNK_BYTES).
     expect(source).not.toMatch(/^\s*import\s+ViewBarGlance\b/m);
@@ -152,7 +143,7 @@ describe("ViewBar", () => {
     expect(source).toContain('diagnostics.error("viewbar:glance", error)');
     const glanceAt = source.indexOf("<Glance onOpenAgents={openAgents} />");
     expect(glanceAt).toBeGreaterThan(source.indexOf('class="h-full min-w-12 flex-1"'));
-    expect(glanceAt).toBeLessThan(source.indexOf('data-testid="viewbar-agents"'));
+    expect(glanceAt).toBeLessThan(source.indexOf("<TerminalPill"));
   });
 
   it("has no accessibility compiler warnings", () => {
