@@ -68,4 +68,26 @@ describe("onboarding integration and native permission purposes", () => {
       /function replayWalkthrough\(\) \{\s*onClose\?\.\(\);\s*productTour\.open\(\);\s*\}/,
     );
   });
+
+  it("gates CoachMark and showFirstRunCard behind ProductTour/SetupWizard and relocates CoachMark to top-center", () => {
+    const app = read("src/App.svelte");
+    const gate = read("src/lib/components/onboarding/ProductTourGate.svelte");
+
+    expect(gate).toContain("open = $bindable(false)");
+    expect(gate).toContain("open = $tour.open;");
+
+    expect(app).toContain("let productTourOpen = $state(false);");
+    expect(app).toContain("const onboardingModalOpen = $derived(productTourOpen || $setupWizard.open);");
+    expect(app).toContain("bind:open={productTourOpen}");
+
+    const gateIdx = app.indexOf("{#if !onboardingModalOpen}");
+    const coachIdx = app.indexOf("<CoachMark", gateIdx);
+    const firstRunIdx = app.indexOf("{#if $showFirstRunCard}", gateIdx);
+    expect(gateIdx).toBeGreaterThan(-1);
+    expect(coachIdx).toBeGreaterThan(gateIdx);
+    expect(firstRunIdx).toBeGreaterThan(coachIdx);
+
+    expect(app).toContain('class="top-14 left-1/2 -translate-x-1/2"');
+    expect(app).not.toContain('class="bottom-10 right-6"');
+  });
 });

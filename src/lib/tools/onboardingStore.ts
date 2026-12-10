@@ -32,6 +32,10 @@ import type { SuiteReport } from "../codeintel/types";
 import type { DevcouncilPreset } from "./devcouncilInstall";
 import { formatError } from "../ui/formatError";
 import { describeError } from "../ui/copy/describeFailure";
+import { interfaceStore } from "../stores/interfaceStore";
+
+/** Coach mark ID for the initial Command Palette hint; sequenced before the first-run setup card. */
+export const COMMAND_PALETTE_COACH_MARK_ID = "coach-palette";
 
 export type WizardStep = "explain" | "source" | "preflight" | "install" | "verify" | "connect" | "done";
 
@@ -107,11 +111,16 @@ export const onboardingStore = {
   verify,
   verifying,
   actionError,
-  /** True when either tool is missing and onboarding was not dismissed. */
-  showFirstRunCard: derived([status, config], ([$status, $config]) => {
+  /**
+   * True when either tool is missing, onboarding was not dismissed, and the
+   * initial Command Palette coach mark has been dismissed so both floating
+   * cards never appear simultaneously.
+   */
+  showFirstRunCard: derived([status, config, interfaceStore], ([$status, $config, $interface]) => {
     if (!$status || !$config) return false;
     if ($config.config.onboarding.dismissed) return false;
     if ($config.config.onboarding.completed_at) return false;
+    if (!$interface.seenCoachMarks?.[COMMAND_PALETTE_COACH_MARK_ID]) return false;
     return !$status.devmap.installed || !$status.manvi.installed;
   }),
 };

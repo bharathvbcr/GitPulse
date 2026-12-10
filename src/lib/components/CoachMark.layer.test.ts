@@ -41,4 +41,19 @@ describe("coach mark layer", () => {
     expect(tag).toContain(`z-index: ${LAYERS.TOUR}`);
     expect(tag).not.toMatch(/\bz-\d+\b/);
   });
+
+  it("renders a static icon badge without animate-pulse", () => {
+    resetHostPlatformForTests({ os: "macos", dock_hiding: true, browser_sessions: true, native_material: false, liquid_glass: false, high_refresh: false });
+    const body = render(CoachMark, {
+      props: {
+        id: "coach-test-static",
+        title: "Command Palette",
+        description: "Press ⌘K anytime to search files.",
+        shortcut: "⌘K",
+        class: "top-14 left-1/2 -translate-x-1/2",
+      },
+    }).body;
+    expect(body).not.toContain("animate-pulse");
+    expect(body).toContain("top-14 left-1/2 -translate-x-1/2");
+  });
 });

@@ -95,6 +95,7 @@
   const reportMods = (message: string) => toastStore.error(message);
   import DropOverlay from "./lib/components/DropOverlay.svelte";
   import {
+    COMMAND_PALETTE_COACH_MARK_ID,
     dismissFirstRun,
     onboardingStore,
     openSetupWizard,
@@ -104,6 +105,8 @@
 
   const showFirstRunCard = onboardingStore.showFirstRunCard;
   const setupWizard = onboardingStore.wizard;
+  let productTourOpen = $state(false);
+  const onboardingModalOpen = $derived(productTourOpen || $setupWizard.open);
   import WorkspaceView from "./lib/components/WorkspaceView.svelte";
   import LazyView from "./lib/components/LazyView.svelte";
   import LazyMount from "./lib/components/LazyMount.svelte";
@@ -2012,49 +2015,51 @@
       </svelte:boundary>
       {/if}
 
-    <!-- First-run coach mark onboarding tip -->
-    <CoachMark
-      id="coach-palette"
-      title="Command palette"
-      description="Press ⌘K anytime to search files, switch branches, run git commands, or jump to commits."
-      shortcut="⌘K"
-      class="bottom-10 right-6"
-    />
+    {#if !onboardingModalOpen}
+      <!-- First-run coach mark onboarding tip -->
+      <CoachMark
+        id={COMMAND_PALETTE_COACH_MARK_ID}
+        title="Command palette"
+        description="Press ⌘K anytime to search files, switch branches, run git commands, or jump to commits."
+        shortcut="⌘K"
+        class="top-14 left-1/2 -translate-x-1/2"
+      />
 
-    {#if $showFirstRunCard}
-      <div
-        style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
-        role="status"
-      >
-        <div class="text-xs font-semibold text-textPrimary mb-1">DevCouncil &amp; Manvi setup</div>
-        <p class="text-meta text-textMuted leading-relaxed mb-2">
-          Install DevCouncil (DevMap + Analysis suite) and Manvi in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
-        </p>
-        <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
-        <div class="flex items-center gap-2 mt-2">
-          <button
-            type="button"
-            class="gp-btn text-meta px-2 py-0.5"
-            onclick={() => openSetupWizard("devmap", "explain")}
-          >
-            Install DevCouncil &amp; Manvi
-          </button>
-          <button
-            type="button"
-            class="gp-btn text-meta px-2 py-0.5"
-            onclick={() => openSetupWizard("devmap", "connect")}
-          >
-            Connect agent
-          </button>
-          <button
-            type="button"
-            class="text-meta text-textMuted hover:text-textPrimary"
-            onclick={() => void dismissFirstRun()}
-          >
-            Dismiss
-          </button>
+      {#if $showFirstRunCard}
+        <div
+          style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
+          role="status"
+        >
+          <div class="text-xs font-semibold text-textPrimary mb-1">DevCouncil &amp; Manvi setup</div>
+          <p class="text-meta text-textMuted leading-relaxed mb-2">
+            Install DevCouncil (DevMap + Analysis suite) and Manvi in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
+          </p>
+          <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
+          <div class="flex items-center gap-2 mt-2">
+            <button
+              type="button"
+              class="gp-btn text-meta px-2 py-0.5"
+              onclick={() => openSetupWizard("devmap", "explain")}
+            >
+              Install DevCouncil &amp; Manvi
+            </button>
+            <button
+              type="button"
+              class="gp-btn text-meta px-2 py-0.5"
+              onclick={() => openSetupWizard("devmap", "connect")}
+            >
+              Connect agent
+            </button>
+            <button
+              type="button"
+              class="text-meta text-textMuted hover:text-textPrimary"
+              onclick={() => void dismissFirstRun()}
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
-      </div>
+      {/if}
     {/if}
   {/if}
   </div>
@@ -2077,7 +2082,8 @@
     tasksOpen={$interfaceStore.globalSurface === "tasks"} settingsOpen={isSettingsModalOpen}
     {fleetOpen}
     agentsOpen={$interfaceStore.globalSurface === "agents"}
-    terminalOpen={terminalDockOpen} />
+    terminalOpen={terminalDockOpen}
+    bind:open={productTourOpen} />
   {#if setupWizardMounted}
     <LazyMount load={loadSetupWizard} name="The setup wizard" />
   {/if}
