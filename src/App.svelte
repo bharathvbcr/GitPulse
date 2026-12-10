@@ -64,6 +64,7 @@
   import { isImeComposition } from "./lib/keyboard/imeGuard";
   import { sectionForChord } from "./lib/views/viewShortcuts";
   import { featureStore } from "./lib/features/featureStore";
+  import { initOfflineModeSync, isOfflineMode } from "./lib/net/offlineMode";
   import { elementHidden, featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
   import Tooltip from "./lib/components/Tooltip.svelte";
@@ -1497,10 +1498,14 @@
     // The scan belongs to Insights → Health, so it also needs that section on
     // (Settings → Features). It waits for Rust's answer so a stale last-known
     // copy cannot start a request the user turned off.
+    // Sync global offline mode preference with Rust (honoring WAYLODE_OFFLINE=1).
+    track(initOfflineModeSync());
+
     void featureStore.load();
     const githubScanWanted = () => {
       const features = get(featureStore);
       return (
+        !isOfflineMode() &&
         get(interfaceStore).autoScanGithubAlerts &&
         (features.loaded || features.error !== null) &&
         !sectionDisabled("insights", "health", features.disabled)

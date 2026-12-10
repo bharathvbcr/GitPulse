@@ -421,8 +421,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_restore_turn_checkpoint_files.
     // 481 with the three staged browser live-preview editor commands:
     // cmd_browser_apply_edit_batch, cmd_browser_reset_edits, cmd_browser_save_edit_manifest.
+    // 482 with cmd_ai_pre_review.
+    // 485 with cmd_get_offline_mode, cmd_set_offline_mode, and cmd_fetch_remote_image.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(481);
+    expect(found.size).toBe(485);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
     for (const editCmd of [
@@ -431,6 +433,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
       "cmd_browser_save_edit_manifest",
     ]) {
       expect(found.has(editCmd)).toBe(true);
+    }
+    for (const offlineCmd of ["cmd_get_offline_mode", "cmd_set_offline_mode", "cmd_fetch_remote_image"]) {
+      expect(found.has(offlineCmd)).toBe(true);
     }
     for (const isoCmd of [
       "cmd_isolation_probe_backends",

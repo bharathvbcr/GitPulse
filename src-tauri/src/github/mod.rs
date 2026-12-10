@@ -1749,6 +1749,7 @@ fn capture_gh_graphql(
 }
 
 fn capture_gh_args(args: &[String], timeout: Duration) -> Result<CapturedOutput, CommandError> {
+    crate::offline::ensure_online("run GitHub CLI network request")?;
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     capture_command("gh", &refs, None, timeout, &[])
 }

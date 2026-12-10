@@ -753,6 +753,9 @@ pub async fn run_host_tunnel_once(
         }
     }
 
+    if let Err(err) = crate::offline::ensure_online("connect to remote relay") {
+        return TunnelSessionEnd::TransportError(err.message().to_string());
+    }
     let connector = match relay_tls_client_config() {
         Ok(cfg) => tokio_tungstenite::Connector::Rustls(cfg),
         Err(e) => return TunnelSessionEnd::TransportError(format!("relay tls config: {e}")),
