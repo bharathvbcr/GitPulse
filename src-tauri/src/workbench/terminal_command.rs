@@ -899,22 +899,43 @@ pub(crate) fn apply_isolation_posture_enforced(
 > {
     let (out_args, spec) =
         apply_isolation_posture(provider, permission_mode, repo_root, &enforced.policy, args)?;
-    if let Some(ref spawn_spec) = spec {
-        reject_degraded_for_enterprise_floor(enforced, spawn_spec)?;
+    match spec {
+        Some(ref spawn_spec) => {
+            reject_degraded_for_enterprise_floor(enforced, spawn_spec)?;
+        }
+        None if enforced.requires_non_degraded_launch() => {
+            return Err(
+                "Refusing Native launch under EnterpriseEnforced posture floor: floor mandates allowed_domains_cap or mandatory_deny_read which Native posture cannot enforce"
+                    .to_owned(),
+            );
+        }
+        None => {}
     }
     Ok((out_args, spec))
 }
 
 static MERGED_SETTINGS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MERGED_SETTINGS_FILES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+> = std::sync::OnceLock::new();
 const MERGED_SETTINGS_PREFIX: &str = "waylode-merged-settings-";
+
+fn merged_settings_registry(
+) -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
+    MERGED_SETTINGS_FILES.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
 
 fn write_merged_settings_temp_file(
     merged: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<std::path::PathBuf, String> {
     use std::io::Write as _;
     let seq = MERGED_SETTINGS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let path = std::env::temp_dir().join(format!(
-        "{MERGED_SETTINGS_PREFIX}{}-{seq}.json",
+        "{MERGED_SETTINGS_PREFIX}{}-{nanos}-{seq}.json",
         std::process::id()
     ));
     let body = serde_json::Value::Object(merged.clone()).to_string();
@@ -938,17 +959,18 @@ fn write_merged_settings_temp_file(
             path.display()
         ));
     }
+    if let Ok(mut set) = merged_settings_registry().lock() {
+        set.insert(path.clone());
+    }
     Ok(path)
 }
 
 fn is_waylode_merged_settings_file(raw: &str) -> bool {
     let path = Path::new(raw);
-    let temp_dir = std::env::temp_dir();
-    path.parent().is_some_and(|p| p == temp_dir)
-        && path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| name.starts_with(MERGED_SETTINGS_PREFIX) && name.ends_with(".json"))
+    let registered = merged_settings_registry()
+        .lock()
+        .is_ok_and(|set| set.contains(path));
+    registered && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
 }
 
 /// Folds the launch's `--settings` object into one the caller already passed.

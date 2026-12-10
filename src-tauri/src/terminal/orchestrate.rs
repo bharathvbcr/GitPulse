@@ -4179,17 +4179,13 @@ fn spawn_child_internal(
         matches!(launcher.as_str(), "claude" | "agy" | "codex" | "grok").then(|| "ask".to_owned())
     });
     let (args, child_isolation) =
-        if effective_policy.posture != crate::isolation::policy::IsolationPosture::Native {
-            crate::workbench::terminal_command::apply_isolation_posture_enforced(
-                program.as_deref(),
-                resolved_agent_mode.as_deref(),
-                &resolved_cwd,
-                &enforced_policy,
-                args,
-            )?
-        } else {
-            (args, None)
-        };
+        crate::workbench::terminal_command::apply_isolation_posture_enforced(
+            program.as_deref(),
+            resolved_agent_mode.as_deref(),
+            &resolved_cwd,
+            &enforced_policy,
+            args,
+        )?;
     if child_isolation
         .as_ref()
         .is_none_or(|spec| spec.owner == crate::isolation::policy::SandboxOwner::None)

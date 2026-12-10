@@ -138,8 +138,15 @@ pub(crate) fn read_and_verify_floor_in_dir(
     require_admin_ownership: bool,
 ) -> Result<Option<VerifiedFloor>, String> {
     let bundle_path = dir.join(ENTERPRISE_FLOOR_FILE);
-    if !bundle_path.exists() {
-        return Ok(None);
+    match std::fs::metadata(&bundle_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "failed to stat enterprise isolation bundle '{}': {e}",
+                bundle_path.display()
+            ));
+        }
     }
     if require_admin_ownership {
         verify_managed_paths_ownership(dir, &[&bundle_path], is_admin_owned_non_writable)?;
@@ -278,9 +285,12 @@ impl EnforcedIsolationPolicy {
 pub fn strict_hook_mode_from_dir(config_dir: Option<&Path>) -> bool {
     match effective_isolation_policy_from_dir(config_dir) {
         Ok(enforced) => enforced.is_enterprise_enforced(),
-        Err(_) => managed_enterprise_dirs()
-            .iter()
-            .any(|dir| dir.join(ENTERPRISE_FLOOR_FILE).exists()),
+        Err(_) => managed_enterprise_dirs().iter().any(|dir| {
+            !matches!(
+                std::fs::metadata(dir.join(ENTERPRISE_FLOOR_FILE)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        }),
     }
 }
 
@@ -376,6 +386,47 @@ mod tests {
     #[test]
     fn strict_hook_mode_from_dir_is_false_without_managed_enterprise_floor() {
         let dir = tempfile::tempdir().unwrap();
+        assert!(!strict_hook_mode_from_dir(Some(dir.path())));
+    }
+
+    #[test]
+    fn signed_local_advisory_bundle_does_not_activate_strict_hook_mode() {
+        use crate::isolation::policy::SignedEnterpriseFloorBundle;
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        let dir = tempfile::tempdir().unwrap();
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let floor = EnterprisePostureFloor {
+            min_posture: IsolationPosture::Contained,
+            mandatory_deny_read: vec!["~/.ssh".into()],
+            allowed_domains_cap: vec!["api.anthropic.com".into()],
+            allow_break_glass_devcontainer: false,
+        };
+        let mut bundle = SignedEnterpriseFloorBundle {
+            org_id: "acme".into(),
+            floor,
+            issued_at: unix_secs_now().saturating_sub(60),
+            expires_at: unix_secs_now().saturating_add(3600),
+            key_id: "key-1".into(),
+            sig_ed25519_b64: String::new(),
+        };
+        let sig = signing_key.sign(&bundle.signing_bytes());
+        bundle.sig_ed25519_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+        std::fs::write(
+            dir.path().join(ENTERPRISE_FLOOR_FILE),
+            serde_json::to_string(&bundle).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(ENTERPRISE_PUBKEY_FILE),
+            base64::engine::general_purpose::STANDARD.encode(verifying_key.to_bytes()),
+        )
+        .unwrap();
+
+        let enforced = effective_isolation_policy_from_dir(Some(dir.path())).unwrap();
+        assert_eq!(enforced.trust_level, FloorTrustLevel::LocalAdvisory);
+        assert!(!enforced.is_enterprise_enforced());
         assert!(!strict_hook_mode_from_dir(Some(dir.path())));
     }
 }

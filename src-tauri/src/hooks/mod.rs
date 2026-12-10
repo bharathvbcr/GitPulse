@@ -2249,6 +2249,24 @@ fn collision_guard_evaluated_with_strict(
         move || scan_collisions(&root_arg, &target, &deadline, !classified_here)
     });
     let Some(risk) = scanned else {
+        if strict {
+            return (
+                with_note(HookOutput {
+                    hook_specific_output: Some(decision(
+                        PRE_TOOL_USE,
+                        PermissionDecision::Deny,
+                        format!(
+                            "GitPulse could not finish the collision scan for '{target}' within {}s. \
+                             Strict enterprise hook mode denies timed-out writes.",
+                            budget.as_secs()
+                        ),
+                    )),
+                    system_message: None,
+                }),
+                None,
+                None,
+            );
+        }
         return (
             with_note(merge_outputs(
                 scoped,
@@ -2647,11 +2665,28 @@ fn gate_decision_with_strict(judged: &ScopedVerdict, what: Judged, strict: bool)
         )),
         // Allowed, but some rungs could not run at all — the literal case this
         // repository's invariant is about, so it is surfaced even though the
-        // command proceeds.
-        PolicyStatus::Degraded => HookOutput::notice(format!(
-            "The MANVI harness allowed this {noun} with checks it could not run: {}.",
-            verdict.degraded.join(", ")
-        )),
+        // command proceeds (and denied in strict enterprise mode).
+        PolicyStatus::Degraded => {
+            if strict {
+                HookOutput {
+                    hook_specific_output: Some(decision(
+                        PRE_TOOL_USE,
+                        PermissionDecision::Deny,
+                        format!(
+                            "The MANVI harness could not run all checks for this {noun}: {}. \
+                             Strict enterprise hook mode denies degraded verdicts.",
+                            verdict.degraded.join(", ")
+                        ),
+                    )),
+                    system_message: None,
+                }
+            } else {
+                HookOutput::notice(format!(
+                    "The MANVI harness allowed this {noun} with checks it could not run: {}.",
+                    verdict.degraded.join(", ")
+                ))
+            }
+        }
         // Demoted, Granted and Widened are allows that something deliberately
         // waived, and they are left silent on purpose.
         //
@@ -11586,6 +11621,38 @@ done
             Some(PermissionDecision::Deny)
         );
         assert!(command_gate_decision_with_strict(&unchecked, false)
+            .hook_specific_output
+            .is_none());
+
+        // 4b. PolicyStatus::Degraded -> Deny when strict, notice when non-strict.
+        let degraded = ScopedVerdict {
+            bound: false,
+            unscoped: None,
+            verdict: harness::PolicyVerdict {
+                status: PolicyStatus::Degraded,
+                checked: true,
+                target: "ls".to_string(),
+                rule: String::new(),
+                severity: String::new(),
+                reason: String::new(),
+                demoted: String::new(),
+                grant_id: String::new(),
+                granted_by: String::new(),
+                widened: String::new(),
+                degraded: vec!["command.git_safety".to_string()],
+                task_id: String::new(),
+                detail: String::new(),
+                detail_code: String::new(),
+            },
+        };
+        assert_eq!(
+            command_gate_decision_with_strict(&degraded, true)
+                .hook_specific_output
+                .unwrap()
+                .permission_decision,
+            Some(PermissionDecision::Deny)
+        );
+        assert!(command_gate_decision_with_strict(&degraded, false)
             .hook_specific_output
             .is_none());
 

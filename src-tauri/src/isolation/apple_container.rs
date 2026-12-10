@@ -188,6 +188,19 @@ impl ContainerBackend for AppleContainerBackend {
     }
 
     fn start_lane(&self, cfg: &ContainerLaunchConfig) -> Result<String, String> {
+        let enforced = crate::isolation::effective::effective_isolation_policy_with_floor()?;
+        if enforced.is_enterprise_enforced()
+            && enforced
+                .floor
+                .as_ref()
+                .is_some_and(|floor| !floor.allowed_domains_cap.is_empty())
+            && cfg.egress.mode == EgressMode::Open
+        {
+            return Err(
+                "Refusing Open-egress apple/container launch under EnterpriseEnforced posture floor with allowed_domains_cap"
+                    .to_owned(),
+            );
+        }
         let (args, _env_file) = self.prepare_run_invocation(cfg)?;
         self.run_cli(&args, CONTAINER_OP_TIMEOUT)
     }

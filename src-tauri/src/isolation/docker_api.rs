@@ -65,6 +65,18 @@ impl OciCliBackend {
         cfg: &ContainerLaunchConfig,
         enforced: &crate::isolation::effective::EnforcedIsolationPolicy,
     ) -> Result<Option<String>, String> {
+        if enforced.is_enterprise_enforced()
+            && enforced
+                .floor
+                .as_ref()
+                .is_some_and(|floor| !floor.allowed_domains_cap.is_empty())
+            && cfg.egress.mode == EgressMode::Open
+        {
+            return Err(
+                "Refusing Open-egress container launch under EnterpriseEnforced posture floor with allowed_domains_cap"
+                    .to_owned(),
+            );
+        }
         let Some(note) = Self::egress_degraded_reason(cfg) else {
             return Ok(None);
         };
