@@ -50,6 +50,7 @@ describe("every tablist in the app implements the pattern it announces", () => {
     ["ViewSectionTabs.svelte", "section switcher"],
     ["FileViewer.svelte", "open-file strip"],
     ["TaskBoard.svelte", "open-task strip"],
+    ["health/HostLoadSection.svelte", "host load switcher"],
   ];
 
   it.each(TABLISTS)("%s handles arrow keys", (file) => {

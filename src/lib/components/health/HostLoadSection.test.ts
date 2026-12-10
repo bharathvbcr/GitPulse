@@ -4,7 +4,13 @@ import { render } from "svelte/server";
 import { get } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
 import HostLoadSection from "./HostLoadSection.svelte";
-import { hostLoadStatusFixture } from "../../../../harness/hostLoadFixture";
+import {
+  hostLoadStatusFixture,
+  idleReportFixture,
+  leaseStatusFixture,
+  previousBootFixture,
+  procViewFixture,
+} from "../../../../harness/hostLoadFixture";
 import { bytes, execLatencyLine } from "../../health/hostLoad";
 import { hostLoadStatus, refreshHostLoad, resetHostLoadForTests } from "../../stores/hostLoadStore";
 import {
@@ -313,6 +319,140 @@ describe("HostLoadSection", () => {
     );
     expect(saved.settings.interval_secs).toBe(300);
     expect(get(manviSteward).settings.interval_secs).toBe(300);
+  });
+
+  it("renders a persistent compact status bar and accessible three-tab switcher with Controls active by default", async () => {
+    const status = hostLoadStatusFixture();
+    status.procs = procViewFixture([
+      { status: "value", value: 4 * 2 ** 20 },
+      { status: "value", value: 0 },
+      { status: "value", value: 0 },
+    ]);
+    status.procs.foreign_top = [{ pid: 8888, name: "Google Chrome", footprint: 4 * 2 ** 30, session: null }];
+    status.previous_boot = previousBootFixture(0);
+    vi.mocked(invoke).mockResolvedValueOnce(status);
+    await refreshHostLoad();
+
+    const leases = leaseStatusFixture();
+    const idle = {
+      ...idleReportFixture(),
+      idle: 1,
+      sessions: [
+        {
+          terminal_session: "term-1",
+          kind: "claude" as const,
+          pid: 1201,
+          start_us: status.procs.sessions[0].start_us,
+          cwd: "/Users/fixture/code/alpha",
+          footprint: { status: "value" as const, value: 600 << 20 },
+          activity: { state: "idle" as const, since_ms: 4_000_000, why: "terminal quiet" },
+          park_blocked: null,
+        },
+      ],
+    };
+
+    const controlsBody = render(HostLoadSection, {
+      props: { initialLeases: leases, initialIdle: idle },
+    }).body;
+
+    // Persistent status bar and tablist ARIA roles
+    expect(controlsBody).toContain('data-testid="host-load-status-bar"');
+    expect(controlsBody).toContain('data-testid="host-load-governor-pill"');
+    expect(controlsBody).toContain('role="tablist"');
+    expect(controlsBody).toContain('aria-label="Host load sections"');
+    expect(controlsBody).toMatch(/id="host-load-tab-controls"[^>]*aria-selected="true"[^>]*tabindex="0"/);
+    expect(controlsBody).toMatch(/id="host-load-tab-sessions"[^>]*aria-selected="false"[^>]*tabindex="-1"/);
+    expect(controlsBody).toMatch(/id="host-load-tab-diagnostics"[^>]*aria-selected="false"[^>]*tabindex="-1"/);
+
+    // Controls panel is visible (not hidden); Sessions and Diagnostics panels are hidden
+    expect(controlsBody).toMatch(/id="host-load-panel-controls"[^>]*data-testid="host-load-panel-controls"/);
+    expect(controlsBody).not.toMatch(/id="host-load-panel-controls"[^>]*hidden/);
+    expect(controlsBody).toMatch(/id="host-load-panel-sessions"[^>]*hidden/);
+    expect(controlsBody).toMatch(/id="host-load-panel-diagnostics"[^>]*hidden/);
+
+    // Preserved test hooks across all three tabs
+    expect(controlsBody).toContain('data-testid="host-relief"');
+    expect(controlsBody).toContain('data-testid="host-load-governor"');
+    expect(controlsBody).toContain('data-testid="host-load-steward"');
+    expect(controlsBody).toContain('data-testid="host-load-leases"');
+    expect(controlsBody).toContain('data-testid="host-load-lease-capacity"');
+    expect(controlsBody).toContain('data-testid="host-load-fastest-writer"');
+    expect(controlsBody).toContain('data-testid="host-load-park"');
+    expect(controlsBody).toContain('data-testid="host-load-sessions-count"');
+    expect(controlsBody).toContain('data-testid="host-load-readings"');
+    expect(controlsBody).toContain('data-testid="host-load-writer"');
+    expect(controlsBody).toContain('data-testid="host-load-memguard"');
+    expect(controlsBody).toContain('data-testid="host-load-lease-misses"');
+    expect(controlsBody).toContain('data-testid="host-load-lease-unleased"');
+    expect(controlsBody).toContain('data-testid="host-load-previous-boot"');
+    expect(controlsBody).toContain('data-testid="host-load-sampler"');
+
+    // Sessions tab active when initialTab="sessions"
+    const sessionsBody = render(HostLoadSection, {
+      props: { initialTab: "sessions", initialLeases: leases, initialIdle: idle },
+    }).body;
+    expect(sessionsBody).toMatch(/id="host-load-tab-sessions"[^>]*aria-selected="true"[^>]*tabindex="0"/);
+    expect(sessionsBody).toMatch(/id="host-load-panel-controls"[^>]*hidden/);
+    expect(sessionsBody).not.toMatch(/id="host-load-panel-sessions"[^>]*hidden/);
+    expect(sessionsBody).toContain("Google Chrome");
+
+    // Diagnostics tab active when initialTab="diagnostics"
+    const diagnosticsBody = render(HostLoadSection, {
+      props: { initialTab: "diagnostics", initialLeases: leases, initialIdle: idle },
+    }).body;
+    expect(diagnosticsBody).toMatch(/id="host-load-tab-diagnostics"[^>]*aria-selected="true"[^>]*tabindex="0"/);
+    expect(diagnosticsBody).not.toMatch(/id="host-load-panel-diagnostics"[^>]*hidden/);
+    expect(diagnosticsBody).toMatch(/id="host-load-panel-controls"[^>]*hidden/);
+  });
+
+  it("shows warning indicators on inactive tabs when memguard, problems, leases errors, or parkable idle sessions exist", async () => {
+    const status = hostLoadStatusFixture();
+    status.procs = procViewFixture([
+      { status: "value", value: 0 },
+      { status: "value", value: 0 },
+      { status: "value", value: 0 },
+    ]);
+    status.procs.memguard.warn = true;
+    status.procs.memguard.warnings = ["memguard stale"];
+    status.problems = ["trace: 2 reading(s) dropped"];
+    vi.mocked(invoke).mockResolvedValueOnce(status);
+    await refreshHostLoad();
+
+    const leases = { ...leaseStatusFixture(), error: "permission denied" };
+    const idle = {
+      ...idleReportFixture(),
+      idle: 1,
+      sessions: [
+        {
+          terminal_session: "term-1",
+          kind: "claude" as const,
+          pid: 1201,
+          start_us: status.procs.sessions[0].start_us,
+          cwd: "/Users/fixture/code/alpha",
+          footprint: { status: "value" as const, value: 600 << 20 },
+          activity: { state: "idle" as const, since_ms: 4_000_000, why: "terminal quiet" },
+          park_blocked: null,
+        },
+      ],
+    };
+
+    // On Controls tab: Sessions and Diagnostics are inactive and show warning dots; Controls is active so no dot on itself.
+    const onControls = render(HostLoadSection, {
+      props: { initialTab: "controls", initialLeases: leases, initialIdle: idle },
+    }).body;
+    expect(onControls).not.toContain('data-testid="host-load-tab-warning-controls"');
+    expect(onControls).toContain('data-testid="host-load-tab-warning-sessions"');
+    expect(onControls).toContain('data-testid="host-load-tab-warning-diagnostics"');
+    expect(onControls).toContain('data-testid="host-load-pill-idle"');
+    expect(onControls).toContain('data-testid="host-load-pill-warnings"');
+
+    // On Diagnostics tab: Controls (leases.error) and Sessions (parkable idle) show warning dots; Diagnostics does not.
+    const onDiagnostics = render(HostLoadSection, {
+      props: { initialTab: "diagnostics", initialLeases: leases, initialIdle: idle },
+    }).body;
+    expect(onDiagnostics).toContain('data-testid="host-load-tab-warning-controls"');
+    expect(onDiagnostics).toContain('data-testid="host-load-tab-warning-sessions"');
+    expect(onDiagnostics).not.toContain('data-testid="host-load-tab-warning-diagnostics"');
   });
 });
 

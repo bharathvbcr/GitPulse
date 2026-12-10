@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy, onMount } from "svelte";
   import { explainError } from "../../workbench/client";
   import {
     endRequestOutcome,
@@ -8,6 +9,7 @@
     requestPauseTree,
     requestResumeAll,
     type FrozenTree,
+    type ReliefOutcome,
   } from "../../health/hostRelief";
   import HostReliefPanel from "./HostReliefPanel.svelte";
 
@@ -16,17 +18,40 @@
    * status (kept fresh while this is on screen) and sends the "Resume all"
    * request. What it shows is `HostReliefPanel`.
    */
+  let {
+    outcome: externalOutcome = undefined,
+  }: {
+    /** When provided by HostLoadSection, avoids subscribing to hostRelief during SSR. */
+    outcome?: ReliefOutcome | null | undefined;
+  } = $props();
+
+  let ownedOutcome = $state<ReliefOutcome | null>(null);
+  let unsubRelief: (() => void) | null = null;
+  onMount(() => {
+    if (externalOutcome !== undefined) return;
+    unsubRelief = hostRelief.subscribe((value) => {
+      ownedOutcome = value;
+    });
+  });
+  onDestroy(() => {
+    unsubRelief?.();
+  });
+
+  const currentOutcome = $derived<ReliefOutcome | null>(
+    externalOutcome !== undefined ? externalOutcome : ownedOutcome,
+  );
+
   let requesting = $state(false);
   // The status the request was made against. The note that it was sent lasts
   // only while the supervisor's account is still that one: once it moves on
   // (the pause ended, or it reported again) the note is gone.
   let requestedAgainst = $state<string | null>(null);
-  const requested = $derived(requestedAgainst !== null && requestedAgainst === reliefStatusKey($hostRelief));
+  const requested = $derived(requestedAgainst !== null && requestedAgainst === reliefStatusKey(currentOutcome));
   let error = $state("");
   // Ages are read from the clock each time the status is read, which is as
   // often as the poll that keeps it fresh.
   const now = $derived.by(() => {
-    void $hostRelief;
+    void currentOutcome;
     return Date.now();
   });
 
@@ -36,7 +61,7 @@
   let endRequest = $state<{ tree: FrozenTree; at: number } | null>(null);
   const endNote = $derived.by(() => {
     if (!endRequest) return "";
-    const current = $hostRelief;
+    const current = currentOutcome;
     const status = current && (current.state === "fresh" || current.state === "stale") ? current.status : null;
     const result = status ? endRequestOutcome(status, endRequest.tree, endRequest.at) : { state: "waiting" as const };
     switch (result.state) {
@@ -83,7 +108,7 @@
     requesting = true;
     error = "";
     try {
-      const against = reliefStatusKey($hostRelief);
+      const against = reliefStatusKey(currentOutcome);
       await requestResumeAll();
       // The list keeps showing what the supervisor publishes; this only says
       // the request was left for it.
@@ -97,7 +122,7 @@
 </script>
 
 <HostReliefPanel
-  outcome={$hostRelief}
+  outcome={currentOutcome}
   {now}
   {requesting}
   {requested}

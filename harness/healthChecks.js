@@ -576,6 +576,35 @@ export async function runHostLoadChecks(ctx) {
   const overflows = node => node.scrollWidth > node.clientWidth + 1;
   try {
     await until(() => !!card());
+    // Tab switcher defaults to Controls, supports click and arrow-key navigation,
+    // and keeps the persistent status bar visible across all three tabs.
+    const tabBtn = id => card().querySelector(`[data-testid="host-load-tab-${id}"]`);
+    const tabPanel = id => card().querySelector(`[data-testid="host-load-panel-${id}"]`);
+    await show({ ...hostLoadStatusFixture(), previous_boot: null, problems: [] });
+    check("Host load defaults to Controls tab with persistent status bar", () =>
+      !!card().querySelector('[data-testid="host-load-status-bar"]')
+      && tabBtn("controls")?.getAttribute("aria-selected") === "true"
+      && !tabPanel("controls")?.hidden
+      && tabPanel("sessions")?.hidden === true
+      && tabPanel("diagnostics")?.hidden === true);
+    tabBtn("sessions").click();
+    await tick();
+    check("clicking Sessions tab reveals Sessions panel and hides Controls", () =>
+      tabBtn("sessions")?.getAttribute("aria-selected") === "true"
+      && tabPanel("controls")?.hidden === true
+      && !tabPanel("sessions")?.hidden
+      && tabPanel("diagnostics")?.hidden === true);
+    tabBtn("sessions").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    await tick();
+    check("ArrowRight from Sessions selects Diagnostics tab", () =>
+      tabBtn("diagnostics")?.getAttribute("aria-selected") === "true"
+      && !tabPanel("diagnostics")?.hidden);
+    tabBtn("diagnostics").dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+    await tick();
+    check("Home returns to Controls tab", () =>
+      tabBtn("controls")?.getAttribute("aria-selected") === "true"
+      && !tabPanel("controls")?.hidden);
+
     // A calm host with no previous boot: nothing about a restart at all.
     await show({ ...hostLoadStatusFixture(), previous_boot: null, problems: [] });
     check("with no previous boot there is no 'Before the last restart' block", () =>
