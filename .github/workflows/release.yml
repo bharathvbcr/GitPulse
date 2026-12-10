@@ -1157,9 +1157,119 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Headless Linux CLI tarballs (`waylode-mcp`, `waylode-hook`, `LICENSE`) built
+  # without GTK or WebKit on ubuntu-22.04 / ubuntu-22.04-arm so the glibc floor
+  # matches the desktop Linux legs. Read-only: stages its tarball as a workflow
+  # artifact (`release-assets-cli-linux-<arch>`) for `publish`.
+  cli-linux:
+    name: Build Linux CLI (${{ matrix.arch }})
+    permissions:
+      contents: read
+    needs: [preflight]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: 'ubuntu-22.04'
+            arch: 'x86_64'
+          - platform: 'ubuntu-22.04-arm'
+            arch: 'aarch64'
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 60
+    steps:
+      # By tag, then compared with the commit preflight identified: see the
+      # tests job for why the commit output is not checked out directly.
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Confirm Checkout Is The Preflight Commit
+        env:
+          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          echo "Preflight commit : $PREFLIGHT_COMMIT"
+          echo "Checked out      : $head"
+          if [ "$head" != "$PREFLIGHT_COMMIT" ]; then
+            echo "::error::The tag moved after preflight — refusing to build a different commit."
+            exit 1
+          fi
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          key: cli-linux-${{ matrix.arch }}
+          # A manual dispatch runs in the default branch's cache scope while building
+          # a tagged commit; only a tag push (cache scoped to its own ref) may save.
+          save-if: ${{ github.event_name == 'push' }}
+          cache-on-failure: true
+
+      - name: Build Headless Linux CLI Binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path src-tauri/Cargo.toml --no-default-features --bin waylode-mcp --bin waylode-hook
+
+      - name: Verify Zero GTK/WebKit Dynamic Dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          for bin in waylode-mcp waylode-hook; do
+            file="src-tauri/target/release/$bin"
+            test -x "$file"
+            needed="$(readelf -d "$file" | grep '(NEEDED)' || true)"
+            echo "=== $bin NEEDED ==="
+            echo "$needed"
+            if echo "$needed" | grep -iE 'webkit|gtk|gdk|javascriptcore'; then
+              echo "::error::$bin links a GUI library"
+              exit 1
+            fi
+          done
+
+      - name: Package Linux CLI Tarball
+        shell: bash
+        env:
+          CLI_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          stage="$RUNNER_TEMP/cli-stage"
+          out="$RUNNER_TEMP/release-assets"
+          rm -rf "$stage" "$out"
+          mkdir -p "$stage" "$out"
+          install -m 0755 src-tauri/target/release/waylode-mcp "$stage/waylode-mcp"
+          install -m 0755 src-tauri/target/release/waylode-hook "$stage/waylode-hook"
+          install -m 0644 LICENSE "$stage/LICENSE"
+          tarball="$out/waylode-cli_${version}_linux_${CLI_ARCH}.tar.gz"
+          tar -czf "$tarball" -C "$stage" waylode-mcp waylode-hook LICENSE
+          ls -lh "$tarball"
+
+      - name: Upload Linux CLI Tarball Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-assets-cli-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release-assets
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Publish Draft Installers
-    needs: [preflight, tests, prepare, release, macos-bundle]
+    needs: [preflight, tests, prepare, release, macos-bundle, cli-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Holds contents: write solely to verify the prepared draft identity and
@@ -1261,7 +1371,7 @@ jobs:
   # uploads on a rerun and never touches an installer.
   attest:
     name: Checksums & SBOMs
-    needs: [preflight, tests, prepare, release, publish]
+    needs: [preflight, tests, prepare, release, cli-linux, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -1333,7 +1443,7 @@ jobs:
 
   verify:
     name: Verify Release Completeness
-    needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]
+    needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, cli-linux, publish, attest]
     # Runs even when a platform leg failed — that is precisely the case this
     # job exists to report. Without it, `fail-fast: false` produces a draft
     # release that looks finished while silently missing a platform.
@@ -1366,6 +1476,7 @@ jobs:
           echo "macOS frontend job result: ${{ needs.macos-frontend.result }}"
           echo "macOS compile jobs aggregate result: ${{ needs.macos-arch.result }}"
           echo "macOS bundle job result: ${{ needs.macos-bundle.result }}"
+          echo "Linux CLI job aggregate result: ${{ needs.cli-linux.result }}"
           echo "publish job result: ${{ needs.publish.result }}"
           echo "attest job result: ${{ needs.attest.result }}"
           if [ "${{ needs.preflight.result }}" != "success" ]; then
@@ -1386,6 +1497,10 @@ jobs:
           fi
           if [ "${{ needs.macos-frontend.result }}" != "success" ] || [ "${{ needs.macos-arch.result }}" != "success" ] || [ "${{ needs.macos-bundle.result }}" != "success" ]; then
             echo "::error::The macOS build did not finish (frontend ${{ needs.macos-frontend.result }}, compile ${{ needs.macos-arch.result }}, bundle ${{ needs.macos-bundle.result }}). The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.cli-linux.result }}" != "success" ]; then
+            echo "::error::The Linux CLI tarball build did not finish (${{ needs.cli-linux.result }}). The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
             exit 1
           fi
           if [ "${{ needs.publish.result }}" != "success" ]; then
@@ -1430,16 +1545,16 @@ jobs:
           node scripts/release-state.mjs finalize
           # A beta ships no rpm (see "Bundle Targets For This Version").
           if [[ "$RELEASE_TAG" == *-beta.* ]]; then
-            installers="All ten installers (a beta ships no .rpm)"
+            installers="All twelve installers (a beta ships no .rpm)"
             unopened="The dmg and both AppImages are not opened."
           else
-            installers="All twelve installers"
+            installers="All fourteen installers"
             unopened="The dmg, both rpms and both AppImages are not opened."
           fi
           {
             echo "### Release $RELEASE_TAG — draft verified"
             echo
             echo "$installers, both SBOMs and the canonical SHA-256 manifest have uploaded with matching SHA-256 metadata; SHA256SUMS.txt was downloaded and verified against every asset digest, and the tag, commit, draft ID, and changelog notes agree."
-            echo "Seven installers were downloaded, matched to GitHub's SHA-256 and SHA256SUMS.txt, and opened: the macOS app archive, both debs, both MSIs and both NSIS installers each hold every [[bin]] in src-tauri/Cargo.toml for their architecture and carry no source maps. $unopened"
+            echo "Nine installers were downloaded, matched to GitHub's SHA-256 and SHA256SUMS.txt, and opened: the macOS app archive, both debs, both Linux CLI tarballs, both MSIs and both NSIS installers each hold their expected executables for their architecture and carry no source maps. $unopened"
             echo "The release remains a **draft** for manual publication."
           } >> "$GITHUB_STEP_SUMMARY"

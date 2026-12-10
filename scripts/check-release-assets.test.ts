@@ -129,19 +129,20 @@ describe("release asset completeness contract", () => {
       "utf8",
     ).replaceAll("GitPulse", "Waylode");
     //
-    // That release predates the ARM legs and the attest stage, so its seven
-    // names must all still be expected, and what it lacks must be exactly the
-    // five ARM installers and three supplements added since — no renamed
-    // x64 or universal asset may hide in either list.
+    // That release predates the ARM legs, the Linux CLI tarballs, and the attest
+    // stage, so its seven names must all still be expected, and what it lacks
+    // must be exactly the five ARM desktop installers, two Linux CLI tarballs,
+    // and three supplements added since — no renamed x64 or universal asset may
+    // hide in either list.
     const result = inspectReleaseAssets({ tag: "v0.0.3", json: payload });
     expect(result.invalid).toBe(false);
     expect(result.violations.filter((violation) => !violation.startsWith("missing: "))).toEqual([]);
     const supplements = Object.values(supplementNames("0.0.3"));
-    const arm = expectedInstallerNames("0.0.3").filter((name) => /aarch64|arm64/.test(name));
-    expect(arm).toHaveLength(5);
+    const added = expectedInstallerNames("0.0.3").filter((name) => /aarch64|arm64|^waylode-cli_/.test(name));
+    expect(added).toHaveLength(7);
     expect(result.violations.map((violation) => violation.slice("missing: ".length)).sort())
-      .toEqual([...arm, ...supplements].sort());
-    expect(result.actual).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name)));
+      .toEqual([...added, ...supplements].sort());
+    expect(result.actual).toEqual(expectedInstallerNames("0.0.3").filter((name) => !added.includes(name)));
   });
 
   it("rejects the pre-v1 archive name, so the rename cannot silently come back", () => {
@@ -183,16 +184,21 @@ describe("release metadata cannot imply an unperformed upload", () => {
 describe("installer manifest follows the release matrix", () => {
   it("names exactly the runners release.yml builds on", () => {
     // Every build job uploads its installers as `release-assets-<runner>`: the
-    // matrix legs under their own label, and the macOS bundle job, which is
-    // not a leg, under a name written out in full.
+    // desktop matrix legs under their own label, macOS under macos-latest, and
+    // the headless Linux CLI matrix legs under cli-linux-<arch>.
     const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+    const desktop = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  macos-frontend:"));
+    const cli = workflow.slice(workflow.indexOf("\n  cli-linux:"), workflow.indexOf("\n  publish:"));
     const builds = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  publish:"));
-    const legs = [...builds.matchAll(/- platform: '([^']+)'/g)].map((match) => match[1]);
+    const legs = [...desktop.matchAll(/- platform: '([^']+)'/g)].map((match) => match[1]);
+    const cliArches = [...cli.matchAll(/arch: '([^']+)'/g)].map((match) => `cli-linux-${match[1]}`);
     const named = [...builds.matchAll(/^ {10}name: release-assets-([a-z0-9-]+)$/gm)].map((match) => match[1]);
     expect(builds).toContain("          name: release-assets-${{ matrix.platform }}\n");
+    expect(cli).toContain("          name: release-assets-cli-linux-${{ matrix.arch }}\n");
     expect(legs).toHaveLength(4);
+    expect(cliArches).toEqual(["cli-linux-x86_64", "cli-linux-aarch64"]);
     expect(named).toEqual(["macos-latest"]);
-    expect([...legs, ...named].sort()).toEqual(Object.keys(PLATFORM_INSTALLERS).sort());
+    expect([...legs, ...cliArches, ...named].sort()).toEqual(Object.keys(PLATFORM_INSTALLERS).sort());
   });
 
   it("names exactly the ARM runners ci.yml's arm-bundle job proves", () => {
@@ -234,10 +240,10 @@ describe("a beta ships no rpm", () => {
   const beta = "0.2.0-beta.1";
   const rpms = (names: string[]) => names.filter((name) => name.endsWith(".rpm"));
 
-  it("expects ten installers and no rpm for a beta, twelve with both rpms for a stable release", () => {
-    expect(expectedInstallerNames(beta)).toHaveLength(10);
+  it("expects twelve installers and no rpm for a beta, fourteen with both rpms for a stable release", () => {
+    expect(expectedInstallerNames(beta)).toHaveLength(12);
     expect(rpms(expectedInstallerNames(beta))).toEqual([]);
-    expect(expectedInstallerNames("0.2.0")).toHaveLength(12);
+    expect(expectedInstallerNames("0.2.0")).toHaveLength(14);
     expect(rpms(expectedInstallerNames("0.2.0"))).toEqual(["Waylode-0.2.0-1.aarch64.rpm", "Waylode-0.2.0-1.x86_64.rpm"]);
     // Only the rpms differ: every other installer is the same set by name.
     const stableWithoutRpm = expectedInstallerNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
@@ -256,7 +262,7 @@ describe("a beta ships no rpm", () => {
     // Built from the stable set minus its rpms, not from the manifest under
     // test, so a manifest that still wanted rpms for a beta fails here.
     const betaDraft = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm")).map((name) => name.replace("0.2.0", beta));
-    expect(betaDraft).toHaveLength(13);
+    expect(betaDraft).toHaveLength(15);
     expect(inspectReleaseAssets({ tag: `v${beta}`, json: payload(beta, betaDraft) })).toMatchObject({ ok: true, violations: [] });
     const stable = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
     const result = inspectReleaseAssets({ tag: "v0.2.0", json: payload("0.2.0", stable) });
@@ -278,11 +284,11 @@ describe("a beta ships no rpm", () => {
     expect(() => bundleArgs("solaris", beta)).toThrow(/unknown release platform/);
   });
 
-  it("opens the same seven installers for a beta and says no rpm was expected", () => {
+  it("opens the same nine installers for a beta and says no rpm was expected", () => {
     expect(bundleSpecs(beta).map((spec) => spec.asset.replace(beta, "1.2.3")).sort())
       .toEqual(bundleSpecs("1.2.3").map((spec) => spec.asset).sort());
     const result = inspectBundleContents({ version: beta, binaries: BINS, files: {} });
-    expect(result.coverage).toBe("opened 0 of 10 installers; AppImage and dmg are not opened");
+    expect(result.coverage).toBe("opened 0 of 12 installers; AppImage and dmg are not opened");
   });
 
   it("prints a runner's bundle args at tauri.conf.json's version from the CLI", async () => {
@@ -328,9 +334,9 @@ describe("local bundle names", () => {
 
   it("accepts a beta Linux ARM build with .deb and .AppImage only, and rejects .rpm", () => {
     const beta = "0.2.0-beta.1";
-    expect(expectedInstallerNames(beta)).toHaveLength(10);
+    expect(expectedInstallerNames(beta)).toHaveLength(12);
     expect(expectedInstallerNames(beta).some((name) => name.endsWith(".rpm"))).toBe(false);
-    expect(expectedInstallerNames("0.2.0")).toHaveLength(12);
+    expect(expectedInstallerNames("0.2.0")).toHaveLength(14);
     const betaLinuxArm = [
       `/w/bundle/deb/Waylode_${beta}_arm64.deb`,
       `/w/bundle/appimage/Waylode_${beta}_aarch64.AppImage`,
@@ -521,6 +527,15 @@ async function bundles(overrides: Record<string, Buffer | Extracted> = {}, bins 
           ...bins.map((bin) => tarEntry(`./Waylode.app/Contents/MacOS/${bin}`, universal())),
         ));
       writeFileSync(target, body);
+    } else if (spec.format === "cli-tar") {
+      const machine = spec.arch === "arm64" ? 0xb7 : 0x3e;
+      const body = override instanceof Buffer ? override
+        : gzipSync(tarball(
+          tarEntry("waylode-mcp", elf(machine)),
+          tarEntry("waylode-hook", elf(machine)),
+          tarEntry("LICENSE", Buffer.from("MIT OR Apache-2.0\n"), { mode: 0o644 }),
+        ));
+      writeFileSync(target, body);
     } else if (spec.format === "deb") {
       const machine = spec.arch === "arm64" ? 0xb7 : 0x3e;
       const debArch = spec.arch === "arm64" ? "arm64" : "amd64";
@@ -561,6 +576,8 @@ const MSI = `Waylode_${VERSION}_x64_en-US.msi`;
 const MSI_ARM = `Waylode_${VERSION}_arm64_en-US.msi`;
 const NSIS = `Waylode_${VERSION}_x64-setup.exe`;
 const NSIS_ARM = `Waylode_${VERSION}_arm64-setup.exe`;
+const CLI_X64 = `waylode-cli_${VERSION}_linux_x86_64.tar.gz`;
+const CLI_ARM = `waylode-cli_${VERSION}_linux_aarch64.tar.gz`;
 const macTar = (...entries: Buffer[]) => gzipSync(tarball(...entries));
 const macBin = (bin: string, data = universal(), opts = {}) => tarEntry(`Waylode.app/Contents/MacOS/${bin}`, data, opts);
 const macPlist = (version = VERSION, identifier = "dev.vbcr.waylode", bundleVersion = version) =>
@@ -725,7 +742,7 @@ describe("one time budget for the bundle check", () => {
     expect(result.ok).toBe(false);
     expect(result.invalid).toBe(true);
     expect(result.opened).toHaveLength(5);
-    expect(result.violations).toEqual(["bundle check budget exhausted after 5 of 7 bundles"]);
+    expect(result.violations).toEqual(["bundle check budget exhausted after 5 of 9 bundles"]);
   });
 
   it("calls a 7z killed by a budget-clamped timeout the budget running out, not an unreadable installer", async () => {
@@ -734,24 +751,24 @@ describe("one time budget for the bundle check", () => {
       version: VERSION, binaries: BINS, files: made.files,
       extract: () => { throw new BudgetExhausted(); },
     });
-    expect(result.violations).toEqual(["bundle check budget exhausted after 3 of 7 bundles"]);
+    expect(result.violations).toEqual(["bundle check budget exhausted after 3 of 9 bundles"]);
   });
 });
 
 describe("bundle contents", () => {
-  it("opens exactly the seven bundled installers, derived from the release matrix", () => {
+  it("opens exactly the nine bundled installers, derived from the release matrix", () => {
     const specs = bundleSpecs(VERSION);
-    expect(specs.map((spec) => spec.asset).sort()).toEqual([MAC, DEB, DEB_ARM, MSI, MSI_ARM, NSIS, NSIS_ARM].sort());
+    expect(specs.map((spec) => spec.asset).sort()).toEqual([MAC, DEB, DEB_ARM, MSI, MSI_ARM, NSIS, NSIS_ARM, CLI_X64, CLI_ARM].sort());
     for (const spec of specs) expect(expectedInstallerNames(VERSION)).toContain(spec.asset);
-    expect(specs.filter((spec) => spec.arch === "arm64")).toHaveLength(3);
+    expect(specs.filter((spec) => spec.arch === "arm64")).toHaveLength(4);
   });
 
   it("passes when every installer holds every binary, and states what was not opened", async () => {
     const result = check(await bundles());
     expect(result.violations).toEqual([]);
     expect(result.ok).toBe(true);
-    expect(result.opened).toHaveLength(7);
-    expect(result.coverage).toBe("opened 7 of 12 installers; AppImage, dmg and rpm are not opened");
+    expect(result.opened).toHaveLength(9);
+    expect(result.coverage).toBe("opened 9 of 14 installers; AppImage, dmg and rpm are not opened");
   });
 
   it("names the binary and the installer when one is missing from each format", async () => {
@@ -784,7 +801,45 @@ describe("bundle contents", () => {
     const result = inspectBundleContents({ version: VERSION, binaries: BINS, files: rest, extract: made.extract });
     expect(result.ok).toBe(false);
     expect(result.violations).toEqual([`missing: ${DEB} was not provided for inspection`]);
-    expect(result.opened).toHaveLength(6);
+    expect(result.opened).toHaveLength(8);
+  });
+
+  describe("Linux CLI tarballs", () => {
+    it("verifies executable ELF headers, matching architecture, LICENSE, safe paths, and no source maps", async () => {
+      const wrongArch = check(await bundles({
+        [CLI_X64]: gzipSync(tarball(
+          tarEntry("waylode-mcp", elf(0xb7)),
+          tarEntry("waylode-hook", elf(0x3e)),
+          tarEntry("LICENSE", Buffer.from("MIT\n"), { mode: 0o644 }),
+        )),
+        [CLI_ARM]: gzipSync(tarball(
+          tarEntry("waylode-mcp", elf(0xb7), { mode: 0o644 }),
+          tarEntry("waylode-hook", elf(0x3e)),
+          tarEntry("LICENSE", Buffer.from("MIT\n"), { mode: 0o644 }),
+        )),
+      }));
+      expect(wrongArch.ok).toBe(false);
+      expect(wrongArch.violations).toEqual([
+        `${CLI_X64}: wrong-arch: waylode-mcp`,
+        `${CLI_ARM}: not-executable: waylode-mcp`,
+        `${CLI_ARM}: wrong-arch: waylode-hook`,
+      ]);
+
+      const missingAndLeaky = check(await bundles({
+        [CLI_X64]: gzipSync(tarball(
+          tarEntry("waylode-mcp", elf(0x3e)),
+          tarEntry("../escape", Buffer.from("x"), { mode: 0o644 }),
+          tarEntry("leak.js.map", Buffer.from("{}"), { mode: 0o644 }),
+        )),
+      }));
+      expect(missingAndLeaky.ok).toBe(false);
+      expect(missingAndLeaky.violations).toEqual([
+        `${CLI_X64}: unsafe-path: ../escape`,
+        `${CLI_X64}: missing: LICENSE`,
+        `${CLI_X64}: sourcemap: leak.js.map`,
+        `${CLI_X64}: missing: waylode-hook`,
+      ]);
+    });
   });
 
   describe("architecture", () => {
@@ -1052,7 +1107,7 @@ describe("bundle contents", () => {
     const absent = await execFileAsync(process.execPath, [scriptPath, ...args], { env }).catch((error) => error);
     expect(absent.code).toBe(1);
     expect(String(absent.stderr)).toContain(`missing: ${MSI} was not provided`);
-    expect(String(absent.stdout)).toContain("opened 3 of 12 installers");
+    expect(String(absent.stdout)).toContain("opened 5 of 14 installers");
   });
 });
 
