@@ -27,7 +27,9 @@ export interface KeptItem { path: string; scope: string; reason: string; }
 export interface LeakedTemp { path: string; bytes: number | null; age_days: number; reason: string; }
 /** Data GitPulse does not clean. `bytes` is logical size, a floor when `at_least`; `error` is set instead of `bytes` when the path could not be read (not zero). */
 export interface LongLivedItem { label: string; path: string; bytes?: number | null; at_least?: boolean; error?: string | null; }
-export interface CleanerInventory { candidates: CleanerCandidate[]; repositories: number; visited_entries: number; partial: boolean; issues: string[]; kept?: KeptItem[]; leaked_temp?: LeakedTemp[]; long_lived?: LongLivedItem[]; }
+/** Per-repository `.devcouncil` SQLite store (`ledger.sqlite` or `transcript_fts.sqlite`), reporting total on-disk bytes and reclaimable freelist bytes. */
+export interface SqliteStoreInfo { repo_path: string; store: string; path: string; bytes: number; reclaimable_bytes: number; page_count: number; freelist_pages: number; error?: string; }
+export interface CleanerInventory { candidates: CleanerCandidate[]; repositories: number; visited_entries: number; partial: boolean; issues: string[]; kept?: KeptItem[]; leaked_temp?: LeakedTemp[]; long_lived?: LongLivedItem[]; sqlite_stores?: SqliteStoreInfo[]; }
 export interface CleanerItem { repo_path: string; path: string; status: string; message: string; bytes_before: number; bytes_after: number | null; }
 export interface CleanerRun { id: string; trigger: string; started_at: number; finished_at: number; status: string; repositories: number; partial: boolean; issues: string[]; items: CleanerItem[]; unlisted?: number; unexamined?: number; }
 export interface CleanerState { config: CleanerConfig; history: CleanerRun[]; running: boolean; supported: boolean; background_supported: boolean; background_error: string | null; agent_rules: string; scopes_previewed: boolean; scheduled_wait?: string; }

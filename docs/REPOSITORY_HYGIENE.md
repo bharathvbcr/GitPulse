@@ -206,6 +206,39 @@ The session scope is not limited by the configured roots: scratchpads live in
 the system temp directory. Exclusions still apply to every agent candidate, in
 the preview as in the run.
 
+### Per-repository `.devcouncil` SQLite stores
+
+Each repository's `.devcouncil/ledger.sqlite` and `.devcouncil/transcript_fts.sqlite`
+databases are inventoried read-only during **Inspect saved roots** (`sqlite_stores`),
+reporting total on-disk bytes (including `-wal` and `-shm` sidecars), page count,
+freelist pages, and reclaimable freelist bytes.
+
+During scheduled and manual hygiene runs (including `--cleaner-due` headless runs),
+the `sqlite_stores` coordinator maintains discovered repositories — including ones
+not currently open in the desktop window — gated by a daily stamp file
+(`.devcouncil/ledger.sqlite.hygiene`, matching `/.devcouncil/ledger.sqlite*` in
+`.git/info/exclude`):
+
+- **`ledger.sqlite`**: New databases enable `PRAGMA auto_vacuum = INCREMENTAL`.
+  Background passes run bounded event and companion-table retention
+  (`pulse_snapshots`, `fleet_history`, confirmed/aborted `land_identities` without
+  touching `intent` rows, and removed-worktree rows in `transcript_cursors`,
+  `reflog_watermarks`, `catch_up_state`, and `transcript_baselines` without touching
+  active worktrees). When dead freelist pages exceed 1,024 pages and 30%, the
+  coordinator reclaims them in-place via `PRAGMA incremental_vacuum` (or an
+  in-place `PRAGMA auto_vacuum = INCREMENTAL; VACUUM;` on legacy `NONE`-mode
+  files). `ledger.sqlite` is never unlinked or swapped so multi-process inode
+  identity checks remain intact; if another process holds a write lock past a
+  short `busy_timeout`, compaction defers cleanly to the next window.
+- **`transcript_fts.sqlite`**: Stores provenance documents solely in `provenance_fts`
+  plus `fts_sync_state` (no duplicate `fts_docs` table). When the index exceeds
+  its byte ceiling (64 MiB), carries a legacy `fts_docs` table, or exceeds its
+  expired/orphan document ratio (30% over 100+ docs), the coordinator rebuilds a
+  fresh index from live `ledger.sqlite` events and active `turn_checkpoint`
+  entries into a staging file and swaps it in atomically only when no search
+  reader holds the database. Interactive search (`cmd_transcript_fts_search`)
+  never runs compaction or index rebuilds.
+
 ### Long-lived data (report only)
 
 When the disk is full and the cleaner finds little, the space is usually in
@@ -462,8 +495,8 @@ MANVI workflow for branch cleanup. Git history/reflog pruning is not automated.
 
 - `src-tauri/src/storage/hygiene/`: provider eligibility, bounded inspection,
   prepared operations, activity checks, process execution and exact-entry removal.
-- `src-tauri/src/storage/hygiene/global.rs` and `background.rs`: native policy,
-  discovery orchestration, scheduling, locks, journal and macOS job integration.
+- `src-tauri/src/storage/hygiene/global.rs`, `sqlite_stores.rs` and `background.rs`: native policy,
+  discovery orchestration, per-repository `.devcouncil` SQLite maintenance, scheduling, locks, journal and macOS job integration.
 - `src/lib/components/GlobalCleaner.svelte`: shared Fleet/Settings controls,
   saved policy, inventory, cancellation and run history.
 - `src/lib/components/HygieneDefaultsPanel.svelte`: the host-wide default and
