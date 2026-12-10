@@ -523,6 +523,25 @@ pub async fn cmd_idle_memory_settings_save(
     .await
 }
 
+/// Whether agent turn checkpoints are enabled in `tools.json`.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings(
+) -> Result<crate::tool_config::TurnCheckpointSettings, IpcError> {
+    off_thread(|| Ok(crate::tool_config::turn_checkpoint_settings())).await
+}
+
+/// Persists the turn-checkpoint switch to `tools.json` and returns the stored value.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings_save(
+    settings: crate::tool_config::TurnCheckpointSettings,
+) -> Result<crate::tool_config::TurnCheckpointSettings, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_turn_checkpoint_settings(settings)?;
+        Ok(crate::tool_config::turn_checkpoint_settings())
+    })
+    .await
+}
+
 /// Whether this repository posts verification results to GitHub. Off until
 /// turned on; an unreadable setting is an error, never a yes.
 #[tauri::command(async)]
@@ -808,4 +827,53 @@ pub async fn cmd_cleaner_run(
 pub async fn cmd_cleaner_cancel() -> Result<crate::storage::hygiene::global::CleanerState, IpcError>
 {
     off_thread(|| crate::storage::hygiene::global::service()?.cancel()).await
+}
+
+#[cfg(test)]
+mod turn_checkpoint_settings_tests {
+    use super::{cmd_turn_checkpoint_settings, cmd_turn_checkpoint_settings_save};
+    use crate::test_support::env::{bind_env, env_serial};
+    use crate::tool_config::{TurnCheckpointSettings, TOOL_CONFIG_ENV};
+
+    #[test]
+    fn turn_checkpoint_settings_commands_round_trip() {
+        let serial = env_serial();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tools.json");
+        let _env = bind_env(&serial).set(TOOL_CONFIG_ENV, &path);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async {
+            let initial = cmd_turn_checkpoint_settings().await.expect("initial read");
+            assert!(!initial.enabled);
+
+            let enabled =
+                cmd_turn_checkpoint_settings_save(TurnCheckpointSettings { enabled: true })
+                    .await
+                    .expect("enable save");
+            assert!(enabled.enabled);
+            assert!(
+                cmd_turn_checkpoint_settings()
+                    .await
+                    .expect("read after enable")
+                    .enabled
+            );
+
+            let disabled =
+                cmd_turn_checkpoint_settings_save(TurnCheckpointSettings { enabled: false })
+                    .await
+                    .expect("disable save");
+            assert!(!disabled.enabled);
+            assert!(
+                !cmd_turn_checkpoint_settings()
+                    .await
+                    .expect("read after disable")
+                    .enabled
+            );
+        });
+    }
 }

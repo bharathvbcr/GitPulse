@@ -1972,6 +1972,13 @@
     void repoStore.previewUncommitted();
   }
 
+  /** Reloads repository status and working-tree diff after a turn checkpoint restore. */
+  async function handleTurnCheckpointRestored(): Promise<void> {
+    const path = $repoStore.currentPath ?? undefined;
+    await repoStore.refresh(path);
+    await repoStore.previewUncommitted(path);
+  }
+
   /** Opens a rail entry through whichever command its source requires. */
   function openRailEntry(entry: RailEntry): void {
     const commitId = $repoStore.selectedCommitId;
@@ -2904,7 +2911,10 @@
           <LazyMount
             load={loadTurnCheckpointsPanel}
             name="Agent turn checkpoints"
-            props={{ repoPath: $repoStore.currentPath }}
+            props={{
+              repoPath: $repoStore.currentPath,
+              onRestored: handleTurnCheckpointRestored,
+            }}
           />
         {/snippet}
       </DiffFileRail>

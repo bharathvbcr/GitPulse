@@ -1,26 +1,39 @@
 <script lang="ts">
-  import { ArrowLeft, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
+  import { ArrowLeft, Filter, History, RefreshCw, RotateCcw, ShieldAlert } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
+  import { formatError } from "../ui/formatError";
+  import { copyText } from "../desktop/clipboard";
   import { shortHash } from "../format";
+  import { hostPlatform } from "../stores/platformStore";
+  import { toastStore } from "../stores/toastStore";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
   import {
     diffTurnCheckpoint,
     filterTurnCheckpoints,
     formatOmissionSummary,
     formatRelativeTurnTime,
+    isDirtyWorktreeRestoreError,
     listTurnCheckpoints,
+    loadTurnCheckpointSettings,
+    restoreTurnCheckpoint,
     totalOmittedFiles,
+    turnCheckpointSettingsStore,
+    updateTurnCheckpointSettings,
     type TurnCheckpointDiff,
     type TurnCheckpointList,
+    type TurnCheckpointRestore,
     type TurnCheckpointSummary,
   } from "../diff/turnCheckpoints";
 
+  type RestorePhase = "idle" | "confirm" | "dirty";
+
   interface Props {
     repoPath: string | null;
+    onRestored?: (result: TurnCheckpointRestore) => void | Promise<void>;
   }
 
-  let { repoPath }: Props = $props();
+  let { repoPath, onRestored }: Props = $props();
 
   let listData = $state<TurnCheckpointList | null>(null);
   let loading = $state(false);
@@ -33,10 +46,27 @@
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
 
+  let enabling = $state(false);
+  let enableError = $state<string | null>(null);
+
+  let restorePhase = $state<RestorePhase>("idle");
+  let restoring = $state(false);
+  let restoreError = $state<string | null>(null);
+  let lastRestored = $state<TurnCheckpointRestore | null>(null);
+
   let listGuard: AsyncGuard | null = null;
   let diffGuard: AsyncGuard | null = null;
 
+  const isMacos = $derived($hostPlatform.os === "macos");
+  const checkpointsEnabled = $derived($turnCheckpointSettingsStore.enabled);
   const filtered = $derived(filterTurnCheckpoints(listData?.entries ?? [], query));
+
+  function resetRestoreState() {
+    restorePhase = "idle";
+    restoring = false;
+    restoreError = null;
+    lastRestored = null;
+  }
 
   function previousIdFor(turnId: string): string | null {
     if (!listData) return null;
@@ -64,12 +94,27 @@
         if (selected && !next.entries.some((entry) => entry.id === selected?.id)) {
           selected = null;
           diffData = null;
+          resetRestoreState();
         }
       }
     } catch (err) {
       if (guard.isLive()) loadError = describeError(err, "history");
     } finally {
       if (guard.isLive()) loading = false;
+    }
+  }
+
+  async function enableCheckpoints() {
+    if (enabling) return;
+    enabling = true;
+    enableError = null;
+    try {
+      await updateTurnCheckpointSettings(true);
+      await refresh();
+    } catch (err) {
+      enableError = formatError(err);
+    } finally {
+      enabling = false;
     }
   }
 
@@ -104,6 +149,7 @@
     againstPrevious = hasPrev;
     diffData = null;
     diffError = null;
+    resetRestoreState();
     if (!hasPrev && entry.parent === null) {
       diffLoading = false;
       return;
@@ -116,12 +162,66 @@
     selected = null;
     diffData = null;
     diffError = null;
+    resetRestoreState();
   }
 
   function setCompareMode(comparePrev: boolean) {
     againstPrevious = comparePrev;
     void loadDiffForSelected(comparePrev);
   }
+
+  function requestRestore() {
+    if (!selected || restoring) return;
+    restoreError = null;
+    lastRestored = null;
+    restorePhase = "confirm";
+  }
+
+  function cancelRestore() {
+    if (restoring) return;
+    restorePhase = "idle";
+    restoreError = null;
+  }
+
+  async function runRestore(force: boolean) {
+    if (!repoPath || !selected || restoring) return;
+    restoring = true;
+    restoreError = null;
+    try {
+      const result = await restoreTurnCheckpoint(repoPath, selected.ref_name, { force });
+      restorePhase = "idle";
+      lastRestored = result;
+      toastStore.add({
+        kind: "success",
+        message: `Restored turn checkpoint. Undo snapshot saved at ${result.op_snapshot_ref}.`,
+        action: {
+          label: "Copy ref",
+          onClick: () => {
+            void copyText(result.op_snapshot_ref);
+          },
+        },
+      });
+      await onRestored?.(result);
+      void refresh();
+    } catch (err) {
+      if (!force && isDirtyWorktreeRestoreError(err)) {
+        restorePhase = "dirty";
+      } else {
+        restorePhase = "idle";
+        restoreError = describeError(err, "history");
+      }
+    } finally {
+      restoring = false;
+    }
+  }
+
+  $effect(() => {
+    if (isMacos && !$turnCheckpointSettingsStore.loaded) {
+      void loadTurnCheckpointSettings().catch(() => {
+        // Keep default off state if tools.json cannot be read.
+      });
+    }
+  });
 
   $effect(() => {
     void repoPath;
@@ -140,7 +240,11 @@
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        backToList();
+        if (restorePhase !== "idle" && !restoring) {
+          cancelRestore();
+        } else {
+          backToList();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
@@ -152,21 +256,125 @@
   {#if !repoPath}
     <div class="p-3 text-textMuted text-micro">Open a repository to inspect agent turn checkpoints.</div>
   {:else if selected}
-    <div class="shrink-0 flex items-center justify-between gap-1.5 px-2 py-1.5">
-      <button type="button" class="gp-btn text-micro!" data-size="sm" onclick={backToList}>
+    <div class="shrink-0 flex items-center justify-between gap-1 px-2 py-1.5 min-w-0">
+      <button type="button" class="gp-btn text-micro! shrink-0" data-size="sm" onclick={backToList}>
         <ArrowLeft size={11} />
         <span>Turns</span>
       </button>
-      <span class="font-mono text-micro text-textMuted truncate">
+      <span class="font-mono text-micro text-textMuted truncate min-w-0">
         {#if diffData}
           {shortHash(diffData.base_commit)} → {shortHash(diffData.commit)}
         {:else}
           {shortHash(selected.commit)}
         {/if}
       </span>
+      <button
+        type="button"
+        class="gp-btn text-micro! shrink-0"
+        data-size="sm"
+        disabled={restoring || restorePhase !== "idle"}
+        data-testid="turn-checkpoint-restore-btn"
+        title="Restore working tree to this turn checkpoint"
+        onclick={requestRestore}
+      >
+        <RotateCcw size={11} />
+        <span>Restore</span>
+      </button>
     </div>
 
     <div class="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
+      {#if restorePhase === "confirm"}
+        <div
+          class="rounded border border-accent/35 bg-accent/10 px-2 py-1.5 text-micro space-y-1.5 min-w-0"
+          data-testid="turn-checkpoint-restore-confirm"
+        >
+          <div class="font-medium text-text break-words">Restore working tree to this turn?</div>
+          <div class="text-textMuted break-words">
+            Waylode saves a pre-restore undo snapshot before updating tracked files.
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-size="sm"
+              data-tone="primary"
+              disabled={restoring}
+              data-testid="turn-checkpoint-confirm-btn"
+              onclick={() => void runRestore(false)}
+            >
+              {restoring ? "Restoring…" : "Confirm restore"}
+            </button>
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-size="sm"
+              disabled={restoring}
+              onclick={cancelRestore}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      {:else if restorePhase === "dirty"}
+        <div
+          class="rounded border border-warn/35 bg-warn/10 px-2 py-1.5 text-micro space-y-1.5 min-w-0"
+          data-testid="turn-checkpoint-restore-dirty"
+          role="alert"
+        >
+          <div class="flex items-center gap-1 font-medium text-text">
+            <ShieldAlert size={12} class="text-warn shrink-0" />
+            <span>Uncommitted changes detected</span>
+          </div>
+          <div class="text-textMuted break-words">
+            Restoring will overwrite your uncommitted tracked changes. Waylode still records a pre-restore undo snapshot
+            first.
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-size="sm"
+              data-tone="danger"
+              disabled={restoring}
+              data-testid="turn-checkpoint-force-btn"
+              onclick={() => void runRestore(true)}
+            >
+              {restoring ? "Restoring…" : "Overwrite & restore"}
+            </button>
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-size="sm"
+              disabled={restoring}
+              onclick={cancelRestore}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      {#if restoreError}
+        <div class="gp-notice space-y-1.5 break-words" data-tone="danger" role="alert" data-testid="turn-checkpoint-restore-error">
+          <div>{restoreError}</div>
+          <button type="button" class="gp-btn text-micro!" data-size="sm" onclick={() => (restoreError = null)}>
+            Dismiss
+          </button>
+        </div>
+      {/if}
+
+      {#if lastRestored}
+        <div
+          class="rounded border border-ok/35 bg-ok/10 px-2 py-1.5 text-micro space-y-0.5 min-w-0"
+          data-testid="turn-checkpoint-restore-success"
+        >
+          <div class="font-medium text-text">Working tree restored</div>
+          <div class="text-textMuted break-all">
+            Undo snapshot: <code class="font-mono">{lastRestored.op_snapshot_ref}</code>
+          </div>
+        </div>
+      {/if}
+
       <div class="space-y-1">
         <div class="font-medium text-text break-words">{selected.label || selected.id}</div>
         <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro font-mono text-textMuted">
@@ -274,10 +482,43 @@
           <button type="button" class="gp-btn" data-size="sm" onclick={() => void refresh()}>Try again</button>
         </div>
       {:else if filtered.length === 0}
-        <div class="flex flex-col items-center justify-center gap-1.5 p-4 text-center text-micro text-textMuted">
+        <div
+          class="flex flex-col items-center justify-center gap-2 p-4 text-center text-micro text-textMuted"
+          data-testid="turn-checkpoints-empty"
+        >
           <History size={16} />
-          <span>{listData?.entries.length ? "No turns match filter." : "No turn checkpoints recorded yet."}</span>
-          <span class="opacity-75">Agent turn snapshots appear under <code>refs/gitpulse/turns/</code>.</span>
+          {#if listData?.entries.length}
+            <span>No turns match filter.</span>
+          {:else if !isMacos}
+            <span class="font-medium text-text">No turn checkpoints recorded yet.</span>
+            <span class="opacity-80">Automatic agent turn snapshots are available on macOS.</span>
+          {:else if !checkpointsEnabled}
+            <span class="font-medium text-text">Turn checkpoints are off.</span>
+            <span class="opacity-80">
+              Capture snapshots at each agent turn so you can inspect diffs and restore earlier states.
+            </span>
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-size="sm"
+              data-tone="primary"
+              disabled={enabling}
+              data-testid="enable-turn-checkpoints-btn"
+              onclick={() => void enableCheckpoints()}
+            >
+              {enabling ? "Enabling…" : "Enable turn checkpoints"}
+            </button>
+            {#if enableError}
+              <div class="text-danger break-words" role="alert" data-testid="enable-turn-checkpoints-error">
+                {enableError}
+              </div>
+            {/if}
+          {:else}
+            <span class="font-medium text-text">No turn checkpoints recorded yet.</span>
+            <span class="opacity-80">
+              Snapshots will appear here automatically after an agent completes a turn.
+            </span>
+          {/if}
         </div>
       {:else}
         {#each filtered as entry (entry.id)}

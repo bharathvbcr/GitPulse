@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
+import { get } from "svelte/store";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { invoke } = vi.hoisted(() => ({
   invoke: vi.fn().mockResolvedValue({}),
@@ -11,9 +12,16 @@ import {
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointSettings,
+  isDirtyWorktreeRestoreError,
   listTurnCheckpoints,
+  loadTurnCheckpointSettings,
+  resetTurnCheckpointSettingsStoreForTests,
   restoreTurnCheckpoint,
+  saveTurnCheckpointSettings,
   totalOmittedFiles,
+  turnCheckpointSettingsStore,
+  updateTurnCheckpointSettings,
   type Omissions,
   type TurnCheckpointSummary,
 } from "./turnCheckpoints";
@@ -59,6 +67,12 @@ function sampleTurn(overrides: Partial<TurnCheckpointSummary> = {}): TurnCheckpo
 }
 
 describe("turnCheckpoints IPC wrappers", () => {
+  beforeEach(() => {
+    invoke.mockReset();
+    invoke.mockResolvedValue({});
+    resetTurnCheckpointSettingsStoreForTests();
+  });
+
   it("calls list, diff, and restore commands with exact parameter names", async () => {
     invoke.mockClear();
     await listTurnCheckpoints("/tmp/repo", 25);
@@ -80,6 +94,61 @@ describe("turnCheckpoints IPC wrappers", () => {
         },
       ],
     ]);
+  });
+
+  it("reads and saves turn checkpoint settings and keeps the shared store synchronized", async () => {
+    invoke
+      .mockResolvedValueOnce({ enabled: false })
+      .mockResolvedValueOnce({ enabled: true })
+      .mockResolvedValueOnce({ enabled: true })
+      .mockResolvedValueOnce({ enabled: false });
+
+    expect(await getTurnCheckpointSettings()).toEqual({ enabled: false });
+    expect(await saveTurnCheckpointSettings({ enabled: true })).toEqual({ enabled: true });
+
+    // Concurrent loads coalesce into a single IPC call.
+    const [first, second] = await Promise.all([
+      loadTurnCheckpointSettings(),
+      loadTurnCheckpointSettings(),
+    ]);
+    expect(first).toEqual({ enabled: true });
+    expect(second).toEqual({ enabled: true });
+    expect(get(turnCheckpointSettingsStore)).toEqual({ enabled: true, loaded: true });
+
+    // Saving updates the shared store immediately.
+    expect(await updateTurnCheckpointSettings(false)).toEqual({ enabled: false });
+    expect(get(turnCheckpointSettingsStore)).toEqual({ enabled: false, loaded: true });
+
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_turn_checkpoint_settings"],
+      ["cmd_turn_checkpoint_settings_save", { settings: { enabled: true } }],
+      ["cmd_turn_checkpoint_settings"],
+      ["cmd_turn_checkpoint_settings_save", { settings: { enabled: false } }],
+    ]);
+  });
+
+  it("identifies dirty-worktree restore refusals without masking other errors", () => {
+    expect(
+      isDirtyWorktreeRestoreError(
+        "working tree has uncommitted changes; pass force=true to overwrite them",
+      ),
+    ).toBe(true);
+    expect(
+      isDirtyWorktreeRestoreError(
+        new Error("working tree became dirty before restore; pass force=true to overwrite"),
+      ),
+    ).toBe(true);
+    expect(
+      isDirtyWorktreeRestoreError({ message: "Uncommitted changes present; pass force=true" }),
+    ).toBe(true);
+
+    expect(isDirtyWorktreeRestoreError("rebase is in progress; finish or abort it first")).toBe(
+      false,
+    );
+    expect(isDirtyWorktreeRestoreError("cannot restore checkpoint into a bare repository")).toBe(
+      false,
+    );
+    expect(isDirtyWorktreeRestoreError(null)).toBe(false);
   });
 });
 
