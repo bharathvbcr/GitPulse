@@ -80,4 +80,7 @@ sudo install -m 0755 "$DOWNLOAD_DIR/bun/bun" /usr/local/bin/bun
 # cloud/SSH bootstrap. --strict so a container without it refuses to come up.
 bash "$(dirname "$0")/../scripts/cloud/setup.sh" --strict
 
+# Configure native Git hooks so commits and pushes are guarded from the start.
+(cd "$(dirname "$0")/.." && node scripts/setup-githooks.mjs)
+
 echo "GitPulse dev container ready. Run 'bun install --frozen-lockfile' then 'bun run ci:local'."

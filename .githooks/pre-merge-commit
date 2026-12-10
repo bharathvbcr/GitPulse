@@ -4,7 +4,10 @@
 # hook instead of pre-commit. Without it, a fixture identity left in this
 # checkout's git config passed every merge clean.
 #
-# Installed with:  git config core.hooksPath .githooks
-# Bypassed with:   git merge --no-verify
+# Installed automatically by:  bun install --frozen-lockfile (prepare script)
+#                              or .devcontainer/setup.sh
+# Installed manually with:     node scripts/setup-githooks.mjs
+#                              (or: git config core.hooksPath .githooks)
+# Bypassed with:               git merge --no-verify
 
-exec "$(dirname "$0")/pre-commit" "$@"
+GITPULSE_PRE_COMMIT_IDENTITY_ONLY=1 exec "$(dirname "$0")/pre-commit" "$@"

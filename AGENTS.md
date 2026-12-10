@@ -74,6 +74,15 @@ diff and query impact/affected tests for the changed symbols. Neither the
 index nor a skill replaces source review, regression tests, or the
 repository's required verification commands.
 
+`bun install --frozen-lockfile` (via `prepare` -> `scripts/setup-githooks.mjs`)
+and `.devcontainer/setup.sh` automatically configure `core.hooksPath` to
+`.githooks` (skipping in `CI` and preserving custom hook paths). On commit,
+`.githooks/pre-commit` validates non-fixture identities and runs fast
+staged-file checks (`cargo fmt --check`, `design:gate`, `check:ipc`,
+`check:types`, `check:workflows`, `check:release`); `bun run ci:local` remains
+the full local verification gate. Use `git commit --no-verify` /
+`git push --no-verify` only for deliberate exceptions.
+
 Use these installed DevMap skills for code navigation:
 
 - General navigation: [.agents/skills/devmap/SKILL.md](.agents/skills/devmap/SKILL.md)

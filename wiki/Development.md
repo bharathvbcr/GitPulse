@@ -32,11 +32,13 @@ cargo install cargo-llvm-cov --locked
 git clone https://github.com/bharathvbcr/GitPulse.git
 cd GitPulse
 bun install --frozen-lockfile
-git config core.hooksPath .githooks
 bun run tauri dev
 ```
 
-The pre-push hook refuses a release tag that would publish the wrong tree. `release.yml` builds whatever commit the `v*` tag points at; only the machine holding both the tag and the work can know which commit you meant. Deliberate re-release of an older commit: `git push --no-verify`.
+`bun install --frozen-lockfile` automatically configures `core.hooksPath` to `.githooks` via the `prepare` script (`scripts/setup-githooks.mjs`, also run by `.devcontainer/setup.sh`). It skips in `CI` and preserves any custom `core.hooksPath` with a warning; if you skip `bun install` or want to override a custom path, run `git config core.hooksPath .githooks` manually.
+
+- **`.githooks/pre-commit`** blocks test-fixture author/committer identities and runs fast staged-file checks (`cargo fmt --check`, `design:gate`, `check:ipc`, `check:types`, `check:workflows`, `check:release`) matching only the paths you staged. Deliberate bypass: `git commit --no-verify`.
+- **`.githooks/pre-push`** refuses fixture-authored commits and a release tag that would publish the wrong tree. `release.yml` builds whatever commit the `v*` tag points at; only the machine holding both the tag and the work can know which commit you meant. Deliberate re-release of an older commit: `git push --no-verify`.
 
 Vite picks a free port from 5173 (then 5174–5193). Pin with `GITPULSE_DEV_PORT`.
 
