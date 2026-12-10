@@ -93,16 +93,16 @@ describe("pre-push release hook", () => {
     expect(hook).toContain("release-state.mjs ready");
     expect(hook).toContain("RELEASE_COMMIT=");
     expect(state).toContain('if (stage === "ready")');
-    for (const required of ["ci.yml", "coverage.yml"]) {
+    for (const required of ["ci.yml", "coverage.yml", "e2e-desktop.yml"]) {
       expect(state, `the gate no longer requires ${required}`).toContain(required);
     }
   });
 
-  it("checks CI locally because neither required workflow runs on the tag", () => {
-    // The hook's whole premise. If ci.yml or coverage.yml ever gained a tag
+  it("checks CI locally because none of the required workflows run on the tag", () => {
+    // The hook's whole premise. If ci.yml, coverage.yml, or e2e-desktop.yml ever gained a tag
     // trigger, pushing the tag would produce the runs the gate wants and this
     // check would become redundant — so the premise is asserted, not assumed.
-    for (const name of ["ci.yml", "coverage.yml"]) {
+    for (const name of ["ci.yml", "coverage.yml", "e2e-desktop.yml"]) {
       const text = readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
       const triggers = text.slice(text.indexOf("on:"), text.indexOf("concurrency:"));
       expect(triggers, `${name} has no push trigger`).toContain("branches:");

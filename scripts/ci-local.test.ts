@@ -370,7 +370,7 @@ describe("ci:local mirrors the workflows it stands in for", () => {
       });
     };
     expect(activeRunCommands("ci.yml", "design-lint")).toContain("bun run design:gate");
-    expect(activeRunCommands("release.yml", "tests")).toContain("bun run design:gate");
+    expect(activeRunCommands("release.yml", "tests-frontend")).toContain("bun run design:gate");
     const scripts = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).scripts as Record<string, string>;
     expect(scripts["design:gate"]).toBe("node scripts/design-lint.mjs --strict");
     // A failing design gate fails the run, like any other gate.

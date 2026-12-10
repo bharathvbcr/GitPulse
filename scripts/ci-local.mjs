@@ -192,7 +192,7 @@ export const GATES = [
     // docs/design/UI_RULES.md section 1, mechanically. --strict fails on any violation
     // outside the allow-list in scripts/design-lint.config.json (brand art, each with a
     // reason) and on a count that rose over the baseline; allowed and deferred hits are
-    // still printed. Enforced in ci.yml's Design Lint job and release.yml's tests job.
+    // still printed. Enforced in ci.yml's Design Lint job and release.yml's tests-frontend job.
     id: "design-lint",
     name: "Design lint (UI_RULES section 1)",
     program: "bun",
@@ -347,11 +347,10 @@ export const GATES = [
     covers: [
       `cargo nextest run --manifest-path ${CARGO_MANIFEST} --locked --profile ci --no-fail-fast --partition hash:\${{ matrix.shard }}/3`,
       `cargo nextest run --manifest-path ${CARGO_MANIFEST} --locked --profile ci --no-fail-fast --partition hash:\${{ matrix.shard }}/4`,
-      `cargo test --manifest-path ${CARGO_MANIFEST} --locked --no-fail-fast -- --nocapture --test-threads=1`,
     ],
     produces: ["lcov.info"],
     scratch: [{ kind: "cargo-llvm-cov", manifest: CARGO_MANIFEST }],
-    why: "ci.yml runs the suite across all three OSes as serial nextest shards (3 on Linux/macOS, 4 on Windows), while release.yml preflight, coverage.yml, and test-parallel.yml run in-process cargo test / cargo llvm-cov; here every test is its own process, four at a time. Instrumented on an 18-core Mac (2026-11-04, runs interleaved nextest, cargo test, nextest): 908 s and 813 s against 4,300 s, line coverage 90.5% both ways. What this cannot see, in-process CI suites still do: a test that fails only beside another in the same process (doctests run in the separate cargo-doctests gate)",
+    why: "ci.yml (3 shards on Linux/macOS, 4 on Windows) and release.yml (3 Linux shards) run the suite as serial nextest shards, while coverage.yml and test-parallel.yml run in-process cargo test / cargo llvm-cov; here every test is its own process, four at a time. Instrumented on an 18-core Mac (2026-11-04, runs interleaved nextest, cargo test, nextest): 908 s and 813 s against 4,300 s, line coverage 90.5% both ways. What this cannot see, in-process CI suites still do: a test that fails only beside another in the same process (doctests run in the separate cargo-doctests gate)",
   },
   {
     id: "cargo-doctests",

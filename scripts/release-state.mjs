@@ -43,9 +43,10 @@ export const MAX_WIPE_PASSES = 5;
 /**
  * Exact push-run job names that `prepare` and `ready` require to have completed
  * with `conclusion: "success"` before a release draft can be created or resumed.
- * Kept in lockstep with `.github/workflows/ci.yml` and `.github/workflows/coverage.yml`
- * via `scripts/ci-shards-contract.test.ts`, so a skipped shard, missing completeness
- * gate, or unrun platform check cannot slip past a green workflow-level conclusion.
+ * Kept in lockstep with `.github/workflows/ci.yml`, `.github/workflows/coverage.yml`,
+ * and `.github/workflows/e2e-desktop.yml` via `scripts/ci-shards-contract.test.ts`,
+ * so a skipped shard, missing completeness gate, or unrun platform check cannot
+ * slip past a green workflow-level conclusion.
  *
  * @type {Readonly<Record<string, readonly string[]>>}
  */
@@ -78,6 +79,10 @@ export const REQUIRED_WORKFLOW_JOBS = Object.freeze({
   ]),
   "coverage.yml": Object.freeze([
     "Generate Code Coverage Reports",
+  ]),
+  "e2e-desktop.yml": Object.freeze([
+    "Desktop E2E & Native WebKitGTK (ubuntu-22.04, X11 + Wayland)",
+    "Desktop E2E & Native WebView2 (windows-latest)",
   ]),
 });
 
@@ -687,7 +692,7 @@ export function runReleaseStage(options, run = runCommand) {
   }
   if (stage === "ready") {
     checkCheckout();
-    for (const workflow of ["ci.yml", "coverage.yml"]) requireSuccessfulPushRun(workflow);
+    for (const workflow of Object.keys(REQUIRED_WORKFLOW_JOBS)) requireSuccessfulPushRun(workflow);
     return { release_id: "", commit, tag, stage };
   }
   const tagIdentity = checkTag();
@@ -995,7 +1000,7 @@ export function runReleaseStage(options, run = runCommand) {
   if (stage === "prepare") {
     // The newest run must have completed successfully, including every matrix
     // leg. An older successful attempt cannot hide a newer failure/cancellation.
-    for (const workflow of ["ci.yml", "coverage.yml"]) requireSuccessfulPushRun(workflow);
+    for (const workflow of Object.keys(REQUIRED_WORKFLOW_JOBS)) requireSuccessfulPushRun(workflow);
     release = findExistingDraft();
     if (!release) {
       // Do not automatically retry a POST whose outcome is unknown. A rerun
