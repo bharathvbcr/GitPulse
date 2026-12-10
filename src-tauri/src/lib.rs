@@ -670,6 +670,94 @@ pub fn run() {
             // centre that failed to install is a fault the status readout has
             // to be able to report rather than a reason to have no worker.
             alerts::start(workbench::notifications::session_host(app.handle()));
+            {
+                use tauri::{Emitter as _, Manager as _};
+                let emit_app = app.handle().clone();
+                workbench::resume_scheduler::ResumeScheduler::shared().set_emitter(
+                    std::sync::Arc::new(move |event, payload| {
+                        let _ = emit_app.emit(event, payload);
+                    }),
+                );
+                let term_state = app.state::<terminal::TerminalSessions>().inner().clone();
+                workbench::resume_scheduler::ResumeScheduler::shared().set_terminal_handler(
+                    std::sync::Arc::new(move |info, _permit| {
+                        // The hook `error` (StopFailure) that schedules this
+                        // usually arrives while the agent TUI still holds the
+                        // terminal foreground, so a relaunch command typed
+                        // now would land as a prompt to the agent. Ask what
+                        // holds the foreground first: the agent gets a plain
+                        // continuation prompt, a bare shell gets the resume
+                        // command (only for a well-formed session id), and
+                        // anything else (an editor, a pager, unknown) gets
+                        // nothing.
+                        let fg = match terminal::foreground_fast(&term_state, &info.session_id) {
+                            Ok(fg) => fg.process,
+                            Err(err) => {
+                                log::warn!(
+                                    target: "terminal",
+                                    "rate-limit auto-resume skipped for {}: {err}",
+                                    info.session_id
+                                );
+                                return;
+                            }
+                        };
+                        let Some(process) = fg.as_deref().map(str::trim).filter(|p| !p.is_empty())
+                        else {
+                            log::warn!(
+                                target: "terminal",
+                                "rate-limit auto-resume skipped for {}: foreground process unknown",
+                                info.session_id
+                            );
+                            return;
+                        };
+                        let stem = process.trim_start_matches('-').to_ascii_lowercase();
+                        let is_shell = matches!(
+                            stem.as_str(),
+                            "zsh" | "bash" | "sh" | "fish" | "dash" | "csh" | "tcsh" | "ksh"
+                                | "nu" | "pwsh" | "powershell" | "powershell.exe" | "cmd"
+                                | "cmd.exe"
+                        );
+                        let safe_sid = info.provider_session_id.as_deref().filter(|sid| {
+                            !sid.is_empty()
+                                && sid
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                        });
+                        let cmd = if is_shell {
+                            match (info.provider.as_str(), safe_sid) {
+                                ("claude", Some(sid)) => format!("claude --resume {sid}\r"),
+                                ("codex", Some(sid)) => format!("codex resume {sid}\r"),
+                                _ => {
+                                    log::info!(
+                                        target: "terminal",
+                                        "rate-limit auto-resume skipped for {}: agent exited and no resumable session id",
+                                        info.session_id
+                                    );
+                                    return;
+                                }
+                            }
+                        } else if terminal::is_interactive_shell_or_editor(process) {
+                            log::info!(
+                                target: "terminal",
+                                "rate-limit auto-resume skipped for {}: '{process}' holds the foreground",
+                                info.session_id
+                            );
+                            return;
+                        } else {
+                            "Continue from where you left off.\r".to_owned()
+                        };
+                        if let Err(err) =
+                            terminal::write_to_session(&term_state, &info.session_id, &cmd)
+                        {
+                            log::warn!(
+                                target: "terminal",
+                                "rate-limit auto-resume write failed for {}: {err}",
+                                info.session_id
+                            );
+                        }
+                    }),
+                );
+            }
             // The host-load sampler: here and nowhere else, so only the app
             // process ever samples (`tests/host_load_sampler_scope.rs` pins
             // that). A second GitPulse beside this one loses the snapshot's
@@ -1166,6 +1254,9 @@ pub fn run() {
             cmd_terminal_listening_ports,
             cmd_terminal_listening_ports_batch,
             cmd_terminal_local_hostnames,
+            cmd_rate_limit_resumes_list,
+            cmd_rate_limit_resume_cancel,
+            cmd_rate_limit_resume_now,
             cmd_terminal_sessions,
             cmd_terminal_transcript,
             cmd_terminal_attach,

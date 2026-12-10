@@ -46,6 +46,7 @@ pub(crate) mod rate_governor;
 mod receipts;
 mod reconcile;
 mod refine;
+pub(crate) mod resume_scheduler;
 pub(crate) mod retention;
 pub mod review;
 mod send_to_agent;

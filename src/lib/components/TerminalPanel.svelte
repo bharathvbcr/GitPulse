@@ -94,7 +94,9 @@
     Bookmark,
     BookmarkPlus,
     TriangleAlert,
+    Clock,
   } from "@lucide/svelte";
+  import { formatCountdown, providerLabel, rateLimitResumeStore } from "../terminal/rateLimitResume.svelte";
   import LiveSpendHud from "./LiveSpendHud.svelte";
   import {
     captureSplitRecipe,
@@ -1758,6 +1760,18 @@
   const activeBackendSessionId = $derived(
     activeTab ? (backendSessionIdByTabId[activeTab.id] ?? null) : null,
   );
+  let rateLimitNow = $state(Date.now());
+  $effect(() => {
+    void rateLimitResumeStore.init();
+  });
+  $effect(() => {
+    if (!rateLimitResumeStore.hasAny()) return;
+    rateLimitNow = Date.now();
+    const timer = setInterval(() => {
+      rateLimitNow = Date.now();
+    }, 1000);
+    return () => clearInterval(timer);
+  });
   const activeChildTabs = $derived(
     childTabsForParent(tabState, activeBackendSessionId, tabStatuses),
   );
@@ -9006,6 +9020,44 @@
                   title="Keep session running in background tab and remove from split view"
                 >
                   <X size={11} />
+                </button>
+              </div>
+            {/if}
+            {#if rateLimitResumeStore.forSession(backendSessionIdByTabId[tab.id])}
+              {@const paneResume = rateLimitResumeStore.forSession(backendSessionIdByTabId[tab.id])!}
+              <div
+                class="terminal-rate-limit-strip shrink-0 px-2.5 py-1 flex items-center gap-2 text-micro border-b border-warn/25 bg-warn/10 text-textPrimary"
+                data-testid="terminal-rate-limit-strip"
+                role="status"
+                aria-live="polite"
+              >
+                <Clock size={12} class="text-warn shrink-0" aria-hidden="true" />
+                <span class="truncate min-w-0">
+                  <span class="font-medium text-warn">{providerLabel(paneResume.provider)}</span>
+                  · Auto-resume in
+                  <span class="font-mono tabular-nums font-semibold text-warn">{formatCountdown(paneResume.resume_at_ms, rateLimitNow)}</span>
+                  <span class="text-textMuted"> · Attempt {paneResume.attempt}/{paneResume.max_attempts}</span>
+                </span>
+                <span class="flex-1"></span>
+                <button
+                  type="button"
+                  class="gp-btn shrink-0"
+                  data-size="sm"
+                  data-variant="secondary"
+                  data-testid="terminal-rate-limit-resume-now"
+                  onclick={() => void rateLimitResumeStore.resumeNow(paneResume.session_id)}
+                >
+                  Resume now
+                </button>
+                <button
+                  type="button"
+                  class="gp-btn shrink-0"
+                  data-size="sm"
+                  data-variant="ghost"
+                  data-testid="terminal-rate-limit-cancel"
+                  onclick={() => void rateLimitResumeStore.cancel(paneResume.session_id)}
+                >
+                  Cancel
                 </button>
               </div>
             {/if}

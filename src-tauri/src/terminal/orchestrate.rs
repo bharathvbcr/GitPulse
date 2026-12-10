@@ -1070,6 +1070,14 @@ fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &B
                 if let Ok(mut tel) = record.telemetry.0.lock() {
                     tel.last_output_ms = clock_ms();
                 }
+                if record.launcher != "shell" {
+                    let text = String::from_utf8_lossy(&batch.bytes);
+                    let _ = record_agent_output_rate_limit(
+                        &record.launcher,
+                        &text,
+                        crate::workbench::rate_governor::RateGovernor::shared(),
+                    );
+                }
             }
             #[cfg(unix)]
             {
@@ -3939,7 +3947,6 @@ fn acquire_agent_launch_permit(
         .map_err(|wait| format!("swarm rate governor throttled {launcher} spawn: {wait}"))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn record_agent_output_rate_limit(
     launcher: &str,
     text: &str,

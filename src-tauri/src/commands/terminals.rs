@@ -596,6 +596,31 @@ pub fn cmd_terminal_local_hostnames() -> Vec<String> {
     crate::alerts::scan::local_host_names()
 }
 
+/// Lists all currently scheduled rate-limit auto-resumes for hosted terminal
+/// sessions (Mavi threads keep their own host-driven timer in `mavi::session`).
+#[tauri::command]
+pub fn cmd_rate_limit_resumes_list() -> Vec<crate::workbench::resume_scheduler::ScheduledResume> {
+    crate::workbench::resume_scheduler::ResumeScheduler::shared().list()
+}
+
+/// Cancels a scheduled rate-limit auto-resume for a hosted terminal session.
+#[tauri::command]
+pub fn cmd_rate_limit_resume_cancel(session_id: String) -> bool {
+    crate::workbench::resume_scheduler::ResumeScheduler::shared().cancel(&session_id)
+}
+
+/// Clears the cooldown timer and triggers immediate resume through `RateGovernor`.
+#[tauri::command(async)]
+pub async fn cmd_rate_limit_resume_now(
+    session_id: String,
+) -> Result<crate::workbench::resume_scheduler::ScheduledResume, String> {
+    tokio::task::spawn_blocking(move || {
+        crate::workbench::resume_scheduler::ResumeScheduler::shared().resume_now(&session_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Terminal hosts left running by an earlier GitPulse version (an older
 /// protocol) that still hold sessions, asked again now: each with its sessions,
 /// or why they could not be listed. Empty when there are none. Their sessions
