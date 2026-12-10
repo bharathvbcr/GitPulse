@@ -72,7 +72,8 @@ DevMap is the primary index. Before editing, use DevMap impact and source
 inspection to assess callers and risk. Before committing, review the full Git
 diff and query impact/affected tests for the changed symbols. Neither the
 index nor a skill replaces source review, regression tests, or the
-repository's required verification commands.
+repository's required verification commands (including `bun run design:gate` for
+strict UI design-rule parity with CI's `Design Lint` job).
 
 Use these installed DevMap skills for code navigation:
 
