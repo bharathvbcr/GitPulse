@@ -21,15 +21,13 @@ tauri_conf="$self_dir/../../src-tauri/tauri.conf.json"
 
 REAL_CODESIGN="${WAYLODE_REAL_CODESIGN:-${GITPULSE_REAL_CODESIGN:-}}"
 if [ -z "$REAL_CODESIGN" ]; then
-  for candidate in /usr/bin/codesign; do
-    if [ -x "$candidate" ]; then
-      cand_real=$(cd "$(dirname "$candidate")" && pwd -P)/$(basename "$candidate")
-      if [ "$cand_real" != "$self_dir/$(basename "$0")" ]; then
-        REAL_CODESIGN="$candidate"
-        break
-      fi
+  candidate=/usr/bin/codesign
+  if [ -x "$candidate" ]; then
+    cand_real=$(cd "$(dirname "$candidate")" && pwd -P)/$(basename "$candidate")
+    if [ "$cand_real" != "$self_dir/$(basename "$0")" ]; then
+      REAL_CODESIGN="$candidate"
     fi
-  done
+  fi
 fi
 
 if [ -z "$REAL_CODESIGN" ]; then
@@ -103,7 +101,7 @@ while read -r helper; do
 
   helper_args=("$@")
   last=$((${#helper_args[@]} - 1))
-  helper_args[$last]="$helper_path"
+  helper_args[last]="$helper_path"
 
   echo "[waylode-codesign] nested helper first: $helper_path" >&2
   if ! "$REAL_CODESIGN" "${helper_args[@]}"; then

@@ -42,6 +42,7 @@
     "check:release": "node scripts/check-release-version.mjs",
     "check:coverage": "node scripts/check-coverage-floor.mjs",
     "check:workflows": "node scripts/check-workflows.mjs",
+    "check:shell": "node scripts/check-shell.mjs",
     "check:vendor-schema": "node scripts/check-vendor-schema.mjs",
     "check:schema-parity": "node scripts/check-schema-parity.mjs",
     "check:brand-assets": "node scripts/generate-brand-assets.mjs --check",
