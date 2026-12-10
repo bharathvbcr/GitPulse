@@ -639,6 +639,24 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     background-color: rgb(var(--c-accent) / 0.12);
     color: rgb(var(--c-accent));
   }
+  &[data-inactive="true"] {
+    background-color: rgb(var(--c-surface));
+    border-left: 2px dashed var(--gp-edge);
+    color: rgb(var(--c-text-muted));
+  }
+}
+
+@utility gp-surface-tint {
+  /* Opaque accent-tinted surface for selected cards, banners, and rows:
+     paints a 4% accent wash over opaque --c-surface so secondary text stays at
+     4.5:1+ regardless of the surface beneath it, and promotes nested .gp-label
+     headings to primary ink (--c-text). */
+  background-color: rgb(var(--c-surface));
+  background-image: linear-gradient(rgb(var(--c-accent) / 0.04), rgb(var(--c-accent) / 0.04));
+  color: rgb(var(--c-text));
+  & .gp-label {
+    color: rgb(var(--c-text));
+  }
 }
 
 /* ---- Page layout (design language section 7a) ----------------------------
