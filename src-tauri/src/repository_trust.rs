@@ -1782,6 +1782,11 @@ fn lock_directory(root: &Path) -> Result<Option<File>, CommandError> {
 /// The lock file's name. A leading dot keeps it out of migration and listing.
 const STORE_LOCK: &str = ".store.lock";
 
+/// Completion sentinel written once [`migrate_store`] finishes a full pass
+/// without hitting [`MAX_MIGRATION_ENTRIES`]. A leading dot keeps it out of
+/// migration and listing.
+const MIGRATION_SENTINEL: &str = ".migrated-v1";
+
 /// Renames `source` to `dest` and never replaces an existing `dest`: the
 /// kernel refuses with `AlreadyExists` when the name is taken. `fs::rename`
 /// replaces silently, which is how a grant saved between a free-name check and
@@ -2220,6 +2225,10 @@ fn default_hasher_digest(path: &Path) -> u64 {
 /// repository's record is not replaced. The desktop calls this once, off the
 /// main thread. MCP and `gitpulsed` stay read-only and must not call it.
 pub fn migrate_store(root: &Path) -> Result<(), CommandError> {
+    let sentinel = root.join(MIGRATION_SENTINEL);
+    if fs::symlink_metadata(&sentinel).is_ok_and(|meta| meta.is_file()) {
+        return Ok(());
+    }
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -2242,8 +2251,14 @@ pub fn migrate_store(root: &Path) -> Result<(), CommandError> {
     // 4096-entry cap), so a revoke waits for it rather than interleaving with
     // it, and the lock is not re-taken per record.
     if let Err(error) = with_store_lock(root, || {
+        if fs::symlink_metadata(&sentinel).is_ok_and(|meta| meta.is_file()) {
+            return Ok(());
+        }
         for path in &paths {
             migrate_entry(root, path);
+        }
+        if !stopped_early {
+            write_migration_sentinel(&sentinel);
         }
         Ok(())
     }) {
@@ -2256,6 +2271,27 @@ pub fn migrate_store(root: &Path) -> Result<(), CommandError> {
         );
     }
     Ok(())
+}
+
+fn write_migration_sentinel(sentinel: &Path) {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    match opts.open(sentinel) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            log::warn!(
+                target: "trust",
+                "could not write repository trust migration sentinel {}: {error}",
+                sentinel.display()
+            );
+        }
+    }
 }
 
 fn migrate_entry(root: &Path, path: &Path) {
@@ -4886,6 +4922,60 @@ mod tests {
         }
         assert_eq!(renamed, MAX_MIGRATION_ENTRIES);
         assert_eq!(left, 1);
+        assert!(
+            !storage.path().join(MIGRATION_SENTINEL).exists(),
+            "sentinel must not be written when migration stopped early at MAX_MIGRATION_ENTRIES"
+        );
+    }
+
+    #[test]
+    fn trust_persistence_migrate_store_writes_sentinel_and_short_circuits_second_call() {
+        let repo = fixture();
+        let other = fixture();
+        let storage = tempfile::tempdir().unwrap();
+        let current = identity(repo.path().to_str().unwrap()).unwrap();
+        let second = identity(other.path().to_str().unwrap()).unwrap();
+
+        let previous = storage.path().join(default_hasher_record_name(
+            &current.common_dir.path,
+            ".repository.json",
+        ));
+        fs::write(
+            &previous,
+            serde_json::to_vec(&approval_for(&current)).unwrap(),
+        )
+        .unwrap();
+
+        let sentinel = storage.path().join(MIGRATION_SENTINEL);
+        assert!(!sentinel.exists());
+        migrate_store(storage.path()).unwrap();
+        assert!(
+            fs::symlink_metadata(&sentinel).is_ok_and(|meta| meta.is_file()),
+            "completed migration must write the dot-prefixed sentinel"
+        );
+
+        // Drop a new legacy-named record into the already-migrated store.
+        // Because the sentinel is present, a second migrate_store call must
+        // short-circuit at entry without scanning or parsing any JSON records.
+        let late_legacy = storage.path().join(default_hasher_record_name(
+            &second.common_dir.path,
+            ".repository.json",
+        ));
+        let late_stable = repository_record(storage.path(), &second.common_dir.path);
+        fs::write(
+            &late_legacy,
+            serde_json::to_vec(&approval_for(&second)).unwrap(),
+        )
+        .unwrap();
+
+        migrate_store(storage.path()).unwrap();
+        if late_legacy != late_stable {
+            assert!(
+                late_legacy.exists(),
+                "second migrate_store call must short-circuit without scanning or renaming"
+            );
+            assert!(!late_stable.exists());
+        }
     }
 
     /// How many times the cost of reading every record once a pass over the

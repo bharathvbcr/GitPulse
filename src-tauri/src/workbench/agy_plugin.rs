@@ -404,7 +404,22 @@ fn check_existing_ancestors_no_symlink(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_regular_file(path: &Path, contents: &[u8], executable: bool) -> Result<(), String> {
+fn read_regular_file_bytes(path: &Path, expected_len: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path).ok()?;
+    let mut buf = Vec::with_capacity(expected_len);
+    file.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn write_regular_file(path: &Path, contents: &[u8], executable: bool) -> Result<bool, String> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -416,6 +431,23 @@ fn write_regular_file(path: &Path, contents: &[u8], executable: bool) -> Result<
                 "refusing to overwrite non-regular entry at {}",
                 path.display()
             ));
+        }
+        if meta.is_file() && meta.len() == contents.len() as u64 {
+            #[cfg(unix)]
+            let mode_matches = {
+                use std::os::unix::fs::PermissionsExt;
+                let expected_mode = if executable { 0o755 } else { 0o644 };
+                (meta.permissions().mode() & 0o777) == expected_mode
+            };
+            #[cfg(not(unix))]
+            let mode_matches = true;
+
+            if mode_matches
+                && read_regular_file_bytes(path, contents.len())
+                    .is_some_and(|existing| existing == contents)
+            {
+                return Ok(false);
+            }
         }
     }
     let parent = path
@@ -462,7 +494,7 @@ fn write_regular_file(path: &Path, contents: &[u8], executable: bool) -> Result<
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("could not replace {}: {e}", path.display()));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn rewrite_agy_hooks_for(
@@ -725,6 +757,53 @@ pub(crate) fn resolve_antigravity_config_dir(
     Ok(home.join(".gemini").join("config"))
 }
 
+fn compute_sync_digest(plugin_dir: &Path, mcp_bin: &Path, hook_bin: &Path) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"waylode-agy-plugin-v1\0");
+    hasher.update(if cfg!(windows) {
+        b"windows\0".as_slice()
+    } else {
+        b"unix\0".as_slice()
+    });
+    hasher.update(plugin_dir.as_os_str().as_encoded_bytes());
+    hasher.update(b"\0");
+    hasher.update(mcp_bin.as_os_str().as_encoded_bytes());
+    hasher.update(b"\0");
+    hasher.update(hook_bin.as_os_str().as_encoded_bytes());
+    hasher.update(b"\0");
+    hasher.update(PLUGIN_JSON.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(HOOKS_JSON.as_bytes());
+    hasher.update(b"\0");
+    for (skill_name, skill_body) in SKILLS {
+        hasher.update(skill_name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(skill_body.as_bytes());
+        hasher.update(b"\0");
+    }
+    for (skill_name, rel_path, contents) in SKILL_SUBFILES {
+        hasher.update(skill_name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(rel_path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(contents.as_bytes());
+        hasher.update(b"\0");
+    }
+    let bytes = hasher.finalize();
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+fn format_producer_marker(digest: &str) -> String {
+    format!("{PRODUCER_MARKER_BODY}digest={digest}\n")
+}
+
 /// Synchronizes `<gemini_config>/plugins/waylode` deterministically, honoring
 /// `ANTIGRAVITY_HOME` when provided, and removes any legacy managed
 /// `<gemini_config>/plugins/gitpulse` directory marked with `.gitpulse-managed`.
@@ -735,6 +814,16 @@ pub(crate) fn sync_under_home_with(
     mcp_bin: Option<&Path>,
     hook_bin: Option<&Path>,
 ) -> Result<(), String> {
+    sync_under_home_with_stats(home_root, agy_home, enabled, mcp_bin, hook_bin).map(|_| ())
+}
+
+fn sync_under_home_with_stats(
+    home_root: Option<&Path>,
+    agy_home: Option<&Path>,
+    enabled: bool,
+    mcp_bin: Option<&Path>,
+    hook_bin: Option<&Path>,
+) -> Result<usize, String> {
     let config_dir = resolve_antigravity_config_dir(home_root, agy_home)?;
     let plugins_dir = config_dir.join("plugins");
     let plugin_dir = plugins_dir.join("waylode");
@@ -743,7 +832,8 @@ pub(crate) fn sync_under_home_with(
     cleanup_legacy_gitpulse_plugin(&plugins_dir);
 
     if !enabled {
-        return remove_managed_plugin(&plugin_dir);
+        remove_managed_plugin(&plugin_dir)?;
+        return Ok(0);
     }
 
     let (Some(mcp_bin), Some(hook_bin)) = (mcp_bin, hook_bin) else {
@@ -769,11 +859,15 @@ pub(crate) fn sync_under_home_with(
     ensure_non_symlink_dir(&plugins_dir)?;
     ensure_non_symlink_dir(&plugin_dir)?;
 
-    write_regular_file(
+    let mut written = 0usize;
+    let marker_body = format_producer_marker(&compute_sync_digest(&plugin_dir, mcp_bin, hook_bin));
+    if write_regular_file(
         &plugin_dir.join(PRODUCER_MARKER),
-        PRODUCER_MARKER_BODY.as_bytes(),
+        marker_body.as_bytes(),
         false,
-    )?;
+    )? {
+        written += 1;
+    }
 
     let bin_dir = plugin_dir.join("bin");
     ensure_non_symlink_dir(&bin_dir)?;
@@ -788,14 +882,20 @@ pub(crate) fn sync_under_home_with(
     };
     let wrapper_mcp = bin_dir.join(mcp_wrapper_name);
     let wrapper_hook = bin_dir.join(hook_wrapper_name);
-    write_regular_file(&wrapper_mcp, build_mcp_wrapper(mcp_bin).as_bytes(), true)?;
-    write_regular_file(&wrapper_hook, build_hook_wrapper(hook_bin).as_bytes(), true)?;
+    if write_regular_file(&wrapper_mcp, build_mcp_wrapper(mcp_bin).as_bytes(), true)? {
+        written += 1;
+    }
+    if write_regular_file(&wrapper_hook, build_hook_wrapper(hook_bin).as_bytes(), true)? {
+        written += 1;
+    }
 
-    write_regular_file(
+    if write_regular_file(
         &plugin_dir.join("plugin.json"),
         PLUGIN_JSON.as_bytes(),
         false,
-    )?;
+    )? {
+        written += 1;
+    }
 
     let mut mcp_json = serde_json::to_string_pretty(&json!({
         "mcpServers": {
@@ -807,7 +907,9 @@ pub(crate) fn sync_under_home_with(
     }))
     .map_err(|e| e.to_string())?;
     mcp_json.push('\n');
-    write_regular_file(&plugin_dir.join("mcp.json"), mcp_json.as_bytes(), false)?;
+    if write_regular_file(&plugin_dir.join("mcp.json"), mcp_json.as_bytes(), false)? {
+        written += 1;
+    }
 
     let mut mcp_config_json = serde_json::to_string_pretty(&json!({
         "mcpServers": {
@@ -818,18 +920,22 @@ pub(crate) fn sync_under_home_with(
     }))
     .map_err(|e| e.to_string())?;
     mcp_config_json.push('\n');
-    write_regular_file(
+    if write_regular_file(
         &plugin_dir.join("mcp_config.json"),
         mcp_config_json.as_bytes(),
         false,
-    )?;
+    )? {
+        written += 1;
+    }
 
     let rewritten_hooks = rewrite_agy_hooks_for(HOOKS_JSON, &wrapper_hook, cfg!(windows))?;
-    write_regular_file(
+    if write_regular_file(
         &plugin_dir.join("hooks.json"),
         rewritten_hooks.as_bytes(),
         false,
-    )?;
+    )? {
+        written += 1;
+    }
 
     let skills_root = plugin_dir.join("skills");
     ensure_non_symlink_dir(&skills_root)?;
@@ -855,11 +961,13 @@ pub(crate) fn sync_under_home_with(
     for (skill_name, skill_body) in SKILLS {
         let skill_dir = skills_root.join(skill_name);
         ensure_non_symlink_dir(&skill_dir)?;
-        write_regular_file(
+        if write_regular_file(
             &skill_dir.join("SKILL.md"),
             for_antigravity(skill_name, skill_body).as_bytes(),
             false,
-        )?;
+        )? {
+            written += 1;
+        }
     }
     for (skill_name, rel_path, contents) in SKILL_SUBFILES {
         let skill_dir = skills_root.join(skill_name);
@@ -869,10 +977,12 @@ pub(crate) fn sync_under_home_with(
                 ensure_non_symlink_dir(parent)?;
             }
         }
-        write_regular_file(&subfile, contents.as_bytes(), false)?;
+        if write_regular_file(&subfile, contents.as_bytes(), false)? {
+            written += 1;
+        }
     }
 
-    Ok(())
+    Ok(written)
 }
 
 /// Whether Waylode's Antigravity plugin is staged, read without touching the disk's state.
@@ -1670,5 +1780,92 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".waylode-tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn sync_is_idempotent_and_rewrites_only_changed_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let bin_dir = tmp.path().join("bins");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let mcp = make_dummy_bin(&bin_dir, "waylode-mcp");
+        let hook = make_dummy_bin(&bin_dir, "waylode-hook");
+
+        let first_writes =
+            sync_under_home_with_stats(Some(&home), None, true, Some(&mcp), Some(&hook))
+                .expect("initial sync");
+        assert_eq!(first_writes, 22, "initial sync must stage all 22 files");
+
+        let plugin_dir = home.join(".gemini/config/plugins/waylode");
+        let marker = std::fs::read_to_string(plugin_dir.join(PRODUCER_MARKER)).unwrap();
+        assert!(
+            marker.starts_with(PRODUCER_MARKER_BODY) && marker.contains("digest="),
+            "producer marker must include deterministic digest: {marker:?}"
+        );
+
+        // Second call with unchanged inputs must perform zero writes.
+        let second_writes =
+            sync_under_home_with_stats(Some(&home), None, true, Some(&mcp), Some(&hook))
+                .expect("steady-state sync");
+        assert_eq!(
+            second_writes, 0,
+            "unchanged steady-state sync must skip rewriting all 22 files"
+        );
+
+        // Modifying one file on disk must rewrite only that file.
+        let plugin_json_path = plugin_dir.join("plugin.json");
+        std::fs::write(&plugin_json_path, b"{\"tampered\":true}\n").unwrap();
+        let repaired_writes =
+            sync_under_home_with_stats(Some(&home), None, true, Some(&mcp), Some(&hook))
+                .expect("repair modified file");
+        assert_eq!(
+            repaired_writes, 1,
+            "modifying one file on disk must rewrite only that file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&plugin_json_path).unwrap(),
+            PLUGIN_JSON
+        );
+
+        // Changing permissions on an executable wrapper on Unix must rewrite only that wrapper.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mcp_wrapper = plugin_dir.join("bin/waylode-mcp");
+            std::fs::set_permissions(&mcp_wrapper, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let chmod_writes =
+                sync_under_home_with_stats(Some(&home), None, true, Some(&mcp), Some(&hook))
+                    .expect("repair wrapper permissions");
+            assert_eq!(
+                chmod_writes, 1,
+                "changing mode on one wrapper must rewrite only that wrapper"
+            );
+            assert_eq!(
+                std::fs::metadata(&mcp_wrapper)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+        }
+
+        // Changing a binary path must update the digest marker and only the affected wrapper.
+        let bin_dir_v2 = tmp.path().join("bins-v2");
+        std::fs::create_dir_all(&bin_dir_v2).unwrap();
+        let mcp_v2 = make_dummy_bin(&bin_dir_v2, "waylode-mcp");
+        let upgrade_writes =
+            sync_under_home_with_stats(Some(&home), None, true, Some(&mcp_v2), Some(&hook))
+                .expect("upgrade mcp binary path");
+        assert_eq!(
+            upgrade_writes, 2,
+            "changing mcp_bin must rewrite only .waylode-managed and the mcp wrapper"
+        );
+        let updated_marker = std::fs::read_to_string(plugin_dir.join(PRODUCER_MARKER)).unwrap();
+        assert_ne!(
+            marker, updated_marker,
+            "digest must change when binary paths change"
+        );
     }
 }
