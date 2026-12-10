@@ -2,6 +2,7 @@ import {
   assertNoRawKeyMaterial,
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
+  assertValidSignedWorkspaceTxCommit,
   type ApprovalDecisionKind,
   type BiometricStepUpResult,
   type DecryptedPushPreview,
@@ -12,6 +13,8 @@ import {
   type NativeWaylodeCryptoBinding,
   type NativeSteeringSheetOutcome,
   type NativeSteeringSheetRequest,
+  type NativeWorkspaceTxSheetOutcome,
+  type NativeWorkspaceTxSheetRequest,
   type RelayAuthHeaders,
   type SignedApprovalDecision,
   type TunnelInitiatorParams,
@@ -212,6 +215,58 @@ export const WaylodeCrypto = {
       if (outcome.computed_text_sha256 && sc.text_sha256 !== outcome.computed_text_sha256) {
         throw new Error(
           "SECURITY VIOLATION (Opus #23 P1): SignedSteeringConfirm text_sha256 does not match computed hash.",
+        );
+      }
+    }
+    return outcome;
+  },
+
+  /**
+   * Presents the native/Rust hardware P-256 signing sheet for a planned host workspace transaction.
+   * One biometric signature authorizes the canonical `plan_sha256` (`gitpulse-workspace-tx/v1\n`).
+   */
+  async presentWorkspaceTxSheet(
+    request: NativeWorkspaceTxSheetRequest,
+  ): Promise<NativeWorkspaceTxSheetOutcome> {
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (request.expires_at <= nowSec) {
+      return {
+        status: "expired",
+        error_message: "Workspace transaction plan has expired; re-plan on host.",
+      };
+    }
+    if (!/^[0-9a-f]{64}$/.test(request.plan_sha256)) {
+      return {
+        status: "error",
+        error_message: "Invalid workspace transaction plan_sha256.",
+      };
+    }
+    const binding = resolveNativeBinding();
+    if (typeof binding.presentWorkspaceTxSheet !== "function") {
+      return {
+        status: "error",
+        error_message:
+          "Native presentWorkspaceTxSheet unavailable in this build. Rebuild expo-dev-client with Rust UniFFI.",
+      };
+    }
+    const outcome = await binding.presentWorkspaceTxSheet(request);
+    assertNoRawKeyMaterial(outcome, "presentWorkspaceTxSheet");
+    if (outcome.status === "signed") {
+      if (!outcome.signed_commit) {
+        throw new Error(
+          "Native workspace tx sheet returned status='signed' without signed_commit.",
+        );
+      }
+      assertValidSignedWorkspaceTxCommit(outcome.signed_commit);
+      const sc = outcome.signed_commit;
+      if (
+        sc.host_id !== request.host_id ||
+        sc.tx_id !== request.tx_id ||
+        sc.session_key !== request.session_key ||
+        sc.plan_sha256 !== request.plan_sha256
+      ) {
+        throw new Error(
+          "SECURITY VIOLATION: SignedWorkspaceTxCommit metadata does not match planned workspace transaction.",
         );
       }
     }

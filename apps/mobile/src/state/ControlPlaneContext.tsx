@@ -4,6 +4,7 @@ import {
   type DevicePublicKeys,
   type NativeApprovalSheetOutcome,
   type NativeSteeringSheetOutcome,
+  type NativeWorkspaceTxSheetOutcome,
 } from "@waylode/crypto";
 import {
   ControlPlaneClient,
@@ -17,10 +18,14 @@ import {
 import {
   type ApprovalTicket,
   type SessionSnapshot,
+  type SignedWorkspaceTxCommit,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
   type SteeringPreviewResp,
+  type WorkspaceInspectReq,
+  type WorkspaceTxPlan,
+  type WorkspaceTxPlanReq,
 } from "../protocol/types";
 import { registerApprovalNotificationPresentation, type ApprovalNotificationsModule } from "../notifications/approvalPresentation";
 import {
@@ -55,6 +60,13 @@ export interface ControlPlaneContextValue {
   readonly revokeDevice: (deviceId: string) => Promise<void>;
   readonly dismissBanner: (bannerId: string) => void;
   readonly resyncNow: () => void;
+  readonly requestWorkspaceInspection: (req: WorkspaceInspectReq) => void;
+  readonly requestWorkspaceTxPlan: (req: WorkspaceTxPlanReq) => void;
+  readonly commitWorkspaceTx: (commit: SignedWorkspaceTxCommit) => void;
+  readonly launchNativeWorkspaceTxSheet: (
+    session: SessionSnapshot,
+    plan: WorkspaceTxPlan,
+  ) => Promise<NativeWorkspaceTxSheetOutcome>;
 }
 
 const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null);
@@ -247,6 +259,31 @@ export function ControlPlaneProvider({
       revokeDevice: (deviceId) => client.revokeDevice(deviceId),
       dismissBanner: (bannerId) => client.dismissBanner(bannerId),
       resyncNow: () => client.requestInboxSnapshot(),
+      requestWorkspaceInspection: (req) => client.requestWorkspaceInspection(req),
+      requestWorkspaceTxPlan: (req) => client.requestWorkspaceTxPlan(req),
+      commitWorkspaceTx: (commit) => client.commitWorkspaceTx(commit),
+      async launchNativeWorkspaceTxSheet(
+        session: SessionSnapshot,
+        plan: WorkspaceTxPlan,
+      ): Promise<NativeWorkspaceTxSheetOutcome> {
+        const outcome = await WaylodeCrypto.presentWorkspaceTxSheet({
+          host_id: plan.host_id,
+          tx_id: plan.tx_id,
+          session_key: plan.session_key,
+          recipe: plan.recipe,
+          plan_sha256: plan.plan_sha256,
+          repo_label: session.repo_label,
+          step_summaries: plan.steps.map(
+            (step) => `${step.step_index + 1}. ${step.label} (${step.command_preview})`,
+          ),
+          warnings: plan.warnings ?? [],
+          expires_at: plan.expires_at,
+        });
+        if (outcome.status === "signed" && outcome.signed_commit) {
+          client.commitWorkspaceTx(outcome.signed_commit);
+        }
+        return outcome;
+      },
     }),
     [state, deviceKeys, client],
   );

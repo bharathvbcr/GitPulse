@@ -22,14 +22,20 @@ use tokio_tungstenite::tungstenite::Message;
 pub use waylode_protocol::canonical::steering_text_sha256_hex;
 pub use waylode_protocol::crypto::{
     sign_relay_request, verify_approval_decision, verify_steering_confirm,
-    EpochHandshakeReplayGuard, NoiseHandshake, RelayAuthHeaders, RevocationPolicy, TunnelSession,
-    DEVICE_HEADER, NOISE_PARAMS, REPLAY_WINDOW_SIZE, SIGNATURE_HEADER, TIMESTAMP_HEADER,
+    verify_workspace_tx_commit, EpochHandshakeReplayGuard, NoiseHandshake, RelayAuthHeaders,
+    RevocationPolicy, TunnelSession, DEVICE_HEADER, NOISE_PARAMS, REPLAY_WINDOW_SIZE,
+    SIGNATURE_HEADER, TIMESTAMP_HEADER,
 };
 pub use waylode_protocol::wire::{
     ApprovalChannel, ApprovalDecisionKind, ApprovalOutcome, ApprovalResolvedEvent, ApprovalTicket,
-    CapabilitySet, ControlPlaneEvent, DeviceCertificate, FrameClass, OuterFrame, SessionSnapshot,
-    SignedApprovalDecision, SignedSteeringConfirm, SubagentSummary, WakePushFrame, GPTF_VERSION,
-    MAX_CONTROL_FRAME_BYTES, MAX_PTY_FRAME_BYTES,
+    BlastRadiusSummary, CapabilitySet, ControlPlaneEvent, DeviceCertificate, DiffHunkFile,
+    FrameClass, OuterFrame, SessionSnapshot, SignedApprovalDecision, SignedSteeringConfirm,
+    SignedWorkspaceTxCommit, SubagentSummary, WakePushFrame, WorkspaceInspectReq,
+    WorkspaceInspectionPayload, WorkspacePlannedStep, WorkspaceRecipeKind, WorkspaceStepKind,
+    WorkspaceStepReceipt, WorkspaceStepStatus, WorkspaceStreamAck, WorkspaceStreamChunk,
+    WorkspaceStreamKind, WorkspaceTxOutcome, WorkspaceTxPlan, WorkspaceTxPlanReq,
+    WorkspaceTxResult, GPTF_VERSION, MAX_CONTROL_FRAME_BYTES, MAX_PTY_FRAME_BYTES,
+    MAX_WORKSPACE_FRAME_BYTES,
 };
 use waylode_protocol::ProtocolError;
 
@@ -422,6 +428,7 @@ impl HostNoiseManager {
             let max_wire = match class {
                 FrameClass::Pty => MAX_PTY_FRAME_BYTES,
                 FrameClass::Control | FrameClass::Approval => MAX_CONTROL_FRAME_BYTES,
+                FrameClass::Workspace => MAX_WORKSPACE_FRAME_BYTES,
             };
             if wire_ct.len() > max_wire {
                 return Err(ProtocolError::TooLarge(format!(
@@ -443,6 +450,25 @@ impl HostNoiseManager {
             });
         }
         Ok(frames)
+    }
+
+    /// Encrypts a sequence of [`WorkspaceStreamChunk`]s as [`FrameClass::Workspace`]
+    /// outer frames for every active paired mobile session, enforcing per-frame
+    /// `MAX_WORKSPACE_FRAME_BYTES` and replay-protected Noise transport sequences.
+    pub fn broadcast_workspace_chunks(
+        &mut self,
+        ttl_sec: u32,
+        chunks: &[WorkspaceStreamChunk],
+    ) -> Result<Vec<OuterFrame>, ProtocolError> {
+        let mut out = Vec::with_capacity(chunks.len() * self.sessions.len());
+        for chunk in chunks {
+            let event = ControlPlaneEvent::WorkspaceStreamChunk {
+                chunk: chunk.clone(),
+            };
+            let frames = self.broadcast_event(FrameClass::Workspace, ttl_sec, &event)?;
+            out.extend(frames);
+        }
+        Ok(out)
     }
 
     /// Decrypts an inbound `GPTF` v1 [`OuterFrame`] from `frame.from_device`
@@ -495,6 +521,7 @@ impl HostNoiseManager {
         let max_wire = match frame.class {
             FrameClass::Pty => MAX_PTY_FRAME_BYTES,
             FrameClass::Control | FrameClass::Approval => MAX_CONTROL_FRAME_BYTES,
+            FrameClass::Workspace => MAX_WORKSPACE_FRAME_BYTES,
         };
         if wire_ct.len() > max_wire {
             return Err(ProtocolError::TooLarge(format!(

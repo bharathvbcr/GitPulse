@@ -10,6 +10,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./protocol": "./src/protocol/types.ts",
+    "./workspace-stream": "./src/protocol/workspaceStream.ts",
     "./agents": "./src/agents/plane.ts",
     "./capabilities": "./src/agents/capabilities.ts",
     "./diff": "./src/diff/wordDiff.ts",
