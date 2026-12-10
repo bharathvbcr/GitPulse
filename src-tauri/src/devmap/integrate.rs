@@ -240,8 +240,12 @@ fn entries_from(
         // preview over-discloses rather than under-discloses.
         let disposition = text(item, "disposition");
         let changed = match disposition.as_deref() {
-            Some("created") | Some("updated") => true,
-            Some("unchanged") | Some("not_ours") => false,
+            Some("created") | Some("updated") | Some("adopted") => true,
+            Some("unchanged")
+            | Some("not_ours")
+            | Some("linked")
+            | Some("malformed_block")
+            | Some("refused") => false,
             Some(_) | None => item
                 .get("changed")
                 .and_then(Value::as_bool)
@@ -257,7 +261,7 @@ fn entries_from(
                     "already current".into()
                 }
             }),
-            note: text(item, "note"),
+            note: text(item, "note").or_else(|| text(item, "reason")),
             changed,
             outside_repo,
         });
@@ -330,7 +334,7 @@ fn parse_plan(
         });
     }
 
-    let notes = payload
+    let mut notes: Vec<String> = payload
         .get("notes")
         .and_then(Value::as_array)
         .map(|items| {
@@ -341,6 +345,48 @@ fn parse_plan(
                 .collect()
         })
         .unwrap_or_default();
+
+    for entry in &entries {
+        if entry.kind == IntegrationKind::Guide
+            && matches!(entry.disposition.as_str(), "malformed_block" | "refused")
+        {
+            match entry.note.as_deref() {
+                Some(reason) => {
+                    notes.push(format!("{}: {} — {reason}", entry.path, entry.disposition))
+                }
+                None => notes.push(format!("{}: {}", entry.path, entry.disposition)),
+            }
+        }
+    }
+    if let Some(kept) = payload.get("kept_foreign").and_then(Value::as_array) {
+        for path in kept
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        {
+            notes.push(format!("Kept foreign file untouched: {path}"));
+        }
+    }
+    match payload.get("skills_withheld") {
+        Some(Value::String(withheld)) if !withheld.trim().is_empty() => {
+            notes.push(format!(
+                "Skills withheld: enabled plugin already ships them at {}",
+                withheld.trim()
+            ));
+        }
+        Some(Value::Array(items)) => {
+            for withheld in items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+            {
+                notes.push(format!("Skills withheld: {withheld}"));
+            }
+        }
+        _ => {}
+    }
 
     let protected = entries
         .iter()
@@ -676,5 +722,121 @@ mod tests {
         let agy_note = host_cli_preflight_note(IntegrationHost::Antigravity, false)
             .expect("absent agy CLI emits preflight note");
         assert!(agy_note.contains("Antigravity CLI (`agy`)"));
+    }
+
+    #[test]
+    fn replay_all_guide_dispositions_and_withheld_fields() {
+        let payload = json!({
+            "host": "claude",
+            "scope": "all",
+            "servers_only": false,
+            "guides": [
+                {"path": "/w/project/created.md", "disposition": "created", "block": false, "reason": null},
+                {"path": "/w/project/updated.md", "disposition": "updated", "block": true, "reason": null},
+                {"path": "/w/project/adopted.md", "disposition": "adopted", "block": true, "reason": null},
+                {"path": "/w/project/unchanged.md", "disposition": "unchanged", "block": false, "reason": null},
+                {"path": "/w/project/not_ours.md", "disposition": "not_ours", "block": false, "reason": null},
+                {"path": "/w/project/linked.md", "disposition": "linked", "block": false, "reason": null},
+                {
+                    "path": "/w/project/malformed.md",
+                    "disposition": "malformed_block",
+                    "block": true,
+                    "reason": "unclosed devmap marker"
+                },
+                {
+                    "path": "/w/project/refused.md",
+                    "disposition": "refused",
+                    "block": false,
+                    "reason": "symlink target escapes repository"
+                }
+            ],
+            "skills_written": [],
+            "skills_differing": [],
+            "skills_withheld": "/home/u/.claude/plugins/devmap/skills",
+            "global_mcp": [],
+            "project_mcp": [],
+            "hooks": [],
+            "servers": [],
+            "notes": ["existing kernel note"],
+            "kept_foreign": ["/w/project/.claude/skills/custom/SKILL.md"],
+            "dry_run": true,
+            "check": false,
+            "check_ok": false
+        });
+        let plan = parse_plan(IntegrationHost::Claude, &repo(), &payload, false);
+
+        let by_name = |name: &str| {
+            plan.entries
+                .iter()
+                .find(|entry| entry.path.ends_with(name))
+                .unwrap_or_else(|| panic!("missing entry for {name}"))
+        };
+
+        assert!(by_name("created.md").changed);
+        assert!(by_name("updated.md").changed);
+        assert!(by_name("adopted.md").changed);
+        assert!(!by_name("unchanged.md").changed);
+        assert!(!by_name("not_ours.md").changed);
+        assert!(!by_name("linked.md").changed);
+        assert!(!by_name("malformed.md").changed);
+        assert!(!by_name("refused.md").changed);
+
+        assert_eq!(
+            by_name("malformed.md").note.as_deref(),
+            Some("unclosed devmap marker")
+        );
+        assert_eq!(
+            by_name("refused.md").note.as_deref(),
+            Some("symlink target escapes repository")
+        );
+
+        assert_eq!(plan.repo_changes, 3, "created, updated, adopted");
+        assert_eq!(plan.protected, vec!["/w/project/not_ours.md".to_string()]);
+        assert!(plan.notes.iter().any(|n| n == "existing kernel note"));
+        assert!(
+            plan.notes
+                .iter()
+                .any(|n| n.contains("malformed.md") && n.contains("unclosed devmap marker")),
+            "notes: {:?}",
+            plan.notes
+        );
+        assert!(
+            plan.notes.iter().any(
+                |n| n.contains("refused.md") && n.contains("symlink target escapes repository")
+            ),
+            "notes: {:?}",
+            plan.notes
+        );
+        assert!(
+            plan.notes
+                .iter()
+                .any(|n| n.contains("/w/project/.claude/skills/custom/SKILL.md")),
+            "notes: {:?}",
+            plan.notes
+        );
+        assert!(
+            plan.notes
+                .iter()
+                .any(|n| n.contains("/home/u/.claude/plugins/devmap/skills")),
+            "notes: {:?}",
+            plan.notes
+        );
+    }
+
+    #[test]
+    fn missing_or_null_withheld_and_kept_foreign_fields_add_no_notes() {
+        let payload = json!({
+            "guides": [],
+            "project_mcp": [],
+            "global_mcp": [],
+            "hooks": [],
+            "notes": [],
+            "skills_differing": [],
+            "skills_written": [],
+            "skills_withheld": null,
+            "kept_foreign": []
+        });
+        let plan = parse_plan(IntegrationHost::Claude, &repo(), &payload, false);
+        assert!(plan.notes.is_empty(), "notes: {:?}", plan.notes);
     }
 }

@@ -181,11 +181,18 @@ impl CommandLog {
                             "generation_id",
                             "files_indexed",
                             "files_failed",
+                            "parse_failed_files",
                             "unchanged",
                         ] {
                             if let Some(value) = report.get(key) {
                                 event[key] = value.clone();
                             }
+                        }
+                        if let Some(failed) = report
+                            .pointer("/file_progress/extraction/failed")
+                            .filter(|value| !value.is_null())
+                        {
+                            event["files_failed"] = failed.clone();
                         }
                     }
                     Some(Err(error)) => event["json_error"] = json!(error.to_string()),
@@ -351,5 +358,47 @@ mod tests {
         assert!(text.contains("\"stage_updates_omitted\":6"));
         assert!(text.contains("\"stderr_prefix_truncated\":true"));
         assert!(text.len() < 64 * 1024);
+    }
+
+    #[test]
+    fn build_report_extracts_nested_failed_count_and_parse_failed_files() {
+        let payload = serde_json::to_vec(&json!({
+            "generation_id": 42,
+            "file_progress": {
+                "scan": { "discovered": 10, "skipped": 0 },
+                "extraction": { "total": 10, "extracted": 8, "cache_hits": 0, "failed": 2 },
+                "delta": { "added": 10, "changed": 0, "removed": 0, "unchanged": 0, "over_limit": 0 }
+            },
+            "files_indexed": 8,
+            "parse_failed_files": [
+                { "path": "src/broken.rs", "error": "syntax error" },
+                { "path": "src/other.ts", "error": "unexpected token" }
+            ],
+            "timings": { "total_ms": 120 },
+            "progress_output": { "mode": "json" }
+        }))
+        .unwrap();
+        let text = finished(&["build", "--json"], &payload);
+        assert!(text.contains("\"files_failed\":2"), "{text}");
+        assert!(text.contains("\"parse_failed_files\""), "{text}");
+        assert!(text.contains("src/broken.rs"), "{text}");
+        assert!(text.contains("src/other.ts"), "{text}");
+
+        // Legacy devmap binaries without `file_progress` still fall back to top-level `files_failed`.
+        let legacy = finished(
+            &["build", "--json"],
+            br#"{"generation_id":7,"files_indexed":5,"files_failed":3}"#,
+        );
+        assert!(legacy.contains("\"files_failed\":3"), "{legacy}");
+        assert!(!legacy.contains("\"parse_failed_files\""), "{legacy}");
+
+        // Unchanged early return omits both `file_progress` and `parse_failed_files`.
+        let unchanged = finished(
+            &["build", "--json"],
+            br#"{"generation_id":7,"unchanged":true}"#,
+        );
+        assert!(unchanged.contains("\"unchanged\":true"), "{unchanged}");
+        assert!(!unchanged.contains("\"files_failed\""), "{unchanged}");
+        assert!(!unchanged.contains("\"parse_failed_files\""), "{unchanged}");
     }
 }
