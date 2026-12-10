@@ -9644,6 +9644,8 @@ mod tests {
             claimed_symbols: Vec::new(),
             updated_at_ms: 0,
             expires_at_ms: None,
+            boot_id: None,
+            mono_ms: None,
             owner_pid: None,
             owner_proc_identity: None,
             owner_proc_start_ns: None,

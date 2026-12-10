@@ -100,6 +100,8 @@ export interface AgentLaneClaim {
   claimed_symbols: string[];
   updated_at_ms: number;
   expires_at_ms?: number;
+  boot_id?: string;
+  mono_ms?: number;
   owner_pid?: number;
   owner_proc_start_ns?: number;
   owner_proc_identity?: string;

@@ -2404,6 +2404,8 @@ mod tests {
             path: "a.rs".into(),
             worktree: main.to_string_lossy().into_owned(),
             ts_ms: 1,
+            boot_id: None,
+            mono_ms: None,
             cwd: Some(main.to_string_lossy().into_owned()),
         };
         let facet = attribute_with(&observation_of(session.clone()), &listing, &[], &[claim]);
@@ -3584,6 +3586,8 @@ mod tests {
                 worktree: wt_other_str.clone(),
                 ts_ms: 1000,
                 cwd: Some(wt_other_str.clone()),
+                boot_id: None,
+                mono_ms: None,
             },
             crate::insights::claims::FileClaim {
                 source: crate::insights::claims::ClaimSource::Observed,
@@ -3593,6 +3597,8 @@ mod tests {
                 worktree: wt_other_str.clone(),
                 ts_ms: 1000,
                 cwd: Some(wt_other_str.clone()),
+                boot_id: None,
+                mono_ms: None,
             },
             crate::insights::claims::FileClaim {
                 source: crate::insights::claims::ClaimSource::Observed,
@@ -3602,6 +3608,8 @@ mod tests {
                 worktree: wt_other_str.clone(),
                 ts_ms: 1000,
                 cwd: Some(wt_other_str.clone()),
+                boot_id: None,
+                mono_ms: None,
             },
         ];
         for s in sessions {

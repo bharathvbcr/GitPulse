@@ -113,6 +113,12 @@ pub struct FileClaim {
     pub path: String,
     pub worktree: String,
     pub ts_ms: u64,
+    /// OS boot session identifier recorded alongside `mono_ms` for clock-skew-safe TTLs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+    /// System monotonic clock reading (ms) at write time within `boot_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mono_ms: Option<u64>,
     /// Absolute cwd the hook reported, when this claim is what attribution
     /// should prefer over the process table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -326,6 +332,8 @@ pub fn read_unified(worktree: &Path, now_ms: u64) -> Result<StoreRead, String> {
                 path,
                 worktree: wt.clone(),
                 ts_ms: lane.updated_at_ms,
+                boot_id: lane.boot_id.clone(),
+                mono_ms: lane.mono_ms,
                 cwd: lane.worktree_path.clone(),
             });
         }
@@ -339,10 +347,21 @@ pub fn read_unified(worktree: &Path, now_ms: u64) -> Result<StoreRead, String> {
 /// that call this are advertised read-only, so a degraded store is reported
 /// and left as it is: the next claim write repairs it.
 pub fn read_store(store: &Path, now_ms: u64, ttl_ms: u64, cap: usize) -> Result<StoreRead, String> {
+    let now = crate::lease_clock::LeaseNow::from_wall_ms(now_ms);
+    read_store_at(store, &now, ttl_ms, cap)
+}
+
+/// [`read_store`] evaluated against an explicit [`crate::lease_clock::LeaseNow`] snapshot.
+pub(crate) fn read_store_at(
+    store: &Path,
+    now: &crate::lease_clock::LeaseNow,
+    ttl_ms: u64,
+    cap: usize,
+) -> Result<StoreRead, String> {
     let loaded = load_lines(store)?;
-    let (rows, dropped) = trim_with_releases(loaded.rows, &loaded.releases, now_ms, ttl_ms, cap);
+    let (rows, dropped) = trim_with_releases(loaded.rows, &loaded.releases, now, ttl_ms, cap);
     // What an earlier compaction had to drop still counts until it is old.
-    let evicted = live_evictions(&loaded.evicted, now_ms, ttl_ms);
+    let evicted = live_evictions(&loaded.evicted, now.wall_ms, ttl_ms);
     Ok(StoreRead {
         rows,
         skipped: loaded.skipped,
@@ -379,6 +398,8 @@ pub fn record_observed_with(
         return Ok(());
     }
     let common = git_common(worktree)?;
+    let boot_id = crate::lease_clock::current_boot_id().map(str::to_string);
+    let mono_ms = crate::lease_clock::current_mono_ms();
     let claim = FileClaim {
         source: ClaimSource::Observed,
         session_id: Some(session_id.to_string()),
@@ -386,6 +407,8 @@ pub fn record_observed_with(
         path: normalize_rel(path)?,
         worktree: worktree.display().to_string(),
         ts_ms: now_ms,
+        boot_id,
+        mono_ms,
         cwd: Some(cwd.to_string()),
     };
     append_claims_with(
@@ -411,6 +434,8 @@ pub fn declare(
     if run_id.is_empty() || paths.is_empty() {
         return Ok(0);
     }
+    let boot_id = crate::lease_clock::current_boot_id().map(str::to_string);
+    let mono_ms = crate::lease_clock::current_mono_ms();
     let mut batch = Vec::with_capacity(paths.len());
     for path in paths {
         batch.push(FileClaim {
@@ -420,6 +445,8 @@ pub fn declare(
             path: normalize_rel(path)?,
             worktree: worktree.to_string(),
             ts_ms: now_ms,
+            boot_id: boot_id.clone(),
+            mono_ms,
             cwd: None,
         });
     }
@@ -470,6 +497,8 @@ pub fn release_file_claims(
     if normalized_files.is_empty() {
         return Ok(0);
     }
+    let boot_id = crate::lease_clock::current_boot_id().map(str::to_string);
+    let mono_ms = crate::lease_clock::current_mono_ms();
     let mut releases = Vec::with_capacity(clean_holders.len() * normalized_files.len());
     for holder in &clean_holders {
         for path in &normalized_files {
@@ -478,6 +507,8 @@ pub fn release_file_claims(
                 holder: holder.clone(),
                 path: path.clone(),
                 ts_ms: now_ms,
+                boot_id: boot_id.clone(),
+                mono_ms,
             });
         }
     }
@@ -575,6 +606,8 @@ pub(crate) fn transfer_file_claims_with_holders(
         bounded(sid, "a claim session_id")?;
     }
 
+    let boot_id = crate::lease_clock::current_boot_id().map(str::to_string);
+    let mono_ms = crate::lease_clock::current_mono_ms();
     let mut releases = Vec::new();
     let mut seen_holders = std::collections::HashSet::new();
     for raw in from_holders {
@@ -590,6 +623,8 @@ pub(crate) fn transfer_file_claims_with_holders(
                     holder: holder.to_string(),
                     path: path.clone(),
                     ts_ms: now_ms,
+                    boot_id: boot_id.clone(),
+                    mono_ms,
                 });
             }
         }
@@ -604,6 +639,8 @@ pub(crate) fn transfer_file_claims_with_holders(
             path: path.clone(),
             worktree: to_wt_str.clone(),
             ts_ms: now_ms,
+            boot_id: boot_id.clone(),
+            mono_ms,
             cwd: Some(to_wt_str.clone()),
         });
     }
@@ -919,10 +956,11 @@ fn prepare_from_loaded_with_releases(
     rows.extend(claims.iter().cloned());
     let mut all_releases = loaded.releases;
     all_releases.extend(releases.iter().cloned());
-    let (kept, mut dropped) = trim_with_releases(rows, &all_releases, now_ms, ttl_ms, cap);
+    let now = crate::lease_clock::LeaseNow::from_wall_ms(now_ms);
+    let (kept, mut dropped) = trim_with_releases(rows, &all_releases, &now, ttl_ms, cap);
     let (_, keep_bytes) = compaction_limits(cap);
     let mut release_text = String::new();
-    let live_releases = dedupe_live_releases(&all_releases, now_ms, ttl_ms, cap);
+    let live_releases = dedupe_live_releases(&all_releases, &now, ttl_ms, cap);
     for rel in &live_releases {
         let line = serde_json::to_string(rel).map_err(|error| error.to_string())?;
         if (release_text.len() + line.len() + 1) as u64 <= keep_bytes / 4 {
@@ -1131,7 +1169,7 @@ fn path_identity(path: &Path) -> Option<(u64, u64)> {
 fn live_evictions(markers: &[(u64, usize)], now_ms: u64, ttl_ms: u64) -> (u64, usize) {
     markers
         .iter()
-        .filter(|(ts, _)| now_ms.saturating_sub(*ts) <= ttl_ms)
+        .filter(|(ts, _)| crate::lease_clock::wall_clock_is_fresh(*ts, now_ms, ttl_ms))
         .fold((0, 0), |(latest, total), (ts, count)| {
             (latest.max(*ts), total + count)
         })
@@ -1146,16 +1184,38 @@ fn holder_matches(claim: &FileClaim, holder: &str) -> bool {
     claim.session_id.as_deref().is_some_and(eq_id) || claim.run_id.as_deref().is_some_and(eq_id)
 }
 
+fn release_covers_claim(rel: &ReleasedMarker, claim: &FileClaim) -> bool {
+    if let (Some(rb), Some(cb), Some(rm), Some(cm)) = (
+        rel.boot_id.as_deref(),
+        claim.boot_id.as_deref(),
+        rel.mono_ms,
+        claim.mono_ms,
+    ) {
+        if !rb.is_empty() && rb == cb {
+            return rm >= cm;
+        }
+    }
+    rel.ts_ms >= claim.ts_ms
+}
+
 fn dedupe_live_releases(
     releases: &[ReleasedMarker],
-    now_ms: u64,
+    now: &crate::lease_clock::LeaseNow,
     ttl_ms: u64,
     cap: usize,
 ) -> Vec<ReleasedMarker> {
     let mut by_key: std::collections::HashMap<(String, String), ReleasedMarker> =
         std::collections::HashMap::new();
     for rel in releases {
-        if !rel.released || now_ms.saturating_sub(rel.ts_ms) > ttl_ms {
+        if !rel.released
+            || !crate::lease_clock::is_fresh(
+                rel.ts_ms,
+                rel.boot_id.as_deref(),
+                rel.mono_ms,
+                now,
+                ttl_ms,
+            )
+        {
             continue;
         }
         let key = (rel.holder.clone(), rel.path.clone());
@@ -1180,24 +1240,39 @@ fn dedupe_live_releases(
 fn trim_with_releases(
     rows: Vec<FileClaim>,
     releases: &[ReleasedMarker],
-    now_ms: u64,
+    now: &crate::lease_clock::LeaseNow,
     ttl_ms: u64,
     cap: usize,
 ) -> (Vec<FileClaim>, usize) {
     let live_releases: Vec<&ReleasedMarker> = releases
         .iter()
-        .filter(|rel| rel.released && now_ms.saturating_sub(rel.ts_ms) <= ttl_ms)
+        .filter(|rel| {
+            rel.released
+                && crate::lease_clock::is_fresh(
+                    rel.ts_ms,
+                    rel.boot_id.as_deref(),
+                    rel.mono_ms,
+                    now,
+                    ttl_ms,
+                )
+        })
         .collect();
     let mut indexed: Vec<(usize, FileClaim)> = rows
         .into_iter()
         .enumerate()
         .filter(|(_, claim)| {
-            if now_ms.saturating_sub(claim.ts_ms) > ttl_ms {
+            if !crate::lease_clock::is_fresh(
+                claim.ts_ms,
+                claim.boot_id.as_deref(),
+                claim.mono_ms,
+                now,
+                ttl_ms,
+            ) {
                 return false;
             }
             !live_releases.iter().any(|rel| {
                 rel.path == claim.path
-                    && rel.ts_ms >= claim.ts_ms
+                    && release_covers_claim(rel, claim)
                     && holder_matches(claim, &rel.holder)
             })
         })
@@ -1329,6 +1404,10 @@ struct ReleasedMarker {
     holder: String,
     path: String,
     ts_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mono_ms: Option<u64>,
 }
 
 /// A line a compaction writes when it had to drop live claims, so the next read
@@ -1624,6 +1703,8 @@ mod tests {
             path: path.to_string(),
             worktree: "/worktree".into(),
             ts_ms: ts,
+            boot_id: None,
+            mono_ms: None,
             cwd: Some("/worktree".into()),
         }
     }
@@ -2300,6 +2381,8 @@ mod tests {
                     path: "keep.rs".into(),
                     worktree: "/wt".into(),
                     ts_ms: now,
+                    boot_id: None,
+                    mono_ms: None,
                     cwd: None,
                 },
                 FileClaim {
@@ -2309,6 +2392,8 @@ mod tests {
                     path: "drop.rs".into(),
                     worktree: "/wt".into(),
                     ts_ms: now,
+                    boot_id: None,
+                    mono_ms: None,
                     cwd: None,
                 },
             ],
@@ -2328,6 +2413,8 @@ mod tests {
                 path: format!("f{i}.rs"),
                 worktree: "/wt".into(),
                 ts_ms: now + 1 + i,
+                boot_id: None,
+                mono_ms: None,
                 cwd: None,
             });
         }
@@ -2339,6 +2426,8 @@ mod tests {
                 holder: "sess-from".into(),
                 path: "drop.rs".into(),
                 ts_ms: now + 10,
+                boot_id: None,
+                mono_ms: None,
             }],
             cap,
             ttl,
@@ -2421,5 +2510,89 @@ mod tests {
             after_evict.dropped >= 1,
             "evicted future rows must increment dropped via EvictedMarker: {after_evict:?}"
         );
+    }
+
+    #[test]
+    fn same_boot_monotonic_claims_survive_wall_clock_jumps_and_expire_on_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("file-claims.jsonl");
+        let ttl = 60_000u64;
+        let written_wall = 1_700_000_000_000u64;
+        let written_mono = 500_000u64;
+        let claim_row = FileClaim {
+            source: ClaimSource::Observed,
+            session_id: Some("sess-mono".into()),
+            run_id: None,
+            path: "src/app.rs".into(),
+            worktree: "/wt".into(),
+            ts_ms: written_wall,
+            boot_id: Some("boot-1".into()),
+            mono_ms: Some(written_mono),
+            cwd: Some("/wt".into()),
+        };
+        let line = serialize_claim_line(&claim_row).unwrap();
+        fs::write(&store, format!("{line}\n")).unwrap();
+
+        // Wall clock steps backward by 1 hour, but monotonic elapsed is 10s -> still live.
+        let back_now = crate::lease_clock::LeaseNow {
+            wall_ms: written_wall - 3_600_000,
+            boot_id: Some("boot-1".into()),
+            mono_ms: Some(written_mono + 10_000),
+        };
+        let live = read_store_at(&store, &back_now, ttl, DEFAULT_CAP).unwrap();
+        assert_eq!(live.rows.len(), 1);
+
+        // Wall clock steps forward by 1 hour, but monotonic elapsed is 59s -> still live.
+        let fwd_now = crate::lease_clock::LeaseNow {
+            wall_ms: written_wall + 3_600_000,
+            boot_id: Some("boot-1".into()),
+            mono_ms: Some(written_mono + 59_000),
+        };
+        let still_live = read_store_at(&store, &fwd_now, ttl, DEFAULT_CAP).unwrap();
+        assert_eq!(still_live.rows.len(), 1);
+
+        // Wall clock stepped backward, and monotonic elapsed exceeds TTL -> expired.
+        let expired_now = crate::lease_clock::LeaseNow {
+            wall_ms: written_wall - 3_600_000,
+            boot_id: Some("boot-1".into()),
+            mono_ms: Some(written_mono + ttl + 1),
+        };
+        let expired = read_store_at(&store, &expired_now, ttl, DEFAULT_CAP).unwrap();
+        assert!(expired.rows.is_empty(), "{expired:?}");
+    }
+
+    #[test]
+    fn legacy_claims_without_monotonic_fields_deserialize_and_expire_under_bounded_wall_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("file-claims.jsonl");
+        let ttl = 60_000u64;
+        let written_wall = 1_700_000_100_000u64;
+        let legacy_claim = format!(
+            r#"{{"v":1,"source":"observed","session_id":"sess-legacy","path":"src/legacy.rs","worktree":"/wt","ts_ms":{written_wall}}}"#
+        );
+        let legacy_release = format!(
+            r#"{{"released":true,"holder":"sess-other","path":"src/other.rs","ts_ms":{written_wall}}}"#
+        );
+        fs::write(&store, format!("{legacy_claim}\n{legacy_release}\n")).unwrap();
+
+        // Within 30s backward skew -> still live.
+        let within_skew = crate::lease_clock::LeaseNow {
+            wall_ms: written_wall - crate::lease_clock::WALL_CLOCK_SKEW_TOLERANCE_MS,
+            boot_id: Some("boot-2".into()),
+            mono_ms: Some(1_000),
+        };
+        let live = read_store_at(&store, &within_skew, ttl, DEFAULT_CAP).unwrap();
+        assert_eq!(live.rows.len(), 1);
+        assert_eq!(live.rows[0].boot_id, None);
+        assert_eq!(live.rows[0].mono_ms, None);
+
+        // Beyond 30s backward skew -> expired rather than frozen indefinitely.
+        let beyond_skew = crate::lease_clock::LeaseNow {
+            wall_ms: written_wall - crate::lease_clock::WALL_CLOCK_SKEW_TOLERANCE_MS - 1,
+            boot_id: Some("boot-2".into()),
+            mono_ms: Some(1_000),
+        };
+        let expired = read_store_at(&store, &beyond_skew, ttl, DEFAULT_CAP).unwrap();
+        assert!(expired.rows.is_empty(), "{expired:?}");
     }
 }
