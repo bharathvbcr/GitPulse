@@ -1417,7 +1417,7 @@
   .mavi-harness-col {
     padding: 10px;
     border-right: 1px solid var(--gp-edge-soft);
-    background: rgb(var(--c-background) / 0.35);
+    background: rgb(var(--c-bg) / 0.35);
     min-height: 0;
   }
   .mavi-model-col {
