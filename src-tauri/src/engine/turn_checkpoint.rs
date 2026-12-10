@@ -620,9 +620,8 @@ fn list_tips(repo: &Path, prefix: &str) -> Result<Vec<Tip>, String> {
     Ok(tips)
 }
 
-/// The tree and first parent of a commit.
-fn commit_tree_and_parent(repo: &Path, oid: &str) -> Result<(String, Option<String>), String> {
-    let text = run_ok(repo, &["cat-file", "commit", oid])?;
+/// Parses the `tree` and first `parent` headers from a raw `git cat-file commit` payload.
+fn parse_commit_tree_and_parent(text: &str, oid: &str) -> Result<(String, Option<String>), String> {
     let mut tree = None;
     let mut parent = None;
     for line in text.lines() {
@@ -637,6 +636,12 @@ fn commit_tree_and_parent(repo: &Path, oid: &str) -> Result<(String, Option<Stri
     }
     let tree = tree.ok_or_else(|| format!("commit {oid} has no tree"))?;
     Ok((tree, parent))
+}
+
+/// The tree and first parent of a commit.
+fn commit_tree_and_parent(repo: &Path, oid: &str) -> Result<(String, Option<String>), String> {
+    let text = run_ok(repo, &["cat-file", "commit", oid])?;
+    parse_commit_tree_and_parent(&text, oid)
 }
 
 // ── sanitizing ────────────────────────────────────────────────────────────────
@@ -1331,6 +1336,26 @@ fn numstat(repo: &Path, base: &str, to: &str) -> Result<(usize, u64, u64, bool),
     Ok((files, additions, deletions, incomplete.is_none()))
 }
 
+/// Maximum total bytes read in a single `git cat-file --batch` call when
+/// listing turn checkpoints (50 checkpoints * ~64 KiB ceiling).
+const MAX_COMMIT_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+/// Returns a lightweight watermark string for this worktree's turn-checkpoint
+/// refs using a single `git for-each-ref` call, allowing callers such as FTS5
+/// provenance sync to skip re-listing and re-indexing when no checkpoints changed.
+pub(crate) fn turn_checkpoint_watermark(repo_path: &str) -> Result<String, String> {
+    let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
+    let line = resolve_line(&repo)?;
+    let prefix = format!("{TURN_REF_PREFIX}{}/", line.key);
+    let tips = list_tips(&repo, &prefix)?;
+    let count = tips.len();
+    let latest = tips
+        .last()
+        .map(|tip| format!("{}:{}", tip.stamp, tip.oid))
+        .unwrap_or_default();
+    Ok(format!("{}:{count}:{latest}", line.key))
+}
+
 /// Lists up to `limit` of this worktree's checkpoints, newest first.
 pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckpointList, String> {
     let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
@@ -1341,12 +1366,35 @@ pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckp
     let limit = limit.clamp(1, MAX_LIST_LIMIT);
     // Newest first; one more than `limit` so the last listed has a baseline.
     let window: Vec<&Tip> = tips.iter().rev().take(limit + 1).collect();
+    let oids: Vec<String> = window
+        .iter()
+        .take(limit)
+        .map(|tip| tip.oid.clone())
+        .collect();
+    let commits = if oids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        crate::engine::git_cli::read_objects_batch(
+            &repo,
+            &oids,
+            crate::engine::git_cli::BatchObject {
+                kind: "commit",
+                noun: "commit",
+            },
+            MAX_COMMIT_BATCH_BYTES,
+            &|bytes| String::from_utf8_lossy(bytes).into_owned(),
+        )
+    };
     let mut entries = Vec::new();
     for (position, tip) in window.iter().take(limit).enumerate() {
-        let contents = run_ok(&repo, &["cat-file", "commit", &tip.oid])?;
+        let contents = match commits.get(&tip.oid) {
+            Some(Ok(text)) => text.as_str(),
+            Some(Err(err)) => return Err(err.message().to_string()),
+            None => return Err(format!("missing commit {} from batch read", tip.oid)),
+        };
         let body = contents.split_once("\n\n").map_or("", |(_, body)| body);
         let parsed = parse_message(body);
-        let (tree, parent) = commit_tree_and_parent(&repo, &tip.oid)?;
+        let (tree, parent) = parse_commit_tree_and_parent(contents, &tip.oid)?;
         let base = match window.get(position + 1) {
             Some(previous) => previous.oid.clone(),
             None => match &parent {

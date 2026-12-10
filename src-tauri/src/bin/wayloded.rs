@@ -156,6 +156,12 @@ struct Config {
     repos: Vec<String>,
     interval: Duration,
     once: bool,
+    broker_socket: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, PartialEq)]
+struct BrokerCliConfig {
+    socket_path: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -168,6 +174,7 @@ struct RelayCliConfig {
 #[derive(Debug, PartialEq)]
 enum Parsed {
     Run(Config),
+    Broker(BrokerCliConfig),
     Relay(RelayCliConfig),
     Help,
     Version,
@@ -182,6 +189,8 @@ fn parse(argv: &[String]) -> Parsed {
     let mut interval = DEFAULT_INTERVAL;
     let mut interval_set = false;
     let mut once = false;
+    let mut broker_only = false;
+    let mut broker_socket: Option<std::path::PathBuf> = None;
     let mut relay = false;
     let mut config_dir: Option<std::path::PathBuf> = None;
     let mut i = 0;
@@ -191,6 +200,20 @@ fn parse(argv: &[String]) -> Parsed {
             "--help" | "-h" => return Parsed::Help,
             "--version" | "-V" => return Parsed::Version,
             "--once" => once = true,
+            "--broker" => broker_only = true,
+            "--broker-socket" => {
+                let Some(raw) = argv.get(i + 1) else {
+                    return Parsed::Error("--broker-socket needs an absolute socket path".into());
+                };
+                let path = std::path::PathBuf::from(raw);
+                if !path.is_absolute() {
+                    return Parsed::Error(format!(
+                        "--broker-socket {raw:?} must be an absolute path"
+                    ));
+                }
+                broker_socket = Some(path);
+                i += 1;
+            }
             "--relay" => relay = true,
             "--config-dir" => {
                 let Some(raw) = argv.get(i + 1) else {
@@ -251,6 +274,15 @@ fn parse(argv: &[String]) -> Parsed {
         return Parsed::Relay(RelayCliConfig { once, config_dir });
     }
 
+    if broker_only {
+        if relay {
+            return Parsed::Error("--broker cannot be combined with --relay".into());
+        }
+        return Parsed::Broker(BrokerCliConfig {
+            socket_path: broker_socket,
+        });
+    }
+
     if config_dir.is_some() {
         return Parsed::Error("--config-dir is only valid with --relay".into());
     }
@@ -280,6 +312,7 @@ fn parse(argv: &[String]) -> Parsed {
         repos,
         interval,
         once,
+        broker_socket,
     })
 }
 
@@ -507,6 +540,50 @@ fn main() {
             let code = waylode_lib::remote::run_relay_mode(&config_dir, relay_cfg.once, None);
             waylode_lib::procguard::exit(code);
         }
+        Parsed::Broker(broker_cfg) => {
+            #[cfg(unix)]
+            {
+                let socket_path = match broker_cfg
+                    .socket_path
+                    .or_else(waylode_lib::daemon::socket_server::default_socket_path)
+                {
+                    Some(path) => path,
+                    None => {
+                        log::error!(
+                            target: "wayloded",
+                            "application config directory unavailable; cannot bind storage broker socket"
+                        );
+                        waylode_lib::procguard::exit(1);
+                    }
+                };
+                let broker = std::sync::Arc::new(waylode_lib::daemon::StorageBroker::new());
+                let server = match waylode_lib::daemon::socket_server::BrokerServer::start(
+                    socket_path.clone(),
+                    waylode_lib::daemon::DaemonConfig::default(),
+                    broker,
+                ) {
+                    Ok(srv) => srv,
+                    Err(err) => {
+                        log::error!(target: "wayloded", "failed to start storage broker: {err}");
+                        waylode_lib::procguard::exit(1);
+                    }
+                };
+                log::info!(
+                    target: "wayloded",
+                    "storage broker listening at {}",
+                    server.socket_path().display()
+                );
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = broker_cfg;
+                log::error!(target: "wayloded", "--broker socket server is only supported on Unix");
+                waylode_lib::procguard::exit(1);
+            }
+        }
         Parsed::Run(config) => {
             // One daemon per profile. Held for the process's life; the kernel
             // drops it when we end, however we end. Refused loudly: two
@@ -536,6 +613,39 @@ fn main() {
                         }
                     }
                 }
+            };
+            #[cfg(unix)]
+            let _broker_server = if !config.once {
+                config
+                    .broker_socket
+                    .clone()
+                    .or_else(waylode_lib::daemon::socket_server::default_socket_path)
+                    .and_then(|sock| {
+                        let broker = std::sync::Arc::new(waylode_lib::daemon::StorageBroker::new());
+                        match waylode_lib::daemon::socket_server::BrokerServer::start(
+                            sock,
+                            waylode_lib::daemon::DaemonConfig::default(),
+                            broker,
+                        ) {
+                            Ok(srv) => {
+                                log::info!(
+                                    target: "wayloded",
+                                    "storage broker listening at {}",
+                                    srv.socket_path().display()
+                                );
+                                Some(srv)
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    target: "wayloded",
+                                    "storage broker disabled (catch-up continues): {err}"
+                                );
+                                None
+                            }
+                        }
+                    })
+            } else {
+                None
             };
             let mut cycle = 0u64;
             loop {

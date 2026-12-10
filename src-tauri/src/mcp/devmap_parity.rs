@@ -624,11 +624,27 @@ fn bounds(depth: Option<usize>, min_confidence: Option<f32>) -> WalkBounds {
     }
 }
 
-/// Dispatch one DevMap-parity tool through the in-process codeintel layer.
+fn try_broker_codeintel(method: &str, params: Value) -> Option<Result<Value, CommandError>> {
+    match crate::daemon::broker_client::call_broker(method, params) {
+        crate::daemon::broker_client::BrokerOutcome::Ok(val) => Some(Ok(val)),
+        crate::daemon::broker_client::BrokerOutcome::RpcError(err) => {
+            Some(Err(CommandError::from(err.message)))
+        }
+        crate::daemon::broker_client::BrokerOutcome::Unavailable => None,
+    }
+}
+
+/// Dispatch one DevMap-parity tool through the `wayloded` storage broker when
+/// available, falling back cleanly to the in-process codeintel layer.
 pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
     match name {
         "devmap_status" => {
             let a: RepoArgs = parse(name, arguments)?;
+            if let Some(res) =
+                try_broker_codeintel("codeintel.status", json!({ "repo_path": a.repo_path }))
+            {
+                return res;
+            }
             Ok(json!(crate::codeintel::status(&a.repo_path)))
         }
         "devmap_search" => {
@@ -642,6 +658,21 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                 a.kind,
                 false,
             );
+            if let Some(res) = try_broker_codeintel(
+                "codeintel.search",
+                json!({
+                    "repo_path": a.repo_path,
+                    "query": a.query,
+                    "token_budget": a.budget,
+                    "paths": options.paths,
+                    "languages": options.languages,
+                    "kinds": options.kinds,
+                    "verify_freshness": options.verify_freshness,
+                    "neighborhood": options.neighborhood,
+                }),
+            ) {
+                return res;
+            }
             Ok(json!(crate::codeintel::search_with(
                 &a.repo_path,
                 &a.query,
@@ -651,52 +682,108 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
         }
         "devmap_dependencies" => {
             let a: DependenciesArgs = parse(name, arguments)?;
+            let b = bounds(None, a.min_confidence);
+            if let Some(res) = try_broker_codeintel(
+                "codeintel.dependencies",
+                json!({
+                    "repo_path": a.repo_path,
+                    "target": a.target,
+                    "token_budget": a.budget,
+                    "min_rung": a.min_rung,
+                    "max_depth": b.max_depth,
+                    "min_confidence": b.min_confidence,
+                }),
+            ) {
+                return res;
+            }
             Ok(json!(crate::codeintel::dependencies_at_rung(
                 &a.repo_path,
                 &a.target,
                 a.budget,
                 a.min_rung.as_deref(),
-                bounds(None, a.min_confidence),
+                b,
                 None
             )))
         }
         "devmap_impact" => {
             let a: ImpactArgs = parse(name, arguments)?;
+            let b = bounds(a.depth, a.min_confidence);
+            if let Some(res) = try_broker_codeintel(
+                "codeintel.impact",
+                json!({
+                    "repo_path": a.repo_path,
+                    "target": a.target,
+                    "token_budget": a.budget,
+                    "min_rung": a.min_rung,
+                    "max_depth": b.max_depth,
+                    "min_confidence": b.min_confidence,
+                }),
+            ) {
+                return res;
+            }
             Ok(json!(crate::codeintel::impact_at_rung(
                 &a.repo_path,
                 &a.target,
                 a.budget,
                 a.min_rung.as_deref(),
-                bounds(a.depth, a.min_confidence),
+                b,
                 None
             )))
         }
         "devmap_trace" => {
             let a: TraceArgs = parse(name, arguments)?;
+            let b = bounds(a.depth, a.min_confidence);
+            if let Some(res) = try_broker_codeintel(
+                "codeintel.trace",
+                json!({
+                    "repo_path": a.repo_path,
+                    "from": a.from,
+                    "to": a.to,
+                    "token_budget": a.budget,
+                    "min_rung": a.min_rung,
+                    "max_depth": b.max_depth,
+                    "min_confidence": b.min_confidence,
+                }),
+            ) {
+                return res;
+            }
             Ok(json!(crate::codeintel::trace_between_at_rung(
                 &a.repo_path,
                 &a.from,
                 &a.to,
                 a.budget,
                 a.min_rung.as_deref(),
-                bounds(a.depth, a.min_confidence),
+                b,
                 None
             )))
         }
         "devmap_neighbors" => {
             let a: NeighborsArgs = parse(name, arguments)?;
+            let b = bounds(a.depth, a.min_confidence);
+            if let Some(res) = try_broker_codeintel(
+                "codeintel.neighbors",
+                json!({
+                    "repo_path": a.repo_path,
+                    "targets": a.targets,
+                    "token_budget": a.budget,
+                    "max_depth": b.max_depth,
+                    "min_confidence": b.min_confidence,
+                }),
+            ) {
+                return res;
+            }
             Ok(json!(crate::codeintel::neighbors_envelope(
-                crate::codeintel::neighbors(
-                    &a.repo_path,
-                    &a.targets,
-                    a.budget,
-                    None,
-                    bounds(a.depth, a.min_confidence)
-                )
+                crate::codeintel::neighbors(&a.repo_path, &a.targets, a.budget, None, b)
             )))
         }
         "devmap_dead_symbols" => {
             let a: BudgetArgs = parse(name, arguments)?;
+            if let Some(res) = try_broker_codeintel(
+                "codeintel.dead_symbols",
+                json!({ "repo_path": a.repo_path, "token_budget": a.budget }),
+            ) {
+                return res;
+            }
             Ok(json!(crate::codeintel::dead_symbols(
                 &a.repo_path,
                 a.budget
@@ -704,6 +791,12 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
         }
         "devmap_clones" => {
             let a: BudgetArgs = parse(name, arguments)?;
+            if let Some(res) = try_broker_codeintel(
+                "codeintel.clones",
+                json!({ "repo_path": a.repo_path, "token_budget": a.budget }),
+            ) {
+                return res;
+            }
             Ok(json!(crate::codeintel::clones(&a.repo_path, a.budget)))
         }
         "devmap_preview" => {
@@ -726,28 +819,71 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                 a.kind,
                 true,
             );
+            let b = bounds(a.depth, a.min_confidence);
+            if let Some(res) = try_broker_codeintel(
+                "codeintel.explore",
+                json!({
+                    "repo_path": a.repo_path,
+                    "query": a.query,
+                    "token_budget": a.budget,
+                    "limit": a.limit,
+                    "max_depth": b.max_depth,
+                    "min_confidence": b.min_confidence,
+                    "paths": options.paths,
+                    "languages": options.languages,
+                    "kinds": options.kinds,
+                }),
+            ) {
+                return res;
+            }
             Ok(json!(crate::codeintel::explore_with(
                 &a.repo_path,
                 &a.query,
                 a.budget,
                 a.limit,
-                bounds(a.depth, a.min_confidence),
+                b,
                 &options
             )))
         }
         "devmap_affected_tests" => {
             let a: AffectedTestsArgs = parse(name, arguments)?;
+            let b = bounds(a.depth, a.min_confidence);
+            if let Some(res) = try_broker_codeintel(
+                "codeintel.affected_tests",
+                json!({
+                    "repo_path": a.repo_path,
+                    "targets": a.targets,
+                    "token_budget": a.budget,
+                    "max_depth": b.max_depth,
+                    "min_confidence": b.min_confidence,
+                }),
+            ) {
+                return res;
+            }
             Ok(json!(crate::codeintel::affected_tests(
                 &a.repo_path,
                 &a.targets,
                 a.budget,
-                bounds(a.depth, a.min_confidence)
+                b
             )))
         }
         "devmap_ask_evidence" => {
             let a: AskEvidenceArgs = parse(name, arguments)?;
             let paths = a.paths.unwrap_or_default();
             let languages = a.languages.unwrap_or_default();
+            if let Some(res) = try_broker_codeintel(
+                "codeintel.ask_evidence",
+                json!({
+                    "repo_path": a.repo_path,
+                    "query": a.query,
+                    "token_budget": a.budget,
+                    "min_confidence": a.min_confidence,
+                    "paths": paths,
+                    "languages": languages,
+                }),
+            ) {
+                return res;
+            }
             Ok(json!(crate::codeintel::ask_evidence_with(
                 &a.repo_path,
                 &a.query,

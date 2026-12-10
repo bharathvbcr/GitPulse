@@ -5,12 +5,17 @@
 //! worktrees, and `waylode-ptyd` terminal sessions over strict SSH using only
 //! the single `waylode` binary.
 
+pub mod broker;
+pub mod broker_client;
 pub mod handlers;
 pub mod protocol;
+#[cfg(unix)]
+pub mod socket_server;
 
 #[cfg(test)]
 mod tests;
 
+pub use broker::{BrokerStats, BrokerTrimReport, StorageBroker};
 pub use handlers::{collect_capabilities, resolve_trusted_repo};
 pub use protocol::{
     CodeintelImpactParams, CodeintelSearchParams, DaemonCapabilities, HandshakeParams,
@@ -26,13 +31,15 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
-/// Runtime configuration for a headless stdio daemon instance.
+/// Runtime configuration for a headless stdio or socket daemon instance.
 #[derive(Debug, Clone, Default)]
 pub struct DaemonConfig {
     /// Optional default repository root (`--repo <path>`), validated at startup.
     pub default_repo: Option<PathBuf>,
     /// Optional `waylode-ptyd` host directory override (primarily for tests).
     pub ptyd_dir: Option<PathBuf>,
+    /// Optional `workbench.sqlite` profile path override (primarily for tests).
+    pub workbench_profile_path: Option<PathBuf>,
     /// Maximum frame size in bytes (defaults to [`MAX_FRAME_BYTES`]).
     pub max_frame_bytes: usize,
 }
@@ -42,6 +49,7 @@ impl DaemonConfig {
         Self {
             default_repo,
             ptyd_dir: None,
+            workbench_profile_path: None,
             max_frame_bytes: MAX_FRAME_BYTES,
         }
     }
@@ -63,9 +71,21 @@ pub fn serve_stdio(config: DaemonConfig) -> Result<(), String> {
 /// rejects malformed JSON with `-32700` parse errors, and exits cleanly on EOF
 /// or `daemon.shutdown`.
 pub fn serve_streams<R: BufRead, W: Write>(
+    reader: R,
+    writer: W,
+    config: &DaemonConfig,
+) -> Result<(), String> {
+    let broker = StorageBroker::new();
+    serve_streams_with_broker(reader, writer, config, &broker)
+}
+
+/// Runs the NDJSON JSON-RPC loop over arbitrary `BufRead` / `Write` streams
+/// backed by a shared [`StorageBroker`].
+pub fn serve_streams_with_broker<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
     config: &DaemonConfig,
+    broker: &StorageBroker,
 ) -> Result<(), String> {
     let started = Instant::now();
     let max_bytes = if config.max_frame_bytes == 0 {
@@ -117,7 +137,7 @@ pub fn serve_streams<R: BufRead, W: Write>(
             }
         };
 
-        let outcome = handlers::dispatch_request(request, config, started);
+        let outcome = handlers::dispatch_request_with_broker(request, config, broker, started);
         write_response(&mut writer, &outcome.response)?;
         if outcome.should_exit {
             return Ok(());

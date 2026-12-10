@@ -5338,6 +5338,20 @@ fn open_shared_profile(
 fn with_sessions_run_lookup<T>(f: impl FnOnce(&dyn Fn(&str) -> Option<String>) -> T) -> T {
     let store_cell: std::cell::OnceCell<Option<dc_store::Store>> = std::cell::OnceCell::new();
     let lookup = |run_id: &str| -> Option<String> {
+        match crate::daemon::broker_client::call_broker(
+            "workbench.run_task_id",
+            json!({ "run_id": run_id }),
+        ) {
+            crate::daemon::broker_client::BrokerOutcome::Ok(val) => {
+                return val
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+            crate::daemon::broker_client::BrokerOutcome::RpcError(_) => return None,
+            crate::daemon::broker_client::BrokerOutcome::Unavailable => {}
+        }
         let store = store_cell
             .get_or_init(|| {
                 let path = task_profile_path().ok()?;
@@ -5388,6 +5402,14 @@ fn task_profile_path() -> Result<std::path::PathBuf, String> {
 
 fn workbench_message(error: crate::workbench::WorkbenchError) -> String {
     format!("{}: {}", error.code, error.message)
+}
+
+fn try_broker(method: &str, params: Value) -> Option<Result<Value, String>> {
+    match crate::daemon::broker_client::call_broker(method, params) {
+        crate::daemon::broker_client::BrokerOutcome::Ok(val) => Some(Ok(val)),
+        crate::daemon::broker_client::BrokerOutcome::RpcError(err) => Some(Err(err.message)),
+        crate::daemon::broker_client::BrokerOutcome::Unavailable => None,
+    }
 }
 
 /// How a read that the spawn gate deferred is asked once more.
@@ -5797,31 +5819,64 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 Some(key) => key,
                 None => format!("gp-{}", ft::slugify(&a.title)),
             };
+            let description = a.description.unwrap_or_default();
+            let labels = a.labels.unwrap_or_default();
+            let acceptance_criteria = a.acceptance_criteria.unwrap_or_default();
+            let planned_files = a.planned_files.unwrap_or_default();
+            let repositories = a.repositories.unwrap_or_default();
+            let reviewed = a.reviewed_related.unwrap_or_default();
+            let overwrite = a.overwrite.unwrap_or(false);
+            if let Some(res) = try_broker(
+                "workbench.add_task",
+                json!({
+                    "repo_path": a.repo_path,
+                    "key": key,
+                    "title": a.title,
+                    "description": description,
+                    "status": a.status,
+                    "priority": a.priority,
+                    "severity": a.severity,
+                    "kind": a.kind,
+                    "owner": a.owner,
+                    "due": a.due,
+                    "labels": labels,
+                    "acceptance_criteria": acceptance_criteria,
+                    "planned_files": planned_files,
+                    "repositories": repositories,
+                    "logs": a.logs,
+                    "parent": a.parent_task_id,
+                    "overwrite": overwrite,
+                    "reviewed_related": reviewed,
+                    "expected_revision": a.expected_revision,
+                    "subtasks": a.subtasks,
+                }),
+            ) {
+                return res;
+            }
             let task = intake::ExternalTask {
                 key: key.clone(),
                 title: a.title,
-                description: a.description.unwrap_or_default(),
+                description,
                 status: a.status,
                 priority: a.priority,
                 severity: a.severity,
                 kind: a.kind,
                 owner: a.owner,
                 due: a.due,
-                labels: a.labels.unwrap_or_default(),
-                acceptance_criteria: a.acceptance_criteria.unwrap_or_default(),
-                planned_files: a.planned_files.unwrap_or_default(),
-                repositories: a.repositories.unwrap_or_default(),
+                labels,
+                acceptance_criteria,
+                planned_files,
+                repositories,
                 logs: a.logs,
                 parent: a.parent_task_id,
             };
-            let reviewed = a.reviewed_related.unwrap_or_default();
             let store =
                 open_task_profile(true)?.ok_or("the GitPulse task profile could not be created")?;
             let mut result = intake::add_task_guarded(
                 &store,
                 &a.repo_path,
                 task,
-                a.overwrite.unwrap_or(false),
+                overwrite,
                 &reviewed,
                 a.expected_revision,
             )
@@ -5874,6 +5929,16 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_import_tasks" => {
             let a: ImportTasksArgs = parse(name, arguments)?;
+            if let Some(res) = try_broker(
+                "workbench.import_tasks",
+                json!({
+                    "repo_path": a.repo_path,
+                    "tasks_dir": a.tasks_dir,
+                    "replace": a.replace.unwrap_or(false),
+                }),
+            ) {
+                return res;
+            }
             let store =
                 open_task_profile(true)?.ok_or("the GitPulse task profile could not be created")?;
             intake::import_briefs(
@@ -5887,6 +5952,18 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_list_tasks" => {
             let a: ListTasksArgs = parse(name, arguments)?;
+            if let Some(res) = try_broker(
+                "workbench.list_tasks",
+                json!({
+                    "repo_path": a.repo_path,
+                    "status": a.status,
+                    "archived": a.archived.unwrap_or(false),
+                    "limit": a.limit,
+                    "cursor": a.cursor,
+                }),
+            ) {
+                return res;
+            }
             let Some(store) = open_task_profile_readonly()? else {
                 return Ok(json!({
                     "ok": true, "repository": null, "returned": 0, "total": 0, "has_more": false,
@@ -5906,23 +5983,47 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_get_task" => {
             let a: GetTaskArgs = parse(name, arguments)?;
+            if let Some(res) = try_broker(
+                "workbench.get_task",
+                json!({
+                    "repo_path": a.repo_path,
+                    "task_id": a.task_id,
+                }),
+            ) {
+                return res;
+            }
             let store = open_task_profile_readonly()?.ok_or(NO_BOARD)?;
             intake::get_task(&store, &a.repo_path, &a.task_id).map_err(workbench_message)
         }
         "waylode_complete_task" => {
             let a: CompleteTaskArgs = parse(name, arguments)?;
-            // Reading, not creating: a task to complete has to exist already.
-            let store = open_task_profile(false)?.ok_or(NO_BOARD)?;
-            let mut moved = intake::complete_task(
-                &store,
-                &a.repo_path,
-                &a.task_id,
-                a.status.as_deref().unwrap_or("done"),
-                a.expected_revision,
-                a.summary.as_deref(),
-                a.request_id.as_deref(),
-            )
-            .map_err(workbench_message)?;
+            let mut moved = match try_broker(
+                "workbench.complete_task",
+                json!({
+                    "repo_path": a.repo_path,
+                    "task_id": a.task_id,
+                    "status": a.status,
+                    "expected_revision": a.expected_revision,
+                    "summary": a.summary,
+                    "request_id": a.request_id,
+                }),
+            ) {
+                Some(res) => res?,
+                None => {
+                    // Reading, not creating: a task to complete has to exist already.
+                    let store = open_task_profile(false)?.ok_or(NO_BOARD)?;
+                    intake::complete_task(
+                        &store,
+                        &a.repo_path,
+                        &a.task_id,
+                        a.status.as_deref().unwrap_or("done"),
+                        a.expected_revision,
+                        a.summary.as_deref(),
+                        a.request_id.as_deref(),
+                    )
+                    .map_err(workbench_message)?
+                }
+            };
             // The agent that delegated this task hears the outcome on the handoff thread. A
             // failed notice is reported beside the move, never a reason to undo it.
             if let Some(notice) = handoff_tools::notify_delegator(
@@ -5937,6 +6038,19 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_delete_task" => {
             let a: DeleteTaskArgs = parse(name, arguments)?;
+            if let Some(res) = try_broker(
+                "workbench.delete_task",
+                json!({
+                    "repo_path": a.repo_path,
+                    "task_id": a.task_id,
+                    "expected_revision": a.expected_revision,
+                    "reason": a.reason,
+                    "even_if_running": a.even_if_running.unwrap_or(false),
+                    "request_id": a.request_id,
+                }),
+            ) {
+                return res;
+            }
             // Reading, not creating: a task to delete has to exist already.
             let store = open_task_profile(false)?.ok_or(NO_BOARD)?;
             intake::delete_task(
@@ -5952,6 +6066,31 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_merge_tasks" => {
             let a: MergeTasksArgs = parse(name, arguments)?;
+            let broker_sources: Vec<Value> = a
+                .sources
+                .iter()
+                .map(|s| {
+                    json!({
+                        "task_id": s.task_id,
+                        "expected_revision": s.expected_revision,
+                    })
+                })
+                .collect();
+            if let Some(res) = try_broker(
+                "workbench.merge_tasks",
+                json!({
+                    "repo_path": a.repo_path,
+                    "into": {
+                        "task_id": a.into_task_id,
+                        "expected_revision": a.into_expected_revision,
+                    },
+                    "sources": broker_sources,
+                    "reason": a.reason,
+                    "even_if_running": a.even_if_running.unwrap_or(false),
+                }),
+            ) {
+                return res;
+            }
             let into = intake::MergeTask {
                 task: a.into_task_id,
                 expected_revision: a.into_expected_revision,
@@ -7058,30 +7197,46 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             }
 
             let mut task_updated = false;
-            if let Ok(Some(store)) = open_task_profile(false) {
-                let summary = format!(
-                    "Kicked off to {} ({}) on branch {} by {}{}",
-                    a.to_agent,
-                    provider,
-                    branch,
-                    a.from_agent,
-                    worktree_path
-                        .as_deref()
-                        .map(|p| format!(" in {p}"))
-                        .unwrap_or_default()
-                );
-                if intake::complete_task(
-                    &store,
-                    &a.repo_path,
-                    &a.task_id,
-                    "in_progress",
-                    None,
-                    Some(&summary),
-                    None,
-                )
-                .is_ok()
-                {
+            let summary = format!(
+                "Kicked off to {} ({}) on branch {} by {}{}",
+                a.to_agent,
+                provider,
+                branch,
+                a.from_agent,
+                worktree_path
+                    .as_deref()
+                    .map(|p| format!(" in {p}"))
+                    .unwrap_or_default()
+            );
+            match try_broker(
+                "workbench.complete_task",
+                json!({
+                    "repo_path": a.repo_path,
+                    "task_id": a.task_id,
+                    "status": "in_progress",
+                    "summary": summary,
+                }),
+            ) {
+                Some(Ok(_)) => {
                     task_updated = true;
+                }
+                Some(Err(_)) => {}
+                None => {
+                    if let Ok(Some(store)) = open_task_profile(false) {
+                        if intake::complete_task(
+                            &store,
+                            &a.repo_path,
+                            &a.task_id,
+                            "in_progress",
+                            None,
+                            Some(&summary),
+                            None,
+                        )
+                        .is_ok()
+                        {
+                            task_updated = true;
+                        }
+                    }
                 }
             }
 
@@ -7264,6 +7419,16 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_codeintel_search" => {
             let a: SearchArgs = parse(name, arguments)?;
+            if let Some(res) = try_broker(
+                "codeintel.search",
+                json!({
+                    "repo_path": a.repo_path,
+                    "query": a.query,
+                    "token_budget": a.budget,
+                }),
+            ) {
+                return res;
+            }
             Ok(json!(crate::codeintel::search(
                 &a.repo_path,
                 &a.query,
@@ -7272,6 +7437,16 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_codeintel_impact" => {
             let a: CodeintelImpactArgs = parse(name, arguments)?;
+            if let Some(res) = try_broker(
+                "codeintel.impact",
+                json!({
+                    "repo_path": a.repo_path,
+                    "target": a.target,
+                    "token_budget": a.budget,
+                }),
+            ) {
+                return res;
+            }
             Ok(json!(crate::codeintel::impact(
                 &a.repo_path,
                 &a.target,
@@ -7280,6 +7455,16 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_codeintel_dependencies" => {
             let a: CodeintelDependenciesArgs = parse(name, arguments)?;
+            if let Some(res) = try_broker(
+                "codeintel.dependencies",
+                json!({
+                    "repo_path": a.repo_path,
+                    "target": a.file_path,
+                    "token_budget": a.budget,
+                }),
+            ) {
+                return res;
+            }
             Ok(json!(crate::codeintel::dependencies(
                 &a.repo_path,
                 &a.file_path,
@@ -7288,6 +7473,17 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_codeintel_trace" => {
             let a: CodeintelTraceArgs = parse(name, arguments)?;
+            if let Some(res) = try_broker(
+                "codeintel.trace",
+                json!({
+                    "repo_path": a.repo_path,
+                    "from": a.from,
+                    "to": a.to,
+                    "token_budget": a.budget,
+                }),
+            ) {
+                return res;
+            }
             Ok(json!(crate::codeintel::trace_between(
                 &a.repo_path,
                 &a.from,
@@ -7297,6 +7493,15 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_codeintel_dead_symbols" => {
             let a: BudgetArgs = parse(name, arguments)?;
+            if let Some(res) = try_broker(
+                "codeintel.dead_symbols",
+                json!({
+                    "repo_path": a.repo_path,
+                    "token_budget": a.budget,
+                }),
+            ) {
+                return res;
+            }
             Ok(json!(crate::codeintel::dead_symbols(
                 &a.repo_path,
                 a.budget
@@ -7304,6 +7509,17 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_codeintel_suspects" => {
             let a: SuspectsArgs = parse(name, arguments)?;
+            if let Some(res) = try_broker(
+                "codeintel.suspects",
+                json!({
+                    "repo_path": a.repo_path,
+                    "symptom": a.symptom,
+                    "since": a.since,
+                    "depth": a.depth,
+                }),
+            ) {
+                return res;
+            }
             Ok(json!(crate::codeintel::suspects(
                 &a.repo_path,
                 &a.symptom,
@@ -7313,6 +7529,17 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_codeintel_blast" => {
             let a: CodeintelBlastArgs = parse(name, arguments)?;
+            if let Some(res) = try_broker(
+                "codeintel.blast",
+                json!({
+                    "repo_path": a.repo_path,
+                    "since": a.since,
+                    "at": a.at,
+                    "depth": a.depth,
+                }),
+            ) {
+                return res;
+            }
             Ok(json!(crate::codeintel::blast::blast_report(
                 &a.repo_path,
                 a.since.as_deref(),
@@ -7514,6 +7741,26 @@ fn task_view(a: TaskViewArgs) -> Result<Value, String> {
 }
 
 fn read_reconciled_board_view(repo_path: &str, task_id: Option<&str>) -> Value {
+    match crate::daemon::broker_client::call_broker(
+        "workbench.board_view",
+        json!({
+            "repo_path": repo_path,
+            "task_id": task_id,
+        }),
+    ) {
+        crate::daemon::broker_client::BrokerOutcome::Ok(val) => return val,
+        crate::daemon::broker_client::BrokerOutcome::RpcError(err) => {
+            return json!({
+                "available": false,
+                "profile_path": "",
+                "tasks": [],
+                "runs": [],
+                "total": 0,
+                "error": err.message
+            });
+        }
+        crate::daemon::broker_client::BrokerOutcome::Unavailable => {}
+    }
     let profile_path = task_profile_path()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();

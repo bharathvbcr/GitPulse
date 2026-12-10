@@ -29,8 +29,31 @@ pub const SUPPORTED_METHODS: &[&str] = &[
     "daemon.shutdown",
     "workspace.insights",
     "workspace.worktrees",
+    "codeintel.status",
     "codeintel.search",
     "codeintel.impact",
+    "codeintel.dependencies",
+    "codeintel.trace",
+    "codeintel.neighbors",
+    "codeintel.dead_symbols",
+    "codeintel.clones",
+    "codeintel.explore",
+    "codeintel.affected_tests",
+    "codeintel.ask_evidence",
+    "codeintel.suspects",
+    "codeintel.blast",
+    "workbench.add_task",
+    "workbench.import_tasks",
+    "workbench.list_tasks",
+    "workbench.get_task",
+    "workbench.complete_task",
+    "workbench.delete_task",
+    "workbench.merge_tasks",
+    "workbench.board_view",
+    "workbench.run_task_id",
+    "ledger.query_page",
+    "provenance.search",
+    "broker.stats",
     "ptyd.list_sessions",
 ];
 
@@ -298,6 +321,8 @@ pub struct CodeintelSearchParams {
     pub kinds: Vec<String>,
     #[serde(default)]
     pub verify_freshness: bool,
+    #[serde(default)]
+    pub neighborhood: bool,
 }
 
 /// Parameters for `codeintel.impact`.
@@ -314,6 +339,308 @@ pub struct CodeintelImpactParams {
     pub max_depth: Option<usize>,
     #[serde(default)]
     pub min_confidence: Option<f32>,
+}
+
+/// Parameters for `codeintel.dependencies`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeintelDependenciesParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub target: String,
+    #[serde(default)]
+    pub token_budget: Option<u32>,
+    #[serde(default)]
+    pub min_rung: Option<String>,
+    #[serde(default)]
+    pub max_depth: Option<usize>,
+    #[serde(default)]
+    pub min_confidence: Option<f32>,
+}
+
+/// Parameters for `codeintel.trace`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeintelTraceParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub token_budget: Option<u32>,
+    #[serde(default)]
+    pub min_rung: Option<String>,
+    #[serde(default)]
+    pub max_depth: Option<usize>,
+    #[serde(default)]
+    pub min_confidence: Option<f32>,
+}
+
+/// Parameters for `codeintel.neighbors` and `codeintel.affected_tests`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeintelTargetsParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub token_budget: Option<u32>,
+    #[serde(default)]
+    pub max_depth: Option<usize>,
+    #[serde(default)]
+    pub min_confidence: Option<f32>,
+}
+
+/// Parameters for `codeintel.dead_symbols` and `codeintel.clones`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CodeintelBudgetParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub token_budget: Option<u32>,
+}
+
+/// Parameters for `codeintel.explore`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeintelExploreParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub query: String,
+    #[serde(default)]
+    pub token_budget: Option<u32>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub max_depth: Option<usize>,
+    #[serde(default)]
+    pub min_confidence: Option<f32>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub languages: Vec<String>,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+}
+
+/// Parameters for `codeintel.ask_evidence`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeintelAskEvidenceParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub query: String,
+    #[serde(default)]
+    pub token_budget: Option<u32>,
+    #[serde(default)]
+    pub min_confidence: Option<f32>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub languages: Vec<String>,
+}
+
+/// Parameters for `codeintel.suspects`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeintelSuspectsParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub symptom: String,
+    pub since: String,
+    #[serde(default)]
+    pub depth: Option<u32>,
+}
+
+/// Parameters for `codeintel.blast`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CodeintelBlastParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub since: Option<String>,
+    #[serde(default)]
+    pub at: Option<String>,
+    #[serde(default)]
+    pub depth: Option<u32>,
+}
+
+/// Parameters for `workbench.add_task`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkbenchAddTaskParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub key: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub priority: Option<u8>,
+    #[serde(default)]
+    pub severity: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub due: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    #[serde(default)]
+    pub planned_files: Vec<String>,
+    #[serde(default)]
+    pub repositories: Vec<String>,
+    #[serde(default)]
+    pub logs: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(default)]
+    pub reviewed_related: Vec<String>,
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
+    #[serde(default)]
+    pub subtasks: Option<Vec<String>>,
+}
+
+/// Parameters for `workbench.import_tasks`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkbenchImportTasksParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub tasks_dir: Option<String>,
+    #[serde(default)]
+    pub replace: bool,
+}
+
+/// Parameters for `workbench.list_tasks`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkbenchListTasksParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub limit: Option<u64>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// Parameters for `workbench.get_task`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkbenchGetTaskParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub task_id: String,
+}
+
+/// Parameters for `workbench.complete_task`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkbenchCompleteTaskParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub task_id: String,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+}
+
+/// Parameters for `workbench.delete_task`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkbenchDeleteTaskParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub task_id: String,
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
+    pub reason: String,
+    #[serde(default)]
+    pub even_if_running: bool,
+    #[serde(default)]
+    pub request_id: Option<String>,
+}
+
+/// One task reference in `workbench.merge_tasks`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkbenchMergeTarget {
+    pub task_id: String,
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
+}
+
+/// Parameters for `workbench.merge_tasks`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkbenchMergeTasksParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub into: WorkbenchMergeTarget,
+    pub sources: Vec<WorkbenchMergeTarget>,
+    pub reason: String,
+    #[serde(default)]
+    pub even_if_running: bool,
+}
+
+/// Parameters for `workbench.board_view`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkbenchBoardViewParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+/// Parameters for `workbench.run_task_id`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkbenchRunTaskIdParams {
+    pub run_id: String,
+}
+
+/// Parameters for `ledger.query_page`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LedgerQueryPageParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub after: i64,
+    #[serde(default)]
+    pub before: Option<i64>,
+    #[serde(default)]
+    pub limit: u32,
+    #[serde(default)]
+    pub descending: bool,
+    #[serde(default)]
+    pub since_ts: Option<String>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub object: Option<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub after_ref: Option<String>,
+    #[serde(default)]
+    pub caveat: Option<String>,
+}
+
+/// Parameters for `provenance.search`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvenanceSearchParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub query: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 /// Legacy `ptyd` host summary for `ptyd.list_sessions`.
