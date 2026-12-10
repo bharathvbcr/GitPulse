@@ -760,7 +760,7 @@
   async function runCompare(branch: BranchInfo) {
     closeMenu();
     const from = $repoStore.currentBranch || $repoStore.defaultBranch || "main";
-    await repoStore.selectRangeDiff(from, localNameFor(branch));
+    await repoStore.selectCompareDiff(from, localNameFor(branch), "three_dot");
   }
 
   // Which items the open menu renders. A background refresh can flip

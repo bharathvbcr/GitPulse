@@ -987,9 +987,14 @@ fn test_branch_line_changes_rename_and_revision_history() {
     let all_history = GitReader::read_commit_history(&path, 20, None).expect("all history");
     assert!(all_history.iter().any(|c| c.summary.contains("main only")));
 
-    let range = GitReader::get_range_diff(&path, "main", "feat/renamed")
-        .expect("range diff")
-        .text;
+    let range = GitReader::get_compare_diff(
+        &path,
+        "main",
+        "feat/renamed",
+        waylode_lib::engine::git_reader::CompareMode::ThreeDot,
+    )
+    .expect("compare diff")
+    .text;
     assert!(range.contains("two") || range.contains("three") || range.contains("app.txt"));
 }
 

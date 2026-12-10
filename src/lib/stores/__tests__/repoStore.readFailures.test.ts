@@ -118,7 +118,7 @@ describe("ft-038e6ba5 a failed diff read", () => {
     for (const run of [
       () => store.selectCommitDiff("abc"),
       () => store.selectCommitFileDiff("abc", "f.txt"),
-      () => store.selectRangeDiff("a", "b"),
+      () => store.selectCompareDiff("a", "b", "three_dot"),
     ]) {
       await run();
       const state = get(store);

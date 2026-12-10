@@ -17,6 +17,7 @@
  * load more.
  */
 import type { GraphRenderConfig } from "../canvas/GraphRenderer";
+import type { CompareMode } from "./compareTypes";
 
 export type RailTab = "files" | "history" | "turns";
 
@@ -121,9 +122,20 @@ export function resolveRowAction(
   return { kind: "compare", base: armedBase, target: commitId };
 }
 
-/** `abc1234..def5678`, the comparison as git would spell it. */
-export function compareLabel(base: string, target: string): string {
-  return `${base.slice(0, 7)}..${target.slice(0, 7)}`;
+const HEX_OID = /^[0-9a-f]{12,64}$/i;
+
+function formatCompareRef(ref: string): string {
+  return HEX_OID.test(ref) ? ref.slice(0, 7) : ref;
+}
+
+/** `abc1234..def5678` or `main...feat`, the comparison as git would spell it. */
+export function compareLabel(
+  base: string,
+  target: string,
+  mode: CompareMode = "two_dot",
+): string {
+  const sep = mode === "three_dot" ? "..." : "..";
+  return `${formatCompareRef(base)}${sep}${formatCompareRef(target)}`;
 }
 
 /**

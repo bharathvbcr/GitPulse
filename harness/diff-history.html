@@ -73,9 +73,8 @@ const fixtures={
  cmd_get_commit_diff:a=>{calls.push({cmd:"cmd_get_commit_diff",args:a});return {text:patch("one.ts",`commit ${a.commitId.slice(0,4)}`),truncated:false};},
  cmd_get_commit_file_diff:a=>{calls.push({cmd:"cmd_get_commit_file_diff",args:a});return {text:patch(a.filePath,`commit file ${a.commitId.slice(0,4)}`),truncated:false};},
  cmd_get_commit_files:a=>{calls.push({cmd:"cmd_get_commit_files",args:a});return [{path:`file-of-${a.commitId.slice(0,4)}.ts`,status_code:"M",additions:2,deletions:1}];},
- cmd_get_range_diff:a=>{calls.push({cmd:"cmd_get_range_diff",args:a});return {text:patch("range.ts","range change"),truncated:false};},
- cmd_get_compare_diff:a=>{calls.push({cmd:"cmd_get_compare_diff",args:a});return {text:patch(a.filePath??"both.ts",`compare ${a.from.slice(0,4)}..${a.to.slice(0,4)}`),truncated:false};},
- cmd_get_compare_files:a=>{calls.push({cmd:"cmd_get_compare_files",args:a});return {files:[{path:"compared-a.ts",status_code:"M",additions:3,deletions:1},{path:"compared-b.ts",status_code:"R",additions:0,deletions:0}]};},
+ cmd_get_compare_diff:a=>{calls.push({cmd:"cmd_get_compare_diff",args:a});const sep=a.mode==="three_dot"?"...":"..";return {text:patch(a.filePath??"both.ts",`compare ${a.from.slice(0,4)}${sep}${a.to.slice(0,4)}`),truncated:false};},
+ cmd_get_compare_files:a=>{calls.push({cmd:"cmd_get_compare_files",args:a});return {files:a.mode==="three_dot"?[{path:"branch-only.ts",status_code:"A",additions:4,deletions:0}]:[{path:"compared-a.ts",status_code:"M",additions:3,deletions:1},{path:"compared-b.ts",status_code:"R",additions:0,deletions:0}]};},
  cmd_get_commit_details:a=>{calls.push({cmd:"cmd_get_commit_details",args:a});return {id:a.commitId,parent_ids:[],author_name:"Ada",author_email:"ada@example.com",author_date:"",committer_name:"Ada",committer_email:"ada@example.com",committer_date:"",summary:"s",body:`Body of ${a.commitId.slice(0,4)}: why this change was made.`,co_authors:[],changed_files:[{path:`file-of-${a.commitId.slice(0,4)}.ts`,status_code:"M",additions:2,deletions:1}],total_additions:2,total_deletions:1};},
  cmd_get_commit_bodies:a=>{calls.push({cmd:"cmd_get_commit_bodies",args:a});return a.commitIds.map(id=>({commit_id:id,body:`Body of ${id.slice(0,4)}: why this change was made.`}));},
  cmd_get_commit_notes:a=>{calls.push({cmd:"cmd_get_commit_notes",args:a});return a.commitIds.map(id=>({commit_id:id,note:id===hex(2)?"Reviewed by Ana — ship it":null}));},
@@ -193,7 +192,7 @@ const pointerEnter=(el)=>el.dispatchEvent(new PointerEvent("pointerenter",{bubbl
  await until(()=>get(repoStore).selectionKind==="compare"&&!get(repoStore).selectedDiffPending,"comparison");
  const cmp=callsOf("cmd_get_compare_diff").at(-1);
  check("a newer pick first still compares older..newer",()=>cmp.args.from===hex(6)&&cmp.args.to===hex(1)&&cmp.args.filePath===null);
- check("the comparison is the direct change, not the merge-base range",()=>callsOf("cmd_get_range_diff").length===0&&text().includes(`compare ${hex(6).slice(0,4)}..${hex(1).slice(0,4)}`));
+ check("the comparison is the direct two-dot change",()=>cmp.args.mode==="two_dot"&&text().includes(`compare ${hex(6).slice(0,4)}..${hex(1).slice(0,4)}`));
  await until(()=>text().includes("compared-a.ts"),"compared files");
  check("the rail lists the comparison's own files under their own heading",()=>text().includes("Compared files")&&text().includes("compared-b.ts")&&!text().includes(`file-of-${hex(1).slice(0,4)}`));
  check("the change line names the comparison and offers the way out",()=>rail().querySelector("[data-change-line]").textContent.includes(`${hex(6).slice(0,7)}..${hex(1).slice(0,7)}`)&&rail().querySelector("[data-exit-compare]"));
@@ -226,11 +225,13 @@ const pointerEnter=(el)=>el.dispatchEvent(new PointerEvent("pointerenter",{bubbl
  await wait(150);
  check("the rail ends by saying it reached the start of history",()=>text().includes("Start of the loaded history"));
 
- // --- a range selection keeps its own rail ---------------------------------------
- await repoStore.selectRangeDiff("main","feature");
- await until(()=>get(repoStore).selectionKind==="range"&&!get(repoStore).selectedDiffPending,"range");
+ // --- a three-dot branch comparison gets its own file rail and mode toggle -----
+ await repoStore.selectCompareDiff("main","feature","three_dot");
+ await until(()=>get(repoStore).selectionKind==="compare"&&get(repoStore).selectedCompareMode==="three_dot"&&!get(repoStore).selectedDiffPending,"three-dot branch compare");
  tab("Files").click();await tick();
- check("a range selection does not offer the working tree's files",()=>!text().includes("worktree-only.ts"));
+ await until(()=>text().includes("branch-only.ts"),"three-dot compared files");
+ check("a three-dot branch comparison populates its own file rail and not worktree files",()=>text().includes("branch-only.ts")&&!text().includes("worktree-only.ts"));
+ check("the diff header shows the two-dot/three-dot mode toggle",()=>Boolean(preview.querySelector('[data-testid="compare-mode-toggle"]')));
 
  // --- an empty diff offers the graph --------------------------------------------
  emptyDiffPath="worktree-only.ts";

@@ -44,7 +44,6 @@ export const CANCELLABLE_READ_COMMANDS: ReadonlySet<string> = new Set([
   "cmd_get_commit_graph",
   "cmd_get_commit_diff",
   "cmd_get_commit_file_diff",
-  "cmd_get_range_diff",
   "cmd_get_compare_diff",
 ]);
 

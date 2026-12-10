@@ -9,6 +9,7 @@ import { type StashEntry } from "./stash";
 import { type WatchState, type WatchStatus } from "./watchState";
 import { type OperationState } from "./operation";
 import { type HistoryList } from "../views/historyList";
+import type { CompareMode } from "../diff/compareTypes";
 
 /** What a mutating action reports back: whether it ran, and under what verdict. */
 export interface MutationOutcome<T = unknown> {
@@ -63,7 +64,7 @@ export type ResetMode = "soft" | "mixed" | "keep" | "hard";
 export type IndexAction = "stage" | "unstage";
 
 /** How the current selection was created; decides what a preference flip may refetch. */
-export type SelectionKind = "file" | "commit" | "range" | "compare";
+export type SelectionKind = "file" | "commit" | "compare";
 
 export interface FileStatus {
   path: string;
@@ -212,10 +213,15 @@ export interface RepoSession {
   statuses: FileStatus[];
   selectedCommitId: string | null;
   /**
-   * The base of a two-commit comparison (`selectedCompareBase..selectedCommitId`),
+   * The base of a comparison (`selectedCompareBase..selectedCommitId` or `...`),
    * set only while `selectionKind` is "compare". Every other selection clears it.
    */
   selectedCompareBase: string | null;
+  /**
+   * Comparison mode while `selectionKind` is "compare" (`two_dot` or `three_dot`);
+   * null for every other selection.
+   */
+  selectedCompareMode: CompareMode | null;
   selectedFilePath: string | null;
   /** Which worktree side `selectedDiff` was fetched from; false for commit diffs. */
   selectedIsStaged: boolean;
@@ -376,6 +382,8 @@ export interface RepoState {
   selectedCommitId: string | null;
   /** See the session field: the comparison's base while selectionKind is "compare". */
   selectedCompareBase: string | null;
+  /** See the session field: the comparison's mode while selectionKind is "compare". */
+  selectedCompareMode: CompareMode | null;
   selectedFilePath: string | null;
   selectedIsStaged: boolean;
   selectedIgnoreWhitespace: boolean;

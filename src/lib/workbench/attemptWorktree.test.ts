@@ -7,31 +7,31 @@ const askConfirm = vi.fn();
 const askChoice = vi.fn();
 vi.mock("../stores/modalStore", () => ({ askConfirm: (...args: unknown[]) => askConfirm(...args), askChoice: (...args: unknown[]) => askChoice(...args) }));
 type Tab = { id: string; path: string; familyRoot: string | null; currentBranch: string | null };
-/** The slice of the active session the range review reads back from the store. */
-type Selection = { currentPath?: string | null; isLoading?: boolean; error?: string | null; selectionKind?: string; selectedFilePath?: string | null; selectedDiffTruncated?: boolean; selectedDiffTruncationReason?: string | null; selectedDiffError?: string | null };
+/** The slice of the active session the compare review reads back from the store. */
+type Selection = { currentPath?: string | null; isLoading?: boolean; error?: string | null; selectionKind?: string; selectedCompareBase?: string | null; selectedCommitId?: string | null; selectedCompareMode?: string | null; selectedFilePath?: string | null; selectedDiffTruncated?: boolean; selectedDiffTruncationReason?: string | null; selectedDiffError?: string | null };
 const repoState = writable<{ openTabs: Tab[] } & Selection>({ openTabs: [] });
 const trustRepo = vi.fn(async (path: string) => path);
 const closeTab = vi.fn(async (_id: string) => {});
 const previewUncommitted = vi.fn(async (_path: string) => {});
 /** What the store was asked to do to the repository view, in order. */
 const viewLog: string[] = [];
-/** What a range selection leaves in the active session; a test replaces it to model a diff that is cut, failed or overtaken. */
-let rangeAnswer: (from: string, to: string) => Selection = (from, to) => ({ selectionKind: "range", selectedFilePath: `${from}...${to}`, selectedDiffTruncated: false, selectedDiffTruncationReason: null, selectedDiffError: null });
+/** What a compare selection leaves in the active session; a test replaces it to model a diff that is cut, failed or overtaken. */
+let compareAnswer: (from: string, to: string, mode?: string) => Selection = (from, to, mode = "two_dot") => ({ selectionKind: "compare", selectedCompareBase: from, selectedCommitId: to, selectedCompareMode: mode, selectedFilePath: null, selectedDiffTruncated: false, selectedDiffTruncationReason: null, selectedDiffError: null });
 const openRepo = vi.fn(async (path: string, extras?: { onReady?: (path: string) => void }) => {
   viewLog.push(`open:${path}`);
   repoState.update((state) => ({ ...state, currentPath: path, isLoading: false, error: null }));
   extras?.onReady?.(path);
   return true;
 });
-const selectRangeDiff = vi.fn(async (from: string, to: string) => {
-  viewLog.push(`range:${from}...${to}`);
-  repoState.update((state) => ({ ...state, ...rangeAnswer(from, to) }));
+const selectCompareDiff = vi.fn(async (from: string, to: string, mode: string = "two_dot") => {
+  viewLog.push(`compare:${from}..${to}:${mode}`);
+  repoState.update((state) => ({ ...state, ...compareAnswer(from, to, mode) }));
 });
 let fake: ReturnType<typeof import("./attemptRepoStoreFake").fakeAttemptStore>;
 vi.mock("../stores/repoStore", async () => {
   const { fakeAttemptStore } = await import("./attemptRepoStoreFake");
   fake = fakeAttemptStore((command, args) => invoke(command, args), { merge: "cmd_worktree_merge_teardown", remove: "cmd_remove_worktree", deleteBranch: "cmd_delete_branch" });
-  return { repoStore: { subscribe: repoState.subscribe, trustRepo: (p: string) => trustRepo(p), closeTab: (id: string) => closeTab(id), previewUncommitted: (p: string) => { viewLog.push(`uncommitted:${p}`); return previewUncommitted(p); }, openRepo: (...args: Parameters<typeof openRepo>) => openRepo(...args), selectRangeDiff: (from: string, to: string) => selectRangeDiff(from, to), ...fake.members } };
+  return { repoStore: { subscribe: repoState.subscribe, trustRepo: (p: string) => trustRepo(p), closeTab: (id: string) => closeTab(id), previewUncommitted: (p: string) => { viewLog.push(`uncommitted:${p}`); return previewUncommitted(p); }, openRepo: (...args: Parameters<typeof openRepo>) => openRepo(...args), selectCompareDiff: (from: string, to: string, mode?: string) => selectCompareDiff(from, to, mode), ...fake.members } };
 });
 const setGlobalSurface = vi.fn();
 vi.mock("../stores/interfaceStore", () => ({ interfaceStore: { setGlobalSurface: (s: string) => setGlobalSurface(s) } }));
@@ -55,8 +55,8 @@ const listing = (dirty: number | null, branch = "gitpulse/fix-e42-wt0attem") => 
 
 beforeEach(() => {
   invoke.mockReset(); askConfirm.mockReset(); askChoice.mockReset(); trustRepo.mockClear(); closeTab.mockClear(); setGlobalSurface.mockClear(); previewUncommitted.mockClear();
-  openRepo.mockClear(); selectRangeDiff.mockClear(); viewLog.length = 0;
-  rangeAnswer = (from, to) => ({ selectionKind: "range", selectedFilePath: `${from}...${to}`, selectedDiffTruncated: false, selectedDiffTruncationReason: null, selectedDiffError: null });
+  openRepo.mockClear(); selectCompareDiff.mockClear(); viewLog.length = 0;
+  compareAnswer = (from, to, mode = "two_dot") => ({ selectionKind: "compare", selectedCompareBase: from, selectedCommitId: to, selectedCompareMode: mode, selectedFilePath: null, selectedDiffTruncated: false, selectedDiffTruncationReason: null, selectedDiffError: null });
   toastStore.clear();
   repoState.set({ openTabs: [] });
   fake.seen.length = 0; fake.opened.length = 0; fake.state.stillNamed = () => true; fake.state.openFails = false; fake.state.mainOpen = true;
@@ -322,7 +322,7 @@ describe("merge and discard", () => {
     });
     await reviewAttemptChanges(run());
     expect(previewUncommitted).toHaveBeenCalledWith(WT);
-    expect(selectRangeDiff).not.toHaveBeenCalled();
+    expect(selectCompareDiff).not.toHaveBeenCalled();
     expect(setGlobalSurface).toHaveBeenCalledWith("repository");
   });
 });
@@ -347,12 +347,12 @@ function committedAttempt(over: { review?: Record<string, unknown>; freshness?: 
 const warnings = () => get(toastStore).filter((toast) => toast.kind === "warning").map((toast) => toast.message);
 
 describe("reviewing what an attempt committed", () => {
-  it("opens the committed range in the attempt's own checkout, selecting only once that checkout is ready", async () => {
+  it("opens the committed two-dot comparison in the attempt's own checkout, selecting only once that checkout is ready", async () => {
     committedAttempt();
     // Another repository is in front: a selection made now would diff that one.
     repoState.set({ openTabs: [], currentPath: "/work/repo", isLoading: false, error: null });
     await reviewAttemptChanges(run());
-    expect(viewLog).toEqual([`open:${WT}`, `range:${BASE}...${HEAD}`]);
+    expect(viewLog).toEqual([`open:${WT}`, `compare:${BASE}..${HEAD}:two_dot`]);
     expect(previewUncommitted).not.toHaveBeenCalled();
     expect(setGlobalSurface).toHaveBeenCalledWith("repository");
   });
@@ -361,7 +361,7 @@ describe("reviewing what an attempt committed", () => {
     committedAttempt();
     repoState.set({ openTabs: [], currentPath: WT, isLoading: false, error: null });
     await reviewAttemptChanges(run());
-    expect(viewLog).toEqual([`range:${BASE}...${HEAD}`]);
+    expect(viewLog).toEqual([`compare:${BASE}..${HEAD}:two_dot`]);
   });
 
   it("reopens a checkout whose tab is still loading or failed, rather than selecting into it", async () => {
@@ -371,40 +371,18 @@ describe("reviewing what an attempt committed", () => {
     expect(viewLog[0]).toBe(`open:${WT}`);
   });
 
-  it("asks whether base is an ancestor of head, in the attempt's checkout, with no git spawned here", async () => {
+  it("opens the exact two-dot range without querying ancestry or emitting divergence warnings", async () => {
     committedAttempt();
     const opened = await openAttemptDiff(run(), reviewRecord() as never);
-    expect(invoke).toHaveBeenCalledWith("cmd_provenance_freshness", { repoPath: WT, commitSha: BASE, baseBranch: HEAD });
+    expect(invoke).not.toHaveBeenCalledWith("cmd_provenance_freshness", expect.anything());
+    expect(selectCompareDiff).toHaveBeenCalledWith(BASE, HEAD, "two_dot");
     expect(opened).toMatchObject({ shown: "range", notices: [], truncated: false, from: BASE, to: HEAD });
     expect(warnings()).toEqual([]);
   });
 
-  it("says plainly that the three-dot diff is not the approved range when base is not an ancestor of head", async () => {
-    committedAttempt({ freshness: freshness({ landed_on_base: false, on_base: false, merge_base: "c".repeat(40), ahead: 3 }) });
-    const opened = await openAttemptDiff(run(), reviewRecord() as never);
-    expect(opened.shown).toBe("range");
-    expect(opened.notices).toHaveLength(1);
-    expect(opened.notices[0]).toContain(`${BASE.slice(0, 12)} is not an ancestor of ${HEAD.slice(0, 12)}`);
-    expect(opened.notices[0]).toContain("not the range the review covers");
-    // Said where the reader lands, not only in the panel they left.
-    expect(warnings()).toEqual(opened.notices);
-  });
-
-  it("does not call an unmeasured ancestry a failed one", async () => {
-    committedAttempt({ freshness: freshness({ landed_on_base: null, on_base: null, ahead: null, behind: null, base_relation_reason: "not measured: this is a shallow clone" }) });
-    const opened = await openAttemptDiff(run(), reviewRecord() as never);
-    expect(opened.notices[0]).toContain("couldn't be told");
-    expect(opened.notices[0]).toContain("this is a shallow clone");
-    expect(opened.notices[0]).not.toContain("is not an ancestor");
-    committedAttempt({ freshness: new Error("host gone") });
-    const failed = await openAttemptDiff(run(), reviewRecord() as never);
-    expect(failed.notices[0]).toContain("couldn't be told");
-    expect(failed.notices[0]).toContain("host gone");
-  });
-
-  it("surfaces a truncated range diff, saying the review covers the whole range", async () => {
+  it("surfaces a truncated comparison diff, saying the review covers the whole range", async () => {
     committedAttempt();
-    rangeAnswer = (from, to) => ({ selectionKind: "range", selectedFilePath: `${from}...${to}`, selectedDiffTruncated: true, selectedDiffTruncationReason: "larger than GitPulse reads in one go", selectedDiffError: null });
+    compareAnswer = (from, to, mode = "two_dot") => ({ selectionKind: "compare", selectedCompareBase: from, selectedCommitId: to, selectedCompareMode: mode, selectedFilePath: null, selectedDiffTruncated: true, selectedDiffTruncationReason: "larger than GitPulse reads in one go", selectedDiffError: null });
     const opened = await openAttemptDiff(run(), reviewRecord() as never);
     expect(opened.truncated).toBe(true);
     expect(opened.notices[0]).toContain("Only part of this diff is shown");
@@ -415,10 +393,10 @@ describe("reviewing what an attempt committed", () => {
 
   it("says when the diff could not be read, or the view moved on before it was selected", async () => {
     committedAttempt();
-    rangeAnswer = (from, to) => ({ selectionKind: "range", selectedFilePath: `${from}...${to}`, selectedDiffTruncated: false, selectedDiffError: "bad revision" });
+    compareAnswer = (from, to, mode = "two_dot") => ({ selectionKind: "compare", selectedCompareBase: from, selectedCommitId: to, selectedCompareMode: mode, selectedFilePath: null, selectedDiffTruncated: false, selectedDiffError: "bad revision" });
     expect((await openAttemptDiff(run(), reviewRecord() as never)).notices.join(" ")).toContain("couldn't be read: bad revision");
     // Something else took the selection before this one's answer: the view must not be reported as showing the range.
-    rangeAnswer = () => ({ selectionKind: "file", selectedFilePath: "other.txt", selectedDiffTruncated: false, selectedDiffError: null });
+    compareAnswer = () => ({ selectionKind: "file", selectedCompareBase: null, selectedCommitId: null, selectedCompareMode: null, selectedFilePath: "other.txt", selectedDiffTruncated: false, selectedDiffError: null });
     const overtaken = await openAttemptDiff(run(), reviewRecord() as never);
     expect(overtaken.notices.join(" ")).toContain("moved on");
   });
@@ -430,7 +408,7 @@ describe("reviewing what an attempt committed", () => {
     });
     await reviewAttemptChanges(run());
     expect(previewUncommitted).toHaveBeenCalledWith(WT);
-    expect(selectRangeDiff).not.toHaveBeenCalled();
+    expect(selectCompareDiff).not.toHaveBeenCalled();
     expect(warnings().join(" ")).toContain("commits couldn't be read");
     expect(warnings().join(" ")).toContain("store busy");
   });
