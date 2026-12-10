@@ -2,6 +2,7 @@
   import { harnessStore } from "../stores/harnessStore";
   import { onMount, tick, untrack } from "svelte";
   import { currentRepoPath, repoStore, type BranchInfo, type TagInfo } from "../stores/repoStore";
+  import { linkedWorktreesForRepo, worktreeStore } from "../stores/worktreeStore";
   import { askConfirm, askText } from "../stores/modalStore";
   import { toastStore } from "../stores/toastStore";
   import { reportFailure } from "../stores/mutationOutcome";
@@ -99,6 +100,7 @@
   let query = $state("");
   let debouncedQuery = $state("");
   const applyFilter = debounce((q: string) => (debouncedQuery = q), FILTER_DEBOUNCE_MS);
+  const linkedWorktreeByBranch = $derived(linkedWorktreesForRepo($worktreeStore, $currentRepoPath));
 
   // Row heights follow the density store AND the row-layout preference, so
   // window math, row styles, and app.css's content-visibility hint can never
@@ -911,6 +913,16 @@
   {@render highlightedLabel(leaf, debouncedQuery)}
   {#if branch.is_default}
     <span class="gp-chip font-mono shrink-0" data-size="inline" data-tone="neutral">default</span>
+  {/if}
+  {#if !branch.is_remote && linkedWorktreeByBranch.has(branch.name)}
+    {@const linkedWt = linkedWorktreeByBranch.get(branch.name)!}
+    <span
+      class="gp-chip font-mono shrink-0"
+      data-size="inline"
+      data-tone="accent"
+      data-testid="branch-worktree-badge"
+      title="Checked out in linked worktree {linkedWt.name} ({linkedWt.path})"
+    >wt</span>
   {/if}
   {#if branch.is_gone}
     <span class="gp-chip font-mono shrink-0" data-size="inline" data-tone="danger">gone</span>

@@ -70,6 +70,8 @@ const manyBranches = () => {
 };
 const MANY_CURRENT = "team-05/topic-1";
 if(params.has("many")) {current = MANY_CURRENT;branches = manyBranches();}
+let failWorktrees = false;
+let wtExtraLinked = false;
 const fixture = {
   cmd_resolve_repo: a => ({path:a.path,name:"GitPulse",is_bare:false}),
   cmd_list_branches: () => branches.map(b => ({...b,is_current:!b.is_remote&&b.name===current})),
@@ -89,9 +91,17 @@ const fixture = {
   cmd_repo_operation: () => {if(probeFailed)throw Error("Fixture probe failed");return operation;},
   // A real agent session name and a real agent branch, both long: a fixture
   // of short names cannot show the layout the worktree row broke.
-  cmd_list_worktrees: () => [
-    {path:REPO,name:"GitPulse",branch:"main",head:"f".repeat(40),is_main:true,is_bare:false,is_detached:false,is_locked:false,is_prunable:false,dirty_files:1},
-    {path:`${REPO}/.claude/worktrees/${LONG_WORKTREE}`,name:LONG_WORKTREE,branch:`claude/${LONG_WORKTREE}`,head:"b".repeat(40),is_main:false,is_bare:false,is_detached:false,is_locked:false,is_prunable:false,dirty_files:wtDirty}],
+  cmd_list_worktrees: () => {
+    if (failWorktrees) throw Error("Fixture worktree list failed");
+    const rows = [
+      {path:REPO,name:"GitPulse",branch:"main",head:"f".repeat(40),is_main:true,is_bare:false,is_detached:false,is_locked:false,is_prunable:false,dirty_files:1},
+      {path:`${REPO}/.claude/worktrees/${LONG_WORKTREE}`,name:LONG_WORKTREE,branch:`claude/${LONG_WORKTREE}`,head:"b".repeat(40),is_main:false,is_bare:false,is_detached:false,is_locked:false,is_prunable:false,dirty_files:wtDirty},
+    ];
+    if (wtExtraLinked) {
+      rows.push({path:`${REPO}/.claude/worktrees/branch-selection`,name:"branch-selection",branch:"feature/branch-selection",head:"c".repeat(40),is_main:false,is_bare:false,is_detached:false,is_locked:false,is_prunable:false,dirty_files:0});
+    }
+    return rows;
+  },
   cmd_add_worktree: a => {wtCreates.push(a);return {output:{path:a.targetPath,cache_error:null,hook_error:null,hook_notice:null}};},
   cmd_preview_worktree_hooks: () => ({...hooksFile}),
   cmd_approve_worktree_hooks: a => {hookApprovals.push(a.content);if(a.content===hooksFile.content)hooksFile={...hooksFile,approved:true};return null;},
@@ -526,21 +536,21 @@ if(params.has("check")) {
     document.getElementById("sidebar").appendChild(wtHost);
     const wtPanel = mount(WorktreesPanel,{target:wtHost});
     await waitFor(() => wtHost.textContent.includes(LONG_WORKTREE));
-    const wtRows = [...wtHost.querySelectorAll("div.rounded-2xl")]
-      // The open control is named by what it will do: "Open X", or "Show the
-      // open tab for X" when a tab is already on that worktree.
-      .filter(r => r.querySelector('button[aria-label^="Open "], button[aria-label^="Show the open tab for "]'));
+    const wtRows = [...wtHost.querySelectorAll('[data-testid="worktree-row"]')];
     const wtLines = row => [...(row?.children ?? [])].filter(c => c.getBoundingClientRect().height > 0);
+    const mainRow = wtRows.find(r => r.dataset.active === "true");
     const longRow = wtRows.find(r => r.textContent.includes(LONG_WORKTREE));
     const wtName = longRow?.querySelector(".truncate");
-    // Read through optionals throughout. Collapsing the row back to one line
-    // is the regression these checks exist to catch, and it is exactly what
-    // makes `wtLines(longRow)[1]` undefined — so a bare `.textContent` would
-    // throw, and a check that throws writes no row at all. Absent reads like
-    // never written; see harness/README.md.
     const wtLine = i => wtLines(longRow)[i]?.textContent ?? "";
     check("worktree rows exist to measure",wtRows.length===2);
     check("every worktree row has two lines",wtRows.every(r => wtLines(r).length===2));
+    check("active checkout row is highlighted with an active status tag",
+      !!mainRow && !!mainRow.querySelector('[data-testid="worktree-status-active"]') && !longRow?.querySelector('[data-testid="worktree-status-active"]'));
+    check("every worktree row has a single always-visible overflow menu trigger",
+      wtRows.every(r => {
+        const triggers = r.querySelectorAll('[data-testid="worktree-menu-trigger"]');
+        return triggers.length === 1 && getComputedStyle(triggers[0]).opacity === "1";
+      }));
     check("the worktree name is shown in full, not ellipsised",
       !!wtName && wtName.scrollWidth <= wtName.clientWidth + 1);
     check("the worktree name owns line one",
@@ -555,37 +565,76 @@ if(params.has("check")) {
       return [...row.querySelectorAll("span,button")]
         .every(el => el.getBoundingClientRect().right <= edge);
     }));
-    // The confirm asks for a second click on the button that armed it, so
-    // that button must not move. It does not today and did not before —
-    // the action cluster is right-anchored and the trash button is its last
-    // child — and this pins it, because moving the confirm to line two is
-    // exactly the kind of change that could have cost it.
-    // Looked up BEFORE the click, so it is the un-armed label; arming swaps
-    // it for the cost sentence that `removeArmTitle` builds.
-    const trash = [...(longRow?.querySelectorAll("button") ?? [])]
-      .find(b => b.getAttribute("aria-label")==="Remove this worktree");
-    const armedFrom = trash?.getBoundingClientRect().left;
-    trash?.click();await settle();
-    check("arming the remove confirm does not move the button it asks to click again",
-      !!trash && Math.abs(trash.getBoundingClientRect().left - armedFrom) < 0.5);
-    check("the armed confirm names the cost, inside the row",
-      !!longRow && longRow.textContent.includes("Discard 12 changed files?")
-      && longRow.scrollWidth <= Math.ceil(longRow.getBoundingClientRect().width) + 1);
-    // Arming wrote nothing; the second click on the same button removes, and
-    // force is passed only for a scanned dirty tree whose cost was named.
-    check("arming the remove confirm removes nothing",wtRemovals.length===0);
-    const armed=()=>[...wtHost.querySelectorAll("button")].find(b=>(b.getAttribute("aria-label")??"").startsWith("Discard 12 changed files?")||(b.getAttribute("aria-label")??"").startsWith("Not scanned for changes"));
-    wtDirty=null;
-    armed()?.click();await waitFor(()=>wtRemovals.length===1);
-    check("the second click force-removes a scanned dirty worktree after naming its cost",
-      wtRemovals[0].force===true&&wtRemovals[0].targetPath===`${REPO}/.claude/worktrees/${LONG_WORKTREE}`);
+    // Overflow menu usability at 264px minimum sidebar width without horizontal scrolling.
+    wtHost.style.width = "264px";
+    await settle();
+    const longTrigger = () => wtHost.querySelector(`[data-worktree-menu-trigger="${REPO}/.claude/worktrees/${LONG_WORKTREE}"]`);
+    const openLongMenu = async () => {
+      longTrigger().focus({ preventScroll: true });
+      longTrigger().click();
+      await waitFor(() => document.querySelector('[data-testid="worktree-overflow-menu"]'));
+    };
+    const menuBtn = label => [...(document.querySelector('[data-testid="worktree-overflow-menu"]')?.querySelectorAll("button") ?? [])]
+      .find(b => b.getAttribute("aria-label") === label || b.textContent.trim() === label);
+    await openLongMenu();
+    const overflowMenuEl = document.querySelector('[data-testid="worktree-overflow-menu"]');
+    const menuRect = overflowMenuEl.getBoundingClientRect();
+    check("overflow menu stays within viewport at 264px sidebar width without horizontal scroll",
+      menuRect.left >= 0 && menuRect.right <= window.innerWidth + 1 && document.documentElement.scrollWidth <= window.innerWidth + 1);
+    // Escape closes the overflow menu and restores focus to the row trigger.
+    overflowMenuEl.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await waitFor(() => !document.querySelector('[data-testid="worktree-overflow-menu"]'));
+    await new Promise(r => setTimeout(r, 20));
+    check("Escape closes the overflow menu and restores focus to the trigger",
+      document.activeElement === longTrigger());
+    // Cancel closes the confirmation dialog and restores focus to the row overflow button.
+    await openLongMenu();
+    menuBtn(`Remove ${LONG_WORKTREE}`).click();
+    await waitFor(() => document.querySelector('[data-testid="worktree-confirm-dialog"]'));
+    const confirmDialogEl = () => document.querySelector('[data-testid="worktree-confirm-dialog"]');
+    check("remove confirmation dialog names the dirty file cost and removes nothing before confirm",
+      confirmDialogEl().textContent.includes("12 changed files") && wtRemovals.length === 0);
+    confirmDialogEl().querySelector('[data-testid="worktree-confirm-cancel"]').click();
+    await waitFor(() => !confirmDialogEl());
+    await new Promise(r => setTimeout(r, 20));
+    check("canceling the confirmation dialog removes nothing and restores focus to the overflow trigger",
+      wtRemovals.length === 0 && document.activeElement === longTrigger());
+    // Confirming force-removes a scanned dirty worktree.
+    await openLongMenu();
+    wtDirty = null;
+    menuBtn(`Remove ${LONG_WORKTREE}`).click();
+    await waitFor(() => confirmDialogEl());
+    confirmDialogEl().querySelector('[data-testid="worktree-confirm-submit"]').click();
+    await waitFor(() => wtRemovals.length === 1);
+    check("confirming force-removes a scanned dirty worktree after naming its cost",
+      wtRemovals[0].force === true && wtRemovals[0].targetPath === `${REPO}/.claude/worktrees/${LONG_WORKTREE}`);
     // The removal reloads the list, now unscanned (null): never forced.
-    await waitFor(()=>[...wtHost.querySelectorAll("button")].some(b=>b.getAttribute("aria-label")==="Remove this worktree"));
-    [...wtHost.querySelectorAll("button")].find(b=>b.getAttribute("aria-label")==="Remove this worktree").click();await settle();
-    check("an unscanned worktree's armed confirm says it was not scanned",armed()?.getAttribute("aria-label")==="Not scanned for changes — click again to try a clean remove");
-    armed()?.click();await waitFor(()=>wtRemovals.length===2);
-    check("an unscanned worktree is never force-removed",wtRemovals[1].force===false);
-    wtDirty=12;
+    await waitFor(() => !confirmDialogEl() && longTrigger());
+    await openLongMenu();
+    menuBtn(`Remove ${LONG_WORKTREE}`).click();
+    await waitFor(() => confirmDialogEl());
+    check("an unscanned worktree's confirmation dialog says it was not scanned",
+      confirmDialogEl().textContent.includes("was not scanned for uncommitted changes"));
+    confirmDialogEl().querySelector('[data-testid="worktree-confirm-submit"]').click();
+    await waitFor(() => wtRemovals.length === 2);
+    check("an unscanned worktree is never force-removed", wtRemovals[1].force === false);
+    wtDirty = 12;
+    wtHost.style.width = "304px";
+    await settle();
+    // Refresh button + inline error Try again button.
+    failWorktrees = true;
+    wtHost.querySelector('button[aria-label="Refresh worktrees"]').click();
+    await waitFor(() => wtHost.querySelector('[data-testid="worktrees-retry"]'));
+    check("inline error notice offers a Try again button", !!wtHost.querySelector('[data-testid="worktrees-retry"]'));
+    failWorktrees = false;
+    wtExtraLinked = true;
+    wtHost.querySelector('[data-testid="worktrees-retry"]').click();
+    await waitFor(() => !wtHost.querySelector('[data-testid="worktrees-retry"]') && document.querySelector('[data-testid="branch-worktree-badge"]'));
+    check("Try again reloads worktrees and BranchList shows wt badge for linked worktree branch",
+      !!document.querySelector('[data-testid="branch-worktree-badge"]'));
+    wtExtraLinked = false;
+    wtHost.querySelector('button[aria-label="Refresh worktrees"]').click();
+    await waitFor(() => wtHost.querySelectorAll('[data-testid="worktree-row"]').length === 2);
     // Repository hooks run shell commands from a file the working tree
     // controls: off by default (build-cache sharing on), and approved only as
     // the exact text that was shown.

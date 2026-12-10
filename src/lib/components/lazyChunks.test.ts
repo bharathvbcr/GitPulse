@@ -53,6 +53,7 @@ const DEFERRED = [
   "onboarding/WorkspacePresetPicker",
   "onboarding/ProductTour",
   "MergeBranchDialog",
+  "WorktreeConfirmDialog",
   "ViewGuideArt",
   "SettingsModal",
   "CommandPalette",

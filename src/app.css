@@ -551,6 +551,9 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   &:hover {
     @apply bg-surfaceHover;
   }
+  &:disabled {
+    @apply opacity-50 cursor-not-allowed;
+  }
 }
 
 @utility gp-separator {
