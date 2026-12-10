@@ -1,5 +1,10 @@
-use super::schema::{is_safe_relative_path, validate_manifest_json, ModManifest};
+use super::schema::{
+    is_safe_relative_path, validate_manifest_json, ModManifest, MAX_MOD_MANIFEST_BYTES,
+};
+use crate::engine::git_cli;
 use crate::engine::git_writer::{CloneOptions, GitWriter};
+use crate::fs_entry::{read_bounded_nofollow, BoundedRead};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -7,6 +12,7 @@ const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 64;
 const MAX_UNCOMPRESSED_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TREE_ENTRIES: usize = 512;
+const MAX_LS_TREE_BYTES: usize = 1024 * 1024;
 
 /// Pure-Rust stored-ZIP (.wmod) extractor with bomb guards: enforces max entry
 /// count, max total uncompressed size, method=0 (stored), no `..` traversal,
@@ -175,6 +181,147 @@ impl Drop for StageDir {
     }
 }
 
+fn read_manifest_bounded_nofollow(path: &Path) -> Result<String, String> {
+    let bytes = read_bounded_nofollow(path, MAX_MOD_MANIFEST_BYTES).map_err(|err| match err {
+        BoundedRead::TooLarge | BoundedRead::Grew => {
+            format!("Manifest exceeds {MAX_MOD_MANIFEST_BYTES} byte maximum")
+        }
+        BoundedRead::NotRegular => "Mod manifest must be a regular file".into(),
+        BoundedRead::Io(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            "Mod package must contain a root manifest.json".into()
+        }
+        BoundedRead::Io(e) => format!("Cannot read mod manifest: {e}"),
+    })?;
+    String::from_utf8(bytes).map_err(|e| format!("Manifest is not valid UTF-8: {e}"))
+}
+
+/// Inspects `HEAD` of a `--no-checkout` clone with `git ls-tree -r -l -z HEAD`
+/// before any working-tree files are materialized. Enforces entry count,
+/// uncompressed byte budget, nesting depth, and refuses symlinks (`120000`),
+/// submodules (`160000` / `.gitmodules`), and Git LFS (`filter=lfs` in
+/// `.gitattributes`).
+fn inspect_cloned_tree_budget(repo_dir: &Path) -> Result<(), String> {
+    let (stdout, incomplete) = git_cli::git_bytes_capped(
+        repo_dir,
+        &["ls-tree", "-r", "-l", "-z", "HEAD"],
+        MAX_LS_TREE_BYTES,
+    )
+    .map_err(|e| format!("Failed to inspect cloned mod tree: {}", e.into_message()))?;
+    if incomplete.is_some() {
+        return Err("Mod repository tree listing exceeds safety budget".into());
+    }
+
+    let mut dirs: HashSet<String> = HashSet::new();
+    let mut entries: usize = 0;
+    let mut total_bytes: u64 = 0;
+    let mut gitattributes_oids: Vec<String> = Vec::new();
+
+    for record in stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let line = std::str::from_utf8(record)
+            .map_err(|_| "Non-UTF-8 path in mod repository".to_string())?;
+        let Some((header, rel_path)) = line.split_once('\t') else {
+            return Err("Malformed git ls-tree entry in mod repository".into());
+        };
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        if parts.len() < 4 {
+            return Err("Malformed git ls-tree header in mod repository".into());
+        }
+        let mode = parts[0];
+        let obj_type = parts[1];
+        let oid = parts[2];
+        let size_str = parts[3];
+
+        if mode == "120000" {
+            return Err("Symlinks are disallowed inside installed mods".into());
+        }
+        if mode == "160000" || obj_type == "commit" {
+            return Err("Mods may not use Git submodules".into());
+        }
+        if !is_safe_relative_path(rel_path) {
+            return Err(format!("Unsafe path in mod repository: '{rel_path}'"));
+        }
+
+        let segments: Vec<&str> = rel_path.split('/').collect();
+        let dir_depth = segments.len().saturating_sub(1);
+        if dir_depth > 6 {
+            return Err("Mod directory nesting exceeds maximum depth (6)".into());
+        }
+        for i in 1..segments.len() {
+            let prefix = segments[..i].join("/");
+            if dirs.insert(prefix) {
+                entries += 1;
+                if entries > MAX_TREE_ENTRIES {
+                    return Err(format!("Mod has more than {MAX_TREE_ENTRIES} files"));
+                }
+            }
+        }
+        entries += 1;
+        if entries > MAX_TREE_ENTRIES {
+            return Err(format!("Mod has more than {MAX_TREE_ENTRIES} files"));
+        }
+
+        let file_name = *segments.last().unwrap_or(&rel_path);
+        if file_name == ".gitmodules" {
+            return Err("Mods may not use Git submodules".into());
+        }
+        if file_name == ".gitattributes" {
+            gitattributes_oids.push(oid.to_string());
+        }
+
+        let size: u64 = size_str
+            .parse()
+            .map_err(|_| format!("Invalid blob size '{size_str}' for '{rel_path}'"))?;
+        total_bytes = total_bytes.saturating_add(size);
+        if total_bytes > MAX_UNCOMPRESSED_BYTES as u64 {
+            return Err("Mod directory exceeds 2 MiB size limit".into());
+        }
+        if rel_path == "manifest.json" && size > MAX_MOD_MANIFEST_BYTES as u64 {
+            return Err(format!(
+                "Manifest exceeds {MAX_MOD_MANIFEST_BYTES} byte maximum ({size} bytes)"
+            ));
+        }
+    }
+
+    for oid in gitattributes_oids {
+        let (blob, incomplete) = git_cli::git_bytes_capped(
+            repo_dir,
+            &["cat-file", "blob", &oid],
+            MAX_MOD_MANIFEST_BYTES,
+        )
+        .map_err(|e| format!("Failed to inspect .gitattributes: {}", e.into_message()))?;
+        if incomplete.is_some() {
+            return Err("Mod .gitattributes exceeds safety size budget".into());
+        }
+        let text = String::from_utf8_lossy(&blob);
+        if text.to_ascii_lowercase().contains("filter=lfs") {
+            return Err("Mods may not use Git LFS".into());
+        }
+    }
+
+    Ok(())
+}
+
+/// Checks out `HEAD` of a pre-validated clone with symlinks and LFS filters
+/// explicitly disabled.
+fn checkout_validated_clone(repo_dir: &Path) -> Result<(), String> {
+    git_cli::git_text(
+        repo_dir,
+        &[
+            "-c",
+            "core.symlinks=false",
+            "-c",
+            "filter.lfs.smudge=",
+            "-c",
+            "filter.lfs.process=",
+            "checkout",
+            "--force",
+            "HEAD",
+        ],
+    )
+    .map(|_| ())
+    .map_err(|e| format!("git checkout failed: {}", e.into_message()))
+}
+
 pub fn install_mod_from_source(source: &str, mods_root: &Path) -> Result<ModManifest, String> {
     fs::create_dir_all(mods_root).map_err(|e| e.to_string())?;
     let staging = StageDir::create_in(mods_root)?;
@@ -188,14 +335,14 @@ pub fn install_mod_from_source(source: &str, mods_root: &Path) -> Result<ModMani
         // The repository's guarded git seam: the URL is validated, git runs
         // through `engine::process` with a scrubbed environment, a deadline and
         // an output cap, and the clone is published only when it succeeded.
-        // Submodules are never fetched, and Git LFS objects are not smudged in
-        // (GIT_LFS_SKIP_SMUDGE=1 reaches git through the guarded seam). A
-        // repository that asks for LFS (a `filter=lfs` attribute) is also
-        // refused after the clone by `check_tree_budget`.
+        // Symlinks and working-tree checkout are suppressed until
+        // `inspect_cloned_tree_budget` validates `HEAD`.
         let options = CloneOptions {
             depth: Some(1),
             recurse_submodules: false,
             skip_lfs_smudge: true,
+            disable_symlinks: true,
+            no_checkout: true,
             ..CloneOptions::default()
         };
         let cloned = GitWriter::clone_repo_with(
@@ -206,6 +353,8 @@ pub fn install_mod_from_source(source: &str, mods_root: &Path) -> Result<ModMani
         )
         .map_err(|error| format!("git clone failed: {}", error.into_message()))?;
         content_root = PathBuf::from(cloned);
+        inspect_cloned_tree_budget(&content_root)?;
+        checkout_validated_clone(&content_root)?;
     } else {
         let src_path = Path::new(trimmed);
         if !src_path.exists() {
@@ -215,7 +364,7 @@ pub fn install_mod_from_source(source: &str, mods_root: &Path) -> Result<ModMani
             let mut total = 0usize;
             copy_dir_no_symlinks(src_path, stage_path, 0, &mut total)?;
         } else if trimmed.ends_with(".json") {
-            let raw = fs::read_to_string(src_path).map_err(|e| e.to_string())?;
+            let raw = read_manifest_bounded_nofollow(src_path)?;
             fs::write(stage_path.join("manifest.json"), raw).map_err(|e| e.to_string())?;
         } else if trimmed.ends_with(".wmod") || trimmed.ends_with(".zip") {
             extract_stored_zip(src_path, stage_path)?;
@@ -227,12 +376,12 @@ pub fn install_mod_from_source(source: &str, mods_root: &Path) -> Result<ModMani
         }
     }
 
+    check_tree_budget(&content_root)?;
+
     let manifest_path = content_root.join("manifest.json");
-    let raw = fs::read_to_string(&manifest_path)
-        .map_err(|_| "Mod package must contain a root manifest.json".to_string())?;
+    let raw = read_manifest_bounded_nofollow(&manifest_path)?;
     let manifest = validate_manifest_json(&raw).map_err(|errs| errs.join("; "))?;
 
-    check_tree_budget(&content_root)?;
     publish_dir(&content_root, &mods_root.join(&manifest.id))?;
     Ok(manifest)
 }
@@ -270,7 +419,14 @@ fn check_tree_budget(root: &Path) -> Result<(), String> {
                     return Err("Mods may not use Git submodules".into());
                 }
                 if name == ".gitattributes" {
-                    let text = fs::read_to_string(entry.path()).unwrap_or_default();
+                    let bytes = read_bounded_nofollow(&entry.path(), MAX_MOD_MANIFEST_BYTES)
+                        .map_err(|e| match e {
+                            BoundedRead::TooLarge | BoundedRead::Grew => {
+                                "Mod .gitattributes exceeds safety size budget".to_string()
+                            }
+                            _ => "Cannot read mod .gitattributes".to_string(),
+                        })?;
+                    let text = String::from_utf8_lossy(&bytes);
                     if text.to_ascii_lowercase().contains("filter=lfs") {
                         return Err("Mods may not use Git LFS".into());
                     }
@@ -497,5 +653,207 @@ mod tests {
         fs::write(ok.join(".git/pack"), vec![0u8; 3 * 1024 * 1024]).unwrap();
         fs::write(ok.join("manifest.json"), "{}").unwrap();
         check_tree_budget(&ok).unwrap();
+    }
+
+    #[test]
+    fn oversized_local_json_and_staged_manifest_fail_before_full_allocation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mods_root = tmp.path().join("mods");
+
+        // 1. Oversized local .json source (sparse file far larger than MAX_MOD_MANIFEST_BYTES).
+        let huge_json = tmp.path().join("huge.waylode-mod.json");
+        let file = fs::File::create(&huge_json).unwrap();
+        file.set_len(MAX_MOD_MANIFEST_BYTES as u64 + 64 * 1024 * 1024)
+            .unwrap();
+        let err = install_mod_from_source(huge_json.to_str().unwrap(), &mods_root).unwrap_err();
+        assert!(err.contains("byte maximum"), "{err}");
+
+        // 2. Local directory with oversized manifest.json (> 256 KiB, <= 2 MiB tree budget).
+        let dir = tmp.path().join("oversized-dir");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            " ".repeat(MAX_MOD_MANIFEST_BYTES + 128),
+        )
+        .unwrap();
+        let err = install_mod_from_source(dir.to_str().unwrap(), &mods_root).unwrap_err();
+        assert!(err.contains("byte maximum"), "{err}");
+    }
+
+    fn git_fixture(dir: &Path, args: &[&str]) -> String {
+        let dir_str = dir.to_str().unwrap();
+        let mut full_args = vec!["-C", dir_str];
+        full_args.extend_from_slice(args);
+        let bytes = git_cli::git_global(&full_args).unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn init_git_repo(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        git_cli::git_global(&["init", "-q", dir.to_str().unwrap()]).unwrap();
+        git_fixture(dir, &["config", "user.email", "test@example.invalid"]);
+        git_fixture(dir, &["config", "user.name", "Test"]);
+    }
+
+    fn clone_no_checkout(src: &Path, dst: &Path) -> PathBuf {
+        let url = format!("file://{}", src.display());
+        let options = CloneOptions {
+            depth: Some(1),
+            recurse_submodules: false,
+            skip_lfs_smudge: true,
+            disable_symlinks: true,
+            no_checkout: true,
+            ..CloneOptions::default()
+        };
+        let cloned =
+            GitWriter::clone_repo_with(&url, dst.to_str().unwrap(), &options, &mut |_| {}).unwrap();
+        PathBuf::from(cloned)
+    }
+
+    #[test]
+    fn hostile_remote_trees_fail_pre_checkout_validation_without_materializing_files() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Symlink entry (mode 120000) in HEAD
+        #[cfg(unix)]
+        {
+            let src = tmp.path().join("src-symlink");
+            init_git_repo(&src);
+            fs::write(src.join("manifest.json"), "{}").unwrap();
+            std::os::unix::fs::symlink("/etc/hosts", src.join("escape")).unwrap();
+            git_fixture(&src, &["add", "manifest.json", "escape"]);
+            git_fixture(&src, &["commit", "-q", "-m", "symlink"]);
+
+            let cloned = clone_no_checkout(&src, &tmp.path().join("clone-symlink"));
+            let err = inspect_cloned_tree_budget(&cloned).unwrap_err();
+            assert!(err.contains("Symlinks"), "{err}");
+            assert!(!cloned.join("escape").exists());
+            assert!(!cloned.join("manifest.json").exists());
+        }
+
+        // 2. .gitmodules entry
+        {
+            let src = tmp.path().join("src-sub");
+            init_git_repo(&src);
+            fs::write(src.join(".gitmodules"), "[submodule \"x\"]\n").unwrap();
+            git_fixture(&src, &["add", ".gitmodules"]);
+            git_fixture(&src, &["commit", "-q", "-m", "sub"]);
+
+            let cloned = clone_no_checkout(&src, &tmp.path().join("clone-sub"));
+            let err = inspect_cloned_tree_budget(&cloned).unwrap_err();
+            assert!(err.contains("submodules"), "{err}");
+            assert!(!cloned.join(".gitmodules").exists());
+        }
+
+        // 3. Gitlink submodule entry (mode 160000) without .gitmodules
+        {
+            let src = tmp.path().join("src-gitlink");
+            init_git_repo(&src);
+            fs::write(src.join("manifest.json"), "{}").unwrap();
+            git_fixture(&src, &["add", "manifest.json"]);
+            git_fixture(&src, &["commit", "-q", "-m", "base"]);
+            let head_sha = git_fixture(&src, &["rev-parse", "HEAD"]);
+            let head_sha = head_sha.trim();
+            git_fixture(
+                &src,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{head_sha},submod"),
+                ],
+            );
+            git_fixture(&src, &["commit", "-q", "-m", "gitlink"]);
+
+            let cloned = clone_no_checkout(&src, &tmp.path().join("clone-gitlink"));
+            let err = inspect_cloned_tree_budget(&cloned).unwrap_err();
+            assert!(err.contains("submodules"), "{err}");
+            assert!(!cloned.join("manifest.json").exists());
+        }
+
+        // 4. .gitattributes with filter=lfs
+        {
+            let src = tmp.path().join("src-lfs");
+            init_git_repo(&src);
+            fs::write(src.join(".gitattributes"), "*.css filter=lfs diff=lfs\n").unwrap();
+            git_fixture(&src, &["add", ".gitattributes"]);
+            git_fixture(&src, &["commit", "-q", "-m", "lfs"]);
+
+            let cloned = clone_no_checkout(&src, &tmp.path().join("clone-lfs"));
+            let err = inspect_cloned_tree_budget(&cloned).unwrap_err();
+            assert!(err.contains("LFS"), "{err}");
+            assert!(!cloned.join(".gitattributes").exists());
+        }
+
+        // 5. Tree exceeding 2 MiB byte budget
+        {
+            let src = tmp.path().join("src-big");
+            init_git_repo(&src);
+            fs::write(src.join("big.bin"), vec![b'a'; MAX_UNCOMPRESSED_BYTES + 1]).unwrap();
+            git_fixture(&src, &["add", "big.bin"]);
+            git_fixture(&src, &["commit", "-q", "-m", "big"]);
+
+            let cloned = clone_no_checkout(&src, &tmp.path().join("clone-big"));
+            let err = inspect_cloned_tree_budget(&cloned).unwrap_err();
+            assert!(err.contains("2 MiB"), "{err}");
+            assert!(!cloned.join("big.bin").exists());
+        }
+
+        // 6. Tree exceeding MAX_TREE_ENTRIES (512)
+        {
+            let src = tmp.path().join("src-many");
+            init_git_repo(&src);
+            for i in 0..=MAX_TREE_ENTRIES {
+                fs::write(src.join(format!("f{i}.txt")), "x").unwrap();
+            }
+            git_fixture(&src, &["add", "."]);
+            git_fixture(&src, &["commit", "-q", "-m", "many"]);
+
+            let cloned = clone_no_checkout(&src, &tmp.path().join("clone-many"));
+            let err = inspect_cloned_tree_budget(&cloned).unwrap_err();
+            assert!(err.contains("more than"), "{err}");
+            assert!(!cloned.join("f0.txt").exists());
+        }
+
+        // 7. Nesting deeper than 6 directories
+        {
+            let src = tmp.path().join("src-deep");
+            init_git_repo(&src);
+            let deep = src.join("a/b/c/d/e/f/g");
+            fs::create_dir_all(&deep).unwrap();
+            fs::write(deep.join("file.txt"), "deep").unwrap();
+            git_fixture(&src, &["add", "."]);
+            git_fixture(&src, &["commit", "-q", "-m", "deep"]);
+
+            let cloned = clone_no_checkout(&src, &tmp.path().join("clone-deep"));
+            let err = inspect_cloned_tree_budget(&cloned).unwrap_err();
+            assert!(err.contains("depth"), "{err}");
+            assert!(!cloned.join("a").exists());
+        }
+
+        // 8. Valid repo passes pre-checkout inspection and checks out cleanly
+        {
+            let src = tmp.path().join("src-ok");
+            init_git_repo(&src);
+            fs::write(
+                src.join("manifest.json"),
+                serde_json::json!({
+                    "schema": MOD_SCHEMA_ID,
+                    "id": "remote-ok",
+                    "name": "Remote OK",
+                    "version": "1.0.0"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            git_fixture(&src, &["add", "manifest.json"]);
+            git_fixture(&src, &["commit", "-q", "-m", "ok"]);
+
+            let cloned = clone_no_checkout(&src, &tmp.path().join("clone-ok"));
+            assert!(!cloned.join("manifest.json").exists());
+            inspect_cloned_tree_budget(&cloned).unwrap();
+            checkout_validated_clone(&cloned).unwrap();
+            assert!(cloned.join("manifest.json").exists());
+        }
     }
 }

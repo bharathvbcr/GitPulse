@@ -80,6 +80,70 @@ describe("the pure parts", () => {
     expect(activeModPaletteCommands(snap)).toEqual([]);
     expect(failClosedSnapshot("plain").error).toBe("plain");
   });
+
+  it("deduplicates colliding mod and command IDs in activeModPaletteCommands", () => {
+    const commands = activeModPaletteCommands({
+      safeMode: false,
+      safeModeReason: null,
+      modsDir: "/mods",
+      mods: [
+        {
+          manifest: {
+            schema: "waylode-mod/1",
+            id: "dup-mod",
+            name: "First Mod",
+            version: "1.0.0",
+            description: "",
+            author: "",
+            tier: 1,
+            requires_features: [],
+            palette_commands: [
+              { id: "go", label: "First Go", action_id: "view.code" },
+              { id: "go", label: "Duplicate In Same Mod", action_id: "view.work" },
+              { id: "unique", label: "Unique", action_id: "view.history" },
+            ],
+            slots: [],
+          },
+          enabled: true,
+          active: true,
+          contentSha256: "a".repeat(64),
+          needsConsent: false,
+          consentReason: null,
+          sanitizedCss: null,
+          cssWarnings: [],
+          blockedByFeatures: [],
+          error: null,
+          installDir: "/mods/dup-mod",
+        },
+        {
+          manifest: {
+            schema: "waylode-mod/1",
+            id: "dup-mod",
+            name: "Colliding Mod",
+            version: "2.0.0",
+            description: "",
+            author: "",
+            tier: 1,
+            requires_features: [],
+            palette_commands: [{ id: "go", label: "Colliding Go", action_id: "view.work" }],
+            slots: [],
+          },
+          enabled: true,
+          active: true,
+          contentSha256: "b".repeat(64),
+          needsConsent: false,
+          consentReason: null,
+          sanitizedCss: null,
+          cssWarnings: [],
+          blockedByFeatures: [],
+          error: null,
+          installDir: "/mods/dup-mod-copy",
+        },
+      ],
+    });
+    expect(commands.map((c) => c.id)).toEqual(["dup-mod:go", "dup-mod:unique"]);
+    expect(commands[0].label).toBe("First Go");
+  });
 });
 
 describe("following Settings → Features", () => {

@@ -190,12 +190,16 @@ export const modStore = createModStore();
 
 export function activeModPaletteCommands(snapshot: ModsSnapshot): ModPaletteCommandInput[] {
   if (snapshot.safeMode) return [];
+  const seen = new Set<string>();
   const items: ModPaletteCommandInput[] = [];
   for (const mod of snapshot.mods) {
     if (!mod.active) continue;
     for (const cmd of mod.manifest.palette_commands) {
+      const id = `${mod.manifest.id}:${cmd.id}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
       items.push({
-        id: `${mod.manifest.id}:${cmd.id}`,
+        id,
         label: cmd.label,
         description: cmd.description ?? undefined,
         actionId: cmd.action_id,

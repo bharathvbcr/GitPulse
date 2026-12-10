@@ -154,7 +154,7 @@
     </div>
   {:else}
     <div class="flex flex-col gap-2.5">
-      {#each $modStore.mods as mod (mod.manifest.id)}
+      {#each $modStore.mods as mod (mod.installDir)}
         <div class="gp-card p-4 flex flex-col gap-2">
           <div class="flex items-start justify-between gap-3">
             <div class="min-w-0">
@@ -230,7 +230,7 @@
                   <span class="text-textMuted">none</span>
                 {:else}
                   <ul class="list-disc pl-4 text-textMuted">
-                    {#each mod.manifest.palette_commands as cmd (cmd.id)}
+                    {#each mod.manifest.palette_commands as cmd, i (`${cmd.id}:${i}`)}
                       <li>{cmd.label} → <span class="font-mono">{cmd.action_id}</span></li>
                     {/each}
                   </ul>
@@ -242,7 +242,7 @@
                   <span class="text-textMuted">none</span>
                 {:else}
                   <ul class="list-disc pl-4 text-textMuted">
-                    {#each mod.manifest.slots as slot (slot.id)}
+                    {#each mod.manifest.slots as slot, i (`${slot.id}:${i}`)}
                       <li><span class="font-mono">{slot.slot}</span>: {describeSlotNode(slot.node)}</li>
                     {/each}
                   </ul>
