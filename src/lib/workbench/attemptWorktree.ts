@@ -36,6 +36,7 @@ import { runHoldsCheckout } from "./taskHandoff";
 import { listAllLiveRuns, type TaskRun } from "./client";
 import { liveRunIn } from "./liveRun";
 import { readAttemptReview, type AttemptReview } from "./attemptReview";
+import { pendingDiffJump } from "../diff/diffNavigation";
 import { toastStore } from "../stores/toastStore";
 import type { ProvenanceFreshness } from "../provenance/types";
 import { ATTEMPT_BRANCH_PREFIX, squashesByDefault } from "./attemptBranch";
@@ -254,6 +255,19 @@ export async function openAttemptDiff(
   }
   for (const notice of notices) toastStore.add({ kind: "warning", message: notice, duration: NOTICE_MS });
   return { shown, from, to, notices, truncated };
+}
+
+/**
+ * Opens the attempt's committed diff in the repository view and scrolls
+ * `DiffViewer` to the specified finding's file and line.
+ */
+export async function openAttemptDiffAtFinding(
+  run: Pick<TaskRun, "cwd">,
+  review: Pick<AttemptReview, "base_oid" | "head_oid" | "files_changed">,
+  finding: { file_path: string; line: number },
+): Promise<AttemptDiffOpening> {
+  pendingDiffJump.set({ filePath: finding.file_path, line: finding.line });
+  return openAttemptDiff(run, review);
 }
 
 /**

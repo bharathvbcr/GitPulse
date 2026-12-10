@@ -258,6 +258,8 @@ pub enum Feature {
     /// instead of inheriting dependency-plan estimates.
     CoverageReport,
     SessionSummary,
+    /// Structured file-anchored pre-review of an agent attempt's committed diff.
+    PreReview,
 }
 
 impl Feature {
@@ -269,18 +271,58 @@ impl Feature {
             Feature::HealthFix => "health-fix",
             Feature::CoverageReport => "coverage-report",
             Feature::SessionSummary => "session-summary",
+            Feature::PreReview => "pre-review",
         }
     }
 
     fn max_output_tokens(self) -> i64 {
         match self {
-            Feature::HealthFix | Feature::CoverageReport => MAX_ADVISORY_OUTPUT_TOKENS,
+            Feature::HealthFix | Feature::CoverageReport | Feature::PreReview => {
+                MAX_ADVISORY_OUTPUT_TOKENS
+            }
             Feature::CommitMessage
             | Feature::ExplainCommit
             | Feature::BranchName
             | Feature::SessionSummary => MAX_OUTPUT_TOKENS,
         }
     }
+}
+
+/// Severity of an automated pre-review finding, ordered highest-first so
+/// reviewers see critical defects at the top of the merge-gate panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreReviewSeverity {
+    Critical,
+    High,
+    Medium,
+    Low,
+}
+
+/// A single file- and line-anchored finding produced by automated pre-review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreReviewFinding {
+    pub id: String,
+    pub file_path: String,
+    pub line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u32>,
+    pub severity: PreReviewSeverity,
+    pub title: String,
+    pub detail: String,
+    #[serde(default)]
+    pub acknowledged: bool,
+}
+
+/// Structured output from a single `Feature::PreReview` model invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreReviewGeneration {
+    pub summary: String,
+    pub findings: Vec<PreReviewFinding>,
+    pub model: String,
+    pub warnings: Vec<String>,
+    pub elapsed_ms: u64,
+    pub diff_truncated: bool,
 }
 
 /// Upper bound on tracked calibration sessions. Session ids pair a feature
@@ -1872,6 +1914,59 @@ pub fn summarize_session(
     Ok(generation)
 }
 
+/// Runs a structured automated pre-review over an agent attempt's committed
+/// diff (`base_oid..head_oid`), returning file-anchored findings and metadata.
+pub fn pre_review_diff(
+    repo_path: &str,
+    branch: &str,
+    base_oid: &str,
+    head_oid: &str,
+    diff: &str,
+    diff_truncation_reason: Option<&str>,
+    route: impl Into<Route>,
+) -> Result<PreReviewGeneration, CommandError> {
+    if diff.trim().is_empty() {
+        return Ok(PreReviewGeneration {
+            summary: "No diff changes to review.".into(),
+            findings: Vec::new(),
+            model: String::new(),
+            warnings: Vec::new(),
+            elapsed_ms: 0,
+            diff_truncated: false,
+        });
+    }
+    let route: Route = route.into();
+    let mut generation = run_advisory_with_empty_retry("pre-review", |retry| {
+        run(Feature::PreReview, repo_path, route.clone(), |budget| {
+            let budgeted = prompt::budget_diff(diff, budget.min(48_000));
+            let mut system = prompt::pre_review_system();
+            append_visible_answer_retry(&mut system, retry);
+            Ok(Turn {
+                system,
+                user: prompt::pre_review_user(branch, base_oid, head_oid, &budgeted.text),
+                diff: budgeted,
+            })
+        })
+    })?;
+    let (summary, findings) =
+        prompt::parse_pre_review_reply(&generation.text).map_err(|reason| {
+            CommandError::plain(format!("Pre-review output could not be parsed: {reason}"))
+        })?;
+    if let Some(reason) = diff_truncation_reason {
+        generation.warnings.push(format!(
+            "This attempt's diff {reason}, so the pre-review covers only the part that was read."
+        ));
+    }
+    Ok(PreReviewGeneration {
+        summary,
+        findings,
+        model: generation.model,
+        warnings: generation.warnings,
+        elapsed_ms: generation.elapsed_ms,
+        diff_truncated: generation.diff_truncated || diff_truncation_reason.is_some(),
+    })
+}
+
 fn append_visible_answer_retry(system: &mut String, retry: bool) {
     if retry {
         system.push_str(
@@ -2818,6 +2913,7 @@ mod tests {
         assert_eq!(Feature::BranchName.max_output_tokens(), 1_024);
         assert_eq!(Feature::HealthFix.max_output_tokens(), 4_096);
         assert_eq!(Feature::CoverageReport.max_output_tokens(), 4_096);
+        assert_eq!(Feature::PreReview.max_output_tokens(), 4_096);
     }
 
     #[test]

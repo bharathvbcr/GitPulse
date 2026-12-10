@@ -386,6 +386,7 @@
   import { copyText } from "../desktop/clipboard";
   import { openInPreferredEditor, reportEditorFailure } from "../desktop/openInEditor";
   import { sendToAgentFromPage } from "../terminal/sendFromPage";
+  import { findDiffLineIndex, pendingDiffJump } from "../diff/diffNavigation";
   import { composeMaviThread } from "../mavi/navigate";
   import { stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
   import {
@@ -2243,6 +2244,18 @@
       isDragging = false;
       dragAnchor = null;
     });
+  });
+
+  $effect(() => {
+    const jump = $pendingDiffJump;
+    if (!jump || lines.length === 0) return;
+    const targetIdx = findDiffLineIndex(lines, outline, jump);
+    if (targetIdx !== null) {
+      untrack(() => {
+        scrollToLine(targetIdx);
+        pendingDiffJump.set(null);
+      });
+    }
   });
 
   /** Toggling layout keeps the reader's place instead of jumping to the top. */

@@ -388,6 +388,194 @@ pub fn session_summary_user(digest: &str) -> String {
     )
 }
 
+/// System prompt for automated pre-review of an agent attempt's committed diff.
+pub fn pre_review_system() -> String {
+    String::from(
+        "You are an automated code pre-reviewer inspecting commits authored by a coding agent \
+         before a human merge gate.\n\
+         Rules:\n\
+         - Reply with ONLY a single JSON object matching this exact schema (no markdown fences, \
+           no prose outside the JSON):\n\
+           {\"summary\":\"<1 sentence overview>\",\"findings\":[{\"file_path\":\"<repo-relative path>\",\
+           \"line\":<1-based line number in new file>,\"end_line\":<optional integer or null>,\
+           \"severity\":\"critical|high|medium|low\",\"title\":\"<short title <= 90 chars>\",\
+           \"detail\":\"<concise explanation and suggested fix>\"}]}\n\
+         - Focus on concrete defects supported by the diff: correctness bugs, security issues, \
+           race conditions, unchecked error paths, resource leaks, and broken contracts.\n\
+         - Never invent file names, line numbers, or issues not visible in the diff. If no \
+           issues are found, return an empty `findings` array.\n\
+         - Order findings from highest severity to lowest.",
+    )
+}
+
+/// User turn carrying the branch, commit range, and budgeted diff for pre-review.
+pub fn pre_review_user(branch: &str, base_oid: &str, head_oid: &str, diff: &str) -> String {
+    let short_base: String = base_oid.chars().take(12).collect();
+    let short_head: String = head_oid.chars().take(12).collect();
+    format!(
+        "Branch: {branch}\nRange: {short_base}..{short_head}\n\nDiff:\n```diff\n{diff}\n```\n\n\
+         Return the JSON pre-review report."
+    )
+}
+
+const MAX_PRE_REVIEW_FINDINGS: usize = 50;
+
+/// Extracts and validates structured findings from a `Feature::PreReview` model reply.
+///
+/// Tolerates `<think>` blocks, markdown code fences, and brief preamble/epilogue text
+/// around the JSON object, while rejecting non-JSON or empty/corrupted replies.
+pub fn parse_pre_review_reply(raw: &str) -> Result<(String, Vec<super::PreReviewFinding>), String> {
+    let stripped = strip_think_tags(raw);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return Err("empty reply".into());
+    }
+    let json_slice = extract_json_payload(trimmed)
+        .ok_or_else(|| "reply did not contain a JSON object or array".to_string())?;
+    let parsed: serde_json::Value = serde_json::from_str(json_slice)
+        .map_err(|error| format!("invalid JSON in pre-review reply: {error}"))?;
+
+    let (summary, raw_findings) = match &parsed {
+        serde_json::Value::Object(map) => {
+            let summary = map
+                .get("summary")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Automated pre-review completed.")
+                .chars()
+                .take(400)
+                .collect::<String>();
+            let list = map
+                .get("findings")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            (summary, list)
+        }
+        serde_json::Value::Array(list) => {
+            ("Automated pre-review completed.".to_string(), list.clone())
+        }
+        _ => return Err("pre-review JSON must be an object or array".into()),
+    };
+
+    let mut findings = Vec::new();
+    for item in raw_findings.into_iter().take(MAX_PRE_REVIEW_FINDINGS) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let raw_path = obj
+            .get("file_path")
+            .or_else(|| obj.get("file"))
+            .or_else(|| obj.get("path"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let file_path = raw_path
+            .strip_prefix("b/")
+            .or_else(|| raw_path.strip_prefix("a/"))
+            .unwrap_or(raw_path)
+            .trim()
+            .to_string();
+        if file_path.is_empty() {
+            continue;
+        }
+        let line = obj
+            .get("line")
+            .or_else(|| obj.get("start_line"))
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(1);
+        let end_line = obj
+            .get("end_line")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n >= line);
+        let severity = normalize_severity(
+            obj.get("severity")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("medium"),
+        );
+        let title = obj
+            .get("title")
+            .or_else(|| obj.get("message"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Potential issue")
+            .chars()
+            .take(180)
+            .collect::<String>();
+        let detail = obj
+            .get("detail")
+            .or_else(|| obj.get("description"))
+            .or_else(|| obj.get("explanation"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .chars()
+            .take(1_200)
+            .collect::<String>();
+        findings.push(super::PreReviewFinding {
+            id: String::new(),
+            file_path,
+            line,
+            end_line,
+            severity,
+            title,
+            detail,
+            acknowledged: false,
+        });
+    }
+
+    findings.sort_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then_with(|| a.file_path.cmp(&b.file_path))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    for (idx, finding) in findings.iter_mut().enumerate() {
+        finding.id = format!("finding-{}", idx + 1);
+    }
+
+    Ok((summary, findings))
+}
+
+fn normalize_severity(raw: &str) -> super::PreReviewSeverity {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "critical" | "blocker" | "error" | "p0" => super::PreReviewSeverity::Critical,
+        "high" | "major" | "p1" => super::PreReviewSeverity::High,
+        "low" | "minor" | "info" | "nit" | "p3" => super::PreReviewSeverity::Low,
+        _ => super::PreReviewSeverity::Medium,
+    }
+}
+
+fn extract_json_payload(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Some(end) = trimmed.rfind('}').or_else(|| trimmed.rfind(']')) {
+            return Some(&trimmed[..=end]);
+        }
+    }
+    if let Some(start_obj) = trimmed.find('{') {
+        if let Some(end_obj) = trimmed.rfind('}') {
+            if end_obj > start_obj {
+                return Some(&trimmed[start_obj..=end_obj]);
+            }
+        }
+    }
+    if let Some(start_arr) = trimmed.find('[') {
+        if let Some(end_arr) = trimmed.rfind(']') {
+            if end_arr > start_arr {
+                return Some(&trimmed[start_arr..=end_arr]);
+            }
+        }
+    }
+    None
+}
+
 /// Reads a model reply back into a commit message.
 ///
 /// Local models wrap answers in fences, restate the question, and — when the
@@ -830,5 +1018,56 @@ mod tests {
         let user = session_summary_user("DIGEST BODY");
         assert!(user.contains("```\nDIGEST BODY\n```"));
         assert!(user.ends_with("Write the session summary."));
+    }
+
+    #[test]
+    fn pre_review_parser_extracts_normalizes_and_sorts_findings() {
+        let raw = r#"<think>checking diff</think>
+```json
+{
+  "summary": "Found one critical and one medium issue.",
+  "findings": [
+    {
+      "file_path": "b/src/main.rs",
+      "line": 88,
+      "severity": "warn",
+      "title": "Redundant allocation",
+      "detail": "Borrow &str instead."
+    },
+    {
+      "file_path": "src/auth.rs",
+      "line": 42,
+      "end_line": 45,
+      "severity": "CRITICAL",
+      "title": "Unchecked token expiry",
+      "detail": "Reject expired tokens."
+    }
+  ]
+}
+```"#;
+        let (summary, findings) = parse_pre_review_reply(raw).unwrap();
+        assert_eq!(summary, "Found one critical and one medium issue.");
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].id, "finding-1");
+        assert_eq!(
+            findings[0].severity,
+            super::super::PreReviewSeverity::Critical
+        );
+        assert_eq!(findings[0].file_path, "src/auth.rs");
+        assert_eq!(findings[0].line, 42);
+        assert_eq!(findings[0].end_line, Some(45));
+        assert_eq!(findings[1].id, "finding-2");
+        assert_eq!(
+            findings[1].severity,
+            super::super::PreReviewSeverity::Medium
+        );
+        assert_eq!(findings[1].file_path, "src/main.rs");
+        assert_eq!(findings[1].line, 88);
+    }
+
+    #[test]
+    fn pre_review_parser_rejects_non_json() {
+        assert!(parse_pre_review_reply("Looks good to me!").is_err());
+        assert!(parse_pre_review_reply("").is_err());
     }
 }

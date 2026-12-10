@@ -157,6 +157,8 @@ struct Inner {
     /// The PTY registry, attached at startup. Run reconciliation reads it to
     /// leave alone any run whose terminal this process still holds.
     terminals: OnceLock<crate::terminal::TerminalSessions>,
+    /// Single-flight background pre-review queue for ended agent attempts.
+    pre_reviews: OnceLock<Arc<review::PreReviewQueue>>,
 }
 
 #[derive(Clone, Default)]
@@ -191,6 +193,15 @@ impl WorkbenchState {
 
     fn terminals(&self) -> Option<&crate::terminal::TerminalSessions> {
         self.0.terminals.get()
+    }
+
+    /// Single-flight background pre-review queue scoped to this workbench workspace.
+    pub(crate) fn pre_review_queue(&self) -> Arc<review::PreReviewQueue> {
+        Arc::clone(
+            self.0
+                .pre_reviews
+                .get_or_init(|| Arc::new(review::PreReviewQueue::new())),
+        )
     }
 
     /// Whether anything has a file or working directory open under a path,

@@ -8,8 +8,37 @@
  * merge or cherry-pick, so the attempt's Merge button meets it like any other.
  */
 import { invoke } from "../ipc/invoke";
+import type { ReviewComment } from "../diff/reviewComments";
 
 export type ReviewDecision = "approve" | "request_changes" | "deny" | "merge_unreviewed";
+
+export type PreReviewSeverity = "critical" | "high" | "medium" | "low";
+
+export type PreReviewStatus = "queued" | "running" | "completed" | "failed" | "stale";
+
+export interface PreReviewFinding {
+  id: string;
+  file_path: string;
+  line: number;
+  end_line?: number | null;
+  severity: PreReviewSeverity;
+  title: string;
+  detail: string;
+  acknowledged: boolean;
+}
+
+export interface AttemptPreReview {
+  run_id: string;
+  base_oid: string;
+  head_oid: string;
+  status: PreReviewStatus;
+  summary: string | null;
+  findings: PreReviewFinding[];
+  model: string | null;
+  warnings: string[];
+  error: string | null;
+  updated_at_ms: number;
+}
 
 export type ReviewStatus =
   | { status: "approved"; note: string | null }
@@ -30,6 +59,10 @@ export interface AttemptReview {
   /** `null` when the setting could not be read; `gate_error` says why. */
   gate_on: boolean | null;
   gate_error: string | null;
+  /** Whether automatic background pre-review is enabled for this repository. */
+  pre_review_on: boolean | null;
+  /** Persisted or in-flight automated pre-review for `(run_id, base_oid, head_oid)`. */
+  pre_review: AttemptPreReview | null;
 }
 
 export function readAttemptReview(runId: string): Promise<AttemptReview> {
@@ -44,6 +77,70 @@ export function recordAttemptReview(runId: string, decision: ReviewDecision, not
 
 export function setReviewGate(repoPath: string, enabled: boolean): Promise<void> {
   return invoke<void>("cmd_review_gate_save", { repoPath, enabled });
+}
+
+/** Turns automatic background pre-review on or off for ended attempts in `repoPath`. */
+export function setPreReviewGate(repoPath: string, enabled: boolean): Promise<void> {
+  return invoke<void>("cmd_pre_review_gate_save", { repoPath, enabled });
+}
+
+/** Queues a fresh automated pre-review for the attempt's current commit range. */
+export function retryAttemptPreReview(runId: string): Promise<AttemptReview> {
+  return invoke<AttemptReview>("cmd_attempt_pre_review_retry", { runId });
+}
+
+/** Acknowledges or unacknowledges one finding (or all findings when `findingId` is null). */
+export function acknowledgeAttemptPreReview(
+  runId: string,
+  findingId: string | null,
+  acknowledged = true,
+): Promise<AttemptReview> {
+  return invoke<AttemptReview>("cmd_attempt_pre_review_acknowledge", { runId, findingId, acknowledged });
+}
+
+/** Counts unacknowledged critical findings on a completed pre-review for the active range. */
+export function unacknowledgedCriticalCount(preReview: AttemptPreReview | null): number {
+  if (!preReview || preReview.status !== "completed") return 0;
+  return preReview.findings.filter((f) => f.severity === "critical" && !f.acknowledged).length;
+}
+
+/** Summarizes finding counts by severity in descending severity order. */
+export function severityCounts(
+  findings: readonly PreReviewFinding[],
+): { severity: PreReviewSeverity; label: string; count: number }[] {
+  const order: { severity: PreReviewSeverity; label: string }[] = [
+    { severity: "critical", label: "Critical" },
+    { severity: "high", label: "High" },
+    { severity: "medium", label: "Medium" },
+    { severity: "low", label: "Low" },
+  ];
+  return order
+    .map(({ severity, label }) => ({
+      severity,
+      label,
+      count: findings.filter((f) => f.severity === severity).length,
+    }))
+    .filter((entry) => entry.count > 0);
+}
+
+/** Converts structured pre-review findings into `ReviewComment` records for `formatReviewCommentsForAgent`. */
+export function preReviewFindingsToComments(
+  findings: readonly PreReviewFinding[],
+  scopeKey: string,
+): ReviewComment[] {
+  return findings.map((finding) => ({
+    id: finding.id,
+    scopeKey,
+    filePath: finding.file_path,
+    startLine: Math.max(1, finding.line),
+    endLine: Math.max(finding.line, finding.end_line ?? finding.line),
+    side: "new",
+    snippet: "",
+    note: finding.detail
+      ? `[${finding.severity.toUpperCase()}] ${finding.title}: ${finding.detail}`
+      : `[${finding.severity.toUpperCase()}] ${finding.title}`,
+    createdAt: 0,
+  }));
 }
 
 const short = (oid: string) => oid.slice(0, 12);
