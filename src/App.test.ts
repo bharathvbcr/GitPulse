@@ -204,6 +204,91 @@ describe("App overlay code splitting", () => {
   it("routes the native menu's palette action through the same arming path", () => {
     expect(script).toContain("palette: () => openCommandPalette()");
   });
+
+  it("resets both mount latch and open state on load failure for all eight overlays", () => {
+    const expectedOverlays: Array<{
+      loader: string;
+      latchReset: string;
+      openReset: string;
+      retryToken: string;
+    }> = [
+      {
+        loader: "loadSetupWizard",
+        latchReset: "setupWizardMounted = false",
+        openReset: "closeSetupWizard()",
+        retryToken: "openSetupWizard(",
+      },
+      {
+        loader: "loadRebaseModal",
+        latchReset: "rebaseMounted = false",
+        openReset: "isRebaseModalOpen = false",
+        retryToken: "openRebaseDialog",
+      },
+      {
+        loader: "loadCloneModal",
+        latchReset: "cloneMounted = false",
+        openReset: "isCloneModalOpen = false",
+        retryToken: "openCloneDialog",
+      },
+      {
+        loader: "loadSettingsModal",
+        latchReset: "settingsMounted = false",
+        openReset: "isSettingsModalOpen = false",
+        retryToken: "retrySettingsModal",
+      },
+      {
+        loader: "loadShortcutsModal",
+        latchReset: "shortcutsMounted = false",
+        openReset: "isShortcutsOpen = false",
+        retryToken: "isShortcutsOpen = true",
+      },
+      {
+        loader: "loadCommandPalette",
+        latchReset: "paletteMounted = false",
+        openReset: "paletteOpenSignal = 0",
+        retryToken: "openCommandPalette",
+      },
+      {
+        loader: "loadBranchCleanupModal",
+        latchReset: "branchCleanupMounted = false",
+        openReset: "isBranchCleanupOpen = false",
+        retryToken: "openBranchCleanupDialog",
+      },
+      {
+        loader: "loadDiagnosticsModal",
+        latchReset: "diagnosticsMounted = false",
+        openReset: "isDiagnosticsOpen = false",
+        retryToken: "isDiagnosticsOpen = true",
+      },
+    ];
+
+    for (const overlay of expectedOverlays) {
+      const start = template.indexOf(`load={${overlay.loader}}`);
+      expect(start, `${overlay.loader} missing from template`).toBeGreaterThan(-1);
+      const end = template.indexOf("/>", start);
+      const tag = template.slice(start, end);
+      expect(tag, `${overlay.loader} missing onError`).toContain("onError={");
+      expect(tag, `${overlay.loader} does not reset its mount latch`).toContain(overlay.latchReset);
+      expect(tag, `${overlay.loader} does not reset its open state`).toContain(overlay.openReset);
+      expect(tag, `${overlay.loader} missing onRetry`).toContain("onRetry={");
+      expect(tag, `${overlay.loader} does not reopen on retry`).toContain(overlay.retryToken);
+    }
+  });
+
+  it("catches loadSettingsModal rejections in openSettingsSection without emitting a duplicate toast", () => {
+    const start = script.indexOf("async function openSettingsSection(");
+    const end = script.indexOf("\n  }\n", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const fn = script.slice(start, end);
+    expect(fn).toContain("try {");
+    expect(fn).toContain("await loadSettingsModal();");
+    expect(fn).toContain("} catch {");
+    expect(fn).toContain("isSettingsModalOpen = false;");
+    expect(fn).toContain("requestedSettingsSection = null;");
+    expect(fn).toContain("retrySettingsSection = section;");
+    expect(fn).not.toContain("toastStore.error");
+  });
 });
 
 describe("App overlay wiring", () => {

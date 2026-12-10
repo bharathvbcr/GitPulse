@@ -48,42 +48,85 @@ describe("what a keystroke and a second of output cost subscribers", () => {
     expect(seen).toBe(5_000);
   });
 
-  it("a structural subscriber is not re-run by output ticks, a plain one is", () => {
+  it("neither subscribe nor subscribeStructural is re-run by output ticks, while subscribeOutput and getLastOutputAt report them", () => {
     let now = 10_000;
     const activity = createSessionActivity(() => now);
     activity.input("term-1", "a");
+    let structural = 0;
+    let plain = 0;
+    const outputSeen: Array<number | null> = [];
+    const otherSeen: Array<number | null> = [];
+    const stopA = activity.subscribeStructural(() => { structural++; });
+    const stopB = activity.subscribe(() => { plain++; });
+    const stopC = activity.subscribeOutput("term-1", (ts) => { outputSeen.push(ts); });
+    const stopD = activity.subscribeOutput("term-other", (ts) => { otherSeen.push(ts); });
+    const structuralBase = structural;
+    const plainBase = plain;
+    expect(outputSeen).toEqual([null]);
+    expect(otherSeen).toEqual([null]);
+    for (let second = 0; second < 10; second++) {
+      for (let i = 0; i < 20; i++) {
+        now += 10;
+        activity.output("term-1");
+        expect(activity.getLastOutputAt("term-1")).toBe(now);
+      }
+      now += ACTIVITY_PUBLISH_MS - 200;
+      vi.advanceTimersByTime(ACTIVITY_PUBLISH_MS);
+    }
+    expect(structural - structuralBase).toBe(0);
+    expect(plain - plainBase).toBe(0);
+    expect(outputSeen.length - 1).toBeGreaterThanOrEqual(9);
+    expect(outputSeen[outputSeen.length - 1]).toBe(activity.getLastOutputAt("term-1"));
+    expect(otherSeen).toEqual([null]);
+    stopA();
+    stopB();
+    stopC();
+    stopD();
+  });
+
+  it("subscribeOutput stops notifying after unsubscribe and emits null when a session is forgotten", () => {
+    let now = 20_000;
+    const activity = createSessionActivity(() => now);
+    const seen: Array<number | null> = [];
+    const stop = activity.subscribeOutput("term-1", (ts) => { seen.push(ts); });
+    expect(seen).toEqual([null]);
+
+    now += 100;
+    activity.output("term-1");
+    expect(seen).toEqual([null, 20_100]);
+
+    activity.forget("term-1");
+    expect(activity.getLastOutputAt("term-1")).toBeNull();
+    expect(seen).toEqual([null, 20_100, null]);
+
+    stop();
+    now += ACTIVITY_PUBLISH_MS;
+    activity.output("term-1");
+    vi.advanceTimersByTime(ACTIVITY_PUBLISH_MS);
+    expect(seen).toEqual([null, 20_100, null]);
+  });
+
+  it("subscribe and subscribeStructural still hear a title change, an ask and a new session", () => {
+    let now = 10_000;
+    const activity = createSessionActivity(() => now);
+    activity.output("term-1");
     let structural = 0;
     let plain = 0;
     const stopA = activity.subscribeStructural(() => { structural++; });
     const stopB = activity.subscribe(() => { plain++; });
     const structuralBase = structural;
     const plainBase = plain;
-    for (let second = 0; second < 10; second++) {
-      for (let i = 0; i < 20; i++) activity.output("term-1");
-      now += ACTIVITY_PUBLISH_MS;
-      vi.advanceTimersByTime(ACTIVITY_PUBLISH_MS);
-    }
-    expect(structural - structuralBase).toBe(0);
-    expect(plain - plainBase).toBeGreaterThanOrEqual(9);
-    stopA();
-    stopB();
-  });
-
-  it("a structural subscriber still hears a title change, an ask and a new session", () => {
-    let now = 10_000;
-    const activity = createSessionActivity(() => now);
-    activity.output("term-1");
-    let structural = 0;
-    const stop = activity.subscribeStructural(() => { structural++; });
-    const base = structural;
     now += ACTIVITY_PUBLISH_MS;
     activity.title("term-1", "npm run dev");
     vi.advanceTimersByTime(ACTIVITY_PUBLISH_MS);
-    expect(structural - base).toBe(1);
+    expect(structural - structuralBase).toBe(1);
+    expect(plain - plainBase).toBe(1);
     now += ACTIVITY_PUBLISH_MS;
     activity.output("term-2");
     vi.advanceTimersByTime(ACTIVITY_PUBLISH_MS);
-    expect(structural - base).toBe(2);
-    stop();
+    expect(structural - structuralBase).toBe(2);
+    expect(plain - plainBase).toBe(2);
+    stopA();
+    stopB();
   });
 });

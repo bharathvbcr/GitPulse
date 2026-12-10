@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { maviAgentRows, maviHeadline } from "./agentsRows";
+import type { AgentFilter } from "../agents/plane";
+import { matchesMaviFilter, maviAgentRows, maviHeadline } from "./agentsRows";
 import type { ThreadRecord, ThreadStatus } from "./threads";
 import type { MaviPhase } from "./types";
 
@@ -62,6 +63,38 @@ describe("maviAgentRows", () => {
       sameRepo: same,
     });
     expect(row!.presence).toBe("In a terminal tab");
+  });
+
+  it("handles all six AgentFilter values including notifications (done), gaps, and parallel", () => {
+    const extendedRecords = [
+      ...records,
+      record("f", { lastActivityAt: 10 }),
+      record("r", { lastActivityAt: 20 }),
+    ];
+    const extPhases: Record<string, MaviPhase | null> = { ...phases, f: "idle", r: "idle" };
+    const extStatuses: Record<string, ThreadStatus> = { ...statuses, f: "done", r: "review" };
+    const extSummary = (rec: ThreadRecord) => (extPhases[rec.key] ? { phase: extPhases[rec.key]!, touched: [] } : null);
+    const extStatus = (rec: ThreadRecord) => extStatuses[rec.key] ?? "not_running";
+
+    const keys = (filter: AgentFilter) =>
+      maviAgentRows(extendedRecords, extSummary, extStatus, { filter, scope: null, sameRepo: same }).map((row) => row.key);
+
+    expect(keys("all")).toEqual(["a", "b", "c", "r", "f", "e", "d", "s"]);
+    expect(keys("attention")).toEqual(["a", "c", "r"]);
+    expect(keys("notifications")).toEqual(["f"]);
+    expect(keys("gaps")).toEqual([]);
+    expect(keys("live")).toEqual(["a", "b", "r", "f", "e"]);
+    expect(keys("parallel")).toEqual([]);
+
+    const [doneRow] = maviAgentRows(extendedRecords, extSummary, extStatus, {
+      filter: "notifications",
+      scope: null,
+      sameRepo: same,
+    });
+    expect(doneRow).toMatchObject({ key: "f", status: "done", attention: "Done", needsAction: false });
+    expect(matchesMaviFilter(doneRow!, "notifications")).toBe(true);
+    expect(matchesMaviFilter(doneRow!, "attention")).toBe(false);
+    expect(matchesMaviFilter(doneRow!, "gaps")).toBe(false);
   });
 });
 

@@ -249,18 +249,27 @@ describe("createSessionActivity", () => {
     expect(get(activity).get("term-1")?.attention).toMatchObject({ kind: "needs-you", at: now });
   });
 
-  it("publishes output at most once a second per session, and the last one still lands", () => {
+  it("publishes session creation once on subscribe, throttles subscribeOutput to 1 Hz, and keeps getLastOutputAt immediate", () => {
     const activity = make();
     let publishes = 0;
+    let outputPublishes = 0;
+    let lastSeen: number | null = null;
     const stop = activity.subscribe(() => { publishes += 1; });
+    const stopOut = activity.subscribeOutput("term-1", (ts) => { outputPublishes += 1; lastSeen = ts; });
     publishes = 0;
+    outputPublishes = 0;
     for (let i = 0; i < 100; i += 1) { now += 10; activity.output("term-1"); }
     expect(publishes).toBe(1);
+    expect(outputPublishes).toBe(1);
+    expect(activity.getLastOutputAt("term-1")).toBe(1_000_000 + 1000);
     now += ACTIVITY_PUBLISH_MS;
     vi.advanceTimersByTime(ACTIVITY_PUBLISH_MS);
-    expect(publishes).toBe(2);
+    expect(publishes).toBe(1);
+    expect(outputPublishes).toBe(2);
+    expect(lastSeen).toBe(1_000_000 + 1000);
     expect(get(activity).get("term-1")?.lastOutputAt).toBe(1_000_000 + 1000);
     stop();
+    stopOut();
   });
 
   it("publishes output at most once a second across all sessions, and every session's last output still lands", () => {

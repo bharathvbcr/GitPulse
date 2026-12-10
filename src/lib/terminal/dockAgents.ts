@@ -29,6 +29,7 @@ export interface DockAgentRow {
   running?: boolean;
   done?: boolean;
   attentionDetail?: string | null;
+  sessionId?: string | null;
   lastActivityAt?: number | null;
   parentSessionId?: string | null;
   childAlias?: string | null;

@@ -118,6 +118,17 @@ export type ClipboardRead =
   | { ok: true; text: string }
   | { ok: false; reason: "unavailable" | "failed" };
 
+export interface ClipboardReadItem {
+  readonly types: readonly string[];
+  getType(type: string): Promise<Blob>;
+}
+
+export type ClipboardContent =
+  | { ok: true; kind: "text"; text: string }
+  | { ok: true; kind: "image"; blob: Blob }
+  | { ok: true; kind: "empty" }
+  | { ok: false; reason: "unavailable" | "failed" };
+
 /**
  * Reads text from the OS clipboard through the webview. There is no fallback
  * for reading: `unavailable` means this webview has no read API, `failed`
@@ -134,6 +145,62 @@ export async function readClipboardText(
   } catch {
     return { ok: false, reason: "failed" };
   }
+}
+
+/**
+ * Reads clipboard content through `navigator.clipboard.read()`, preferring
+ * non-empty `text/plain` over `image/*` blobs (matching `extractClipboardImageFile`
+ * so rich-text copies with rendered image previews still paste as text).
+ * Falls back to `readClipboardText` when `read()` is unavailable or rejects.
+ */
+export async function readClipboardContent(
+  deps: {
+    clipboard?: {
+      read?(): Promise<readonly ClipboardReadItem[]>;
+      readText?(): Promise<string>;
+    } | null;
+  } = {},
+): Promise<ClipboardContent> {
+  const clipboard =
+    deps.clipboard !== undefined
+      ? deps.clipboard
+      : typeof navigator !== "undefined"
+        ? (navigator.clipboard as {
+            read?(): Promise<readonly ClipboardReadItem[]>;
+            readText?(): Promise<string>;
+          } | null)
+        : null;
+
+  let readFailed = false;
+  if (clipboard?.read) {
+    try {
+      const items = await clipboard.read();
+      for (const item of items) {
+        const plainType = item.types.find((t) => t.toLowerCase() === "text/plain");
+        if (!plainType) continue;
+        const text = await (await item.getType(plainType)).text();
+        if (text.length > 0) return { ok: true, kind: "text", text };
+      }
+      for (const item of items) {
+        for (const type of item.types) {
+          if (!type.toLowerCase().startsWith("image/")) continue;
+          const blob = await item.getType(type);
+          if (blob && blob.size > 0) return { ok: true, kind: "image", blob };
+        }
+      }
+      return { ok: true, kind: "empty" };
+    } catch {
+      readFailed = true;
+    }
+  }
+
+  const fallback = await readClipboardText({ clipboard });
+  if (fallback.ok) {
+    return fallback.text.length > 0
+      ? { ok: true, kind: "text", text: fallback.text }
+      : { ok: true, kind: "empty" };
+  }
+  return { ok: false, reason: readFailed ? "failed" : fallback.reason };
 }
 
 /**

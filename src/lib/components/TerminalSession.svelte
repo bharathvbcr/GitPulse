@@ -343,7 +343,7 @@
   import { createSyncFrameWriter } from "../terminal/syncFrames";
   import { applyHelperTextareaHardening, createEraseGuard, describeTerminalControl, webkit229ChordEvent, type TerminalInputEvent } from "../terminal/eraseGuard";
   import { terminalSessions } from "../terminal/sessionRegistry";
-  import { copyText, createCopyFlash, readClipboardText } from "../desktop/clipboard";
+  import { copyText, createCopyFlash, readClipboardContent } from "../desktop/clipboard";
   import {
     createSelectToCopyController,
     formatSelectionForAgent,
@@ -386,12 +386,11 @@
   import { createFrameProbe, FRAME_PROBE_OSC, handleFrameProbeCommand } from "../diagnostics/frameProbe";
   import {
     clipEndedTail,
-    endedTail,
-    forgetEndedTail,
     releaseEndedScrollback,
     rememberEndedTail,
     shouldReleaseEndedBuffer,
   } from "../terminal/endedBuffer";
+  import { createEndedHydrator, formatSessionClosedBanner } from "../terminal/endedHydration";
   import type { AgentArtifactRead, TerminalSpawned } from "../terminal/runResult";
   import type { EffectiveIsolation } from "../isolation/types";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -745,6 +744,8 @@
   let hoveredLinkRange: LinkRange | null = null;
   /** Set once xterm is open in its container; a renderer can only attach after. */
   let opened = $state(false);
+  /** True while the host container has non-zero layout dimensions (width > 0 && height > 0). */
+  let hasVisibleSize = $state(false);
   /** How this session draws now; on the container as `data-renderer`. */
   let renderer = $state<GpuState>("dom");
   /** Live repository-relative directory from OSC 7 (`""` for root, `null` when outside repo or unknown). */
@@ -896,13 +897,21 @@
       term.options.fontFamily = nextFont;
     }
     const next = termTheme();
-    if (sameTheme(appliedTheme, next)) {
-      if (fontChanged) gpu?.clearAtlas();
-      return;
+    const themeChanged = !sameTheme(appliedTheme, next);
+    if (themeChanged) {
+      appliedTheme = next;
+      const allowTransparency = isTranslucentHexColor(next.background);
+      if (term.options.allowTransparency !== allowTransparency) {
+        term.options.allowTransparency = allowTransparency;
+      }
+      term.options.theme = next;
     }
-    appliedTheme = next;
-    term.options.theme = next;
-    gpu?.clearAtlas();
+    if (themeChanged || fontChanged) {
+      gpu?.clearAtlas();
+    }
+    if (fontChanged) {
+      refitAfterMetricsChange("font");
+    }
   }
 
   /**
@@ -1442,11 +1451,12 @@
       cursorBlink: true,
       convertEol: false,
       theme: termTheme(),
-      // Required before `open()` for a non-opaque background, and not
-      // changeable afterwards. Its documented cost falls on the texture-atlas
-      // renderer, which an on-screen session now uses (`gpuRenderer.ts`); the
-      // DOM renderer a hidden or lost session falls back to draws the
-      // background as a plain CSS colour.
+      // Enabled only when the surface is non-opaque; `@xterm/xterm` 6.1
+      // supports updating `allowTransparency` dynamically after `open()`, so
+      // `applyTheme` keeps it in sync on live theme changes. Its documented
+      // cost falls on the texture-atlas renderer, which an on-screen session
+      // now uses (`gpuRenderer.ts`); the DOM renderer a hidden or lost session
+      // falls back to draws the background as a plain CSS colour.
       allowTransparency: isTranslucentHexColor(termTheme().background),
       scrollback: sessionScrollback(),
       // Wheel feel: see `terminal/scrollFeel.ts` and docs/PERFORMANCE.md (2026-11-06).
@@ -2005,6 +2015,8 @@
   async function resumeEnded(): Promise<ResumeOutcome> {
     const id = resumeOffer;
     if (!id || disposed || !lifecycle) return "failed";
+    endedHydrator.clearForRestart(tabId);
+    endedExitBanner = null;
     withdrawOffer();
     resumeOverride = id;
     return lifecycle.restart();
@@ -2141,6 +2153,10 @@
         state(status, message) {
           spawning = status === "starting";
           if (spawning) {
+            endedHydrator.clearForRestart(tabId);
+            endedReleased = false;
+            endedReplayed = false;
+            endedExitBanner = null;
             trustNeeded = null;
             withdrawOffer();
             osc7501Origin.onStatus(null);
@@ -2276,13 +2292,16 @@
           // conversation to offer back, and only one Claude Code saved.
           settleHosted(event, event.id);
           const why = event.error || event.signal || (event.exit_code === null ? "exited" : `exit ${event.exit_code}`);
+          endedExitBanner = formatSessionClosedBanner(why);
           syncFrames.flush();
           rafWrites.flushSync();
-          term?.writeln(`\r\n\u001b[2m[session closed — ${why}]\u001b[0m`);
+          term?.writeln(`\r\n\u001b[2m${endedExitBanner}\u001b[0m`);
         },
         // The close was acknowledged; its exit event may not come at all.
         closed() { settleHosted("closed", null); },
         reset() {
+          endedHydrator.clearForRestart(tabId);
+          endedExitBanner = null;
           return new Promise<void>((resolve) => {
             if (!term || disposed) { resolve(); return; }
             syncFrames.flush();
@@ -2375,7 +2394,11 @@
     await handBackFocus();
   }
 
-  export function restart() { void lifecycle?.restart(); }
+  export function restart() {
+    endedHydrator.clearForRestart(tabId);
+    endedExitBanner = null;
+    void lifecycle?.restart();
+  }
 
   /** Asks the person to trust the refused checkout, then starts again; a decline leaves the row as it was. */
   async function trustAndRestart() {
@@ -2605,19 +2628,80 @@
     if (options.focusTerminal !== false && active) term?.focus();
   }
 
+  function pastePlainText(raw: string, current: XTerm) {
+    const plan = planPaste(raw, current.modes.bracketedPasteMode);
+    if (!plan.question) {
+      current.paste(plan.text);
+      current.focus();
+      return;
+    }
+    void askConfirm({ ...plan.question, confirmLabel: "Paste" }).then((confirmed) => {
+      if (disposed || exited || term !== current) return;
+      if (confirmed) current.paste(plan.text);
+      current.focus();
+    });
+  }
+
+  function pasteImageFile(imageBlob: Blob, current: XTerm) {
+    void clipboardImageToPngBase64(imageBlob)
+      .then((pngBase64) =>
+        invoke<string>("cmd_terminal_save_clipboard_image", {
+          tabId,
+          pngBase64,
+        }),
+      )
+      .then((savedPath) => {
+        if (disposed || exited || term !== current) return;
+        const formatted = formatDroppedPathsForSession([savedPath], {
+          launcher,
+          repoPath: workPath,
+        });
+        insertText(formatted, { focus: true });
+      })
+      .catch((err) => {
+        if (disposed) return;
+        warning = `Couldn't paste the clipboard image: ${describeError(err, "terminal")}`;
+        if (active && !exited && term === current) current.focus();
+      });
+  }
+
   async function pasteFromContextMenu() {
     contextMenu = null;
     contextHtmlTarget = null;
     contextSvgTarget = null;
-    const read = await readClipboardText();
+    const current = term;
+    if (disposed || exited || !current) return;
+
+    const paths = await invoke<string[]>("cmd_terminal_clipboard_files").catch(() => [] as string[]);
+    if (disposed || exited || term !== current) return;
+    if (paths.length > 0) {
+      const formatted = formatDroppedPathsForSession(paths, {
+        launcher,
+        repoPath: workPath,
+      });
+      insertText(formatted, { focus: true });
+      return;
+    }
+
+    const read = await readClipboardContent();
+    if (disposed || exited || term !== current) return;
     if (!read.ok) {
       warning =
         read.reason === "unavailable"
           ? "Clipboard paste is unavailable in this environment."
           : "Couldn't read clipboard for paste.";
+      if (active) current.focus();
       return;
     }
-    if (read.text) insertText(read.text, { focus: true });
+    if (read.kind === "image") {
+      pasteImageFile(read.blob, current);
+      return;
+    }
+    if (read.kind === "text") {
+      pastePlainText(read.text, current);
+      return;
+    }
+    if (active) current.focus();
   }
 
   export async function exportOutput() {
@@ -2750,7 +2834,9 @@
     // ran out would otherwise be fitted at DOM metrics and again, a frame later,
     // at WebGL's, which is two PTY resizes and two repaints of a full-screen
     // program for one show.
-    if (gpu && opened && hasRenderedBox(container)) {
+    const boxed = hasRenderedBox(container);
+    hasVisibleSize = boxed;
+    if (gpu && opened && boxed) {
       const enabled = get(interfaceStore).terminalGpu;
       revealingGpu = true;
       try { gpu.sync(enabled, enabled); } finally { revealingGpu = false; }
@@ -3062,35 +3148,6 @@
       contextSvgTarget = hoveredSvg ?? tokenSvg ?? selectedSvg;
       contextMenu = { x: event.clientX, y: event.clientY };
     };
-    const pastePlainText = (raw: string, current: XTerm) => {
-      const plan = planPaste(raw, current.modes.bracketedPasteMode);
-      if (!plan.question) { current.paste(plan.text); return; }
-      void askConfirm({ ...plan.question, confirmLabel: "Paste" }).then((confirmed) => {
-        if (disposed || term !== current) return;
-        if (confirmed) current.paste(plan.text);
-        current.focus();
-      });
-    };
-    const pasteImageFile = (imageFile: File, current: XTerm) => {
-      void clipboardImageToPngBase64(imageFile)
-        .then((pngBase64) =>
-          invoke<string>("cmd_terminal_save_clipboard_image", {
-            tabId,
-            pngBase64,
-          }),
-        )
-        .then((savedPath) => {
-          if (disposed || term !== current) return;
-          const formatted = formatDroppedPathsForSession([savedPath], {
-            launcher,
-            repoPath: workPath,
-          });
-          insertText(formatted, { focus: true });
-        })
-        .catch((err) => {
-          if (!disposed) warning = `Couldn't paste the clipboard image: ${describeError(err, "terminal")}`;
-        });
-    };
     /**
      * Every paste goes through `planPaste`: bracketed-paste markers inside the
      * clipboard are removed, and a paste that would run before it is read asks
@@ -3214,8 +3271,10 @@
       if (t) host.setAttribute("data-grid", `${t.cols}x${t.rows}`);
       if (t) scrollFeel = createScrollFeel(t, { enabled: () => get(interfaceStore).terminalSmoothWheel, onSample: wheelDiagnostic() });
       if (t) {
+        hasVisibleSize = hasRenderedBox(host);
         gpu = createGpuRenderer({
           attach: () => attachWebglAddon(t, () => new WebglAddon()),
+          canAttach: () => hasRenderedBox(container),
           refresh: () => t.refresh(0, t.rows - 1),
           onChange: (state, previous, transient) => {
             renderer = state;
@@ -3240,10 +3299,20 @@
         helper.addEventListener("keydown", onXtermKeydown, true);
         helper.addEventListener("blur", onHelperBlur);
       }
-      stopResize = observeResize(host, () => {
-        if (!disposed) fits.observed();
+      stopResize = observeResize(host, (entries) => {
+        if (disposed) return;
+        const rect = entries[0]?.contentRect;
+        const nextVisibleSize = rect ? rect.width > 0 && rect.height > 0 : hasRenderedBox(host);
+        if (nextVisibleSize !== hasVisibleSize) hasVisibleSize = nextVisibleSize;
+        if (nextVisibleSize) {
+          fits.observed();
+          const enabled = get(interfaceStore).terminalGpu;
+          if (gpu && opened && (onscreen || warming) && enabled && gpu.state() !== "webgl") {
+            gpu.sync(true, enabled);
+          }
+        }
       });
-      refitIfResized("spawn");
+      if (hasVisibleSize) refitIfResized("spawn");
     }
     // themeStore publishes before a View Transition applies its CSS. Observe
     // the actual class/style commit too, including accent and glass changes.
@@ -3320,6 +3389,7 @@
       if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
       if (peerFallbackTimer) { clearTimeout(peerFallbackTimer); peerFallbackTimer = null; }
       disposed = true;
+      endedHydrator.invalidate();
       selectToCopy.reset();
       copyFlash.dispose();
       titleCoalescer.dispose();
@@ -3544,14 +3614,18 @@
 
   /**
    * An ended session nobody is looking at does not keep its scrollback.
-   * The last screen stays in the viewport. A plain-text tail is written back
-   * only when that viewport is empty, so it is not appended onto the screen
-   * the trim already kept. A live session, hidden or not, is not touched.
-   * The release restores the scrollback setting once the trim is done; it is
-   * read untracked, so a settings change does not re-run the release.
+   * The last screen stays in the viewport. Returning on screen restores the
+   * full scrollback synchronously from the in-memory ANSI snapshot cache when
+   * present, or asynchronously from the host transcript (`readSavedTranscript`)
+   * with fallback to `endedTail(id)` or the kept viewport. A live session,
+   * hidden or not, is not touched. The release restores the scrollback setting
+   * once the trim is done; it is read untracked, so a settings change does not
+   * re-run the release.
    */
+  const endedHydrator = createEndedHydrator();
   let endedReleased = false;
   let endedReplayed = false;
+  let endedExitBanner: string | null = null;
   $effect(() => {
     const release = shouldReleaseEndedBuffer(exited ? "exited" : "running", onscreen);
     const current = term;
@@ -3563,9 +3637,16 @@
         // hidden dock was fitted to a sliver would discard the wrapped rows
         // above that sliver, which reflow back onto the last screen.
         if (endedReleased) return;
-        if (serializeAddon) scrollbackSnapshots.capture(id, () => serializeAddon!.serialize());
-        const tail = clipEndedTail(retainedOutput());
-        if (tail) rememberEndedTail(id, tail);
+        const wasHydrating = endedHydrator.isHydrating();
+        endedHydrator.invalidate();
+        // If an async hydration was still in flight when the tab hid again,
+        // xterm only holds the kept viewport; do not overwrite the caches with
+        // partial output so the next return retries host hydration.
+        if (!wasHydrating) {
+          if (serializeAddon) scrollbackSnapshots.capture(id, () => serializeAddon!.serialize());
+          const tail = clipEndedTail(retainedOutput());
+          if (tail) rememberEndedTail(id, tail);
+        }
         endedReleased = true;
         endedReplayed = false;
         releaseEndedScrollback(current, terminalScrollbackFor({ launcher, taskRunId }, $interfaceStore));
@@ -3574,18 +3655,28 @@
       if (!endedReleased || endedReplayed) return;
       endedReplayed = true;
       endedReleased = false;
-      // A restart or resume cleared the screen on purpose; the old tail is not
-      // this session's output.
+      // A restart or resume cleared the screen on purpose; invalidate any
+      // in-flight hydration and drop cached scrollback for the old session.
+      if (!exited) {
+        endedHydrator.clearForRestart(id);
+        return;
+      }
       const visual = scrollbackSnapshots.take(id);
-      if (!exited) { forgetEndedTail(id); return; }
-      if (retainedOutput().trim()) return;
       if (visual) {
+        endedHydrator.invalidate();
+        current.reset();
         current.write(visual);
         return;
       }
-      const tail = endedTail(id);
-      // convertEol is off, and retainedOutput joins lines with a bare \n.
-      if (tail) current.write(tail.replace(/\r?\n/g, "\r\n"));
+      const sessionId = nativeSessionId;
+      void endedHydrator.restore({
+        tabId: id,
+        term: current,
+        sessionId,
+        runId: linkedRunId,
+        exitBanner: endedExitBanner,
+        isActive: () => !disposed && exited && onscreen && term === current && nativeSessionId === sessionId,
+      });
     });
   });
 
@@ -3847,40 +3938,47 @@
     }
     const act = liveActivity;
     if (!act || !act.fullyIdle || act.dirtyPrompt) return;
-    const now = Date.now();
-    const waitInput = act.lastInputAt == null ? 0 : Math.max(0, PEER_QUIESCENCE_MS - (now - act.lastInputAt));
-    const waitOutput = act.lastOutputAt == null ? 0 : Math.max(0, PEER_QUIESCENCE_MS - (now - act.lastOutputAt));
-    const delay = Math.max(waitInput, waitOutput);
     const sessionId = activePtyId;
     const gen = peerInboxGeneration;
-    peerWakeTimer = setTimeout(() => {
-      peerWakeTimer = null;
-      if (disposed || !peerInboxPending || !peerAutoWake || peerInboxGeneration !== gen) return;
-      void (async () => {
-        try {
-          const context = parseTerminalContext(
-            await invoke<unknown>("cmd_terminal_context", { sessionId }),
-          );
-          if (disposed) return;
-          const fresh = get(sessionActivity).get(sessionId);
-          if (
-            canAutoWakePeerInbox({
-              autoWake: peerAutoWake,
-              activity: fresh,
-              foregroundProcess: context?.process ?? null,
-              inboxGeneration: peerInboxGeneration,
-              attemptedGeneration: peerAutoWakeAttemptedGen,
-              now: Date.now(),
-            })
-          ) {
-            await deliverPeerInbox(true);
+    const scheduleWake = (lastOutputAt: number | null) => {
+      if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
+      const now = Date.now();
+      const waitInput = act.lastInputAt == null ? 0 : Math.max(0, PEER_QUIESCENCE_MS - (now - act.lastInputAt));
+      const waitOutput = lastOutputAt == null ? 0 : Math.max(0, PEER_QUIESCENCE_MS - (now - lastOutputAt));
+      const delay = Math.max(waitInput, waitOutput);
+      peerWakeTimer = setTimeout(() => {
+        peerWakeTimer = null;
+        if (disposed || !peerInboxPending || !peerAutoWake || peerInboxGeneration !== gen) return;
+        void (async () => {
+          try {
+            const context = parseTerminalContext(
+              await invoke<unknown>("cmd_terminal_context", { sessionId }),
+            );
+            if (disposed) return;
+            const fresh = get(sessionActivity).get(sessionId);
+            const freshLastOutputAt = sessionActivity.getLastOutputAt(sessionId);
+            const freshActivity = fresh ? { ...fresh, lastOutputAt: freshLastOutputAt } : undefined;
+            if (
+              canAutoWakePeerInbox({
+                autoWake: peerAutoWake,
+                activity: freshActivity,
+                foregroundProcess: context?.process ?? null,
+                inboxGeneration: peerInboxGeneration,
+                attemptedGeneration: peerAutoWakeAttemptedGen,
+                now: Date.now(),
+              })
+            ) {
+              await deliverPeerInbox(true);
+            }
+          } catch {
+            // Leave the manual [Deliver] pill intact if context inspection fails.
           }
-        } catch {
-          // Leave the manual [Deliver] pill intact if context inspection fails.
-        }
-      })();
-    }, delay);
+        })();
+      }, delay);
+    };
+    const unsubscribeOutput = sessionActivity.subscribeOutput(sessionId, scheduleWake);
     return () => {
+      unsubscribeOutput();
       if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
     };
   });
@@ -3894,7 +3992,7 @@
    */
   $effect(() => {
     const enabled = $interfaceStore.terminalGpu;
-    const want = opened && (onscreen || warming) && enabled;
+    const want = opened && (onscreen || warming) && hasVisibleSize && enabled;
     untrack(() => gpu?.sync(want, enabled));
   });
 </script>

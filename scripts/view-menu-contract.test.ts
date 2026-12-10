@@ -1,5 +1,11 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { KEYBINDING_SPECS, parseChord } from "../src/lib/keyboard/keymap";
+import { shellOwnsKey } from "../src/lib/keyboard/terminalFocus";
+import { DEFAULT_KEYS, normalizeChord } from "../src/lib/stores/keymapStore";
+import { terminalTabChord } from "../src/lib/terminal/tabs";
+import { terminalViewChord } from "../src/lib/terminal/viewControls";
+import { classifyShortcut, shouldSkipWebviewShortcut } from "../src/lib/ui/webviewShortcuts";
 import { nativeTabMenuId, REGISTERED_VIEWS } from "../src/lib/views/viewRegistry";
 
 /**
@@ -319,5 +325,268 @@ describe("no two native menu items claim the same accelerator", () => {
         seen.set(chord, value);
       }
     }
+  });
+});
+
+interface BoundMenuItem {
+  actionConst: string;
+  accel: string;
+  bucket: CfgBucket;
+}
+
+/**
+ * Extracts `(actions::CONST, accelerator)` pairs from `menu.rs` production code
+ * so cross-layer tests can verify both action identity and chord ownership.
+ */
+function declaredMenuBindings(): BoundMenuItem[] {
+  const source = menuProduction();
+  const spans = platformSpans(source);
+  const constants = new Map<string, string>();
+  for (const declaration of source.matchAll(/const\s+(\w+)\s*:\s*&str\s*=\s*"([^"]+)"\s*;/g)) {
+    constants.set(declaration[1], declaration[2]);
+  }
+  const bucketAt = (offset: number): CfgBucket => {
+    const enclosing = spans.filter((span) => offset >= span.start && offset < span.end);
+    return enclosing.length > 0 ? enclosing[enclosing.length - 1].bucket : "always";
+  };
+
+  const bindings: BoundMenuItem[] = [];
+  for (const match of source.matchAll(
+    /item\(\s*app\s*,\s*actions::([A-Z0-9_]+)\s*,\s*"[^"]*"\s*,\s*Some\(\s*(?:"([^"]+)"|([A-Z][A-Z0-9_]+))\s*\)\s*\)/g,
+  )) {
+    const accel = match[2] ?? constants.get(match[3] ?? "");
+    if (!accel) continue;
+    bindings.push({
+      actionConst: match[1],
+      accel,
+      bucket: bucketAt(match.index),
+    });
+  }
+  // Work view uses `default_accelerator(actions::TAB_WORK)` -> WORK_ACCEL.
+  const workAccel = constants.get("WORK_ACCEL");
+  if (workAccel) {
+    bindings.push({ actionConst: "TAB_WORK", accel: workAccel, bucket: "always" });
+  }
+  for (const table of source.matchAll(/const\s+(\w+_BINDINGS\w*)\s*:[^=]*=\s*&\[([\s\S]*?)\n\];/g)) {
+    const bucket: CfgBucket = table[1].endsWith("_MACOS")
+      ? "macos"
+      : table[1].endsWith("_OTHER")
+        ? "not-macos"
+        : "always";
+    for (const row of table[2].matchAll(/\(\s*actions::([A-Z0-9_]+)\s*,\s*"[^"]+"\s*,\s*"([^"]+)"\s*\)/g)) {
+      bindings.push({ actionConst: row[1], accel: row[2], bucket });
+    }
+  }
+  return bindings;
+}
+
+describe("off-macOS native menu accelerators are display-only and conflict-free across layers", () => {
+  const mudaGtk = readFileSync(
+    new URL("../src-tauri/framework/muda/src/platform_impl/gtk/mod.rs", import.meta.url),
+    "utf8",
+  );
+  const mudaWin = readFileSync(
+    new URL("../src-tauri/framework/muda/src/platform_impl/windows/mod.rs", import.meta.url),
+    "utf8",
+  );
+
+  it("keeps GTK menu accelerators display-only via AccelLabel without AccelGroup registration", () => {
+    expect(mudaGtk).not.toContain(".add_accelerator(");
+    expect(mudaGtk).not.toContain(".add_accel_group(");
+    expect(mudaGtk).toContain("accel_label.set_accel(");
+  });
+
+  it("keeps Windows menu accelerators display-only in menu text without HACCEL registration", () => {
+    // Menu text still renders `\t{accelerator}` hints for visual labels.
+    expect(mudaWin).toContain('format!("{}\\t{accelerator}", args.text)');
+    expect(mudaWin).toContain('format!("{text}\\t{accelerator}")');
+
+    // Neither attach_item nor set_accelerator registers live HACCEL entries.
+    const attachStart = mudaWin.indexOf("fn attach_item(");
+    const attachEnd = mudaWin.indexOf("unsafe fn insert_into(", attachStart);
+    expect(attachStart).toBeGreaterThan(-1);
+    expect(attachEnd).toBeGreaterThan(attachStart);
+    const attachBody = mudaWin.slice(attachStart, attachEnd);
+    expect(attachBody).not.toContain("register_accelerator_tables_for_subtree(");
+    expect(attachBody).toContain("child.accel = None;");
+
+    const setAccelStart = mudaWin.indexOf("pub fn set_accelerator(");
+    const setAccelEnd = mudaWin.indexOf("fn redraw_menu_bars(", setAccelStart);
+    expect(setAccelStart).toBeGreaterThan(-1);
+    expect(setAccelEnd).toBeGreaterThan(setAccelStart);
+    const setAccelBody = mudaWin.slice(setAccelStart, setAccelEnd);
+    expect(setAccelBody).not.toContain("table.insert(");
+    expect(setAccelBody).toContain("self.accel = None;");
+  });
+
+  it("has no cross-layer action collision between menu.rs and DEFAULT_KEYS.global", () => {
+    // Map menu.rs action constants to their canonical keymapStore action ids.
+    const MENU_TO_KEYMAP_ACTION: Readonly<Record<string, string>> = {
+      OPEN: "repo.open",
+      CLONE: "repo.clone",
+      CLOSE_TAB: "repo.close_tab",
+      REOPEN_REPO_TAB: "repo.reopen_tab",
+      SETTINGS: "settings.open",
+      FLEET: "fleet.open",
+      AGENTS: "agents.open",
+      TERMINAL_DOCK: "terminal.dock",
+      REFRESH: "repo.refresh",
+      TOGGLE_THEME: "theme.toggle",
+      ZOOM_IN: "zoom.in",
+      ZOOM_OUT: "zoom.out",
+      RESET_ZOOM: "zoom.reset",
+      FETCH: "repo.fetch",
+      PULL: "repo.pull",
+      PUSH: "repo.push",
+      SHORTCUTS: "shortcuts.open",
+    };
+
+    const bindings = declaredMenuBindings();
+    expect(bindings.length).toBeGreaterThanOrEqual(20);
+
+    for (const mac of [true, false]) {
+      const keymapByChord = new Map<string, string>();
+      for (const [rawChord, action] of Object.entries(DEFAULT_KEYS.global)) {
+        const norm = normalizeChord(rawChord, mac);
+        expect(norm, `unparseable DEFAULT_KEYS chord ${rawChord}`).not.toBeNull();
+        keymapByChord.set(norm!, action);
+      }
+
+      for (const entry of bindings) {
+        if (entry.bucket === (mac ? "not-macos" : "macos")) continue;
+        const norm = normalizeChord(entry.accel, mac);
+        expect(norm, `unparseable menu.rs chord ${entry.accel}`).not.toBeNull();
+        const keymapAction = keymapByChord.get(norm!);
+        if (!keymapAction) continue;
+        const expectedAction = MENU_TO_KEYMAP_ACTION[entry.actionConst];
+        expect(
+          keymapAction,
+          `chord ${entry.accel} (${norm}, mac=${mac}) collides: menu.rs binds ${entry.actionConst} while DEFAULT_KEYS binds ${keymapAction}`,
+        ).toBe(expectedAction);
+      }
+    }
+
+    // Explicitly verify Repository Push and agent.next_urgent no longer collide.
+    const pushEntry = bindings.find((b) => b.actionConst === "PUSH");
+    expect(pushEntry, "PUSH menu item not found in menu.rs").toBeDefined();
+    const urgentChord = Object.entries(DEFAULT_KEYS.global).find(
+      ([, action]) => action === "agent.next_urgent",
+    )?.[0];
+    expect(urgentChord).toBe("CmdOrCtrl+Shift+U");
+    for (const mac of [true, false]) {
+      expect(normalizeChord(pushEntry!.accel, mac)).not.toBe(normalizeChord(urgentChord!, mac));
+    }
+  });
+
+  it("ensures every off-macOS menu accelerator has a matching webview binding", () => {
+    const bindings = declaredMenuBindings().filter((b) => b.bucket !== "macos");
+    const defaultGlobalChords = new Set(
+      Object.keys(DEFAULT_KEYS.global)
+        .map((c) => normalizeChord(c, false))
+        .filter((c): c is string => c !== null),
+    );
+    const appKeymapChords = new Set(
+      KEYBINDING_SPECS.map((spec) => {
+        const parsed = parseChord(spec.defaultOther, "linux");
+        if (!parsed) return null;
+        const parts: string[] = [];
+        if (parsed.alt) parts.push("alt");
+        if (parsed.meta) parts.push("cmd");
+        if (parsed.ctrl) parts.push("ctrl");
+        if (parsed.shift) parts.push("shift");
+        const key = parsed.key === "+" ? "=" : parsed.key;
+        return parts.length > 0 ? `${parts.join("+")}+${key}` : key;
+      }).filter((c): c is string => c !== null),
+    );
+
+    const repoTabWebviewChord = (norm: string): boolean => {
+      if (norm === "ctrl+tab" || norm === "ctrl+shift+tab") {
+        return (
+          classifyShortcut(
+            {
+              key: "Tab",
+              code: "Tab",
+              ctrlKey: true,
+              altKey: false,
+              metaKey: false,
+              shiftKey: norm.includes("shift"),
+            },
+            false,
+          ) === "cycleTabs"
+        );
+      }
+      const digit = norm.match(/^ctrl\+([1-9])$/);
+      if (digit) {
+        return (
+          classifyShortcut(
+            {
+              key: digit[1],
+              code: `Digit${digit[1]}`,
+              ctrlKey: true,
+              altKey: false,
+              metaKey: false,
+              shiftKey: false,
+            },
+            false,
+          ) === "jumpToTab"
+        );
+      }
+      return false;
+    };
+
+    const missing: string[] = [];
+    for (const entry of bindings) {
+      const norm = normalizeChord(entry.accel, false);
+      expect(norm, `unparseable off-macOS chord ${entry.accel}`).not.toBeNull();
+      const covered =
+        defaultGlobalChords.has(norm!) ||
+        appKeymapChords.has(norm!) ||
+        repoTabWebviewChord(norm!);
+      if (!covered) missing.push(`${entry.actionConst} (${entry.accel})`);
+    }
+    expect(missing, `off-macOS menu accelerators without webview handlers: ${missing.join(", ")}`).toEqual([]);
+  });
+
+  it("keeps PredefinedMenuItem Edit/Window chords and shell Control chords owned by the shell in a focused terminal", () => {
+    const terminalTarget = {
+      closest: (selector: string) => (selector === "[data-terminal-session] .xterm" ? {} : null),
+    };
+    // Edit predefined items (Ctrl+C/X/V/A/Z/Y), Window Minimize (Ctrl+M), and
+    // common shell/app chords (Ctrl+R/F/O//) must all be owned by the shell
+    // when focus is inside a terminal.
+    for (const key of ["c", "x", "v", "a", "z", "y", "m", "r", "f", "o", "/"]) {
+      expect(
+        shellOwnsKey({ target: terminalTarget, ctrlKey: true, metaKey: false }),
+        `Ctrl+${key.toUpperCase()} should be owned by shell in terminal`,
+      ).toBe(true);
+    }
+    // Terminal tab chords and terminal find must resolve in terminal handlers off macOS.
+    expect(terminalTabChord({ key: "Tab", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false })).toBe("next");
+    expect(terminalTabChord({ key: "Tab", ctrlKey: true, metaKey: false, altKey: false, shiftKey: true })).toBe("prev");
+    expect(terminalTabChord({ key: "T", ctrlKey: true, metaKey: false, altKey: false, shiftKey: true })).toBe("new");
+    expect(terminalTabChord({ key: "W", ctrlKey: true, metaKey: false, altKey: false, shiftKey: true })).toBe("close");
+    expect(
+      terminalViewChord({ key: "F", ctrlKey: true, metaKey: false, altKey: false, shiftKey: true }, "linux"),
+    ).toBe("find");
+    expect(
+      terminalViewChord({ key: "F", ctrlKey: true, metaKey: false, altKey: false, shiftKey: true }, "windows"),
+    ).toBe("find");
+
+    // Webview shortcut guard must stand down on macOS under Tauri, and NEVER
+    // stand down off macOS since off-macOS menus are display-only.
+    expect(
+      shouldSkipWebviewShortcut(
+        { key: "w", code: "KeyW", ctrlKey: true, altKey: false, metaKey: false, shiftKey: true },
+        true,
+        false,
+      ),
+    ).toBe(false);
+    expect(
+      shouldSkipWebviewShortcut(
+        { key: "w", code: "KeyW", ctrlKey: false, altKey: false, metaKey: true, shiftKey: true },
+        true,
+        true,
+      ),
+    ).toBe(true);
   });
 });

@@ -1,3 +1,5 @@
+import type { SlotTone, UIExtensionSlotId } from "../ui/slotRegistry";
+
 export interface ModPaletteCommand {
   readonly id: string;
   readonly label: string;
@@ -6,12 +8,27 @@ export interface ModPaletteCommand {
   readonly shortcut?: string | null;
 }
 
+/** Wire format of a validated Rust `ModSlotNode` (`snake_case` `action_id` on button nodes). */
+export type ModSlotNodeManifest =
+  | { readonly kind: "text"; readonly text: string; readonly title?: string | null; readonly tone?: SlotTone | null }
+  | { readonly kind: "badge"; readonly text: string; readonly title?: string | null; readonly tone?: SlotTone | null }
+  | {
+      readonly kind: "button";
+      readonly label: string;
+      readonly title?: string | null;
+      readonly action_id: string;
+      readonly tone?: SlotTone | null;
+    }
+  | { readonly kind: "divider" }
+  | { readonly kind: "progress"; readonly label: string; readonly value: number; readonly max?: number | null }
+  | { readonly kind: "spacer" };
+
 export interface ModSlotContributionManifest {
   readonly id: string;
-  readonly slot: string;
+  readonly slot: UIExtensionSlotId | string;
   readonly priority?: number | null;
   readonly requires_feature?: string | null;
-  readonly node: Record<string, unknown>;
+  readonly node: ModSlotNodeManifest;
 }
 
 export interface ModManifest {
@@ -44,7 +61,22 @@ export interface InstalledModView {
   readonly installDir: string;
 }
 
+export interface SafeModeChange {
+  readonly safeMode: boolean;
+  readonly safeModeReason: string | null;
+}
+
+export interface ModsDeltaEvent {
+  readonly sequence: number;
+  readonly added: InstalledModView[];
+  readonly updated: InstalledModView[];
+  readonly removed: string[];
+  readonly safeModeChanged: SafeModeChange | null;
+  readonly stateError?: string | null;
+}
+
 export interface ModsSnapshot {
+  readonly sequence: number;
   readonly safeMode: boolean;
   readonly safeModeReason: string | null;
   readonly modsDir: string;
@@ -57,4 +89,8 @@ export interface ModsSnapshot {
 export interface ModsState extends ModsSnapshot {
   /** Set when the mods could not be read; nothing is active then. */
   readonly error?: string | null;
+  /** True while `cmd_mods_list` is in flight. */
+  readonly loading?: boolean;
+  /** True once at least one mods snapshot (or failure) has been adopted. */
+  readonly initialized?: boolean;
 }

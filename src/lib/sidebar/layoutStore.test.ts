@@ -169,6 +169,27 @@ describe("layoutStore", () => {
     }
   });
 
+  it("setCollapsed sets collapsed state directly and persists synchronously", () => {
+    const backing: Record<string, string> = {};
+    const restore = installStorage(backing);
+    try {
+      const store = createFreshStore();
+      store.setCollapsed(true);
+      expect(get(store).collapsed).toBe(true);
+      expect(JSON.parse(backing[STORAGE_KEY]).collapsed).toBe(true);
+
+      // Idempotent call keeps state intact.
+      store.setCollapsed(true);
+      expect(get(store).collapsed).toBe(true);
+
+      store.setCollapsed(false);
+      expect(get(store).collapsed).toBe(false);
+      expect(JSON.parse(backing[STORAGE_KEY]).collapsed).toBe(false);
+    } finally {
+      restore();
+    }
+  });
+
   it("reset restores defaults and writes them", () => {
     const backing: Record<string, string> = {};
     const restore = installStorage(backing);

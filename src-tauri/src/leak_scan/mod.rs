@@ -17,6 +17,7 @@
 //! non-ignored file on disk, the Health panel's Secrets scan) are the places
 //! that run git.
 
+pub mod history;
 pub mod range;
 pub mod staged;
 pub mod worktree;
@@ -587,6 +588,6 @@ mod recall_tests;
 #[cfg(test)]
 mod staged_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 mod worktree_tests;

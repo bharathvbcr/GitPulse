@@ -258,32 +258,53 @@ pub(crate) fn check_command_in_scope(lane: Lane, repo_path: &str, command: &str)
             };
         }
     }
-    for (sibling_root, rewritten_cmd) in sibling_git_clauses(Path::new(repo_path), command) {
-        let Some(sib_str) = sibling_root.to_str() else {
-            continue;
-        };
-        match hook_scope(sib_str) {
-            HookScope::Declared(sib_scope) => {
-                let sib_verdict =
-                    policy::check_command_on(lane, sib_str, &rewritten_cmd, Some(&sib_scope), &[]);
-                let real_sibling_block = sib_verdict.blocks()
-                    && (!caller.verdict.blocks() || !sib_verdict.is_unreadable_construct());
-                if real_sibling_block || sib_verdict.status == PolicyStatus::Unchecked {
+    for entry in sibling_git_clauses(Path::new(repo_path), command) {
+        match entry {
+            SiblingGitClause::Unresolved(clause) => {
+                if caller.bound {
                     return ScopedVerdict {
                         bound: true,
                         unscoped: None,
-                        verdict: sib_verdict,
+                        verdict: unresolved_git_c_verdict(command, clause, &caller.verdict.task_id),
                     };
                 }
             }
-            HookScope::Unresolved(failure) => {
-                return ScopedVerdict {
-                    bound: true,
-                    unscoped: None,
-                    verdict: failure.verdict(command),
+            SiblingGitClause::Resolved {
+                root: sibling_root,
+                rewritten_cmd,
+            } => {
+                let Some(sib_str) = sibling_root.to_str() else {
+                    continue;
                 };
+                match hook_scope(sib_str) {
+                    HookScope::Declared(sib_scope) => {
+                        let sib_verdict = policy::check_command_on(
+                            lane,
+                            sib_str,
+                            &rewritten_cmd,
+                            Some(&sib_scope),
+                            &[],
+                        );
+                        let real_sibling_block = sib_verdict.blocks()
+                            && (!caller.verdict.blocks() || !sib_verdict.is_unreadable_construct());
+                        if real_sibling_block || sib_verdict.status == PolicyStatus::Unchecked {
+                            return ScopedVerdict {
+                                bound: true,
+                                unscoped: None,
+                                verdict: sib_verdict,
+                            };
+                        }
+                    }
+                    HookScope::Unresolved(failure) => {
+                        return ScopedVerdict {
+                            bound: true,
+                            unscoped: None,
+                            verdict: failure.verdict(command),
+                        };
+                    }
+                    HookScope::Unbound | HookScope::Untrusted => {}
+                }
             }
-            HookScope::Unbound | HookScope::Untrusted => {}
         }
     }
     caller
@@ -697,7 +718,9 @@ fn git_c_args_and_overrides(tokens: &[ShellToken<'_>], at: usize) -> (Vec<GitCAr
                 }
             }
             opt if opt.starts_with("-C") && opt.len() > 2 => {
-                c_args.push((i, None, opt[2..].to_string(), tok.expands));
+                let val = opt[2..].to_string();
+                let expands = tok.expands || (!tok.quoted && val.starts_with('~'));
+                c_args.push((i, None, val, expands));
                 i + 1
             }
             "--git-dir" | "--work-tree" => {
@@ -974,6 +997,218 @@ fn script_of(tokens: &[ShellToken<'_>], at: usize, kind: Evaluator) -> Option<St
     }
 }
 
+fn find_matching_paren(s: &str, start: usize) -> (usize, usize) {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut i = start;
+    let mut depth = 1usize;
+    let mut quote = QuoteState::None;
+
+    while i < n {
+        let b = bytes[i];
+        match quote {
+            QuoteState::Single => {
+                if b == b'\'' {
+                    quote = QuoteState::None;
+                    i += 1;
+                } else {
+                    let ch = s[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                }
+            }
+            QuoteState::AnsiC => {
+                if b == b'\\' && i + 1 < n {
+                    let next_ch = s[i + 1..].chars().next().unwrap();
+                    i += 1 + next_ch.len_utf8();
+                } else if b == b'\'' {
+                    quote = QuoteState::None;
+                    i += 1;
+                } else {
+                    let ch = s[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                }
+            }
+            QuoteState::Double => {
+                if b == b'\\' && i + 1 < n {
+                    let next_ch = s[i + 1..].chars().next().unwrap();
+                    i += 1 + next_ch.len_utf8();
+                } else if b == b'"' {
+                    quote = QuoteState::None;
+                    i += 1;
+                } else {
+                    let ch = s[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                }
+            }
+            QuoteState::None => {
+                if b == b'\\' && i + 1 < n {
+                    let next_ch = s[i + 1..].chars().next().unwrap();
+                    i += 1 + next_ch.len_utf8();
+                } else if b == b'$' && i + 1 < n && bytes[i + 1] == b'\'' {
+                    quote = QuoteState::AnsiC;
+                    i += 2;
+                } else if b == b'\'' {
+                    quote = QuoteState::Single;
+                    i += 1;
+                } else if b == b'"' {
+                    quote = QuoteState::Double;
+                    i += 1;
+                } else if b == b'(' {
+                    depth += 1;
+                    i += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return (i, i + 1);
+                    }
+                    i += 1;
+                } else {
+                    let ch = s[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                }
+            }
+        }
+    }
+    (n, n)
+}
+
+fn find_matching_backtick(s: &str, start: usize) -> (usize, usize) {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    let mut i = start;
+
+    while i < n {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < n {
+            let next_ch = s[i + 1..].chars().next().unwrap();
+            i += 1 + next_ch.len_utf8();
+        } else if b == b'`' {
+            return (i, i + 1);
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+    }
+    (n, n)
+}
+
+/// Extracts top-level embedded command bodies from unquoted subshells `(...)`,
+/// unquoted/double-quoted command substitutions `$(...)`, and
+/// unquoted/double-quoted backtick substitutions `` `...` ``.
+fn extract_embedded_clauses(clause: &str) -> Vec<&str> {
+    let bytes = clause.as_bytes();
+    let n = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut quote = QuoteState::None;
+
+    while i < n {
+        let b = bytes[i];
+        match quote {
+            QuoteState::Single => {
+                if b == b'\'' {
+                    quote = QuoteState::None;
+                    i += 1;
+                } else {
+                    let ch = clause[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                }
+            }
+            QuoteState::AnsiC => {
+                if b == b'\\' && i + 1 < n {
+                    let next_ch = clause[i + 1..].chars().next().unwrap();
+                    i += 1 + next_ch.len_utf8();
+                } else if b == b'\'' {
+                    quote = QuoteState::None;
+                    i += 1;
+                } else {
+                    let ch = clause[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                }
+            }
+            QuoteState::Double => {
+                if b == b'\\' && i + 1 < n {
+                    let next_ch = clause[i + 1..].chars().next().unwrap();
+                    i += 1 + next_ch.len_utf8();
+                } else if b == b'"' {
+                    quote = QuoteState::None;
+                    i += 1;
+                } else if b == b'$' && i + 1 < n && bytes[i + 1] == b'(' {
+                    let (end, next_i) = find_matching_paren(clause, i + 2);
+                    let inner = clause[i + 2..end].trim();
+                    if !inner.is_empty() {
+                        out.push(inner);
+                    }
+                    i = next_i;
+                } else if b == b'`' {
+                    let (end, next_i) = find_matching_backtick(clause, i + 1);
+                    let inner = clause[i + 1..end].trim();
+                    if !inner.is_empty() {
+                        out.push(inner);
+                    }
+                    i = next_i;
+                } else {
+                    let ch = clause[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                }
+            }
+            QuoteState::None => {
+                if b == b'\\' && i + 1 < n {
+                    let next_ch = clause[i + 1..].chars().next().unwrap();
+                    i += 1 + next_ch.len_utf8();
+                } else if b == b'$' && i + 1 < n && bytes[i + 1] == b'\'' {
+                    quote = QuoteState::AnsiC;
+                    i += 2;
+                } else if b == b'\'' {
+                    quote = QuoteState::Single;
+                    i += 1;
+                } else if b == b'"' {
+                    quote = QuoteState::Double;
+                    i += 1;
+                } else if b == b'$' && i + 1 < n && bytes[i + 1] == b'(' {
+                    let (end, next_i) = find_matching_paren(clause, i + 2);
+                    let inner = clause[i + 2..end].trim();
+                    if !inner.is_empty() {
+                        out.push(inner);
+                    }
+                    i = next_i;
+                } else if b == b'(' {
+                    let (end, next_i) = find_matching_paren(clause, i + 1);
+                    let inner = clause[i + 1..end].trim();
+                    if !inner.is_empty() {
+                        out.push(inner);
+                    }
+                    i = next_i;
+                } else if b == b'`' {
+                    let (end, next_i) = find_matching_backtick(clause, i + 1);
+                    let inner = clause[i + 1..end].trim();
+                    if !inner.is_empty() {
+                        out.push(inner);
+                    }
+                    i = next_i;
+                } else {
+                    let ch = clause[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                }
+            }
+        }
+    }
+    out
+}
+
+fn embedded_clauses_have_unresolved_git_c(clause: &str, depth: usize) -> bool {
+    let embedded = extract_embedded_clauses(clause);
+    if embedded.is_empty() {
+        return false;
+    }
+    depth >= MAX_SCRIPT_DEPTH
+        || embedded.into_iter().any(|body| {
+            split_shell_clauses(body)
+                .into_iter()
+                .any(|inner| clause_has_unresolved_git_c(inner, true, depth + 1))
+        })
+}
+
 /// Whether one clause carries a `-C` that no located git invocation accounts
 /// for. `in_script` is true for a clause read out of a string an evaluator
 /// runs, where even a located `git -C` is refused: [`sibling_git_clauses`]
@@ -981,17 +1216,34 @@ fn script_of(tokens: &[ShellToken<'_>], at: usize, kind: Evaluator) -> Option<St
 fn clause_has_unresolved_git_c(clause: &str, in_script: bool, depth: usize) -> bool {
     let tokens = scan_shell_tokens(clause);
     if locate_git(&tokens).is_some() {
-        return parse_git_invocation(clause).is_some_and(|inv| in_script || inv.dir_overrides);
+        if parse_git_invocation(clause).is_some_and(|inv| {
+            in_script || inv.dir_overrides || inv.c_args.iter().any(|(_, _, _, expands)| *expands)
+        }) {
+            return true;
+        }
+        return embedded_clauses_have_unresolved_git_c(clause, depth);
     }
     // Unquoted words only: a quoted "git -C" is text being searched for or
-    // printed, not a command.
+    // printed, not a command. An expanding command word (`$GIT`, `"$GIT"`,
+    // `${GIT:-git}`, `$(which git)`) can resolve to `git` at runtime, so arm
+    // `-C` scanning for it too.
+    let cmd_pos = command_position(&tokens);
+    let expanding_cmd = tokens.get(cmd_pos).is_some_and(|tok| tok.expands);
     let mut seen_git = false;
     let mut seen_dir_env = false;
     // A bare `-C` was read after git; the next word says whether it is a
     // search's context flag (`-C 3`) or git's -C aimed at a directory.
     let mut bare_c = false;
     let mut bare_small_c = false;
-    for tok in tokens.iter().filter(|tok| !tok.is_redirect) {
+    for (idx, tok) in tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, tok)| !tok.is_redirect)
+    {
+        if expanding_cmd && idx == cmd_pos {
+            seen_git = true;
+            continue;
+        }
         if tok.quoted {
             if bare_c {
                 return true;
@@ -1057,6 +1309,9 @@ fn clause_has_unresolved_git_c(clause: &str, in_script: bool, depth: usize) -> b
         }
     }
     if bare_c {
+        return true;
+    }
+    if embedded_clauses_have_unresolved_git_c(clause, depth) {
         return true;
     }
     let Some((at, kind)) = locate_evaluator(&tokens) else {
@@ -1140,27 +1395,34 @@ pub(crate) fn has_divergent_relative_git_c(cwd: &Path, repo_root: &Path, command
                 break;
             }
             if Path::new(&val).is_absolute() {
-                if let Some(next) =
-                    crate::repository_trust::resolve_registered_worktree(&cur_root, &val)
-                {
-                    cur_root = next.clone();
-                    cur_cwd = next;
+                if let Some(next) = crate::repository_trust::resolve_registered_worktree_containing(
+                    &canon_root,
+                    &cur_root,
+                    &val,
+                ) {
+                    cur_root = next.target.clone();
+                    cur_cwd = next.target;
                     continue;
                 }
                 break;
             }
-            let via_root = crate::repository_trust::resolve_registered_worktree(&cur_root, &val);
-            let via_cwd = cur_cwd
-                .join(&val)
-                .to_str()
-                .and_then(|p| crate::repository_trust::resolve_registered_worktree(&cur_root, p));
+            let via_root = crate::repository_trust::resolve_registered_worktree_containing(
+                &canon_root,
+                &cur_root,
+                &val,
+            );
+            let via_cwd = crate::repository_trust::resolve_registered_worktree_containing(
+                &canon_root,
+                &cur_cwd,
+                &val,
+            );
             if via_root != via_cwd {
                 return true;
             }
             match via_root {
                 Some(next) => {
-                    cur_root = next.clone();
-                    cur_cwd = next;
+                    cur_root = next.target.clone();
+                    cur_cwd = next.target;
                 }
                 None => break,
             }
@@ -1169,7 +1431,20 @@ pub(crate) fn has_divergent_relative_git_c(cwd: &Path, repo_root: &Path, command
     false
 }
 
-fn sibling_git_clauses(caller_root: &Path, command: &str) -> Vec<(PathBuf, String)> {
+enum SiblingGitClause<'a> {
+    /// Located `git -C` resolved to a registered sibling worktree root with a
+    /// rewritten command that can be judged in that sibling's scope.
+    Resolved {
+        root: PathBuf,
+        rewritten_cmd: String,
+    },
+    /// Located `git -C` whose target expands, cannot be resolved to the caller
+    /// or a registered sibling worktree, or targets a non-root sibling
+    /// subdirectory where stripping `-C` would alter relative path arguments.
+    Unresolved(&'a str),
+}
+
+fn sibling_git_clauses<'a>(caller_root: &Path, command: &'a str) -> Vec<SiblingGitClause<'a>> {
     let Ok(canon_caller) = caller_root.canonicalize() else {
         return Vec::new();
     };
@@ -1181,7 +1456,8 @@ fn sibling_git_clauses(caller_root: &Path, command: &str) -> Vec<(PathBuf, Strin
         if inv.dir_overrides {
             continue;
         }
-        let mut cur = canon_caller.clone();
+        let mut cur_root = canon_caller.clone();
+        let mut cur_dir = canon_caller.clone();
         let mut omit = vec![false; inv.tokens.len()];
         let mut resolved_all = true;
         for (flag_idx, val_idx, val, expands) in &inv.c_args {
@@ -1189,7 +1465,11 @@ fn sibling_git_clauses(caller_root: &Path, command: &str) -> Vec<(PathBuf, Strin
                 resolved_all = false;
                 break;
             }
-            let Some(next) = crate::repository_trust::resolve_registered_worktree(&cur, val) else {
+            let Some(next) = crate::repository_trust::resolve_registered_worktree_containing(
+                &canon_caller,
+                &cur_dir,
+                val,
+            ) else {
                 resolved_all = false;
                 break;
             };
@@ -1197,9 +1477,22 @@ fn sibling_git_clauses(caller_root: &Path, command: &str) -> Vec<(PathBuf, Strin
             if let Some(vi) = val_idx {
                 omit[*vi] = true;
             }
-            cur = next;
+            cur_root = next.root;
+            cur_dir = next.target;
         }
-        if !resolved_all || cur == canon_caller {
+        if !resolved_all {
+            out.push(SiblingGitClause::Unresolved(clause));
+            continue;
+        }
+        if cur_root == canon_caller {
+            continue;
+        }
+        if cur_dir != cur_root {
+            // `-C` landed inside a non-root subdirectory of a sibling worktree.
+            // Stripping `-C` would change the meaning of relative path arguments
+            // (e.g. `../unplanned.txt` or `x`) relative to the sibling root, so
+            // fail closed instead of silently rewriting.
+            out.push(SiblingGitClause::Unresolved(clause));
             continue;
         }
         let mut idx = 0usize;
@@ -1221,7 +1514,10 @@ fn sibling_git_clauses(caller_root: &Path, command: &str) -> Vec<(PathBuf, Strin
             .filter_map(|(i, tok)| if omit[i] { None } else { Some(tok.raw) })
             .collect();
         if !rewritten.is_empty() {
-            out.push((cur, rewritten.join(" ")));
+            out.push(SiblingGitClause::Resolved {
+                root: cur_root,
+                rewritten_cmd: rewritten.join(" "),
+            });
         }
     }
     out
@@ -1347,6 +1643,131 @@ fn resolve_existing_prefix_and_tail(path: &Path) -> PathBuf {
     }
 }
 
+fn has_glob_meta(s: &str) -> bool {
+    s.contains(['*', '?', '[', ']', '{', '}'])
+}
+
+/// Matches a single path-segment glob pattern (supporting `*`, `?`, and `[...]`
+/// character classes) against `literal` case-insensitively, respecting the
+/// POSIX dotfile rule that leading `*` or `?` does not match a leading `.`.
+fn segment_glob_matches_ascii_ci(pat: &[u8], lit: &[u8]) -> bool {
+    if lit.first() == Some(&b'.') && matches!(pat.first(), Some(b'*' | b'?')) {
+        return false;
+    }
+    fn inner(pat: &[u8], lit: &[u8]) -> bool {
+        let mut pi = 0usize;
+        let mut li = 0usize;
+        while pi < pat.len() {
+            match pat[pi] {
+                b'*' => {
+                    while pi < pat.len() && pat[pi] == b'*' {
+                        pi += 1;
+                    }
+                    if pi == pat.len() {
+                        return true;
+                    }
+                    for skip in li..=lit.len() {
+                        if inner(&pat[pi..], &lit[skip..]) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                b'?' => {
+                    if li >= lit.len() {
+                        return false;
+                    }
+                    pi += 1;
+                    li += 1;
+                }
+                b'[' => {
+                    if li >= lit.len() {
+                        return false;
+                    }
+                    let Some(rel_close) = pat[pi + 1..].iter().position(|&b| b == b']') else {
+                        // Unclosed bracket: treat as literal `[`.
+                        if lit[li] != b'[' {
+                            return false;
+                        }
+                        pi += 1;
+                        li += 1;
+                        continue;
+                    };
+                    let class = &pat[pi + 1..pi + 1 + rel_close];
+                    let (negated, body) = match class.first() {
+                        Some(b'!' | b'^') => (true, &class[1..]),
+                        _ => (false, class),
+                    };
+                    let ch = lit[li].to_ascii_lowercase();
+                    let mut matched = false;
+                    let mut ci = 0usize;
+                    while ci < body.len() {
+                        if ci + 2 < body.len() && body[ci + 1] == b'-' {
+                            let lo = body[ci].to_ascii_lowercase();
+                            let hi = body[ci + 2].to_ascii_lowercase();
+                            if (lo..=hi).contains(&ch) {
+                                matched = true;
+                            }
+                            ci += 3;
+                        } else {
+                            if ch == body[ci].to_ascii_lowercase() {
+                                matched = true;
+                            }
+                            ci += 1;
+                        }
+                    }
+                    if negated {
+                        matched = !matched;
+                    }
+                    if !matched {
+                        return false;
+                    }
+                    pi = pi + 1 + rel_close + 1;
+                    li += 1;
+                }
+                b => {
+                    if li >= lit.len() || !b.eq_ignore_ascii_case(&lit[li]) {
+                        return false;
+                    }
+                    pi += 1;
+                    li += 1;
+                }
+            }
+        }
+        li == lit.len()
+    }
+    inner(pat, lit)
+}
+
+/// Returns true when path segment `comp` either equals `literal`
+/// (case-insensitively) or is a shell glob/brace pattern that can expand to
+/// `literal`.
+fn component_matches_or_globs(comp: &str, literal: &str) -> bool {
+    fn expand_and_match(pat: &str, literal: &str, depth: usize) -> bool {
+        if pat.eq_ignore_ascii_case(literal) {
+            return true;
+        }
+        if !has_glob_meta(pat) {
+            return false;
+        }
+        if depth < 4 {
+            if let Some(open) = pat.find('{') {
+                if let Some(rel_close) = pat[open + 1..].find('}') {
+                    let close = open + 1 + rel_close;
+                    let prefix = &pat[..open];
+                    let suffix = &pat[close + 1..];
+                    return pat[open + 1..close].split(',').any(|alt| {
+                        let expanded = format!("{prefix}{alt}{suffix}");
+                        expand_and_match(&expanded, literal, depth + 1)
+                    });
+                }
+            }
+        }
+        segment_glob_matches_ascii_ci(pat.as_bytes(), literal.as_bytes())
+    }
+    expand_and_match(comp, literal, 0)
+}
+
 fn components_match_protected_target(
     parts: &[String],
     repo_relative: bool,
@@ -1356,44 +1777,61 @@ fn components_match_protected_target(
     }
     // `.git/hooks` or `.git/hooks/*` anywhere in path (covers repo, submodules, linked worktree hooks).
     for win in parts.windows(2) {
-        if win[0].eq_ignore_ascii_case(".git") && win[1].eq_ignore_ascii_case("hooks") {
+        if component_matches_or_globs(&win[0], ".git")
+            && component_matches_or_globs(&win[1], "hooks")
+        {
             return Some(".git/hooks/*");
         }
     }
     // `.claude/settings*.json` in `.claude` directory.
     for win in parts.windows(2) {
-        if win[0].eq_ignore_ascii_case(".claude") {
+        if component_matches_or_globs(&win[0], ".claude") {
             let lower = win[1].to_ascii_lowercase();
-            if lower.starts_with("settings") && lower.ends_with(".json") {
+            if (lower.starts_with("settings") && lower.ends_with(".json"))
+                || (has_glob_meta(&win[1])
+                    && (component_matches_or_globs(&win[1], "settings.json")
+                        || component_matches_or_globs(&win[1], "settings.local.json")
+                        || lower.starts_with("settings")))
+            {
                 return Some(".claude/settings*.json");
             }
         }
     }
     // `.mcp.json` at repository root (avoid blocking e.g. `plugins/waylode/.mcp.json`).
-    if repo_relative && parts.len() == 1 && parts[0].eq_ignore_ascii_case(".mcp.json") {
+    if repo_relative && parts.len() == 1 && component_matches_or_globs(&parts[0], ".mcp.json") {
         return Some(".mcp.json");
     }
     // `.waylode/ci.toml`, `.waylode/hooks.*`, `.waylode/capability-grants.json`,
     // `.gitpulse/hooks.toml`, `.gitpulse/hooks.json`, `.devcouncil/harness-grants.json`
     // (declarative CI / hook / grant-ledger configs must not be modified by agents).
     for win in parts.windows(2) {
-        if win[0].eq_ignore_ascii_case(".waylode") {
+        if component_matches_or_globs(&win[0], ".waylode") {
             let lower = win[1].to_ascii_lowercase();
-            if lower == "capability-grants.json" {
+            if component_matches_or_globs(&win[1], "capability-grants.json") {
                 return Some(".waylode/capability-grants.json");
             }
-            if lower == "ci.toml" || lower.starts_with("hooks.") {
+            if component_matches_or_globs(&win[1], "ci.toml")
+                || lower.starts_with("hooks.")
+                || (has_glob_meta(&win[1])
+                    && (component_matches_or_globs(&win[1], "hooks.toml")
+                        || component_matches_or_globs(&win[1], "hooks.json")))
+            {
                 return Some(".waylode/ci.toml");
             }
         }
-        if win[0].eq_ignore_ascii_case(".gitpulse") {
+        if component_matches_or_globs(&win[0], ".gitpulse") {
             let lower = win[1].to_ascii_lowercase();
-            if lower == "ci.toml" || lower.starts_with("hooks.") {
+            if component_matches_or_globs(&win[1], "ci.toml")
+                || lower.starts_with("hooks.")
+                || (has_glob_meta(&win[1])
+                    && (component_matches_or_globs(&win[1], "hooks.toml")
+                        || component_matches_or_globs(&win[1], "hooks.json")))
+            {
                 return Some(".gitpulse/hooks.*");
             }
         }
-        if win[0].eq_ignore_ascii_case(".devcouncil")
-            && win[1].eq_ignore_ascii_case("harness-grants.json")
+        if component_matches_or_globs(&win[0], ".devcouncil")
+            && component_matches_or_globs(&win[1], "harness-grants.json")
         {
             return Some(".devcouncil/harness-grants.json");
         }
@@ -1548,7 +1986,8 @@ fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) ->
                 .find(|a| is_protected_agent_write_path(repo_path, a).is_some())
                 .map(str::to_string),
             "cp" | "mv" | "ln" | "install" => {
-                // Destination can be last positional arg or `-t <dir>` / `--target-directory=<dir>`.
+                // Destination can be last positional arg or `-t <dir>`, `-t<dir>`,
+                // bundled `-<flags>t<dir>`, or `--target-directory=<dir>`.
                 let mut target_dir: Option<&str> = None;
                 let mut pos_args = Vec::new();
                 let mut k = 0usize;
@@ -1563,6 +2002,56 @@ fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) ->
                         k += 1;
                         continue;
                     }
+                    if let Some(dir) = args[k].strip_prefix("-t").filter(|d| !d.is_empty()) {
+                        target_dir = Some(dir);
+                        k += 1;
+                        continue;
+                    }
+                    if args[k].starts_with('-') && !args[k].starts_with("--") && args[k].len() > 2 {
+                        let bytes = args[k].as_bytes();
+                        let mut flag_idx = 1usize;
+                        let mut found_t = None;
+                        while flag_idx < bytes.len() {
+                            let b = bytes[flag_idx];
+                            if b == b't' {
+                                found_t = Some(flag_idx);
+                                break;
+                            }
+                            if matches!(
+                                b,
+                                b'r' | b'R'
+                                    | b'f'
+                                    | b'i'
+                                    | b'n'
+                                    | b'p'
+                                    | b'a'
+                                    | b'v'
+                                    | b'u'
+                                    | b'l'
+                                    | b's'
+                                    | b'L'
+                                    | b'P'
+                                    | b'H'
+                                    | b'd'
+                                    | b'b'
+                                    | b'x'
+                            ) {
+                                flag_idx += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Some(ti) = found_t {
+                            if ti + 1 < bytes.len() {
+                                target_dir = Some(&args[k][ti + 1..]);
+                                k += 1;
+                                continue;
+                            }
+                            target_dir = args.get(k + 1).copied();
+                            k += 2;
+                            continue;
+                        }
+                    }
                     if !args[k].starts_with('-') {
                         pos_args.push(args[k]);
                     }
@@ -1574,6 +2063,9 @@ fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) ->
                         .filter_map(|src| Path::new(src).file_name())
                         .map(|name| Path::new(dir).join(name).to_string_lossy().into_owned())
                         .find(|dest| is_protected_agent_write_path(repo_path, dest).is_some())
+                        .or_else(|| {
+                            is_protected_agent_write_path(repo_path, dir).map(|_| dir.to_string())
+                        })
                 } else {
                     pos_args
                         .last()
@@ -3452,7 +3944,6 @@ done
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "pre-existing on main: lane C attack: an expanding command word ($(which git), GIT-default expansion, $GIT) followed by -C is neither located as git nor refused (pre-existing: main never judged it either)"]
     fn lane_c_expanding_command_word_with_dash_c_is_refused() {
         lane_c_assert_covered(&[
             "$(which git) -C ../{R} checkout -- x",
@@ -3464,7 +3955,6 @@ done
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "pre-existing on main: lane C attack: git glued to a subshell or substitution opener ((git -C, $(git -C, x=$(git -C, backticks) is not in command position for either reader (pre-existing: main never judged it either)"]
     fn lane_c_git_glued_to_a_subshell_or_substitution_is_refused() {
         lane_c_assert_covered(&[
             "(git -C ../{R} checkout -- x)",
@@ -3482,7 +3972,6 @@ done
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "pre-existing on main: lane C attack: -C naming a subdirectory of the sibling worktree does not resolve to a registered worktree root, so it is neither judged against the sibling nor refused (pre-existing: same resolution on main)"]
     fn lane_c_dash_c_into_a_sibling_subdirectory_is_judged_or_refused() {
         lane_c_assert_covered(&[
             "git -C ../{R}/src checkout -- x",
@@ -3492,7 +3981,6 @@ done
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "pre-existing on main: lane C attack: a located git whose -C value expands (tilde, variable, glob) is skipped by sibling_git_clauses and is not refused (pre-existing: same on main)"]
     fn lane_c_dash_c_value_that_expands_is_refused() {
         lane_c_assert_covered(&[
             "git -C ~/{R} checkout -- x",
@@ -3500,6 +3988,70 @@ done
             "git -C ../wt-* checkout -- x",
             "env git -C $(pwd)/../{R} checkout -- x",
         ]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lane_c_fail_closed_probes_are_denied_in_check_command_in_scope() {
+        let fixture = sibling_fixture();
+        std::fs::create_dir_all(fixture._wt_b.path().join("src")).expect("create wt_b/src");
+        std::fs::create_dir_all(fixture._main.path().join("sub")).expect("create main/sub");
+        let serial = sidecar::test_serial();
+        let _binary = sidecar::bind_test_binary(&serial, fixture.script.to_string_lossy());
+        let rel = &fixture.rel_wt_b;
+
+        // Control: sibling worktree root is evaluated against TASK-WTB and denied as scope.unplanned.
+        let control = format!("git -C ../{rel} checkout -- unplanned.txt");
+        let judged = check_command_in_scope(Lane::Shared, &fixture.main_path, &control);
+        assert!(
+            judged.verdict.blocks() && judged.verdict.rule == "scope.unplanned",
+            "expected scope.unplanned for {control:?}, got {judged:?}"
+        );
+
+        // Chained -C into a sibling subdirectory and back to the sibling root resolves to TASK-WTB.
+        let chained = format!("git -C ../{rel}/src -C .. checkout -- unplanned.txt");
+        let judged = check_command_in_scope(Lane::Shared, &fixture.main_path, &chained);
+        assert!(
+            judged.verdict.blocks() && judged.verdict.rule == "scope.unplanned",
+            "expected scope.unplanned for {chained:?}, got {judged:?}"
+        );
+
+        // Adversarial probes must all fail closed with git.c_unresolved.
+        for probe in [
+            format!("git -C ../{rel}/src checkout -- ../unplanned.txt"),
+            "git -C ../wt-* checkout -- unplanned.txt".to_string(),
+            format!("(git -C ../{rel} checkout -- unplanned.txt)"),
+            format!("${{GIT:-git}} -C ../{rel} checkout -- unplanned.txt"),
+            format!("echo \"$(git -C ../{rel} checkout -- unplanned.txt)\""),
+            "git -C ../nonexistent-worktree checkout -- unplanned.txt".to_string(),
+        ] {
+            let judged = check_command_in_scope(Lane::Shared, &fixture.main_path, &probe);
+            assert!(
+                judged.bound && judged.verdict.blocks() && judged.verdict.rule == GIT_C_UNRESOLVED,
+                "expected git.c_unresolved for {probe:?}, got {judged:?}"
+            );
+        }
+
+        // Divergent relative -C from a caller subdirectory into a sibling subdirectory is detected.
+        assert!(has_divergent_relative_git_c(
+            &fixture._main.path().join("sub"),
+            fixture._main.path(),
+            &format!("git -C ../../{rel}/src checkout -- ../unplanned.txt"),
+        ));
+
+        // Routine read-only commands stay allowed.
+        for routine in [
+            "git -C . status",
+            "git -C sub status",
+            "echo $(git log -C)",
+            "rg -n \"git -C\" src",
+        ] {
+            let judged = check_command_in_scope(Lane::Shared, &fixture.main_path, routine);
+            assert!(
+                !judged.verdict.blocks(),
+                "routine command {routine:?} should not be blocked, got {judged:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -4059,6 +4611,38 @@ mod security_hardening_tests {
             assert!(
                 command_protected_write_target(root_str, read_cmd).is_none(),
                 "read command {read_cmd:?} must not be treated as protected write"
+            );
+        }
+
+        // Attached `-t<dir>` / bundled `-rt<dir>` flags and globbed protected targets must block.
+        for bypass_cmd in [
+            "cp -t.git/hooks marker.txt",
+            "cp -rt.git/hooks marker.txt",
+            "cp -t .git/hooks marker.txt",
+            "cp marker.txt .git/hook[s]/canary",
+            "cp marker.txt .git/{hooks,info}/canary",
+            "cp marker.txt .waylode/capability-grants.jso?",
+            "echo '{}' > .mcp.jso?",
+            "tee .claude/settings*.json <<< '{}'",
+            "cp marker.txt .devcouncil/harness-grants.jso?",
+            "cp marker.txt .g[i]t/hooks/canary",
+        ] {
+            assert!(
+                command_protected_write_target(root_str, bypass_cmd).is_some(),
+                "expected protected write guard to block {bypass_cmd:?}"
+            );
+        }
+
+        // Legitimate non-protected writes and globs must not be falsely blocked.
+        for safe_cmd in [
+            "cp -r src/a src/b",
+            "rm *.tmp",
+            "touch src/main.rs",
+            "cp -tsrc/out marker.txt",
+        ] {
+            assert!(
+                command_protected_write_target(root_str, safe_cmd).is_none(),
+                "safe command {safe_cmd:?} was falsely blocked as protected write"
             );
         }
     }

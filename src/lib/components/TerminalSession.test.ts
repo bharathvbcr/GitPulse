@@ -140,7 +140,7 @@ describe("TerminalSession PTY contracts", () => {
     expect(ensureBody).not.toMatch(/scrollback:\s*\d/);
   });
 
-  it("releases scrollback only for an ended session that is off screen", () => {
+  it("releases scrollback only for an ended session that is off screen and hydrates on return", () => {
     expect(source).toContain("shouldReleaseEndedBuffer(exited ? \"exited\" : \"running\", onscreen)");
     // The release puts the configured limit back once the trim is done; a
     // terminal left at 0 reflows into a buffer shorter than its screen.
@@ -151,13 +151,20 @@ describe("TerminalSession PTY contracts", () => {
     const onceGuard = source.indexOf("if (endedReleased) return;");
     expect(onceGuard).toBeGreaterThan(-1);
     expect(onceGuard).toBeLessThan(source.indexOf(releaseCall));
-    // The trim keeps the last screen. Replaying the tail on top of it would
-    // duplicate the transcript, so the write is gated on an empty viewport.
-    expect(source).toContain("if (retainedOutput().trim()) return;");
-    // A restart or resume reset the screen before `exited` went false; the
-    // ended tail must not be written into the new session.
-    expect(source).toContain("if (!exited) { forgetEndedTail(id); return; }");
-    expect(source).toContain('current.write(tail.replace(/\\r?\\n/g, "\\r\\n"))');
+    // Returning to an ended tab must NOT short-circuit on the kept viewport's
+    // retainedOutput(); it resets xterm and replays the cached visual snapshot
+    // synchronously, or hydrates asynchronously from readSavedTranscript.
+    expect(source).not.toContain("if (retainedOutput().trim()) return;");
+    expect(source).toContain("current.reset();");
+    expect(source).toContain("current.write(visual);");
+    expect(source).toContain("endedHydrator.restore({");
+    expect(source).toContain("runId: linkedRunId");
+    expect(source).toContain("exitBanner: endedExitBanner");
+    // A restart, resume, or unmount invalidates any in-flight hydration and
+    // clears both snapshot and ended-tail caches for the old session.
+    expect(source).toContain("endedHydrator.clearForRestart(tabId);");
+    expect(source).toContain("endedHydrator.clearForRestart(id);");
+    expect(source).toContain("endedHydrator.invalidate();");
   });
 
   it("applies the Option-as-Meta setting to live sessions", () => {
@@ -584,6 +591,40 @@ describe("TerminalSession bypass prompt and status announcements", () => {
       pasteBody.indexOf('invoke<string[]>("cmd_terminal_clipboard_files")'),
     );
     expect(pasteBody).toContain("formatDroppedPathsForSession(paths, {");
+  });
+
+  it("routes context-menu Paste through native files, clipboard images, and planPaste with focus restoration", () => {
+    const fnIdx = source.indexOf("async function pasteFromContextMenu()");
+    expect(fnIdx).toBeGreaterThan(-1);
+    const fnBody = source.slice(fnIdx, source.indexOf("export async function exportOutput()", fnIdx));
+
+    // Checks native clipboard files before reading web clipboard content.
+    expect(fnBody).toContain('invoke<string[]>("cmd_terminal_clipboard_files")');
+    expect(fnBody).toContain("formatDroppedPathsForSession(paths, {");
+    expect(fnBody.indexOf('invoke<string[]>("cmd_terminal_clipboard_files")')).toBeLessThan(
+      fnBody.indexOf("readClipboardContent()"),
+    );
+
+    // Dispatches images and plain text through the shared helpers rather than insertText directly.
+    expect(fnBody).not.toContain("readClipboardText(");
+    expect(fnBody).toContain("pasteImageFile(read.blob, current)");
+    expect(fnBody).toContain("pastePlainText(read.text, current)");
+
+    // Guards against disposed, exited, or replaced sessions after every await and restores focus.
+    const guardMatches = fnBody.match(/if \(disposed \|\| exited \|\| term !== current\) return;/g) ?? [];
+    expect(guardMatches.length).toBeGreaterThanOrEqual(2);
+    expect(fnBody).toContain("if (active) current.focus();");
+
+    // Shared pastePlainText and pasteImageFile live in component script scope and focus the terminal.
+    const plainIdx = source.indexOf("function pastePlainText(raw: string, current: XTerm)");
+    const imageIdx = source.indexOf("function pasteImageFile(imageBlob: Blob, current: XTerm)");
+    expect(plainIdx).toBeGreaterThan(-1);
+    expect(imageIdx).toBeGreaterThan(-1);
+    expect(plainIdx).toBeLessThan(fnIdx);
+    expect(imageIdx).toBeLessThan(fnIdx);
+    const plainBody = source.slice(plainIdx, imageIdx);
+    expect(plainBody).toContain("current.paste(plan.text);\n      current.focus();");
+    expect(plainBody).toContain("if (disposed || exited || term !== current) return;");
   });
 
   it("registers bounded OSC 133 gutter decorations with 1-click Ask agent on non-zero exit and clears them on reset/unmount", () => {

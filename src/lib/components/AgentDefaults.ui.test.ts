@@ -212,4 +212,13 @@ describe("the terminal session's bypass gate", () => {
     expect(session).toContain('data-terminal-acknowledge');
     expect(session).toContain('role="alertdialog"');
   });
+
+  it("exposes the dock worktree isolation checkbox in AgentDefaultsSettings using Checkbox and saveAgentDefaults", () => {
+    expect(panel).toContain("<Checkbox");
+    expect(panel).toContain('testId="agent-default-worktree"');
+    expect(panel).toContain("defaultsToAgentWorktree(view.defaults)");
+    expect(panel).toContain("saveAgentDefaults(withDefaultAgentWorktree(view.defaults, next))");
+    expect(panel).toContain("Shell, file, and browser tabs stay in the active checkout.");
+  });
 });
+

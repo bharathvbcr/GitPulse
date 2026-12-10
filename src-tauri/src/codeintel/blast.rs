@@ -590,6 +590,7 @@ mod tests {
                 Unavailable::ImpactIncomplete {
                     depth: 3,
                     reached: 12,
+                    reason: None,
                 },
                 Unavailable::GraphEmpty {
                     reason: "unbuilt".into(),
@@ -604,6 +605,43 @@ mod tests {
             .reason
             .as_deref()
             .is_some_and(|r| r.contains("unbuilt")));
+    }
+
+    #[test]
+    fn specific_walk_incompleteness_reasons_surface_in_blast_payload() {
+        let payload = to_payload(
+            empty_report(vec![
+                Unavailable::ImpactIncomplete {
+                    depth: 3,
+                    reached: 5,
+                    reason: Some("1 file(s) failed to parse: src/broken.rs".into()),
+                },
+                Unavailable::AffectedTestsIncomplete {
+                    found: 0,
+                    reason: Some(
+                        "unmatched target in affected-tests walk: src/lib.rs::missing".into(),
+                    ),
+                },
+            ]),
+            "head",
+        );
+        assert!(payload.response.available);
+        assert!(!payload.complete);
+        let note = payload
+            .response
+            .walk_incomplete
+            .as_deref()
+            .expect("expected walk_incomplete note");
+        assert!(note.contains("1 file(s) failed to parse: src/broken.rs"));
+        assert!(note.contains("unmatched target in affected-tests walk: src/lib.rs::missing"));
+        assert!(
+            !note.contains("stopped at depth"),
+            "parse-gap refusal must not claim a depth cap: {note}"
+        );
+        let scope = payload.scope.expect("expected blast scope");
+        assert_eq!(scope.refusals.len(), 2);
+        assert!(scope.refusals[0].contains("src/broken.rs"));
+        assert!(scope.refusals[1].contains("src/lib.rs::missing"));
     }
 
     #[test]

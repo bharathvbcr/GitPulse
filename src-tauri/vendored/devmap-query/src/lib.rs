@@ -104,11 +104,14 @@ pub use map_preview::{
 pub use model::*;
 pub use snapshots::{semantic_snapshot_for_file, semantic_snapshots, SemanticSnapshot};
 pub use stacked::{
-    base_generation_dir, bases_root_dir, gc_unused_bases, gc_unused_bases_waiting,
-    legacy_base_store_anchor_root, provision_stacked_worktree, publish_base_snapshot,
+    base_generation_dir, bases_root_dir, gc_bases_best_effort, gc_bases_with_policy,
+    gc_unused_bases, gc_unused_bases_waiting, legacy_base_store_anchor_root,
+    provision_stacked_worktree, provision_stacked_worktree_with_gc, publish_base_snapshot,
     refuse_legacy_base_store_ref, seed_derived_artifacts_and_reuse_caches, BaseKey, BaseManifest,
-    FileRecord, GcBasesReport, StackLease, StackedStatus, StackedStore, StackedSyncReport,
-    SyncTarget, DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES, STACK_FORMAT_VERSION,
+    FileRecord, GcBasesPolicy, GcBasesReport, StackLease, StackedStatus, StackedStore,
+    StackedSyncReport, SyncTarget, BACKGROUND_GC_LOCK_WAIT, DEFAULT_BASES_MAX_AGE,
+    DEFAULT_BASES_MAX_BYTES, DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES,
+    DEFAULT_STAGE_GRACE_WINDOW, STACK_FORMAT_VERSION,
 };
 
 pub use cas::{blake3_hash, CasAstStore, CAS_TOMBSTONE};

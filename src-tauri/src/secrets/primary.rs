@@ -16,6 +16,7 @@ use super::report::{rank, MAX_FINDINGS};
 use super::run::{resolve_kingfisher, scan_with_binary, ScanTicket, SCAN_DEADLINE};
 use crate::engine::git_cli::validate_repo;
 use crate::ipc_error::CommandError;
+use crate::leak_scan::history::{scan_history, HistoryLimits, HistoryScan};
 use crate::leak_scan::worktree::{scan_worktree, WorktreeLimits, WorktreeScan};
 use crate::leak_scan::{ENGINE, MAX_REPORTED_SKIPS};
 use std::collections::HashSet;
@@ -24,11 +25,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Scan the working tree of `repo_path` with the in-process scanner and, when
 /// `second_opinion` is asked for and Kingfisher is installed, with Kingfisher.
+///
+/// `include_history` and `include_ignored` both default to `false` so
+/// automatic working-tree scans stay fast.
 pub fn scan_working_tree(
     repo_path: &str,
     second_opinion: bool,
+    include_history: Option<bool>,
+    include_ignored: Option<bool>,
 ) -> Result<SecretsReport, CommandError> {
-    scan_working_tree_with(repo_path, second_opinion, resolve_kingfisher)
+    scan_working_tree_with(
+        repo_path,
+        second_opinion,
+        include_history,
+        include_ignored,
+        resolve_kingfisher,
+    )
 }
 
 /// [`scan_working_tree`] with the Kingfisher lookup injected, so a stub binary
@@ -36,6 +48,8 @@ pub fn scan_working_tree(
 pub(super) fn scan_working_tree_with(
     repo_path: &str,
     second_opinion: bool,
+    include_history: Option<bool>,
+    include_ignored: Option<bool>,
     resolve: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<SecretsReport, CommandError> {
     // Validate before anything else: a request the trust gate refuses must
@@ -43,7 +57,17 @@ pub(super) fn scan_working_tree_with(
     let repo = validate_repo(repo_path)?;
     // Finding the binary stats directories; it never starts it.
     let binary = resolve();
-    let mut report = scan_primary(&repo, WorktreeLimits::DEFAULT, binary.is_some());
+    let worktree_limits = WorktreeLimits {
+        include_ignored: include_ignored.unwrap_or(false),
+        ..WorktreeLimits::DEFAULT
+    };
+    let mut report = scan_primary_with_history(
+        &repo,
+        worktree_limits,
+        include_history.unwrap_or(false),
+        HistoryLimits::DEFAULT,
+        binary.is_some(),
+    );
     // A primary that failed has nothing to add to, and an automatic scan
     // starts no process (exec start is over a second on a loaded host).
     let (true, true, Some(binary)) = (second_opinion, report.ok, binary) else {
@@ -136,7 +160,24 @@ pub(super) fn scan_primary(
     limits: WorktreeLimits,
     kingfisher_present: bool,
 ) -> SecretsReport {
-    match scan_worktree(repo, limits) {
+    scan_primary_with_history(
+        repo,
+        limits,
+        false,
+        HistoryLimits::DEFAULT,
+        kingfisher_present,
+    )
+}
+
+/// The in-process scan with optional bounded history walk.
+pub(super) fn scan_primary_with_history(
+    repo: &Path,
+    limits: WorktreeLimits,
+    include_history: bool,
+    history_limits: HistoryLimits,
+    kingfisher_present: bool,
+) -> SecretsReport {
+    let mut report = match scan_worktree(repo, limits) {
         Ok(scan) => report_from_worktree(scan, limits, kingfisher_present),
         Err(failure) => {
             let mut report = SecretsReport::failed(failure.0, None);
@@ -144,8 +185,73 @@ pub(super) fn scan_primary(
             report.kingfisher_present = kingfisher_present;
             report.nested_repos_scanned = false;
             report.second_opinion = not_asked(kingfisher_present);
+            report.ignored_scanned = limits.include_ignored;
             report
         }
+    };
+    if !include_history || !report.ok {
+        return report;
+    }
+    match scan_history(repo, history_limits) {
+        Ok(history) => merge_history_scan(&mut report, history),
+        Err(failure) => {
+            report.ok = false;
+            report.error = Some(failure.0);
+            report.completeness = ScanCompleteness::Partial;
+            report.history_scanned = true;
+        }
+    }
+    report
+}
+
+fn merge_history_scan(report: &mut SecretsReport, history: HistoryScan) {
+    let HistoryScan {
+        tally,
+        commits_scanned,
+        duration_ms,
+    } = history;
+    report.history_scanned = true;
+    report.commits_scanned = commits_scanned;
+    report.duration_ms = report.duration_ms.saturating_add(duration_ms);
+    report.scanned_at_ms = now_ms();
+
+    for hit in &tally.hits {
+        report.findings.push(SecretFinding {
+            rule_id: hit.rule.to_string(),
+            rule_name: String::new(),
+            path: hit.path.clone(),
+            line: Some(hit.line),
+            confidence: String::new(),
+            location: SecretLocation::History,
+            secret_group: 0,
+        });
+    }
+    report.findings.sort_by(|a, b| {
+        rank(a.location)
+            .cmp(&rank(b.location))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+    let dropped = report.findings.len() > MAX_FINDINGS;
+    report.findings.truncate(MAX_FINDINGS);
+
+    let history_total = u32::try_from(tally.hits_total).unwrap_or(u32::MAX);
+    report.findings_total = report.findings_total.saturating_add(history_total);
+    report.findings_truncated |= tally.hits_total > tally.hits.len() as u64 || dropped;
+
+    let remaining_skip_slots = MAX_REPORTED_SKIPS.saturating_sub(report.skipped.len());
+    for skip in tally.skipped.iter().take(remaining_skip_slots) {
+        report.skipped.push(SecretSkip {
+            path: skip.path.clone(),
+            reason: skip.reason.describe().to_string(),
+            bytes: skip.bytes,
+        });
+    }
+    let history_skips = u32::try_from(tally.skipped_total).unwrap_or(u32::MAX);
+    report.skipped_total = report.skipped_total.saturating_add(history_skips);
+    if tally.skipped_total > 0 {
+        report.completeness = ScanCompleteness::Partial;
     }
 }
 
@@ -157,6 +263,7 @@ fn report_from_worktree(
     let WorktreeScan {
         tally,
         untracked,
+        ignored,
         nested_repos,
         duration_ms,
     } = scan;
@@ -173,7 +280,9 @@ fn report_from_worktree(
             // dc-redact has no confidence, and no two findings are known to
             // hold the same value: both stay empty rather than invented.
             confidence: String::new(),
-            location: if untracked.contains(&hit.path) {
+            location: if ignored.contains(&hit.path) {
+                SecretLocation::Ignored
+            } else if untracked.contains(&hit.path) {
                 SecretLocation::Untracked
             } else {
                 SecretLocation::Tracked
@@ -181,10 +290,10 @@ fn report_from_worktree(
             secret_group: 0,
         })
         .collect();
-    // Tracked rows first: already in history, so the most actionable.
+    // Most actionable first: matches `report::rank`.
     findings.sort_by(|a, b| {
-        (a.location != SecretLocation::Tracked)
-            .cmp(&(b.location != SecretLocation::Tracked))
+        rank(a.location)
+            .cmp(&rank(b.location))
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.line.cmp(&b.line))
             .then_with(|| a.rule_id.cmp(&b.rule_id))
@@ -230,6 +339,9 @@ fn report_from_worktree(
         skipped_total: u32::try_from(tally.skipped_total).unwrap_or(u32::MAX),
         skipped,
         second_opinion: not_asked(kingfisher_present),
+        history_scanned: false,
+        ignored_scanned: limits.include_ignored,
+        commits_scanned: 0,
     }
 }
 

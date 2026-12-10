@@ -150,6 +150,89 @@ describe("themeToPatch", () => {
     const plan = planAppearance(prefs(themeToPatch(parsed.theme)), { theme: "dark", nativeMaterial: true });
     expect(plan.vars["--c-bg"]).toBeDefined();
   });
+
+  it("updates customThemeByAppearance[theme.appearance] so planAppearance applies it over an existing preset while keeping the opposite mode", () => {
+    const existingDark = validateTheme({
+      schema: "waylode-theme/1",
+      name: "Existing Dark Preset",
+      appearance: "dark",
+      colors: { base: "#0a1018", accent: "#38bdf8" },
+    });
+    const existingLight = validateTheme({
+      schema: "waylode-theme/1",
+      name: "Existing Light Preset",
+      appearance: "light",
+      colors: { base: "#f4f6fa", accent: "#2563eb" },
+    });
+    const importedDark = validateTheme({
+      schema: "waylode-theme/1",
+      name: "Imported Nebula",
+      appearance: "dark",
+      colors: { base: "#1f0e28", accent: "#f472b6" },
+    });
+    if (!existingDark.ok || !existingLight.ok || !importedDark.ok) throw new Error("fixture");
+
+    const before = prefs({
+      customTheme: existingDark.theme,
+      customThemeByAppearance: { dark: existingDark.theme, light: existingLight.theme },
+    });
+    const patch = themeToPatch(importedDark.theme, before);
+    expect(patch.customTheme).toBe(importedDark.theme);
+    expect(patch.customThemeByAppearance).toEqual({
+      dark: importedDark.theme,
+      light: existingLight.theme,
+    });
+
+    const after = { ...before, ...patch };
+    const beforePlan = planAppearance(before, { theme: "dark", nativeMaterial: true });
+    const afterPlan = planAppearance(after, { theme: "dark", nativeMaterial: true });
+    expect(afterPlan.vars["--c-bg"]).not.toBe(beforePlan.vars["--c-bg"]);
+  });
+});
+
+describe("exportCurrentTheme per-appearance resolution and ansi/syntax preservation", () => {
+  it("resolves customThemeByAppearance[appearance] before customTheme and preserves ansi and syntax maps", () => {
+    const darkSlot = validateTheme({
+      schema: "waylode-theme/1",
+      name: "Slot Dark",
+      appearance: "dark",
+      colors: { base: "#111624", accent: "#60a5fa", contrast: 0.55 },
+      ansi: { red: "#ef4444", green: "#22c55e", brightBlue: "#93c5fd" },
+      syntax: { keyword: "#c084fc", string: "#4ade80", function: "#38bdf8" },
+    });
+    const fallbackSingle = validateTheme({
+      schema: "waylode-theme/1",
+      name: "Stale Single",
+      appearance: "dark",
+      colors: { base: "#201010", accent: "#fb7185" },
+    });
+    if (!darkSlot.ok || !fallbackSingle.ok) throw new Error("fixture");
+
+    const exported = exportCurrentTheme(
+      prefs({
+        customTheme: fallbackSingle.theme,
+        customThemeByAppearance: { dark: darkSlot.theme, light: null },
+      }),
+      "dark",
+      "Exported Slot Dark",
+    );
+    expect(exported.ok).toBe(true);
+    if (!exported.ok) return;
+
+    expect(exported.theme.colors.base).toBe("#111624");
+    expect(exported.theme.ansi).toEqual({ red: "#ef4444", green: "#22c55e", brightBlue: "#93c5fd" });
+    expect(exported.theme.syntax).toEqual({
+      keyword: "#c084fc",
+      string: "#4ade80",
+      function: "#38bdf8",
+    });
+
+    const revalidated = validateTheme(JSON.parse(exported.json));
+    expect(revalidated.ok).toBe(true);
+    if (!revalidated.ok) return;
+    expect(revalidated.theme.ansi).toEqual(exported.theme.ansi);
+    expect(revalidated.theme.syntax).toEqual(exported.theme.syntax);
+  });
 });
 
 describe("themeFileName", () => {

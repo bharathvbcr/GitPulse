@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import {
   readCliSchema,
   readVendoredSchema,
+  readVendoredSchemas,
   versionToken,
 } from "./check-vendor-schema.mjs";
 
@@ -179,5 +180,58 @@ exit 1
     const help = runScript(["--help"], emptyDir);
     expect(help.status).toBe(0);
     expect(help.stdout).toContain("check-vendor-schema");
+  });
+
+  test.skipIf(FAKE_BIN_UNSUPPORTED)("CLI fails when devmap differs on extract or lease even if store matches", () => {
+    const vendored = readVendoredSchemas();
+
+    const allMatch = makeFakeDevmap(`
+if [ "$1" = "doctor" ]; then
+  echo '{"expected_schema_version": ${vendored.store}, "version": "test"}'
+  exit 0
+fi
+if [ "$1" = "--version" ]; then
+  echo 'devmap test (store schema ${vendored.store}, extract schema ${vendored.extract}, stack lease format ${vendored.lease})'
+  exit 0
+fi
+exit 1
+`);
+    const okRun = runScript(["--json"], `${allMatch.dir}:/usr/bin:/bin`);
+    expect(okRun.status).toBe(0);
+    expect(JSON.parse(okRun.stdout).ok).toBe(true);
+
+    const badExtract = makeFakeDevmap(`
+if [ "$1" = "doctor" ]; then
+  echo '{"expected_schema_version": ${vendored.store}, "version": "test"}'
+  exit 0
+fi
+if [ "$1" = "--version" ]; then
+  echo 'devmap test (store schema ${vendored.store}, extract schema ${vendored.extract - 1}, stack lease format ${vendored.lease})'
+  exit 0
+fi
+exit 1
+`);
+    const extractFail = runScript(["--json"], `${badExtract.dir}:/usr/bin:/bin`);
+    expect(extractFail.status).toBe(1);
+    const extractJson = JSON.parse(extractFail.stdout);
+    expect(extractJson.ok).toBe(false);
+    expect(extractJson.mismatches.join(" ")).toContain("extract");
+
+    const badLease = makeFakeDevmap(`
+if [ "$1" = "doctor" ]; then
+  echo '{"expected_schema_version": ${vendored.store}, "version": "test"}'
+  exit 0
+fi
+if [ "$1" = "--version" ]; then
+  echo 'devmap test (store schema ${vendored.store}, extract schema ${vendored.extract}, stack lease format ${vendored.lease + 1})'
+  exit 0
+fi
+exit 1
+`);
+    const leaseFail = runScript(["--json"], `${badLease.dir}:/usr/bin:/bin`);
+    expect(leaseFail.status).toBe(1);
+    const leaseJson = JSON.parse(leaseFail.stdout);
+    expect(leaseJson.ok).toBe(false);
+    expect(leaseJson.mismatches.join(" ")).toContain("lease");
   });
 });

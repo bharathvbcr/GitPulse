@@ -86,41 +86,57 @@ describe("classifyShortcut", () => {
 });
 
 describe("shouldSkipWebviewShortcut", () => {
-  it("lets the native menu own its new zoom and shortcuts chords exactly once", () => {
+  it("lets the native menu own zoom and shortcuts chords on macOS under Tauri, and hands them to the webview off macOS", () => {
     for (const value of ["=", "-", "0", "/"]) {
-      for (const modifier of [{ metaKey: true }, { ctrlKey: true }]) {
-        const event = key({ key: value, ...modifier });
-        expect(shouldSkipWebviewShortcut(event, true, "metaKey" in modifier)).toBe(true);
-        expect(shouldSkipWebviewShortcut(event, true, !("metaKey" in modifier))).toBe(false);
-        expect(shouldSkipWebviewShortcut(event, false)).toBe(false);
-        expect(shouldSkipWebviewShortcut({ ...event, altKey: true }, true, "metaKey" in modifier)).toBe(false);
-        expect(shouldSkipWebviewShortcut({ ...event, shiftKey: true }, true, "metaKey" in modifier)).toBe(false);
-      }
+      const macEvent = key({ key: value, metaKey: true });
+      const otherEvent = key({ key: value, ctrlKey: true });
+      expect(shouldSkipWebviewShortcut(macEvent, true, true)).toBe(true);
+      expect(shouldSkipWebviewShortcut(otherEvent, true, true)).toBe(false);
+      // Off macOS (Windows/Linux), native menus are display-only so the webview owns shortcuts.
+      expect(shouldSkipWebviewShortcut(otherEvent, true, false)).toBe(false);
+      expect(shouldSkipWebviewShortcut(macEvent, true, false)).toBe(false);
+      expect(shouldSkipWebviewShortcut(macEvent, false, true)).toBe(false);
+      expect(shouldSkipWebviewShortcut({ ...macEvent, altKey: true }, true, true)).toBe(false);
+      expect(shouldSkipWebviewShortcut({ ...macEvent, shiftKey: true }, true, true)).toBe(false);
     }
     // Shift+= is an existing webview alias; the menu binds the unshifted key.
-    expect(shouldSkipWebviewShortcut(key({ key: "+", metaKey: true, shiftKey: true }), true)).toBe(false);
-    expect(shouldSkipWebviewShortcut(key({ key: "?", shiftKey: true }), true)).toBe(false);
+    expect(shouldSkipWebviewShortcut(key({ key: "+", metaKey: true, shiftKey: true }), true, true)).toBe(false);
+    expect(shouldSkipWebviewShortcut(key({ key: "?", shiftKey: true }), true, true)).toBe(false);
   });
-  it("stands down for native-owned chords under Tauri (double-fire guard)", () => {
+  it("stands down for native-owned chords on macOS under Tauri (double-fire guard), but never off macOS", () => {
     expect(
       shouldSkipWebviewShortcut(key({ key: "w", metaKey: true, shiftKey: true }), true, true),
     ).toBe(true);
     expect(
-      shouldSkipWebviewShortcut(key({ key: "Tab", code: "Tab", ctrlKey: true }), true),
+      shouldSkipWebviewShortcut(key({ key: "w", ctrlKey: true, shiftKey: true }), true, false),
+    ).toBe(false);
+    expect(
+      shouldSkipWebviewShortcut(key({ key: "Tab", code: "Tab", ctrlKey: true }), true, true),
+    ).toBe(true);
+    expect(
+      shouldSkipWebviewShortcut(key({ key: "Tab", code: "Tab", ctrlKey: true }), true, false),
+    ).toBe(false);
+    expect(
+      shouldSkipWebviewShortcut(
+        key({ key: "Tab", code: "Tab", ctrlKey: true, shiftKey: true }),
+        true,
+        true,
+      ),
     ).toBe(true);
     expect(
       shouldSkipWebviewShortcut(
         key({ key: "Tab", code: "Tab", ctrlKey: true, shiftKey: true }),
         true,
+        false,
       ),
-    ).toBe(true);
+    ).toBe(false);
   });
 
-  it("stands down for the repository-tab digits the native menu binds, on the host's own modifier only", () => {
+  it("stands down for the repository-tab digits on macOS under Tauri, and lets the webview handle them off macOS", () => {
     const command = (macOS: boolean) =>
       key({ key: "3", code: "Digit3", ...(macOS ? { metaKey: true } : { ctrlKey: true }) });
     expect(shouldSkipWebviewShortcut(command(true), true, true)).toBe(true);
-    expect(shouldSkipWebviewShortcut(command(false), true, false)).toBe(true);
+    expect(shouldSkipWebviewShortcut(command(false), true, false)).toBe(false);
     // Plain browser builds have no native menu, so the webview handles it.
     expect(shouldSkipWebviewShortcut(command(true), false, true)).toBe(false);
     // The view chords are native-only too and never classify as a jump, so the

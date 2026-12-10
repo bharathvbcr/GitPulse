@@ -3,6 +3,13 @@ import { diagnostics } from "../diagnostics/diagnostics";
 import { invoke } from "../ipc/invoke";
 import { hostPlatform } from "../stores/platformStore";
 import { interfaceStore } from "../stores/interfaceStore";
+import {
+  HOST_HEADROOM_IDLE,
+  hostHeadroom,
+  hostPressureSummary,
+  type HostHeadroomState,
+  type HostPressureReason,
+} from "../ui/appearance/hostHeadroom";
 import { describeFailure } from "../ui/copy/describeFailure";
 import type { HostProfile } from "../platform";
 
@@ -63,17 +70,25 @@ export function parseNativeRendering(value: unknown): NativeRenderingStatus | nu
 
 /**
  * What to ask the backend for: the stored preference, and only where this build
- * has the code behind it. A host without the capability is never asked, so the
- * stored value of a setting it cannot show stays harmless.
+ * has the code behind it and host headroom allows it. A host without the
+ * capability is never asked, and `highRefresh` is withheld while the host is
+ * under battery, thermal, memory, or CPU pressure without altering the user's
+ * saved preference.
  */
 export function requestFor(
   prefs: { readonly nativeGlass: boolean; readonly highRefresh: boolean },
   host: Pick<HostProfile, "liquid_glass" | "high_refresh">,
+  headroom?: Pick<HostHeadroomState, "constrained"> | null,
 ): NativeRenderingRequest {
   return {
     liquidGlass: prefs.nativeGlass && host.liquid_glass,
-    highRefresh: prefs.highRefresh && host.high_refresh,
+    highRefresh: prefs.highRefresh && host.high_refresh && !(headroom?.constrained === true),
   };
+}
+
+/** Human-readable notice when 120 Hz rendering is withheld by the host-load gate. */
+export function highRefreshGateReasonText(reason: HostPressureReason, load: number | null = null): string {
+  return `120 Hz rendering is paused while ${hostPressureSummary(reason, load)}. Your saved setting will resume automatically when headroom returns.`;
 }
 
 export type NativeRenderingFlag = "liquid_glass" | "high_refresh";
@@ -127,6 +142,16 @@ export function setNativeRenderingBoot(request: NativeRenderingRequest | null): 
   boot.set(request);
 }
 
+const highRefreshGateReason = writable<string | null>(null);
+
+/**
+ * Present while 120 Hz rendering is enabled in Settings but temporarily
+ * withheld by the shared host-headroom gate.
+ */
+export const highRefreshLoadGateReason: Readable<string | null> = {
+  subscribe: highRefreshGateReason.subscribe,
+};
+
 /** Records an answer for the settings page; `applyNativeRendering` is its one production caller. */
 export function publishNativeRenderingStatus(status: NativeRenderingStatus | null): void {
   current.set(status);
@@ -136,6 +161,8 @@ export interface NativeRenderingDeps {
   readonly apply: (request: NativeRenderingRequest) => Promise<unknown>;
   readonly warn: (source: string, message: string) => void;
   readonly publish: (status: NativeRenderingStatus) => void;
+  /** Shared host-headroom store; defaults to `hostHeadroom`. */
+  readonly headroom?: Readable<HostHeadroomState>;
 }
 
 const defaultDeps: NativeRenderingDeps = {
@@ -181,6 +208,7 @@ export async function applyNativeRendering(
 export function installNativeRendering(deps: NativeRenderingDeps = defaultDeps): () => void {
   let host: Pick<HostProfile, "liquid_glass" | "high_refresh"> = { liquid_glass: false, high_refresh: false };
   let prefs = { nativeGlass: false, highRefresh: false };
+  let headroom: HostHeadroomState = HOST_HEADROOM_IDLE;
   let sent: NativeRenderingRequest | null = null;
   let wanted: NativeRenderingRequest | null = null;
   let running = false;
@@ -201,11 +229,25 @@ export function installNativeRendering(deps: NativeRenderingDeps = defaultDeps):
   };
 
   const update = () => {
-    wanted = host.liquid_glass || host.high_refresh ? requestFor(prefs, host) : null;
+    const gated =
+      prefs.highRefresh &&
+      host.high_refresh &&
+      headroom.constrained &&
+      headroom.pressureReason !== null;
+    highRefreshGateReason.set(
+      gated && headroom.pressureReason !== null
+        ? highRefreshGateReasonText(headroom.pressureReason, headroom.load)
+        : null,
+    );
+    wanted = host.liquid_glass || host.high_refresh ? requestFor(prefs, host, headroom) : null;
     void drain();
   };
-  // Preferences first: subscribing to the host first would send a request built
-  // from the defaults before the stored values were read.
+  // Preferences and headroom first: subscribing to the host first would send a
+  // request built from defaults before stored preferences or pressure are read.
+  const stopHeadroom = (deps.headroom ?? hostHeadroom).subscribe((value) => {
+    headroom = value;
+    update();
+  });
   const stopPrefs = interfaceStore.subscribe((value) => {
     prefs = { nativeGlass: value.nativeGlass, highRefresh: value.highRefresh };
     update();
@@ -217,5 +259,7 @@ export function installNativeRendering(deps: NativeRenderingDeps = defaultDeps):
   return () => {
     stopHost();
     stopPrefs();
+    stopHeadroom();
+    highRefreshGateReason.set(null);
   };
 }

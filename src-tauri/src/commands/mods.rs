@@ -1,8 +1,8 @@
 use super::{off_thread, CommandError, IpcError};
 use crate::mods::package::install_mod_from_source;
-use crate::mods::registry::ModsSnapshot;
+use crate::mods::registry::{ModsDeltaEvent, ModsSnapshot};
 use crate::mods::watcher::EVENT_MODS_CHANGED;
-use crate::mods::{set_safe_mode, ModsState};
+use crate::mods::ModsState;
 use crate::tool_config::{self, ToolConfig};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -16,10 +16,10 @@ pub async fn cmd_mods_list(
     let registry = Arc::clone(&state.registry);
     let disabled = disabled_features.unwrap_or_default();
     off_thread(move || {
-        let reg = registry
+        let mut reg = registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(reg.snapshot(&disabled))
+        Ok(reg.refresh_snapshot(&disabled))
     })
     .await
 }
@@ -30,25 +30,28 @@ pub async fn cmd_mods_install(
     state: State<'_, ModsState>,
     source: String,
     disabled_features: Option<Vec<String>>,
-) -> Result<ModsSnapshot, IpcError> {
+) -> Result<ModsDeltaEvent, IpcError> {
     let registry = Arc::clone(&state.registry);
     let disabled = disabled_features.unwrap_or_default();
-    let snap = off_thread(move || {
+    let delta = off_thread(move || {
         let root = {
             let reg = registry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             reg.root_dir.clone()
         };
-        install_mod_from_source(&source, &root).map_err(CommandError::from)?;
-        let reg = registry
+        let manifest = install_mod_from_source(&source, &root).map_err(CommandError::from)?;
+        let mut reg = registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(reg.snapshot(&disabled))
+        let delta = reg
+            .sync_mod_ids(&[manifest.id], Some(&disabled))
+            .unwrap_or_else(|| reg.noop_delta());
+        Ok(delta)
     })
     .await?;
-    let _ = app.emit(EVENT_MODS_CHANGED, ());
-    Ok(snap)
+    let _ = app.emit(EVENT_MODS_CHANGED, &delta);
+    Ok(delta)
 }
 
 #[tauri::command(async)]
@@ -59,20 +62,19 @@ pub async fn cmd_mods_set_enabled(
     enabled: bool,
     expected_sha256: Option<String>,
     disabled_features: Option<Vec<String>>,
-) -> Result<ModsSnapshot, IpcError> {
+) -> Result<ModsDeltaEvent, IpcError> {
     let registry = Arc::clone(&state.registry);
     let disabled = disabled_features.unwrap_or_default();
-    let snap = off_thread(move || {
+    let delta = off_thread(move || {
         let mut reg = registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reg.set_enabled(&mod_id, enabled, expected_sha256.as_deref())
-            .map_err(CommandError::from)?;
-        Ok(reg.snapshot(&disabled))
+        reg.set_enabled_delta(&mod_id, enabled, expected_sha256.as_deref(), &disabled)
+            .map_err(CommandError::from)
     })
     .await?;
-    let _ = app.emit(EVENT_MODS_CHANGED, ());
-    Ok(snap)
+    let _ = app.emit(EVENT_MODS_CHANGED, &delta);
+    Ok(delta)
 }
 
 #[tauri::command(async)]
@@ -81,19 +83,19 @@ pub async fn cmd_mods_uninstall(
     state: State<'_, ModsState>,
     mod_id: String,
     disabled_features: Option<Vec<String>>,
-) -> Result<ModsSnapshot, IpcError> {
+) -> Result<ModsDeltaEvent, IpcError> {
     let registry = Arc::clone(&state.registry);
     let disabled = disabled_features.unwrap_or_default();
-    let snap = off_thread(move || {
+    let delta = off_thread(move || {
         let mut reg = registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reg.remove_mod(&mod_id).map_err(CommandError::from)?;
-        Ok(reg.snapshot(&disabled))
+        reg.remove_mod_delta(&mod_id, &disabled)
+            .map_err(CommandError::from)
     })
     .await?;
-    let _ = app.emit(EVENT_MODS_CHANGED, ());
-    Ok(snap)
+    let _ = app.emit(EVENT_MODS_CHANGED, &delta);
+    Ok(delta)
 }
 
 #[tauri::command(async)]
@@ -103,20 +105,19 @@ pub async fn cmd_mods_approve_consent(
     mod_id: String,
     sha256: String,
     disabled_features: Option<Vec<String>>,
-) -> Result<ModsSnapshot, IpcError> {
+) -> Result<ModsDeltaEvent, IpcError> {
     let registry = Arc::clone(&state.registry);
     let disabled = disabled_features.unwrap_or_default();
-    let snap = off_thread(move || {
+    let delta = off_thread(move || {
         let mut reg = registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reg.approve_consent(&mod_id, &sha256)
-            .map_err(CommandError::from)?;
-        Ok(reg.snapshot(&disabled))
+        reg.approve_consent_delta(&mod_id, &sha256, &disabled)
+            .map_err(CommandError::from)
     })
     .await?;
-    let _ = app.emit(EVENT_MODS_CHANGED, ());
-    Ok(snap)
+    let _ = app.emit(EVENT_MODS_CHANGED, &delta);
+    Ok(delta)
 }
 
 #[tauri::command(async)]
@@ -126,26 +127,20 @@ pub async fn cmd_mods_safe_mode(
     enabled: Option<bool>,
     reason: Option<String>,
     disabled_features: Option<Vec<String>>,
-) -> Result<ModsSnapshot, IpcError> {
-    let changed = if let Some(on) = enabled {
-        set_safe_mode(on, reason);
-        true
-    } else {
-        false
-    };
+) -> Result<ModsDeltaEvent, IpcError> {
     let registry = Arc::clone(&state.registry);
     let disabled = disabled_features.unwrap_or_default();
-    let snap = off_thread(move || {
-        let reg = registry
+    let (delta, changed) = off_thread(move || {
+        let mut reg = registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(reg.snapshot(&disabled))
+        Ok(reg.apply_safe_mode_delta(enabled, reason, &disabled))
     })
     .await?;
     if changed {
-        let _ = app.emit(EVENT_MODS_CHANGED, ());
+        let _ = app.emit(EVENT_MODS_CHANGED, &delta);
     }
-    Ok(snap)
+    Ok(delta)
 }
 
 /// Preferences a person may carry to another machine. Protection modes (the
@@ -279,5 +274,83 @@ mod config_import_tests {
         let import = parse_config_import(&carried).unwrap();
         assert!(import.session_alerts.is_none());
         assert!(import.desktop_chrome.is_none() && import.notifications.is_none());
+    }
+}
+
+#[cfg(test)]
+mod delta_ipc_tests {
+    use super::*;
+    use crate::mods::registry::ModRegistry;
+    use crate::mods::schema::MOD_SCHEMA_ID;
+    use std::fs;
+    use tauri::Listener;
+
+    #[test]
+    fn mod_mutations_and_watcher_sync_emit_monotonic_typed_delta_payloads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write_mod = |id: &str, css: &str| {
+            let dir = tmp.path().join(id);
+            fs::create_dir_all(&dir).unwrap();
+            let manifest = json!({
+                "schema": MOD_SCHEMA_ID,
+                "id": id,
+                "name": id,
+                "version": "1.0.0",
+                "css_file": "theme.css"
+            });
+            fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+            fs::write(dir.join("theme.css"), css).unwrap();
+        };
+        write_mod("alpha", ".a { color: red }");
+        write_mod("beta", ".b { color: blue }");
+
+        let app = tauri::test::mock_builder()
+            .build(crate::context())
+            .expect("mock app builds");
+        let received: Arc<std::sync::Mutex<Vec<ModsDeltaEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recv_clone = Arc::clone(&received);
+        app.listen(EVENT_MODS_CHANGED, move |event| {
+            let payload: ModsDeltaEvent =
+                serde_json::from_str(event.payload()).expect("valid ModsDeltaEvent JSON");
+            recv_clone.lock().unwrap().push(payload);
+        });
+
+        let mut reg = ModRegistry::load(tmp.path());
+        let snap = reg.refresh_snapshot(&[]);
+        assert_eq!(snap.sequence, 0);
+        let alpha_sha = snap.mods[0].content_sha256.clone();
+
+        // 1. Toggle alpha enabled -> emits sequence 1 with only alpha in `updated`.
+        let delta1 = reg
+            .set_enabled_delta("alpha", true, Some(&alpha_sha), &[])
+            .unwrap();
+        app.emit(EVENT_MODS_CHANGED, &delta1).unwrap();
+
+        // 2. Watcher sync after editing beta -> emits sequence 2 with only beta in `updated`.
+        fs::write(tmp.path().join("beta/theme.css"), ".b { color: green }").unwrap();
+        let delta2 = reg
+            .sync_mod_ids(&["beta".to_string()], None)
+            .expect("watcher sync delta");
+        app.emit(EVENT_MODS_CHANGED, &delta2).unwrap();
+
+        // 3. Uninstall beta -> emits sequence 3 with "beta" in `removed`.
+        let delta3 = reg.remove_mod_delta("beta", &[]).unwrap();
+        app.emit(EVENT_MODS_CHANGED, &delta3).unwrap();
+
+        let events = received.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].sequence, 1);
+        assert_eq!(events[0].updated.len(), 1);
+        assert_eq!(events[0].updated[0].manifest.id, "alpha");
+        assert!(events[0].updated[0].active);
+
+        assert_eq!(events[1].sequence, 2);
+        assert_eq!(events[1].updated.len(), 1);
+        assert_eq!(events[1].updated[0].manifest.id, "beta");
+
+        assert_eq!(events[2].sequence, 3);
+        assert_eq!(events[2].removed, vec!["beta".to_string()]);
+        assert!(events[2].updated.is_empty());
     }
 }

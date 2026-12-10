@@ -125,6 +125,34 @@ pub struct DevCouncilRun {
     pub commands_json: String,
 }
 
+/// Lease-only snapshot of a repository's DevCouncil state.
+///
+/// Desktop refreshes and storage hygiene scans need only active leases and
+/// store availability, so reading this avoids scanning and serializing the
+/// `evidence`, `gaps`, and `verification_runs` tables.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskLeasesView {
+    /// False when this repository has no DevCouncil store, which is the
+    /// ordinary case and not a failure.
+    pub available: bool,
+    pub store_path: String,
+    pub leases: Vec<TaskLease>,
+    /// Empty when the store could be read; otherwise why it could not.
+    ///
+    /// Separate from `available`: "no store here" and "a store we failed to
+    /// read" are different, and only the second is a problem to report.
+    pub error: String,
+}
+
+fn empty_leases_view(path: String, available: bool, error: String) -> TaskLeasesView {
+    TaskLeasesView {
+        available,
+        store_path: path,
+        leases: Vec::new(),
+        error,
+    }
+}
+
 /// What GitPulse can see of a repository's DevCouncil state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskView {
@@ -227,6 +255,27 @@ fn open(repo_path: &str) -> Result<Option<dc_store::Store>, String> {
         .map_err(|e| format!("{e}"))
 }
 
+/// Active leases for a repository, without querying evidence, gaps, or runs.
+///
+/// Desktop views and storage hygiene scans only inspect `available`, `error`,
+/// and `leases`, so this avoids scanning and serializing full record tables.
+pub fn leases_view(repo_path: &str) -> TaskLeasesView {
+    let path = store_path(repo_path).display().to_string();
+    match open(repo_path) {
+        Ok(None) => empty_leases_view(path, false, String::new()),
+        Ok(Some(store)) => match read_leases(&store) {
+            Ok(leases) => TaskLeasesView {
+                available: true,
+                store_path: path,
+                leases,
+                error: String::new(),
+            },
+            Err(e) => empty_leases_view(path, false, e),
+        },
+        Err(e) => empty_leases_view(path, false, e),
+    }
+}
+
 /// Active leases for a repository, with the store's availability.
 pub fn view(repo_path: &str) -> TaskView {
     view_filtered(repo_path, None)
@@ -245,34 +294,40 @@ pub fn view_filtered(repo_path: &str, task_id: Option<&str>) -> TaskView {
     }
 }
 
+fn read_leases(store: &dc_store::Store) -> Result<Vec<TaskLease>, String> {
+    // `observe_leases` judges expiry in memory and never writes, which a
+    // read-only handle requires. A lapsed lease is left as it is and not
+    // listed (it is no longer held); one whose expiry cannot be read is listed
+    // with that text, for its row alone.
+    store
+        .observe_leases()
+        .map_err(|e| format!("{e}"))
+        .map(|rows| {
+            rows.into_iter()
+                .filter(|(_, state)| *state != dc_store::LeaseState::Expired)
+                .map(|(l, state)| TaskLease {
+                    task_id: l.task_id,
+                    owner: l.owner,
+                    agent: l.agent,
+                    branch: l.branch,
+                    status: l.status,
+                    created_at: l.created_at,
+                    expires_at: l.expires_at,
+                    expiry_error: match state {
+                        dc_store::LeaseState::BadExpiry(stored) => Some(stored),
+                        _ => None,
+                    },
+                })
+                .collect()
+        })
+}
+
 fn read_view(
     store: &dc_store::Store,
     path: String,
     task_id: Option<&str>,
 ) -> Result<TaskView, String> {
-    // `observe_leases` judges expiry in memory and never writes, which a
-    // read-only handle requires. A lapsed lease is left as it is and not
-    // listed (it is no longer held); one whose expiry cannot be read is listed
-    // with that text, for its row alone.
-    let leases = store
-        .observe_leases()
-        .map_err(|e| format!("{e}"))?
-        .into_iter()
-        .filter(|(_, state)| *state != dc_store::LeaseState::Expired)
-        .map(|(l, state)| TaskLease {
-            task_id: l.task_id,
-            owner: l.owner,
-            agent: l.agent,
-            branch: l.branch,
-            status: l.status,
-            created_at: l.created_at,
-            expires_at: l.expires_at,
-            expiry_error: match state {
-                dc_store::LeaseState::BadExpiry(stored) => Some(stored),
-                _ => None,
-            },
-        })
-        .collect();
+    let leases = read_leases(store)?;
 
     let (evidence_rows, evidence_truncated) = store
         .evidence_list(task_id)
@@ -1002,5 +1057,191 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         std::fs::set_permissions(&db, permissions).unwrap();
+    }
+
+    #[test]
+    fn leases_view_preserves_absent_unreadable_and_active_states() {
+        let absent = tempfile::tempdir().unwrap();
+        let absent_view = leases_view(absent.path().to_str().unwrap());
+        assert!(!absent_view.available);
+        assert!(absent_view.error.is_empty(), "absence is not a failure");
+        assert!(absent_view.leases.is_empty());
+        assert!(absent_view.store_path.ends_with("state.sqlite"));
+
+        let broken = tempfile::tempdir().unwrap();
+        let broken_db = store_path(broken.path().to_str().unwrap());
+        std::fs::create_dir_all(broken_db.parent().unwrap()).unwrap();
+        std::fs::write(&broken_db, b"not a database").unwrap();
+        let broken_view = leases_view(broken.path().to_str().unwrap());
+        assert!(!broken_view.available);
+        assert!(!broken_view.error.is_empty(), "a failure must say so");
+        assert!(broken_view.leases.is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_str().unwrap();
+        let db = store_path(repo);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        drop(dc_store::Store::open(&db).unwrap());
+        lease_row(&db, "live", Some("2999-01-01T00:00:00Z"));
+        lease_row(&db, "lapsed", Some("2001-01-01T00:00:00Z"));
+        lease_row(&db, "garbled", Some("sometime next week"));
+        lease_row(&db, "forever", None);
+
+        let v = leases_view(repo);
+        assert!(v.available, "{}", v.error);
+        assert!(v.error.is_empty(), "{}", v.error);
+        let listed: Vec<(&str, Option<&str>)> = v
+            .leases
+            .iter()
+            .map(|l| (l.task_id.as_str(), l.expiry_error.as_deref()))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("forever", None),
+                ("garbled", Some("sometime next week")),
+                ("live", None),
+            ],
+            "leases_view must apply the same active/lapsed/bad-expiry rules as view"
+        );
+        assert_eq!(lease_status(&db, "lapsed"), "active");
+    }
+
+    #[test]
+    fn leases_view_skips_evidence_gaps_and_verification_runs_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_str().unwrap();
+        let db = store_path(repo);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = dc_store::Store::open(&db).unwrap();
+        store
+            .connection()
+            .execute_batch(
+                "DROP TABLE evidence;
+                 DROP TABLE gaps;
+                 DROP TABLE verification_runs;",
+            )
+            .unwrap();
+        drop(store);
+        lease_row(&db, "live", Some("2999-01-01T00:00:00Z"));
+
+        // Full view must fail because it queries the dropped tables.
+        let full = view(repo);
+        assert!(!full.available);
+        assert!(
+            !full.error.is_empty(),
+            "full view should fail when evidence/gaps/runs tables are missing"
+        );
+
+        // Lease-only view must succeed without touching those tables.
+        let light = leases_view(repo);
+        assert!(light.available, "{}", light.error);
+        assert!(light.error.is_empty(), "{}", light.error);
+        assert_eq!(light.leases.len(), 1);
+        assert_eq!(light.leases[0].task_id, "live");
+    }
+
+    #[test]
+    #[ignore = "benchmark comparing tasks::leases_view against tasks::view on a populated store"]
+    fn bench_leases_view_vs_full_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_str().unwrap();
+        let db = store_path(repo);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = dc_store::Store::open(&db).unwrap();
+        let conn = store.connection();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        for i in 0..5 {
+            conn.execute(
+                "INSERT INTO task_leases (id, task_id, owner, lease_token, status, created_at, expires_at)
+                 VALUES (?1, ?1, 'agent', 'token', 'active', '2026-01-01T00:00:00Z', '2999-01-01T00:00:00Z')",
+                [format!("TASK-{i}")],
+            )
+            .unwrap();
+        }
+
+        let evidence_blob = format!(r#"{{"cmd":"cargo test","stdout":"{}"}}"#, "x".repeat(512));
+        for i in 0..3000 {
+            let tid = format!("TASK-{}", i % 5);
+            store
+                .evidence_append("command", Some(&tid), None, None, &evidence_blob)
+                .unwrap();
+        }
+
+        let gap_blob = format!(r#"[{{"detail":"{}"}}]"#, "y".repeat(512));
+        for i in 0..3000 {
+            conn.execute(
+                "INSERT INTO gaps (id, severity, gap_type, description, evidence_json, recommended_fix, blocking, task_id)
+                 VALUES (?1, 'high', 'coverage', 'missing test coverage', ?2, 'add regression test', 1, ?3)",
+                rusqlite::params![format!("g-{i}"), gap_blob, format!("TASK-{}", i % 5)],
+            )
+            .unwrap();
+        }
+
+        let cmd_blob = format!(
+            r#"[{{"command":"cargo test","output":"{}"}}]"#,
+            "z".repeat(512)
+        );
+        for i in 0..3000 {
+            conn.execute(
+                "INSERT INTO verification_runs (id, task_id, sandbox, status, started_at, commands_json)
+                 VALUES (?1, ?2, 'local', 'passed', '2026-01-01T00:00:00Z', ?3)",
+                rusqlite::params![format!("run-{i}"), format!("TASK-{}", i % 5), cmd_blob],
+            )
+            .unwrap();
+        }
+
+        conn.execute_batch("COMMIT;").unwrap();
+        drop(store);
+
+        // Warm OS page cache.
+        let full_warm = view(repo);
+        let light_warm = leases_view(repo);
+        assert_eq!(full_warm.leases.len(), 5);
+        assert_eq!(light_warm.leases.len(), 5);
+        assert_eq!(full_warm.evidence.len(), 3000);
+        assert_eq!(full_warm.gaps.len(), 3000);
+        assert_eq!(full_warm.runs.len(), 3000);
+
+        let full_bytes = serde_json::to_vec(&full_warm).unwrap().len();
+        let light_bytes = serde_json::to_vec(&light_warm).unwrap().len();
+
+        let iters = 10u32;
+        let t_full = std::time::Instant::now();
+        for _ in 0..iters {
+            let v = view(repo);
+            let serialized = serde_json::to_vec(&v).unwrap();
+            std::hint::black_box(serialized);
+        }
+        let full_elapsed = t_full.elapsed();
+
+        let t_light = std::time::Instant::now();
+        for _ in 0..iters {
+            let v = leases_view(repo);
+            let serialized = serde_json::to_vec(&v).unwrap();
+            std::hint::black_box(serialized);
+        }
+        let light_elapsed = t_light.elapsed();
+
+        println!("BENCHMARK (3000 evidence + 3000 gaps + 3000 runs, 5 leases, {iters} iters):");
+        println!(
+            "  tasks::view        : {:?} total ({:?}/call), {} bytes JSON",
+            full_elapsed,
+            full_elapsed / iters,
+            full_bytes
+        );
+        println!(
+            "  tasks::leases_view : {:?} total ({:?}/call), {} bytes JSON",
+            light_elapsed,
+            light_elapsed / iters,
+            light_bytes
+        );
+        println!(
+            "  speedup            : {:.1}x faster, {:.1}x smaller payload ({:.2}% byte reduction)",
+            full_elapsed.as_secs_f64() / light_elapsed.as_secs_f64(),
+            full_bytes as f64 / light_bytes as f64,
+            (1.0 - (light_bytes as f64 / full_bytes as f64)) * 100.0
+        );
     }
 }

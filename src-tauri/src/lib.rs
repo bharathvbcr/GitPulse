@@ -36,9 +36,11 @@ pub mod desktop;
 pub mod desktop;
 pub mod devmap;
 pub mod diff;
+#[cfg(feature = "gui")]
 pub mod docs;
 pub mod engine;
 pub mod env_compat;
+pub mod env_parity;
 pub mod firebase;
 mod fs_entry;
 pub mod github;
@@ -64,6 +66,7 @@ pub mod listeners;
 pub mod local_socket;
 pub mod logging;
 pub mod lru_map;
+#[cfg(feature = "gui")]
 pub mod markdown;
 #[cfg(feature = "gui")]
 pub mod mavi;
@@ -94,6 +97,7 @@ pub mod singleflight;
 pub mod stack;
 pub mod storage;
 pub mod supervisor;
+#[cfg(feature = "gui")]
 pub mod syntax;
 pub mod sysload;
 pub mod task_source;
@@ -526,6 +530,12 @@ pub fn run() {
                 }
                 }
             }
+            // Start the desktop approval broker before any hooks or session
+            // notifications run so `gitpulse-hook` can verify HumanConfirmed
+            // mailbox issuances fail-closed.
+            if let Err(error) = alerts::approval_broker::start_desktop_broker() {
+                log::warn!(target: "alerts", "approval broker did not start at launch: {error}");
+            }
             // Session notifications share the notification centre installed
             // above, so they start after it — but unconditionally, because a
             // centre that failed to install is a fault the status readout has
@@ -573,9 +583,13 @@ pub fn run() {
             workbench::agy_plugin::apply_from_settings();
             if !mods::is_safe_mode() {
                 if let Ok(root) = mods::mods_root_dir() {
-                    if let Ok(w) = mods::watcher::ModWatcher::start(app.handle().clone(), &root) {
-                        use tauri::Manager as _;
-                        let mods_state = app.state::<mods::ModsState>();
+                    use tauri::Manager as _;
+                    let mods_state = app.state::<mods::ModsState>();
+                    if let Ok(w) = mods::watcher::ModWatcher::start(
+                        app.handle().clone(),
+                        &root,
+                        std::sync::Arc::clone(&mods_state.registry),
+                    ) {
                         let mut guard = mods_state
                             .watcher
                             .lock()
@@ -775,6 +789,10 @@ pub fn run() {
             cmd_get_file_coverage,
             cmd_scan_deps_health,
             cmd_scan_secrets,
+            cmd_scan_env_parity,
+            cmd_reveal_env_value,
+            cmd_update_env_entry,
+            cmd_sync_missing_env_keys,
             cmd_storage_scan,
             cmd_storage_stale_worktrees,
             cmd_commit_graph_write_plan,
@@ -1152,6 +1170,7 @@ pub fn run() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
+                alerts::approval_broker::shutdown_desktop_broker();
                 teardown::run(&app.state::<terminal::TerminalSessions>());
                 // No Mavi agent outlives the app that shows it.
                 mavi::stop_all(&app.state::<mavi::MaviState>());

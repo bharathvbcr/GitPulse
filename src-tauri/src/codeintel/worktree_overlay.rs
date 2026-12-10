@@ -26,14 +26,15 @@ use crate::engine::git_cli::{git_captured, validate_repo};
 use crate::engine::process::BoundedRun;
 use crate::ipc_error::CommandError;
 use devmap_query::WorktreeOverlay;
-use devmap_store::{IncrementalDigestEngine, Store};
+use devmap_store::{IncrementalDigestEngine, Store, StoredSymbol};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Marker written above `.git/info/exclude` entries when seeding a DevMap state directory.
 const DEVMAP_EXCLUDE_MARKER: &str =
@@ -47,6 +48,14 @@ pub const MAX_OVERLAY_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Maximum number of dirty/untracked paths inspected in one delta scan pass.
 pub const MAX_OVERLAY_DIRTY_FILES: usize = 10_000;
+
+/// Busy timeout for read-only batched SQLite symbol queries, matching `devmap_store::Store::BUSY_TIMEOUT`.
+const BATCH_SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum path parameters bound per chunked symbol query (`1 generation_id + 511 paths = 512`
+/// SQLite bind parameters, keeping queries well below `SQLITE_MAX_VARIABLE_NUMBER` even at
+/// [`MAX_OVERLAY_DIRTY_FILES`]).
+const BATCH_SYMBOL_CHUNK_SIZE: usize = 511;
 
 /// Verified metadata for a worktree opened over a canonical `StackedStore` lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,11 +228,14 @@ fn strip_comments_preserving_identifiers(source: &str) -> String {
     out
 }
 
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 fn contains_identifier_token(code_without_comments: &str, ident: &str) -> bool {
     if ident.is_empty() {
         return false;
     }
-    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_';
     let mut offset = 0;
     while let Some(pos) = code_without_comments[offset..].find(ident) {
         let start = offset + pos;
@@ -242,6 +254,54 @@ fn contains_identifier_token(code_without_comments: &str, ident: &str) -> bool {
         offset = start + ident.chars().next().map_or(1, char::len_utf8);
     }
     false
+}
+
+fn partition_cone_identifiers<'a, I>(identifiers: I) -> (HashSet<&'a str>, Vec<&'a str>)
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut pure_identifiers = HashSet::new();
+    let mut fallback_identifiers = Vec::new();
+    for ident in identifiers {
+        if ident.is_empty() {
+            continue;
+        }
+        if ident.chars().all(is_ident_char) {
+            pure_identifiers.insert(ident);
+        } else {
+            fallback_identifiers.push(ident);
+        }
+    }
+    (pure_identifiers, fallback_identifiers)
+}
+
+fn contains_any_identifier_token(
+    code_without_comments: &str,
+    pure_identifiers: &HashSet<&str>,
+    fallback_identifiers: &[&str],
+) -> bool {
+    if !pure_identifiers.is_empty() {
+        let mut run_start: Option<usize> = None;
+        for (idx, ch) in code_without_comments.char_indices() {
+            if is_ident_char(ch) {
+                if run_start.is_none() {
+                    run_start = Some(idx);
+                }
+            } else if let Some(start) = run_start.take() {
+                if pure_identifiers.contains(&code_without_comments[start..idx]) {
+                    return true;
+                }
+            }
+        }
+        if let Some(start) = run_start {
+            if pure_identifiers.contains(&code_without_comments[start..]) {
+                return true;
+            }
+        }
+    }
+    fallback_identifiers
+        .iter()
+        .any(|ident| contains_identifier_token(code_without_comments, ident))
 }
 
 fn materialize_csr_from_store(store: &Store, target_csr: &Path) -> bool {
@@ -776,8 +836,31 @@ pub fn provision_worktree_devmap_zero_copy(
         ))
     })?;
 
-    let stack_lease = devmap_query::stacked::provision_stacked_worktree(&anchor, &worktree)
-        .map_err(|e| CommandError::from(format!("failed to acquire DevMap stack lease: {e}")))?;
+    let gc_policy = devmap_query::stacked::GcBasesPolicy::default();
+    let (stack_lease, gc_report) = devmap_query::stacked::provision_stacked_worktree_with_gc(
+        &anchor,
+        &worktree,
+        Some(&gc_policy),
+    )
+    .map_err(|e| CommandError::from(format!("failed to acquire DevMap stack lease: {e}")))?;
+    if let Some(report) = gc_report {
+        if !report.removed_generations.is_empty()
+            || report.removed_orphaned_donors > 0
+            || report.removed_stale_stages > 0
+            || report.reclaimed_bytes > 0
+        {
+            log::info!(
+                target: "codeintel",
+                "reclaimed {} bytes from DevMap base snapshots for {} (removed_generations={:?}, orphaned_donors={}, stale_stages={}, retained_bytes={})",
+                report.reclaimed_bytes,
+                anchor.display(),
+                report.removed_generations,
+                report.removed_orphaned_donors,
+                report.removed_stale_stages,
+                report.retained_bytes,
+            );
+        }
+    }
     let base_csr_candidate =
         devmap_extract::paths::csr_path_for_store(stack_lease.base_sqlite_path());
 
@@ -963,6 +1046,21 @@ pub(super) fn collect_worktree_deltas(
     Ok((sorted, truncated))
 }
 
+#[cfg(test)]
+thread_local! {
+    static CSR_DIGEST_LOOKUP_BUILD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_csr_digest_lookup_build_count() {
+    CSR_DIGEST_LOOKUP_BUILD_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn csr_digest_lookup_build_count() -> usize {
+    CSR_DIGEST_LOOKUP_BUILD_COUNT.with(std::cell::Cell::get)
+}
+
 struct CsrDigestLookup {
     by_name_hash: HashMap<u64, Vec<u32>>,
     by_file_hash: HashMap<u64, Vec<u32>>,
@@ -970,6 +1068,9 @@ struct CsrDigestLookup {
 
 impl CsrDigestLookup {
     fn from_reader(reader: &devmap_store::CsrGraphReader) -> Self {
+        #[cfg(test)]
+        CSR_DIGEST_LOOKUP_BUILD_COUNT.with(|c| c.set(c.get() + 1));
+
         let mut by_name_hash: HashMap<u64, Vec<u32>> = HashMap::new();
         let mut by_file_hash: HashMap<u64, Vec<u32>> = HashMap::new();
         for idx in 0..reader.node_count() {
@@ -1008,6 +1109,241 @@ impl CsrDigestLookup {
             }
         }
         ids
+    }
+}
+
+fn canonicalize_store_path(path: &Path) -> PathBuf {
+    crate::engine::process::canonicalize_plain(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn resolve_anchor_csr_identity(anchor_repo: &Path) -> (PathBuf, Option<PathBuf>) {
+    let prefer_stacked =
+        is_sparse_worktree(anchor_repo) && has_stack_lease_or_legacy_ref(anchor_repo);
+    let local_db = devmap_query::paths::store_path(anchor_repo);
+    if !prefer_stacked && local_db.is_file() {
+        return (
+            canonicalize_store_path(&local_db),
+            Some(Store::csr_sidecar_path(&local_db)),
+        );
+    }
+    if let Ok(Some((_, meta, _))) = open_verified_stacked_store(anchor_repo) {
+        let donor_db = devmap_query::paths::store_path(&meta.anchor_repo_root);
+        let store_id = if donor_db.is_file() {
+            canonicalize_store_path(&donor_db)
+        } else {
+            canonicalize_store_path(Path::new(&meta.base_db_path))
+        };
+        return (store_id, meta.base_csr_path);
+    }
+    if local_db.is_file() {
+        return (
+            canonicalize_store_path(&local_db),
+            Some(Store::csr_sidecar_path(&local_db)),
+        );
+    }
+    (canonicalize_store_path(anchor_repo), None)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CsrCacheKey {
+    canonical_store_path: PathBuf,
+    generation: u64,
+    content_sha256: Option<String>,
+}
+
+struct CachedCsrEntry {
+    reader: devmap_store::CsrGraphReader,
+    csr_path: Option<PathBuf>,
+    csr_sha256: Option<String>,
+    lookup: Option<CsrDigestLookup>,
+}
+
+impl CachedCsrEntry {
+    fn reader_and_lookup(&mut self) -> (&devmap_store::CsrGraphReader, &CsrDigestLookup) {
+        let reader = &self.reader;
+        let lookup = self
+            .lookup
+            .get_or_insert_with(|| CsrDigestLookup::from_reader(reader));
+        (reader, lookup)
+    }
+
+    fn matches_sha256(&mut self, expected_sha256: &str) -> bool {
+        if self.csr_sha256.is_none() {
+            if let Some(ref path) = self.csr_path {
+                self.csr_sha256 = devmap_query::stacked::sha256_file_hex(path).ok();
+            }
+        }
+        self.csr_sha256.as_deref() == Some(expected_sha256)
+    }
+}
+
+/// Request-scoped cache of opened [`devmap_store::CsrGraphReader`] handles and
+/// lazily constructed [`CsrDigestLookup`] hash maps shared across one radar scan.
+///
+/// Entries are keyed by canonical store identity and CSR generation so multiple
+/// worktrees sharing the same CSR generation build `CsrDigestLookup` at most once,
+/// clean worktrees build it zero times, and distinct stores or generations stay
+/// isolated. Dropped at the end of the radar scan so no lookup tables persist in
+/// global process memory.
+#[derive(Default)]
+pub(crate) struct RadarCsrContext {
+    entries: HashMap<CsrCacheKey, CachedCsrEntry>,
+    anchor_key: Option<CsrCacheKey>,
+}
+
+impl RadarCsrContext {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Seeds the context with the anchor's already-opened [`devmap_store::CsrGraphReader`]
+    /// and generation without constructing [`CsrDigestLookup`] eagerly.
+    pub(crate) fn seed_anchor(
+        &mut self,
+        anchor_repo: &Path,
+        reader: devmap_store::CsrGraphReader,
+        generation: u64,
+    ) {
+        let (canonical_store_path, csr_path) = resolve_anchor_csr_identity(anchor_repo);
+        let key = CsrCacheKey {
+            canonical_store_path,
+            generation,
+            content_sha256: None,
+        };
+        self.entries.insert(
+            key.clone(),
+            CachedCsrEntry {
+                reader,
+                csr_path,
+                csr_sha256: None,
+                lookup: None,
+            },
+        );
+        self.anchor_key = Some(key);
+    }
+
+    /// Returns the seeded anchor [`devmap_store::CsrGraphReader`], if present.
+    pub(crate) fn anchor_reader(&self) -> Option<&devmap_store::CsrGraphReader> {
+        self.anchor_key
+            .as_ref()
+            .and_then(|key| self.entries.get(key))
+            .map(|entry| &entry.reader)
+    }
+
+    fn get_or_open_for_store(
+        &mut self,
+        store: &Store,
+    ) -> Option<(&devmap_store::CsrGraphReader, &CsrDigestLookup)> {
+        let db_path = store.path()?;
+        let canonical_store_path = canonicalize_store_path(db_path);
+        let generation = u64::from(store.latest_generation_id().ok().flatten()?);
+        let key = CsrCacheKey {
+            canonical_store_path,
+            generation,
+            content_sha256: None,
+        };
+        if !self.entries.contains_key(&key) {
+            let reader = store.open_latest_csr_sidecar().ok().flatten()?;
+            let actual_key = CsrCacheKey {
+                canonical_store_path: key.canonical_store_path.clone(),
+                generation: reader.generation(),
+                content_sha256: None,
+            };
+            self.entries
+                .entry(actual_key.clone())
+                .or_insert_with(|| CachedCsrEntry {
+                    reader,
+                    csr_path: Some(Store::csr_sidecar_path(db_path)),
+                    csr_sha256: None,
+                    lookup: None,
+                });
+            return self
+                .entries
+                .get_mut(&actual_key)
+                .map(CachedCsrEntry::reader_and_lookup);
+        }
+        self.entries
+            .get_mut(&key)
+            .map(CachedCsrEntry::reader_and_lookup)
+    }
+
+    fn get_or_open_for_stacked(
+        &mut self,
+        base_store: &Store,
+        meta: &StackedBaseMeta,
+        stacked: &devmap_query::StackedStore,
+    ) -> Option<(&devmap_store::CsrGraphReader, &CsrDigestLookup)> {
+        // Always verify stacked `base.sqlite.csr` against the lease SHA-256 before
+        // reusing or mapping it; a tampered sidecar must fail closed and never fall
+        // back to an unverified `Store::open_latest_csr_sidecar` mmap.
+        if let (Some(record), Some(csr_path)) =
+            (stacked.lease().csr.as_ref(), meta.base_csr_path.as_ref())
+        {
+            let actual = devmap_query::stacked::sha256_file_hex(csr_path).ok()?;
+            if actual != record.sha256 {
+                return None;
+            }
+
+            let donor_db = devmap_query::paths::store_path(&meta.anchor_repo_root);
+            let canonical_store_path = if donor_db.is_file() {
+                canonicalize_store_path(&donor_db)
+            } else {
+                canonicalize_store_path(Path::new(&meta.base_db_path))
+            };
+            let generation = u64::from(meta.generation_id);
+            let primary_key = CsrCacheKey {
+                canonical_store_path: canonical_store_path.clone(),
+                generation,
+                content_sha256: None,
+            };
+
+            let reuse_primary = self
+                .entries
+                .get_mut(&primary_key)
+                .is_some_and(|entry| entry.matches_sha256(&record.sha256));
+            if reuse_primary {
+                return self
+                    .entries
+                    .get_mut(&primary_key)
+                    .map(CachedCsrEntry::reader_and_lookup);
+            }
+
+            let cache_key = if self.entries.contains_key(&primary_key) {
+                CsrCacheKey {
+                    canonical_store_path,
+                    generation,
+                    content_sha256: Some(record.sha256.clone()),
+                }
+            } else {
+                primary_key
+            };
+
+            if !self.entries.contains_key(&cache_key) {
+                let reader = devmap_store::CsrGraphReader::open_mmap(csr_path).ok()?;
+                let actual_key = CsrCacheKey {
+                    generation: reader.generation(),
+                    ..cache_key
+                };
+                self.entries
+                    .entry(actual_key.clone())
+                    .or_insert_with(|| CachedCsrEntry {
+                        reader,
+                        csr_path: Some(csr_path.clone()),
+                        csr_sha256: Some(record.sha256.clone()),
+                        lookup: None,
+                    });
+                return self
+                    .entries
+                    .get_mut(&actual_key)
+                    .map(CachedCsrEntry::reader_and_lookup);
+            }
+            return self
+                .entries
+                .get_mut(&cache_key)
+                .map(CachedCsrEntry::reader_and_lookup);
+        }
+
+        self.get_or_open_for_store(base_store)
     }
 }
 
@@ -1191,18 +1527,231 @@ fn file_scoped_symbol_id(rel_path: &str, sym: &str) -> String {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_BATCH_SQL_STATEMENT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_BATCH_FALLBACK_CALL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_batch_symbol_counters() {
+    TEST_BATCH_SQL_STATEMENT_COUNT.with(|c| c.set(0));
+    TEST_BATCH_FALLBACK_CALL_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn batch_symbol_counters() -> (usize, usize) {
+    let sql = TEST_BATCH_SQL_STATEMENT_COUNT.with(std::cell::Cell::get);
+    let fallback = TEST_BATCH_FALLBACK_CALL_COUNT.with(std::cell::Cell::get);
+    (sql, fallback)
+}
+
+#[cfg(test)]
+fn record_batch_sql_statement() {
+    TEST_BATCH_SQL_STATEMENT_COUNT.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn record_batch_fallback_call() {
+    TEST_BATCH_FALLBACK_CALL_COUNT.with(|c| c.set(c.get() + 1));
+}
+
+/// Validates a stored symbol byte span identically to `devmap-store`'s `checked_span`.
+fn checked_stored_span(
+    path: &str,
+    name: &str,
+    start: i64,
+    end: i64,
+) -> Result<(usize, usize), rusqlite::Error> {
+    let corrupt = || {
+        rusqlite::Error::FromSqlConversionFailure(
+            4,
+            rusqlite::types::Type::Integer,
+            format!(
+                "stored span for symbol {name:?} in {path} is not a byte range: \
+                 span_start={start}, span_end={end}"
+            )
+            .into(),
+        )
+    };
+    if end < start {
+        return Err(corrupt());
+    }
+    let start = usize::try_from(start).map_err(|_| corrupt())?;
+    let end = usize::try_from(end).map_err(|_| corrupt())?;
+    Ok((start, end))
+}
+
+/// Loads latest-generation [`StoredSymbol`] rows for a batch of repository-relative `paths`.
+///
+/// For file-backed stores (`store.path().is_some()`), opens a strictly read-only SQLite
+/// connection (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`) with a 5-second busy timeout,
+/// pins one `DEFERRED` read snapshot, resolves the latest generation ID once, and queries
+/// deduplicated paths in chunks of at most [`BATCH_SYMBOL_CHUNK_SIZE`] (<= 512 bind parameters
+/// total per statement). This replaces `3 * D` per-file queries with `1 + ceil(D / 511)`
+/// without creating files or mutating WAL state (`Owner Stop #1`).
+///
+/// For in-memory stores (`store.path().is_none()`), falls back to `store.latest_symbols_for_file`
+/// per deduplicated path so in-memory unit tests continue to work identically.
+///
+/// Schema coupling: the five-table join below mirrors `devmap-store`'s
+/// `Store::latest_symbols_for_file` (`src-tauri/vendored/devmap-store/src/db/generation.rs:L972-L999`)
+/// and is pinned by `batch_latest_symbols_matches_store_latest_symbols_for_file_parity`.
+fn batch_latest_symbols_for_files(
+    store: &Store,
+    paths: &[String],
+) -> Result<HashMap<String, Vec<StoredSymbol>>, rusqlite::Error> {
+    if paths.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut seen = HashSet::with_capacity(paths.len());
+    let mut unique_paths: Vec<&str> = Vec::with_capacity(paths.len());
+    for p in paths {
+        if seen.insert(p.as_str()) {
+            unique_paths.push(p.as_str());
+        }
+    }
+
+    let Some(db_path) = store.path() else {
+        let mut out = HashMap::new();
+        for path in unique_paths {
+            #[cfg(test)]
+            record_batch_fallback_call();
+            if let Some(page) = store.latest_symbols_for_file(path)? {
+                if !page.rows.is_empty() {
+                    out.insert(path.to_string(), page.rows);
+                }
+            }
+        }
+        return Ok(out);
+    };
+
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let mut conn = rusqlite::Connection::open_with_flags(db_path, flags)?;
+    conn.busy_timeout(BATCH_SQLITE_BUSY_TIMEOUT)?;
+
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    #[cfg(test)]
+    record_batch_sql_statement();
+    let generation: Option<u32> = tx
+        .query_row(
+            "SELECT id FROM generations ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(generation) = generation else {
+        return Ok(HashMap::new());
+    };
+
+    let mut out: HashMap<String, Vec<StoredSymbol>> = HashMap::new();
+    let gen_val = i64::from(generation);
+
+    for chunk in unique_paths.chunks(BATCH_SYMBOL_CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT n.name, n.qualified_name, n.kind, p.path,
+                    n.span_start, n.span_end, n.is_exported, f.content_hash
+             FROM generations g
+             JOIN file_rows r
+               ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+             JOIN payload_nodes n ON n.payload_id = r.payload_id
+             JOIN file_payloads f ON f.payload_id = r.payload_id
+             JOIN paths p ON p.id = r.file_id
+             WHERE g.id = ? AND p.path IN ({placeholders})
+             ORDER BY p.path, n.span_start, n.ord_in_file"
+        );
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + chunk.len());
+        params.push(&gen_val);
+        for path in chunk {
+            params.push(path);
+        }
+
+        #[cfg(test)]
+        record_batch_sql_statement();
+        let mut stmt = tx.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params), |row| {
+            let name: String = row.get(0)?;
+            let path: String = row.get(3)?;
+            let (span_start, span_end) =
+                checked_stored_span(&path, &name, row.get(4)?, row.get(5)?)?;
+            Ok(StoredSymbol {
+                name,
+                qualified_name: row.get(1)?,
+                kind: row.get(2)?,
+                path,
+                span_start,
+                span_end,
+                is_exported: row.get::<_, i64>(6)? != 0,
+                content_hash: row.get::<_, i64>(7)? as u64,
+            })
+        })?;
+        for row in rows {
+            let sym = row?;
+            out.entry(sym.path.clone()).or_default().push(sym);
+        }
+    }
+
+    Ok(out)
+}
+
 /// Replaces `StackedStore::overlay().dirty_nodes` (which carries ordinal delta file
 /// indices) with true CSR node IDs from `csr_reader`, and ensures file-scoped
-/// symbol tombstones are populated from `base_store.latest_symbols_for_file`.
+/// symbol tombstones are populated from `base_store` via [`batch_latest_symbols_for_files`].
+///
+/// When `shared_lookup` is provided by a request-scoped [`RadarCsrContext`], it is
+/// reused directly (subject to generation match) instead of rebuilding
+/// [`CsrDigestLookup::from_reader`].
 fn enrich_stacked_overlay_with_csr(
     overlay: &mut WorktreeOverlay,
     base_store: &Store,
     csr_reader: Option<&devmap_store::CsrGraphReader>,
+    shared_lookup: Option<&CsrDigestLookup>,
+) {
+    let mut all_paths: Vec<String> =
+        Vec::with_capacity(overlay.tombstoned_files.len() + overlay.modified_files.len());
+    all_paths.extend(
+        overlay
+            .tombstoned_files
+            .iter()
+            .filter_map(|p| p.to_str().map(str::to_owned)),
+    );
+    all_paths.extend(
+        overlay
+            .modified_files
+            .keys()
+            .filter_map(|p| p.to_str().map(str::to_owned)),
+    );
+    let symbols_by_path =
+        batch_latest_symbols_for_files(base_store, &all_paths).unwrap_or_default();
+    enrich_stacked_overlay_with_csr_symbols(overlay, &symbols_by_path, csr_reader, shared_lookup);
+}
+
+fn enrich_stacked_overlay_with_csr_symbols(
+    overlay: &mut WorktreeOverlay,
+    symbols_by_path: &HashMap<String, Vec<StoredSymbol>>,
+    csr_reader: Option<&devmap_store::CsrGraphReader>,
+    shared_lookup: Option<&CsrDigestLookup>,
 ) {
     overlay.dirty_nodes = devmap_query::RoaringBitmap::new();
-    let csr_lookup = csr_reader
-        .filter(|r| r.generation() == overlay.generation)
-        .map(CsrDigestLookup::from_reader);
+    let generation_matches = csr_reader.is_none_or(|r| r.generation() == overlay.generation);
+    let owned_lookup = if shared_lookup.is_some()
+        || !generation_matches
+        || (overlay.modified_files.is_empty() && overlay.tombstoned_files.is_empty())
+    {
+        None
+    } else {
+        csr_reader.map(CsrDigestLookup::from_reader)
+    };
+    let csr_lookup = if generation_matches {
+        shared_lookup.or(owned_lookup.as_ref())
+    } else {
+        None
+    };
 
     let modified_paths: Vec<String> = overlay
         .modified_files
@@ -1216,14 +1765,12 @@ fn enrich_stacked_overlay_with_csr(
         .collect();
 
     for rel_path in &tombstoned_paths {
-        let rows = base_store
-            .latest_symbols_for_file(rel_path)
-            .ok()
-            .flatten()
-            .map(|p| p.rows)
-            .unwrap_or_default();
+        let rows = symbols_by_path
+            .get(rel_path.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut qnames = Vec::with_capacity(rows.len() * 2);
-        for row in &rows {
+        for row in rows {
             if !row.kind.eq_ignore_ascii_case("file") {
                 overlay.mark_symbol_tombstone(file_scoped_symbol_id(rel_path, &row.name), None);
                 overlay.mark_symbol_tombstone(
@@ -1236,7 +1783,7 @@ fn enrich_stacked_overlay_with_csr(
                 qnames.push(row.qualified_name.clone());
             }
         }
-        if let Some(ref lookup) = csr_lookup {
+        if let Some(lookup) = csr_lookup {
             for nid in lookup.matching_nodes(rel_path, &qnames) {
                 overlay.dirty_nodes.insert(nid);
             }
@@ -1244,12 +1791,10 @@ fn enrich_stacked_overlay_with_csr(
     }
 
     for rel_path in &modified_paths {
-        let rows = base_store
-            .latest_symbols_for_file(rel_path)
-            .ok()
-            .flatten()
-            .map(|p| p.rows)
-            .unwrap_or_default();
+        let rows = symbols_by_path
+            .get(rel_path.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut qnames = Vec::with_capacity(rows.len() * 2);
         let missing_tombstones: Vec<String> = if let Some(ext) =
             overlay.added_extractions.get(rel_path.as_str())
@@ -1261,7 +1806,7 @@ fn enrich_stacked_overlay_with_csr(
                 .map(|s| s.name.as_str())
                 .collect();
             let mut missing = Vec::new();
-            for row in &rows {
+            for row in rows {
                 if !row.kind.eq_ignore_ascii_case("file") && !live_names.contains(row.name.as_str())
                 {
                     missing.push(file_scoped_symbol_id(rel_path, &row.name));
@@ -1275,13 +1820,13 @@ fn enrich_stacked_overlay_with_csr(
         for tomb in missing_tombstones {
             overlay.mark_symbol_tombstone(tomb, None);
         }
-        for row in &rows {
+        for row in rows {
             qnames.push(row.name.clone());
             if row.qualified_name != row.name {
                 qnames.push(row.qualified_name.clone());
             }
         }
-        if let Some(ref lookup) = csr_lookup {
+        if let Some(lookup) = csr_lookup {
             for nid in lookup.matching_nodes(rel_path, &qnames) {
                 overlay.dirty_nodes.insert(nid);
             }
@@ -1580,23 +2125,29 @@ pub(super) fn verify_zero_copy_affected_tests_disjoint_from_deltas(
     if cone_identifiers.is_empty() {
         return false;
     }
+    let (pure_identifiers, fallback_identifiers) =
+        partition_cone_identifiers(cone_identifiers.iter().map(String::as_str));
+
+    if modified_paths
+        .iter()
+        .any(|rel_path| cone_paths.contains(rel_path.as_str()))
+    {
+        return false;
+    }
+
+    let Ok(symbols_by_path) = batch_latest_symbols_for_files(anchor_store, &modified_paths) else {
+        return false;
+    };
 
     for rel_path in &modified_paths {
-        if cone_paths.contains(rel_path.as_str()) {
-            return false;
-        }
-        match anchor_store.latest_symbols_for_file(rel_path) {
-            Ok(Some(page)) => {
-                if page.rows.iter().any(|row| {
-                    cone_symbols.contains(row.name.as_str())
-                        || cone_symbols.contains(row.qualified_name.as_str())
-                        || cone_identifiers.contains(row.name.as_str())
-                }) {
-                    return false;
-                }
+        if let Some(rows) = symbols_by_path.get(rel_path.as_str()) {
+            if rows.iter().any(|row| {
+                cone_symbols.contains(row.name.as_str())
+                    || cone_symbols.contains(row.qualified_name.as_str())
+                    || cone_identifiers.contains(row.name.as_str())
+            }) {
+                return false;
             }
-            Ok(None) => {}
-            Err(_) => return false,
         }
         let lang = devmap_extract::detect_language(Path::new(rel_path));
         if devmap_extract::fallback::applies_to(lang) {
@@ -1614,10 +2165,7 @@ pub(super) fn verify_zero_copy_affected_tests_disjoint_from_deltas(
             {
                 return false;
             }
-            if cone_identifiers
-                .iter()
-                .any(|ident| contains_identifier_token(&cleaned, ident))
-            {
+            if contains_any_identifier_token(&cleaned, &pure_identifiers, &fallback_identifiers) {
                 return false;
             }
         }
@@ -1798,7 +2346,12 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
             .ok_or_else(|| CommandError::from("stacked store missing after sync"))?;
         let mut ov = reopened_stacked.overlay().clone();
         let csr_opt = open_worktree_or_anchor_csr(&repo);
-        enrich_stacked_overlay_with_csr(&mut ov, &reopened_base, csr_opt.as_ref().map(|(r, _)| r));
+        enrich_stacked_overlay_with_csr(
+            &mut ov,
+            &reopened_base,
+            csr_opt.as_ref().map(|(r, _)| r),
+            None,
+        );
 
         return Ok(WorktreeOverlayReport {
             overlay_path: delta_path.to_string_lossy().into_owned(),
@@ -1841,14 +2394,22 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
     let mut dirty_nodes = devmap_query::RoaringBitmap::new();
     let mut skipped_large_files = 0usize;
 
+    let symbols_by_path = if deltas.is_empty() {
+        HashMap::new()
+    } else if let Some(store) = local_store.as_ref() {
+        let delta_paths: Vec<String> = deltas.iter().map(|(p, _)| p.clone()).collect();
+        batch_latest_symbols_for_files(store, &delta_paths).unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
     for (rel_path, kind) in deltas {
-        let indexed_rows = local_store
-            .as_ref()
-            .and_then(|s| s.latest_symbols_for_file(&rel_path).ok().flatten())
-            .map(|p| p.rows)
-            .unwrap_or_default();
+        let indexed_rows = symbols_by_path
+            .get(rel_path.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut qnames = Vec::with_capacity(indexed_rows.len() * 2);
-        for r in &indexed_rows {
+        for r in indexed_rows {
             qnames.push(r.name.clone());
             if r.qualified_name != r.name {
                 qnames.push(r.qualified_name.clone());
@@ -1862,7 +2423,7 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
         match kind {
             DeltaKind::Deleted => {
                 tombstoned_files += 1;
-                for row in &indexed_rows {
+                for row in indexed_rows {
                     if !row.kind.eq_ignore_ascii_case("file") {
                         tombstoned_symbols.insert(file_scoped_symbol_id(&rel_path, &row.name));
                         tombstoned_symbols
@@ -1876,7 +2437,7 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
                     Some(_) => modified_files += 1,
                     None if !full_path.exists() => {
                         tombstoned_files += 1;
-                        for row in &indexed_rows {
+                        for row in indexed_rows {
                             if !row.kind.eq_ignore_ascii_case("file") {
                                 tombstoned_symbols
                                     .insert(file_scoped_symbol_id(&rel_path, &row.name));
@@ -1923,7 +2484,7 @@ pub fn load_worktree_overlay(repo_path: &str) -> Result<Option<WorktreeOverlay>,
     }
     let mut ov = stacked.overlay().clone();
     let csr_opt = open_worktree_or_anchor_csr(&repo);
-    enrich_stacked_overlay_with_csr(&mut ov, &base_store, csr_opt.as_ref().map(|(r, _)| r));
+    enrich_stacked_overlay_with_csr(&mut ov, &base_store, csr_opt.as_ref().map(|(r, _)| r), None);
     Ok(Some(ov))
 }
 
@@ -1939,9 +2500,22 @@ pub(crate) struct DirtyNodeScan {
 /// Computes live [`RoaringBitmap`] CSR `dirty_nodes` for `repo_path` purely in memory
 /// without modifying `.git/info/exclude`, creating `.devmap`/`.devcouncil` directories,
 /// or touching `delta.sqlite` (`Owner Stop #1`, `readOnlyHint: true`).
+#[allow(dead_code)]
 pub(crate) fn compute_worktree_dirty_nodes_readonly(
     repo_path: &str,
     fallback_anchor: Option<&Path>,
+) -> Result<DirtyNodeScan, CommandError> {
+    let mut csr_ctx = RadarCsrContext::new();
+    compute_worktree_dirty_nodes_readonly_with_context(repo_path, fallback_anchor, &mut csr_ctx)
+}
+
+/// Computes live [`RoaringBitmap`] CSR `dirty_nodes` for `repo_path` using a
+/// request-scoped [`RadarCsrContext`] so multiple worktrees sharing a CSR store
+/// and generation reuse one lazily constructed [`CsrDigestLookup`].
+pub(crate) fn compute_worktree_dirty_nodes_readonly_with_context(
+    repo_path: &str,
+    fallback_anchor: Option<&Path>,
+    csr_ctx: &mut RadarCsrContext,
 ) -> Result<DirtyNodeScan, CommandError> {
     let repo = crate::engine::validate_repo_git_safe(repo_path)?;
     refuse_legacy_base_store_ref(&repo)?;
@@ -1977,24 +2551,10 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
     let Some(store) = active_store else {
         return Ok(DirtyNodeScan::default());
     };
-    let Some(csr_reader) = store.open_latest_csr_sidecar().ok().flatten() else {
-        return Ok(DirtyNodeScan::default());
-    };
 
-    let mut dirty = devmap_query::RoaringBitmap::new();
-    if let Some((ref base_store, _, ref stacked)) = stacked_open {
-        if stacked.delta_present() {
-            let mut ov = stacked.overlay().clone();
-            enrich_stacked_overlay_with_csr(&mut ov, base_store, Some(&csr_reader));
-            if ov.generation == csr_reader.generation() {
-                for nid in ov.dirty_nodes.to_vec() {
-                    dirty.insert(nid);
-                }
-            }
-        }
-    }
-
-    let csr_lookup = CsrDigestLookup::from_reader(&csr_reader);
+    let has_stacked_delta = stacked_open
+        .as_ref()
+        .is_some_and(|(_, _, stacked)| stacked.delta_present());
     let base_head_sha = store
         .latest_generation_head_sha()
         .ok()
@@ -2004,20 +2564,78 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
                 .as_ref()
                 .and_then(|(_, m, _)| m.base_head_sha.clone())
         });
-
     let (deltas, truncated) = collect_worktree_deltas(&repo, base_head_sha.as_deref())?;
+    if !has_stacked_delta && deltas.is_empty() {
+        return Ok(DirtyNodeScan {
+            dirty_nodes: devmap_query::RoaringBitmap::new(),
+            truncated,
+        });
+    }
+
+    let resolved_csr = if let Some((ref base_store, ref meta, ref stacked)) = stacked_open {
+        csr_ctx.get_or_open_for_stacked(base_store, meta, stacked)
+    } else {
+        csr_ctx.get_or_open_for_store(store)
+    };
+    let Some((csr_reader, csr_lookup)) = resolved_csr else {
+        return Ok(DirtyNodeScan::default());
+    };
+
+    let mut stacked_overlay = stacked_open.as_ref().and_then(|(_, _, stacked)| {
+        if stacked.delta_present() {
+            Some(stacked.overlay().clone())
+        } else {
+            None
+        }
+    });
+
+    let mut all_paths: Vec<String> = Vec::with_capacity(
+        deltas.len()
+            + stacked_overlay
+                .as_ref()
+                .map_or(0, |ov| ov.tombstoned_files.len() + ov.modified_files.len()),
+    );
+    if let Some(ref ov) = stacked_overlay {
+        all_paths.extend(
+            ov.tombstoned_files
+                .iter()
+                .filter_map(|p| p.to_str().map(str::to_owned)),
+        );
+        all_paths.extend(
+            ov.modified_files
+                .keys()
+                .filter_map(|p| p.to_str().map(str::to_owned)),
+        );
+    }
+    all_paths.extend(deltas.iter().map(|(p, _)| p.clone()));
+
+    let symbols_by_path = batch_latest_symbols_for_files(store, &all_paths).unwrap_or_default();
+
+    let mut dirty = devmap_query::RoaringBitmap::new();
+    if let Some(ref mut ov) = stacked_overlay {
+        enrich_stacked_overlay_with_csr_symbols(
+            ov,
+            &symbols_by_path,
+            Some(csr_reader),
+            Some(csr_lookup),
+        );
+        if ov.generation == csr_reader.generation() {
+            for nid in ov.dirty_nodes.to_vec() {
+                dirty.insert(nid);
+            }
+        }
+    }
+
     for (rel_path, _kind) in deltas {
-        let indexed_symbols: Vec<String> = store
-            .latest_symbols_for_file(&rel_path)
-            .ok()
-            .flatten()
-            .map(|page| {
-                let mut names = Vec::with_capacity(page.rows.len() * 2);
-                for r in page.rows {
+        let indexed_symbols: Vec<String> = symbols_by_path
+            .get(rel_path.as_str())
+            .map(|rows| {
+                let mut names = Vec::with_capacity(rows.len() * 2);
+                for r in rows {
                     if r.qualified_name != r.name {
-                        names.push(r.qualified_name);
+                        names.push(r.qualified_name.clone());
                     }
-                    names.push(r.name);
+                    names.push(r.name.clone());
                 }
                 names
             })
@@ -2860,7 +3478,7 @@ mod tests {
         let st = crate::codeintel::status(wt_str);
         assert!(st.available, "zero-copy status failed: {st:?}");
         assert_eq!(st.is_fresh, Some(true), "{st:?}");
-        assert_eq!(st.source_freshness, Some(true), "{st:?}");
+        assert_eq!(st.source_freshness.fresh, Some(true), "{st:?}");
 
         let hits = crate::codeintel::search(wt_str, "probe_caller", None);
         assert!(hits.available, "zero-copy search failed: {hits:?}");
@@ -2946,7 +3564,7 @@ mod tests {
         .unwrap();
 
         let dirty_st = crate::codeintel::status(wt_str);
-        assert_eq!(dirty_st.source_freshness, Some(false), "{dirty_st:?}");
+        assert_eq!(dirty_st.source_freshness.fresh, Some(false), "{dirty_st:?}");
         assert_eq!(dirty_st.is_fresh, Some(false));
 
         let dirty_selected = crate::codeintel::affected_tests(
@@ -3618,7 +4236,7 @@ mod tests {
             Some(false),
             "BLOCK 3: synced stacked delta changes must NEVER force status.is_fresh = true: {st:?}"
         );
-        assert_eq!(st.source_freshness, Some(false), "{st:?}");
+        assert_eq!(st.source_freshness.fresh, Some(false), "{st:?}");
         assert!(
             st.freshness_reason
                 .as_deref()
@@ -3709,6 +4327,22 @@ mod tests {
             open_worktree_or_anchor_csr(&wt).is_none(),
             "tampered base.sqlite.csr must NOT fall back to unverified Store::open_latest_csr_sidecar"
         );
+        // Also verify `compute_worktree_dirty_nodes_readonly_with_context` fails closed
+        // even when `RadarCsrContext` is seeded with the untampered anchor CSR!
+        let mut seeded_ctx = RadarCsrContext::new();
+        if let Some((anchor_reader, anchor_gen)) = open_worktree_or_anchor_csr(anchor) {
+            seeded_ctx.seed_anchor(anchor, anchor_reader, anchor_gen);
+        }
+        if let Ok(tampered_scan) = compute_worktree_dirty_nodes_readonly_with_context(
+            wt_str,
+            Some(anchor),
+            &mut seeded_ctx,
+        ) {
+            assert!(
+                tampered_scan.dirty_nodes.is_empty(),
+                "tampered stacked base.sqlite.csr must fail closed and never reuse anchor CSR or fall back to unverified mmap"
+            );
+        }
         let csr_err = crate::codeintel::open_repo_csr_graph(wt_str)
             .err()
             .expect("open_repo_csr_graph must refuse tampered stacked base.sqlite.csr");
@@ -3716,5 +4350,677 @@ mod tests {
             csr_err.message().contains("CSR") || csr_err.message().contains("sha256"),
             "unexpected CSR verification error: {csr_err:?}"
         );
+    }
+
+    /// Seeds a real file-backed git repo + DevMap SQLite store + CSR sidecar with `file_count`
+    /// Rust files (each declaring two symbols: one exported, one private), plus an older
+    /// superseded generation row so generation filtering is exercised.
+    fn seed_multi_file_repo_with_store(
+        file_count: usize,
+    ) -> (tempfile::TempDir, PathBuf, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        let mut rel_paths = Vec::with_capacity(file_count);
+        for i in 0..file_count {
+            let rel = format!("src/mod_{i:04}.rs");
+            let body = format!("pub fn exported_{i}() {{}}\nfn helper_{i}() {{}}\n");
+            fs::write(root.join(&rel), body).unwrap();
+            rel_paths.push(rel);
+        }
+        git(root, &["add", "."]);
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "seed multi-file repo",
+            ],
+        );
+
+        let canon = crate::engine::process::canonicalize_plain(root).unwrap();
+        let mut head_cmd = Command::new("git");
+        crate::test_support::pin_git(&mut head_cmd);
+        let head_out = head_cmd
+            .current_dir(&canon)
+            .args(["rev-parse", "HEAD"])
+            .output_locked()
+            .unwrap();
+        let head_sha = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+        crate::test_support::trust_repo(&canon);
+        crate::devmap::ensure_state_dir_excluded(&canon);
+
+        let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+        let db = devmap_query::paths::store_path(&canon);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = Store::open(&db).unwrap();
+        store.bind_repo_root(&canon).unwrap();
+        drop(store);
+
+        let root_str = canon.to_string_lossy().into_owned();
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        let tx = conn.transaction().unwrap();
+        let engine_json = serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+            grammar: "rust".to_string(),
+            grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+        })
+        .unwrap();
+
+        // Generation 1 (superseded) + Generation 2 (latest) to verify valid_from/valid_to filtering.
+        tx.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (1, 0.0, ?1, ?2, ?3),
+                    (2, 1.0, ?1, ?2, ?3)",
+            (
+                &head_sha,
+                format!(
+                    r#"{{"total_files":{file_count},"total_symbols":{},"total_edges":{file_count},"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}}"#,
+                    file_count * 2
+                ),
+                &root_str,
+            ),
+        )
+        .unwrap();
+        crate::test_support::stamp_current_resolver_epoch(&tx);
+
+        // Insert one superseded row for gen 1 only (valid_to = 2) that must NOT appear in gen 2.
+        let stale_payload_id = (file_count as i64) + 10_000;
+        let stale_file_id = (file_count as i64) + 10_000;
+        tx.execute(
+            "INSERT INTO paths (id, path) VALUES (?1, 'src/mod_0000.rs.stale')",
+            [stale_file_id],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO file_payloads
+               (payload_id, file_id, content_hash, language,
+                parse_outcome_json, engine_json, extraction_json,
+                entry_wiring_json, grammar_version, analyzer_version)
+             VALUES (?1, ?2, 999, 'rust', '\"Clean\"', ?3, '{}', '[]', ?4, ?5)",
+            (
+                stale_payload_id,
+                stale_file_id,
+                &engine_json,
+                &grammar_ver,
+                &analyzer_ver,
+            ),
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+             VALUES (?1, ?2, 1, 2)",
+            (stale_file_id, stale_payload_id),
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO payload_nodes
+               (payload_id, ord_in_file, name, qualified_name, kind,
+                span_start, span_end, is_exported)
+             VALUES (?1, 0, 'stale_fn', 'src/mod_0000.rs.stale::stale_fn', 'Function', 0, 10, 1)",
+            [stale_payload_id],
+        )
+        .unwrap();
+
+        {
+            let mut ins_path = tx
+                .prepare("INSERT INTO paths (id, path) VALUES (?1, ?2)")
+                .unwrap();
+            let mut ins_payload = tx
+                .prepare(
+                    "INSERT INTO file_payloads
+                       (payload_id, file_id, content_hash, language,
+                        parse_outcome_json, engine_json, extraction_json,
+                        entry_wiring_json, grammar_version, analyzer_version)
+                     VALUES (?1, ?1, ?2, 'rust', '\"Clean\"', ?3, '{}', '[]', ?4, ?5)",
+                )
+                .unwrap();
+            let mut ins_file_row = tx
+                .prepare(
+                    "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+                     VALUES (?1, ?1, 2, NULL)",
+                )
+                .unwrap();
+            let mut ins_node = tx
+                .prepare(
+                    "INSERT INTO payload_nodes
+                       (payload_id, ord_in_file, name, qualified_name, kind,
+                        span_start, span_end, is_exported)
+                     VALUES (?1, ?2, ?3, ?4, 'Function', ?5, ?6, ?7)",
+                )
+                .unwrap();
+
+            for (idx, rel) in rel_paths.iter().enumerate() {
+                let id = (idx + 1) as i64;
+                let content_hash = (idx as i64 + 1) * 1_000_003;
+                ins_path.execute((id, rel.as_str())).unwrap();
+                ins_payload
+                    .execute((id, content_hash, &engine_json, &grammar_ver, &analyzer_ver))
+                    .unwrap();
+                ins_file_row.execute([id]).unwrap();
+
+                let exp_name = format!("exported_{idx}");
+                let exp_qname = format!("{rel}::{exp_name}");
+                let priv_name = format!("helper_{idx}");
+                let priv_qname = format!("{rel}::{priv_name}");
+                // Insert out-of-order span/ord to verify ORDER BY p.path, n.span_start, n.ord_in_file.
+                ins_node
+                    .execute((id, 1i64, &priv_name, &priv_qname, 26i64, 45i64, 0i64))
+                    .unwrap();
+                ins_node
+                    .execute((id, 0i64, &exp_name, &exp_qname, 0i64, 25i64, 1i64))
+                    .unwrap();
+            }
+
+            let mut ins_edge = tx
+                .prepare(
+                    "INSERT INTO edge_rows
+                       (edge_id, source_file_id, target_file_id,
+                        source_symbol, target_symbol, edge_kind, confidence,
+                        valid_from, valid_to)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'Calls', 0.95, 2, NULL)",
+                )
+                .unwrap();
+            for idx in 0..file_count {
+                let next_idx = (idx + 1) % file_count;
+                let src_id = (idx + 1) as i64;
+                let dst_id = (next_idx + 1) as i64;
+                let src_sym = format!("exported_{idx}");
+                let dst_sym = format!("exported_{next_idx}");
+                ins_edge
+                    .execute((idx as i64, src_id, dst_id, &src_sym, &dst_sym))
+                    .unwrap();
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO build_history
+               (generation_id, built_at, head_sha, files, symbols, edges,
+                dead_confident, dead_ambiguous, parse_failed, languages_covered,
+                build_ms, db_bytes)
+             VALUES (2, 1.0, ?1, ?2, ?3, ?4, 0, 0, 0, 1, NULL, 0)",
+            (
+                &head_sha,
+                file_count as i64,
+                (file_count * 2) as i64,
+                file_count as i64,
+            ),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        drop(conn);
+
+        // Materialize CSR sidecar for the seeded database.
+        let _csr = crate::codeintel::open_repo_csr_graph(canon.to_str().unwrap()).unwrap();
+
+        (dir, canon, rel_paths)
+    }
+
+    /// Schema-parity guard test against `devmap-store`'s `Store::latest_symbols_for_file`
+    /// (`src-tauri/vendored/devmap-store/src/db/generation.rs:L972-L999`).
+    ///
+    /// Because `batch_latest_symbols_for_files` queries `devmap-store`'s internal tables
+    /// (`generations`, `file_rows`, `payload_nodes`, `file_payloads`, `paths`) directly,
+    /// any upstream schema or row-mapping drift will break this test immediately.
+    #[test]
+    fn batch_latest_symbols_matches_store_latest_symbols_for_file_parity() {
+        let (_dir, canon, rel_paths) = seed_multi_file_repo_with_store(600);
+        let db = devmap_query::paths::store_path(&canon);
+        let store = Store::open_read_only(&db).unwrap();
+
+        // Include >512 unique paths, duplicates, missing paths, and a superseded gen-1 path.
+        let mut query_paths = rel_paths.clone();
+        query_paths.push(rel_paths[0].clone());
+        query_paths.push(rel_paths[599].clone());
+        query_paths.push("src/does_not_exist.rs".to_string());
+        query_paths.push("src/mod_0000.rs.stale".to_string());
+
+        let batched = batch_latest_symbols_for_files(&store, &query_paths).unwrap();
+
+        for path in &query_paths {
+            let expected = store
+                .latest_symbols_for_file(path)
+                .unwrap()
+                .map(|p| p.rows)
+                .unwrap_or_default();
+            let actual = batched.get(path).cloned().unwrap_or_default();
+            assert_eq!(
+                actual, expected,
+                "batched symbols diverged from Store::latest_symbols_for_file for {path}"
+            );
+        }
+
+        // Empty input short-circuits cleanly.
+        reset_batch_symbol_counters();
+        assert!(batch_latest_symbols_for_files(&store, &[])
+            .unwrap()
+            .is_empty());
+        assert_eq!(batch_symbol_counters(), (0, 0));
+
+        // Store with no generations returns an empty map cleanly.
+        let empty_dir = tempfile::tempdir().unwrap();
+        let empty_db = empty_dir.path().join("empty.sqlite");
+        let empty_store = Store::open(&empty_db).unwrap();
+        assert!(
+            batch_latest_symbols_for_files(&empty_store, &["src/a.rs".to_string()])
+                .unwrap()
+                .is_empty()
+        );
+
+        // In-memory store (`store.path() == None`) falls back cleanly to `latest_symbols_for_file`.
+        let mem_store = Store::open_in_memory().unwrap();
+        assert!(mem_store.path().is_none());
+        reset_batch_symbol_counters();
+        let mem_res = batch_latest_symbols_for_files(
+            &mem_store,
+            &[
+                "src/a.rs".to_string(),
+                "src/a.rs".to_string(),
+                "src/b.rs".to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(mem_res.is_empty());
+        assert_eq!(
+            batch_symbol_counters(),
+            (0, 2),
+            "in-memory store must deduplicate paths and fall back to Store::latest_symbols_for_file"
+        );
+
+        // Span validation parity: negative start or end < start must return Err.
+        assert!(checked_stored_span("src/a.rs", "sym", 10, 5).is_err());
+        assert!(checked_stored_span("src/a.rs", "sym", -1, 5).is_err());
+        assert_eq!(
+            checked_stored_span("src/a.rs", "sym", 5, 10).unwrap(),
+            (5, 10)
+        );
+    }
+
+    #[test]
+    fn batch_latest_symbols_query_count_regression_600_dirty_files() {
+        let (_dir, canon, rel_paths) = seed_multi_file_repo_with_store(600);
+        // Dirty all 600 tracked files on disk.
+        for (i, rel) in rel_paths.iter().enumerate() {
+            fs::write(
+                canon.join(rel),
+                format!("pub fn exported_{i}() {{ let _ = {i}; }}\nfn helper_{i}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        let canon_str = canon.to_str().unwrap();
+
+        // 1. Read-only dirty node scan (radar path).
+        reset_batch_symbol_counters();
+        let scan = compute_worktree_dirty_nodes_readonly(canon_str, None).unwrap();
+        let (sql_stmts, fallback_calls) = batch_symbol_counters();
+        assert!(
+            sql_stmts <= 3,
+            "expected at most 3 SQLite statements (1 gen lookup + 2 chunks) for 600 dirty files, got {sql_stmts}"
+        );
+        assert_eq!(
+            sql_stmts, 3,
+            "expected 1 generation lookup + 2 chunk queries"
+        );
+        assert_eq!(
+            fallback_calls, 0,
+            "file-backed store must not use per-file fallback"
+        );
+        assert!(
+            scan.dirty_nodes.len() >= 600,
+            "expected dirty CSR nodes for all 600 dirty files, got {}",
+            scan.dirty_nodes.len()
+        );
+
+        // 2. Non-stacked worktree overlay sync.
+        reset_batch_symbol_counters();
+        let report = sync_worktree_overlay(canon_str).unwrap();
+        let (sync_sql_stmts, sync_fallback) = batch_symbol_counters();
+        assert!(
+            sync_sql_stmts <= 3,
+            "expected at most 3 SQLite statements for sync_worktree_overlay on 600 dirty files, got {sync_sql_stmts}"
+        );
+        assert_eq!(sync_sql_stmts, 3);
+        assert_eq!(sync_fallback, 0);
+        assert_eq!(report.modified_files, 600);
+        assert!(report.dirty_nodes >= 600);
+    }
+
+    #[test]
+    fn batch_latest_symbols_propagates_corrupt_span_error() {
+        let (_dir, canon, _) = seed_multi_file_repo_with_store(2);
+        let db = devmap_query::paths::store_path(&canon);
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE payload_nodes SET span_start = 50, span_end = 10 WHERE payload_id = 1 AND ord_in_file = 0",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open_read_only(&db).unwrap();
+        let err = batch_latest_symbols_for_files(&store, &["src/mod_0000.rs".to_string()]);
+        assert!(
+            err.is_err(),
+            "corrupt span (span_end < span_start) must fail closed with Err"
+        );
+    }
+
+    #[test]
+    #[ignore = "performance benchmark: run with --ignored --nocapture"]
+    fn bench_multi_file_dirty_nodes_before_and_after() {
+        for &count in &[100usize, 500, 2000] {
+            let (_dir, canon, rel_paths) = seed_multi_file_repo_with_store(count);
+            for (i, rel) in rel_paths.iter().enumerate() {
+                fs::write(
+                    canon.join(rel),
+                    format!("pub fn exported_{i}() {{ let _ = {i}; }}\nfn helper_{i}() {{}}\n"),
+                )
+                .unwrap();
+            }
+            let db = devmap_query::paths::store_path(&canon);
+            let store = Store::open_read_only(&db).unwrap();
+            let canon_str = canon.to_str().unwrap();
+
+            // Baseline: per-file Store::latest_symbols_for_file loop (old behavior).
+            let t0 = Instant::now();
+            let mut baseline_total_rows = 0usize;
+            for rel in &rel_paths {
+                if let Some(page) = store.latest_symbols_for_file(rel).unwrap() {
+                    baseline_total_rows += page.rows.len();
+                }
+            }
+            let baseline_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            // Post-fix: batched SQLite symbol helper.
+            reset_batch_symbol_counters();
+            let t1 = Instant::now();
+            let batched = batch_latest_symbols_for_files(&store, &rel_paths).unwrap();
+            let batched_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            let (batch_stmts, _) = batch_symbol_counters();
+            let batched_total_rows: usize = batched.values().map(Vec::len).sum();
+            assert_eq!(batched_total_rows, baseline_total_rows);
+
+            // End-to-end compute_worktree_dirty_nodes_readonly & sync_worktree_overlay.
+            let t2 = Instant::now();
+            let scan = compute_worktree_dirty_nodes_readonly(canon_str, None).unwrap();
+            let dirty_nodes_ms = t2.elapsed().as_secs_f64() * 1000.0;
+            assert!(scan.dirty_nodes.len() >= count);
+
+            let t3 = Instant::now();
+            let report = sync_worktree_overlay(canon_str).unwrap();
+            let sync_ms = t3.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(report.modified_files, count);
+
+            eprintln!(
+                "dirty_files={count:4} | baseline_per_file={baseline_ms:8.2}ms ({} stmts) | batched={batched_ms:6.2}ms ({batch_stmts} stmts, {:.1}x faster) | dirty_nodes_e2e={dirty_nodes_ms:7.2}ms | sync_overlay_e2e={sync_ms:7.2}ms",
+                count * 3,
+                baseline_ms / batched_ms.max(0.001)
+            );
+        }
+    }
+
+    #[test]
+    fn contains_any_identifier_token_matches_legacy_scan_semantics() {
+        let cases: &[(&str, &[&str], bool)] = &[
+            // Exact ASCII match at start, middle, and end-of-string.
+            ("probe_callee()", &["probe_callee"], true),
+            ("let x = probe_callee;", &["probe_callee"], true),
+            ("let x = probe_callee", &["probe_callee"], true),
+            // Prefix and suffix non-matches must not falsely match.
+            ("my_probe_callee()", &["probe_callee"], false),
+            ("probe_callee_v2()", &["probe_callee"], false),
+            ("xprobe_calleey", &["probe_callee"], false),
+            ("alpha123 + beta", &["alpha", "123"], false),
+            // Unicode identifiers (multi-byte UTF-8) including end-of-string flush.
+            ("let café_val = 42;", &["café_val"], true),
+            ("let x = αβγ_1", &["αβγ_1"], true),
+            ("let x = αβγ_12", &["αβγ_1"], false),
+            ("let x = π_αβγ_1", &["αβγ_1"], false),
+            // Empty identifiers and empty buffers.
+            ("", &["probe_callee", "my-module"], false),
+            ("probe_callee()", &[""], false),
+            ("probe_callee()", &["", "other_ident"], false),
+            // Punctuated file stems (e.g. kebab-case `my-module`) routed via fallback.
+            ("import x from './my-module';", &["my-module"], true),
+            ("import x from './my-module-extra';", &["my-module"], true),
+            ("import x from './super_my-module';", &["my-module"], false),
+            ("import x from './my-module2';", &["my-module"], false),
+            // Mixed pure + punctuated sets.
+            (
+                "const v = unrelated_fn(); import './my-module';",
+                &["probe_callee", "café", "my-module"],
+                true,
+            ),
+            (
+                "const v = unrelated_fn(); import './other-module';",
+                &["probe_callee", "café", "my-module"],
+                false,
+            ),
+            // Comment-stripped source text: identifier only in comments must not match.
+            (
+                "// probe_callee\n/* my-module */\n# café_val\npub fn clean() { 1 }\n",
+                &["probe_callee", "my-module", "café_val"],
+                false,
+            ),
+            (
+                "// unrelated\npub fn caller() { probe_callee(); }\n",
+                &["probe_callee", "my-module"],
+                true,
+            ),
+        ];
+
+        for &(raw_src, idents, expected) in cases {
+            let cleaned = strip_comments_preserving_identifiers(raw_src);
+            let legacy = idents
+                .iter()
+                .any(|ident| contains_identifier_token(&cleaned, ident));
+            let (pure, fallback) = partition_cone_identifiers(idents.iter().copied());
+            let fast = contains_any_identifier_token(&cleaned, &pure, &fallback);
+            assert_eq!(
+                fast, expected,
+                "single-pass mismatch for src={raw_src:?}, idents={idents:?}"
+            );
+            assert_eq!(
+                fast, legacy,
+                "single-pass diverged from legacy loop for src={raw_src:?}, idents={idents:?}"
+            );
+        }
+    }
+
+    fn build_disjoint_source_buffer(target_bytes: usize, file_idx: usize) -> String {
+        let mut buf = String::with_capacity(target_bytes + 128);
+        let mut line = 0usize;
+        while buf.len() < target_bytes {
+            use std::fmt::Write;
+            let _ = writeln!(
+                buf,
+                "pub fn unrelated_f{file_idx}_{line}(arg_{line}: usize) -> usize {{ arg_{line}.wrapping_add({line}) }}"
+            );
+            line += 1;
+        }
+        buf
+    }
+
+    #[test]
+    fn contains_any_identifier_token_scales_linearly_on_large_disjoint_input() {
+        let cone_identifiers: Vec<String> = (0..500)
+            .map(|i| format!("cone_target_symbol_{i:04}"))
+            .collect();
+        let (pure, fallback) =
+            partition_cone_identifiers(cone_identifiers.iter().map(String::as_str));
+        assert_eq!(pure.len(), 500);
+        assert!(fallback.is_empty());
+
+        let buf = build_disjoint_source_buffer(50 * 1024, 0);
+        assert!(buf.len() >= 50 * 1024);
+
+        let start = Instant::now();
+        let matched = contains_any_identifier_token(&buf, &pure, &fallback);
+        let elapsed = start.elapsed();
+
+        assert!(!matched, "disjoint buffer must not match cone identifiers");
+        assert!(
+            elapsed.as_secs() < 2,
+            "single-pass scan over 50 KiB buffer and 500 identifiers should finish well under 2s, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn bench_contains_any_identifier_token_vs_legacy_disjoint_50x50kib_x_500() {
+        let cone_identifiers: Vec<String> = (0..500)
+            .map(|i| format!("cone_target_symbol_{i:04}"))
+            .collect();
+        let buffers: Vec<String> = (0..50)
+            .map(|idx| build_disjoint_source_buffer(50 * 1024, idx))
+            .collect();
+
+        let legacy_start = Instant::now();
+        let mut legacy_hits = 0usize;
+        for buf in &buffers {
+            if cone_identifiers
+                .iter()
+                .any(|ident| contains_identifier_token(buf, ident))
+            {
+                legacy_hits += 1;
+            }
+        }
+        let legacy_ms = legacy_start.elapsed().as_secs_f64() * 1000.0;
+
+        let (pure, fallback) =
+            partition_cone_identifiers(cone_identifiers.iter().map(String::as_str));
+        let fast_start = Instant::now();
+        let mut fast_hits = 0usize;
+        for buf in &buffers {
+            if contains_any_identifier_token(buf, &pure, &fallback) {
+                fast_hits += 1;
+            }
+        }
+        let fast_ms = fast_start.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(legacy_hits, 0);
+        assert_eq!(fast_hits, 0);
+        eprintln!(
+            "[bench worktree_overlay] 50 x 50KiB disjoint buffers x 500 idents: legacy={legacy_ms:.2}ms, single_pass={fast_ms:.2}ms, speedup={:.1}x",
+            legacy_ms / fast_ms.max(0.001)
+        );
+    }
+
+    #[test]
+    fn radar_csr_context_skips_clean_reuses_stacked_and_refuses_tampered_csr() {
+        let (dir, _head_sha) = seed_fresh_anchor_for_zero_copy();
+        let anchor = dir.path();
+
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt = wt_parent.path().join("stacked-tamper-wt");
+        git(
+            anchor,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "lane/stacked-tamper",
+                wt.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&wt);
+        provision_worktree_devmap_zero_copy(anchor, &wt).unwrap();
+        let wt_str = wt.to_str().unwrap();
+
+        let mut ctx = RadarCsrContext::new();
+        let (anchor_reader, anchor_gen) =
+            open_worktree_or_anchor_csr(anchor).expect("anchor CSR mmap");
+        ctx.seed_anchor(anchor, anchor_reader, anchor_gen);
+
+        // 1. Clean stacked worktree -> 0 lookup builds.
+        reset_csr_digest_lookup_build_count();
+        let clean =
+            compute_worktree_dirty_nodes_readonly_with_context(wt_str, Some(anchor), &mut ctx)
+                .unwrap();
+        assert!(clean.dirty_nodes.is_empty());
+        assert_eq!(csr_digest_lookup_build_count(), 0);
+
+        // 2. Materialized `delta.sqlite` + live dirty file -> exactly 1 lookup build
+        //    (shared between `enrich_stacked_overlay_with_csr` and the delta loop).
+        fs::write(
+            wt.join("src/caller.rs"),
+            "pub fn probe_caller() { probe_callee(); /* dirty */ }\n",
+        )
+        .unwrap();
+        let delta_path = devmap_extract::paths::stack_delta_path(&wt);
+        let delta = devmap_store::DeltaStore::open(&delta_path).unwrap();
+        delta
+            .tombstone_file("src/caller.rs", "test-delta", 1)
+            .unwrap();
+        drop(delta);
+
+        reset_csr_digest_lookup_build_count();
+        let dirty =
+            compute_worktree_dirty_nodes_readonly_with_context(wt_str, Some(anchor), &mut ctx)
+                .unwrap();
+        assert!(
+            !dirty.dirty_nodes.is_empty(),
+            "expected dirty nodes for stacked worktree"
+        );
+        assert_eq!(
+            csr_digest_lookup_build_count(),
+            1,
+            "stacked delta enrichment + live delta loop must share one CsrDigestLookup"
+        );
+
+        // 3. Tamper with `base.sqlite.csr` -> MUST fail closed even though `ctx` is
+        //    already seeded with the valid anchor CSR and its built lookup!
+        let lease = devmap_query::stacked::StackLease::read_from(
+            &devmap_extract::paths::stack_lease_path(&wt),
+        )
+        .unwrap();
+        let csr_path = devmap_store::Store::csr_sidecar_path(&lease.base_sqlite_path());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&csr_path).unwrap().permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(&csr_path, perms).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = fs::metadata(&csr_path).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            fs::set_permissions(&csr_path, perms).unwrap();
+        }
+        let mut csr_bytes = fs::read(&csr_path).unwrap();
+        let last = csr_bytes.len() - 1;
+        csr_bytes[last] ^= 0xFF;
+        fs::write(&csr_path, &csr_bytes).unwrap();
+        // Re-seal read-only so `StackedStore::open` passes its mode check and
+        // `RadarCsrContext::get_or_open_for_stacked` must reject the SHA-256 mismatch.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&csr_path).unwrap().permissions();
+            perms.set_mode(0o444);
+            fs::set_permissions(&csr_path, perms).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = fs::metadata(&csr_path).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&csr_path, perms).unwrap();
+        }
+
+        if let Ok(tampered) =
+            compute_worktree_dirty_nodes_readonly_with_context(wt_str, Some(anchor), &mut ctx)
+        {
+            assert!(
+                tampered.dirty_nodes.is_empty(),
+                "tampered base.sqlite.csr must fail closed and never reuse anchor CSR or fall back to unverified mmap"
+            );
+        }
     }
 }

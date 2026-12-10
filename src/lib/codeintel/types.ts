@@ -63,13 +63,41 @@ export interface CodeintelEdge {
   confidence: number;
 }
 
+export interface CodeintelDeadEvidence {
+  sites: number;
+  first_path?: string | null;
+  first_byte?: number | null;
+  first_line?: number | null;
+}
+
 export interface CodeintelDeadSymbol {
   symbol_name: string;
   file_path: string;
   confidence: number;
   is_exempt: boolean;
   exemption_reason?: string | null;
+  evidence?: CodeintelDeadEvidence;
 }
+
+export interface CodeintelDeadCluster {
+  members: string[];
+  files: string[];
+  internal_edges: number;
+  confidence: number;
+}
+
+export interface CodeintelExcludedLanguage {
+  language: string;
+  count: number;
+  reason: string;
+}
+
+export interface CodeintelExcludedPopulation {
+  total: number;
+  by_language: CodeintelExcludedLanguage[];
+}
+
+export type UnresolvedNamesakes = Record<string, number>;
 
 export interface CodeintelRungHistogram {
   deterministic: number;
@@ -109,15 +137,55 @@ export interface CodeintelResponse<T> {
   items: T[];
   total: number;
   shown: number;
+  hidden?: number;
   truncated: boolean;
   /** Producer stopped early — distinct from budget truncation. Omitted when absent. */
   walk_incomplete?: string;
+  /** Informational note from the query engine. Omitted when absent. */
+  note?: string;
   /** What the uncommitted-worktree overlay contributed or could not (fallback-scan symbols, an unreadable overlay, a failed or capped live change list). Present means the answer is not a plain index read; it is not an early stop. Omitted when absent. */
   overlay_note?: string;
   /** Population across the resolution ladder before any min_rung filter. Omitted when absent. */
   rungs?: CodeintelRungHistogram;
+  /** Strongly connected dead-symbol islands. Omitted when empty. */
+  dead_clusters?: CodeintelDeadCluster[];
+  /** Number of dead clusters withheld by budget. Omitted when zero. */
+  dead_clusters_truncated?: number;
+  /** Reason dead-cluster walk stopped early. Omitted when absent. */
+  dead_clusters_incomplete?: string;
+  /** Symbols excluded from dead-symbol analysis by language. Omitted when absent. */
+  excluded?: CodeintelExcludedPopulation;
+  /** Ambiguous namesake counts that blocked elimination. Omitted when empty. */
+  unresolved_namesakes?: UnresolvedNamesakes;
   /** The path, language and kind filters the answer was restricted to, with the scoped and whole corpus sizes. */
   scope?: ScopeReport;
+}
+
+export interface CodeintelCoverageGapEntry {
+  path: string;
+  reason: string;
+  bytes?: number | null;
+  limit?: number | null;
+}
+
+export interface CodeintelCoverageGapSample {
+  total: number;
+  shown: number;
+  truncated: boolean;
+  paths: CodeintelCoverageGapEntry[];
+}
+
+export interface CodeintelCoverageGaps {
+  discovery_refused: CodeintelCoverageGapSample;
+  parse_failed: CodeintelCoverageGapSample;
+  pattern_recovered: CodeintelCoverageGapSample;
+  call_blind: CodeintelCoverageGapSample;
+  import_blind: CodeintelCoverageGapSample;
+  not_parsed: CodeintelCoverageGapSample;
+  partial_parse: CodeintelCoverageGapSample;
+  resolution_budget: CodeintelCoverageGapSample;
+  over_limit: CodeintelCoverageGapSample;
+  excluded_by_policy: CodeintelCoverageGapSample;
 }
 
 export interface CodeintelStatus {
@@ -125,8 +193,8 @@ export interface CodeintelStatus {
   /** A stale generation can remain available for navigation. */
   is_fresh?: boolean | null;
   freshness_reason?: string | null;
-  /** Independent evidence; null or absent means unverified. */
-  source_freshness?: boolean | null;
+  /** Structured 4-field freshness object. */
+  source_freshness: SourceFreshness;
   analyzer_freshness?: boolean | null;
   pending_count?: number | null;
   db_path: string;
@@ -135,6 +203,13 @@ export interface CodeintelStatus {
   total_symbols?: number | null;
   total_edges?: number | null;
   reason?: string | null;
+  query_ready?: boolean;
+  rebuild_required?: boolean;
+  schema_outdated?: boolean;
+  degraded_reason?: string | null;
+  coverage_gaps?: CodeintelCoverageGaps | null;
+  quarantined_count?: number | null;
+  resolution_rate?: Record<string, unknown> | null;
 }
 
 function optionalBoolean(value: unknown): boolean | null | undefined {
@@ -422,6 +497,69 @@ export function parseCodeintelFileSymbols(
   };
 }
 
+function parseCoverageGapSample(value: unknown): CodeintelCoverageGapSample {
+  if (!isRecord(value)) {
+    throw new Error("Code map: expected a coverage gap sample object");
+  }
+  const total = optionalFiniteNumber(value.total);
+  const shown = optionalFiniteNumber(value.shown);
+  if (typeof total !== "number" || typeof shown !== "number") {
+    throw new Error("Code map: coverage gap sample omitted total or shown");
+  }
+  if (!Array.isArray(value.paths)) {
+    throw new Error("Code map: coverage gap sample omitted paths");
+  }
+  const paths: CodeintelCoverageGapEntry[] = value.paths.map((entry) => {
+    if (!isRecord(entry) || typeof entry.path !== "string" || typeof entry.reason !== "string") {
+      throw new Error("Code map: invalid coverage gap entry");
+    }
+    const parsed: CodeintelCoverageGapEntry = {
+      path: entry.path,
+      reason: entry.reason,
+    };
+    if ("bytes" in entry) {
+      parsed.bytes = optionalFiniteNumber(entry.bytes);
+    }
+    if ("limit" in entry) {
+      parsed.limit = optionalFiniteNumber(entry.limit);
+    }
+    return parsed;
+  });
+  return {
+    total,
+    shown,
+    truncated: value.truncated === true,
+    paths,
+  };
+}
+
+function parseOptionalCoverageGaps(value: unknown): CodeintelCoverageGaps | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (!isRecord(value)) {
+    throw new Error("Code map: expected a coverage_gaps object");
+  }
+  return {
+    discovery_refused: parseCoverageGapSample(value.discovery_refused),
+    parse_failed: parseCoverageGapSample(value.parse_failed),
+    pattern_recovered: parseCoverageGapSample(value.pattern_recovered),
+    call_blind: parseCoverageGapSample(value.call_blind),
+    import_blind: parseCoverageGapSample(value.import_blind),
+    not_parsed: parseCoverageGapSample(value.not_parsed),
+    partial_parse: parseCoverageGapSample(value.partial_parse),
+    resolution_budget: parseCoverageGapSample(value.resolution_budget),
+    over_limit: parseCoverageGapSample(value.over_limit),
+    excluded_by_policy: parseCoverageGapSample(value.excluded_by_policy),
+  };
+}
+
+function optionalRecord(value: unknown): Record<string, unknown> | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (isRecord(value)) return { ...value };
+  throw new Error("Code map: expected an object");
+}
+
 /**
  * Unwraps `cmd_codeintel_status`. A null IPC result used to become
  * `graph.value.available` in Health and crash the pane mid-scan.
@@ -439,6 +577,17 @@ export function parseCodeintelStatus(
   if (value.available && typeof value.db_path !== "string") {
     throw new Error(`${command} claimed availability without db_path`);
   }
+  const rawFreshness = value.source_freshness;
+  let source_freshness: SourceFreshness;
+  if (isRecord(rawFreshness)) {
+    source_freshness = parseSourceFreshness(rawFreshness, command);
+  } else {
+    const legacy = optionalBoolean(rawFreshness);
+    source_freshness =
+      typeof legacy === "boolean"
+        ? { fresh: legacy }
+        : unverifiedSourceFreshness("status did not report source_freshness");
+  }
   return {
     available: value.available,
     is_fresh: optionalBoolean(value.is_fresh),
@@ -447,7 +596,7 @@ export function parseCodeintelStatus(
     // checked. Bounded here for the same reason `reason` is, so no panel has
     // to remember.
     freshness_reason: boundStatusReason(optionalString(value.freshness_reason)),
-    source_freshness: optionalBoolean(value.source_freshness),
+    source_freshness,
     analyzer_freshness: optionalBoolean(value.analyzer_freshness),
     pending_count: optionalFiniteNumber(value.pending_count),
     db_path: typeof value.db_path === "string" ? value.db_path : "",
@@ -456,6 +605,13 @@ export function parseCodeintelStatus(
     total_symbols: optionalFiniteNumber(value.total_symbols),
     total_edges: optionalFiniteNumber(value.total_edges),
     reason: boundReason(optionalString(value.reason)),
+    query_ready: optionalBoolean(value.query_ready) ?? undefined,
+    rebuild_required: optionalBoolean(value.rebuild_required) ?? undefined,
+    schema_outdated: optionalBoolean(value.schema_outdated) ?? undefined,
+    degraded_reason: boundStatusReason(optionalString(value.degraded_reason)),
+    coverage_gaps: parseOptionalCoverageGaps(value.coverage_gaps),
+    quarantined_count: optionalFiniteNumber(value.quarantined_count),
+    resolution_rate: optionalRecord(value.resolution_rate),
   };
 }
 

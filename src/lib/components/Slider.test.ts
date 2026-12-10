@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ComponentProps } from "svelte";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import Slider, { PAGE_STEPS, pageKeySteps, stepValue } from "./Slider.svelte";
+import Slider, { PAGE_STEPS, createFrameCoalescer, pageKeySteps, stepValue } from "./Slider.svelte";
 
 const source = readFileSync(new URL("./Slider.svelte", import.meta.url), "utf8");
 
@@ -148,6 +148,46 @@ describe("Slider", () => {
 
     it("carries no literal palette color, hex, z-index, radius, duration or pixel font size", () => {
       expect(source).not.toMatch(/#[0-9a-fA-F]{3,8}\b|rgb\(|\b(?:zinc|slate|gray|amber|rose|emerald|sky)-\d|\bz-\[|rounded-\[|text-\[\d+px\]|\bduration-\d|\b\d+ms\b/);
+    });
+  });
+
+  describe("frame coalescing", () => {
+    it("coalesces rapid oninput bursts to one callback per animation frame", () => {
+      const flush = vi.fn<(value: number) => void>();
+      const frames = new Map<number, () => void>();
+      let nextId = 1;
+      const schedule = vi.fn((cb: () => void) => {
+        const id = nextId++;
+        frames.set(id, cb);
+        return id;
+      });
+      const cancel = vi.fn((id: number) => {
+        frames.delete(id);
+      });
+
+      const coalescer = createFrameCoalescer(flush, schedule, cancel);
+      for (const n of [10, 14, 18, 22, 26]) coalescer.schedule(n);
+      expect(schedule).toHaveBeenCalledTimes(1);
+      expect(flush).not.toHaveBeenCalled();
+
+      for (const cb of [...frames.values()]) cb();
+      frames.clear();
+      expect(flush).toHaveBeenCalledTimes(1);
+      expect(flush).toHaveBeenCalledWith(26);
+
+      coalescer.schedule(30);
+      coalescer.cancel();
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(frames.size).toBe(0);
+    });
+
+    it("falls back to synchronous delivery when requestAnimationFrame is unavailable", () => {
+      const flush = vi.fn<(value: number) => void>();
+      const coalescer = createFrameCoalescer(flush, null, null);
+      coalescer.schedule(12);
+      coalescer.schedule(24);
+      expect(flush).toHaveBeenCalledTimes(2);
+      expect(flush).toHaveBeenLastCalledWith(24);
     });
   });
 });

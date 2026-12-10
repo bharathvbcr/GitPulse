@@ -596,20 +596,17 @@ impl PlatformMenuItem {
         text: &str,
         accelerator: Option<&MenuAccelerator>,
     ) -> crate::Result<()> {
-        let accel = accelerator
+        let _ = accelerator
             .map(|accelerator| accelerator.to_accel(self.command_id))
             .transpose()?;
 
+        // Display-only shortcut hint in menu text: do not register a live Win32
+        // HACCEL entry so keystrokes reach the webview and focused terminals.
         self.set_text(text, accelerator);
-        self.accel = accel;
+        self.accel = None;
 
         for entry in self.accelerator_tables.values() {
-            let mut table = entry.table.borrow_mut();
-
-            match accel {
-                Some(accel) => table.insert(self.command_id, accel),
-                None => table.remove(self.command_id),
-            }
+            entry.table.borrow_mut().remove(self.command_id);
         }
 
         Ok(())
@@ -769,15 +766,17 @@ fn attach_item(
         None => util::encode_wide(&args.text),
     };
 
-    let accel = args
+    // Validate the accelerator syntax for callers, but keep it display-only
+    // (menu text after `\t`) without populating Win32 HACCEL tables so
+    // TranslateAcceleratorW does not intercept terminal or webview chords.
+    let _ = args
         .accelerator
         .as_ref()
         .map(|accelerator| accelerator.to_accel(child.command_id))
         .transpose()?;
 
-    child.accel = accel;
-
-    register_accelerator_tables_for_subtree(&mut child, accelerator_tables);
+    child.accel = None;
+    let _ = accelerator_tables;
 
     unsafe {
         insert_into(hmenu, op, flags, id, &text);
@@ -829,6 +828,7 @@ unsafe fn insert_into(hmenu: HMENU, op: AddOp, flags: u32, id: u32, text: &[u16]
     }
 }
 
+#[allow(dead_code)]
 fn register_accelerator_tables_for_subtree(
     child: &mut PlatformMenuItem,
     tables: &HashMap<u32, AcceleratorTableRef>,
