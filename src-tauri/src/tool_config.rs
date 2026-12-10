@@ -2194,6 +2194,12 @@ pub struct McpFamilySettings {
     /// `tools.json` written before this family existed leaves it off too.
     #[serde(default)]
     pub awake: bool,
+    /// Read-only external forge and issue tracker MCP tools and resources
+    /// (`waylode_forge_*`, `waylode_tracker_*`, `waylode://forge{+repo_path}`).
+    /// Off until the person enables it, so security-conscious users and configs
+    /// written before this family existed keep external network reads off.
+    #[serde(default)]
+    pub integrations: bool,
 }
 
 impl Default for McpFamilySettings {
@@ -2206,6 +2212,7 @@ impl Default for McpFamilySettings {
             insights: true,
             browser: true,
             awake: false,
+            integrations: false,
         }
     }
 }
@@ -3265,6 +3272,7 @@ pub enum McpFamily {
     Tasks,
     Insights,
     Awake,
+    Integrations,
 }
 
 impl McpFamily {
@@ -3278,6 +3286,7 @@ impl McpFamily {
             Self::Tasks => "tasks",
             Self::Insights => "insights",
             Self::Awake => "awake",
+            Self::Integrations => "integrations",
         }
     }
 
@@ -3290,6 +3299,7 @@ impl McpFamily {
             Self::Tasks => mcp.tasks,
             Self::Insights => mcp.insights,
             Self::Awake => mcp.awake,
+            Self::Integrations => mcp.integrations,
         }
     }
 
@@ -3310,7 +3320,7 @@ pub enum McpGate {
     Ungated(&'static str),
 }
 
-use McpFamily::{Awake, Browser, Devmap, Insights, Tasks, Terminal, Worktrees};
+use McpFamily::{Awake, Browser, Devmap, Insights, Integrations, Tasks, Terminal, Worktrees};
 
 /// Tools by exact name, beyond the prefixes `mcp_tool_gate` matches.
 const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
@@ -3425,6 +3435,7 @@ pub fn mcp_tool_gate(tool_name: &str) -> Option<McpGate> {
     const TERMINAL: &[McpFamily] = &[Terminal];
     const WORKTREES: &[McpFamily] = &[Worktrees];
     const BROWSER: &[McpFamily] = &[Browser];
+    const INTEGRATIONS: &[McpFamily] = &[Integrations];
     if tool_name.starts_with("waylode_codeintel_") || tool_name.starts_with("devmap_") {
         return Some(McpGate::Families(DEVMAP));
     }
@@ -3436,6 +3447,9 @@ pub fn mcp_tool_gate(tool_name: &str) -> Option<McpGate> {
     }
     if tool_name.starts_with("waylode_browser_") {
         return Some(McpGate::Families(BROWSER));
+    }
+    if tool_name.starts_with("waylode_forge_") || tool_name.starts_with("waylode_tracker_") {
+        return Some(McpGate::Families(INTEGRATIONS));
     }
     if let Some((_, families)) = TOOL_FAMILIES.iter().find(|(name, _)| *name == tool_name) {
         return Some(McpGate::Families(families));
@@ -3458,6 +3472,7 @@ pub fn mcp_resource_gate(facet: &str) -> Option<McpGate> {
     const TASKS: &[McpFamily] = &[Tasks];
     const DEVMAP: &[McpFamily] = &[Devmap];
     const WORKTREES: &[McpFamily] = &[Worktrees];
+    const INTEGRATIONS: &[McpFamily] = &[Integrations];
     match facet {
         "insights" | "collisions" | "elsewhere" | "changes" | "context" | "ledger" | "campaign" => {
             Some(McpGate::Families(INSIGHTS))
@@ -3465,6 +3480,7 @@ pub fn mcp_resource_gate(facet: &str) -> Option<McpGate> {
         "tasks" => Some(McpGate::Families(TASKS)),
         "codeintel" | "blast" => Some(McpGate::Families(DEVMAP)),
         "radar" => Some(McpGate::Families(WORKTREES)),
+        "forge" => Some(McpGate::Families(INTEGRATIONS)),
         "status" => Some(McpGate::Ungated("the same document as waylode_status")),
         "peers" | "threads" | "handoffs" => Some(McpGate::Ungated(
             "agent-to-agent messaging, not a repository capability",
@@ -5099,6 +5115,49 @@ mod tests {
         );
         let message = refusal_message("tool", "devmap_search", McpFamily::Devmap);
         assert!(message.contains("\"devmap\": false"), "{message}");
+    }
+
+    #[test]
+    fn the_integrations_family_starts_off_and_gates_forge_and_tracker_surfaces() {
+        let defaults = McpFamilySettings::default();
+        assert!(!defaults.integrations);
+        for tool in [
+            "waylode_forge_context",
+            "waylode_forge_pr",
+            "waylode_forge_ci_runs",
+            "waylode_tracker_issues",
+        ] {
+            assert_eq!(refused(tool, &defaults), Some("integrations"), "{tool}");
+        }
+        assert!(mcp_resource_refusal_with("forge", &defaults)
+            .is_some_and(|m| m.contains("\"integrations\": true")));
+        // Local families stay unaffected when integrations is off.
+        assert_eq!(refused("waylode_list_tasks", &defaults), None);
+        assert_eq!(refused("waylode_insights", &defaults), None);
+        assert_eq!(mcp_resource_refusal_with("insights", &defaults), None);
+
+        let older = parse_config(r#"{"version":1,"mcp":{"devmap":true}}"#).unwrap();
+        assert!(!older.mcp.integrations);
+
+        let enabled = parse_config(r#"{"version":1,"mcp":{"integrations":true}}"#).unwrap();
+        assert!(enabled.mcp.integrations);
+        for tool in [
+            "waylode_forge_context",
+            "waylode_forge_pr",
+            "waylode_forge_ci_runs",
+            "waylode_tracker_issues",
+        ] {
+            assert_eq!(refused(tool, &enabled.mcp), None, "{tool}");
+        }
+        assert_eq!(mcp_resource_refusal_with("forge", &enabled.mcp), None);
+
+        let message = refusal_message("tool", "waylode_forge_context", McpFamily::Integrations);
+        assert!(
+            message.contains("off until it is enabled")
+                && message.contains("\"integrations\": true")
+                && message.contains("tools.json"),
+            "{message}"
+        );
     }
 
     #[test]

@@ -912,7 +912,11 @@ impl WorkbenchState {
             // here is genuinely destined for the sidecar.
             return self.worker_call(&format!("work.{method}"), params, selection);
         }
-        let result = self.with_store(|store| query(store, method, input));
+        let result = if method == "items.put" {
+            self.with_store(|store| put_item_with_provenance(store, input))
+        } else {
+            self.with_store(|store| query(store, method, input))
+        };
         // When `runs.get` or `runs.list` observes a managed run that Manvi has
         // moved to `ready` with a `provider_thread_id`, refresh `peers.json` so
         // A2A callers learn its real `provider_session_id` without waiting.
@@ -1460,6 +1464,158 @@ pub(super) fn query(store: &Store, method: &str, input: &str) -> Result<Value, W
     let response = store.workbench_request(method, input)?;
     serde_json::from_str(&response)
         .map_err(|e| WorkbenchError::new("protocol_error", e.to_string()))
+}
+
+const EXTERNAL_PROVENANCE_KEYS: [&str; 4] = [
+    "source_tracker",
+    "external_key",
+    "external_id",
+    "external_url",
+];
+
+fn validate_provenance_field(key: &str, raw: &str) -> Result<String, WorkbenchError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(WorkbenchError::new(
+            "invalid_input",
+            format!("{key} must be a non-empty string or null."),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(WorkbenchError::new(
+            "invalid_input",
+            format!("{key} must not contain control characters."),
+        ));
+    }
+    if key == "external_url" {
+        return crate::task_source::validate_safe_https_url(trimmed)
+            .map_err(|e| WorkbenchError::new("invalid_input", format!("external_url: {e}")));
+    }
+    let max_chars = match key {
+        "source_tracker" => 64,
+        _ => 128,
+    };
+    if trimmed.chars().count() > max_chars {
+        return Err(WorkbenchError::new(
+            "invalid_input",
+            format!("{key} exceeds maximum length of {max_chars} characters."),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn read_item_provenance(store: &Store, id: &str) -> Result<[Option<String>; 4], WorkbenchError> {
+    use rusqlite::OptionalExtension;
+    let body: Option<String> = store
+        .connection()
+        .query_row("SELECT body FROM work_items WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+    let mut prior: [Option<String>; 4] = Default::default();
+    let Some(body) = body else {
+        return Ok(prior);
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&body) else {
+        return Ok(prior);
+    };
+    for (idx, key) in EXTERNAL_PROVENANCE_KEYS.iter().enumerate() {
+        if let Some(val) = map.get(*key).and_then(Value::as_str) {
+            prior[idx] = Some(val.to_owned());
+        }
+    }
+    Ok(prior)
+}
+
+/// Runs `items.put` against `dc-store` while preserving and persisting optional
+/// structured external provenance (`source_tracker`, `external_key`,
+/// `external_id`, `external_url`) in `work_items.body`.
+///
+/// `dc-store` validates `items.put` keys strictly and rejects unknown keys, so
+/// provenance fields are validated and stripped before forwarding to `dc-store`,
+/// then merged into `work_items.body` via SQLite `json_patch`. Omitted keys
+/// preserve existing provenance on updates; explicit `null` clears a key.
+pub(super) fn put_item_with_provenance(
+    store: &Store,
+    input: &str,
+) -> Result<Value, WorkbenchError> {
+    let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(input) else {
+        return query(store, "items.put", input);
+    };
+    let mut updates: [Option<Option<String>>; 4] = Default::default();
+    let mut saw_explicit = false;
+    for (idx, key) in EXTERNAL_PROVENANCE_KEYS.iter().enumerate() {
+        if let Some(val) = obj.remove(*key) {
+            saw_explicit = true;
+            match val {
+                Value::Null => updates[idx] = Some(None),
+                Value::String(s) => {
+                    updates[idx] = Some(Some(validate_provenance_field(key, &s)?));
+                }
+                _ => {
+                    return Err(WorkbenchError::new(
+                        "invalid_input",
+                        format!("{key} must be a string or null."),
+                    ));
+                }
+            }
+        }
+    }
+
+    let prior = match obj.get("id").and_then(Value::as_str) {
+        Some(id) if !id.is_empty() => read_item_provenance(store, id)?,
+        _ => Default::default(),
+    };
+
+    let stripped = Value::Object(obj).to_string();
+    let mut result = query(store, "items.put", &stripped)?;
+
+    let mut merged: [Option<String>; 4] = Default::default();
+    for idx in 0..EXTERNAL_PROVENANCE_KEYS.len() {
+        merged[idx] = match &updates[idx] {
+            Some(explicit) => explicit.clone(),
+            None => prior[idx].clone(),
+        };
+    }
+
+    let has_any_provenance = merged.iter().any(Option::is_some);
+    let had_prior = prior.iter().any(Option::is_some);
+    if has_any_provenance || (saw_explicit && had_prior) {
+        if let Some(item_id) = result["item"]["id"].as_str().map(str::to_owned) {
+            let mut patch = serde_json::Map::new();
+            for (idx, key) in EXTERNAL_PROVENANCE_KEYS.iter().enumerate() {
+                let value = match &merged[idx] {
+                    Some(v) => Value::String(v.clone()),
+                    None => Value::Null,
+                };
+                patch.insert((*key).to_owned(), value);
+            }
+            let patch_json = Value::Object(patch).to_string();
+            store
+                .connection()
+                .execute(
+                    "UPDATE work_items SET body = json_patch(body, ?2) WHERE id = ?1",
+                    rusqlite::params![item_id, patch_json],
+                )
+                .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+
+            if let Some(item_obj) = result.get_mut("item").and_then(Value::as_object_mut) {
+                for (idx, key) in EXTERNAL_PROVENANCE_KEYS.iter().enumerate() {
+                    match &merged[idx] {
+                        Some(v) => {
+                            item_obj.insert((*key).to_owned(), Value::String(v.clone()));
+                        }
+                        None => {
+                            item_obj.remove(*key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(result)
 }
 
 #[cfg(feature = "gui")]
@@ -2835,5 +2991,163 @@ done
             .register(reclone.to_str().unwrap(), "unused", "register-2")
             .unwrap();
         assert_eq!(again["repository"]["id"], "repo-1");
+    }
+
+    #[test]
+    fn external_provenance_persists_across_updates_and_exposes_issue_sync_on_readonly_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let output = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["init", repo.to_str().unwrap()])
+            .output_locked()
+            .unwrap();
+        assert!(output.status.success());
+        crate::test_support::trust_repo(&repo);
+
+        let db_path = dir.path().join("profile.sqlite");
+        let host = state(&db_path);
+        host.register(repo.to_str().unwrap(), "repo-1", "register-1")
+            .unwrap();
+
+        // 1. Unsafe external_url is rejected.
+        let bad_url = json!({
+            "request_id": "bad-url",
+            "id": "bad-url",
+            "expected_revision": 0,
+            "title": "Bad URL",
+            "repository_ids": ["repo-1"],
+            "primary_repository_id": "repo-1",
+            "external_url": "http://localhost:8080/issue/1"
+        });
+        assert_eq!(
+            host.request("items.put", &bad_url.to_string())
+                .unwrap_err()
+                .code,
+            "invalid_input"
+        );
+
+        // 2. Imported Linear task persists structured provenance.
+        let linear_task = json!({
+            "request_id": "lin-1",
+            "id": "lin-1",
+            "expected_revision": 0,
+            "title": "Fix OAuth redirect",
+            "repository_ids": ["repo-1"],
+            "primary_repository_id": "repo-1",
+            "source_tracker": "linear",
+            "external_key": "ENG-42",
+            "external_id": "uuid-linear-42",
+            "external_url": "https://linear.app/acme/issue/ENG-42"
+        });
+        let created = host.request("items.put", &linear_task.to_string()).unwrap();
+        assert_eq!(created["item"]["source_tracker"], "linear");
+        assert_eq!(created["item"]["external_key"], "ENG-42");
+        assert_eq!(created["item"]["external_id"], "uuid-linear-42");
+        assert_eq!(
+            created["item"]["external_url"],
+            "https://linear.app/acme/issue/ENG-42"
+        );
+
+        // 3. Subsequent items.put without provenance fields preserves them.
+        let edit_without_provenance = json!({
+            "request_id": "lin-1-edit",
+            "id": "lin-1",
+            "expected_revision": 1,
+            "title": "Fix OAuth redirect (updated)",
+            "repository_ids": ["repo-1"],
+            "primary_repository_id": "repo-1"
+        });
+        let updated = host
+            .request("items.put", &edit_without_provenance.to_string())
+            .unwrap();
+        assert_eq!(updated["item"]["source_tracker"], "linear");
+        assert_eq!(updated["item"]["external_key"], "ENG-42");
+        assert_eq!(updated["item"]["external_id"], "uuid-linear-42");
+        assert_eq!(
+            updated["item"]["external_url"],
+            "https://linear.app/acme/issue/ENG-42"
+        );
+
+        // 4. Legacy task without provenance works cleanly.
+        let plain_task = json!({
+            "request_id": "plain-1",
+            "id": "plain-1",
+            "expected_revision": 0,
+            "title": "Plain board task",
+            "repository_ids": ["repo-1"],
+            "primary_repository_id": "repo-1"
+        });
+        let plain = host.request("items.put", &plain_task.to_string()).unwrap();
+        assert!(plain["item"].get("source_tracker").is_none());
+
+        // 5. Link a GitHub issue sync row for lin-1.
+        let link_req = json!({
+            "request_id": "sync-1",
+            "id": "sync-1",
+            "expected_revision": 0,
+            "task_id": "lin-1",
+            "repo_slug": "acme/waylode",
+            "issue_number": 99
+        });
+        host.request("github_sync.link", &link_req.to_string())
+            .unwrap();
+
+        // 6. Read via Store::open_readonly + refuse_workbench_upgrades() through intake.
+        let mut ro = dc_store::Store::open_readonly(&db_path).unwrap();
+        ro.refuse_workbench_upgrades();
+        let listed =
+            super::intake::list_tasks(&ro, repo.to_str().unwrap(), None, false, 50, None).unwrap();
+        let tasks = listed["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 2);
+
+        let lin_summary = tasks
+            .iter()
+            .find(|t| t["item_id"] == "lin-1")
+            .expect("lin-1 in list");
+        assert_eq!(lin_summary["source_tracker"], "linear");
+        assert_eq!(lin_summary["external_key"], "ENG-42");
+        assert_eq!(lin_summary["external_id"], "uuid-linear-42");
+        assert_eq!(
+            lin_summary["external_url"],
+            "https://linear.app/acme/issue/ENG-42"
+        );
+        assert_eq!(lin_summary["issue_sync"]["repo_slug"], "acme/waylode");
+        assert_eq!(lin_summary["issue_sync"]["issue_number"], 99);
+
+        let plain_summary = tasks
+            .iter()
+            .find(|t| t["item_id"] == "plain-1")
+            .expect("plain-1 in list");
+        assert!(plain_summary["source_tracker"].is_null());
+        assert!(plain_summary["external_key"].is_null());
+        assert!(plain_summary["external_id"].is_null());
+        assert!(plain_summary["external_url"].is_null());
+        assert!(plain_summary["issue_sync"].is_null());
+
+        let detail = super::intake::get_task(&ro, repo.to_str().unwrap(), "lin-1").unwrap();
+        assert_eq!(detail["task"]["source_tracker"], "linear");
+        assert_eq!(detail["task"]["external_key"], "ENG-42");
+        assert_eq!(detail["issue_sync"]["repo_slug"], "acme/waylode");
+        assert_eq!(detail["issue_sync"]["issue_number"], 99);
+
+        let plain_detail = super::intake::get_task(&ro, repo.to_str().unwrap(), "plain-1").unwrap();
+        assert!(plain_detail["task"].get("source_tracker").is_none());
+        assert!(plain_detail["issue_sync"].is_null());
+
+        // 7. Explicit null clears a provenance field while preserving others.
+        let clear_url = json!({
+            "request_id": "lin-1-clear-url",
+            "id": "lin-1",
+            "expected_revision": 2,
+            "title": "Fix OAuth redirect (updated)",
+            "repository_ids": ["repo-1"],
+            "primary_repository_id": "repo-1",
+            "external_url": null
+        });
+        let cleared = host.request("items.put", &clear_url.to_string()).unwrap();
+        assert_eq!(cleared["item"]["source_tracker"], "linear");
+        assert!(cleared["item"].get("external_url").is_none());
     }
 }

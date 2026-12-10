@@ -2078,6 +2078,86 @@
     ],
     "type": "object"
   },
+  "waylode_forge_ci_runs": {
+    "additionalProperties": false,
+    "properties": {
+      "branch": {
+        "description": "Optional branch name filter (case-insensitive exact match) (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "limit": {
+        "description": "Maximum workflow or pipeline runs to return (default 20, max 50)",
+        "maximum": 50,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "status": {
+        "description": "Optional status, conclusion, or classified outcome filter (e.g. 'failed', 'in_progress', 'completed') (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_forge_context": {
+    "additionalProperties": false,
+    "properties": {
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_forge_pr": {
+    "additionalProperties": false,
+    "properties": {
+      "include_diff": {
+        "description": "Include bounded unified diff (GitHub) or per-file diffstat (Bitbucket); default false",
+        "type": "boolean"
+      },
+      "max_diff_bytes": {
+        "description": "Maximum inline diff bytes on a UTF-8 line boundary (default 65536, max 524288)",
+        "maximum": 524288,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "pr_number": {
+        "description": "Pull request or merge request number (>= 1)",
+        "maximum": 1000000000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "pr_number"
+    ],
+    "type": "object"
+  },
   "waylode_get_task": {
     "additionalProperties": false,
     "properties": {
@@ -3545,6 +3625,84 @@
     },
     "required": [
       "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_tracker_issues": {
+    "additionalProperties": false,
+    "properties": {
+      "assignee": {
+        "description": "Optional assignee filter substring (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "email": {
+        "description": "Optional Jira Cloud account email paired with JIRA_API_TOKEN (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "jql": {
+        "description": "Optional Jira JQL query paired with site_base_url (at most 1024 bytes, UTF-8)",
+        "maxLength": 1024,
+        "minLength": 1,
+        "type": "string"
+      },
+      "labels": {
+        "description": "Optional label filters (issues must match all listed labels) (at most 32 items, each at most 128 bytes, UTF-8)",
+        "items": {
+          "maxLength": 128,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "type": "array"
+      },
+      "limit": {
+        "description": "Maximum sanitized issues to return (default 20, max 50)",
+        "maximum": 50,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "site_base_url": {
+        "description": "Optional HTTPS Jira Cloud/Server base URL for direct JQL queries (SSRF-validated) (at most 2048 bytes, UTF-8)",
+        "maxLength": 2048,
+        "minLength": 1,
+        "type": "string"
+      },
+      "source": {
+        "description": "External issue tracker source to query: 'github', 'linear', 'jira', or 'trello'",
+        "enum": [
+          "github",
+          "linear",
+          "jira",
+          "trello"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "state": {
+        "description": "Optional issue state filter (e.g. 'open', 'closed', 'in_progress', 'all') (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "team_key": {
+        "description": "Optional Linear team key filter (e.g. 'ENG') (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "source"
     ],
     "type": "object"
   },
