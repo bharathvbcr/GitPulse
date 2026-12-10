@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
+import { get } from "svelte/store";
 import {
   applyUiScale,
+  effectiveCssScale,
   MAX_UI_SCALE,
   MIN_UI_SCALE,
   normalizeUiScale,
+  pageZoom,
 } from "./uiScale";
 
 function fakeRoot() {
@@ -49,6 +52,8 @@ describe("applyUiScale", () => {
     await applyUiScale(1.5, { setZoom: async () => {}, root });
 
     expect(root.props.get("--ui-font-scale")).toBe("1");
+    expect(get(pageZoom)).toBe(1.5);
+    expect(get(effectiveCssScale)).toBe(1);
   });
 
   it("writes the variable to the element the stylesheet reads it from", async () => {
@@ -60,6 +65,8 @@ describe("applyUiScale", () => {
 
     expect(mode).toBe("css-fallback");
     expect(root.props.get("--ui-font-scale")).toBe("1.25");
+    expect(get(pageZoom)).toBe(1);
+    expect(get(effectiveCssScale)).toBe(1.25);
   });
 
   it("falls back to CSS when the native zoom call is refused", async () => {
@@ -72,6 +79,8 @@ describe("applyUiScale", () => {
 
     expect(mode).toBe("css-fallback");
     expect(root.props.get("--ui-font-scale")).toBe("1.4");
+    expect(get(pageZoom)).toBe(1);
+    expect(get(effectiveCssScale)).toBe(1.4);
   });
 
   it("clamps before the value reaches either mechanism", async () => {

@@ -575,7 +575,7 @@ describe("DiffFileRail row height floor", () => {
     try {
       densityStore.setDensity("spacious");
       const spaciousBody = render(DiffFileRail, { props: props() }).body;
-      expect(spaciousBody).toContain("height: 26px");
+      expect(spaciousBody).toContain("height: 30px");
       expect(spaciousBody).not.toContain("height: 22px");
 
       densityStore.setDensity("compact");

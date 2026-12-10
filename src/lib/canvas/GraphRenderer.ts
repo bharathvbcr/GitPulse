@@ -2,6 +2,7 @@ import { clamp01 } from "../motion/easing";
 import { getBranchColor } from "./Palette";
 import type { Appearance } from "../ui/color/derive";
 import type { Density } from "../ui/appearance/density";
+import { normalizeUiScale } from "../ui/uiScale";
 import { authorColor, authorIdentity } from "../authors/authorIdentity";
 import {
   buildIncomingEdgeIndex,
@@ -121,6 +122,23 @@ export const GRAPH_DENSITY_CONFIGS: Record<Density, GraphRenderConfig> = {
   },
 };
 
+/**
+ * Resolves the three-step graph render config scaled by `cssScale`
+ * (`effectiveCssScale`: `1` under native webview zoom, normalized `uiFontScale`
+ * under CSS fallback) so canvas rows and DOM `CommitRow` heights always match.
+ */
+export function resolveGraphDensityConfig(
+  density: Density,
+  cssScale: number = 1,
+): GraphRenderConfig {
+  const base = GRAPH_DENSITY_CONFIGS[density] ?? GRAPH_DENSITY_CONFIGS.comfortable;
+  const safeScale = normalizeUiScale(cssScale);
+  return {
+    ...base,
+    rowHeight: Math.max(1, Math.round(base.rowHeight * safeScale)),
+  };
+}
+
 export const DEFAULT_CONFIG: GraphRenderConfig = DENSITY_CONFIGS.spacious;
 
 const OPAQUE_FALLBACK_BACKGROUND = "#0d1117";
@@ -236,6 +254,13 @@ export interface AvatarStyle {
 export const AVATAR_STYLES: Record<DensityMode, AvatarStyle> = {
   spacious: { radius: 8, fontPx: 9 },
   compact: { radius: 6, fontPx: 7 },
+};
+
+/** Three-step avatar geometry matching `Density` (`compact` / `comfortable` / `spacious`). */
+export const GRAPH_AVATAR_STYLES: Record<Density, AvatarStyle> = {
+  compact: AVATAR_STYLES.compact,
+  comfortable: AVATAR_STYLES.spacious,
+  spacious: { radius: 9, fontPx: 10 },
 };
 
 /** Extra hit slop around the avatar disc, matching the node's forgiveness. */
@@ -506,14 +531,18 @@ export class GraphRenderer {
     return { ...this.config };
   }
 
+  public setConfig(config: Partial<GraphRenderConfig>): void {
+    this.config = { ...this.config, ...config };
+  }
+
   public setDensity(mode: DensityMode): void {
     this.config = { ...this.config, ...DENSITY_CONFIGS[mode] };
     this.avatarStyle = AVATAR_STYLES[mode];
   }
 
-  public setGlobalDensity(density: Density): void {
-    this.config = { ...this.config, ...GRAPH_DENSITY_CONFIGS[density] };
-    this.avatarStyle = density === "compact" ? AVATAR_STYLES.compact : AVATAR_STYLES.spacious;
+  public setGlobalDensity(density: Density, cssScale: number = 1): void {
+    this.config = { ...this.config, ...resolveGraphDensityConfig(density, cssScale) };
+    this.avatarStyle = GRAPH_AVATAR_STYLES[density] ?? GRAPH_AVATAR_STYLES.comfortable;
   }
 
   /** The avatar metrics matching the current density (exposed for hit-testing parity). */

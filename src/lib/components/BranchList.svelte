@@ -65,7 +65,7 @@
   } from "../sidebar/metrics";
   import { formatTimestamp, timestampTitle } from "../ui/timestampStyle";
   import { plural } from "../format";
-  import { densityStore } from "../stores/densityStore";
+  import { effectiveCssScale } from "../ui/uiScale";
   import { portal } from "../dom/portal";
   import ChurnBar from "./ChurnBar.svelte";
   import {
@@ -110,11 +110,15 @@
   // own content and desynchronises the window.
   let rowLayout = $derived($interfaceStore.branchRowLayout);
   /** Section headers, folder headers and tag rows: always one line. */
-  let HEADER_HEIGHT = $derived(branchRowHeight($densityStore));
+  let HEADER_HEIGHT = $derived(branchRowHeight($interfaceStore.density, $effectiveCssScale));
   /** Branch rows: three lines unless the reader asked for a denser list. */
-  let BRANCH_HEIGHT = $derived(sidebarRowHeight("branch", $densityStore, rowLayout));
+  let BRANCH_HEIGHT = $derived(
+    sidebarRowHeight("branch", $interfaceStore.density, rowLayout, $effectiveCssScale),
+  );
   /** Paginated remote section footer (`Showing X of Y` + load actions). */
-  let PAGER_HEIGHT = $derived(sidebarRowHeight("section-pager", $densityStore, rowLayout));
+  let PAGER_HEIGHT = $derived(
+    sidebarRowHeight("section-pager", $interfaceStore.density, rowLayout, $effectiveCssScale),
+  );
   /** The same answer `sidebarRowHeight` reads, so markup and height agree. */
   let rowLines = $derived(branchRowLines(rowLayout));
   let multiLine = $derived(rowLines > 1);
@@ -122,7 +126,7 @@
   // Compact stays genuinely tight. Class literals are spelled out in full so
   // Tailwind's scanner sees every variant.
   let gapBand = $derived(
-    $densityStore === "compact"
+    $interfaceStore.density === "compact"
       ? "mb-1"
       : $interfaceStore.density === "spacious"
         ? "mb-2"
@@ -155,7 +159,7 @@
     return "ring-border/60 hover:bg-surfaceHover hover:ring-border";
   }
   let gapChips = $derived(
-    $densityStore === "compact"
+    $interfaceStore.density === "compact"
       ? "mb-1.5"
       : $interfaceStore.density === "spacious"
         ? "mb-2.5"
@@ -164,7 +168,7 @@
   // The list's bottom padding clears the last row off the edge once the fade
   // is gone at the end of the list.
   let scrollerAir = $derived(
-    $densityStore === "compact"
+    $interfaceStore.density === "compact"
       ? "pb-1"
       : $interfaceStore.density === "spacious"
         ? "pb-3"
@@ -274,7 +278,9 @@
   // A second source of geometry is exactly how a variable-height list starts
   // scrolling to the wrong row.
   let rowHeights = $derived(
-    allRows.map((row) => sidebarRowHeight(row.kind, $densityStore, rowLayout))
+    allRows.map((row) =>
+      sidebarRowHeight(row.kind, $interfaceStore.density, rowLayout, $effectiveCssScale),
+    ),
   );
   let rowOffsets = $derived(buildRowOffsets(rowHeights));
 

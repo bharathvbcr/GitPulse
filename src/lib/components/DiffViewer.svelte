@@ -20,9 +20,9 @@
   } from "../diff/highlight";
   import type { SupportedLanguage, SyntaxToken } from "../files/syntaxHighlight";
   import { get } from "svelte/store";
-  import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { rowHeight, scaledRowHeight } from "../ui/density";
+  import { resolveRowHeight } from "../ui/density";
+  import { effectiveCssScale } from "../ui/uiScale";
   import { extendVisibleLabel } from "../ui/accessibleLabel";
   import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
 
@@ -302,7 +302,7 @@
   // half-million-line agent diff render exactly like a twenty-line one.
   // Row height follows both Density and UI font scale so zoomed code never clips.
   let ROW_HEIGHT = $derived(
-    scaledRowHeight(rowHeight("diff", $densityStore), Math.round(($interfaceStore.uiFontScale || 1) * 100)),
+    resolveRowHeight("diff", $interfaceStore.density, $effectiveCssScale),
   );
   const OVERSCAN = 20;
   /** Beyond this, even the light parse stops being worth its memory. */

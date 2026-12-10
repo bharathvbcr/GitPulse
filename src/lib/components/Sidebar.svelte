@@ -113,6 +113,8 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import ScrollCue from "./ScrollCue.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { resolveRowHeight } from "../ui/density";
+  import { effectiveCssScale } from "../ui/uiScale";
   import { prefersReducedMotion } from "../motion/easing";
   import { onDestroy, tick, untrack } from "svelte";
   import { motionExitMs, motionMs } from "../motion/tokens";
@@ -305,7 +307,9 @@
   // however many files changed. CHANGE_ROW_HEIGHT includes the 2px gap the rows
   // used to get from space-y-0.5; windowing positions rows by this number, so a
   // row must not wrap or grow past it.
-  const CHANGE_ROW_HEIGHT = 30;
+  const CHANGE_ROW_HEIGHT = $derived(
+    resolveRowHeight("sidebarChange", $interfaceStore.density, $effectiveCssScale),
+  );
   const MAX_LIST_ROWS = 14;
   const listHeight = (count: number) => Math.min(count, MAX_LIST_ROWS) * CHANGE_ROW_HEIGHT;
 

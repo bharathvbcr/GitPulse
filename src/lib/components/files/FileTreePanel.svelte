@@ -4,8 +4,9 @@
     FILE_TREE_COLUMN_RESIZE_KEY,
     type FileTreeColumnResizeContext,
   } from "../../files/fileTreeColumnContext";
-  import { densityStore } from "../../stores/densityStore";
-  import { rowHeight } from "../../ui/density";
+  import { interfaceStore } from "../../stores/interfaceStore";
+  import { resolveRowHeight } from "../../ui/density";
+  import { effectiveCssScale } from "../../ui/uiScale";
   import { currentRepoPath, repoStore, type FileStatus } from "../../stores/repoStore";
   import { currentHeadTip } from "../../stores/headTip";
   import { invoke } from "../../ipc/invoke";
@@ -173,7 +174,9 @@
   const isBrowseFolder = $derived(activeBrowseFolder !== null);
   const effectiveRepoPath = $derived(activeBrowseFolder?.folderPath ?? baseRepoPath);
 
-  let ROW_HEIGHT = $derived(rowHeight("fileTree", $densityStore));
+  let ROW_HEIGHT = $derived(
+    resolveRowHeight("fileTree", $interfaceStore.density, $effectiveCssScale),
+  );
   const OVERSCAN = 12;
   /**
    * Row height tracks the app-wide density switch instead of a private

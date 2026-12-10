@@ -3,8 +3,9 @@
   import type { BlameLine, BlameOptions } from "../files/types";
   import type { LineHistoryReport } from "../investigation/types";
   import { cancelCodeintelQuery, newCodeintelCancelToken } from "../codeintel/client";
-  import { densityStore } from "../stores/densityStore";
-  import { rowHeight } from "../ui/density";
+  import { interfaceStore } from "../stores/interfaceStore";
+  import { resolveRowHeight } from "../ui/density";
+  import { effectiveCssScale } from "../ui/uiScale";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { invoke } from "../ipc/invoke";
   import { Bug, CornerLeftUp, FileCode, History, ScanSearch, Search, Undo2, X } from "@lucide/svelte";
@@ -508,7 +509,9 @@
     return blameLines.filter((line) => selectionMatches(line, active, timeline));
   });
 
-  const ROW = $derived(rowHeight("blame", $densityStore));
+  const ROW = $derived(
+    resolveRowHeight("blame", $interfaceStore.density, $effectiveCssScale),
+  );
 
   let blameRootEl: HTMLDivElement | undefined = $state();
   let blameSearchOpen = $state(false);

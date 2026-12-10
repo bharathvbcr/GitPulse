@@ -3,8 +3,9 @@
   import { hostPlatform } from "../../stores/platformStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
-  import { densityStore } from "../../stores/densityStore";
-  import { CODE_ZOOM_MAX, CODE_ZOOM_MIN, rowHeight, scaledRowHeight } from "../../ui/density";
+  import { interfaceStore } from "../../stores/interfaceStore";
+  import { CODE_ZOOM_MAX, CODE_ZOOM_MIN, resolveRowHeight } from "../../ui/density";
+  import { effectiveCssScale } from "../../ui/uiScale";
   import { invoke } from "../../ipc/invoke";
   import {
     detectBackendLanguageFromPath,
@@ -141,7 +142,6 @@
     agentSend?: { repoPath: string; checkout: string };
   } = $props();
 
-  let ROW_HEIGHT = $derived(rowHeight("code", $densityStore));
   let actionBar: HTMLDivElement | undefined = $state();
   let statusBar: HTMLDivElement | undefined = $state();
   const OVERSCAN = 20;
@@ -176,7 +176,9 @@
   let showWhitespace = $state(false);
   let zoomPercent = $state(100);
   /** One height for the virtual slot and the row box, so they cannot overlap. */
-  let rowPx = $derived(scaledRowHeight(ROW_HEIGHT, zoomPercent));
+  let rowPx = $derived(
+    resolveRowHeight("code", $interfaceStore.density, $effectiveCssScale, zoomPercent),
+  );
 
   let selectedLine = $state<number | null>(null);
   let selectedLineEnd = $state<number | null>(null);

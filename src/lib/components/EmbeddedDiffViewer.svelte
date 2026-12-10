@@ -13,9 +13,9 @@
   } from "../diff/highlight";
   import type { SupportedLanguage, SyntaxToken } from "../files/syntaxHighlight";
   import { get } from "svelte/store";
-  import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { rowHeight, scaledRowHeight } from "../ui/density";
+  import { resolveRowHeight } from "../ui/density";
+  import { effectiveCssScale } from "../ui/uiScale";
   import {
     CONTEXT_EXPAND_STEP,
     expandDiffLinesWithContext,
@@ -109,11 +109,10 @@
   const MAX_RENDER_LINES = 300_000;
   const SYNTAX_MAX_LINES = 60_000;
 
+  // Same sizing as DiffViewer: three-step density, scaled only under the
+  // css-fallback UI scale so native webview zoom is not applied twice.
   let ROW_HEIGHT = $derived(
-    scaledRowHeight(
-      rowHeight("diff", $densityStore),
-      Math.round(($interfaceStore.uiFontScale || 1) * 100),
-    ),
+    resolveRowHeight("diff", $interfaceStore.density, $effectiveCssScale),
   );
 
   const diffDefaults = get(interfaceStore);

@@ -39,6 +39,9 @@
     X,
   } from "@lucide/svelte";
   import { churnLabel, truncationNote, type FileRail, type RailEntry } from "../diff/fileRail";
+  import { interfaceStore } from "../stores/interfaceStore";
+  import { resolveRowHeight } from "../ui/density";
+  import { effectiveCssScale } from "../ui/uiScale";
   import {
     activeRowIndex,
     buildRailRows,
@@ -53,8 +56,6 @@
   import { isMacOS } from "../platform";
   import { liquidSelection } from "../ui/transitions";
   import { hostPlatform } from "../stores/platformStore";
-  import { densityStore } from "../stores/densityStore";
-  import { rowHeight } from "../ui/density";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { LAYERS } from "../ui/layers";
   import EmptyState from "./EmptyState.svelte";
@@ -119,7 +120,9 @@
   } = $props();
 
   /** Row height for the windowed file list; kept in sync with ListRowButton. */
-  const railRowHeight = $derived(rowHeight("diffFileRail", $densityStore));
+  const railRowHeight = $derived(
+    resolveRowHeight("diffFileRail", $interfaceStore.density, $effectiveCssScale),
+  );
   /**
    * Below this the list fits on screen and windowing only costs a wrapper.
    * Above it, every row is a DOM node and a tab stop.

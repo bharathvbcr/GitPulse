@@ -1,5 +1,6 @@
 <script lang="ts">
-  import type { VisualCommitRow } from "../canvas/GraphRenderer";
+  import { GRAPH_DENSITY_CONFIGS, type VisualCommitRow } from "../canvas/GraphRenderer";
+  import type { Density } from "../ui/appearance/density";
   import { getBranchColor } from "../canvas/Palette";
   import {
     formatTimestamp,
@@ -52,7 +53,8 @@
   let {
     row,
     isSelected = false,
-    density = "spacious",
+    density = "comfortable",
+    rowHeight,
     timestampStyle = "relative",
     refs = [],
     onSelect,
@@ -63,7 +65,9 @@
   }: {
     row: VisualCommitRow;
     isSelected?: boolean;
-    density?: "spacious" | "compact";
+    density?: Density;
+    /** Explicit resolved pixel height from CommitTable so DOM and canvas rows stay in lockstep. */
+    rowHeight?: number;
     /**
      * Relative ("3d ago") or absolute ("2026-09-06"). A prop rather than a
      * store read: this component renders once per visible row, and it already
@@ -124,6 +128,10 @@
   });
 
   const isCompact = $derived(density === "compact");
+  const isSpacious = $derived(density === "spacious");
+  const resolvedRowHeight = $derived(
+    rowHeight ?? (GRAPH_DENSITY_CONFIGS[density] ?? GRAPH_DENSITY_CONFIGS.comfortable).rowHeight,
+  );
   const isAbsoluteTime = $derived(timestampStyle === "absolute");
 
   type ChipTone = "neutral" | "accent" | "ok" | "warn" | "danger" | "info" | "unknown";
@@ -291,7 +299,8 @@
   bind:this={rowEl}
   onkeydown={handleKeydown}
   oncontextmenu={handleContextMenu}
-  class="{isCompact ? 'h-[26px] px-2.5 gap-2 text-meta' : 'h-9 px-3 gap-3 text-xs'} flex items-center select-none transition-colors rounded-lg group {isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : 'hover:bg-surfaceHover text-textPrimary'}"
+  style="height: {resolvedRowHeight}px"
+  class="{isCompact ? 'px-2.5 gap-2 text-meta' : isSpacious ? 'px-3.5 gap-3.5 text-xs' : 'px-3 gap-3 text-xs'} flex items-center select-none transition-colors rounded-lg group {isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : 'hover:bg-surfaceHover text-textPrimary'}"
 >
   <!-- Short SHA with interactive Copy Button -->
   <button

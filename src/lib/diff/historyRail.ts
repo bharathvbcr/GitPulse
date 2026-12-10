@@ -17,6 +17,8 @@
  * load more.
  */
 import type { GraphRenderConfig } from "../canvas/GraphRenderer";
+import type { Density } from "../ui/appearance/density";
+import { resolveRowHeight, rowHeightFor } from "../ui/density";
 
 export type RailTab = "files" | "history" | "turns";
 
@@ -45,10 +47,11 @@ export function toggleTurnsView(view: RailView): RailView {
 }
 
 /**
- * One history row. The canvas is painted on this pitch and every row is laid
- * out at it, so the two must agree exactly or nodes drift off their rows.
+ * Default history row height (`comfortable` density at 1x CSS scale).
+ * The canvas is painted on this pitch and every row is laid out at it, so the
+ * two must agree exactly or nodes drift off their rows.
  */
-export const HISTORY_ROW_HEIGHT = 26;
+export const HISTORY_ROW_HEIGHT = rowHeightFor("diffHistoryRail", "comfortable");
 
 /**
  * The Graph view's geometry, narrowed for a ~250px column: 10px lanes instead
@@ -62,6 +65,21 @@ export const RAIL_GRAPH_CONFIG: GraphRenderConfig = {
   lineWidth: 1.5,
   originX: 9,
 };
+
+/**
+ * Resolves the rail graph config for the active three-step `density` and
+ * CSS-fallback scale so canvas nodes and DOM rows always share the exact same
+ * integer pixel height.
+ */
+export function railGraphConfig(
+  density: Density,
+  cssScale: number = 1,
+): GraphRenderConfig {
+  return {
+    ...RAIL_GRAPH_CONFIG,
+    rowHeight: resolveRowHeight("diffHistoryRail", density, cssScale),
+  };
+}
 
 /** The gutter never takes more than this share of the rail, so text keeps room. */
 export const MAX_GUTTER_SHARE = 0.42;
