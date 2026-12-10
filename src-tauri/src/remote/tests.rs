@@ -2356,3 +2356,81 @@ fn tunnel_completes_custom_ca_mtls_through_http_connect_proxy() {
     assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
     assert_eq!(mtls_hits.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn mdm_policy_rejects_unknown_fields_and_untrusted_plist_credentials_and_trust_roots() {
+    use super::config::{DEFAULT_KEYCHAIN_ACCESS_GROUP, LEGACY_KEYCHAIN_ACCESS_GROUP};
+    use super::mdm::{
+        load_managed_relay_policy_from_dir_with_check,
+        load_managed_relay_policy_from_plist_with_check, load_pinned_org_key_with_policy_and_check,
+        MANAGED_RELAY_POLICY_FILE, ORG_TRUST_ROOT_FILE,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Misspelled / unknown JSON fields must fail closed.
+    std::fs::write(
+        dir.path().join(MANAGED_RELAY_POLICY_FILE),
+        r#"{"realy_url": "https://byoc.corp.internal"}"#,
+    )
+    .unwrap();
+    let err = load_managed_relay_policy_from_dir_with_check(dir.path(), false, |_| Ok(true))
+        .expect_err("unknown field in managed relay policy must fail closed");
+    assert!(err.contains("malformed managed relay policy"), "{err}");
+
+    // 2. Managed Preferences plist must enforce ownership checks on referenced PEM credentials.
+    let ca_file = dir.path().join("corp-ca.pem");
+    std::fs::write(&ca_file, "dummy").unwrap();
+    let plist_path = dir.path().join("dev.vbcr.waylode.plist");
+    std::fs::write(
+        &plist_path,
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>RelayUrl</key><string>https://byoc.corp.internal</string>
+  <key>CustomCaPemPath</key><string>{}</string>
+</dict></plist>"#,
+            ca_file.display()
+        ),
+    )
+    .unwrap();
+    let ca_clone = ca_file.clone();
+    let err = load_managed_relay_policy_from_plist_with_check(&plist_path, true, |p| {
+        Ok(p != ca_clone.as_path())
+    })
+    .expect_err("plist referencing non-admin-owned CA file must fail closed");
+    assert!(
+        err.contains("is not root-owned/non-writable"),
+        "unexpected error: {err}"
+    );
+    let ok = load_managed_relay_policy_from_plist_with_check(&plist_path, true, |_| Ok(true))
+        .expect("plist with admin-owned CA file succeeds")
+        .expect("policy present");
+    assert_eq!(ok.custom_ca_pem_path.as_deref(), Some(ca_file.as_path()));
+
+    // 3. Fallback org_trust_root.pub must fail closed when not admin-owned/non-writable.
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[0x77u8; 32]);
+    let vk = sk.verifying_key();
+    let hex_key = waylode_protocol::canonical::hex_encode(vk.as_bytes());
+    let trust_root = dir.path().join(ORG_TRUST_ROOT_FILE);
+    std::fs::write(&trust_root, &hex_key).unwrap();
+    assert!(
+        load_pinned_org_key_with_policy_and_check(dir.path(), None, |_| Ok(false)).is_none(),
+        "user-writable org_trust_root.pub must be rejected fail-closed"
+    );
+    let loaded = load_pinned_org_key_with_policy_and_check(dir.path(), None, |_| Ok(true))
+        .expect("admin-owned org_trust_root.pub should be accepted");
+    assert_eq!(loaded.as_bytes(), vk.as_bytes());
+
+    // 4. PlatformTrustAnchor includes legacy GitPulse access group as read fallback for default group.
+    let default_anchor = PlatformTrustAnchor::new(DEFAULT_KEYCHAIN_ACCESS_GROUP);
+    assert_eq!(
+        default_anchor.access_groups_for_read(),
+        vec![DEFAULT_KEYCHAIN_ACCESS_GROUP, LEGACY_KEYCHAIN_ACCESS_GROUP]
+    );
+    let custom_anchor = PlatformTrustAnchor::new("com.example.custom");
+    assert_eq!(
+        custom_anchor.access_groups_for_read(),
+        vec!["com.example.custom"]
+    );
+}

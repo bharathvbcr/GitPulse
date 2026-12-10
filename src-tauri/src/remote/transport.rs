@@ -181,9 +181,12 @@ pub fn relay_tls_config_from_roots_and_options(
 
 fn read_pem_file_zeroized(path: &Path, label: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     use std::io::Read as _;
-    let meta = std::fs::metadata(path)
+    let meta = std::fs::symlink_metadata(path)
         .map_err(|_| format!("{label} '{}' could not be read", path.display()))?;
-    if !meta.is_file() {
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing symlink {label} '{}'", path.display()));
+    }
+    if !meta.file_type().is_file() {
         return Err(format!(
             "{label} '{}' is not a regular file",
             path.display()
@@ -198,7 +201,15 @@ fn read_pem_file_zeroized(path: &Path, label: &str) -> Result<Zeroizing<Vec<u8>>
             path.display()
         ));
     }
-    let file = std::fs::File::open(path)
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
         .map_err(|_| format!("{label} '{}' could not be opened", path.display()))?;
     let mut buf = Zeroizing::new(Vec::new());
     file.take(MAX_PEM_FILE_BYTES + 1)

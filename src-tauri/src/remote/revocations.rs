@@ -122,6 +122,20 @@ impl PlatformTrustAnchor {
         &self.access_group
     }
 
+    /// Ordered Keychain access groups checked on read. When using the default
+    /// Waylode access group, falls back to the legacy GitPulse access group so
+    /// upgraded installations continue to find existing trust anchors.
+    pub(crate) fn access_groups_for_read(&self) -> Vec<&str> {
+        if self.access_group == crate::remote::config::DEFAULT_KEYCHAIN_ACCESS_GROUP {
+            vec![
+                self.access_group.as_str(),
+                crate::remote::config::LEGACY_KEYCHAIN_ACCESS_GROUP,
+            ]
+        } else {
+            vec![self.access_group.as_str()]
+        }
+    }
+
     fn read_fixed_32(&self, account: &str) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
         match self.keychain_status() {
             KeychainStatus::Unlocked { .. } => {}
@@ -134,7 +148,22 @@ impl PlatformTrustAnchor {
         }
         #[cfg(target_os = "macos")]
         {
-            macos_data_protection::read_item_32(&self.access_group, &self.service, account)
+            let groups = self.access_groups_for_read();
+            let mut last_err = None;
+            for (idx, group) in groups.iter().enumerate() {
+                match macos_data_protection::read_item_32(group, &self.service, account) {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(err @ TrustAnchorError::Unavailable(_)) if idx + 1 < groups.len() => {
+                        last_err = Some(err);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                TrustAnchorError::Unavailable(format!(
+                    "Keychain trust anchor '{account}' not provisioned"
+                ))
+            }))
         }
         #[cfg(not(target_os = "macos"))]
         {

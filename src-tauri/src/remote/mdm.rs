@@ -44,6 +44,7 @@ const MAX_TRUST_ROOT_FILE_BYTES: u64 = 4096;
 
 /// Enterprise MDM-managed relay endpoint, PKI, proxy, and org trust-root policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManagedRelayPolicy {
     /// Pinned relay endpoint (`https://...` or `wss://...`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -186,7 +187,7 @@ pub(crate) fn validate_proxy_url(raw: &str) -> Result<Url, String> {
 }
 
 /// Normalizes a relay URL for HTTP/HTTPS callers (`wss://` -> `https://`,
-/// loopback `ws://` -> `http://`).
+/// loopback unencrypted WebSocket -> `http://`).
 pub fn normalize_http_relay_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Ok(mut parsed) = Url::parse(trimmed) {
@@ -206,7 +207,7 @@ pub fn normalize_http_relay_url(raw: &str) -> String {
 }
 
 /// Normalizes a relay URL for WebSocket callers (`https://` -> `wss://`,
-/// loopback `http://` -> `ws://`).
+/// loopback `http://` -> unencrypted WebSocket).
 pub fn normalize_ws_relay_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Ok(mut parsed) = Url::parse(trimmed) {
@@ -372,24 +373,43 @@ where
     policy.validate(Some(dir))?;
 
     if require_admin_ownership {
-        for pem_path in [
-            policy.custom_ca_pem_path.as_deref(),
-            policy.client_cert_pem_path.as_deref(),
-            policy.client_key_pem_path.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if !ownership_check(pem_path)? {
-                return Err(format!(
-                    "managed relay credential '{}' is not root-owned/non-writable",
-                    pem_path.display()
-                ));
-            }
-        }
+        verify_managed_credentials_ownership(&policy, &ownership_check)?;
     }
 
     Ok(Some(policy))
+}
+
+fn verify_managed_credentials_ownership<F>(
+    policy: &ManagedRelayPolicy,
+    ownership_check: &F,
+) -> Result<(), String>
+where
+    F: Fn(&Path) -> Result<bool, String>,
+{
+    for pem_path in [
+        policy.custom_ca_pem_path.as_deref(),
+        policy.client_cert_pem_path.as_deref(),
+        policy.client_key_pem_path.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(parent) = pem_path.parent() {
+            if !ownership_check(parent)? {
+                return Err(format!(
+                    "managed relay credential dir '{}' is not root-owned/non-writable",
+                    parent.display()
+                ));
+            }
+        }
+        if !ownership_check(pem_path)? {
+            return Err(format!(
+                "managed relay credential '{}' is not root-owned/non-writable",
+                pem_path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn extract_plist_string(raw: &str, key: &str) -> Option<String> {
@@ -491,26 +511,24 @@ where
         return Ok(None);
     }
     policy.validate(None)?;
+    if require_admin_ownership {
+        verify_managed_credentials_ownership(&policy, &ownership_check)?;
+    }
     Ok(Some(policy))
 }
 
 #[cfg(test)]
 mod test_override {
     use super::ManagedRelayPolicy;
-    use std::sync::{Mutex, OnceLock};
+    use std::cell::RefCell;
 
-    static OVERRIDE: OnceLock<Mutex<Option<Result<Option<ManagedRelayPolicy>, String>>>> =
-        OnceLock::new();
-
-    fn slot() -> &'static Mutex<Option<Result<Option<ManagedRelayPolicy>, String>>> {
-        OVERRIDE.get_or_init(|| Mutex::new(None))
+    thread_local! {
+        static OVERRIDE: RefCell<Option<Result<Option<ManagedRelayPolicy>, String>>> =
+            const { RefCell::new(None) };
     }
 
     pub(crate) fn current() -> Option<Result<Option<ManagedRelayPolicy>, String>> {
-        slot()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        OVERRIDE.with(|cell| cell.borrow().clone())
     }
 
     pub struct ManagedPolicyTestGuard {
@@ -519,20 +537,16 @@ mod test_override {
 
     impl Drop for ManagedPolicyTestGuard {
         fn drop(&mut self) {
-            let mut guard = slot()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = self.prev.take();
+            OVERRIDE.with(|cell| {
+                *cell.borrow_mut() = self.prev.take();
+            });
         }
     }
 
     pub fn set_test_managed_relay_policy(
         value: Result<Option<ManagedRelayPolicy>, String>,
     ) -> ManagedPolicyTestGuard {
-        let mut guard = slot()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prev = guard.replace(value);
+        let prev = OVERRIDE.with(|cell| cell.borrow_mut().replace(value));
         ManagedPolicyTestGuard { prev }
     }
 }
@@ -590,6 +604,21 @@ pub fn load_pinned_org_key_with_policy(
     config_dir: &Path,
     managed_policy: Option<&ManagedRelayPolicy>,
 ) -> Option<VerifyingKey> {
+    load_pinned_org_key_with_policy_and_check(
+        config_dir,
+        managed_policy,
+        is_admin_owned_non_writable,
+    )
+}
+
+pub(crate) fn load_pinned_org_key_with_policy_and_check<F>(
+    config_dir: &Path,
+    managed_policy: Option<&ManagedRelayPolicy>,
+    ownership_check: F,
+) -> Option<VerifyingKey>
+where
+    F: Fn(&Path) -> Result<bool, String>,
+{
     if let Some(policy) = managed_policy {
         match policy.pinned_org_verifying_key() {
             Ok(Some(vk)) => return Some(vk),
@@ -629,6 +658,33 @@ pub fn load_pinned_org_key_with_policy(
     }
 
     for candidate in candidates {
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                log::error!(
+                    target: "wayloded",
+                    "refused org trust root '{}': stat failed: {err}",
+                    candidate.display()
+                );
+                return None;
+            }
+        }
+        let parent_ok = candidate
+            .parent()
+            .map(&ownership_check)
+            .transpose()
+            .unwrap_or(Some(false))
+            .unwrap_or(false);
+        let file_ok = ownership_check(&candidate).unwrap_or(false);
+        if !parent_ok || !file_ok {
+            log::error!(
+                target: "wayloded",
+                "refused org trust root '{}': file or parent directory is not root-owned/non-writable",
+                candidate.display()
+            );
+            return None;
+        }
         match read_trust_root_file_safe(&candidate) {
             Ok(Some(raw)) => {
                 return match parse_ed25519_verifying_key(&raw) {
