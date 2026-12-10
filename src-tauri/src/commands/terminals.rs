@@ -271,6 +271,20 @@ pub async fn cmd_terminal_write(
     crate::terminal::write_async(&state, session_id, data, binary.unwrap_or(false)).await
 }
 
+/// Validates and feeds a programmatic reference (element context, `@file`, or
+/// bracketed code block) into a live session's PTY, rejecting C0, DEL, and C1
+/// control characters and single-line newlines on the host before writing.
+#[tauri::command(async)]
+pub async fn cmd_terminal_write_reference(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_id: String,
+    data: String,
+    bracketed: Option<bool>,
+) -> Result<(), String> {
+    crate::terminal::write_reference_async(&state, session_id, data, bracketed.unwrap_or(false))
+        .await
+}
+
 /// Wakes an idle `agy` terminal tab when unread peer messages are waiting in
 /// `agent_mailbox`, without claiming mailbox envelopes upfront and only after
 /// verifying `"agy"` is the foreground process under the session's child mutex.

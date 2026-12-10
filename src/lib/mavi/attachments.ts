@@ -2,11 +2,15 @@
  * Pure attachment helpers shared across Mavi's store, composer, and timeline.
  */
 import { relativeTo } from "./rows";
+import type { ElementHandoffPayload } from "../browser/elementPicker";
+import { pickDisplayLabel } from "../browser/elementPicker";
 import type {
   MaviAttachmentDraft,
   MaviAttachmentInfo,
   MaviAttachmentInput,
   MaviAttachmentKind,
+  MaviElementContext,
+  MaviElementPickContext,
 } from "./types";
 
 export const MAX_MAVI_ATTACHMENTS = 12;
@@ -108,6 +112,7 @@ export function attachmentDraftFromInfo(
     sizeBytes: info.sizeBytes,
     ...(info.previewDataUrl !== undefined ? { previewDataUrl: info.previewDataUrl } : {}),
     ...(info.warning !== undefined ? { warning: info.warning } : {}),
+    ...(info.elementContext !== undefined ? { elementContext: info.elementContext } : {}),
   };
 }
 
@@ -196,6 +201,7 @@ export function toAttachmentInputs(
     mimeType: draft.mimeType,
     ...(!draft.path && draft.dataBase64 ? { dataBase64: draft.dataBase64 } : {}),
     sizeBytes: draft.sizeBytes,
+    ...(draft.elementContext ? { elementContext: draft.elementContext } : {}),
   }));
 }
 
@@ -209,6 +215,9 @@ export function formatAttachmentsForPlainPrompt(
   if (drafts.length === 0) return trimmed;
 
   const lines = drafts.map((draft) => {
+    if (draft.kind === "element_context") {
+      return `- ${draft.name} (element context)`;
+    }
     const label =
       (draft.path && root ? relativeTo(draft.path, root) : null) ??
       draft.relativePath ??
@@ -385,4 +394,163 @@ export function formatBytes(bytes: number | null | undefined): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KiB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GiB`;
+}
+
+function stripElementControls(raw: string, maxChars: number): string {
+  return raw
+    .replace(/[\r\n\x00-\x1f\x7f-\x9f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxChars);
+}
+
+function estimatedBase64Bytes(b64: string): number {
+  const trimmed = b64.trim();
+  if (!trimmed) return 0;
+  const padding = trimmed.endsWith("==") ? 2 : trimmed.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((trimmed.length * 3) / 4) - padding);
+}
+
+/**
+ * Converts a browser `ElementHandoffPayload` into staged Mavi composer drafts
+ * (the optional PNG image draft + the structured `element_context` draft).
+ *
+ * For cross-host SSH Mavi threads, local temporary PNG paths are unreachable on
+ * the remote host, so image attachments are staged as inline base64 within
+ * `MAX_MAVI_IMAGE_BYTES` (5 MiB) or surfaced with a warning instead of staging
+ * an unusable local path.
+ */
+export function buildElementHandoffDrafts(
+  payload: ElementHandoffPayload,
+  options: { isSsh: boolean; root: string | null },
+): { drafts: MaviAttachmentDraft[]; warning: string | null } {
+  const drafts: MaviAttachmentDraft[] = [];
+  let warning: string | null = null;
+
+  if (payload.captureMode !== "none" && (payload.imageBase64 || payload.imagePath)) {
+    const mimeType = payload.imageMimeType ?? "image/png";
+    const imageSize =
+      payload.imageSizeBytes ?? (payload.imageBase64 ? estimatedBase64Bytes(payload.imageBase64) : null);
+    const imageName =
+      payload.picks.length === 1
+        ? `${pickDisplayLabel(payload.picks[0]!).replace(/[^a-zA-Z0-9._#-]+/g, "-").slice(0, 40) || "element"}.png`
+        : payload.picks.length > 1
+          ? `elements-${payload.picks.length}.png`
+          : "viewport.png";
+
+    if (options.isSsh) {
+      if (payload.imageBase64 && (imageSize === null || imageSize <= MAX_MAVI_IMAGE_BYTES)) {
+        drafts.push({
+          id: nextAttachmentId(),
+          path: null,
+          relativePath: null,
+          name: imageName,
+          kind: "image",
+          mimeType,
+          sizeBytes: imageSize,
+          dataBase64: payload.imageBase64,
+          previewDataUrl: payload.previewDataUrl ?? `data:${mimeType};base64,${payload.imageBase64}`,
+        });
+      } else if (imageSize !== null && imageSize > MAX_MAVI_IMAGE_BYTES) {
+        warning = `Element screenshot (${formatBytes(imageSize)}) exceeds the 5.0 MiB inline limit for SSH Mavi threads and was not attached.`;
+      } else {
+        warning = "Element screenshot could not be encoded inline for the SSH Mavi thread and was not attached.";
+      }
+    } else if (payload.imageBase64 && (imageSize === null || imageSize <= MAX_MAVI_IMAGE_BYTES)) {
+      drafts.push({
+        id: nextAttachmentId(),
+        path: payload.imagePath,
+        relativePath: payload.imagePath && options.root ? relativeTo(payload.imagePath, options.root) : null,
+        name: imageName,
+        kind: "image",
+        mimeType,
+        sizeBytes: imageSize,
+        ...(!payload.imagePath ? { dataBase64: payload.imageBase64 } : {}),
+        previewDataUrl: payload.previewDataUrl ?? `data:${mimeType};base64,${payload.imageBase64}`,
+      });
+    } else if (payload.imagePath) {
+      drafts.push({
+        id: nextAttachmentId(),
+        path: payload.imagePath,
+        relativePath: options.root ? relativeTo(payload.imagePath, options.root) : null,
+        name: imageName,
+        kind: "image",
+        mimeType,
+        sizeBytes: imageSize,
+        ...(payload.previewDataUrl ? { previewDataUrl: payload.previewDataUrl } : {}),
+      });
+    }
+  }
+
+  if (payload.picks.length > 0) {
+    const picks: MaviElementPickContext[] = payload.picks.slice(0, 16).map((pick) => {
+      const styles: string[] = [];
+      if (payload.includeStyles && pick.styles) {
+        const entries: readonly [keyof typeof pick.styles, string][] = [
+          ["display", "display"],
+          ["position", "position"],
+          ["font_size", "font-size"],
+          ["color", "color"],
+          ["background_color", "background-color"],
+          ["gap", "gap"],
+          ["border_radius", "border-radius"],
+        ];
+        for (const [key, prop] of entries) {
+          const val = stripElementControls(pick.styles[key] ?? "", 64);
+          if (!val || val === "none" || val === "normal" || val === "0px" || val === "auto" || val === "rgba(0, 0, 0, 0)") {
+            continue;
+          }
+          styles.push(`${prop}: ${val}`);
+        }
+      }
+      const ancestors: string[] = [];
+      if (payload.includeAncestors && pick.ancestors?.length) {
+        for (const node of [...pick.ancestors].reverse().slice(-4)) {
+          const label = stripElementControls(pickDisplayLabel(node), 128);
+          if (label) ancestors.push(label);
+        }
+      }
+      return {
+        selector: stripElementControls(pick.selector || pick.tag || "element", 512) || "element",
+        shortSelector: stripElementControls(pick.short_selector ?? "", 160) || null,
+        tag: stripElementControls(pick.tag ?? "", 64).toLowerCase(),
+        url: stripElementControls(pick.url ?? "", 1024) || null,
+        text: stripElementControls(pick.text ?? "", 512) || null,
+        testId: stripElementControls(pick.test_id ?? "", 128) || null,
+        role: stripElementControls(pick.role ?? "", 64) || null,
+        accessibleName: stripElementControls(pick.accessible_name ?? "", 256) || null,
+        width: Number.isFinite(pick.rect.width) ? Math.max(0, Math.round(pick.rect.width)) : null,
+        height: Number.isFinite(pick.rect.height) ? Math.max(0, Math.round(pick.rect.height)) : null,
+        ...(pick.in_shadow_dom ? { inShadowDom: true, shadowHost: stripElementControls(pick.shadow_host ?? "", 256) || null } : {}),
+        ...(pick.in_iframe ? { inIframe: true, frameUrl: stripElementControls(pick.frame_url ?? "", 512) || null } : {}),
+        ...(ancestors.length > 0 ? { ancestors } : {}),
+        ...(styles.length > 0 ? { styles } : {}),
+      };
+    });
+
+    const elementContext: MaviElementContext = {
+      url: stripElementControls(payload.picks[0]?.url ?? "", 1024) || null,
+      note: stripElementControls(payload.note ?? "", 1024) || null,
+      picks,
+    };
+
+    const name =
+      picks.length === 1
+        ? pickDisplayLabel(payload.picks[0]!)
+        : `${picks.length} elements`;
+    const serializedLen = new TextEncoder().encode(JSON.stringify(elementContext)).length;
+
+    drafts.push({
+      id: nextAttachmentId(),
+      path: null,
+      relativePath: null,
+      name,
+      kind: "element_context",
+      mimeType: "application/json",
+      sizeBytes: serializedLen,
+      elementContext,
+    });
+  }
+
+  return { drafts, warning };
 }

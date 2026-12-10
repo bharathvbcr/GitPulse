@@ -60,6 +60,26 @@ describe("pickRecipient", () => {
   it("matches a checkout by identity, not by spelling", () => {
     expect(pickRecipient([tab("a", "claude", "/work/repo/"), tab("b", "claude", wt)], { checkout: "/work/repo" })?.id).toBe("a");
   });
+
+  it("ranks Mavi threads ahead of terminal agent tabs and both ahead of shells within a checkout", () => {
+    const candidates = [
+      tab("sh", "shell", main, { visible: true }),
+      tab("ag", "claude", main, { visible: true }),
+      tab("mv", "mavi", main, { kind: "mavi", visible: false, name: "Fix header" }),
+    ];
+    expect(pickRecipient(candidates, { checkout: main })?.id).toBe("mv");
+    expect(recipientLabel(candidates[2]!)).toBe("mavi · repo");
+    expect(recipientOptionLabel(candidates[2]!)).toBe("mavi · repo (Fix header)");
+  });
+
+  it("never falls back to a raw shell when allowShell is false, even if sticky", () => {
+    const shellOnly = [tab("sh", "shell", main, { visible: true })];
+    expect(pickRecipient(shellOnly, { checkout: main, allowShell: false })).toBeNull();
+    expect(pickRecipient(shellOnly, { checkout: main, stickyId: "sh", allowShell: false })).toBeNull();
+
+    const mixed = [tab("sh", "shell", main, { visible: true }), tab("ag", "claude", wt)];
+    expect(pickRecipient(mixed, { checkout: main, stickyId: "sh", allowShell: false })?.id).toBe("ag");
+  });
 });
 
 describe("recipientView and label", () => {

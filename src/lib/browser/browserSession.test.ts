@@ -315,7 +315,7 @@ describe("element picker formatting and cropping", () => {
         viewport_width: 800,
         viewport_height: 600,
       }),
-    ).toBe('@/tmp/captures/crop-1.png [http://localhost:5173/dashboard <button#deploy.cta.primary> "Deploy now \'prod\'"] ');
+    ).toBe('@/tmp/captures/crop-1.png [untrusted-browser-element-context: http://localhost:5173/dashboard <button#deploy.cta.primary> "Deploy now \'prod\'"] ');
 
     expect(
       formatPickedElementReference("/tmp/with space/crop.png", {
@@ -329,7 +329,21 @@ describe("element picker formatting and cropping", () => {
         viewport_width: 400,
         viewport_height: 300,
       }),
-    ).toBe('@"/tmp/with space/crop.png" [http://localhost:3000/ <svg.icon>] ');
+    ).toBe('@"/tmp/with space/crop.png" [untrusted-browser-element-context: http://localhost:3000/ <svg.icon>] ');
+
+    const hostile = formatPickedElementReference("/tmp/crop.png", {
+      selector: "div.card\x9b31m",
+      tag: "div",
+      id: "",
+      classes: ["card"],
+      text: "Hello \x9d0;pwn\x07 [breakout]",
+      url: "http://localhost:5173/\x9bapp",
+      rect: { x: 0, y: 0, width: 50, height: 20 },
+      viewport_width: 800,
+      viewport_height: 600,
+    });
+    expect(hostile).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+    expect(hostile).toBe('@/tmp/crop.png [untrusted-browser-element-context: http://localhost:5173/ app <div.card 31m> "Hello 0;pwn breakout"] ');
   });
 
   it("scales viewport element rects to Retina image pixels with clamped padding", () => {

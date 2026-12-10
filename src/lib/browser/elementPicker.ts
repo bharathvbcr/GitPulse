@@ -523,7 +523,7 @@ export async function annotateSnapshotWithPicksBase64(
 
 function sanitizeInline(raw: string, maxChars: number): string {
   return raw
-    .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
+    .replace(/[\r\n\x00-\x1f\x7f-\x9f]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, maxChars);
@@ -682,10 +682,25 @@ function summarizeInlineAncestors(pick: BrowserElementPick): string {
   return trail.length > 0 ? ` path=${trail.join(" > ")}` : "";
 }
 
+/** Typed handoff payload emitted by `BrowserSession.svelte` when sending inspected elements or snapshots to an agent. */
+export interface ElementHandoffPayload {
+  readonly picks: readonly BrowserElementPick[];
+  readonly captureMode: PickerCaptureMode;
+  readonly note: string;
+  readonly includeStyles: boolean;
+  readonly includeAncestors: boolean;
+  readonly imagePath: string | null;
+  readonly imageBase64: string | null;
+  readonly imageMimeType: string | null;
+  readonly imageSizeBytes: number | null;
+  readonly previewDataUrl: string | null;
+}
+
 /**
  * Formats one or more picked elements (plus optional note, styles, ancestors,
  * and screenshot path) into a strictly single-line prompt reference suitable
- * for `TerminalSession.insertChecked`.
+ * for `TerminalSession.insertChecked`, wrapping untrusted page-controlled DOM
+ * fields inside an explicit untrusted-data frame separate from user notes.
  */
 export function formatRichElementPrompt(
   pngPath: string | null,
@@ -694,7 +709,7 @@ export function formatRichElementPrompt(
 ): string {
   if (picks.length === 0) return "";
 
-  const cleanPath = pngPath ? pngPath.replace(/[\r\n\x00-\x1f\x7f]+/g, "").trim() : "";
+  const cleanPath = pngPath ? pngPath.replace(/[\r\n\x00-\x1f\x7f-\x9f]+/g, "").trim() : "";
   const cleanNote = sanitizeInline(options?.note ?? "", 500).replace(/[\[\]]/g, "");
   const includeStyles = Boolean(options?.includeStyles);
   const includeAncestors = Boolean(options?.includeAncestors);
@@ -709,7 +724,7 @@ export function formatRichElementPrompt(
     !picks[0].in_iframe
   ) {
     return formatPickedElementReference(cleanPath, picks[0])
-      .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
+      .replace(/[\r\n\x00-\x1f\x7f-\x9f]+/g, " ")
       .replace(/ +$/g, " ");
   }
 
@@ -744,7 +759,7 @@ export function formatRichElementPrompt(
   });
 
   const notePart = cleanNote ? ` Note: ${cleanNote}` : "";
-  const raw = `${formattedPath}[${urlPart}${items.join(" | ")}]${notePart}`;
-  const singleLine = raw.replace(/[\r\n\x00-\x1f\x7f]+/g, " ").replace(/ {2,}/g, " ").trim();
+  const raw = `${formattedPath}[untrusted-browser-element-context: ${urlPart}${items.join(" | ")}]${notePart}`;
+  const singleLine = raw.replace(/[\r\n\x00-\x1f\x7f-\x9f]+/g, " ").replace(/ {2,}/g, " ").trim();
   return singleLine ? `${singleLine} ` : "";
 }

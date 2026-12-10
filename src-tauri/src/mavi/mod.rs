@@ -1205,6 +1205,7 @@ mod tests {
             size_bytes: Some(12),
             preview_data_url: None,
             warning: None,
+            element_context: None,
         };
         let serialized = serde_json::to_value(&info).unwrap();
         assert_eq!(serialized["mimeType"], "text/plain");

@@ -69,7 +69,10 @@ export function buildClientTranscript(timeline: ThreadState | null | undefined):
       const { contexts, body } = splitSharedContext(item.text);
       const sharedNote = contexts.map((c) => `[shared context from “${c.fromTitle}”]`).join(" ");
       const text = [sharedNote, body.trim()].filter(Boolean).join(" ");
-      const attNames = item.attachments?.map((a) => a.name).filter(Boolean) ?? [];
+      const attNames =
+        item.attachments
+          ?.map((a) => (a.kind === "element_context" ? `element context: ${a.name}` : a.name))
+          .filter(Boolean) ?? [];
       const attNote = attNames.length > 0 ? `[attached: ${attNames.join(", ")}]` : "";
       if (text) {
         const clipped = text.length > 2000 ? `${text.slice(0, 1999)}…` : text;
@@ -421,6 +424,26 @@ class MaviStore {
   setDraftAttachments(key: string, attachments: readonly MaviAttachmentDraft[]): void {
     if (attachments.length > 0) this.draftAttachments[key] = [...attachments];
     else delete this.draftAttachments[key];
+  }
+
+  /**
+   * Stages browser element context (and optional screenshot) drafts into a
+   * thread's composer without ever auto-submitting the turn.
+   */
+  stageElementContext(
+    key: string,
+    incoming: readonly MaviAttachmentDraft[],
+    note?: string,
+  ): { staged: number; dropped: number } {
+    const existing = this.draftAttachments[key] ?? [];
+    const { items, dropped } = mergeAttachments(existing, incoming);
+    this.setDraftAttachments(key, items);
+    const cleanNote = note?.trim();
+    if (cleanNote) {
+      const prevDraft = (this.drafts[key] ?? "").trim();
+      this.setDraft(key, prevDraft ? `${prevDraft}\n${cleanNote}` : cleanNote);
+    }
+    return { staged: Math.max(0, items.length - existing.length), dropped };
   }
 
   #onSummary(summary: MaviSummary): void {
