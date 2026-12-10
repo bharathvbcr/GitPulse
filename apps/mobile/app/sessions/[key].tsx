@@ -5,7 +5,7 @@ import { CapabilityBadge } from "@/components/CapabilityBadge";
 import { DiffHunkList } from "@/components/DiffHunkList";
 import { SteeringBar } from "@/components/SteeringBar";
 import { SubagentTree } from "@/components/SubagentTree";
-import { deriveCapabilityBadges } from "@/protocol/types";
+import { deriveCapabilityBadges, type MobileSessionView } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 
@@ -15,7 +15,9 @@ export default function SessionDetailScreen() {
   const { state } = useControlPlane();
 
   const decodedKey = key ? decodeURIComponent(key) : "";
-  const session = state.sessions.find((s) => s.session_key === decodedKey);
+  const session = state.sessions.find((s) => s.session_key === decodedKey) as
+    | MobileSessionView
+    | undefined;
 
   if (!session) {
     return (
