@@ -2795,6 +2795,40 @@ pub fn execute_outbox_update_issue(
     }
 }
 
+/// One CI check row from `statusCheckRollup` (`CheckRun` or `StatusContext`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCheck {
+    pub name: String,
+    pub workflow_name: String,
+    /// Normalized check status: `failure`, `pending`, `success`, `neutral`, or `unknown`.
+    pub status: String,
+    /// Raw uppercase conclusion/state from GitHub (e.g. `FAILURE`, `SUCCESS`, `IN_PROGRESS`).
+    pub conclusion: String,
+    pub url: String,
+    /// Parsed GitHub Actions run ID when `url` points to an Actions run; `None` for external checks.
+    pub run_id: Option<u64>,
+}
+
+/// One top-level pull request conversation comment.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestComment {
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+    pub url: String,
+}
+
+/// One submitted pull request review summary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestReview {
+    pub author: String,
+    /// GitHub review state (e.g. `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED`).
+    pub state: String,
+    pub body: String,
+    pub submitted_at: String,
+    pub url: String,
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2823,10 +2857,56 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    /// Individual CI checks parsed from `statusCheckRollup`, bounded by [`MAX_PR_CHECKS_DISPLAY`].
+    pub checks: Vec<PullRequestCheck>,
+    /// True when more checks exist than [`MAX_PR_CHECKS_DISPLAY`] kept.
+    pub checks_truncated: bool,
+    /// Most recent top-level PR comments, bounded by [`MAX_PR_COMMENTS_DISPLAY`].
+    pub comments: Vec<PullRequestComment>,
+    /// True when older PR comments were omitted past [`MAX_PR_COMMENTS_DISPLAY`].
+    pub comments_truncated: bool,
+    /// Most recent PR reviews, bounded by [`MAX_PR_REVIEWS_DISPLAY`].
+    pub reviews: Vec<PullRequestReview>,
+    /// True when older PR reviews were omitted past [`MAX_PR_REVIEWS_DISPLAY`].
+    pub reviews_truncated: bool,
 }
 
 /// How much of a pull request's description the detail view carries.
 pub const PR_BODY_DISPLAY_BYTES: usize = 16 * 1024;
+/// Upper bound on individual checks returned for one pull request.
+pub const MAX_PR_CHECKS_DISPLAY: usize = 50;
+/// Upper bound on recent top-level comments returned for one pull request.
+pub const MAX_PR_COMMENTS_DISPLAY: usize = 20;
+/// Upper bound on recent submitted reviews returned for one pull request.
+pub const MAX_PR_REVIEWS_DISPLAY: usize = 20;
+/// Byte cap for each individual comment or review body in the overview.
+pub const PR_COMMENT_DISPLAY_BYTES: usize = 4 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct GhPrComment {
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    body: String,
+    #[serde(rename = "createdAt", default)]
+    created_at: String,
+    #[serde(default)]
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrReview {
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    body: String,
+    #[serde(rename = "submittedAt", default)]
+    submitted_at: String,
+    #[serde(rename = "createdAt", default)]
+    created_at: String,
+    #[serde(default)]
+    url: String,
+}
 
 #[derive(Debug, Deserialize)]
 struct GhPullRequestDetail {
@@ -2859,6 +2939,10 @@ struct GhPullRequestDetail {
     review_decision: Option<String>,
     #[serde(rename = "statusCheckRollup")]
     status_check_rollup: Option<Value>,
+    #[serde(default)]
+    comments: Option<Vec<GhPrComment>>,
+    #[serde(default)]
+    reviews: Option<Vec<GhPrReview>>,
 }
 
 /// The `gh pr view` arguments for one pull request. Every field name is from
@@ -2870,31 +2954,223 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,comments,reviews",
     ]
+}
+
+/// Truncates `text` to at most `max_bytes` on a UTF-8 character boundary.
+fn cap_utf8_prefix(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (text[..cut].to_string(), true)
+}
+
+/// Extracts a positive GitHub Actions run ID from a check `detailsUrl` / `targetUrl`
+/// matching `.../actions/runs/<run_id>` (optionally followed by `/`, `?`, or `#`).
+/// External checks without an Actions run path return `None`.
+pub(crate) fn extract_actions_run_id(url: &str) -> Option<u64> {
+    let marker = "/actions/runs/";
+    let idx = url.find(marker)?;
+    let rest = &url[idx + marker.len()..];
+    let digits_end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digits_end == 0 {
+        return None;
+    }
+    let trailing = rest.as_bytes().get(digits_end).copied();
+    if !matches!(trailing, None | Some(b'/') | Some(b'?') | Some(b'#')) {
+        return None;
+    }
+    let id = rest[..digits_end].parse::<u64>().ok()?;
+    (id > 0).then_some(id)
+}
+
+fn normalize_check_status(raw_state: &str) -> &'static str {
+    if raw_state.is_empty() {
+        "unknown"
+    } else if check_state_is_failure(raw_state) {
+        "failure"
+    } else if check_state_is_pending(raw_state) {
+        "pending"
+    } else if matches!(raw_state, "SUCCESS" | "COMPLETED") {
+        "success"
+    } else if matches!(raw_state, "NEUTRAL" | "SKIPPED") {
+        "neutral"
+    } else {
+        "unknown"
+    }
+}
+
+fn check_sort_rank(status: &str) -> u8 {
+    match status {
+        "failure" => 0,
+        "pending" => 1,
+        "unknown" => 2,
+        "success" => 3,
+        _ => 4,
+    }
+}
+
+/// Parses `statusCheckRollup` into individual check rows, prioritizing failing
+/// and pending checks before capping at [`MAX_PR_CHECKS_DISPLAY`].
+fn parse_pr_checks(value: &Option<Value>) -> (Vec<PullRequestCheck>, bool) {
+    let Some(v) = value else {
+        return (Vec::new(), false);
+    };
+    let raw_items = match v {
+        Value::Array(items) => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let mut parsed: Vec<PullRequestCheck> = raw_items
+        .iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let name = obj
+                .get("name")
+                .or_else(|| obj.get("context"))
+                .and_then(Value::as_str)
+                .map(sanitize_gh_title)
+                .unwrap_or_default();
+            let workflow_name = obj
+                .get("workflowName")
+                .and_then(Value::as_str)
+                .map(sanitize_gh_title)
+                .unwrap_or_default();
+            let raw_state = obj
+                .get("state")
+                .or_else(|| obj.get("conclusion"))
+                .or_else(|| obj.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            let url = obj
+                .get("detailsUrl")
+                .or_else(|| obj.get("targetUrl"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let status = normalize_check_status(&raw_state).to_string();
+            let run_id = extract_actions_run_id(&url);
+            let display_name = if name.is_empty() {
+                if !workflow_name.is_empty() {
+                    workflow_name.clone()
+                } else {
+                    "Unnamed check".to_string()
+                }
+            } else {
+                name
+            };
+            Some(PullRequestCheck {
+                name: display_name,
+                workflow_name,
+                status,
+                conclusion: raw_state,
+                url,
+                run_id,
+            })
+        })
+        .collect();
+
+    parsed.sort_by_key(|check| check_sort_rank(&check.status));
+    let truncated = parsed.len() > MAX_PR_CHECKS_DISPLAY;
+    if truncated {
+        parsed.truncate(MAX_PR_CHECKS_DISPLAY);
+    }
+    (parsed, truncated)
+}
+
+fn parse_pr_comments(raw: Vec<GhPrComment>) -> (Vec<PullRequestComment>, bool) {
+    let mut items: Vec<PullRequestComment> = raw
+        .into_iter()
+        .map(|comment| {
+            let clean_body = sanitize_gh_body(&comment.body);
+            let (body, _) = cap_utf8_prefix(&clean_body, PR_COMMENT_DISPLAY_BYTES);
+            PullRequestComment {
+                author: comment
+                    .author
+                    .map(|a| sanitize_gh_title(&a.login))
+                    .unwrap_or_default(),
+                body,
+                created_at: comment.created_at,
+                url: comment.url,
+            }
+        })
+        .collect();
+    let truncated = items.len() > MAX_PR_COMMENTS_DISPLAY;
+    if truncated {
+        let drop_count = items.len() - MAX_PR_COMMENTS_DISPLAY;
+        items.drain(..drop_count);
+    }
+    (items, truncated)
+}
+
+fn parse_pr_reviews(raw: Vec<GhPrReview>) -> (Vec<PullRequestReview>, bool) {
+    let mut items: Vec<PullRequestReview> = raw
+        .into_iter()
+        .filter_map(|review| {
+            let state = review.state.trim().to_ascii_uppercase();
+            if state == "PENDING" {
+                return None;
+            }
+            let clean_body = sanitize_gh_body(&review.body);
+            // GitHub creates empty `COMMENTED` review wrappers around inline diff
+            // threads; omit them from top-level Recent discussion to avoid blank rows.
+            if state == "COMMENTED" && clean_body.trim().is_empty() {
+                return None;
+            }
+            let (body, _) = cap_utf8_prefix(&clean_body, PR_COMMENT_DISPLAY_BYTES);
+            let submitted_at = if !review.submitted_at.is_empty() {
+                review.submitted_at
+            } else {
+                review.created_at
+            };
+            Some(PullRequestReview {
+                author: review
+                    .author
+                    .map(|a| sanitize_gh_title(&a.login))
+                    .unwrap_or_default(),
+                state,
+                body,
+                submitted_at,
+                url: review.url,
+            })
+        })
+        .collect();
+    let truncated = items.len() > MAX_PR_REVIEWS_DISPLAY;
+    if truncated {
+        let drop_count = items.len() - MAX_PR_REVIEWS_DISPLAY;
+        items.drain(..drop_count);
+    }
+    (items, truncated)
 }
 
 fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     let pr: GhPullRequestDetail = serde_json::from_slice(stdout)
         .map_err(|e| format!("could not parse gh pull-request detail: {e}"))?;
     let clean_body = sanitize_gh_body(&pr.body);
-    let body_truncated = clean_body.len() > PR_BODY_DISPLAY_BYTES;
-    let body = if body_truncated {
-        let mut cut = PR_BODY_DISPLAY_BYTES;
-        while !clean_body.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        clean_body[..cut].to_string()
-    } else {
-        clean_body
-    };
+    let (body, body_truncated) = cap_utf8_prefix(&clean_body, PR_BODY_DISPLAY_BYTES);
+    let ci_status = summarize_checks(&pr.status_check_rollup);
+    let (checks, checks_truncated) = parse_pr_checks(&pr.status_check_rollup);
+    let (comments, comments_truncated) = parse_pr_comments(pr.comments.unwrap_or_default());
+    let (reviews, reviews_truncated) = parse_pr_reviews(pr.reviews.unwrap_or_default());
     Ok(PullRequestDetail {
         number: pr.number,
         title: sanitize_gh_title(&pr.title),
         state: pr.state,
         url: pr.url,
         is_draft: pr.is_draft,
-        author: pr.author.map(|a| a.login).unwrap_or_default(),
+        author: pr
+            .author
+            .map(|a| sanitize_gh_title(&a.login))
+            .unwrap_or_default(),
         head_ref: pr.head_ref_name,
         base_ref: pr.base_ref_name,
         head_oid: pr.head_ref_oid,
@@ -2906,7 +3182,13 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         mergeable: pr.mergeable,
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
-        ci_status: summarize_checks(&pr.status_check_rollup),
+        ci_status,
+        checks,
+        checks_truncated,
+        comments,
+        comments_truncated,
+        reviews,
+        reviews_truncated,
     })
 }
 
@@ -4344,6 +4626,168 @@ mod tests {
             "cut before the 2-byte é"
         );
         assert!(parse_pr_view(b"not json").is_err());
+    }
+
+    #[test]
+    fn parse_pr_view_extracts_checks_run_ids_and_prioritizes_failures() {
+        let json = serde_json::json!({
+            "number": 12,
+            "title": "Fix CI",
+            "state": "OPEN",
+            "url": "https://github.com/acme/gitpulse/pull/12",
+            "isDraft": false,
+            "author": {"login": "ada"},
+            "headRefName": "fix/ci",
+            "baseRefName": "main",
+            "headRefOid": "a".repeat(40),
+            "body": "",
+            "additions": 10,
+            "deletions": 2,
+            "changedFiles": 1,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "UNSTABLE",
+            "reviewDecision": "REVIEW_REQUIRED",
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "lint",
+                    "workflowName": "CI",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "detailsUrl": "https://github.com/acme/gitpulse/actions/runs/111/job/222"
+                },
+                {
+                    "__typename": "StatusContext",
+                    "context": "Vercel",
+                    "state": "FAILURE",
+                    "targetUrl": "https://vercel.com/acme/deploy/xyz"
+                },
+                {
+                    "__typename": "CheckRun",
+                    "name": "rust-tests\u{202E}",
+                    "workflowName": "CI",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/acme/gitpulse/actions/runs/987654/job/555"
+                }
+            ]
+        });
+        let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
+        assert_eq!(detail.ci_status, "failure");
+        assert!(!detail.checks_truncated);
+        assert_eq!(detail.checks.len(), 3);
+        // Failures are sorted before passing checks.
+        assert_eq!(detail.checks[0].name, "Vercel");
+        assert_eq!(detail.checks[0].status, "failure");
+        assert_eq!(detail.checks[0].run_id, None);
+        assert_eq!(detail.checks[1].name, "rust-tests");
+        assert_eq!(detail.checks[1].status, "failure");
+        assert_eq!(detail.checks[1].run_id, Some(987654));
+        assert_eq!(detail.checks[2].name, "lint");
+        assert_eq!(detail.checks[2].status, "success");
+        assert_eq!(detail.checks[2].run_id, Some(111));
+    }
+
+    #[test]
+    fn parse_pr_view_sanitizes_and_caps_recent_comments_and_reviews() {
+        let comments: Vec<serde_json::Value> = (1..=25)
+            .map(|i| {
+                serde_json::json!({
+                    "author": {"login": format!("user{i}\u{202E}")},
+                    "body": format!("Comment {i}\u{0007}\u{202E}\nline2"),
+                    "createdAt": format!("2026-12-01T00:{:02}:00Z", i),
+                    "url": format!("https://github.com/acme/gitpulse/pull/12#issuecomment-{i}")
+                })
+            })
+            .collect();
+        let mut reviews: Vec<serde_json::Value> = (1..=22)
+            .map(|i| {
+                serde_json::json!({
+                    "author": {"login": format!("rev{i}")},
+                    "state": if i % 2 == 0 { "APPROVED" } else { "CHANGES_REQUESTED" },
+                    "body": format!("Review {i}\u{202E}"),
+                    "submittedAt": format!("2026-12-01T01:{:02}:00Z", i),
+                    "url": format!("https://github.com/acme/gitpulse/pull/12#pullrequestreview-{i}")
+                })
+            })
+            .collect();
+        // Empty COMMENTED and PENDING reviews should be skipped.
+        reviews.push(serde_json::json!({
+            "author": {"login": "inline"},
+            "state": "COMMENTED",
+            "body": "   ",
+            "submittedAt": "2026-12-01T02:00:00Z",
+            "url": ""
+        }));
+        reviews.push(serde_json::json!({
+            "author": {"login": "draft"},
+            "state": "PENDING",
+            "body": "not submitted",
+            "submittedAt": "2026-12-01T02:01:00Z",
+            "url": ""
+        }));
+
+        let json = serde_json::json!({
+            "number": 12,
+            "title": "Discussion PR",
+            "state": "OPEN",
+            "url": "https://github.com/acme/gitpulse/pull/12",
+            "isDraft": false,
+            "author": {"login": "ada"},
+            "headRefName": "feat",
+            "baseRefName": "main",
+            "headRefOid": "d".repeat(40),
+            "body": "desc",
+            "additions": 1,
+            "deletions": 0,
+            "changedFiles": 1,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": "CHANGES_REQUESTED",
+            "statusCheckRollup": [],
+            "comments": comments,
+            "reviews": reviews
+        });
+
+        let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
+        assert!(detail.comments_truncated);
+        assert_eq!(detail.comments.len(), MAX_PR_COMMENTS_DISPLAY);
+        // Most recent 20 kept (6..=25) with bidi & BEL stripped and newline preserved.
+        assert_eq!(detail.comments[0].author, "user6");
+        assert_eq!(detail.comments[0].body, "Comment 6\nline2");
+        assert_eq!(detail.comments.last().unwrap().author, "user25");
+
+        assert!(detail.reviews_truncated);
+        assert_eq!(detail.reviews.len(), MAX_PR_REVIEWS_DISPLAY);
+        assert_eq!(detail.reviews[0].author, "rev3");
+        assert_eq!(detail.reviews[0].body, "Review 3");
+        assert_eq!(detail.reviews.last().unwrap().author, "rev22");
+    }
+
+    #[test]
+    fn extract_actions_run_id_handles_github_and_external_urls() {
+        assert_eq!(
+            extract_actions_run_id("https://github.com/acme/repo/actions/runs/424242/job/99"),
+            Some(424242)
+        );
+        assert_eq!(
+            extract_actions_run_id(
+                "https://ghe.corp.com/acme/repo/actions/runs/77?check_suite_focus=true"
+            ),
+            Some(77)
+        );
+        assert_eq!(
+            extract_actions_run_id("https://vercel.com/acme/deploy/123"),
+            None
+        );
+        assert_eq!(
+            extract_actions_run_id("https://github.com/acme/repo/actions/runs/0/job/1"),
+            None
+        );
+        assert_eq!(
+            extract_actions_run_id("https://github.com/acme/repo/actions/runs/12abc"),
+            None
+        );
     }
 
     /// The matcher must trust exactly github.com, *.github.com and *.ghe.com.

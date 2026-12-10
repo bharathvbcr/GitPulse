@@ -99,6 +99,14 @@ export interface WorkflowsReport {
   error: string | null;
 }
 
+/** Bounded, sanitized failure log payload from `gh run view <id> --log-failed`. */
+export interface WorkflowRunLog {
+  run_id: number;
+  log: string;
+  truncated: boolean;
+  total_bytes: number;
+}
+
 /** One executed (or skipped) step of a local CI run. */
 export interface CiStepResult {
   name: string;
@@ -204,6 +212,36 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** One CI check row from `statusCheckRollup` (`CheckRun` or `StatusContext`). */
+export interface PullRequestCheck {
+  name: string;
+  workflow_name: string;
+  /** Normalized status: `failure` | `pending` | `success` | `neutral` | `unknown`. */
+  status: string;
+  /** Raw uppercase conclusion/state from GitHub. */
+  conclusion: string;
+  url: string;
+  /** Parsed GitHub Actions run ID when `url` points to an Actions run; `null` for external checks. */
+  run_id: number | null;
+}
+
+/** One top-level pull request conversation comment. */
+export interface PullRequestComment {
+  author: string;
+  body: string;
+  created_at: string;
+  url: string;
+}
+
+/** One submitted pull request review summary. */
+export interface PullRequestReview {
+  author: string;
+  state: string;
+  body: string;
+  submitted_at: string;
+  url: string;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -225,6 +263,12 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  checks: PullRequestCheck[];
+  checks_truncated: boolean;
+  comments: PullRequestComment[];
+  comments_truncated: boolean;
+  reviews: PullRequestReview[];
+  reviews_truncated: boolean;
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
