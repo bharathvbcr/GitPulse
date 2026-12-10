@@ -504,7 +504,12 @@ fn main() {
                     waylode_lib::procguard::exit(1);
                 }
             };
-            let code = waylode_lib::remote::run_relay_mode(&config_dir, relay_cfg.once, None);
+            let pinned_org_key = waylode_lib::remote::mdm::load_pinned_org_key(&config_dir);
+            let code = waylode_lib::remote::run_relay_mode(
+                &config_dir,
+                relay_cfg.once,
+                pinned_org_key.as_ref(),
+            );
             waylode_lib::procguard::exit(code);
         }
         Parsed::Run(config) => {
