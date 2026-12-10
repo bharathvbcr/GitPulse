@@ -19,6 +19,7 @@
     prepareRenderedMarkdown,
     type MarkdownNote,
   } from "../files/markdownLinks";
+  import { hydrateMermaidBlocks } from "../files/mermaidRuntime";
 
   let {
     html,
@@ -87,6 +88,15 @@
       el.removeEventListener("auxclick", onActivate);
       el.removeEventListener("keydown", handleMarkdownKeydown);
     };
+  });
+
+  $effect(() => {
+    void prepared;
+    const el = container;
+    if (!el) return;
+    const controller = new AbortController();
+    void hydrateMermaidBlocks(el, { signal: controller.signal });
+    return () => controller.abort();
   });
 </script>
 

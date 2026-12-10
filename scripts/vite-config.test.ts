@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   gitpulseManualChunk,
   gitpulseTauriFullReload,
+  isMermaidVendorModule,
   tauriHotUpdateDecision,
 } from "../vite.config.ts";
 import vitestConfig from "../vitest.config.ts";
@@ -41,6 +42,9 @@ describe("gitpulseManualChunk", () => {
     );
     expect(gitpulseManualChunk("/repo/src/lib/components/CoverageViewer.svelte")).toBeUndefined();
     expect(gitpulseManualChunk("/repo/node_modules/tiny-package/index.js")).toBe("vendor");
+    expect(gitpulseManualChunk("/repo/node_modules/mermaid/dist/mermaid.core.mjs")).toBeUndefined();
+    expect(isMermaidVendorModule("/repo/node_modules/elkjs/lib/elk.bundled.js")).toBe(true);
+    expect(isMermaidVendorModule("/repo/node_modules/svelte/src/index.js")).toBe(false);
   });
 });
 

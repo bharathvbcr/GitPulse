@@ -733,7 +733,7 @@
         "repo": "markdev",
         "root_env": "GITPULSE_MARKDEV_ROOT",
         "path": "core/crates/markdev-html",
-        "commit": "793f4208984453ecdffd07e99be8a3477bf97191"
+        "commit": "48cd84a11ca6a6fb323ebfc2b2c7ccd4d3ffc225"
       },
       "omitted": [
         "tests/",
@@ -749,9 +749,10 @@
         "dependencies.serde_json from the workspace"
       ],
       "files": {
-        "Cargo.toml": "3327365dc2865967ec6737983ab055766dcdde6cc10d7c8c83dc6bbbae960882",
-        "src/lib.rs": "9602d00c3bb2fe939be53bdbd9ffacc7fe4e5de2bc2aea9ef3a400296766ccfa",
-        "src/site.rs": "b4f43c11e5d7b48d1750616b5bee727efa22bb6fd38518ab0a6d713f240a14eb"
+        "Cargo.toml": "0437c5efac51ea72f06d2e13ad8c99b911b8fdf26ec6b5fc8302aa26991f1424",
+        "assets/mermaid-runtime.js": "d7698de28b976dfc1b4c3550b7fca78c2e31b5a3e4da599142bc6bbd41cc7378",
+        "src/lib.rs": "e18c3266e388e23b3e4d449bc989db9aeed56d42d9c2854f3ec0d66016cc080d",
+        "src/site.rs": "d33af09431b81d9c8075329063dd113d67e76b2e70c2e85c679bb79825cb8a28"
       }
     },
     {

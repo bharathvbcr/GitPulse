@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::{
-    encode_path_component, render_document, render_document_with_options, ExportOptions,
-    FileAccess, LinkBase, SiteLayout, MAX_SOURCE_BYTES,
+    encode_path_component, mermaid_runtime_js, render_document, render_document_with_options,
+    ExportOptions, FileAccess, LinkBase, MermaidRuntime, SiteLayout, MAX_SOURCE_BYTES,
 };
 
 /// Most notes one site export renders.
@@ -69,6 +69,7 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
         ..SiteReport::default()
     };
     let mut written: Vec<(PathBuf, String)> = Vec::new();
+    let mut needs_mermaid_runtime = false;
 
     for note in notes {
         let Ok(relative) = note.strip_prefix(&vault) else {
@@ -94,6 +95,7 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_else(|| display.clone());
+        let runtime_src = relative_asset_path(&relative, "assets/mermaid-runtime.js");
         let options = ExportOptions {
             asset_base: note.parent(),
             vault_root: Some(&vault),
@@ -105,6 +107,11 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
             file_access: FileAccess::Vault,
             remote_media: false,
             max_embedded_bytes: None,
+            mermaid_runtime: if mermaid_runtime_js().is_empty() {
+                MermaidRuntime::None
+            } else {
+                MermaidRuntime::External(&runtime_src)
+            },
         };
         let html = match render_document_with_options(&source, &title, &options) {
             Ok(html) => html,
@@ -113,12 +120,26 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
                 continue;
             }
         };
+        if html.contains(&runtime_src) {
+            needs_mermaid_runtime = true;
+        }
         if let Err(error) = write_atomically(&page, html.as_bytes()) {
             report.skipped.push(format!("{display}: {error}"));
             continue;
         }
         report.pages += 1;
         written.push((relative.with_extension("html"), title));
+    }
+
+    if needs_mermaid_runtime && !mermaid_runtime_js().is_empty() {
+        let assets_dir = output.join("assets");
+        fs::create_dir_all(&assets_dir)
+            .map_err(|e| SiteExportError::OutputUnwritable(e.to_string()))?;
+        write_atomically(
+            &assets_dir.join("mermaid-runtime.js"),
+            mermaid_runtime_js().as_bytes(),
+        )
+        .map_err(|e| SiteExportError::OutputUnwritable(e.to_string()))?;
     }
 
     let site_title = vault
@@ -132,6 +153,26 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
         .map_err(|e| SiteExportError::OutputUnwritable(e.to_string()))?;
     report.index = index;
     Ok(report)
+}
+
+/// Computes the relative URL from a page at `relative_note` to a site-root
+/// `asset` path (e.g. `assets/mermaid-runtime.js` or `../assets/mermaid-runtime.js`).
+fn relative_asset_path(relative_note: &Path, asset: &str) -> String {
+    let depth = relative_note
+        .parent()
+        .map(|parent| {
+            parent
+                .components()
+                .filter(|c| matches!(c, std::path::Component::Normal(_)))
+                .count()
+        })
+        .unwrap_or(0);
+    let mut path = String::with_capacity(depth * 3 + asset.len());
+    for _ in 0..depth {
+        path.push_str("../");
+    }
+    path.push_str(asset);
+    path
 }
 
 /// Every Markdown note in the vault, sorted, skipping hidden folders,
