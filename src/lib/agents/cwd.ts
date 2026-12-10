@@ -9,11 +9,13 @@
  */
 
 import { readable, type Readable } from "svelte/store";
+import { nearestContaining } from "@waylode/core/agents/paths";
 import { mapWithConcurrency } from "../async/pool";
 import { invoke } from "../ipc/invoke";
-import { identityKey, type PathIdentityOptions } from "../repos/paths";
 import { parseTerminalContext } from "../terminal/sessionContext";
 import { terminalSessions } from "../terminal/sessionRegistry";
+
+export { nearestContaining };
 
 /** How long a directory sweep may keep starting reads. */
 export const AGENT_CWD_DEADLINE_MS = 4_000;
@@ -46,29 +48,6 @@ export function agentCwdTargets(
   for (const id of agents) shells.delete(id);
   const sorted = (ids: Set<string>) => [...ids].sort();
   return [...sorted(agents), ...sorted(shells)].slice(0, MAX_AGENT_CWD_READS);
-}
-
-/**
- * The value stored for `path` or its nearest ancestor.
- *
- * `index` is keyed by `identityKey`. The walk drops one whole segment at a
- * time, so `/repo/alphabet` never matches `/repo/alpha`. Linear in the
- * path's depth, not in the size of the index.
- */
-export function nearestContaining<V>(
-  index: ReadonlyMap<string, V>,
-  path: string,
-  paths: PathIdentityOptions,
-): V | undefined {
-  let key = identityKey(path, paths);
-  while (key) {
-    const found = index.get(key);
-    if (found !== undefined) return found;
-    const cut = key.lastIndexOf("/");
-    if (cut <= 0) return undefined;
-    key = key.slice(0, cut);
-  }
-  return undefined;
 }
 
 export interface AgentCwdDeps {

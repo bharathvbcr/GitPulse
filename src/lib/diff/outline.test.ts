@@ -9,7 +9,7 @@ import {
   sectionAt,
   sectionStatus,
 } from "./outline";
-import { parseUnifiedDiff } from "./wordDiff";
+import { parseUnifiedDiff } from "@waylode/core/diff";
 
 const outlineOf = (raw: string) => buildOutline(parseUnifiedDiff(raw));
 

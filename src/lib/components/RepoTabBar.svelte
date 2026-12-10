@@ -78,7 +78,7 @@
     type TabColor,
   } from "../repos/tabColors";
   import { terminalSessions, sessionsByRepo } from "../terminal/sessionRegistry";
-  import { liveAgentCount, plural } from "../agents/plane";
+  import { liveAgentCount, plural } from "@waylode/core/agents";
   import { agentDirectories } from "../agents/cwd";
   import { headerAgentPlane } from "../agents/headerPlane";
   import { repoAgentPill, type RepoAgentPill } from "../agents/repoAttention";

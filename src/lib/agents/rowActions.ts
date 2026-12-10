@@ -23,7 +23,7 @@ import { isPromptLauncher } from "../terminal/launchRequests";
 import type { SessionKind } from "../terminal/tabs";
 import { agentKindLabel } from "../work/agentWorktree";
 import { plural } from "../format";
-import type { AgentRow } from "./plane";
+import type { AgentRow } from "@waylode/core/agents";
 
 export type AgentRowActionKind = "terminal" | "task" | "start" | "review" | "checkout";
 

@@ -158,6 +158,13 @@ export const GATES = [
     covers: ["bun run check:ipc"],
   },
   {
+    id: "core-boundary",
+    name: "Core package boundary",
+    program: "bun",
+    args: ["run", "check:core-boundary"],
+    covers: ["bun run check:core-boundary"],
+  },
+  {
     id: "coverage-types",
     name: "Coverage type contract",
     program: "bun",

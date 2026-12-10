@@ -8,7 +8,7 @@
  * repository, like the task store or the registered list, stay one per line.
  */
 import { plural } from "../format";
-import type { GapKind } from "./plane";
+import type { GapKind } from "@waylode/core/agents";
 
 export interface GapNote {
   repoPath: string;

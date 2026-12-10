@@ -15,7 +15,7 @@ import {
   type PlaneTask,
   type PlaneTerminal,
   type TaskProbe,
-} from "./plane";
+} from "@waylode/core/agents";
 
 const PATHS = { caseInsensitive: false };
 

@@ -60,6 +60,9 @@ export function isWaylodeLane(kind: string): boolean {
   return kind.toLowerCase() === GITPULSE_LANE_KIND;
 }
 
+/** Alias kept aligned with desktop worktree helpers (`.gitpulse/worktrees/`). */
+export const isGitPulseLane = isWaylodeLane;
+
 export function agentKindLabel(kind: string): string {
   const trimmed = kind.trim();
   if (!trimmed) return "";
@@ -111,9 +114,19 @@ export interface SessionAttention {
 
 const VALID_STANDING_URGENCIES = new Set<string>(["blocking", "error", "informational"]);
 
+let signalledAsks = false;
+
+export function setSignalledAsksForReader(on: boolean): void {
+  signalledAsks = on;
+}
+
+export function getSignalledAsksForReader(): boolean {
+  return signalledAsks;
+}
+
 export function classifyAttentionUrgency(
   target: SessionAttention | AttentionKind | null | undefined,
-  bellAsks = false,
+  bellAsks: boolean = signalledAsks,
 ): SessionAttentionUrgency | null {
   if (!target) return null;
   if (typeof target === "string") {
@@ -139,7 +152,7 @@ export function classifyAttentionUrgency(
 
 export function asksForReader(
   kindOrAttention: SessionAttention | AttentionKind | null | undefined,
-  bellAsks = false,
+  bellAsks: boolean = signalledAsks,
 ): boolean {
   const urgency = classifyAttentionUrgency(kindOrAttention, bellAsks);
   return urgency === "blocking" || urgency === "error";

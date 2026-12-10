@@ -8,7 +8,7 @@ import {
   planeHeadline,
   rollupSummary,
   type AgentRow,
-} from "./plane";
+} from "@waylode/core/agents";
 import { listing, probe, project, snapshot, task, tasks, terminal, worktree } from "./__tests__/fixtures";
 
 const ALPHA = "/repo/.claude/worktrees/alpha";

@@ -6,7 +6,7 @@ import { buildFleetRows } from "../fleet/row";
 import { unknownFacts } from "../repos/facts";
 import { WATCH_ACTIVE } from "../repos/watchState";
 import { agentCheckoutCount } from "../work/projection";
-import { applyAgentFilter, liveAgentCount, planeHeadline } from "./plane";
+import { applyAgentFilter, liveAgentCount, planeHeadline } from "@waylode/core/agents";
 import { listing, probe, project, snapshot, tasks, task, terminal, worktree } from "./__tests__/fixtures";
 
 /**

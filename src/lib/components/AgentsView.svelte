@@ -101,7 +101,7 @@
     type AgentFilter,
     type AgentRow,
     type AgentTreeEntry,
-  } from "../agents/plane";
+  } from "@waylode/core/agents";
   import {
     attentionTrayHeading,
     collectAttentionAndDoneRows,

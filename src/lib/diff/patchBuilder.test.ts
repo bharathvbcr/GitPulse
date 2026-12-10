@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseUnifiedDiff } from "./wordDiff";
+import { parseUnifiedDiff } from "@waylode/core/diff";
 import {
   buildFilePatchForHunk,
   buildFilePatchFromLines,

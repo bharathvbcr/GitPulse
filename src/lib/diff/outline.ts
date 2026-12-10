@@ -16,7 +16,7 @@
  */
 
 import { gitHeaderSides, parseHeaderPath, stripSidePrefix } from "./gitPaths";
-import type { AnnotatedDiffLine } from "./wordDiff";
+import type { AnnotatedDiffLine } from "@waylode/core/diff";
 
 export interface DiffHunk {
   /** Index of the `@@` row in the source line list. */

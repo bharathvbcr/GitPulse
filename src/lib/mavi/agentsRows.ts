@@ -13,7 +13,7 @@
  * - **Parallel**: never. One live thread per worktree is the host's rule, and
  *   a thread on an SSH host shares no checkout here.
  */
-import type { AgentFilter } from "../agents/plane";
+import type { AgentFilter } from "@waylode/core/agents";
 import type { MaviSummary } from "./types";
 import { STATUS_LABEL, STATUS_PRIORITY, targetLabel, type ThreadRecord, type ThreadStatus } from "./threads";
 

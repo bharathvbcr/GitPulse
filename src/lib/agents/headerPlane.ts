@@ -15,7 +15,7 @@ import { sessionActivity, type SessionActivity } from "../terminal/sessionActivi
 import { terminalSessions } from "../terminal/sessionRegistry";
 import { agentDirectories } from "./cwd";
 import { planeTerminals } from "./repoAttention";
-import { projectAgentPlane, type AgentPlane, type PlaneProbe } from "./plane";
+import { projectAgentPlane, type AgentPlane, type PlaneProbe } from "@waylode/core/agents";
 import { agentPlaneStore } from "./store";
 
 export interface HeaderPlane {

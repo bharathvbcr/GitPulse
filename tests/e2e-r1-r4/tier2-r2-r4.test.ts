@@ -9,7 +9,7 @@ import {
   applyAgentTree,
   flattenAgentTree,
   projectAgentPlane,
-} from "../../src/lib/agents/plane";
+} from "@waylode/core/agents";
 import AgentsView from "../../src/lib/components/AgentsView.svelte";
 import {
   MENU_LIMITS,
