@@ -40,4 +40,9 @@ describe("BrowserSession host focus escape", () => {
     expect(openOutsideBody).toContain("Blocked ");
     expect(openOutsideBody).toContain("browser sessions open local development servers only.");
   });
+
+  it("surfaces blocked external subresources reported by the egress proxy", () => {
+    const browserSource = readFileSync(new URL("./BrowserSession.svelte", import.meta.url), "utf8");
+    expect(browserSource).toContain('case "subresource_blocked":');
+  });
 });

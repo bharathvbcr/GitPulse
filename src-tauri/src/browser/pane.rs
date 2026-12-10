@@ -2,9 +2,10 @@
 //! window's content, keyed by session id and owned by the main thread. See the
 //! module docs in `browser/mod.rs` for why they are raw wry.
 
+use super::proxy::LoopbackProxy;
 use super::{
-    cap, policy, Bounds, BrowserError, BrowserPaneInfo, PageEvent, PaneEvent, PaneRegistry,
-    PaneScope, MAX_PANES, MAX_TITLE_CHARS, MAX_URL_CHARS,
+    cap, policy, Bounds, BrowserError, BrowserPaneInfo, EventSink, PageEvent, PaneEvent,
+    PaneRegistry, PaneScope, MAX_PANES, MAX_TITLE_CHARS, MAX_URL_CHARS,
 };
 use crate::repository_trust::DirectoryKey;
 use objc2::rc::Retained;
@@ -14,11 +15,12 @@ use objc2_foundation::NSString;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{
-    NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder, WebViewBuilderExtDarwin,
+    NewWindowResponse, PageLoadEvent, ProxyConfig, ProxyEndpoint, Rect, WebView, WebViewBuilder,
+    WebViewBuilderExtDarwin,
 };
 
 #[link(name = "Foundation", kind = "framework")]
@@ -31,9 +33,6 @@ extern "C" {
 /// leaves ample headroom for webview creation, rule attachment, and initial
 /// navigation without outliving the IPC caller's timeout.
 const CONTENT_RULE_COMPILE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Where a pane reports what its page did.
-pub type EventSink = Arc<dyn Fn(PaneEvent) + Send + Sync>;
 
 /// Mutable page metadata updated by native delegate callbacks without
 /// re-borrowing the thread-local `PANES` `RefCell`.
@@ -50,6 +49,9 @@ struct PaneHandle {
     /// pane, when known. Panes without an owner are never exposed to MCP reads.
     repo_path: Option<String>,
     meta: Arc<Mutex<PaneMeta>>,
+    /// This pane's loopback-only egress proxy (macOS 14+); dropping the handle
+    /// on close stops it.
+    _proxy: Option<LoopbackProxy>,
 }
 
 thread_local! {
@@ -70,6 +72,14 @@ thread_local! {
     // In-flight pane opens currently compiling content rules on the main run
     // loop, keyed by pane id -> open token.
     static PENDING_OPENS: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+}
+
+/// `WKWebsiteDataStore.proxyConfigurations` requires macOS 14.0 or newer
+/// (`framework/wry/src/wkwebview/mod.rs`). Checking at runtime prevents an
+/// Objective-C KVC exception on macOS 13.
+fn macos_supports_proxy_config() -> bool {
+    let version = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+    version.majorVersion >= 14
 }
 
 fn main_thread() -> Result<MainThreadMarker, BrowserError> {
@@ -262,6 +272,7 @@ fn builder(
     bounds: Bounds,
     meta: Arc<Mutex<PaneMeta>>,
     sink: Option<EventSink>,
+    proxy_port: Option<u16>,
 ) -> WebViewBuilder<'static> {
     let report = move |event: PageEvent, id: &str| {
         if let Some(sink) = &sink {
@@ -278,7 +289,7 @@ fn builder(
     let (on_terminate, terminate_id) = (report, id.to_owned());
     let load_meta = meta.clone();
     let title_meta = meta;
-    WebViewBuilder::new()
+    let mut wb = WebViewBuilder::new()
         .with_bounds(rect(bounds))
         // A non-persistent WKWebsiteDataStore: nothing shared with GitPulse's
         // own webview or with another pane, nothing written to disk.
@@ -323,9 +334,16 @@ fn builder(
         .with_on_web_content_process_terminate_handler(move || {
             on_terminate(PageEvent::Terminated, &terminate_id);
         })
-        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny);
+    if let Some(port) = proxy_port {
+        wb = wb.with_proxy_config(ProxyConfig::Http(ProxyEndpoint {
+            host: "127.0.0.1".to_owned(),
+            port: port.to_string(),
+        }));
+    }
     // No download handler: wry cancels a navigation that asks to download
     // when none is installed (`wkwebview/navigation.rs`).
+    wb
 }
 
 struct PendingOpenGuard {
@@ -429,7 +447,26 @@ fn open_with_compiled_rules(
     // every call (`tao/src/platform_impl/macos/window.rs`, `ns_view`), so
     // the pane lands beside Tauri's webview even after wry has replaced the
     // content view with its own parent view.
-    let webview = builder(id, bounds, meta.clone(), sink)
+    let proxy = if macos_supports_proxy_config() {
+        Some(
+            LoopbackProxy::start(id.to_owned(), sink.clone()).map_err(|e| {
+                BrowserError::Native(format!("could not start loopback egress proxy: {e}"))
+            })?,
+        )
+    } else {
+        static WARN_ONCE: Once = Once::new();
+        WARN_ONCE.call_once(|| {
+            log::warn!(
+                target: "browser",
+                "macOS 14.0+ is required for WKWebsiteDataStore.proxyConfigurations; \
+                 subresource egress proxy is disabled on this OS version"
+            );
+        });
+        None
+    };
+    let proxy_port = proxy.as_ref().map(LoopbackProxy::port);
+
+    let webview = builder(id, bounds, meta.clone(), sink, proxy_port)
         .build_as_child(window)
         .map_err(|e| BrowserError::Native(format!("could not build the webview: {e}")))?;
 
@@ -453,6 +490,7 @@ fn open_with_compiled_rules(
                 webview,
                 repo_path,
                 meta,
+                _proxy: proxy,
             },
             scope,
         );

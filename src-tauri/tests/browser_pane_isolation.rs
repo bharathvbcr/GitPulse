@@ -47,6 +47,11 @@
 //!     loads while allowing loopback `http`/`ws` subresources on `127.0.0.1`,
 //!     `localhost`, and `[::1]`; rule compilation failure fails closed with
 //!     `BrowserError::Native` without opening an unfiltered pane.
+//! 13. **Subresource egress proxy.** On top of the rule list, each pane on
+//!     macOS 14+ routes its traffic through a loopback-only egress proxy
+//!     (`browser::proxy`). A local page still loads loopback `fetch`, `<img>`
+//!     and `WebSocket` subresources through it, and external `fetch`, `<img>`,
+//!     `sendBeacon` and `WebSocket` requests stay blocked.
 //!
 //! The test builds without the `custom-protocol` feature, so Tauri runs in
 //! its dev mode (`tauri::is_dev()`), the mode in which `devUrl` is Local. The
@@ -247,6 +252,71 @@ mod mac {
         (port, received)
     }
 
+    /// Probe page for step 13: loopback subresources must still load through
+    /// the pane's egress proxy and external ones must stay blocked.
+    fn egress_probe_page(other_port: u16) -> String {
+        format!(
+            r#"<!doctype html><html><meta charset=utf-8><title>egress</title><script>
+(async () => {{
+  const r = {{ who: 'subresource' }};
+  // 1. Loopback fetch (same origin + second loopback port)
+  try {{
+    const res = await fetch('/asset.json');
+    r.localFetch = res.ok && (await res.json()).ok === true;
+  }} catch (e) {{ r.localFetch = 'err: ' + String(e); }}
+  try {{
+    const res = await fetch('http://127.0.0.1:{other_port}/asset.json');
+    r.otherLoopbackFetch = res.ok && (await res.json()).ok === true;
+  }} catch (e) {{ r.otherLoopbackFetch = 'err: ' + String(e); }}
+  // 2. Loopback <img>
+  r.localImg = await new Promise((resolve) => {{
+    const img = new Image();
+    img.onload = () => resolve(img.naturalWidth > 0);
+    img.onerror = () => resolve(false);
+    img.src = '/asset.png';
+  }});
+  // 3. Loopback WebSocket
+  r.localWs = await new Promise((resolve) => {{
+    const timer = setTimeout(() => resolve('timeout'), 5000);
+    const ws = new WebSocket(`ws://${{location.host}}/ws`);
+    ws.onopen = () => ws.send('hi');
+    ws.onmessage = (ev) => {{ clearTimeout(timer); ws.close(); resolve(ev.data === 'ok'); }};
+    ws.onerror = () => {{ clearTimeout(timer); resolve(false); }};
+  }});
+  // 4. External fetch (must fail)
+  try {{
+    const res = await fetch('http://192.0.2.1/blocked');
+    r.extFetch = 'unexpected ' + res.status;
+  }} catch (e) {{ r.extFetch = 'blocked'; }}
+  // 5. External <img> (must fire onerror)
+  r.extImg = await new Promise((resolve) => {{
+    const timer = setTimeout(() => resolve('timeout'), 5000);
+    const img = new Image();
+    img.onload = () => {{ clearTimeout(timer); resolve('loaded'); }};
+    img.onerror = () => {{ clearTimeout(timer); resolve('blocked'); }};
+    img.src = 'http://192.0.2.1/pixel.gif';
+  }});
+  // 6. External sendBeacon (queued to proxy, which rejects it with 403 and emits SubresourceBlocked)
+  r.extBeaconQueued = typeof navigator.sendBeacon === 'function'
+    ? navigator.sendBeacon('http://192.0.2.2/beacon', 'leak')
+    : false;
+  // 7. External WebSocket (must fail without opening)
+  r.extWs = await new Promise((resolve) => {{
+    const timer = setTimeout(() => resolve('timeout'), 5000);
+    let opened = false;
+    const ws = new WebSocket('ws://192.0.2.1:80/ws');
+    ws.onopen = () => {{ opened = true; clearTimeout(timer); ws.close(); resolve('opened'); }};
+    ws.onerror = () => {{ clearTimeout(timer); resolve(opened ? 'opened' : 'blocked'); }};
+    ws.onclose = () => {{ clearTimeout(timer); resolve(opened ? 'opened' : 'blocked'); }};
+  }});
+  // Allow sendBeacon's proxy rejection event to settle before reporting.
+  await new Promise((done) => setTimeout(done, 400));
+  await fetch('/report', {{ method: 'POST', body: JSON.stringify(r) }});
+}})();
+</script></html>"#
+        )
+    }
+
     fn answer(mut stream: TcpStream, reports: Sender<String>) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let mut buf = Vec::new();
@@ -303,8 +373,12 @@ mod mac {
                      Sec-WebSocket-Accept: {accept}\r\n\r\n"
                 );
                 let _ = stream.flush();
+                // Read the client's first frame and reply with an unmasked
+                // text frame "ok" (step 13 checks the echo).
                 let mut drain = [0u8; 64];
                 let _ = stream.read(&mut drain);
+                let _ = stream.write_all(&[0x81, 0x02, b'o', b'k']);
+                let _ = stream.flush();
                 return;
             }
         }
@@ -335,6 +409,18 @@ mod mac {
                     "200 OK",
                     "text/html; charset=utf-8",
                     subresource_probe_page(probe_port, v6_port).into_bytes(),
+                )
+            }
+            ("GET", "/egress-probe") => {
+                let other_port = query
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("other="))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0u16);
+                (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    egress_probe_page(other_port).into_bytes(),
                 )
             }
             ("GET", "/asset.json") => ("200 OK", "application/json", br#"{"ok":true}"#.to_vec()),
@@ -1356,6 +1442,93 @@ mod mac {
             Err(e) => check.that(false, format!("subresources: {e}")),
         }
         let _ = on_main(app, |_| browser::close(A));
+
+        // 13. Subresource egress proxy: with the proxy attached (macOS 14+),
+        //     loopback fetch, <img>, and WebSocket still succeed while external
+        //     fetch, <img>, sendBeacon, and WebSocket fail. The content rule list
+        //     (step 12) usually refuses external requests before they reach the
+        //     proxy, so `PageEvent::SubresourceBlocked` is recorded as a fact
+        //     here; `browser::proxy`'s own tests assert the 403 and the event.
+        let proxy_events: Arc<Mutex<Vec<PaneEvent>>> = Arc::default();
+        let proxy_collected = proxy_events.clone();
+        let proxy_sink: EventSink =
+            Arc::new(move |event| proxy_collected.lock().unwrap().push(event));
+        let probe_url = format!("{dev_origin}egress-probe?other={other_port}");
+        let scope_egress = main_scope.clone();
+        let opened_probe = on_main(app, move |app| {
+            let main = app.get_webview_window("main").expect("main window");
+            browser::open(
+                &main,
+                "egress-probe",
+                &probe_url,
+                SMALL,
+                scope_egress,
+                Some(proxy_sink),
+            )
+            .map_err(|e| e.to_string())
+        });
+        match opened_probe.and_then(|()| report(main_reports, "subresource")) {
+            Ok(r) => {
+                check.fact(format!("subresource probe: {r}"));
+                check.that(
+                    r["localFetch"] == true,
+                    format!(
+                        "egress: same-origin loopback fetch succeeds (got {})",
+                        r["localFetch"]
+                    ),
+                );
+                check.that(
+                    r["otherLoopbackFetch"] == true,
+                    format!(
+                        "egress: cross-port loopback fetch succeeds (got {})",
+                        r["otherLoopbackFetch"]
+                    ),
+                );
+                check.that(
+                    r["localImg"] == true,
+                    format!("egress: loopback <img> loads (got {})", r["localImg"]),
+                );
+                check.that(
+                    r["localWs"] == true,
+                    format!("egress: loopback WebSocket echoes (got {})", r["localWs"]),
+                );
+                let os_major = objc2_foundation::NSProcessInfo::processInfo()
+                    .operatingSystemVersion()
+                    .majorVersion;
+                if os_major >= 14 {
+                    check.that(
+                        r["extFetch"] == "blocked",
+                        format!("egress: external fetch is blocked (got {})", r["extFetch"]),
+                    );
+                    check.that(
+                        r["extImg"] == "blocked",
+                        format!("egress: external <img> is blocked (got {})", r["extImg"]),
+                    );
+                    check.that(
+                        r["extWs"] == "blocked",
+                        format!("egress: external WebSocket is blocked (got {})", r["extWs"]),
+                    );
+                    let blocked = proxy_events.lock().unwrap().clone();
+                    let proxy_reported = blocked.iter().any(|e| {
+                        e.id == "egress-probe"
+                            && matches!(
+                                &e.event,
+                                PageEvent::SubresourceBlocked { host }
+                                    if host.contains("192.0.2.1") || host.contains("192.0.2.2")
+                            )
+                    });
+                    check.fact(format!(
+                        "egress: proxy SubresourceBlocked reported {proxy_reported} (events {blocked:?})"
+                    ));
+                } else {
+                    check.fact(format!(
+                        "egress: skipping external subresource proxy assertions on macOS {os_major} (< 14)"
+                    ));
+                }
+            }
+            Err(e) => check.that(false, format!("egress: {e}")),
+        }
+        let _ = on_main(app, |_| browser::close("egress-probe"));
         check
     }
 

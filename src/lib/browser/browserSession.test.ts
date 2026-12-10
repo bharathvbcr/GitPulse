@@ -39,6 +39,7 @@ describe("page events from the backend", () => {
     expect(parsePageEvent({ id: "t1", kind: "loaded", url: "http://localhost:3000/a" })).toEqual({ id: "t1", kind: "loaded", url: "http://localhost:3000/a" });
     expect(parsePageEvent({ id: "t1", kind: "title", title: "Home" })).toEqual({ id: "t1", kind: "title", title: "Home" });
     expect(parsePageEvent({ id: "t1", kind: "refused", url: "https://example.com/" })).toEqual({ id: "t1", kind: "refused", url: "https://example.com/" });
+    expect(parsePageEvent({ id: "t1", kind: "subresource_blocked", host: "example.com:443" })).toEqual({ id: "t1", kind: "subresource_blocked", host: "example.com:443" });
     expect(parsePageEvent({ id: "t1", kind: "unreachable", url: "http://localhost:5173/" })).toEqual({ id: "t1", kind: "unreachable", url: "http://localhost:5173/" });
   });
 
@@ -65,6 +66,8 @@ describe("page events from the backend", () => {
 
   it("ignores an unreachable event with no url", () => {
     expect(parsePageEvent({ id: "t1", kind: "unreachable" })).toBeNull();
+    expect(parsePageEvent({ id: "t1", kind: "subresource_blocked" })).toBeNull();
+    expect(parsePageEvent({ id: "t1", kind: "subresource_blocked", host: "   " })).toBeNull();
   });
 
   it("says where nothing answered, by host and port, and what to do", () => {
@@ -194,6 +197,7 @@ describe("the address bar", () => {
       "http://LOCALHOST:5173/path?a=1",
       "http://127.0.0.1:8080/",
       "https://127.42.0.1/status",
+      "http://127.1.2.3/path",
       "http://[::1]:4000/",
       "https://[::1]/",
     ]) {
@@ -209,6 +213,8 @@ describe("the address bar", () => {
       "file:///etc/passwd",
       "javascript:alert(1)",
       "ws://localhost:5173/",
+      "http://[::ffff:7f00:1]/",
+      "about:blank",
       "not a url",
       "",
     ]) {

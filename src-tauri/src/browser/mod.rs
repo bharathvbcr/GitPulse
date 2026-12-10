@@ -44,7 +44,12 @@
 //!   compiled `WKContentRuleList` attached to each pane's
 //!   `WKUserContentController` before the initial URL loads, blocking all
 //!   external hosts and allowing only loopback `http`/`https`/`ws`/`wss`
-//!   origins (`policy::content_rule_list_json`).
+//!   origins (`policy::content_rule_list_json`). On macOS 14+, every pane also
+//!   routes subresources and outbound network requests (including
+//!   `sendBeacon`) through an in-process loopback-only egress proxy
+//!   (`browser::proxy`) attached via `WKWebsiteDataStore.proxyConfigurations`,
+//!   blocking non-loopback hosts and DNS rebinding before any outbound socket
+//!   opens (defence in depth over the rule list).
 //! - No new windows, no downloads.
 //! - A non-persistent data store per pane, so a page on the app's own dev
 //!   origin does not share GitPulse's localStorage or cookies.
@@ -64,6 +69,7 @@ pub mod edits;
 pub mod local_servers;
 pub mod patch;
 pub mod policy;
+pub mod proxy;
 pub mod redact;
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
@@ -75,7 +81,6 @@ pub use pane::{
     is_open, list_panes_for_repo, open, open_count, open_for_repo,
     open_with_malformed_content_rules, pane_owned_by, pane_scope, read_dom_revision, reset_edits,
     set_bounds, set_visible, snapshot_png, update_url, with_scoped_webview, with_webview,
-    EventSink,
 };
 
 pub use edits::{
@@ -85,6 +90,14 @@ pub use edits::{
     BrowserEditBatchResult, BrowserEditManifest, BrowserEditManifestTarget, BrowserEditRejection,
     ALLOWED_EDIT_ATTRIBUTES, ALLOWED_STYLE_PROPERTIES, MAX_EDIT_BATCH,
 };
+
+/// Where a pane reports what its page did.
+pub type EventSink = std::sync::Arc<dyn Fn(PaneEvent) + Send + Sync>;
+
+/// Stops all active per-pane loopback egress proxy listeners cleanly.
+pub fn shutdown_proxies() {
+    proxy::shutdown_all();
+}
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -2812,6 +2825,9 @@ pub enum PageEvent {
     Title { title: String },
     /// A navigation (of the page or one of its frames) was refused by policy.
     Refused { url: String },
+    /// A subresource or outbound network request to a non-loopback host was
+    /// blocked by the pane's local egress proxy.
+    SubresourceBlocked { host: String },
     /// The OS web content process crashed or was terminated.
     Terminated,
     /// Nothing accepted a connection at the address a load was asked for.

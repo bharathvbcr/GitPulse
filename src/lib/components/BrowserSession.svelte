@@ -319,6 +319,9 @@
         unreachable = false;
         error = `Blocked ${event.url.slice(0, 200)}: browser sessions open local development servers only.`;
         break;
+      case "subresource_blocked":
+        error = `Blocked external request to ${event.host.slice(0, 200)}: browser sessions allow local addresses only.`;
+        break;
       case "unreachable":
         loading = false;
         unreachable = true;
