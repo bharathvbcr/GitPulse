@@ -248,8 +248,28 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     const defaults = options.filter((o) => o.isAgentDefault);
     expect(defaults.map((d) => ({ agent: d.agent, label: d.label, model: d.model }))).toEqual([
       { agent: "claude", label: "Claude Code", model: null },
+      { agent: "codex", label: "Codex", model: null },
       { agent: "agy", label: "Antigravity", model: null },
     ]);
+
+    const withAcp = buildAgentModelOptions({
+      backends: [
+        {
+          backend: "acp",
+          id: "acp:opencode",
+          label: "OpenCode",
+          launcher_id: "opencode",
+          installed: true,
+          supports_ssh: true,
+          supports_resume: true,
+          supports_attachments: false,
+          supports_live_mode_switch: true,
+          local_modes: ["inspect", "ask", "edit"],
+          ssh_modes: ["inspect", "ask", "edit"],
+        },
+      ],
+    });
+    expect(withAcp.some((o) => o.agent === "acp:opencode" && o.label === "OpenCode" && o.isAgentDefault)).toBe(true);
 
     const claudeIds = options.filter((o) => o.agent === "claude" && !o.isAgentDefault).map((o) => o.model);
     expect(claudeIds).toEqual(["fable", "opus", "sonnet", "haiku", "claude-sonnet-4-5"]);

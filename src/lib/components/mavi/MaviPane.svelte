@@ -55,8 +55,8 @@
   import type { MaviAttachmentDraft } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
-  import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
-  import { maviPrefs } from "../../mavi/prefs.svelte";
+  import { STATUS_LABEL, backendLabel, statusTone, targetLabel } from "../../mavi/threads";
+  import { maviPrefs, type MaviDefaultAgent } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
@@ -116,7 +116,7 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
-  let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
+  let pendingHandoff = $state<{ agent: MaviDefaultAgent; model: string | null } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
@@ -144,7 +144,7 @@
   // thread from the rail, or a hand-off to another agent.
   let prefill = $state("");
   let preferWorktree = $state(false);
-  let initialAgent = $state<"claude" | "agy" | undefined>(undefined);
+  let initialAgent = $state<MaviDefaultAgent | undefined>(undefined);
   let initialModel = $state<string | undefined>(undefined);
   let handoffAttachments = $state<readonly MaviAttachmentDraft[] | undefined>(undefined);
   let composeId = $state(0);
@@ -281,7 +281,7 @@
     }
   }
 
-  function handlePickAgentModel(nextAgent: "claude" | "agy", nextModel: string | null) {
+  function handlePickAgentModel(nextAgent: MaviDefaultAgent, nextModel: string | null) {
     pendingHandoff = { agent: nextAgent, model: nextModel };
   }
 
@@ -542,7 +542,7 @@
     resumeError = null;
     try {
       const ack = record.mode === "bypass" ? resumeAck : false;
-      if (record.conversationId) {
+      if (record.backend === "claude" && record.conversationId) {
         // Refuses while a terminal tab still runs this conversation.
         const result = await bringBackToMavi(record.key, ack);
         if (!result.ok) resumeError = result.reason;
@@ -615,6 +615,8 @@
             {/if}
           </div>
           <div class="mavi-meta flex items-center gap-1.5 text-micro text-textMuted min-w-0 whitespace-nowrap overflow-hidden">
+            <span class="shrink-0 font-medium text-textSecondary">{backendLabel(record)}</span>
+            <span>·</span>
             {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
             <span class="truncate font-mono min-w-0" title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
             {#if thread?.model}<span>· {thread.model}</span>{/if}
@@ -626,7 +628,7 @@
             <button class="gp-icon-btn" aria-label="Open a terminal here" title="Open a shell in this thread's worktree, in the terminal dock" onclick={shellHere}>
               <SquareTerminal size={14} aria-hidden="true" />
             </button>
-            {#if !moved}
+            {#if !moved && record.backend === "claude"}
               <button
                 class="gp-btn"
                 data-variant="ghost"
@@ -715,7 +717,7 @@
               </div>
               <h1 class="text-base font-semibold text-textPrimary">Work with an agent in a conversation</h1>
               <p class="text-xs text-textMuted mt-1.5 leading-relaxed">
-                Start with Claude Code or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
+                Start with Claude Code, Codex, ACP agents, or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
               </p>
             </div>
           {:else}
@@ -792,6 +794,7 @@
             onDropFiles={(files) => attachBrowserFilesToThread(record.key, files)}
             mode={record.mode as MaviModeId}
             remote={record.target.kind === "ssh"}
+            supportsAttachments={maviStore.capabilitiesFor(record.backend, record.launcherId)?.supports_attachments ?? true}
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}

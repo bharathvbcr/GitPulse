@@ -19,6 +19,7 @@
     type MaviSendKey,
     type MaviTextSize,
   } from "../../mavi/prefs.svelte";
+  import { maviStore } from "../../mavi/store.svelte";
   import Toggle from "../Toggle.svelte";
 
   const uid = $props.id();
@@ -64,10 +65,20 @@
     { value: "editorial", label: "Editorial" },
   ];
 
-  const DEFAULT_AGENT_OPTIONS: readonly { value: MaviDefaultAgent; label: string }[] = [
-    { value: "claude", label: "Claude Code" },
-    { value: "agy", label: "Antigravity" },
-  ];
+  let defaultAgentOptions: readonly { value: MaviDefaultAgent; label: string }[] = $derived.by(() => {
+    const out: { value: MaviDefaultAgent; label: string }[] = [];
+    for (const b of maviStore.backends) {
+      if (b.backend === "claude") {
+        out.push({ value: "claude", label: b.label });
+      } else if (b.backend === "codex") {
+        out.push({ value: "codex", label: b.label });
+      } else if (b.backend === "acp" && b.launcher_id) {
+        out.push({ value: `acp:${b.launcher_id}`, label: b.label });
+      }
+    }
+    out.push({ value: "agy", label: "Antigravity" });
+    return out;
+  });
 
   let sendKeyOptions: readonly { value: MaviSendKey; label: string }[] = $derived([
     { value: "enter", label: "Enter" },
@@ -198,10 +209,10 @@
         <div class="flex flex-col gap-2">
           <span class="text-meta font-medium text-textMuted">Defaults &amp; Behavior</span>
           <div class="flex flex-col gap-2.5">
-            <div class="flex items-center justify-between gap-3">
+            <div class="flex flex-col gap-1.5">
               <span class="gp-label">Default agent</span>
-              <div class="gp-segmented" data-size="sm" role="group" aria-label="Default agent">
-                {#each DEFAULT_AGENT_OPTIONS as opt (opt.value)}
+              <div class="gp-segmented flex-wrap" data-size="sm" role="group" aria-label="Default agent">
+                {#each defaultAgentOptions as opt (opt.value)}
                   <button
                     type="button"
                     class="gp-seg-btn justify-center"

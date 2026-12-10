@@ -21,7 +21,7 @@ import {
   type SharedContextKind,
 } from "./sharedContext";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
-import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
+import { maviClient, MAVI_MODES, MAVI_SSH_MODES, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
 import {
   readThreadRecords,
   threadStatus,
@@ -32,6 +32,8 @@ import {
 } from "./threads";
 import type {
   MaviAttachmentDraft,
+  MaviBackend,
+  MaviBackendCapabilities,
   MaviEntry,
   MaviSummary,
   MaviSummaryEngine,
@@ -41,6 +43,42 @@ import type {
   ThreadWorkSummary,
   ToolItem,
 } from "./types";
+
+const DEFAULT_LOCAL_MODES: readonly string[] = ["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"];
+const DEFAULT_SSH_MODES: readonly string[] = ["inspect", "ask", "edit"];
+
+const FALLBACK_BACKENDS: readonly MaviBackendCapabilities[] = [
+  {
+    backend: "claude",
+    id: "claude",
+    label: "Claude Code",
+    launcher_id: null,
+    installed: true,
+    binary: "claude",
+    supports_local: true,
+    supports_ssh: true,
+    supports_resume: true,
+    supports_live_mode_switch: true,
+    supports_attachments: true,
+    local_modes: DEFAULT_LOCAL_MODES,
+    ssh_modes: DEFAULT_SSH_MODES,
+  },
+  {
+    backend: "codex",
+    id: "codex",
+    label: "Codex",
+    launcher_id: null,
+    installed: true,
+    binary: "codex",
+    supports_local: true,
+    supports_ssh: true,
+    supports_resume: true,
+    supports_live_mode_switch: true,
+    supports_attachments: false,
+    local_modes: DEFAULT_LOCAL_MODES,
+    ssh_modes: DEFAULT_SSH_MODES,
+  },
+];
 
 const MAX_CLIENT_TRANSCRIPT_CHARS = 24_000;
 
@@ -187,6 +225,9 @@ function newKey(): string {
 
 export interface NewThreadOptions {
   target: { kind: "local"; repoPath: string } | { kind: "ssh"; host: string; dir: string };
+  backend?: MaviBackend;
+  launcherId?: string | null;
+  launcherLabel?: string | null;
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
@@ -200,6 +241,7 @@ class MaviStore {
   records = $state<ThreadRecord[]>([]);
   summaries = $state<Record<string, MaviSummary>>({});
   timelines = $state<Record<string, ThreadState>>({});
+  backends = $state<MaviBackendCapabilities[]>([...FALLBACK_BACKENDS]);
   /** Messages written while a turn runs, sent in order when it ends. */
   queues = $state<Record<string, string[]>>({});
   /** Attachments queued in strict index lockstep with `queues`. */
@@ -263,6 +305,7 @@ class MaviStore {
     // When the host cannot be asked, sessions are left as they were: calling
     // them "not running" would invite a second agent on a live conversation.
     const live = await maviClient.list();
+    void this.refreshBackends();
     const known = new Set(live.map((s) => s.id));
     for (const record of this.records) {
       if (record.sessionId && !known.has(record.sessionId)) record.sessionId = null;
@@ -274,6 +317,29 @@ class MaviStore {
       const record = pane.key ? this.record(pane.key) : undefined;
       if (record) void this.#ensureLoaded(record);
     }
+  }
+
+  async refreshBackends(): Promise<MaviBackendCapabilities[]> {
+    try {
+      const list = await maviClient.backends();
+      if (Array.isArray(list) && list.length > 0) {
+        this.backends = list;
+      }
+    } catch {
+      /* keep fallback or last known backend list when host is unavailable */
+    }
+    return this.backends;
+  }
+
+  capabilitiesFor(backend: MaviBackend = "claude", launcherId?: string | null): MaviBackendCapabilities | null {
+    if (backend === "acp") {
+      return (
+        this.backends.find((b) => b.backend === "acp" && b.launcher_id === launcherId) ??
+        this.backends.find((b) => b.backend === "acp") ??
+        null
+      );
+    }
+    return this.backends.find((b) => b.backend === backend) ?? null;
   }
 
   recordFor(sessionId: string): ThreadRecord | undefined {
@@ -574,10 +640,14 @@ class MaviStore {
   async create(options: NewThreadOptions): Promise<string> {
     // Bound before the first await: focus may move to another pane while the agent starts.
     const paneId = options.paneId ?? this.focusedPaneId;
+    const backend: MaviBackend = options.backend ?? "claude";
+    const launcherId = backend === "acp" ? (options.launcherId ?? undefined) : undefined;
     const request: StartRequest =
       options.target.kind === "local"
         ? { repoPath: options.target.repoPath, mode: options.mode }
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
+    if (backend !== "claude") request.backend = backend;
+    if (launcherId) request.launcherId = launcherId;
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
     // The key exists before the agent does: the host names the agent's tabs by it.
@@ -586,11 +656,20 @@ class MaviStore {
     const summary = await maviClient.start(request);
     const target: MaviTarget = summary.target;
     const now = Date.now();
+    const resolvedBackend: MaviBackend = summary.backend ?? backend;
+    const resolvedLauncherId = summary.launcher_id ?? launcherId ?? null;
+    const resolvedLauncherLabel =
+      resolvedBackend === "acp"
+        ? (options.launcherLabel ?? this.capabilitiesFor("acp", resolvedLauncherId)?.label ?? resolvedLauncherId)
+        : null;
     const record: ThreadRecord = {
       key: threadKey,
       sessionId: summary.id,
       title: titleFrom(options.firstMessage || fallbackTitleForAttachments(options.attachments)),
       target,
+      backend: resolvedBackend,
+      ...(resolvedLauncherId ? { launcherId: resolvedLauncherId } : {}),
+      ...(resolvedLauncherLabel ? { launcherLabel: resolvedLauncherLabel } : {}),
       mode: options.mode,
       model: options.model ?? null,
       conversationId: null,
@@ -624,10 +703,13 @@ class MaviStore {
   async resume(key: string, acknowledged = false): Promise<void> {
     const record = this.record(key);
     if (!record) return;
+    const backend: MaviBackend = record.backend ?? "claude";
     const base: StartRequest =
       record.target.kind === "local"
         ? { repoPath: record.target.root, mode: record.mode as MaviModeId }
         : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
+    if (backend !== "claude") base.backend = backend;
+    if (backend === "acp" && record.launcherId) base.launcherId = record.launcherId;
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
     if (acknowledged) base.acknowledged = true;
@@ -712,6 +794,7 @@ class MaviStore {
         sessionId: summary.id,
         title: options.title?.trim() || "Continued from a terminal",
         target: summary.target,
+        backend: "claude",
         mode: options.mode,
         model: null,
         conversationId: options.conversationId.toLowerCase(),
