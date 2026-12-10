@@ -265,4 +265,25 @@ describe("CommitComposer", () => {
     }
     expect(effects[1]).toContain("getImpactLayeredMany(repo");
   });
+
+  it("surfaces AI secret_scan_blocked errors with full rule guidance and alert role without a bypass button", () => {
+    const genFn = source.slice(
+      source.indexOf("async function generateMessage()"),
+      source.indexOf("async function finishCommit("),
+    );
+    expect(genFn).toContain('ipcErrorKind(err) === "secret_scan_blocked"');
+    expect(genFn).toContain('aiError = describeError(err, "ai");');
+    expect(genFn).toContain("aiSecretBlocked = true;");
+
+    const aiBlock = source.slice(
+      source.indexOf("{#if aiError}"),
+      source.indexOf("{#if isCommitting}"),
+    );
+    expect(aiBlock).toContain('role="alert"');
+    expect(aiBlock).toContain('data-testid={aiSecretBlocked ? "ai-secret-scan-blocked" : undefined}');
+    expect(aiBlock).toContain("whitespace-pre-wrap");
+    // Unlike commit secret_scan_blocked, AI prompt secret_scan_blocked has no override button.
+    expect(aiBlock).not.toContain("Commit anyway");
+    expect(aiBlock).not.toContain("Send anyway");
+  });
 });

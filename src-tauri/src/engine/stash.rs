@@ -369,14 +369,19 @@ pub fn show(repo_path: &str, oid: &str) -> Result<DiffPayload, CommandError> {
         &["stash", "show", "-p", "-u", oid],
         crate::engine::budget::MAX_DIFF_BYTES,
     )?;
+    let text = if incomplete.is_some() {
+        crate::engine::budget::drop_partial_last_line(text)
+    } else {
+        text
+    };
+    let (secret_findings, secret_findings_total) =
+        crate::engine::git_reader::scan_diff_secrets(&text);
     Ok(DiffPayload {
-        text: if incomplete.is_some() {
-            crate::engine::budget::drop_partial_last_line(text)
-        } else {
-            text
-        },
+        text,
         truncated: incomplete.is_some(),
         truncation_reason: incomplete.map(|reason| reason.describe()),
+        secret_findings,
+        secret_findings_total,
     })
 }
 

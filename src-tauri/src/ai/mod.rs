@@ -695,6 +695,85 @@ struct Turn {
     diff: prompt::BudgetedDiff,
 }
 
+/// Maximum number of individual secret hits named in the refusal message.
+const MAX_NAMED_AI_SECRET_HITS: usize = 5;
+
+/// Scans an assembled AI [`Turn`] (`system` and `user`) line-by-line with
+/// `dc_redact::find_secret` and fails closed with `IpcErrorKind::SecretScanBlocked`
+/// when any credential shape matches.
+///
+/// Neither the refusal message nor its structured `detail` ever carries matched
+/// credential text or raw prompt lines — only rule names and 1-based line numbers.
+fn scan_turn_for_secrets(turn: &Turn) -> Result<(), CommandError> {
+    let mut hits: Vec<(&'static str, &'static str, usize)> = Vec::new();
+    let mut hits_total: u64 = 0;
+
+    for (source, text) in [
+        ("system", turn.system.as_str()),
+        ("user", turn.user.as_str()),
+    ] {
+        for (idx, raw_line) in text.split('\n').enumerate() {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            if let Some(found) = dc_redact::find_secret(line) {
+                hits_total += 1;
+                if hits.len() < crate::leak_scan::MAX_REPORTED_HITS {
+                    hits.push((found.name, source, idx + 1));
+                }
+            }
+        }
+    }
+
+    if hits_total == 0 {
+        return Ok(());
+    }
+
+    let mut message = format!(
+        "AI request blocked by the secret scan. Nothing was sent to the model.\n{} {} {} like a credential:",
+        hits_total,
+        if hits_total == 1 { "line" } else { "lines" },
+        if hits_total == 1 { "looks" } else { "look" },
+    );
+    for (rule, source, line) in hits.iter().take(MAX_NAMED_AI_SECRET_HITS) {
+        let label = if *source == "system" {
+            "system prompt"
+        } else {
+            "prompt"
+        };
+        message.push_str(&format!("\n  {rule} at {label} line {line}"));
+    }
+    let unnamed = hits_total.saturating_sub(MAX_NAMED_AI_SECRET_HITS as u64);
+    if unnamed > 0 {
+        message.push_str(&format!("\n  and {unnamed} more"));
+    }
+    message.push_str("\nRemove the secret from the diff before retrying.");
+
+    let detail_hits: Vec<Value> = hits
+        .iter()
+        .map(|(rule, source, line)| {
+            serde_json::json!({
+                "rule": rule,
+                "path": source,
+                "line": line,
+            })
+        })
+        .collect();
+    let detail = serde_json::json!({
+        "gate": "ai_prompt",
+        "engine": crate::leak_scan::ENGINE,
+        "hits": detail_hits,
+        "hits_total": hits_total,
+        "skipped": [],
+        "skipped_total": 0,
+        "failure": null,
+    });
+
+    Err(CommandError::typed_with_detail(
+        crate::ipc_error::IpcErrorKind::SecretScanBlocked,
+        message,
+        detail,
+    ))
+}
+
 /// Runs one feature end to end on the route the caller chose.
 fn run(
     feature: Feature,
@@ -714,6 +793,11 @@ fn run_with(
     build: impl Fn(usize) -> Result<Turn, String>,
     sweep: impl FnOnce() -> Vec<discovery::DiscoveredEndpoint>,
 ) -> Result<AiGeneration, CommandError> {
+    // Pre-flight secret gate before dispatching to either Manvi or a local
+    // server, so no capability probe, discovery sweep, or model call fires
+    // when the assembled prompt contains a detected credential.
+    let preflight = build(usize::MAX)?;
+    scan_turn_for_secrets(&preflight)?;
     match route {
         Route::Local(selection) => run_local(feature, repo_path, selection, build, sweep),
         Route::Manvi(cloud) => run_manvi(feature, &cloud, build),
@@ -796,6 +880,9 @@ fn run_manvi(
     let mut warnings: Vec<String> = Vec::new();
     let feature_cap = feature.max_output_tokens();
 
+    // 0. Pre-flight secret gate before any Manvi IPC/network call.
+    scan_turn_for_secrets(&build(usize::MAX)?)?;
+
     // 1. How much it holds and what output cap applies: Manvi's adapter says.
     let capability = assist_call(
         cloud,
@@ -836,7 +923,8 @@ fn run_manvi(
         );
     }
 
-    // 3. The call itself.
+    // 3. The call itself (re-verify the budgeted turn before dispatch).
+    scan_turn_for_secrets(&turn)?;
     let reply = assist_call(
         cloud,
         serde_json::json!({
@@ -904,6 +992,9 @@ fn run_local(
     let started = Instant::now();
     let mut warnings: Vec<String> = Vec::new();
     let feature_output_cap = feature.max_output_tokens();
+
+    // 0. Pre-flight secret gate before target resolution, probing, or HTTP dispatch.
+    scan_turn_for_secrets(&build(usize::MAX)?)?;
 
     // 1. Where to send it: only where the user chose. A discovered server is
     //    offered for confirmation, never used.
@@ -1008,6 +1099,7 @@ fn run_local(
 
     // 4. The request itself. The host owns this call: the harness's chat plane
     //    is advisory and never makes it.
+    scan_turn_for_secrets(&turn)?;
     let completion = complete(&selection, &turn, max_output)?;
 
     if completion.prompt_tokens > 0 {
@@ -1493,7 +1585,7 @@ fn generate_commit_message_with(
     };
 
     match engine {
-        CommitEngine::Local(selection) => Ok(finish_with_model(
+        CommitEngine::Local(selection) => finish_with_model(
             repo_path,
             Route::Local(Some(selection)),
             &draft,
@@ -1501,8 +1593,8 @@ fn generate_commit_message_with(
             &branch,
             &diff,
             started,
-        )),
-        CommitEngine::Manvi(cloud) => Ok(finish_with_model(
+        ),
+        CommitEngine::Manvi(cloud) => finish_with_model(
             repo_path,
             Route::Manvi(cloud),
             &draft,
@@ -1510,7 +1602,7 @@ fn generate_commit_message_with(
             &branch,
             &diff,
             started,
-        )),
+        ),
         CommitEngine::OnDevice => Ok(finish_on_device(&draft, started)),
         CommitEngine::Patch => Ok(generation_from_patch(&draft, started, None)),
     }
@@ -1518,6 +1610,9 @@ fn generate_commit_message_with(
 
 /// Phrases the message with the model the route names, falling back to the
 /// message already written from the patch when it cannot.
+///
+/// A `SecretScanBlocked` refusal is propagated directly so the caller sees the
+/// rule guidance and knows nothing was sent to the model.
 fn finish_with_model(
     repo_path: &str,
     route: Route,
@@ -1526,7 +1621,7 @@ fn finish_with_model(
     branch: &str,
     diff: &str,
     started: Instant,
-) -> AiGeneration {
+) -> Result<AiGeneration, CommandError> {
     let destination = match &route {
         Route::Local(_) => "The model".to_string(),
         Route::Manvi(manvi) => manvi.destination.clone(),
@@ -1566,16 +1661,19 @@ fn finish_with_model(
                 );
             }
             generation.warnings.extend(draft.warnings.iter().cloned());
-            generation
+            Ok(generation)
         }
-        Err(error) => generation_from_patch(
+        Err(error) if error.kind() == crate::ipc_error::IpcErrorKind::SecretScanBlocked => {
+            Err(error)
+        }
+        Err(error) => Ok(generation_from_patch(
             draft,
             started,
             Some(&format!(
                 "{destination} could not be reached ({}). The message was written from the patch.",
                 error.message()
             )),
-        ),
+        )),
     }
 }
 
@@ -2922,6 +3020,205 @@ mod tests {
                 .chars()
                 .count(),
             121
+        );
+    }
+
+    fn test_secret_token() -> String {
+        // Synthesized at runtime so the literal never trips static secret scanners.
+        format!("ghp_{}", "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8")
+    }
+
+    #[test]
+    fn run_manvi_blocks_secrets_without_invoking_assist_call_or_echoing_secret() {
+        let secret = test_secret_token();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_seen = Arc::clone(&calls);
+        let cloud = ManviRoute {
+            provider: "claude",
+            model: "claude-sonnet-4-6".into(),
+            destination: "Claude via Manvi".into(),
+            complete: Arc::new(move |_| {
+                calls_seen.fetch_add(1, Ordering::SeqCst);
+                Ok(serde_json::json!({ "ok": true, "text": "should never run" }))
+            }),
+        };
+
+        let user_prompt = format!("line 1\n+const TOKEN = \"{secret}\";\nline 3");
+        let err = run_with(
+            Feature::ExplainCommit,
+            "/tmp/repo",
+            Route::Manvi(cloud.clone()),
+            |_| {
+                Ok(Turn {
+                    system: "Explain the commit.".into(),
+                    user: user_prompt.clone(),
+                    diff: prompt::budget_diff(&user_prompt, 4096),
+                })
+            },
+            Vec::new,
+        )
+        .expect_err("secret in Turn.user must be blocked");
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "assist_call must never run"
+        );
+        assert_eq!(
+            err.kind(),
+            crate::ipc_error::IpcErrorKind::SecretScanBlocked
+        );
+        assert!(
+            err.message().contains("github personal access token"),
+            "missing rule name: {}",
+            err.message()
+        );
+        assert!(
+            err.message().contains("line 2"),
+            "missing line number: {}",
+            err.message()
+        );
+        assert!(
+            !err.message().contains(&secret),
+            "refusal message echoed the secret: {}",
+            err.message()
+        );
+        let wire = crate::ipc_error::run_command(|| Err::<(), _>(err.clone())).unwrap_err();
+        let serialized = serde_json::to_string(&wire).unwrap();
+        assert!(
+            !serialized.contains(&secret),
+            "serialized IPC error echoed the secret"
+        );
+
+        // Direct run_manvi call with a secret in Turn.system is also blocked.
+        let system_prompt = format!("System line 1\nkey={secret}");
+        let sys_err = run_manvi(Feature::ExplainCommit, &cloud, |_| {
+            Ok(Turn {
+                system: system_prompt.clone(),
+                user: "clean user prompt".into(),
+                diff: prompt::budget_diff("", 4096),
+            })
+        })
+        .expect_err("secret in Turn.system must be blocked");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "assist_call must never run"
+        );
+        assert_eq!(
+            sys_err.kind(),
+            crate::ipc_error::IpcErrorKind::SecretScanBlocked
+        );
+        assert!(sys_err.message().contains("system prompt line 2"));
+        assert!(!sys_err.message().contains(&secret));
+    }
+
+    #[test]
+    fn run_local_blocks_secrets_without_invoking_complete_or_echoing_secret() {
+        let _serial = PROBE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _clear = ClearFakeProbe;
+        let _no_harness = NoHarness::install();
+
+        let secret = test_secret_token();
+        let (base_url, requests) = fake_model_server("should never be reached");
+        let (selection, probe_hits) = probing_selection(base_url);
+        let sweep_calls = Arc::new(AtomicUsize::new(0));
+        let sweep_seen = Arc::clone(&sweep_calls);
+        let user_prompt = format!("diff --git a/a.rs b/a.rs\n+let k = \"{secret}\";\n");
+
+        let err = run_with(
+            Feature::BranchName,
+            "/tmp/repo",
+            Route::Local(Some(selection.clone())),
+            |_| {
+                Ok(Turn {
+                    system: "Suggest a branch name.".into(),
+                    user: user_prompt.clone(),
+                    diff: prompt::budget_diff(&user_prompt, 4096),
+                })
+            },
+            move || {
+                sweep_seen.fetch_add(1, Ordering::SeqCst);
+                Vec::new()
+            },
+        )
+        .expect_err("secret in Turn.user must be blocked on local route");
+
+        assert_eq!(
+            err.kind(),
+            crate::ipc_error::IpcErrorKind::SecretScanBlocked
+        );
+        assert!(err.message().contains("github personal access token"));
+        assert!(err.message().contains("line 2"));
+        assert!(!err.message().contains(&secret));
+        assert_eq!(sweep_calls.load(Ordering::SeqCst), 0, "sweep must not run");
+        assert_eq!(probe_hits.load(Ordering::SeqCst), 0, "probe must not run");
+        assert!(
+            requests.try_recv().is_err(),
+            "local model server must never receive a secret prompt"
+        );
+
+        // Direct run_local call is also gated.
+        let direct_err = run_local(
+            Feature::BranchName,
+            "/tmp/repo",
+            Some(selection),
+            |_| {
+                Ok(Turn {
+                    system: "Suggest a branch name.".into(),
+                    user: user_prompt.clone(),
+                    diff: prompt::budget_diff(&user_prompt, 4096),
+                })
+            },
+            Vec::new,
+        )
+        .expect_err("direct run_local must block secrets");
+        assert_eq!(
+            direct_err.kind(),
+            crate::ipc_error::IpcErrorKind::SecretScanBlocked
+        );
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn generate_commit_message_blocks_staged_secret_without_calling_model() {
+        let _serial = PROBE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _clear = ClearFakeProbe;
+        let _no_harness = NoHarness::install();
+
+        let repo = repo_with_staged_change();
+        let secret = test_secret_token();
+        std::fs::write(
+            repo.path().join("creds.env"),
+            format!("GITHUB_TOKEN={secret}\n"),
+        )
+        .unwrap();
+        std::process::Command::new("git")
+            .args(["add", "creds.env"])
+            .current_dir(repo.path())
+            .output_locked()
+            .expect("git add");
+
+        let (base_url, requests) = fake_model_server("chore: add creds");
+        let (selection, _hits) = probing_selection(base_url);
+        let err = with_isolated_tools_config(|| {
+            generate_commit_message(&repo.path().to_string_lossy(), Some(selection))
+        })
+        .expect_err("commit message generation must block staged secrets");
+
+        assert_eq!(
+            err.kind(),
+            crate::ipc_error::IpcErrorKind::SecretScanBlocked
+        );
+        assert!(err.message().contains("github personal access token"));
+        assert!(!err.message().contains(&secret));
+        assert!(
+            requests.try_recv().is_err(),
+            "staged secret must never be transmitted to the model"
         );
     }
 }
