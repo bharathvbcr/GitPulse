@@ -18,7 +18,7 @@ use std::path::Path;
 use markdev_html::{render_fragment, ExportOptions, FileAccess, Fragment, HTMLExportError};
 use serde::{Deserialize, Serialize};
 
-use crate::engine::git_cli::{sandbox_join_entry, validate_repo};
+use crate::engine::git_cli::{sandbox_join_canonical, sandbox_join_entry, validate_repo};
 
 /// Ceiling shared with the TypeScript client. Enforced before IPC so a
 /// megabyte CHANGELOG cannot freeze the UI or the backend.
@@ -40,6 +40,10 @@ pub const MAX_RENDER_BYTES: usize = 128 * 1024;
 /// edited, and every embedded byte is read, base64-encoded and sent over IPC
 /// each time; MarkDev's own ceiling (32 MiB) is sized for a one-off export.
 pub const MAX_EMBEDDED_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum local audio or video file size served over IPC on click-to-load.
+/// Bounded so a large video clip cannot exhaust webview memory.
+pub const MAX_MARKDOWN_MEDIA_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Most frontmatter fields returned, so a pathological block cannot grow the
 /// header without bound.
@@ -76,6 +80,97 @@ pub struct MarkdownHeading {
 pub struct FrontmatterField {
     pub key: String,
     pub value: String,
+}
+
+/// A sandboxed local audio or video file loaded on demand for Markdown playback.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkdownMedia {
+    /// Standard base64-encoded media bytes.
+    pub base64: String,
+    /// Validated MIME type derived from the allowlisted media extension.
+    pub mime: String,
+    /// Raw byte length of the media file.
+    pub size_bytes: usize,
+}
+
+/// Maps an allowlisted audio or video extension (matching
+/// `markdev_md::obsidian::is_audio_target` and `is_video_target`) to its MIME type.
+pub fn media_mime_for_extension(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        "m4a" => Some("audio/mp4"),
+        "ogg" => Some("audio/ogg"),
+        "flac" => Some("audio/flac"),
+        "3gp" => Some("audio/3gpp"),
+        "webm" => Some("video/webm"),
+        "mp4" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        "mkv" => Some("video/x-matroska"),
+        "ogv" => Some("video/ogg"),
+        "m4v" => Some("video/x-m4v"),
+        _ => None,
+    }
+}
+
+/// Reads an audio or video file confined to a trusted repository or registered
+/// browsed folder, enforcing the extension allowlist and [`MAX_MARKDOWN_MEDIA_BYTES`].
+pub fn read_media(repo_path: &str, file_path: &str) -> Result<MarkdownMedia, CommandError> {
+    read_media_with_cap(repo_path, file_path, MAX_MARKDOWN_MEDIA_BYTES)
+}
+
+fn read_media_with_cap(
+    repo_path: &str,
+    file_path: &str,
+    max_bytes: u64,
+) -> Result<MarkdownMedia, CommandError> {
+    use base64::Engine as _;
+
+    let root = resolve_note_root(repo_path)?;
+    // Validate lexical and parent-chain confinement first.
+    let _entry = sandbox_join_entry(&root, file_path)?;
+    let requested_mime = media_mime_for_extension(Path::new(file_path))
+        .ok_or_else(|| format!("Unsupported media format: '{file_path}'"))?;
+    // Resolve symlinks and refuse any target outside the repository or registered folder.
+    let dest = sandbox_join_canonical(&root, file_path)?;
+    if !dest.exists() {
+        return Err(format!("Media file not found: '{file_path}'").into());
+    }
+    // Re-check extension on the canonical path so an in-repo symlink cannot
+    // disguise a non-media file behind an allowlisted extension.
+    let canonical_mime = media_mime_for_extension(&dest)
+        .ok_or_else(|| format!("Unsupported media format: '{file_path}'"))?;
+    if canonical_mime != requested_mime {
+        return Err(format!("Unsupported media format: '{file_path}'").into());
+    }
+
+    let bytes =
+        crate::engine::git_reader::read_working_tree_file(&dest, max_bytes).map_err(|err| {
+            let msg = err.message();
+            if msg.contains("size limit") || msg.contains("exceeds") {
+                let limit_mb = max_bytes / (1024 * 1024);
+                let limit_label = if limit_mb > 0 {
+                    format!("{limit_mb} MB")
+                } else {
+                    format!("{max_bytes} bytes")
+                };
+                CommandError::from(format!(
+                    "Media file '{file_path}' exceeds the {limit_label} media size limit"
+                ))
+            } else {
+                err
+            }
+        })?;
+
+    let size_bytes = bytes.len();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(MarkdownMedia {
+        base64: encoded,
+        mime: canonical_mime.to_string(),
+        size_bytes,
+    })
 }
 
 /// Renders `text` for embedding.
@@ -498,6 +593,182 @@ mod tests {
         );
         // Traversal out of the registered folder is still refused.
         assert!(render("x", Some((folder_str, "../outside.md"))).is_err());
+    }
+
+    #[test]
+    fn local_audio_and_video_render_inert_with_data_local_media_src() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("docs/demo.mp4"), b"fake-mp4").unwrap();
+        std::fs::write(repo.join("docs/clip.mp3"), b"fake-mp3").unwrap();
+        let repo_path = repo.to_str().unwrap();
+
+        let rendered = render(
+            "![[clip.mp3]] ![[demo.mp4|640]] ![remote](https://example.com/a.mp4)",
+            Some((repo_path, "docs/README.md")),
+        )
+        .unwrap();
+        assert!(
+            rendered
+                .html
+                .contains("src=\"#\" data-local-media-src=\"clip.mp3\""),
+            "{}",
+            rendered.html
+        );
+        assert!(
+            rendered
+                .html
+                .contains("src=\"#\" data-local-media-src=\"demo.mp4\""),
+            "{}",
+            rendered.html
+        );
+        assert!(
+            rendered
+                .html
+                .contains("src=\"#\" data-withheld-src=\"https://example.com/a.mp4\""),
+            "{}",
+            rendered.html
+        );
+        assert!(!rendered.html.contains(" src=\"clip.mp3\""));
+        assert!(!rendered.html.contains(" src=\"demo.mp4\""));
+    }
+
+    #[test]
+    fn read_media_reads_valid_audio_and_video_from_repo_and_registered_folder() {
+        use base64::Engine as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::trust_repo(&repo);
+        std::fs::write(repo.join("docs/demo.mp4"), b"\x00\x00\x00\x18ftypmp42").unwrap();
+        std::fs::write(repo.join("docs/voice.mp3"), b"ID3\x03\x00").unwrap();
+        let repo_str = repo.to_str().unwrap();
+
+        let video = read_media(repo_str, "docs/demo.mp4").unwrap();
+        assert_eq!(video.mime, "video/mp4");
+        assert_eq!(video.size_bytes, 12);
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&video.base64)
+                .unwrap(),
+            b"\x00\x00\x00\x18ftypmp42"
+        );
+
+        let audio = read_media(repo_str, "docs/voice.mp3").unwrap();
+        assert_eq!(audio.mime, "audio/mpeg");
+        assert_eq!(audio.size_bytes, 5);
+
+        // Registered browsed folder is also supported.
+        let folder = root.path().join("browsed");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("clip.webm"), b"webm-bytes").unwrap();
+        let folder_str = folder.to_str().unwrap();
+        assert!(read_media(folder_str, "clip.webm").is_err());
+        let _ = crate::engine::folder_browse::list_folder_files(folder_str).unwrap();
+        let folder_video = read_media(folder_str, "clip.webm").unwrap();
+        assert_eq!(folder_video.mime, "video/webm");
+        assert_eq!(folder_video.size_bytes, 10);
+    }
+
+    #[test]
+    fn read_media_refuses_path_traversal_symlinks_unsupported_mime_and_oversized_files() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::trust_repo(&repo);
+        std::fs::write(root.path().join("secret.mp4"), b"outside").unwrap();
+        std::fs::write(repo.join("docs/notes.txt"), b"plain text").unwrap();
+        std::fs::write(repo.join("docs/big.mp4"), vec![0u8; 64]).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                root.path().join("secret.mp4"),
+                repo.join("docs/escape.mp4"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                repo.join("docs/notes.txt"),
+                repo.join("docs/disguised.mp4"),
+            )
+            .unwrap();
+        }
+
+        let repo_str = repo.to_str().unwrap();
+
+        // Path traversal & absolute paths fail closed.
+        assert!(read_media(repo_str, "../secret.mp4").is_err());
+        assert!(read_media(repo_str, "docs/../../secret.mp4").is_err());
+        assert!(read_media(repo_str, "/etc/passwd").is_err());
+
+        // Missing file returns clear error.
+        let missing = read_media(repo_str, "docs/missing.mp4").unwrap_err();
+        assert!(
+            missing.message().contains("not found"),
+            "{}",
+            missing.message()
+        );
+
+        // Unsupported extensions fail closed.
+        let bad_ext = read_media(repo_str, "docs/notes.txt").unwrap_err();
+        assert!(
+            bad_ext.message().contains("Unsupported media"),
+            "{}",
+            bad_ext.message()
+        );
+
+        // Symlink escaping the repository or pointing to a non-media file fails closed.
+        #[cfg(unix)]
+        {
+            assert!(read_media(repo_str, "docs/escape.mp4").is_err());
+            let disguised = read_media(repo_str, "docs/disguised.mp4").unwrap_err();
+            assert!(
+                disguised.message().contains("Unsupported media"),
+                "{}",
+                disguised.message()
+            );
+        }
+
+        // Size cap enforcement.
+        let oversized = read_media_with_cap(repo_str, "docs/big.mp4", 32).unwrap_err();
+        assert!(
+            oversized.message().contains("size limit"),
+            "{}",
+            oversized.message()
+        );
+    }
+
+    #[test]
+    fn media_mime_allowlist_matches_obsidian_audio_and_video_extensions() {
+        for (file, expected) in [
+            ("a.mp3", Some("audio/mpeg")),
+            ("a.wav", Some("audio/wav")),
+            ("a.m4a", Some("audio/mp4")),
+            ("a.ogg", Some("audio/ogg")),
+            ("a.flac", Some("audio/flac")),
+            ("a.3gp", Some("audio/3gpp")),
+            ("v.webm", Some("video/webm")),
+            ("v.mp4", Some("video/mp4")),
+            ("v.MP4", Some("video/mp4")),
+            ("v.mov", Some("video/quicktime")),
+            ("v.mkv", Some("video/x-matroska")),
+            ("v.ogv", Some("video/ogg")),
+            ("v.m4v", Some("video/x-m4v")),
+            ("p.png", None),
+            ("doc.html", None),
+            ("script.js", None),
+        ] {
+            assert_eq!(
+                media_mime_for_extension(Path::new(file)),
+                expected,
+                "{file}"
+            );
+        }
     }
 
     /// `harness/markdown.html` drives the viewer with this command's answer

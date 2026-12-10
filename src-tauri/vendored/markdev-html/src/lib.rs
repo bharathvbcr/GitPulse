@@ -1888,22 +1888,40 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
         } else {
             format!(" title=\"{}\"", escape_html(title))
         };
+        let is_remote_dest = is_remote(destination);
         // Withheld by `remote_media`, not refused for its scheme: say so, and
         // keep the address as inert data for the embedder to report.
-        let withheld = if !self.context.remote_media && is_remote(destination) {
+        let withheld = if !self.context.remote_media && is_remote_dest {
             format!(" data-withheld-src=\"{}\"", escape_html(destination))
         } else {
             String::new()
         };
 
+        // Under Vault or None confinement, local audio and video embeds must
+        // not emit raw relative paths in `src` (which would resolve against an
+        // embedding app's origin). Emit inert `src="#"` and carry the path in
+        // `data-local-media-src` so the embedder can load it via its sandbox.
+        let local_media_inert =
+            !is_remote_dest && matches!(self.context.access, FileAccess::Vault | FileAccess::None);
+        let (media_src, local_media_attr) = if local_media_inert {
+            let attr = if safe.as_ref() != "#" {
+                format!(" data-local-media-src=\"{href}\"")
+            } else {
+                String::new()
+            };
+            ("#", attr)
+        } else {
+            (href.as_str(), String::new())
+        };
+
         if obsidian::is_audio_target(destination) {
             return format!(
-                "<audio class=\"media-embed\" controls src=\"{href}\"{withheld}{title_attr}></audio>"
+                "<audio class=\"media-embed\" controls src=\"{media_src}\"{withheld}{local_media_attr}{title_attr}></audio>"
             );
         }
         if obsidian::is_video_target(destination) {
             return format!(
-                "<video class=\"media-embed\" controls src=\"{href}\"{withheld}{size_attrs}{title_attr}></video>"
+                "<video class=\"media-embed\" controls src=\"{media_src}\"{withheld}{local_media_attr}{size_attrs}{title_attr}></video>"
             );
         }
         if destination

@@ -733,7 +733,7 @@
         "repo": "markdev",
         "root_env": "GITPULSE_MARKDEV_ROOT",
         "path": "core/crates/markdev-html",
-        "commit": "793f4208984453ecdffd07e99be8a3477bf97191"
+        "commit": "3232e0d39d3c3c28ab861846750646ff44af64fe"
       },
       "omitted": [
         "tests/",
@@ -750,7 +750,7 @@
       ],
       "files": {
         "Cargo.toml": "3327365dc2865967ec6737983ab055766dcdde6cc10d7c8c83dc6bbbae960882",
-        "src/lib.rs": "9602d00c3bb2fe939be53bdbd9ffacc7fe4e5de2bc2aea9ef3a400296766ccfa",
+        "src/lib.rs": "6529629f76764fe15434180f2a825c2109641a3876166089c9733644ee590f33",
         "src/site.rs": "b4f43c11e5d7b48d1750616b5bee727efa22bb6fd38518ab0a6d713f240a14eb"
       }
     },

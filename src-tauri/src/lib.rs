@@ -1020,6 +1020,7 @@ pub fn run() {
             cmd_fleet_snapshot,
             cmd_fleet_record_metrics,
             cmd_markdown_render,
+            cmd_read_markdown_media,
             cmd_docs_refresh,
             cmd_docs_status,
             cmd_docs_search,
