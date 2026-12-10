@@ -345,6 +345,7 @@ pub fn run() {
         .manage(crate::watcher::WatcherState::default())
         .manage(desktop::DesktopState::default())
         .manage(workbench::WorkbenchState::default())
+        .manage(singleflight::IpcSingleFlight::default())
         .manage(mavi::MaviState::default())
         .manage(mods::ModsState::load_default())
         .setup(|app| {

@@ -391,9 +391,15 @@ pub async fn cmd_insights_snapshot(
 /// worktree two live agent sessions share.
 #[tauri::command(async)]
 pub async fn cmd_collision_risk(
+    flights: State<'_, crate::singleflight::IpcSingleFlight>,
     repo_path: String,
 ) -> Result<crate::insights::CollisionRisk, IpcError> {
-    off_thread(move || Ok(crate::insights::collision_risk(&repo_path))).await
+    flights
+        .collision_risk
+        .run(repo_path.clone(), move || async move {
+            off_thread(move || Ok(crate::insights::collision_risk(&repo_path))).await
+        })
+        .await
 }
 
 /// The cheap facet for a whole workspace of repositories, in one round trip.
