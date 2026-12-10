@@ -10,8 +10,19 @@ export function utf8ByteLength(text: string): number {
   return UTF8_ENCODER ? UTF8_ENCODER.encode(text).byteLength : text.length;
 }
 
+export function normalizeRepoKey(repo: string | null | undefined): string | null {
+  if (!repo) return null;
+  const normalized = repo.trim().replace(/[\\/]+$/, "");
+  return normalized || null;
+}
+
 export function normalizeRepoRelativePath(path: string): string {
   return path.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+}
+
+/** Builds a canonical map key for per-file remembered preview view modes. */
+export function rememberedModeKey(repo: string | null | undefined, path: string): string {
+  return `${normalizeRepoKey(repo) ?? ""}\0${normalizeRepoRelativePath(path)}`;
 }
 
 export function isLocalAssetRef(raw: string): boolean {
