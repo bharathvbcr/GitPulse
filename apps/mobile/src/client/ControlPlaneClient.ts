@@ -7,6 +7,7 @@ import {
 import {
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
+  type ApprovalResolvedEvent,
   type ApprovalTicket,
   type BannerAlert,
   type ControlPlaneEvent,
@@ -68,10 +69,19 @@ export interface ControlPlaneTransport {
   revokeDevice?(deviceId: string): Promise<void>;
 }
 
+export const DEFAULT_RPC_TIMEOUT_MS = 15_000;
+
+interface PendingRequest<T> {
+  readonly resolve: (value: T) => void;
+  readonly reject: (err: Error) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
+
 export interface ControlPlaneClientOptions {
   readonly relayWsBaseUrl: string;
   readonly deviceId: string;
   readonly transport: ControlPlaneTransport;
+  readonly rpcTimeoutMs?: number;
   readonly now?: () => number;
   readonly random?: () => number;
   readonly scheduleTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -143,11 +153,15 @@ export class ControlPlaneClient {
   private tunnel: EncryptedTunnelSocket | null = null;
   private listeners = new Set<(state: ControlPlaneState) => void>();
   private ptyOutputListeners = new Set<(sessionKey: string, chunkB64: string) => void>();
+  private pendingPreviews = new Map<string, PendingRequest<SteeringPreviewResp>>();
+  private pendingConfirms = new Map<string, PendingRequest<SteeringConfirmResp>>();
+  private pendingApprovals = new Map<string, PendingRequest<ApprovalResolvedEvent>>();
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
   private bannerCounter = 0;
 
+  private readonly rpcTimeoutMs: number;
   private readonly now: () => number;
   private readonly random: () => number;
   private readonly scheduleTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -164,6 +178,7 @@ export class ControlPlaneClient {
         "SECURITY VIOLATION: ControlPlaneClient requires a fail-closed Noise IK E2EE transport (noise_ik_gptf_v1). Plaintext WebSocket transports are forbidden.",
       );
     }
+    this.rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
     this.now = options.now ?? (() => Date.now());
     this.random = options.random ?? (() => Math.random());
     this.scheduleTimer = options.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
@@ -226,6 +241,9 @@ export class ControlPlaneClient {
         return;
       }
       this.setState({ connectionState: "disconnected", resyncing: false });
+      this.rejectAllPending(
+        `Tunnel connection closed (code ${event.code}${event.reason ? `: ${event.reason}` : ""}).`,
+      );
       if (!this.closedByUser) {
         this.scheduleReconnect();
       }
@@ -244,78 +262,52 @@ export class ControlPlaneClient {
     if (this.state.connectionState !== "revoked") {
       this.setState({ connectionState: "disconnected", resyncing: false });
     }
+    this.rejectAllPending("Tunnel connection closed by client.");
   }
 
   requestInboxSnapshot(): void {
-    this.setState({ resyncing: true });
     this.sendControlFrame({
       type: "snapshot_resync_req",
       after_epoch: this.state.hostEpoch,
       after_seq: this.state.lastSeq,
     });
+    this.setState({ resyncing: true });
   }
 
   /**
-   * Sends a hardware-signed P-256 `approval_decide` event over the tunnel.
-   * Enforces Opus P0-4 before serialization (rejects `updatedInput`/`updatedPermissions`).
+   * Sends a hardware-signed P-256 `approval_decide` event over the tunnel and awaits
+   * host confirmation via `approval_resolved` for the matching `ticket_id`.
+   * Enforces Opus P0-4 synchronously before serialization (rejects `updatedInput`/`updatedPermissions`).
    */
-  submitApprovalDecision(signedDecision: SignedApprovalDecision): void {
+  submitApprovalDecision(signedDecision: SignedApprovalDecision): Promise<ApprovalResolvedEvent> {
     assertValidSignedApprovalDecision(signedDecision);
-    this.sendControlFrame({
-      type: "approval_decide",
-      decision: signedDecision,
-    });
+    return this.sendCorrelatedRequest(
+      this.pendingApprovals,
+      signedDecision.ticket_id,
+      {
+        type: "approval_decide",
+        decision: signedDecision,
+      },
+      `Approval decision confirmation for ticket "${signedDecision.ticket_id}"`,
+    );
   }
 
   async previewSteering(req: SteeringPreviewReq): Promise<SteeringPreviewResp> {
+    if (!req.request_id || req.request_id.trim().length === 0) {
+      throw new Error("Steering preview requires a non-empty request_id.");
+    }
     if (this.options.transport.previewSteering) {
       return this.options.transport.previewSteering(req);
     }
-    const session = this.state.sessions.find((s) => s.session_key === req.session_key);
-    if (!session) {
-      throw new Error(`Session not found: ${req.session_key}`);
-    }
-    if (session.harness === "antigravity" && session.fully_idle) {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "queued_next_turn",
-        delivery_mode: "queued_next_turn",
-        queued_ttl_sec: session.capabilities.queued_steering_ttl_sec ?? 7200,
-        warning:
-          "Antigravity has no native idle wake. This message will wait in the mailbox up to 2 hours and alert if it expires.",
-      };
-    }
-    if (session.capabilities.approval_channel === "codex_app_server") {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "codex_turn_start",
-        delivery_mode: session.fully_idle ? "wake_resume" : "immediate",
-      };
-    }
-    if (session.harness === "manvi") {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "manvi_continue",
-        delivery_mode: session.fully_idle ? "wake_resume" : "immediate",
-      };
-    }
-    if (session.fully_idle && session.harness === "claude") {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "async_rewake",
-        delivery_mode: "wake_resume",
-      };
-    }
-    return {
-      request_id: req.request_id,
-      session_key: req.session_key,
-      expect_route: "peer_inbox",
-      delivery_mode: "immediate",
-    };
+    return this.sendCorrelatedRequest(
+      this.pendingPreviews,
+      req.request_id,
+      {
+        type: "steering_preview_req",
+        ...req,
+      },
+      `Steering preview for request "${req.request_id}"`,
+    );
   }
 
   async confirmSteering(req: SteeringConfirmReq): Promise<SteeringConfirmResp> {
@@ -337,21 +329,15 @@ export class ControlPlaneClient {
     if (this.options.transport.confirmSteering) {
       return this.options.transport.confirmSteering(req);
     }
-    this.sendControlFrame({
-      type: "steering_confirm_req",
-      ...req,
-    });
-    const isQueued = req.expect_route === "queued_next_turn";
-    return {
-      request_id: req.request_id,
-      session_key: req.session_key,
-      status: isQueued ? "queued" : "delivered",
-      route_used: req.expect_route,
-      expires_at: isQueued ? Math.floor(this.now() / 1000) + 7200 : undefined,
-      reason: isQueued
-        ? "Queued (next turn) — 2h TTL. You will be notified if it expires."
-        : `Delivered via ${req.expect_route} (hardware P-256 signed).`,
-    };
+    return this.sendCorrelatedRequest(
+      this.pendingConfirms,
+      req.request_id,
+      {
+        type: "steering_confirm_req",
+        ...req,
+      },
+      `Steering confirmation for request "${req.request_id}"`,
+    );
   }
 
   /**
@@ -393,19 +379,12 @@ export class ControlPlaneClient {
   }
 
   async revokeDevice(deviceId: string): Promise<void> {
-    if (this.options.transport.revokeDevice) {
-      await this.options.transport.revokeDevice(deviceId);
-    } else {
-      this.sendControlFrame({
-        type: "device_revoke_req",
-        device_id: deviceId,
-      });
+    if (!this.options.transport.revokeDevice) {
+      throw new Error(
+        "Device revocation failed: transport does not implement signed relay REST revokeDevice().",
+      );
     }
-    this.setState({
-      pairedDevices: this.state.pairedDevices.map((d) =>
-        d.device_id === deviceId ? { ...d, revoked: true } : d,
-      ),
-    });
+    await this.options.transport.revokeDevice(deviceId);
   }
 
   dismissBanner(bannerId: string): void {
@@ -483,6 +462,15 @@ export class ControlPlaneClient {
             ticket_id: event.ticket_id,
           });
         }
+        this.resolvePending(this.pendingApprovals, event.ticket_id, {
+          ticket_id: event.ticket_id,
+          host_id: event.host_id,
+          outcome: event.outcome,
+          applied_decision: event.applied_decision,
+          resolved_by: event.resolved_by,
+          reason: event.reason,
+          resolved_at: event.resolved_at,
+        });
         break;
       }
 
@@ -570,9 +558,17 @@ export class ControlPlaneClient {
         break;
       }
 
+      case "steering_preview_resp": {
+        this.resolvePending(this.pendingPreviews, event.payload.request_id, event.payload);
+        break;
+      }
+
+      case "steering_confirm_resp": {
+        this.resolvePending(this.pendingConfirms, event.payload.request_id, event.payload);
+        break;
+      }
+
       case "approval_decide":
-      case "steering_preview_resp":
-      case "steering_confirm_resp":
       case "snapshot_resync_req":
       case "ping":
       case "pong":
@@ -603,6 +599,7 @@ export class ControlPlaneClient {
       openTickets: [],
       ptyGrants: {},
     });
+    this.rejectAllPending(reason);
     this.pushBanner({
       severity: "error",
       kind: "revoked",
@@ -612,10 +609,72 @@ export class ControlPlaneClient {
   }
 
   private sendControlFrame(payload: Record<string, unknown>): void {
-    if (!this.tunnel) {
-      return;
+    if (!this.tunnel || this.state.connectionState !== "connected") {
+      throw new Error(
+        `Tunnel connection is closed (state: ${this.state.connectionState}). Frame "${String(payload.type ?? "unknown")}" was not sent to host.`,
+      );
     }
     this.tunnel.sendEncryptedEvent(payload);
+  }
+
+  private sendCorrelatedRequest<T>(
+    pendingMap: Map<string, PendingRequest<T>>,
+    key: string,
+    payload: Record<string, unknown>,
+    description: string,
+  ): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      try {
+        this.sendControlFrame(payload);
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+
+      const existing = pendingMap.get(key);
+      if (existing) {
+        this.clearTimer(existing.timer);
+        pendingMap.delete(key);
+        existing.reject(new Error(`${description} was superseded by a newer request.`));
+      }
+
+      const timer = this.scheduleTimer(() => {
+        const entry = pendingMap.get(key);
+        if (!entry) return;
+        pendingMap.delete(key);
+        entry.reject(
+          new Error(`${description} timed out after ${Math.round(this.rpcTimeoutMs / 1000)}s without host confirmation.`),
+        );
+      }, this.rpcTimeoutMs);
+
+      pendingMap.set(key, { resolve, reject, timer });
+    });
+  }
+
+  private resolvePending<T>(
+    pendingMap: Map<string, PendingRequest<T>>,
+    key: string,
+    value: T,
+  ): void {
+    const entry = pendingMap.get(key);
+    if (!entry) return;
+    this.clearTimer(entry.timer);
+    pendingMap.delete(key);
+    entry.resolve(value);
+  }
+
+  private rejectAllPending(reason: string): void {
+    const err = new Error(reason);
+    const drain = <T>(map: Map<string, PendingRequest<T>>) => {
+      for (const entry of map.values()) {
+        this.clearTimer(entry.timer);
+        entry.reject(err);
+      }
+      map.clear();
+    };
+    drain(this.pendingPreviews);
+    drain(this.pendingConfirms);
+    drain(this.pendingApprovals);
   }
 
   private scheduleReconnect(): void {

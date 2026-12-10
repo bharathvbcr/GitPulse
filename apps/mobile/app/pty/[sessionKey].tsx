@@ -72,6 +72,7 @@ export default function PtyDrawerScreen() {
   const [biometricAttestedAtMs, setBiometricAttestedAtMs] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [stepUpError, setStepUpError] = useState<string | null>(null);
+  const [inputError, setInputError] = useState<string | null>(null);
 
   const grant = state.ptyGrants[decodedKey];
   const deviceId = deviceKeys?.device_id ?? "mobile-pending";
@@ -106,6 +107,7 @@ export default function PtyDrawerScreen() {
 
   const handleBiometricUnlock = async () => {
     setStepUpError(null);
+    setInputError(null);
     const result = await WaylodeCrypto.authenticateBiometricStepUp(
       `Unlock time-boxed PTY input for ${decodedKey}`,
     );
@@ -152,6 +154,7 @@ export default function PtyDrawerScreen() {
           </Pressable>
         )}
         {stepUpError && <Text style={styles.error}>{stepUpError}</Text>}
+        {inputError && <Text style={styles.error}>{inputError}</Text>}
       </View>
 
       {/* Quarantined WebView (CSP-locked, zero external scripts) */}
@@ -169,7 +172,12 @@ export default function PtyDrawerScreen() {
       <PtyAccessoryBar
         enabled={inputUnlocked}
         onSendSequence={(seq) => {
-          sendPtyInput(decodedKey, encodeUtf8ToBase64(seq), biometricAttestedAtMs);
+          setInputError(null);
+          try {
+            sendPtyInput(decodedKey, encodeUtf8ToBase64(seq), biometricAttestedAtMs);
+          } catch (e) {
+            setInputError(e instanceof Error ? e.message : String(e));
+          }
         }}
       />
     </View>

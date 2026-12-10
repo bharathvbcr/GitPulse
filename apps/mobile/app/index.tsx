@@ -57,7 +57,20 @@ export default function UnifiedInboxScreen() {
           </Text>
         </View>
         <View style={styles.topActions}>
-          <Pressable style={styles.smallBtn} onPress={resyncNow}>
+          <Pressable
+            style={[
+              styles.smallBtn,
+              state.connectionState !== "connected" && { opacity: 0.45 },
+            ]}
+            disabled={state.connectionState !== "connected"}
+            onPress={() => {
+              try {
+                resyncNow();
+              } catch {
+                // Fail-closed sendControlFrame rejects when disconnected.
+              }
+            }}
+          >
             <Text style={styles.smallBtnText}>Resync</Text>
           </Pressable>
           <Pressable

@@ -16,15 +16,35 @@ export default function PairAndDevicesScreen() {
   const [pendingPair, setPendingPair] = useState<PairingQrPayload | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [revokingDeviceId, setRevokingDeviceId] = useState<string | null>(null);
+  const [revokeStatus, setRevokeStatus] = useState<string | null>(null);
+  const [revokeError, setRevokeError] = useState<string | null>(null);
 
   const handleParsedQr = (raw: string) => {
     setError(null);
+    setStatusMessage(null);
     try {
       const parsed = parsePairingQrPayload(raw);
       setPendingPair(parsed);
       setScannerOpen(false);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleRevokeDevice = async (deviceId: string) => {
+    setRevokingDeviceId(deviceId);
+    setRevokeError(null);
+    setRevokeStatus(null);
+    try {
+      await revokeDevice(deviceId);
+      setRevokeStatus(
+        `Relay confirmed revocation for ${deviceId}. Waiting for updated revocation list from host.`,
+      );
+    } catch (e) {
+      setRevokeError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRevokingDeviceId(null);
     }
   };
 
@@ -110,10 +130,10 @@ export default function PairAndDevicesScreen() {
             <Pressable
               style={styles.confirmBtn}
               onPress={() => {
-                setStatusMessage(
-                  `Safety code ${pendingPair.safety_code} confirmed for host ${pendingPair.host_id}. DeviceCertificate v2 enrollment queued.`,
+                setStatusMessage(null);
+                setError(
+                  `DeviceCertificate v2 enrollment for host ${pendingPair.host_id} is not yet available in this build. Complete host-verified pairing from Waylode Desktop.`,
                 );
-                setPendingPair(null);
               }}
             >
               <Text style={styles.btnText}>Safety Code Matches — Complete Pairing</Text>
@@ -146,15 +166,23 @@ export default function PairAndDevicesScreen() {
               </View>
               {!device.revoked && (
                 <Pressable
-                  style={styles.revokeBtn}
-                  onPress={() => void revokeDevice(device.device_id)}
+                  style={[
+                    styles.revokeBtn,
+                    revokingDeviceId === device.device_id && styles.disabled,
+                  ]}
+                  disabled={revokingDeviceId !== null}
+                  onPress={() => void handleRevokeDevice(device.device_id)}
                 >
-                  <Text style={styles.revokeText}>Revoke</Text>
+                  <Text style={styles.revokeText}>
+                    {revokingDeviceId === device.device_id ? "Revoking..." : "Revoke"}
+                  </Text>
                 </Pressable>
               )}
             </View>
           ))
         )}
+        {revokeStatus && <Text style={styles.success}>{revokeStatus}</Text>}
+        {revokeError && <Text style={styles.error}>{revokeError}</Text>}
       </View>
     </ScrollView>
   );
@@ -260,4 +288,5 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.xs + 2,
   },
   revokeText: { color: colors.danger, fontWeight: "800", fontSize: 12 },
+  disabled: { opacity: 0.5 },
 });
