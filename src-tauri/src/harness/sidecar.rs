@@ -2160,11 +2160,16 @@ fn handshake_sidecar(
     let hello: HelloResult = serde_json::from_value(raw)
         .map_err(|e| HarnessError::Protocol(format!("could not decode hello: {}", e)))?;
 
-    if hello.protocol != PROTOCOL_VERSION {
+    if !hello.protocol_in_range(
+        super::protocol::MIN_PROTOCOL_VERSION,
+        super::protocol::MAX_PROTOCOL_VERSION,
+    ) {
         return Err(HarnessError::Protocol(format!(
-            "sidecar speaks protocol {} and this build speaks {}; refusing rather than \
+            "sidecar speaks protocol {} and this build speaks {}..={}; refusing rather than \
              mis-reading a policy decision",
-            hello.protocol, PROTOCOL_VERSION
+            hello.protocol,
+            super::protocol::MIN_PROTOCOL_VERSION,
+            super::protocol::MAX_PROTOCOL_VERSION
         )));
     }
     // The probe in `claude_credential_for` asked the binary on disk; this asks the

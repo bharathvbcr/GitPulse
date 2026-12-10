@@ -571,6 +571,14 @@
           "type": "string",
           "required": false
         },
+        "max_protocol": {
+          "type": "integer",
+          "required": false
+        },
+        "min_protocol": {
+          "type": "integer",
+          "required": false
+        },
         "protocol": {
           "type": "integer",
           "required": true
@@ -588,6 +596,14 @@
             "type": "string",
             "required": false
           }
+        },
+        "max_protocol": {
+          "type": "integer",
+          "required": false
+        },
+        "min_protocol": {
+          "type": "integer",
+          "required": false
         },
         "op_limits": {
           "type": "map",

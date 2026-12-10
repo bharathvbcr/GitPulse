@@ -1,15 +1,21 @@
 //! Wire types for the MANVI host plane (`manvi serve`).
 //!
 //! The transport is NDJSON in both directions: one request object per line on
-//! the child's stdin, exactly one response object per line on its stdout. The
-//! harness ignores unknown request fields and we ignore unknown result fields,
-//! so a newer sidecar can add result fields without breaking this build.
+//! the child's stdin, exactly one response object per line on its stdout.
+//! Unknown fields follow an asymmetric directional contract: the harness
+//! rejects unknown request fields with `E_BAD_REQUEST` so unrecognized
+//! parameters are never silently dropped, and Waylode always ignores unknown
+//! response fields so a newer sidecar can add optional result fields without
+//! breaking this build.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Protocol major version this client was written against.
 pub const PROTOCOL_VERSION: i64 = 1;
+/// Inclusive protocol version range this client can negotiate during `hello`.
+pub const MIN_PROTOCOL_VERSION: i64 = 1;
+pub const MAX_PROTOCOL_VERSION: i64 = PROTOCOL_VERSION;
 
 pub const OP_HELLO: &str = "hello";
 pub const OP_POLICY_CHECK_FILE: &str = "policy.check.file";
@@ -58,9 +64,24 @@ impl std::fmt::Display for WireError {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HelloParams {
+    pub protocol: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_protocol: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_protocol: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HelloResult {
     #[serde(default)]
     pub protocol: i64,
+    #[serde(default)]
+    pub min_protocol: Option<i64>,
+    #[serde(default)]
+    pub max_protocol: Option<i64>,
     #[serde(default)]
     pub ops: Vec<String>,
     #[serde(default)]
@@ -129,6 +150,12 @@ impl HelloResult {
                 reason: "this Manvi build does not report which managed adapters it has".into(),
             },
         }
+    }
+
+    /// Whether the harness returned a negotiated protocol within the client's
+    /// supported range.
+    pub fn protocol_in_range(&self, min_protocol: i64, max_protocol: i64) -> bool {
+        self.protocol >= min_protocol && self.protocol <= max_protocol
     }
 }
 
@@ -490,4 +517,84 @@ pub struct ScanResult {
     /// Whether per-model capabilities were asked for at all.
     #[serde(default)]
     pub capabilities: bool,
+}
+
+#[cfg(test)]
+mod asymmetric_response_contract_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn all_manvi_response_types_ignore_unknown_fields() {
+        let extra = |mut obj: Value| -> Value {
+            obj.as_object_mut().unwrap().insert(
+                "__future_unknown_field".into(),
+                json!({"nested": [1, 2, 3]}),
+            );
+            obj
+        };
+
+        let resp: Response =
+            serde_json::from_value(extra(json!({"id": "1", "ok": true, "result": {}}))).unwrap();
+        assert!(resp.ok);
+
+        let wire_err: WireError = serde_json::from_value(extra(json!({
+            "code": "E_BAD_REQUEST",
+            "message": "bad",
+            "retryable": false
+        })))
+        .unwrap();
+        assert_eq!(wire_err.code, "E_BAD_REQUEST");
+
+        let hello: HelloResult = serde_json::from_value(extra(json!({
+            "protocol": 1,
+            "min_protocol": 1,
+            "max_protocol": 2,
+            "ops": ["hello"],
+            "posture": "host"
+        })))
+        .unwrap();
+        assert_eq!(hello.protocol, 1);
+        assert_eq!(hello.min_protocol, Some(1));
+        assert_eq!(hello.max_protocol, Some(2));
+        assert!(hello.protocol_in_range(MIN_PROTOCOL_VERSION, MAX_PROTOCOL_VERSION));
+
+        let limit: OpLimit =
+            serde_json::from_value(extra(json!({"lane": "inline", "deadline_ms": 0}))).unwrap();
+        assert_eq!(limit.lane, "inline");
+
+        let decision: RawDecision =
+            serde_json::from_value(extra(json!({"action": "allow", "rule": "ok"}))).unwrap();
+        assert_eq!(decision.action, "allow");
+
+        let probe: ProbeResult =
+            serde_json::from_value(extra(json!({"model": "m", "context_window": 8192}))).unwrap();
+        assert_eq!(probe.model, "m");
+
+        let prep: PrepareResult = serde_json::from_value(extra(json!({
+            "steps": [{"tool_call_id": "c1", "text": "t", "from_bytes": 10, "to_bytes": 5, "future_step": true}],
+            "before_tokens": 100,
+            "after_tokens": 80
+        })))
+        .unwrap();
+        assert_eq!(prep.steps.len(), 1);
+
+        let settle: SettleResult =
+            serde_json::from_value(extra(json!({"text": "done", "truncated": false}))).unwrap();
+        assert_eq!(settle.text, "done");
+
+        let scan: ScanResult = serde_json::from_value(extra(json!({
+            "servers": [{
+                "base_url": "http://127.0.0.1:11434",
+                "runtime": "ollama",
+                "future_server": 1,
+                "models": [{"id": "m", "context_window": 4096, "future_model": true}]
+            }],
+            "scanned": 1,
+            "capabilities": true
+        })))
+        .unwrap();
+        assert_eq!(scan.servers.len(), 1);
+        assert_eq!(scan.servers[0].models.len(), 1);
+    }
 }

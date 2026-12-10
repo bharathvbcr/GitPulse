@@ -12,12 +12,12 @@ import { describe, expect, it } from "vitest";
  * ops GitPulse names must be served.
  *
  * It exists because `scope.allowed_commands` was sent by Rust for a release
- * while Go had no field for it. Go ignores unknown fields on purpose (host and
- * harness ship separately), so the drop was silent and every task-authorised
- * command was demoted to `command.not_allowed`. Runtime strictness is the
- * wrong cure; a build-time check against the shared description is the right
- * one. The Rust sources are read as text, the way the other contract tests do,
- * so no cargo build stands between a developer and the failure.
+ * while Go had no field for it. Under the asymmetric unknown-field contract,
+ * Manvi strictly rejects unknown request keys with `E_BAD_REQUEST` while
+ * Waylode always ignores unknown response fields; this build-time check
+ * catches request/response drift before runtime. The Rust sources are read as
+ * text, the way the other contract tests do, so no cargo build stands between
+ * a developer and the failure.
  */
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -275,8 +275,16 @@ describe("what GitPulse sends is declared by the contract", () => {
 
   it("HelloResult reads only fields Go sends", () => {
     const fields = structFields(protocolRs, "HelloResult");
-    expect(fields).toEqual(expect.arrayContaining(["protocol", "ops", "posture"]));
+    expect(fields).toEqual(expect.arrayContaining(["protocol", "min_protocol", "max_protocol", "ops", "posture"]));
     expect(undeclared(fields, "HelloResult")).toEqual([]);
+  });
+
+  it("HelloParams and HelloResult declare optional min_protocol and max_protocol for version negotiation", () => {
+    for (const typeName of ["HelloParams", "HelloResult"]) {
+      expect(contract.types[typeName].fields?.protocol?.required).toBe(true);
+      expect(contract.types[typeName].fields?.min_protocol?.required).toBe(false);
+      expect(contract.types[typeName].fields?.max_protocol?.required).toBe(false);
+    }
   });
 
   it("HelloResult reads the per-op deadlines Manvi advertises, and only fields Go sends", () => {
@@ -361,6 +369,36 @@ describe("the ops GitPulse names are served", () => {
     expect(prepKeys).toEqual(expect.arrayContaining(["id", "request_id", "expected_revision", "max_continuations"]));
     expect(undeclared(prepKeys, "ManagedPrepareParams")).toEqual([]);
     expect(missingRequired(prepKeys, "ManagedPrepareParams")).toEqual([]);
+    // Optional request fields like max_continuations are gated behind hello capability checks.
+    expect(managedRs).toMatch(/fn prepare_params_for_hello\(/);
+    expect(managedRs).toMatch(/serves\(h,\s*OP_CONTINUE\)/);
+  });
+
+  it("asymmetric contract: Manvi response decoders in Rust never apply deny_unknown_fields", () => {
+    const managedRs = withoutTestItems(read("src-tauri", "src", "workbench", "managed_run.rs"));
+    const hostedRs = withoutTestItems(read("src-tauri", "src", "harness", "hosted.rs"));
+    const aiRs = withoutTestItems(read("src-tauri", "src", "ai", "mod.rs"));
+    const protoProd = withoutTestItems(protocolRs);
+
+    // Every struct in harness/protocol.rs is a Manvi wire type: none may deny unknown fields.
+    expect(protoProd).not.toMatch(/deny_unknown_fields/);
+
+    // Check specific Manvi response structs in other modules.
+    const structHeader = (src: string, name: string) => {
+      const idx = src.search(new RegExp(`(?:pub(?:\\([^)]*\\))?\\s+)?struct ${name}\\s*\\{`));
+      expect(idx, `struct ${name} not found`).toBeGreaterThanOrEqual(0);
+      return src.slice(Math.max(0, idx - 200), idx);
+    };
+    expect(structHeader(managedRs, "Prepared")).not.toMatch(/deny_unknown_fields/);
+    expect(structHeader(hostedRs, "ServeStatus")).not.toMatch(/deny_unknown_fields/);
+    expect(structHeader(hostedRs, "ServeJob")).not.toMatch(/deny_unknown_fields/);
+    expect(structHeader(aiRs, "AssistReply")).not.toMatch(/deny_unknown_fields/);
+
+    // Prepared includes optional harness_digest and harness_recovery declared in ManagedPrepared.
+    const preparedBlock = block(managedRs, /struct Prepared \{/);
+    expect(preparedBlock).toContain("harness_digest:");
+    expect(preparedBlock).toContain("harness_recovery:");
+    expect(declared("ManagedPrepared")).toEqual(expect.arrayContaining(["harness_digest", "harness_recovery"]));
   });
 
   it("what GitPulse sends work.scan.* and work.enhancements.refine is declared, and the root is always sent", () => {

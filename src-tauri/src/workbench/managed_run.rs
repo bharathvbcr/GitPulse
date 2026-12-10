@@ -91,6 +91,29 @@ pub(crate) fn prepare_params(id: &str, max_continuations: Option<u32>) -> Value 
     params
 }
 
+/// Capability-gated variant of [`prepare_params`]: only forwards optional
+/// `max_continuations` when the running Manvi build advertises
+/// `work.runs.managed.continue` in `hello.ops`, so newer Waylode builds do not
+/// send unsupported request keys to older Manvi builds that reject unknown
+/// request fields.
+pub(crate) fn prepare_params_for_hello(
+    id: &str,
+    max_continuations: Option<u32>,
+    hello: Option<&crate::harness::protocol::HelloResult>,
+) -> Value {
+    let gated = match (max_continuations, hello) {
+        (Some(n), Some(h)) if !crate::harness::sidecar::serves(h, OP_CONTINUE) => {
+            log::info!(
+                target: "workbench",
+                "omitting max_continuations={n} for {id}: running Manvi does not advertise {OP_CONTINUE}"
+            );
+            None
+        }
+        (other, _) => other,
+    };
+    prepare_params(id, gated)
+}
+
 fn saved(state: &WorkbenchState, id: &str) -> Result<Value, WorkbenchError> {
     let row = state.with_store(|store| query(store, "runs.get", &json!({"id":id}).to_string()))?;
     let managed = row["item"]["provider"]
@@ -106,7 +129,6 @@ fn saved(state: &WorkbenchState, id: &str) -> Result<Value, WorkbenchError> {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Prepared {
     protocol_version: u32,
     id: String,
@@ -114,6 +136,10 @@ struct Prepared {
     session_id: String,
     process_id: u32,
     phase: String,
+    #[serde(default)]
+    harness_digest: Option<String>,
+    #[serde(default)]
+    harness_recovery: Option<String>,
 }
 
 pub(super) fn launch(state: &WorkbenchState, input: &str) -> Result<Value, WorkbenchError> {
@@ -239,9 +265,12 @@ fn launch_with(
     }
     // Stable for this attempt across UI reloads. The store forbids repeating a
     // consumed claim; only the owning live Manvi session can recover this call.
+    let hello = max_continuations
+        .filter(|n| *n > 0)
+        .and_then(|_| state.worker_handshake().ok());
     let prepared = match call(
         "work.runs.managed.prepare",
-        prepare_params(&id, max_continuations),
+        prepare_params_for_hello(&id, max_continuations, hello.as_ref()),
     ) {
         Ok(prepared) => prepared,
         Err(error) => return Err(release_unclaimed(state, &id, error)),
@@ -249,6 +278,18 @@ fn launch_with(
     let activation = (|| {
         let prepared: Prepared = serde_json::from_value(prepared)
             .map_err(|e| WorkbenchError::new("protocol_error", e.to_string()))?;
+        if let Some(recovery) = prepared.harness_recovery.as_deref() {
+            log::info!(
+                target: "workbench",
+                "managed prepare recovered prior harness state for {id}: {recovery}"
+            );
+        }
+        if let Some(digest) = prepared.harness_digest.as_deref() {
+            log::debug!(
+                target: "workbench",
+                "managed prepare materialized harness digest {digest} for {id}"
+            );
+        }
         if prepared.protocol_version != 2
             || prepared.id != id
             || !valid_id(&prepared.owner_id)
@@ -2071,5 +2112,79 @@ rl.on("line", (line) => {
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    #[test]
+    fn managed_prepare_accepts_harness_digest_recovery_and_future_fields() {
+        let pid = std::process::id();
+        let birth = process_birth::read(pid).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _) = prepared_attempt(dir.path(), "claude");
+        let result = launch_with(
+            &state,
+            r#"{"id":"run"}"#,
+            |op, params| match op {
+                "work.runs.managed.prepare" => {
+                    state.with_store(|store| {
+                        query(
+                            store,
+                            "runs.claim",
+                            &json!({"id":"run","request_id":"claim","expected_revision":1,"kind":"managed","owner_id":"owner","session_id":"session"}).to_string(),
+                        )
+                    })?;
+                    Ok(json!({
+                        "protocol_version": 2,
+                        "id": "run",
+                        "owner_id": "owner",
+                        "session_id": "session",
+                        "process_id": pid,
+                        "phase": "awaiting_activation",
+                        "harness_digest": "sha256:abc123",
+                        "harness_recovery": "removed leftover harness block from prior crashed run",
+                        "future_additive_field": {"version": 99}
+                    }))
+                }
+                "work.runs.managed.activate" => state.with_store(|store| {
+                    query(
+                        store,
+                        "runs.started",
+                        &json!({"id":"run","request_id":"started","expected_revision":2,"owner_id":"owner","session_id":"session","process_id":params["process_id"],"process_start":params["process_start"]}).to_string(),
+                    )
+                }),
+                other => panic!("unexpected op {other}"),
+            },
+            |_| Ok(birth.clone()),
+        )
+        .unwrap_or_else(|e| panic!("prepare with harness_recovery failed: {} {}", e.code, e.message));
+        assert_eq!(result["item"]["state"], "running");
+    }
+
+    #[test]
+    fn prepare_params_for_hello_gates_max_continuations_behind_continue_capability() {
+        let older_manvi = crate::harness::protocol::HelloResult {
+            protocol: 1,
+            ops: vec!["hello".into(), "work.runs.managed.prepare".into()],
+            ..Default::default()
+        };
+        let newer_manvi = crate::harness::protocol::HelloResult {
+            protocol: 1,
+            ops: vec![
+                "hello".into(),
+                "work.runs.managed.prepare".into(),
+                OP_CONTINUE.into(),
+            ],
+            ..Default::default()
+        };
+        let gated_old = prepare_params_for_hello("run", Some(4), Some(&older_manvi));
+        assert!(
+            gated_old.get("max_continuations").is_none(),
+            "older Manvi without {OP_CONTINUE} must not receive max_continuations: {gated_old}"
+        );
+        let gated_new = prepare_params_for_hello("run", Some(4), Some(&newer_manvi));
+        assert_eq!(
+            gated_new.get("max_continuations").and_then(Value::as_u64),
+            Some(4),
+            "newer Manvi advertising {OP_CONTINUE} should receive max_continuations: {gated_new}"
+        );
     }
 }
