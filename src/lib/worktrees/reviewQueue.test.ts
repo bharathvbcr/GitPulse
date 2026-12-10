@@ -5,6 +5,7 @@ import {
   dirtyReviewQueue,
   eligibleLandWorktrees,
   stepReviewQueue,
+  worktreeScanSummary,
 } from "./reviewQueue";
 
 function wt(over: Partial<WorktreeInfo>): WorktreeInfo {
@@ -73,5 +74,45 @@ describe("worktree reviewQueue and batch land helpers", () => {
         verify_in_scratch: true,
       },
     ]);
+  });
+
+  it("summarizes scan coverage across empty, fully scanned, bare, and partial >64 lists", () => {
+    expect(worktreeScanSummary([])).toEqual({ scanned: 0, unscanned: 0, total: 0 });
+    expect(worktreeScanSummary(list)).toEqual({ scanned: 5, unscanned: 0, total: 5 });
+
+    // Bare worktrees have no working tree and must not count toward total or unscanned.
+    const withBare: WorktreeInfo[] = [
+      ...list,
+      wt({ path: "/repo/.git", name: "bare", branch: null, is_bare: true, dirty_files: null }),
+    ];
+    expect(worktreeScanSummary(withBare)).toEqual({ scanned: 5, unscanned: 0, total: 5 });
+
+    // Partial scan past MAX_DIRTY_SCANS (64): 64 scanned + 6 unscanned + 1 bare.
+    const large: WorktreeInfo[] = [
+      wt({ path: "/repo/.git", name: "bare", branch: null, is_bare: true, dirty_files: null }),
+      ...Array.from({ length: 64 }, (_, i) =>
+        wt({
+          path: `/repo/.gitpulse/worktrees/s-${i}`,
+          name: `s-${i}`,
+          branch: `feat/s-${i}`,
+          dirty_files: i % 5 === 0 ? 2 : 0,
+        }),
+      ),
+      ...Array.from({ length: 6 }, (_, i) =>
+        wt({
+          path: `/repo/.gitpulse/worktrees/u-${i}`,
+          name: `u-${i}`,
+          branch: `feat/u-${i}`,
+          dirty_files: null,
+          scan_note: "Skipped dirty scan after 64 worktrees",
+        }),
+      ),
+    ];
+    expect(worktreeScanSummary(large)).toEqual({ scanned: 64, unscanned: 6, total: 70 });
+
+    // Unscanned worktrees remain excluded from dirty review queue and clean land queue.
+    const unscannedPaths = new Set(large.filter((w) => !w.is_bare && w.dirty_files === null).map((w) => w.path));
+    expect(dirtyReviewQueue(large).some((w) => unscannedPaths.has(w.path))).toBe(false);
+    expect(eligibleLandWorktrees(large).some((w) => unscannedPaths.has(w.path))).toBe(false);
   });
 });
