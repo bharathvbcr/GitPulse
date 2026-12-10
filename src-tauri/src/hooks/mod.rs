@@ -2532,6 +2532,17 @@ fn collision_guard_evaluated_with_policy(
         move || scan_collisions(&root_arg, &target, &deadline, !classified_here)
     });
     let Some(risk) = scanned else {
+        if policy.strict {
+            return (
+                with_note(strict_deny(format!(
+                    "GitPulse could not finish the collision scan for '{target}' within {}s. \
+                     Denied under enterprise strict hook policy.",
+                    budget.as_secs()
+                ))),
+                None,
+                None,
+            );
+        }
         return (
             with_note(merge_outputs(
                 scoped,
@@ -2934,11 +2945,19 @@ fn gate_decision_with_policy(judged: &ScopedVerdict, what: Judged, strict: bool)
         )),
         // Allowed, but some rungs could not run at all — the literal case this
         // repository's invariant is about, so it is surfaced even though the
-        // command proceeds. Remote pushes fail closed when the harness is degraded.
+        // command proceeds. Remote pushes fail closed when the harness is degraded,
+        // and every degraded verdict is denied under enterprise strict mode.
         PolicyStatus::Degraded => {
             if what == Judged::Command && ref_guard::is_non_dry_run_git_push(&verdict.target, 0) {
                 return fail_closed_remote_push_denial(&format!(
                     "The MANVI harness was degraded ({}), so remote git pushes are blocked.",
+                    verdict.degraded.join(", ")
+                ));
+            }
+            if strict {
+                return strict_deny(format!(
+                    "The MANVI harness could not run all checks for this {noun}: {}. \
+                     Denied under enterprise strict hook policy.",
                     verdict.degraded.join(", ")
                 ));
             }
@@ -19937,6 +19956,29 @@ mod strict_hook_policy_tests {
             Judged::Command,
             false
         )));
+    }
+
+    #[test]
+    fn strict_gate_decision_denies_degraded_verdict_and_local_mode_keeps_notice() {
+        let mut degraded_verdict = base_verdict(PolicyStatus::Degraded, true, "", "");
+        degraded_verdict.target = "ls".to_owned();
+        degraded_verdict.degraded = vec!["command.git_safety".to_owned()];
+        let degraded = ScopedVerdict {
+            verdict: degraded_verdict,
+            bound: true,
+            unscoped: None,
+        };
+        assert!(is_denied(&gate_decision_with_policy(
+            &degraded,
+            Judged::Command,
+            true
+        )));
+        let local = gate_decision_with_policy(&degraded, Judged::Command, false);
+        assert!(!is_denied(&local));
+        assert!(local
+            .system_message
+            .as_deref()
+            .is_some_and(|m| m.contains("command.git_safety")));
     }
 
     #[test]

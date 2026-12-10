@@ -138,8 +138,15 @@ pub(crate) fn read_and_verify_floor_in_dir(
     require_admin_ownership: bool,
 ) -> Result<Option<VerifiedFloor>, String> {
     let bundle_path = dir.join(ENTERPRISE_FLOOR_FILE);
-    if !bundle_path.exists() {
-        return Ok(None);
+    match std::fs::metadata(&bundle_path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "failed to stat enterprise isolation bundle '{}': {e}",
+                bundle_path.display()
+            ));
+        }
     }
     if require_admin_ownership {
         verify_managed_paths_ownership(dir, &[&bundle_path], is_admin_owned_non_writable)?;
@@ -261,4 +268,69 @@ pub fn effective_isolation_policy_with_floor() -> Result<EnforcedIsolationPolicy
 /// Resolves the effective isolation policy for spawning new terminals and agent runs.
 pub fn effective_isolation_policy() -> Result<IsolationPolicy, String> {
     Ok(effective_isolation_policy_with_floor()?.policy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isolation::policy::IsolationPosture;
+
+    #[test]
+    fn floor_bundle_stat_errors_other_than_not_found_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        // No bundle at all: no floor.
+        assert!(read_and_verify_floor_in_dir(dir.path(), false)
+            .unwrap()
+            .is_none());
+        // A bundle path that cannot be stat'ed (its parent is a regular file,
+        // so the error is ENOTDIR rather than NotFound) is not "no floor": it
+        // surfaces as an error, which callers treat as fail-closed.
+        #[cfg(unix)]
+        {
+            let not_a_dir = dir.path().join("plain-file");
+            std::fs::write(&not_a_dir, "x").unwrap();
+            let err = read_and_verify_floor_in_dir(&not_a_dir, false).unwrap_err();
+            assert!(err.contains("failed to stat"), "{err}");
+        }
+    }
+
+    #[test]
+    fn signed_bundle_without_admin_ownership_is_local_advisory() {
+        use crate::isolation::policy::SignedEnterpriseFloorBundle;
+        use ed25519_dalek::{Signer as _, SigningKey};
+
+        let dir = tempfile::tempdir().unwrap();
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let floor = EnterprisePostureFloor {
+            min_posture: IsolationPosture::Contained,
+            mandatory_deny_read: vec!["~/.ssh".into()],
+            allowed_domains_cap: vec!["api.anthropic.com".into()],
+            allow_break_glass_devcontainer: false,
+            ..Default::default()
+        };
+        let mut bundle = SignedEnterpriseFloorBundle {
+            org_id: "acme".into(),
+            floor,
+            issued_at: unix_secs_now().saturating_sub(60),
+            expires_at: unix_secs_now().saturating_add(3600),
+            key_id: "key-1".into(),
+            sig_ed25519_b64: String::new(),
+        };
+        let sig = signing_key.sign(&bundle.signing_bytes());
+        bundle.sig_ed25519_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+        std::fs::write(
+            dir.path().join(ENTERPRISE_FLOOR_FILE),
+            serde_json::to_string(&bundle).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(ENTERPRISE_PUBKEY_FILE),
+            base64::engine::general_purpose::STANDARD.encode(verifying_key.to_bytes()),
+        )
+        .unwrap();
+
+        let enforced = effective_isolation_policy_from_dir(Some(dir.path())).unwrap();
+        assert_eq!(enforced.trust_level, FloorTrustLevel::LocalAdvisory);
+    }
 }

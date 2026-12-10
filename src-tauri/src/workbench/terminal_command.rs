@@ -710,14 +710,39 @@ fn merge_settings_value_into_args(
                     .to_owned(),
             );
         };
-        let mut obj = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
-            .map_err(|_| {
-                "cannot apply Contained Claude Code sandbox: caller --settings must be a JSON object rather than a file path or invalid JSON"
-                    .to_owned()
+        if let Ok(mut obj) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
+        {
+            obj.insert(key.to_owned(), value);
+            args[at + 1] = serde_json::Value::Object(obj).to_string();
+            return Ok(());
+        }
+        if is_waylode_merged_settings_file(raw) {
+            let content = std::fs::read_to_string(Path::new(raw)).map_err(|e| {
+                format!(
+                    "cannot apply Contained Claude Code sandbox: failed to read merged --settings file '{raw}': {e}"
+                )
             })?;
-        obj.insert(key.to_owned(), value);
-        args[at + 1] = serde_json::Value::Object(obj).to_string();
-        return Ok(());
+            let mut obj =
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&content)
+                    .map_err(|e| {
+                        format!(
+                            "cannot apply Contained Claude Code sandbox: merged --settings file '{raw}' is not a JSON object: {e}"
+                        )
+                    })?;
+            obj.insert(key.to_owned(), value);
+            std::fs::write(Path::new(raw), serde_json::Value::Object(obj).to_string()).map_err(
+                |e| {
+                    format!(
+                        "cannot apply Contained Claude Code sandbox: failed to update merged --settings file '{raw}': {e}"
+                    )
+                },
+            )?;
+            return Ok(());
+        }
+        return Err(
+            "cannot apply Contained Claude Code sandbox: caller --settings must be a JSON object rather than a file path or invalid JSON"
+                .to_owned(),
+        );
     }
 
     let mut obj = serde_json::Map::new();
@@ -872,7 +897,24 @@ pub(crate) fn apply_isolation_posture_with_floor(
     let reject_degraded = floor.is_some_and(|f| f.reject_degraded_isolation);
 
     match policy.posture {
-        IsolationPosture::Native => Ok((args, None)),
+        // Native posture enforces neither an egress cap nor deny-read paths, so
+        // a floor that mandates either and rejects degraded isolation cannot be
+        // honoured by a Native launch.
+        IsolationPosture::Native => {
+            if reject_degraded
+                && floor.is_some_and(|f| {
+                    !f.allowed_domains_cap.is_empty() || !f.mandatory_deny_read.is_empty()
+                })
+            {
+                return Err(
+                    "refusing Native launch: enterprise policy requires reject_degraded_isolation \
+                     and mandates allowed_domains_cap or mandatory_deny_read, which Native posture \
+                     cannot enforce"
+                        .to_owned(),
+                );
+            }
+            Ok((args, None))
+        }
         IsolationPosture::Container => {
             if let Some(ref raw_args) = args {
                 reject_bypass_args(raw_args)?;
@@ -929,6 +971,30 @@ pub(crate) fn apply_isolation_posture_with_floor(
     }
 }
 
+static MERGED_SETTINGS_FILES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+> = std::sync::OnceLock::new();
+
+/// The merged `--settings` files this process wrote. Only these may later be
+/// rewritten in place by [`merge_settings_value_into_args`], so a file an
+/// attacker pre-created in the shared temp directory under the same name
+/// pattern is never treated as Waylode's own.
+fn merged_settings_registry(
+) -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
+    MERGED_SETTINGS_FILES.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Whether `raw` names a merged settings file this process wrote with
+/// [`write_merged_settings_temp_file`] and that is still a regular file (not a
+/// symlink swapped in since).
+fn is_waylode_merged_settings_file(raw: &str) -> bool {
+    let path = Path::new(raw);
+    let registered = merged_settings_registry()
+        .lock()
+        .is_ok_and(|set| set.contains(path));
+    registered && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
 fn write_merged_settings_temp_file(
     merged: &serde_json::Value,
 ) -> Result<std::path::PathBuf, String> {
@@ -937,8 +1003,12 @@ fn write_merged_settings_temp_file(
 
     static SETTINGS_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = SETTINGS_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let path = std::env::temp_dir().join(format!(
-        "waylode-merged-settings-{}-{seq}.json",
+        "waylode-merged-settings-{}-{nanos}-{seq}.json",
         std::process::id()
     ));
     let body = serde_json::to_string_pretty(merged)
@@ -956,6 +1026,9 @@ fn write_merged_settings_temp_file(
     if let Err(e) = file.write_all(body.as_bytes()).and_then(|()| file.flush()) {
         let _ = std::fs::remove_file(&path);
         return Err(format!("failed to write merged settings temp file: {e}"));
+    }
+    if let Ok(mut set) = merged_settings_registry().lock() {
+        set.insert(path.clone());
     }
     Ok(path)
 }
@@ -4705,6 +4778,94 @@ mod hook_launch_tests {
             .unwrap();
             assert!(grok_spec.unwrap().owner.is_waylode_os_sandbox());
         }
+    }
+
+    #[test]
+    fn native_launch_is_refused_when_floor_rejects_degraded_and_mandates_caps() {
+        use crate::isolation::policy::{EnterprisePostureFloor, IsolationPolicy, IsolationPosture};
+
+        let dir = tempfile::tempdir().unwrap();
+        let native = IsolationPolicy {
+            posture: IsolationPosture::Native,
+            ..Default::default()
+        };
+        let strict_floor = EnterprisePostureFloor {
+            min_posture: IsolationPosture::Native,
+            mandatory_deny_read: vec!["~/.ssh".into()],
+            reject_degraded_isolation: true,
+            ..Default::default()
+        };
+        let err = super::apply_isolation_posture_with_floor(
+            Some("claude"),
+            Some("edit"),
+            dir.path(),
+            &native,
+            Some(&strict_floor),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("reject_degraded_isolation"), "{err}");
+
+        // Without reject_degraded_isolation, or with no caps to enforce, Native
+        // launches proceed as before.
+        let advisory_floor = EnterprisePostureFloor {
+            reject_degraded_isolation: false,
+            ..strict_floor.clone()
+        };
+        let no_caps_floor = EnterprisePostureFloor {
+            mandatory_deny_read: Vec::new(),
+            ..strict_floor
+        };
+        for floor in [None, Some(&advisory_floor), Some(&no_caps_floor)] {
+            let (args, spec) = super::apply_isolation_posture_with_floor(
+                Some("claude"),
+                Some("edit"),
+                dir.path(),
+                &native,
+                floor,
+                None,
+            )
+            .unwrap();
+            assert!(args.is_none() && spec.is_none());
+        }
+    }
+
+    #[test]
+    fn only_merged_settings_files_this_process_wrote_are_rewritten_in_place() {
+        let merged = serde_json::json!({ "model": "opus" });
+        let ours = super::write_merged_settings_temp_file(&merged).unwrap();
+        let ours_str = ours.to_string_lossy().into_owned();
+        let mut args = vec!["--settings".to_owned(), ours_str.clone()];
+        super::merge_settings_value_into_args(&mut args, "sandbox", serde_json::json!({"x": 1}))
+            .unwrap();
+        assert_eq!(
+            args[1], ours_str,
+            "the argument still names the merged file"
+        );
+        let rewritten: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ours).unwrap()).unwrap();
+        assert_eq!(rewritten["model"], "opus");
+        assert_eq!(rewritten["sandbox"]["x"], 1);
+        let _ = std::fs::remove_file(&ours);
+
+        // A look-alike file this process did not write is never rewritten.
+        let dir = tempfile::tempdir().unwrap();
+        let foreign = dir.path().join("waylode-merged-settings-1-2-3.json");
+        std::fs::write(&foreign, r#"{"model":"opus"}"#).unwrap();
+        let mut args = vec![
+            "--settings".to_owned(),
+            foreign.to_string_lossy().into_owned(),
+        ];
+        assert!(super::merge_settings_value_into_args(
+            &mut args,
+            "sandbox",
+            serde_json::json!({"x": 1})
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read_to_string(&foreign).unwrap(),
+            r#"{"model":"opus"}"#
+        );
     }
 
     #[test]
