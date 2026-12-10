@@ -22,6 +22,8 @@
     Undo2,
     Hash,
     RotateCcw,
+    SkipForward,
+    X,
   } from "@lucide/svelte";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
@@ -38,6 +40,7 @@
   import type { RefItem } from "../graph/graphDecorations";
   import { wrappedChildren } from "../dom/wrappedChildren";
   import type { SuspectMark } from "../codeintel/suspectsQuery";
+  import type { BisectRowBadge, BisectVerdict } from "../repos/bisect";
 
   let {
     row,
@@ -50,6 +53,8 @@
     onFocusRow,
     onBlurRow,
     suspect = null,
+    bisectBadges = [],
+    bisectActive = false,
   }: {
     row: VisualCommitRow;
     isSelected?: boolean;
@@ -83,6 +88,10 @@
      * and window), and it goes when that answer does.
      */
     suspect?: SuspectMark | null;
+    /** Inline bisect window markers (`good`, `bad`, `skip`, `bisect HEAD`, `culprit`). */
+    bisectBadges?: BisectRowBadge[];
+    /** True when a `git bisect` session is active in this repository. */
+    bisectActive?: boolean;
   } = $props();
 
   let isCopied = $state(false);
@@ -179,6 +188,32 @@
     closeMenu();
     const outcome = await repoStore.checkoutDetached(row.id);
     reportFailure(outcome, "Couldn't check out the commit");
+  }
+
+  async function startBisectHere() {
+    closeMenu();
+    const outcome = await repoStore.bisectStart(row.id);
+    reportFailure(outcome, "Couldn't start git bisect");
+  }
+
+  async function markBisectHere(verdict: BisectVerdict) {
+    closeMenu();
+    const outcome = await repoStore.bisectMark(verdict, row.id);
+    reportFailure(outcome, `Couldn't mark commit as ${verdict}`);
+  }
+
+  function bisectBadgeTone(kind: BisectRowBadge["kind"]): ChipTone {
+    switch (kind) {
+      case "good":
+        return "ok";
+      case "bad":
+      case "culprit":
+        return "danger";
+      case "skip":
+        return "warn";
+      case "bisect-head":
+        return "accent";
+    }
   }
 
   function filterByAuthor() {
@@ -295,6 +330,17 @@
     {#if suspect}
       <span class="gp-chip shrink-0" data-tone="danger" title={suspect.title}>suspect #{suspect.rank}</span>
     {/if}
+
+    {#each bisectBadges as badge (badge.kind)}
+      <span
+        class="gp-chip shrink-0 font-mono font-semibold"
+        data-tone={bisectBadgeTone(badge.kind)}
+        data-bisect-badge={badge.kind}
+        title={badge.title}
+      >
+        {badge.label}
+      </span>
+    {/each}
 
     {#if row.is_merge}
       <span class="gp-chip shrink-0 font-medium" data-tone="accent">
@@ -513,5 +559,41 @@
       <Filter size={12} class="text-textMuted" />
       <span>Filter by this author</span>
     </button>
+    <div class="gp-menu-sep" role="separator"></div>
+    {#if !bisectActive}
+      <button
+        role="menuitem"
+        class="gp-menu-item"
+        onclick={() => void startBisectHere()}
+      >
+        <GitCommit size={12} class="text-danger" />
+        <span>Start bisect (mark bad)</span>
+      </button>
+    {:else}
+      <button
+        role="menuitem"
+        class="gp-menu-item"
+        onclick={() => void markBisectHere("good")}
+      >
+        <Check size={12} class="text-ok" />
+        <span>Mark as good</span>
+      </button>
+      <button
+        role="menuitem"
+        class="gp-menu-item"
+        onclick={() => void markBisectHere("bad")}
+      >
+        <X size={12} class="text-danger" />
+        <span>Mark as bad</span>
+      </button>
+      <button
+        role="menuitem"
+        class="gp-menu-item"
+        onclick={() => void markBisectHere("skip")}
+      >
+        <SkipForward size={12} class="text-warn" />
+        <span>Skip commit</span>
+      </button>
+    {/if}
   </div>
 {/if}

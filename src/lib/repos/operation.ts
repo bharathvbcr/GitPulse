@@ -30,6 +30,20 @@ export type OperationKind =
 /** Mirrors the Rust `OperationAction` under `rename_all = "lowercase"`. */
 export type OperationAction = "abort" | "continue" | "skip";
 
+/** Structured bisect state populated when `kind === "Bisect"`. */
+export interface BisectInfo {
+  start_ref: string | null;
+  current_commit: string | null;
+  current_summary: string | null;
+  bad_ref: string | null;
+  good_refs: string[];
+  skip_refs: string[];
+  remaining_commits: number | null;
+  remaining_steps: number | null;
+  completed_steps: number;
+  culprit: string | null;
+}
+
 /** Wire shape of `cmd_repo_operation`; snake_case like every other command. */
 export interface RepoOperation {
   kind: OperationKind;
@@ -41,6 +55,7 @@ export interface RepoOperation {
   conflicted_total: number;
   available: OperationAction[];
   warnings?: string[];
+  bisect?: BisectInfo | null;
 }
 
 /**
@@ -140,7 +155,10 @@ function branchPreposition(kind: OperationKind): string {
  */
 export function nextStep(op: RepoOperation): string {
   if (op.kind === "Bisect") {
-    return "Mark commits good or bad in a terminal, or end the bisect to return to where you started.";
+    if (op.bisect?.culprit) {
+      return "First bad commit found. Inspect it in the commit graph, or end the bisect from the bisect bar to return to where you started.";
+    }
+    return "Use the bisect bar above the commit graph to mark commits good or bad, skip commits, run a test command, or end the bisect.";
   }
   const n = op.conflicted_total;
   if (n > 0) {
@@ -299,7 +317,25 @@ export function operationStatesEqual(a: OperationState, b: OperationState): bool
     left.conflicted_total === right.conflicted_total &&
     stringListsEqual(left.conflicted_paths, right.conflicted_paths) &&
     stringListsEqual(left.available, right.available) &&
-    stringListsEqual(left.warnings ?? [], right.warnings ?? [])
+    stringListsEqual(left.warnings ?? [], right.warnings ?? []) &&
+    bisectInfosEqual(left.bisect ?? null, right.bisect ?? null)
+  );
+}
+
+function bisectInfosEqual(a: BisectInfo | null, b: BisectInfo | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.start_ref === b.start_ref &&
+    a.current_commit === b.current_commit &&
+    a.current_summary === b.current_summary &&
+    a.bad_ref === b.bad_ref &&
+    a.remaining_commits === b.remaining_commits &&
+    a.remaining_steps === b.remaining_steps &&
+    a.completed_steps === b.completed_steps &&
+    a.culprit === b.culprit &&
+    stringListsEqual(a.good_refs, b.good_refs) &&
+    stringListsEqual(a.skip_refs, b.skip_refs)
   );
 }
 

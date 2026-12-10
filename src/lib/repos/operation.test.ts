@@ -200,7 +200,10 @@ describe("nextStep", () => {
   });
 
   it("gives bisect its own instruction, since resolving files is not it", () => {
-    expect(nextStep(op({ kind: "Bisect", available: ["abort"] }))).toContain("good or bad");
+    const text = nextStep(op({ kind: "Bisect", available: ["abort"] }));
+    expect(text).toContain("good or bad");
+    expect(text.toLowerCase()).not.toContain("terminal");
+    expect(text.toLowerCase()).toContain("bisect bar");
   });
 
   it("never names a git internal for any state", () => {

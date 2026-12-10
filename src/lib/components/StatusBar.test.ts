@@ -204,4 +204,16 @@ describe("StatusBar", () => {
       interfaceStore.setGlobalSurface("repository");
     }
   });
+
+  it("routes clicking the status bar operation badge to History Graph for Bisect and keeps openConflicts for other operations", () => {
+    const fn = source.slice(
+      source.indexOf("function openOperationSurface"),
+      source.indexOf("function openConflicts"),
+    );
+    expect(fn).toContain('operation?.kind === "Bisect"');
+    expect(fn).toContain('repoStore.setActiveTab("history", "graph")');
+    expect(fn).toContain('repoStore.setHistoryList("commits")');
+    expect(fn).toContain("openConflicts()");
+    expect(source).toContain("onclick={openOperationSurface}");
+  });
 });
