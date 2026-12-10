@@ -51,19 +51,43 @@ itself dying. Only moving the masters out of the app can.
 ## Protocol
 
 A unix-domain `SOCK_STREAM` socket, one frame at a time in each direction (currently
-`PROTOCOL = 5` in `src-tauri/src/terminal/host/proto.rs`):
+`PROTOCOL = 7` in `src-tauri/src/terminal/host/proto.rs`):
 
 * **Protocol versions:** `3` added `Transcript` ([Saved transcripts](#saved-transcripts));
   `4` added child-orchestration lineage (`Telemetry`, `SetAgentMeta`,
-  `OrchestrationSnapshot`, `TranscriptTail::total_bytes`); **`5`** added the
+  `OrchestrationSnapshot`, `TranscriptTail::total_bytes`); `5` added the
   `screen` notice channel (agent permission dialogs read off rendered terminal
   output via `note_prompt_notice`, alongside hooked `permission_prompt` reports)
-  and the prompt fields on `Telemetry`. `ListeningPorts` also scopes agent CLI
-  exclusions at `SHELL_PROCESS_NAMES` (`src-tauri/src/terminal/port_probe.rs`)
-  so dev servers started through an agent's shell remain visible. A protocol-4
-  host left running across an update (`compat_v4.rs`) cannot report `screen`
-  prompts, so it is treated as another protocol's host (list/read/stop-only,
-  retired when idle).
+  and the prompt fields on `Telemetry`; `6` added transcript `run_id` filtering;
+  **`7`** upgraded `waylode-ptyd` to a role-aware multi-client terminal host with
+  `Request::HelloPeer { protocol, build, role, redact }`, `Request::SetRole`,
+  `HostFrame::Output { session, redacted }`, dedicated per-peer priority
+  `Outbox` writer threads, and pre-routing observer fan-out inside `Ring::push`
+  so subscribed `ClientRole::Observer` peers receive live chunks (and optional
+  host-side secret redaction) even while sessions are detached (`Route::Hold`).
+  `ListeningPorts` also scopes agent CLI exclusions at `SHELL_PROCESS_NAMES`
+  (`src-tauri/src/terminal/port_probe.rs`) so dev servers started through an
+  agent's shell remain visible. Older hosts (`v4`, `v5`, `v6`) left running
+  across an update are treated as legacy hosts (list/read/stop-only, retired
+  when idle).
+* **Multi-client peers & observer fan-out (Protocol 7):** `waylode-ptyd` accepts
+  concurrent same-UID Unix socket peers rather than enforcing a single slot.
+  Desktop windows introduce themselves via frozen `Request::Hello` (defaulting
+  to `ClientRole::Controller`) or `Request::HelloPeer`, while `wayloded --relay`
+  and CLI inspectors connect directly as `ClientRole::Observer` (with
+  `redact: true` for remote mobile streaming). Each peer owns a dedicated writer
+  thread fed by a priority `Outbox` where control replies preempt output bursts,
+  `Attach`/`AttachTracked` replies wait behind their ring-replay watermark, and
+  slow observers shed oldest output above 1 MiB without blocking controllers or
+  PTY draining. Observer fan-out taps `Ring::push` ahead of `OutputFlow::reserve`
+  so detached sessions (`Route::Hold`) continue streaming live chunks to
+  subscribed observers, and `detach_all` runs only when the last controller
+  disconnects. Observers are strictly read-only (`Spawn`, `Kill`, `StopAll`,
+  `Write`, `Resize`, `SetAgentMeta`, `Limit`, `Stall`, `Hold` are rejected;
+  `Ack` is a no-op returning `Ok(null)` so controller `OutputFlow` windows are
+  never corrupted). When `redact: true`, `waylode-ptyd` runs
+  `crate::ledger::redact::text` on the observer's writer thread before bytes
+  leave the host and marks `HostFrame::Output.redacted = true`.
 * A frame is a 4-byte big-endian header length, that many bytes of JSON (the
   typed header, at most 512 KiB — a spawn request carries argv and environment,
   each bounded at 128 KiB by `validate_pty_options`), a 4-byte big-endian

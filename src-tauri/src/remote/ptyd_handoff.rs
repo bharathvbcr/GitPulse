@@ -1,22 +1,21 @@
-//! `waylode-ptyd` single-client takeover handoff (Opus R5).
+//! Direct multi-client `waylode-ptyd` peer connections (Protocol 7).
 //!
-//! `waylode-ptyd` enforces strictly **one** connected app at a time
-//! (`LinkState::current` in `terminal/host/server.rs`). Its `HANDOFF_GRACE`
-//! (`250ms`) is a *post-FIN drain*, not a dual-client takeover window: if
-//! Desktop sends `Request::Hello` before the daemon's connection has closed and
-//! drained, `ptyd` refuses with `"Another Waylode window is connected to this
-//! terminal host."`.
+//! `waylode-ptyd` accepts concurrent peers with explicit [`ClientRole`]s:
+//! * Desktop windows connect as [`ClientRole::Controller`].
+//! * `wayloded --relay` and CLI inspectors connect as [`ClientRole::Observer`]
+//!   (with `redact = true` for remote mobile streaming so secrets are masked on
+//!   the host before bytes leave `waylode-ptyd`).
 //!
-//! Therefore the takeover sequence is:
-//! 1. Desktop sends `TakeoverPtyd` to `wayloded --relay`.
-//! 2. Daemon detaches (`DetachAll`, best-effort) and immediately shuts down &
-//!    closes its `ptyd` Unix socket, returning [`TakeoverAck`].
-//! 3. Desktop waits out the post-FIN drain (`HANDOFF_GRACE = 250ms` default)
-//!    and runs bounded retry `Request::Hello` until `ptyd` accepts the new link.
+//! Because controllers and observers coexist natively inside `waylode-ptyd`,
+//! neither Desktop nor the daemon needs a takeover IPC, a post-FIN drain sleep,
+//! or a bounded `Hello` retry loop.
 
 #[cfg(unix)]
-use crate::terminal::host::proto::{self, Envelope, Hello, HostFrame, Request, PROTOCOL};
-use serde::{Deserialize, Serialize};
+use crate::terminal::host::proto::{
+    self, ClientRole, Envelope, Hello, HostFrame, Request, PROTOCOL,
+};
+#[cfg(unix)]
+use crate::terminal::TerminalListing;
 #[cfg(unix)]
 use std::io::BufReader;
 #[cfg(unix)]
@@ -26,86 +25,43 @@ use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 #[cfg(unix)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-/// Mirrors `HANDOFF_GRACE` in `src-tauri/src/terminal/host/server.rs`.
-pub const HANDOFF_GRACE: Duration = Duration::from_millis(250);
-
-/// Default bounded retry policy for Desktop `Request::Hello` after `TakeoverPtyd`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HandoffRetryPolicy {
-    /// Delay after daemon closes its socket to let `ptyd` drain FIN before
-    /// the first `Hello` attempt. Default is [`HANDOFF_GRACE`] (`250ms`).
-    pub post_fin_drain: Duration,
-    /// Pause between retries when `ptyd` replies that the prior link is still
-    /// draining.
-    pub retry_interval: Duration,
-    /// Maximum number of `Hello` attempts.
-    pub max_attempts: usize,
-    /// Hard wall-clock ceiling for the entire takeover + `Hello` sequence.
-    pub total_deadline: Duration,
-    /// Per-attempt socket read/write timeout.
-    pub io_timeout: Duration,
+/// Successful result of connecting a peer directly to `waylode-ptyd`.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct PeerConnectResult {
+    pub stream: UnixStream,
+    pub hello: Hello,
+    pub role: ClientRole,
+    pub redact: bool,
+    pub elapsed: Duration,
 }
 
-impl Default for HandoffRetryPolicy {
-    fn default() -> Self {
-        Self {
-            post_fin_drain: HANDOFF_GRACE,
-            retry_interval: Duration::from_millis(50),
-            max_attempts: 20,
-            total_deadline: Duration::from_secs(3),
-            io_timeout: Duration::from_secs(2),
-        }
-    }
-}
-
-/// Control-plane message sent by Desktop to ask `wayloded --relay` to release
-/// its `waylode-ptyd` socket.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TakeoverPtydRequest {
-    pub desktop_pid: u32,
-}
-
-/// Daemon's acknowledgement that it has detached and closed its `ptyd` socket.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TakeoverAck {
-    pub released_prior_link: bool,
-    pub handoff_grace_ms: u64,
-    pub detach_warning: Option<String>,
-}
-
-/// Daemon-side holder of the single `waylode-ptyd` link when Desktop is closed.
+/// Daemon-side holder of a persistent [`ClientRole::Observer`] link to
+/// `waylode-ptyd`. Desktop controllers connect independently without displacing
+/// or interrupting this observer connection.
 #[derive(Default)]
-pub struct PtydHandoffCoordinator {
-    state: Arc<Mutex<DaemonPtydState>>,
+pub struct PtydPeerCoordinator {
+    state: Arc<Mutex<DaemonObserverState>>,
 }
 
 #[derive(Default)]
-struct DaemonPtydState {
-    desktop_active: bool,
+struct DaemonObserverState {
     #[cfg(unix)]
     link: Option<UnixStream>,
     #[cfg(unix)]
-    next_id: u64,
+    redact: bool,
 }
 
-impl PtydHandoffCoordinator {
+impl PtydPeerCoordinator {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn is_desktop_active(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .desktop_active
-    }
-
     #[cfg(unix)]
-    pub fn holds_ptyd_link(&self) -> bool {
+    pub fn holds_observer_link(&self) -> bool {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -113,23 +69,23 @@ impl PtydHandoffCoordinator {
             .is_some()
     }
 
-    /// Marks Desktop as disconnected so the daemon may attach to `ptyd` to keep
-    /// sessions alive past `ptyd`'s 30s idle exit and stream read-only PTY data.
-    pub fn on_desktop_disconnected(&self) {
-        let mut guard = self
-            .state
+    #[cfg(unix)]
+    pub fn is_redacted(&self) -> bool {
+        self.state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.desktop_active = false;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .redact
     }
 
-    /// Connects the daemon to `ptyd-v<P>.sock` and performs `Request::Hello`.
-    /// Refuses if Desktop currently owns `ptyd`.
+    /// Connects the daemon directly to `waylode-ptyd` as a read-only
+    /// [`ClientRole::Observer`]. Succeeds concurrently alongside any active
+    /// Desktop [`ClientRole::Controller`].
     #[cfg(unix)]
-    pub fn daemon_attach_ptyd(
+    pub fn daemon_attach_observer(
         &self,
         socket_path: &Path,
         build_version: &str,
+        redact: bool,
         timeout: Duration,
     ) -> Result<Hello, String> {
         {
@@ -137,154 +93,107 @@ impl PtydHandoffCoordinator {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.desktop_active {
-                return Err("desktop currently owns waylode-ptyd; daemon will not compete".into());
-            }
             if guard.link.is_some() {
-                return Err("daemon already holds a waylode-ptyd link".into());
+                return Err("daemon already holds a waylode-ptyd observer link".into());
             }
         }
 
-        let (stream, hello) = connect_and_hello_once(socket_path, build_version, timeout)?;
+        let (stream, hello) = connect_peer_once(
+            socket_path,
+            build_version,
+            ClientRole::Observer,
+            redact,
+            timeout,
+        )?;
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.desktop_active {
-            // Desktop arrived while we were handshaking — release immediately!
-            let _ = stream.shutdown(Shutdown::Both);
-            return Err("desktop took over waylode-ptyd while daemon was attaching".into());
-        }
         guard.link = Some(stream);
-        guard.next_id = 2;
+        guard.redact = redact;
         Ok(hello)
     }
 
-    /// Handles `TakeoverPtyd` from Desktop:
-    /// 1. Marks Desktop as active so daemon will not reconnect.
-    /// 2. Best-effort sends `Request::DetachAll` on the daemon's `ptyd` socket.
-    /// 3. Immediately calls `shutdown(Shutdown::Both)` and drops the socket so
-    ///    `ptyd` observes FIN right away and begins its post-FIN drain.
+    /// Gracefully closes the daemon's observer link if one is open.
     #[cfg(unix)]
-    pub fn handle_takeover(&self, _req: TakeoverPtydRequest) -> TakeoverAck {
-        let (prior, detach_id) = {
+    pub fn daemon_disconnect(&self) -> bool {
+        let prior = {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.desktop_active = true;
-            let id = guard.next_id.max(2);
-            guard.next_id = id + 1;
-            (guard.link.take(), id)
+            guard.redact = false;
+            guard.link.take()
         };
-
-        let mut detach_warning = None;
-        let released_prior_link = if let Some(mut stream) = prior {
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
-            let envelope = Envelope {
-                id: detach_id,
-                request: Request::DetachAll,
-            };
-            if let Err(err) = proto::write_frame(&mut stream, &envelope, &[]) {
-                detach_warning = Some(format!("best-effort DetachAll write failed: {err}"));
-            }
+        if let Some(stream) = prior {
             let _ = stream.shutdown(Shutdown::Both);
             drop(stream);
             true
         } else {
             false
-        };
-
-        TakeoverAck {
-            released_prior_link,
-            handoff_grace_ms: HANDOFF_GRACE.as_millis() as u64,
-            detach_warning,
         }
     }
 }
 
-/// Successful result of Desktop taking over `waylode-ptyd` from the daemon.
+/// Connects a Desktop window directly to `waylode-ptyd` as a
+/// [`ClientRole::Controller`] with zero takeover IPC, zero drain sleep, and
+/// zero retry loop.
 #[cfg(unix)]
-#[derive(Debug)]
-pub struct TakeoverConnectResult {
-    pub stream: UnixStream,
-    pub hello: Hello,
-    /// Number of `Hello` attempts needed (1 = first try succeeded; >1 = retried
-    /// through a post-FIN drain race).
-    pub attempts: usize,
-    pub elapsed: Duration,
-}
-
-/// Executes the full Opus R5 Desktop takeover sequence:
-/// 1. Invokes `request_takeover` (`TakeoverPtyd` over `control-plane.sock` or
-///    in-process coordinator) so the daemon detaches and closes its `ptyd` link.
-/// 2. Waits `policy.post_fin_drain` (default `HANDOFF_GRACE = 250ms`) for
-///    `ptyd` to finish its post-FIN drain.
-/// 3. Runs bounded retry `Request::Hello` against `socket_path`, retrying any
-///    `"Another Waylode window is connected"` (older hosts: `GitPulse`) / drain-window refusal until
-///    accepted or limits expire.
-#[cfg(unix)]
-pub fn desktop_takeover_and_connect(
+pub fn connect_desktop_controller(
     socket_path: &Path,
     build_version: &str,
-    policy: HandoffRetryPolicy,
-    request_takeover: impl FnOnce() -> Result<TakeoverAck, String>,
-) -> Result<TakeoverConnectResult, String> {
+    io_timeout: Duration,
+) -> Result<PeerConnectResult, String> {
     let started = Instant::now();
-    let ack = request_takeover()?;
-
-    if ack.released_prior_link && !policy.post_fin_drain.is_zero() {
-        std::thread::sleep(policy.post_fin_drain);
-    }
-
-    let deadline = started + policy.total_deadline;
-    let max_attempts = policy.max_attempts.max(1);
-    let mut last_error = String::new();
-
-    for attempt in 1..=max_attempts {
-        match connect_and_hello_once(socket_path, build_version, policy.io_timeout) {
-            Ok((stream, hello)) => {
-                return Ok(TakeoverConnectResult {
-                    stream,
-                    hello,
-                    attempts: attempt,
-                    elapsed: started.elapsed(),
-                });
-            }
-            Err(err) => {
-                let retryable = is_drain_race_error(&err);
-                last_error = err;
-                if !retryable || attempt == max_attempts || Instant::now() >= deadline {
-                    break;
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                std::thread::sleep(policy.retry_interval.min(remaining));
-            }
-        }
-    }
-
-    Err(format!(
-        "desktop ptyd takeover failed after bounded retries ({last_error})"
-    ))
+    let (stream, hello) = connect_peer_once(
+        socket_path,
+        build_version,
+        ClientRole::Controller,
+        false,
+        io_timeout,
+    )?;
+    Ok(PeerConnectResult {
+        stream,
+        hello,
+        role: ClientRole::Controller,
+        redact: false,
+        elapsed: started.elapsed(),
+    })
 }
 
-/// Returns true when a `Hello` failure reflects the `ptyd` post-FIN drain race
-/// rather than a permanent protocol mismatch or missing socket.
-pub fn is_drain_race_error(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("another waylode window is connected")
-        || lower.contains("another gitpulse window is connected")
-        || lower.contains("already connected")
-        || lower.contains("unexpected eof")
-        || lower.contains("connection reset")
-        || lower.contains("broken pipe")
-}
-
-/// Connects to `socket_path`, sends `Request::Hello`, and validates the reply.
+/// Connects `wayloded --relay` directly to `waylode-ptyd` as a host-redacted
+/// [`ClientRole::Observer`].
 #[cfg(unix)]
-pub fn connect_and_hello_once(
+pub fn connect_redacted_observer(
     socket_path: &Path,
     build_version: &str,
+    io_timeout: Duration,
+) -> Result<PeerConnectResult, String> {
+    let started = Instant::now();
+    let (stream, hello) = connect_peer_once(
+        socket_path,
+        build_version,
+        ClientRole::Observer,
+        true,
+        io_timeout,
+    )?;
+    Ok(PeerConnectResult {
+        stream,
+        hello,
+        role: ClientRole::Observer,
+        redact: true,
+        elapsed: started.elapsed(),
+    })
+}
+
+/// Connects to `socket_path`, sends `Request::HelloPeer` with the requested
+/// [`ClientRole`] and `redact` setting, and validates the reply.
+#[cfg(unix)]
+pub fn connect_peer_once(
+    socket_path: &Path,
+    build_version: &str,
+    role: ClientRole,
+    redact: bool,
     timeout: Duration,
 ) -> Result<(UnixStream, Hello), String> {
     let mut stream = UnixStream::connect(socket_path)
@@ -298,13 +207,15 @@ pub fn connect_and_hello_once(
 
     let envelope = Envelope {
         id: 1,
-        request: Request::Hello {
+        request: Request::HelloPeer {
             protocol: PROTOCOL,
             build: build_version.to_string(),
+            role,
+            redact,
         },
     };
     proto::write_frame(&mut stream, &envelope, &[])
-        .map_err(|e| format!("write hello frame: {e}"))?;
+        .map_err(|e| format!("write hello_peer frame: {e}"))?;
 
     let mut reader = BufReader::new(
         stream
@@ -312,12 +223,12 @@ pub fn connect_and_hello_once(
             .map_err(|e| format!("clone ptyd stream: {e}"))?,
     );
     let Some((header, _payload)) =
-        proto::read_frame(&mut reader).map_err(|e| format!("read hello reply: {e}"))?
+        proto::read_frame(&mut reader).map_err(|e| format!("read hello_peer reply: {e}"))?
     else {
-        return Err("unexpected EOF while awaiting ptyd hello reply".into());
+        return Err("unexpected EOF while awaiting ptyd hello_peer reply".into());
     };
     let frame: HostFrame =
-        proto::decode(&header).map_err(|e| format!("decode hello reply: {e}"))?;
+        proto::decode(&header).map_err(|e| format!("decode hello_peer reply: {e}"))?;
     match frame {
         HostFrame::Reply {
             id: 1,
@@ -339,6 +250,63 @@ pub fn connect_and_hello_once(
             error: Some(reason),
             ..
         } => Err(reason),
-        other => Err(format!("unexpected ptyd frame during hello: {other:?}")),
+        other => Err(format!(
+            "unexpected ptyd frame during hello_peer: {other:?}"
+        )),
+    }
+}
+
+/// Connects briefly as an observer and lists active sessions on `socket_path`.
+#[cfg(unix)]
+pub fn list_sessions_as_observer(
+    socket_path: &Path,
+    build_version: &str,
+    timeout: Duration,
+) -> Result<Vec<TerminalListing>, String> {
+    let (mut stream, _hello) = connect_peer_once(
+        socket_path,
+        build_version,
+        ClientRole::Observer,
+        false,
+        timeout,
+    )?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req_id = 2u64;
+    proto::write_frame(
+        &mut stream,
+        &Envelope {
+            id: req_id,
+            request: Request::List,
+        },
+        &[],
+    )
+    .map_err(|e| format!("write list frame: {e}"))?;
+
+    let mut reader = BufReader::new(
+        stream
+            .try_clone()
+            .map_err(|e| format!("clone ptyd stream: {e}"))?,
+    );
+    let frame_res = proto::read_frame(&mut reader);
+    let _ = stream.shutdown(Shutdown::Both);
+
+    let Some((header, _payload)) = frame_res.map_err(|e| format!("read list reply: {e}"))? else {
+        return Err("unexpected EOF reading waylode-ptyd session list".into());
+    };
+    let frame: HostFrame = proto::decode(&header).map_err(|e| format!("decode list reply: {e}"))?;
+    match frame {
+        HostFrame::Reply {
+            id,
+            ok: Some(val),
+            error: None,
+        } if id == req_id => {
+            serde_json::from_value(val).map_err(|e| format!("parse ptyd session list: {e}"))
+        }
+        HostFrame::Reply {
+            error: Some(reason),
+            ..
+        } => Err(reason),
+        other => Err(format!("unexpected ptyd reply: {other:?}")),
     }
 }

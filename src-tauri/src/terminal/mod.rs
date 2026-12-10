@@ -4399,6 +4399,53 @@ pub(in crate::terminal) fn engine_attach_tracked_session(
         .ok()
 }
 
+/// Snapshots a live session's ring for a read-only observer while holding the
+/// ring lock, invoking `on_snapshot` with the query-stripped ring bytes so the
+/// caller can atomically queue the replay and register its live observer
+/// subscription with zero gap and zero duplication. Never resizes the PTY,
+/// touches `OutputFlow`, or mutates `Ring::detached_at`.
+#[cfg(unix)]
+pub(in crate::terminal) fn engine_observe_session(
+    engine: &Engine,
+    session_id: &str,
+    on_snapshot: impl FnOnce(&[u8]),
+) -> Result<TerminalSpawned, String> {
+    let (ring, spawned) = engine
+        .lock_sessions()
+        .get(session_id)
+        .filter(|s| !s.dead.load(Ordering::Acquire))
+        .map(|s| (s.ring.clone(), s.spawned.clone()))
+        .ok_or_else(|| format!("Terminal session '{session_id}' has ended"))?;
+    let guard = ring
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let raw = guard.snapshot_bytes();
+    let snapshot = cursor_query::without_queries(&raw);
+    on_snapshot(&snapshot);
+    Ok(spawned)
+}
+
+/// Tracked-run variant of [`engine_observe_session`].
+#[cfg(unix)]
+pub(in crate::terminal) fn engine_observe_tracked_session(
+    engine: &Engine,
+    run_id: &str,
+    on_snapshot: impl FnOnce(&str, &[u8]),
+) -> Option<TerminalSpawned> {
+    let (ring, spawned) = engine
+        .lock_sessions()
+        .values()
+        .find(|s| s.tracked_run.as_deref() == Some(run_id) && !s.dead.load(Ordering::Acquire))
+        .map(|s| (s.ring.clone(), s.spawned.clone()))?;
+    let guard = ring
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let raw = guard.snapshot_bytes();
+    let snapshot = cursor_query::without_queries(&raw);
+    on_snapshot(&spawned.id, &snapshot);
+    Some(spawned)
+}
+
 /// Has the program redraw at the size it already has: what a view that
 /// skipped output needs to show the screen as it is.
 fn repaint_current(master: &SharedMaster, program: &str) {
@@ -7173,6 +7220,8 @@ pub(in crate::terminal) mod engine {
     #[cfg(unix)]
     pub(in crate::terminal) use super::{
         engine_hosted_session_snapshot as hosted_session_snapshot,
+        engine_observe_session as observe_session,
+        engine_observe_tracked_session as observe_tracked_session,
         engine_session_telemetry as session_telemetry, engine_start_unobserved as start_unobserved,
         engine_write_pty_bytes as write_pty_bytes,
     };

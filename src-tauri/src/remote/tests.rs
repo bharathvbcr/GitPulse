@@ -23,10 +23,9 @@ use super::pty_gate::{
     MAX_PTY_CHUNK_BYTES,
 };
 #[cfg(unix)]
-use super::ptyd_handoff::{
-    desktop_takeover_and_connect, HandoffRetryPolicy, PtydHandoffCoordinator, TakeoverPtydRequest,
-    HANDOFF_GRACE,
-};
+use super::pty_stream::{ObserverEvent, ObserverStream, PtyStreams, RESET};
+#[cfg(unix)]
+use super::ptyd_handoff::{connect_desktop_controller, PtydPeerCoordinator};
 use super::revocations::{
     issue_device_certificate, issue_revocation_list, DeviceCertificate, DeviceKind,
     InMemoryTrustAnchor, PlatformTrustAnchor, RevocationCache, SignedRevocationList,
@@ -872,130 +871,198 @@ async fn tunnel_returns_going_away_on_1001_and_keychain_locked_without_connectin
 
 #[cfg(unix)]
 #[test]
-fn ptyd_takeover_retries_through_post_fin_drain_race_and_succeeds() {
-    use crate::terminal::host::proto::{self, Envelope, Hello, HostFrame, Request, PROTOCOL};
+fn ptyd_multi_client_desktop_controller_and_redacted_observer_coexist_without_takeover() {
+    use crate::terminal::host::proto::{self, ClientRole, Envelope, HostFrame, Request, PROTOCOL};
+    use crate::terminal::host::server::{serve_for_crate_test, ServeConfig};
+    use crate::terminal::host::socket_name;
     use std::io::BufReader;
-    use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::net::Shutdown;
+    use std::time::Instant;
 
     let dir = tempfile::tempdir().unwrap();
-    let sock_path = dir.path().join("ptyd-race.sock");
-    let listener = UnixListener::bind(&sock_path).unwrap();
-
-    let first_occupied = Arc::new(AtomicBool::new(false));
-    let draining = Arc::new(AtomicBool::new(false));
-    let refused_during_drain = Arc::new(AtomicUsize::new(0));
-    let stop_server = Arc::new(AtomicBool::new(false));
-
-    let f_occ = Arc::clone(&first_occupied);
-    let f_drain = Arc::clone(&draining);
-    let f_refused = Arc::clone(&refused_during_drain);
-    let f_stop = Arc::clone(&stop_server);
-
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo_dir)
+        .status()
+        .unwrap()
+        .success());
+    crate::test_support::trust_repo(&repo_dir);
+    let sock_path = dir.path().join(socket_name(PROTOCOL));
+    let serve_dir = dir.path().to_path_buf();
     let server = std::thread::spawn(move || {
-        listener.set_nonblocking(true).unwrap();
-        let mut accepted = 0usize;
-        while !f_stop.load(Ordering::Acquire) && accepted < 10 {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    accepted += 1;
-                    stream.set_nonblocking(false).unwrap();
-                    let f_occ = Arc::clone(&f_occ);
-                    let f_drain = Arc::clone(&f_drain);
-                    let f_refused = Arc::clone(&f_refused);
-                    std::thread::spawn(move || {
-                        let mut reader = BufReader::new(stream.try_clone().unwrap());
-                        let Ok(Some((hdr, _))) = proto::read_frame(&mut reader) else {
-                            return;
-                        };
-                        let Ok(Envelope { id, request }) = proto::decode::<Envelope>(&hdr) else {
-                            return;
-                        };
-                        if let Request::Hello { .. } = request {
-                            if f_occ.load(Ordering::Acquire) || f_drain.load(Ordering::Acquire) {
-                                f_refused.fetch_add(1, Ordering::AcqRel);
-                                let _ = proto::write_frame(
-                                    &mut stream,
-                                    &HostFrame::Reply {
-                                        id,
-                                        ok: None,
-                                        error: Some(
-                                            "Another Waylode window is connected to this terminal host."
-                                                .into(),
-                                        ),
-                                    },
-                                    &[],
-                                );
-                                return;
-                            }
-                            f_occ.store(true, Ordering::Release);
-                            let reply = Hello {
-                                protocol: PROTOCOL,
-                                build: "test".into(),
-                                pid: std::process::id(),
-                                sessions: 1,
-                            };
-                            let _ = proto::write_frame(
-                                &mut stream,
-                                &HostFrame::Reply {
-                                    id,
-                                    ok: Some(serde_json::to_value(reply).unwrap()),
-                                    error: None,
-                                },
-                                &[],
-                            );
-                            while let Ok(Some(_)) = proto::read_frame(&mut reader) {}
-                            f_drain.store(true, Ordering::Release);
-                            f_occ.store(false, Ordering::Release);
-                            std::thread::sleep(Duration::from_millis(140));
-                            f_drain.store(false, Ordering::Release);
-                        }
-                    });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => break,
-            }
-        }
+        serve_for_crate_test(ServeConfig {
+            dir: serve_dir,
+            idle_exit: Duration::from_millis(250),
+            wakeups: None,
+        })
     });
 
-    let coord = PtydHandoffCoordinator::new();
+    // Wait for waylode-ptyd socket to appear.
+    let wait_start = Instant::now();
+    while !sock_path.exists() {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(5),
+            "waylode-ptyd socket did not appear"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 1. Daemon attaches directly as a host-redacted Observer.
+    let coord = PtydPeerCoordinator::new();
     let daemon_hello = coord
-        .daemon_attach_ptyd(&sock_path, "0.2.0", Duration::from_secs(2))
-        .expect("daemon attached to ptyd");
-    assert_eq!(daemon_hello.sessions, 1);
-    assert!(coord.holds_ptyd_link());
+        .daemon_attach_observer(&sock_path, "0.2.0", true, Duration::from_secs(2))
+        .expect("daemon observer attaches directly");
+    assert_eq!(daemon_hello.protocol, PROTOCOL);
+    assert!(coord.holds_observer_link());
+    assert!(coord.is_redacted());
 
-    let race_policy = HandoffRetryPolicy {
-        post_fin_drain: Duration::from_millis(10),
-        retry_interval: Duration::from_millis(30),
-        max_attempts: 15,
-        total_deadline: Duration::from_secs(3),
-        io_timeout: Duration::from_secs(1),
-    };
-    let result = desktop_takeover_and_connect(&sock_path, "0.2.0", race_policy, || {
-        let ack = coord.handle_takeover(TakeoverPtydRequest {
-            desktop_pid: std::process::id(),
-        });
-        assert!(ack.released_prior_link);
-        assert_eq!(ack.handoff_grace_ms, HANDOFF_GRACE.as_millis() as u64);
-        Ok(ack)
-    })
-    .expect("desktop takeover must succeed after drain finishes");
-
-    assert!(!coord.holds_ptyd_link());
-    assert!(coord.is_desktop_active());
+    // 2. Desktop connects directly as Controller with zero takeover IPC or drain sleep.
+    let mut ctrl = connect_desktop_controller(&sock_path, "0.2.0", Duration::from_secs(2))
+        .expect("desktop controller connects directly alongside observer");
+    assert_eq!(ctrl.role, ClientRole::Controller);
     assert!(
-        result.attempts >= 2 && refused_during_drain.load(Ordering::Acquire) >= 1,
-        "test must exercise at least one hello-refused-during-drain retry (attempts={})",
-        result.attempts
+        ctrl.elapsed < Duration::from_millis(200),
+        "direct controller connect must not sleep 250ms (took {:?})",
+        ctrl.elapsed
     );
-    assert_eq!(result.hello.sessions, 1);
+    assert!(
+        coord.holds_observer_link(),
+        "controller connect must not displace daemon observer"
+    );
 
-    drop(result.stream);
-    stop_server.store(true, Ordering::Release);
-    server.join().unwrap();
+    // 3. Controller spawns a session that emits a secret and continues writing after
+    //    the controller disconnects.
+    let mut ctrl_reader = BufReader::new(ctrl.stream.try_clone().unwrap());
+    let spawn_req = Envelope {
+        id: 2,
+        request: Request::Spawn {
+            request: crate::terminal::SpawnRequest {
+                session_id: "term-1001-1".into(),
+                place: crate::terminal::Place::Task {
+                    cwd: repo_dir.to_string_lossy().into_owned(),
+                },
+                rows: 24,
+                cols: 80,
+                program: Some("/bin/sh".into()),
+                args: Some(vec![
+                    "-c".into(),
+                    "printf 'seed-secret=sk-ant-api03-aaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n'; \
+                     sleep 0.25; \
+                     printf 'detached-live-line-1\\n'; \
+                     sleep 0.1; \
+                     printf 'detached-secret=ghp_1234567890abcdef1234567890abcdef1234\\n'; \
+                     sleep 0.5"
+                        .into(),
+                ]),
+                env: None,
+                run_id: None,
+                parent_session_id: None,
+                child_launcher: None,
+                child_title: None,
+                token_hash_hex: None,
+                isolation: None,
+            },
+        },
+    };
+    proto::write_frame(&mut ctrl.stream, &spawn_req, &[]).unwrap();
+    loop {
+        let (hdr, _) = proto::read_frame(&mut ctrl_reader).unwrap().unwrap();
+        let frame: HostFrame = proto::decode(&hdr).unwrap();
+        if let HostFrame::Reply { id: 2, ok, error } = frame {
+            assert!(ok.is_some() && error.is_none(), "spawn failed: {error:?}");
+            break;
+        }
+    }
+
+    // Give the shell a moment to write its initial seed line into the ring.
+    std::thread::sleep(Duration::from_millis(80));
+
+    // 4. Disconnect the last controller -> server detaches controller views (Route::Hold).
+    let _ = ctrl.stream.shutdown(Shutdown::Both);
+    drop(ctrl_reader);
+    drop(ctrl.stream);
+
+    // 5. Event-driven ObserverStream attaches to the detached session:
+    //    must receive the redacted ring snapshot ordered ahead of Attach reply,
+    //    then receive live chunks from the detached session without polling.
+    let (mut obs, _) =
+        ObserverStream::connect(&sock_path, "0.2.0", Duration::from_secs(2)).unwrap();
+    let snapshot = obs
+        .attach("term-1001-1", Duration::from_secs(2))
+        .expect("observer attach succeeds on detached session");
+    let snap_text = String::from_utf8_lossy(&snapshot.bytes);
+    assert!(
+        !snap_text.contains("sk-ant-api03-aaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        "raw secret must be redacted on host before ring snapshot leaves ptyd: {snap_text:?}"
+    );
+
+    let mut streams = PtyStreams::default();
+    streams.watch("phone-1", "term-1001-1", true, true, 1_000);
+    let seed_emissions = streams.seed_device("phone-1", "term-1001-1", &snapshot);
+    assert!(!seed_emissions.is_empty());
+    assert!(seed_emissions[0].data.starts_with(RESET));
+
+    // Collect live chunks while no controller is connected.
+    let mut live_bytes = Vec::new();
+    let live_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < live_deadline {
+        if let Some(ObserverEvent::Output {
+            session,
+            data,
+            redacted,
+        }) = obs.next_event(Some(Duration::from_millis(200))).unwrap()
+        {
+            assert_eq!(session, "term-1001-1");
+            assert!(redacted, "observer chunks must be host-redacted");
+            let ems = streams
+                .push_live_chunk(&session, &data, redacted)
+                .expect("redacted live chunk fans out");
+            for em in ems {
+                assert!(
+                    !em.data.windows(RESET.len()).any(|w| w == RESET),
+                    "live observer chunks must not emit \\x1bc resets"
+                );
+            }
+            live_bytes.extend_from_slice(&data);
+            let live_text = String::from_utf8_lossy(&live_bytes);
+            if live_text.contains("detached-live-line-1") && live_text.contains("detached-secret=")
+            {
+                break;
+            }
+        }
+    }
+    let live_text = String::from_utf8_lossy(&live_bytes);
+    assert!(
+        live_text.contains("detached-live-line-1"),
+        "observer must receive live bytes while session is detached (Route::Hold): {live_text:?}"
+    );
+    assert!(
+        !live_text.contains("ghp_1234567890abcdef1234567890abcdef1234"),
+        "live observer chunks must mask secrets before leaving ptyd: {live_text:?}"
+    );
+
+    // 6. Reopening a desktop controller connects directly without interrupting the observer.
+    let ctrl2 = connect_desktop_controller(&sock_path, "0.2.0", Duration::from_secs(2))
+        .expect("reopened desktop controller connects directly");
+    assert!(ctrl2.elapsed < Duration::from_millis(200));
+
+    // Clean up all sessions and peers so idle_exit terminates the server cleanly.
+    let mut ctrl2_stream = ctrl2.stream;
+    let _ = proto::write_frame(
+        &mut ctrl2_stream,
+        &Envelope {
+            id: 3,
+            request: Request::StopAll,
+        },
+        &[],
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    drop(ctrl2_stream);
+    obs.close();
+    coord.daemon_disconnect();
+    let _ = server.join().unwrap();
 }
 
 #[test]
@@ -1621,15 +1688,15 @@ fn host_remote_wrappers_pass_all_waylode_protocol_kat_vector_files() {
 }
 
 #[test]
-fn drain_race_matches_both_the_current_and_the_pre_rename_ptyd_refusal() {
-    use super::ptyd_handoff::is_drain_race_error;
-    assert!(is_drain_race_error(
-        "Another Waylode window is connected to this terminal host."
-    ));
-    assert!(is_drain_race_error(
-        "Another GitPulse window is connected to this terminal host."
-    ));
-    assert!(!is_drain_race_error("protocol version mismatch"));
+fn pty_peer_coordinator_starts_detached_without_blocking_desktop() {
+    let coord = PtydPeerCoordinator::new();
+    #[cfg(unix)]
+    {
+        assert!(!coord.holds_observer_link());
+        assert!(!coord.is_redacted());
+        assert!(!coord.daemon_disconnect());
+    }
+    let _ = coord;
 }
 
 #[test]
