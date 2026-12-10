@@ -41,6 +41,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { get } from "svelte/store";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { currentHeadTip } from "../stores/headTip";
   import {
     PanelLeftClose,
     PanelLeftOpen,
@@ -56,6 +57,7 @@
     Activity,
     Columns2,
     XCircle,
+    RotateCw,
   } from "@lucide/svelte";
   import { describeError } from "../ui/copy/describeFailure";
   import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
@@ -805,12 +807,13 @@
     const repo = activeRoot;
     const path = tabState.active;
     const code = activeStatusCode;
-    const key = `${repo ?? ""}\u0000${path ?? ""}\u0000${code}`;
+    const head = isBrowseFolder ? "" : $currentHeadTip;
+    const key = `${repo ?? ""}\u0000${path ?? ""}\u0000${code}\u0000${head}`;
     if (key === prevLoadKey) return;
     prevLoadKey = key;
     if (!repo || !path) return;
-    // Forced: the open file is read again on every activation and status
-    // change, kept on screen meanwhile. Held above, so the store keeps it.
+    // Forced: the open file is read again on every activation, status change,
+    // and HEAD move, kept on screen meanwhile. Held above, so the store keeps it.
     void loadDocument(repo, path, { force: true });
   });
 
@@ -1082,6 +1085,16 @@
           title="Copy relative path"
         >
           <Copy size={12} />
+        </button>
+
+        <button
+          type="button"
+          onclick={() => void reloadFromDisk()}
+          class="gp-icon-btn text-textMuted hover:text-textPrimary" data-size="sm"
+          aria-label="Refresh file from disk"
+          title="Refresh file from disk"
+        >
+          <RotateCw size={12} class={isLoadingFile ? "animate-spin" : ""} />
         </button>
 
         {#if !isBrowseFolder}

@@ -11,6 +11,7 @@
   import { autoInit } from "./lib/codeintel/autoInit";
   import type { DevmapBuildProgress } from "./lib/codeintel/types";
   import { onDocsRepoChanged, setDocsVaultRefreshScope } from "./lib/docs/liveVault";
+  import { refreshHeldDocuments } from "./lib/files/openDocuments";
   import { installBackgroundScope } from "./lib/async/backgroundScope";
   import { graphStore } from "./lib/stores/graphStore";
   import { themeStore } from "./lib/stores/themeStore";
@@ -1368,6 +1369,8 @@
       // (or the watcher dirty signal forces it) and no build is in flight.
       codeIndex: (repo: string) => liveIndex.onRepoChanged(repo),
       docs: (repo: string) => onDocsRepoChanged(repo),
+      openDocuments: (repo: string, touched: RepoChange | null) =>
+        void refreshHeldDocuments(repo, touched),
     };
     track(
       repoStore.onPolledChange((repo, polled) => {
