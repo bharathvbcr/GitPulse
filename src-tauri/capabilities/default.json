@@ -36,6 +36,7 @@
     "allow-cmd-ai-explain-commit",
     "allow-cmd-ai-fix-health",
     "allow-cmd-ai-generate-commit-message",
+    "allow-cmd-ai-pre-review",
     "allow-cmd-ai-status",
     "allow-cmd-ai-suggest-branch-name",
     "allow-cmd-apple-intelligence-draft",

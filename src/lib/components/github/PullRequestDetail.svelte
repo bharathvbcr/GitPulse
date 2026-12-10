@@ -14,7 +14,14 @@
   import { describeFailure } from "../../ui/copy/describeFailure";
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
-  import { verdictLabel } from "../../stores/harnessStore";
+  import { harnessStore, verdictLabel } from "../../stores/harnessStore";
+  import { ShieldCheck } from "@lucide/svelte";
+  import PreReviewRail from "../PreReviewRail.svelte";
+  import {
+    promoteFindingToReviewComment,
+    type PreReviewFinding,
+    type PreReviewResult,
+  } from "../../diff/preReview";
   import {
     checkoutPullRequestInPlace,
     confirmAndRunPrAction,
@@ -182,6 +189,68 @@
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
 
+  let preReviewLoading = $state(false);
+  let preReviewError = $state<string | null>(null);
+  let preReviewResult = $state<PreReviewResult | null>(null);
+  let preReviewRailOpen = $state(false);
+  let selectedFindingId = $state<string | null>(null);
+  let dismissedFindingIds = $state<Set<string>>(new Set());
+  let promotedFindingIds = $state<Set<string>>(new Set());
+
+  const visiblePrFindings = $derived(
+    preReviewResult
+      ? preReviewResult.findings.filter((f) => !dismissedFindingIds.has(f.id))
+      : [],
+  );
+
+  function resetPreReview() {
+    preReviewLoading = false;
+    preReviewError = null;
+    preReviewResult = null;
+    preReviewRailOpen = false;
+    selectedFindingId = null;
+    dismissedFindingIds = new Set();
+    promotedFindingIds = new Set();
+  }
+
+  async function runPrPreReview() {
+    if (!diff || preReviewLoading) return;
+    preReviewLoading = true;
+    preReviewError = null;
+    preReviewRailOpen = true;
+    try {
+      const res = await harnessStore.preReview(repoPath, {
+        kind: "raw_patch",
+        patch: diff.patch,
+      });
+      preReviewResult = res;
+      dismissedFindingIds = new Set();
+      promotedFindingIds = new Set();
+      selectedFindingId = res.findings[0]?.id ?? null;
+    } catch (error) {
+      preReviewError = failure("pre-review", `#${number}`, error);
+    } finally {
+      preReviewLoading = false;
+    }
+  }
+
+  function promotePrFinding(finding: PreReviewFinding, snippet = "") {
+    if (promotedFindingIds.has(finding.id)) return;
+    const added = promoteFindingToReviewComment(reviewScopeKey, finding, snippet);
+    if (added) {
+      promotedFindingIds = new Set([...promotedFindingIds, finding.id]);
+      toastStore.success("Added pre-review finding to review queue.");
+    }
+  }
+
+  function dismissPrFinding(findingId: string) {
+    dismissedFindingIds = new Set([...dismissedFindingIds, findingId]);
+    if (selectedFindingId === findingId) {
+      const next = visiblePrFindings.find((f) => f.id !== findingId);
+      selectedFindingId = next?.id ?? null;
+    }
+  }
+
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
   }
@@ -248,6 +317,7 @@
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    resetPreReview();
     return () => {
       diffGuard?.cancel();
     };
@@ -326,6 +396,30 @@
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
       {:else if diff}
+        <div class="flex flex-wrap items-center gap-2" data-testid="pr-pre-review-bar">
+          <button
+            type="button"
+            class="gp-btn border-ok/35 bg-ok/10 text-ok"
+            data-size="sm"
+            disabled={preReviewLoading}
+            data-testid="pr-run-pre-review"
+            onclick={() => void runPrPreReview()}
+          >
+            <ShieldCheck size={13} />
+            <span>{preReviewLoading ? "Running pre-review…" : "Run pre-review"}</span>
+          </button>
+          {#if preReviewResult && !preReviewRailOpen}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="pr-open-pre-review-rail"
+              onclick={() => (preReviewRailOpen = true)}
+            >
+              Pre-review findings ({visiblePrFindings.length})
+            </button>
+          {/if}
+        </div>
         {#if prComments.length > 0}
           <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
             <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
@@ -363,15 +457,40 @@
             </button>
           </div>
         {/if}
-        <UnifiedPatchView
-          patch={diff.patch}
-          truncated={diff.truncated}
-          totalBytes={diff.total_bytes}
-          emptyMessage="No textual file changes in this pull request."
-          comments={prComments}
-          onAddComment={addPrComment}
-          onRemoveComment={removePrComment}
-        />
+        <div class={preReviewRailOpen ? "grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_20rem] gap-2 items-start" : ""}>
+          <div class="min-w-0">
+            <UnifiedPatchView
+              patch={diff.patch}
+              truncated={diff.truncated}
+              totalBytes={diff.total_bytes}
+              emptyMessage="No textual file changes in this pull request."
+              comments={prComments}
+              onAddComment={addPrComment}
+              onRemoveComment={removePrComment}
+              findings={visiblePrFindings}
+              {promotedFindingIds}
+              onPromoteFinding={promotePrFinding}
+              onDismissFinding={dismissPrFinding}
+            />
+          </div>
+          {#if preReviewRailOpen}
+            <div class="max-h-128 overflow-hidden rounded-lg border border-edge">
+              <PreReviewRail
+                result={preReviewResult}
+                loading={preReviewLoading}
+                error={preReviewError}
+                {selectedFindingId}
+                dismissedIds={dismissedFindingIds}
+                promotedIds={promotedFindingIds}
+                onSelectFinding={(f) => (selectedFindingId = f.id)}
+                onPromoteFinding={(f) => promotePrFinding(f)}
+                onDismissFinding={dismissPrFinding}
+                onCollapse={() => (preReviewRailOpen = false)}
+                onRetry={() => void runPrPreReview()}
+              />
+            </div>
+          {/if}
+        </div>
       {/if}
     {:else}
       {#if detail.body.trim()}

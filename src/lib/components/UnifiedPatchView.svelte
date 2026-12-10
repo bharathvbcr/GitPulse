@@ -2,6 +2,8 @@
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import type { PreReviewFinding } from "../diff/preReview";
+  import PreReviewFindingCard from "./PreReviewFindingCard.svelte";
 
   interface Props {
     patch: string;
@@ -13,6 +15,10 @@
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    findings?: readonly PreReviewFinding[];
+    promotedFindingIds?: ReadonlySet<string>;
+    onPromoteFinding?: (finding: PreReviewFinding, snippet: string) => void;
+    onDismissFinding?: (findingId: string) => void;
   }
 
   let {
@@ -25,6 +31,10 @@
     comments = [],
     onAddComment,
     onRemoveComment,
+    findings = [],
+    promotedFindingIds = new Set<string>(),
+    onPromoteFinding,
+    onDismissFinding,
   }: Props = $props();
 
   let draftAnchor = $state<{
@@ -58,6 +68,28 @@
 
   function fileCommentCount(filePath: string): number {
     return comments.filter((c) => c.filePath === filePath).length;
+  }
+
+  function findingsForLine(
+    filePath: string,
+    lineNumber: number,
+    side: ReviewCommentSide,
+  ): PreReviewFinding[] {
+    if (findings.length === 0) return [];
+    return findings.filter((f) => {
+      if (f.anchor_status !== "line" || f.file_path !== filePath || f.start_line == null) return false;
+      const sideMatches = f.side === side || (f.side === "new" && side === "ctx");
+      return sideMatches && f.start_line === lineNumber;
+    });
+  }
+
+  function fileLevelFindings(filePath: string): PreReviewFinding[] {
+    if (findings.length === 0) return [];
+    return findings.filter((f) => f.anchor_status === "file" && f.file_path === filePath);
+  }
+
+  function fileFindingCount(filePath: string): number {
+    return findings.filter((f) => f.file_path === filePath).length;
   }
 
   const files = $derived(splitUnifiedPatch(patch));
@@ -223,6 +255,11 @@
               </span>
             </span>
             <span class="flex items-center gap-2 shrink-0 font-mono text-micro">
+              {#if fileFindingCount(file.path) > 0}
+                <span class="gp-chip" data-tone="danger" data-testid="unified-file-finding-count">
+                  {fileFindingCount(file.path)} finding{fileFindingCount(file.path) === 1 ? "" : "s"}
+                </span>
+              {/if}
               {#if fileCommentCount(file.path) > 0}
                 <span class="gp-chip" data-tone="accent" data-testid="unified-file-comment-count">
                   {fileCommentCount(file.path)} note{fileCommentCount(file.path) === 1 ? "" : "s"}
@@ -256,6 +293,17 @@
               {@const canExpandMore = limit < MAX_RENDERED_LINES_PER_FILE}
               {@const nextStep = Math.min(LINE_CHUNK_SIZE, Math.max(0, MAX_RENDERED_LINES_PER_FILE - shownLines), remaining)}
               <div class="overflow-x-auto font-mono text-micro leading-[18px] pb-1">
+                {#each fileLevelFindings(file.path) as finding (finding.id)}
+                  <div class="mx-3 my-1.5 font-sans">
+                    <PreReviewFindingCard
+                      {finding}
+                      compact={true}
+                      promoted={promotedFindingIds.has(finding.id)}
+                      onPromote={onPromoteFinding ? (f) => onPromoteFinding?.(f, "") : undefined}
+                      onDismiss={onDismissFinding}
+                    />
+                  </div>
+                {/each}
                 {#each file.hunks as hunk, hunkIdx (hunkIdx)}
                   {@const priorLines = file.hunks.slice(0, hunkIdx).reduce((acc, h) => acc + h.lines.length, 0)}
                   {#if priorLines < limit}
@@ -267,6 +315,8 @@
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const lineFindings = lineNum > 0 ? findingsForLine(file.path, lineNum, side) : []}
+                      {@const lineSnippet = `${line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "} ${line.text}`}
                       <div
                         class="group flex items-stretch whitespace-pre {line.kind === 'add'
                           ? 'bg-ok/10 text-text'
@@ -302,6 +352,17 @@
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
                         <span class="px-1.5 flex-1">{line.text}</span>
                       </div>
+                      {#each lineFindings as finding (finding.id)}
+                        <div class="mx-4 my-1.5 font-sans" data-testid="unified-inline-finding">
+                          <PreReviewFindingCard
+                            {finding}
+                            compact={true}
+                            promoted={promotedFindingIds.has(finding.id)}
+                            onPromote={onPromoteFinding ? (f) => onPromoteFinding?.(f, lineSnippet) : undefined}
+                            onDismiss={onDismissFinding}
+                          />
+                        </div>
+                      {/each}
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
                           <div class="min-w-0 flex-1">
