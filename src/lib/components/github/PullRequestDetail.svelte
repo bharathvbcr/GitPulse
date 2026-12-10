@@ -1781,7 +1781,7 @@
                         <span class="font-mono text-textMuted">@ {shortHash(item.commit_oid)}</span>
                       {/if}
                       {#if item.created_at}
-                        <span class="text-textMuted">{relativeAge(item.created_at) || item.created_at}</span>
+                        <span class="text-textMuted">{relativeAge(item.created_at, Date.now()) || item.created_at}</span>
                       {/if}
                       {#if item.is_minimized}
                         <span class="gp-chip" data-tone="neutral">minimized</span>

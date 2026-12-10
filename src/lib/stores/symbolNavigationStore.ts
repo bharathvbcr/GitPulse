@@ -7,7 +7,8 @@ export const MAX_SYMBOL_NAV_HISTORY = 20;
 export interface PullRequestOriginContext {
   prNumber: number;
   slug?: string;
-  prTab?: "overview" | "files";
+  /** The pull-request detail tab to return to (PullRequestDetail.svelte's tabs). */
+  prTab?: "overview" | "files" | "checks" | "timeline";
   scrollTop: number;
 }
 
