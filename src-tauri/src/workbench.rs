@@ -45,6 +45,7 @@ mod receipts;
 mod reconcile;
 pub(crate) mod retention;
 pub mod review;
+pub mod routines;
 mod send_to_agent;
 pub(crate) mod store_probe;
 mod suggest;
@@ -765,6 +766,21 @@ impl WorkbenchState {
         // decided in one place (`send_to_agent`), never re-derived by a caller.
         if method == "runs.send_to_agent" {
             return send_to_agent::send(self, input);
+        }
+        if method == "routines.list" {
+            return routines::list(self, input);
+        }
+        if method == "routines.get" {
+            return routines::get(self, input);
+        }
+        if method == "routines.put" {
+            return routines::put(self, input);
+        }
+        if method == "routines.delete" {
+            return routines::delete(self, input);
+        }
+        if method == "routines.run" {
+            return routines::run_request(self, input);
         }
         // The board's Merge: the merge `gitpulse_merge_tasks` runs, not a
         // second implementation of it. It is a sequence of store writes, so

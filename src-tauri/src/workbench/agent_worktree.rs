@@ -163,27 +163,51 @@ fn setup_complete(path: &Path) -> bool {
 /// up in full before it was accepted (preparation is only stored after the
 /// hook succeeds) and is reused whatever the marker says — builds before the
 /// marker existed wrote none.
+#[cfg(test)]
 pub(super) fn provision(
     selected: &str,
     run_id: &str,
     title: &str,
     accepted: bool,
 ) -> Result<Provisioned, WorkbenchError> {
-    provision_with(
+    provision_from(selected, run_id, title, accepted, None)
+}
+
+pub(super) fn provision_from(
+    selected: &str,
+    run_id: &str,
+    title: &str,
+    accepted: bool,
+    start_point: Option<&str>,
+) -> Result<Provisioned, WorkbenchError> {
+    provision_with_start_point(
         selected,
         run_id,
         title,
         accepted,
+        start_point,
         &crate::engine::cow_clone::CacheSelection::default(),
     )
 }
 
 /// [`provision`] with the cache copy's bounds and free-space reader given.
+#[cfg(test)]
 fn provision_with(
     selected: &str,
     run_id: &str,
     title: &str,
     accepted: bool,
+    caches: &crate::engine::cow_clone::CacheSelection,
+) -> Result<Provisioned, WorkbenchError> {
+    provision_with_start_point(selected, run_id, title, accepted, None, caches)
+}
+
+fn provision_with_start_point(
+    selected: &str,
+    run_id: &str,
+    title: &str,
+    accepted: bool,
+    start_point: Option<&str>,
     caches: &crate::engine::cow_clone::CacheSelection,
 ) -> Result<Provisioned, WorkbenchError> {
     let source = Path::new(selected);
@@ -232,7 +256,8 @@ fn provision_with(
             "Waylode could not keep {EXCLUDED}/ out of git status, so it will not create an agent worktree there: {exclude:?}"
         )));
     }
-    let argv = crate::engine::worktree::add_worktree_argv(&path_text, Some(&branch), None, false);
+    let argv =
+        crate::engine::worktree::add_worktree_argv(&path_text, Some(&branch), start_point, false);
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     crate::harness::guard_command(selected, &refs)
         .map_err(|e| WorkbenchError::new("policy_refused", e))?;
@@ -247,7 +272,7 @@ fn provision_with(
         selected,
         &path_text,
         Some(&branch),
-        None,
+        start_point,
         false,
         Some(caches),
         // Approved hooks only: an unapproved file is reported, not run.
