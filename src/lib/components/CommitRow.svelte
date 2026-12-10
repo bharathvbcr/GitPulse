@@ -268,9 +268,9 @@
     onclick={handleCopySha}
     class="font-mono text-accent hover:underline focus-visible:underline shrink-0 tracking-tight flex items-center gap-1 group/sha {isCompact ? 'text-micro w-16' : 'text-meta w-20'}"
     title="Click to copy full SHA ({row.id})"
-    aria-label="Copy full SHA {row.id}"
   >
     <span>{row.id.substring(0, 7)}</span>
+    <span class="sr-only">copy full SHA</span>
     {#if isCopied}
       <Check size={11} class="text-ok shrink-0" />
     {:else}

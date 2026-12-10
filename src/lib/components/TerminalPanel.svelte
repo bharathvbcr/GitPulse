@@ -6267,7 +6267,6 @@
             bind:this={launcherTriggerEl}
             type="button"
             class="gp-btn max-w-32 truncate" data-size="sm"
-            aria-label="New session type"
             aria-haspopup="listbox"
             aria-expanded={launcherMenuOpen}
             aria-controls="terminal-launcher-menu"
@@ -6277,6 +6276,7 @@
             <LauncherIcon kind={nextLauncher} size={12} class="shrink-0" />
             <span class="terminal-launcher-label truncate">{nextLauncher === "file" ? "Files" : launcherLabel(nextLauncher)}</span>
             <ChevronDown size={11} class="shrink-0" />
+            <span class="sr-only">new session type</span>
           </button>
         </div>
         <button

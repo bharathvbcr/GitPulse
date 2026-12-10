@@ -227,7 +227,6 @@
         : permissionMode === "unguarded" ? "not installed"
           : "not checked",
   );
-  let chipLabel = $derived(`Manvi, ${harnessStateWord}`);
   /** A fired rule or an unchecked action never hides behind the menu. */
   let verdictInline = $derived(verdict?.status === "blocked" || verdict?.status === "unchecked");
 
@@ -298,7 +297,6 @@
     type="button"
     onclick={toggleMenu}
     title={chipTitle}
-    aria-label={chipLabel}
     aria-haspopup="menu"
     aria-expanded={open}
     data-manvi-chip
@@ -318,17 +316,18 @@
     {/if}
     {#if variant === "full"}
       {#if onCloud}
-        <span class="inline-flex min-w-0 items-center gap-1 text-textMuted" aria-hidden="true" data-manvi-cloud>
-          <Cloud size={12} class="shrink-0" />
+        <span class="inline-flex min-w-0 items-center gap-1 text-textMuted" data-manvi-cloud>
+          <Cloud size={12} class="shrink-0" aria-hidden="true" />
           <span class="max-[1099px]:sr-only">Cloud</span>
           <span class="hidden max-w-32 truncate min-[1440px]:inline">· {cloudModel}</span>
         </span>
       {:else}
-        <span class="hidden min-w-0 max-w-40 truncate text-textMuted min-[1440px]:inline" aria-hidden="true">{closedFace}</span>
+        <span class="hidden min-w-0 max-w-40 truncate text-textMuted min-[1440px]:inline">{closedFace}</span>
       {/if}
     {:else if onCloud}
       <Cloud size={12} class="shrink-0 text-textMuted" aria-hidden="true" />
     {/if}
+    <span class="sr-only">{harnessStateWord}</span>
   </button>
 
   <!-- Screen readers get the model state whether or not the menu is open. -->

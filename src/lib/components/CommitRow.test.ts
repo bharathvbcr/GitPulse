@@ -242,7 +242,8 @@ describe("CommitRow copy SHA control keyboard access", () => {
     const start = source.indexOf("<!-- Short SHA with interactive Copy Button -->");
     const button = source.slice(start, source.indexOf("</button>", start));
     expect(button).toContain("group-hover/sha:opacity-100 group-focus-within/sha:opacity-100");
-    expect(button).toContain('aria-label="Copy full SHA {row.id}"');
+    expect(button).not.toContain("aria-label=");
+    expect(button).toContain('<span class="sr-only">copy full SHA</span>');
     // The title stays for pointer users.
     expect(button).toContain('title="Click to copy full SHA ({row.id})"');
   });
@@ -258,7 +259,10 @@ describe("CommitRow copy SHA control keyboard access", () => {
 
   it("renders the accessible name on the SHA button", () => {
     const { body } = render(CommitRow, { props: { row } });
-    expect(body).toContain(`aria-label="Copy full SHA ${row.id}"`);
+    const button = body.slice(body.indexOf("<button"), body.indexOf("</button>"));
+    expect(button).not.toContain("aria-label=");
+    expect(button).toContain(`<span>${row.id.substring(0, 7)}</span>`);
+    expect(button).toContain('<span class="sr-only">copy full SHA</span>');
   });
 });
 

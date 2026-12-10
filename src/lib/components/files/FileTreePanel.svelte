@@ -1773,7 +1773,6 @@
               type="button"
               onclick={() => (statusFilter = statusFilter === scope.id ? "all" : scope.id)}
               aria-pressed={statusFilter === scope.id}
-              aria-label="{scope.label} ({count})"
               title="{scope.label} ({count})"
               class="gp-chip shrink-0 gap-1 font-mono {statusFilter === scope.id
                 ? 'font-semibold ring-1 ring-inset ring-current'
@@ -1781,9 +1780,9 @@
               data-tone={scope.tone}
               data-kind="count"
             >
-              <span class="font-semibold" aria-hidden="true">{scope.mark}</span>
+              <span class="font-semibold">{scope.mark}</span>
               <span class="tabular-nums">{count}</span>
-              <span class="font-sans @max-[16rem]:hidden" aria-hidden="true">{scope.label}</span>
+              <span class="font-sans @max-[16rem]:sr-only">{scope.label}</span>
             </button>
           {/if}
         {/each}

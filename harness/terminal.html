@@ -1047,7 +1047,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             // session never took, or a new grid no PTY was told, is a failed check of its own (fontsReached below),
             // so a swap check over a font change that did not apply cannot pass for want of a resize.
             const gridNow = () => target.getAttribute("data-grid") ?? target.querySelector("[data-grid]")?.getAttribute("data-grid") ?? "none";
-            const sizeShown = () => button("Reset terminal text size")?.textContent ?? "none";
+            const resetFontBtn = () => visible('[role="group"][aria-label="Terminal text size"] button[title^="Reset text size"]')[0];
+            const sizeShown = () => resetFontBtn()?.textContent?.match(/^\d+px/)?.[0] ?? "none";
             const fontFit = async (size) => {
               const was = gridNow();
               const mark = resizeLog.length;
@@ -1594,8 +1595,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           }
           [...document.querySelectorAll('[data-testid="dock-section-shell"]')].find((el) => el.getClientRects().length).click(); await wait(); check("Console switch preserves sessions", () => report.spawned === beforeHide + 1 && report.killed === 0);
           for (let i = 0; i < 20; i++) button("Increase terminal text size")?.click();
-          await wait(); check("font size is bounded", () => button("Reset terminal text size").textContent === "24px" && button("Increase terminal text size").disabled);
-          button("Reset terminal text size").click(); await wait();
+          const resetFontButton = () => visible('[role="group"][aria-label="Terminal text size"] button[title^="Reset text size"]')[0];
+          await wait(); check("font size is bounded", () => resetFontButton()?.textContent?.startsWith("24px") && button("Increase terminal text size").disabled);
+          resetFontButton().click(); await wait();
           const beforeClear = report.spawned;
           await dockMenu("dock-menu-clear-scrollback");
           check("clear keeps the prompt and running session", () => visible('[role="tabpanel"]')[0].textContent.includes("/fixture/GitPulse $") && report.spawned === beforeClear && report.killed === 0);
@@ -1621,7 +1623,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await press(sessionSearch, "Enter");
           check("session search activates the match", () => visible('[role="tab"][aria-selected="true"]')[0].textContent.includes("Build logs"));
           const gridBeforeLauncher = visible("[data-terminal-session]")[0].getBoundingClientRect();
-          button("New session type").click(); await wait();
+          visible('[data-terminal-launcher] > button')[0].click(); await wait();
           const launcherMenu = label("New session type menu");
           const gridAfterLauncher = visible("[data-terminal-session]")[0].getBoundingClientRect();
           check("launcher menu does not shift the session grid", () => Math.abs(gridAfterLauncher.top - gridBeforeLauncher.top) < 1);
@@ -1632,7 +1634,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("launcher menu is a compact overlay", () => {
             const box = launcherMenu.getBoundingClientRect();
             const dock = document.querySelector("[data-terminal-dock]").getBoundingClientRect();
-            const trigger = button("New session type").getBoundingClientRect();
+            const trigger = visible('[data-terminal-launcher] > button')[0].getBoundingClientRect();
             const below = box.top >= trigger.bottom - 1 && box.top <= trigger.bottom + 16;
             const above = box.bottom <= trigger.top + 1 && box.bottom >= trigger.top - 16;
             return launcherMenu.parentElement === document.body
@@ -2999,7 +3001,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           interfaceStore.setTerminalGpu(true);
           bypassDefaults = true;
           const spawnedBefore = report.spawned;
-          button("New session type").click(); await wait();
+          visible('[data-terminal-launcher] > button')[0].click(); await wait();
           const option = visible('[aria-label="Session types"] [role="option"]').find((el) => el.textContent.trim() === "Claude");
           if (!option) throw new Error("the launcher menu has no Claude option");
           option.click(); await wait();
@@ -3034,7 +3036,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // The panel's Escape (closing a menu, the session list, ...) calls the
           // tab's reveal(); neither `active` nor the prompt changes, so nothing
           // but reveal() itself can keep focus off the dead grid.
-          const opener = button("New session type");
+          const opener = visible('[data-terminal-launcher] > button')[0];
           opener.focus(); opener.click(); await wait();
           check("the launcher menu took focus away from the prompt", () => {
             const menu = visible('[aria-label="Session types"]').length > 0;
@@ -3104,7 +3106,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const claudeTab = () => visible("[data-terminal-tab]").find((tab) => tab.querySelector('[data-launcher-icon="claude"]'));
           if (!claudeTab()) {
             bypassDefaults = true;
-            button("New session type").click(); await wait();
+            visible('[data-terminal-launcher] > button')[0].click(); await wait();
             visible('[aria-label="Session types"] [role="option"]').find((el) => el.textContent.trim() === "Claude")?.click(); await wait();
             button("New Claude session").click();
             const ack = await waitFor(() => visible('[data-testid="bypass-acknowledge"]')[0], 3000);
@@ -3239,9 +3241,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
       /** Switch the terminal launcher ("New session type") to a target runtime such as "Shell". */
       async function setLauncherType(targetLabel) {
-        const control = visible('[aria-label="New session type"]')[0];
-        if (!control) throw new Error('Missing launcher control [aria-label="New session type"]');
-        if (control.textContent?.trim() === targetLabel) return;
+        const control = visible('[data-terminal-launcher] > button')[0];
+        if (!control) throw new Error('Missing launcher control [data-terminal-launcher] > button');
+        if (control.querySelector(".terminal-launcher-label")?.textContent?.trim() === targetLabel) return;
         control.click();
         const menuOption = await waitFor(() =>
           [...document.querySelectorAll('#terminal-launcher-menu [role="option"]')].find(
@@ -3623,7 +3625,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const group1Id = visible('[data-testid="terminal-tab-group"]')[0]?.getAttribute("data-group-id");
           if (!group1Id) throw new Error("Missing Pair 1 group id before F checks");
           const killedBeforeF = report.killed;
-          const launcherBtn = visible('[aria-label="New session type"]')[0];
+          const launcherBtn = visible('[data-terminal-launcher] > button')[0];
           if (!launcherBtn) throw new Error("Missing New session type button for F1");
           launcherBtn.click();
           const shellPairPreset = await waitFor(() => document.querySelector('#terminal-launcher-menu [data-testid="terminal-preset-shell-pair"]'));
@@ -3774,7 +3776,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check(`G1: closing the explorer logs its resize as observer, not reveal and not dropped (${JSON.stringify(explorerCloseCauses)})`, () => explorerCloseCauses.length > 0 && explorerCloseCauses.every((cause) => cause === "observer"));
 
           // Session Typer: brand icon on trigger + File Explorer option
-          const typerBtn = visible('[aria-label="New session type"]')[0];
+          const typerBtn = visible('[data-terminal-launcher] > button')[0];
           if (!typerBtn) throw new Error("Missing New session type button for G2");
           typerBtn.click();
           await waitFor(() => visible('#terminal-launcher-menu [role="option"]').length > 0);
@@ -3932,7 +3934,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
           // Collapsing a 3rd File Explorer split pane into the docked File Explorer sidebar
           {
-            const typerForSplitFile = visible('[aria-label="New session type"]')[0];
+            const typerForSplitFile = visible('[data-terminal-launcher] > button')[0];
             typerForSplitFile?.click();
             const splitFileItem = await waitFor(() => document.querySelector('#terminal-launcher-menu [data-testid="terminal-launcher-split-file"]'));
             if (!splitFileItem) throw new Error("Missing terminal-launcher-split-file");
