@@ -81,6 +81,9 @@ import { confirmTerminalLoss } from "./terminalLoss";
 import type { createWatchCoordinator } from "./watchCoordinator";
 import { WATCH_PARKED } from "./watchState";
 
+/** Bounded concurrency for post-boot background tab hydration. */
+export const BACKGROUND_HYDRATE_CONCURRENCY = 3;
+
 /** What a person reads when a tab cannot be opened at all. */
 export function openRefusalMessage(reason: "invalid" | "capacity"): string {
   return reason === "capacity"
@@ -169,6 +172,98 @@ export function createTabActions(deps: TabActionsDeps) {
     deps.forgetRepository ?? ((path: string) => harnessStore.forgetRepository(path));
 
   let shortcutLocked = false;
+  let pendingBackground: Array<{ id: string; generation: number }> = [];
+  let backgroundToken = 0;
+
+  function clearUnhydratedLoading(
+    items: readonly { id: string; generation: number }[],
+  ): void {
+    if (items.length === 0) return;
+    const release = deps.holdPublish();
+    try {
+      for (const { id, generation } of items) {
+        const session = deps.getInternal().sessions[id];
+        if (
+          session &&
+          session.generation === generation &&
+          !session.hasHydrated &&
+          session.isLoading
+        ) {
+          deps.applyToSession(id, generation, { isLoading: false });
+        }
+      }
+    } finally {
+      release();
+    }
+  }
+
+  function cancelBackgroundHydration(): void {
+    backgroundToken += 1;
+    const cancelled = pendingBackground;
+    pendingBackground = [];
+    clearUnhydratedLoading(cancelled);
+  }
+
+  async function hydrateBackgroundTabs(
+    opts: { concurrency?: number } = {},
+  ): Promise<void> {
+    const items = pendingBackground;
+    if (items.length === 0) return;
+    pendingBackground = [];
+    const token = backgroundToken;
+    const isCancelled = () => token !== backgroundToken;
+    const requested = opts.concurrency ?? BACKGROUND_HYDRATE_CONCURRENCY;
+    const normalized = Number.isFinite(requested)
+      ? Math.floor(requested)
+      : BACKGROUND_HYDRATE_CONCURRENCY;
+    const width = Math.max(1, Math.min(normalized, items.length));
+    let nextIndex = 0;
+
+    const worker = async (): Promise<void> => {
+      while (!isCancelled()) {
+        const index = nextIndex;
+        if (index >= items.length) return;
+        nextIndex += 1;
+        const { id, generation } = items[index];
+        const session = deps.getInternal().sessions[id];
+        if (
+          !session ||
+          session.generation !== generation ||
+          session.hasHydrated ||
+          session.error ||
+          session.trustRequired
+        ) {
+          continue;
+        }
+        if (!watchCoordinator.hasWatch(id)) {
+          deps.applyToSession(id, generation, { isLoading: false });
+          continue;
+        }
+        await watchCoordinator.acquireWatch(id, session.path, false);
+        if (isCancelled()) return;
+        const live = deps.getInternal().sessions[id];
+        if (
+          !live ||
+          live.generation !== generation ||
+          live.hasHydrated ||
+          live.error ||
+          live.trustRequired
+        ) {
+          continue;
+        }
+        if (watchCoordinator.hasWatch(id)) {
+          await hydration.hydrate(id, live.path, generation);
+        } else {
+          deps.applyToSession(id, generation, { isLoading: false });
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: width }, () => worker()));
+    if (isCancelled() && nextIndex < items.length) {
+      clearUnhydratedLoading(items.slice(nextIndex));
+    }
+  }
 
   function familyOfTab(id: string) {
     return familyFromCommonDir(deps.getInternal().sessions[id]?.commonDir, options);
@@ -965,6 +1060,8 @@ export function createTabActions(deps: TabActionsDeps) {
       deps.flushPersist();
     },
     restoreWorkspace: async () => {
+      backgroundToken += 1;
+      pendingBackground = [];
       statusPoller.stop();
       const resumePersist = deps.suspendPersist();
       try {
@@ -1058,7 +1155,7 @@ export function createTabActions(deps: TabActionsDeps) {
             deps.publish();
           }
         }
-        const toRead: string[] = [];
+        const toRead: Array<{ id: string; generation: number }> = [];
         const releaseParking = deps.holdPublish();
         try {
           for (const tab of deps.getInternal().workspace.tabs) {
@@ -1072,7 +1169,7 @@ export function createTabActions(deps: TabActionsDeps) {
               continue;
             }
             if (watchCoordinator.admitWatch(tab.id, false).admitted) {
-              toRead.push(tab.id);
+              toRead.push({ id: tab.id, generation: session.generation });
             } else {
               deps.applyToSession(tab.id, session.generation, {
                 watch: WATCH_PARKED,
@@ -1083,28 +1180,14 @@ export function createTabActions(deps: TabActionsDeps) {
         } finally {
           releaseParking();
         }
-        for (const id of toRead) {
-          const session = deps.getInternal().sessions[id];
-          if (
-            !session ||
-            session.hasHydrated ||
-            session.error ||
-            session.trustRequired
-          ) {
-            continue;
-          }
-          await watchCoordinator.acquireWatch(id, session.path, false);
-          if (watchCoordinator.hasWatch(id)) {
-            await hydration.hydrate(id, session.path, session.generation);
-          } else {
-            deps.applyToSession(id, session.generation, { isLoading: false });
-          }
-        }
+        pendingBackground = toRead;
         statusPoller.ensure();
       } finally {
         resumePersist();
       }
     },
+    hydrateBackgroundTabs,
+    cancelBackgroundHydration,
     targetForPath: async (
       rawPath: string,
       lookup: { open?: boolean } = {},

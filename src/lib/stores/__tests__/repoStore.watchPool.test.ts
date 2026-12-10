@@ -3,7 +3,7 @@
  * native watch table: watches are pooled by recency (`repos/watchPool.ts`),
  * and the rest are parked until someone opens them.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { get, writable } from "svelte/store";
 import { createRepoStore, type InvokeFn } from "../repoStore";
 import { memoryStorage, savePersistedWorkspace, WORKSPACE_VERSION, type StorageLike } from "../../repos/persist";
@@ -206,6 +206,13 @@ describe("restoring more repositories than the watch pool", () => {
     await store.restoreWorkspace();
     expect(get(store).openTabs).toHaveLength(total);
     expect(get(store).currentPath).toBe(repo(60));
+    // Foreground restore watches and reads only the active tab before returning.
+    expect(native.log).toEqual([`watch ${repo(60)}`]);
+    expect(native.reads).toEqual([repo(60)]);
+    const parkedAfterForeground = get(store).openTabs.filter((tab) => tab.watch === "parked");
+    expect(parkedAfterForeground).toHaveLength(total - WATCH_POOL_SIZE);
+
+    await store.hydrateBackgroundTabs();
     expect(native.watched.size).toBe(WATCH_POOL_SIZE);
     expect(native.log.filter((line) => line.startsWith("watch "))).toHaveLength(WATCH_POOL_SIZE);
     // The active repository is the first one watched and the first one read.
@@ -236,6 +243,7 @@ describe("a restore that replaces live sessions", () => {
     const store = makeStore(native.invoke, storage);
     for (let i = 0; i < WATCH_POOL_SIZE; i += 1) await store.openRepo(repo(i));
     await store.restoreWorkspace();
+    await store.hydrateBackgroundTabs();
     const live = get(store).openTabs.filter((tab) => tab.watch === "watching");
     expect(live).toHaveLength(WATCH_POOL_SIZE);
   });
@@ -259,6 +267,7 @@ describe("restore cost does not grow with the workspace", () => {
     let publishes = 0;
     const stop = store.subscribe(() => { publishes += 1; });
     await store.restoreWorkspace();
+    await store.hydrateBackgroundTabs();
     stop();
     return { store, native, publishes };
   }
@@ -282,4 +291,143 @@ describe("restore cost does not grow with the workspace", () => {
     expect(await store.openRepo("/code/one-more")).toBe(false);
     expect(get(store).openTabs).toHaveLength(MAX_OPEN_TABS);
   }, 30_000);
+});
+
+describe("post-boot background hydration queue", () => {
+  function seedPersisted(count: number, activeIndex = 0) {
+    const storage = memoryStorage();
+    savePersistedWorkspace(storage, {
+      version: WORKSPACE_VERSION,
+      tabs: Array.from({ length: count }, (_, i) => ({
+        path: repo(i),
+        pinned: false,
+        viewTab: "work" as const,
+        terminalOpen: false,
+        searchQuery: "",
+        selectedBranch: null,
+      })),
+      activePath: repo(activeIndex),
+      recents: [],
+      lastClosed: [],
+    });
+    return storage;
+  }
+
+  it("hydrates admitted background tabs with bounded concurrency and supports cancellation", async () => {
+    const storage = seedPersisted(8, 0);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const gates: Array<() => void> = [];
+    const hydrated: string[] = [];
+    const base = backend();
+    const invoke: InvokeFn = async (cmd, args) => {
+      if (cmd === "cmd_get_status") {
+        const path = String(args?.repoPath ?? "");
+        if (path !== repo(0)) {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          await new Promise<void>((resolve) => {
+            gates.push(() => {
+              inFlight -= 1;
+              hydrated.push(path);
+              resolve();
+            });
+          });
+        }
+      }
+      return base.invoke(cmd, args);
+    };
+    const store = makeStore(invoke, storage);
+    await store.restoreWorkspace();
+    expect(base.reads).toEqual([repo(0)]);
+
+    const draining = store.hydrateBackgroundTabs({ concurrency: 2 });
+    await vi.waitFor(() => expect(gates).toHaveLength(2));
+    expect(maxInFlight).toBe(2);
+
+    // Cancel before releasing the first batch; remaining tabs must not start.
+    store.cancelBackgroundHydration();
+    gates.splice(0).forEach((release) => release());
+    await draining;
+
+    expect(hydrated).toHaveLength(2);
+    expect(maxInFlight).toBe(2);
+    // Unclaimed cancelled tabs do not spin forever.
+    const untouched = get(store).openTabs.find((t) => t.path === repo(7));
+    expect(untouched?.isLoading).toBe(false);
+  });
+
+  it("clicking a background tab before the queue reaches it hydrates once with no duplicate loadSnapshot", async () => {
+    const storage = seedPersisted(6, 0);
+    const statusCalls = new Map<string, number>();
+    const gates = new Map<string, () => void>();
+    const base = backend();
+    const invoke: InvokeFn = async (cmd, args) => {
+      const path = String(args?.repoPath ?? "");
+      if (cmd === "cmd_get_status") {
+        statusCalls.set(path, (statusCalls.get(path) ?? 0) + 1);
+        if (path === repo(1)) {
+          await new Promise<void>((resolve) => {
+            gates.set(path, resolve);
+          });
+        }
+      }
+      return base.invoke(cmd, args);
+    };
+    const store = makeStore(invoke, storage);
+    await store.restoreWorkspace();
+    expect(statusCalls.get(repo(0))).toBe(1);
+    expect(statusCalls.get(repo(4))).toBeUndefined();
+
+    // Start background queue with concurrency 1 so repo(1) blocks before repo(4) is claimed.
+    const draining = store.hydrateBackgroundTabs({ concurrency: 1 });
+    await vi.waitFor(() => expect(gates.has(repo(1))).toBe(true));
+
+    // User clicks repo(4) while the queue is blocked on repo(1).
+    const tab4 = get(store).openTabs.find((t) => t.path === repo(4))!;
+    await store.activateTab(tab4.id);
+    expect(statusCalls.get(repo(4))).toBe(1);
+
+    // Let the rest of the background queue finish.
+    gates.get(repo(1))?.();
+    await draining;
+
+    // repo(4) must NOT be hydrated a second time when the queue reaches it.
+    expect(statusCalls.get(repo(4))).toBe(1);
+    expect(get(store).currentPath).toBe(repo(4));
+  });
+
+  it("skips closed tabs and tabs that lost their watch admission before the queue reaches them", async () => {
+    const storage = seedPersisted(WATCH_POOL_SIZE, 0);
+    const statusCalls: string[] = [];
+    const base = backend();
+    const invoke: InvokeFn = async (cmd, args) => {
+      if (cmd === "cmd_get_status") {
+        statusCalls.push(String(args?.repoPath ?? ""));
+      }
+      return base.invoke(cmd, args);
+    };
+    const store = makeStore(invoke, storage);
+    await store.restoreWorkspace();
+    expect(statusCalls).toEqual([repo(0)]);
+
+    // Close repo(2) before background hydration runs (frees one slot).
+    const tab2 = get(store).openTabs.find((t) => t.path === repo(2))!;
+    await store.closeTab(tab2.id);
+
+    // Open three new repos: the first takes the freed slot, the second evicts
+    // repo(0) (admitted first), and the third evicts repo(1).
+    await store.openRepo("/code/external-a");
+    await store.openRepo("/code/external-b");
+    await store.openRepo("/code/external-c");
+
+    statusCalls.length = 0;
+    await store.hydrateBackgroundTabs();
+
+    expect(statusCalls).not.toContain(repo(2));
+    expect(statusCalls).not.toContain(repo(1));
+    const tab1 = get(store).openTabs.find((t) => t.path === repo(1));
+    expect(tab1?.watch).toBe("parked");
+    expect(tab1?.isLoading).toBe(false);
+  });
 });

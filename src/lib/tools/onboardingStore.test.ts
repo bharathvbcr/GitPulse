@@ -8,7 +8,9 @@ import {
   dismissFirstRun,
   ensureToolsStatus,
   finishSetup,
+  initToolOnboarding,
   markOnboardingComplete,
+  onboardingNeedsToolProbe,
   onboardingStore,
   openSetupWizard,
   refreshToolsStatus,
@@ -326,17 +328,20 @@ describe("ensureToolsStatus", () => {
   const statusCalls = () =>
     vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_external_tools_status").length;
 
-  it("reads once for every concurrent caller", async () => {
+  it("reads once for every concurrent caller without invalidating the capability cache", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string) =>
       cmd === "cmd_external_tools_status" ? { devmap: { installed: false }, manvi: { installed: false } } : null,
     );
     await Promise.all([ensureToolsStatus(), ensureToolsStatus(), ensureToolsStatus()]);
     expect(statusCalls()).toBe(1);
+    expect(
+      vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_tool_capability_refresh"),
+    ).toHaveLength(0);
     await ensureToolsStatus();
     expect(statusCalls()).toBe(1);
   });
 
-  it("does not retry a failed read; refreshToolsStatus does", async () => {
+  it("does not retry a failed read; refreshToolsStatus invalidates cache and retries", async () => {
     vi.mocked(invoke).mockRejectedValue(new Error("Unconfigured command"));
     expect(await ensureToolsStatus()).toBeNull();
     expect(await ensureToolsStatus()).toBeNull();
@@ -346,6 +351,100 @@ describe("ensureToolsStatus", () => {
     expect(vi.mocked(invoke).mock.calls.length).toBe(before);
     await refreshToolsStatus();
     expect(vi.mocked(invoke).mock.calls.length).toBeGreaterThan(before);
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith("cmd_tool_capability_refresh");
+  });
+});
+
+describe("initToolOnboarding", () => {
+  beforeEach(() => {
+    onboardingStore.status.set(null);
+    onboardingStore.config.set(null);
+    onboardingStore.loadError.set(null);
+    resetEnsureToolsStatus();
+  });
+
+  it("makes zero tool probe or capability refresh calls when onboarding is dismissed", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_tool_config_get") {
+        return {
+          config: {
+            version: 1,
+            devmap: {},
+            manvi: {},
+            onboarding: { skipped_tools: [], dismissed: true },
+          },
+          path: "/tmp/tools.json",
+          stale: [],
+        };
+      }
+      throw new Error(`unexpected ${cmd}`);
+    });
+
+    await expect(initToolOnboarding()).resolves.toBeNull();
+    const commands = vi.mocked(invoke).mock.calls.map(([cmd]) => cmd);
+    expect(commands).toEqual(["cmd_tool_config_get"]);
+    expect(get(onboardingStore.status)).toBeNull();
+    expect(get(onboardingStore.showFirstRunCard)).toBe(false);
+  });
+
+  it("makes zero tool probe or capability refresh calls when onboarding is completed", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_tool_config_get") {
+        return {
+          config: {
+            version: 1,
+            devmap: {},
+            manvi: {},
+            onboarding: {
+              skipped_tools: [],
+              dismissed: false,
+              completed_at: "2026-01-01T00:00:00.000Z",
+            },
+          },
+          path: "/tmp/tools.json",
+          stale: [],
+        };
+      }
+      throw new Error(`unexpected ${cmd}`);
+    });
+
+    await expect(initToolOnboarding()).resolves.toBeNull();
+    const commands = vi.mocked(invoke).mock.calls.map(([cmd]) => cmd);
+    expect(commands).toEqual(["cmd_tool_config_get"]);
+    expect(get(onboardingStore.status)).toBeNull();
+    expect(get(onboardingStore.showFirstRunCard)).toBe(false);
+  });
+
+  it("probes tools without cache invalidation for first-run users and shows the first-run card when a tool is missing", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_tool_config_get") {
+        return {
+          config: {
+            version: 1,
+            devmap: {},
+            manvi: {},
+            onboarding: { skipped_tools: [], dismissed: false },
+          },
+          path: "/tmp/tools.json",
+          stale: [],
+        };
+      }
+      if (cmd === "cmd_external_tools_status") {
+        return {
+          devmap: { tool: "devmap", installed: false },
+          manvi: { tool: "manvi", installed: true },
+        };
+      }
+      throw new Error(`unexpected ${cmd}`);
+    });
+
+    const result = await initToolOnboarding();
+    expect(result?.devmap.installed).toBe(false);
+    const commands = vi.mocked(invoke).mock.calls.map(([cmd]) => cmd);
+    expect(commands).toEqual(["cmd_tool_config_get", "cmd_external_tools_status"]);
+    expect(get(onboardingStore.status)?.devmap.installed).toBe(false);
+    expect(get(onboardingStore.showFirstRunCard)).toBe(true);
+    expect(onboardingNeedsToolProbe(get(onboardingStore.config))).toBe(true);
   });
 });
 

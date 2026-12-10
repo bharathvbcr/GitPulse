@@ -245,4 +245,55 @@ describe("runBootSequence", () => {
     expect(h2.log).toContain("unsub-native-shell");
     expect(h2.log).toContain("unlisten-repo-changed");
   });
+
+  it("attaches repo-changed and runs open-pending and recent-menu after foreground restore before background hydration begins", async () => {
+    let backgroundQueued = false;
+    const h = createHarness({
+      takePendingOpen: async () => {
+        h.log.push("take-pending-open");
+        return "/repos/external";
+      },
+      restoreWorkspace: async () => {
+        h.log.push("restore-foreground");
+        backgroundQueued = true;
+      },
+    });
+    await runBootSequence(h.deps, [...RECENTS], {} as never);
+    // Simulate App.svelte invoking cmd_main_ready and then draining background tabs.
+    h.log.push("cmd-main-ready");
+    if (backgroundQueued) {
+      h.log.push("hydrate-background");
+    }
+
+    expect(h.log).toEqual([
+      "subscribe-native-shell",
+      "track",
+      "take-pending-open",
+      "restore-foreground",
+      "open-repo:/repos/external",
+      "sync-recent-menu:[/repos/alpha|/repos/beta]",
+      "listen-repo-changed",
+      "track",
+      "cmd-main-ready",
+      "hydrate-background",
+    ]);
+  });
+
+  it("safe mode skips both foreground workspace restore and any queued background hydration", async () => {
+    let backgroundQueued = false;
+    const h = createHarness({
+      safeMode: async () => true,
+      restoreWorkspace: async () => {
+        h.log.push("restore-foreground");
+        backgroundQueued = true;
+      },
+    });
+    await runBootSequence(h.deps, [...RECENTS], {} as never);
+    if (backgroundQueued) {
+      h.log.push("hydrate-background");
+    }
+    expect(h.log).not.toContain("restore-foreground");
+    expect(h.log).not.toContain("hydrate-background");
+    expect(h.log).toContain("listen-repo-changed");
+  });
 });

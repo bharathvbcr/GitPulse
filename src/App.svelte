@@ -96,10 +96,9 @@
   import DropOverlay from "./lib/components/DropOverlay.svelte";
   import {
     dismissFirstRun,
+    initToolOnboarding,
     onboardingStore,
     openSetupWizard,
-    refreshToolConfig,
-    refreshToolsStatus,
   } from "./lib/tools/onboardingStore";
 
   const showFirstRunCard = onboardingStore.showFirstRunCard;
@@ -852,8 +851,7 @@
     const openToolsSetup = () => openSetupWizard("devmap", "explain");
     window.addEventListener("gitpulse:setup-tools", openToolsSetup);
     track(() => window.removeEventListener("gitpulse:setup-tools", openToolsSetup));
-    void refreshToolsStatus();
-    void refreshToolConfig();
+    void initToolOnboarding();
 
     let appBracketPrefix: "[" | "]" | null = null;
     let appBracketTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1463,6 +1461,7 @@
 
     // Signal main-window readiness only after every boot/event listener is
     // attached so Rust's emit_to("main", ...) replay never drops an event.
+    track(() => repoStore.cancelBackgroundHydration());
     if (isTauri()) {
       void Promise.allSettled([
         bootPromise,
@@ -1485,9 +1484,17 @@
         .catch((error) => {
           clearWakeSkeletonHint();
           diagnostics.warn("boot:main-ready", error);
+        })
+        .finally(() => {
+          if (listeners.disposed) return;
+          void repoStore.hydrateBackgroundTabs();
         });
     } else {
       clearWakeSkeletonHint();
+      void bootPromise.finally(() => {
+        if (listeners.disposed) return;
+        void repoStore.hydrateBackgroundTabs();
+      });
     }
 
     // GitHub Dependabot / code scanning at repository open. Detached from
