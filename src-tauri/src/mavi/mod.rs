@@ -26,6 +26,7 @@
 //! for the same worktree is refused until the first ends; use a worktree.
 
 pub(crate) mod alerts;
+pub(crate) mod cache;
 pub mod codex;
 pub mod history;
 pub mod session;
@@ -124,11 +125,14 @@ impl MaviState {
 /// the grace period is waited here (a detached thread would not outlive the
 /// app), then whatever is left is killed.
 pub fn stop_all(state: &MaviState) {
-    let live: Vec<Arc<Session>> = state
-        .all()
-        .into_iter()
-        .filter(|s| !s.has_exited())
-        .collect();
+    let all = state.all();
+    // Flush every thread's redacted replay snapshot before stopping/killing
+    // agents so timelines and `mavi_turn_files` survive app exit even if a
+    // process requires a forced kill.
+    for session in &all {
+        session.persist_cache();
+    }
+    let live: Vec<Arc<Session>> = all.into_iter().filter(|s| !s.has_exited()).collect();
     for session in &live {
         session.stop();
     }
@@ -138,6 +142,7 @@ pub fn stop_all(state: &MaviState) {
     }
     for session in &live {
         session.kill_now();
+        session.persist_cache();
     }
 }
 
@@ -593,6 +598,7 @@ fn start(
             Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
         }
     };
+    session.set_thread_key(request.thread_key.clone());
     let summary = session.summary();
     let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
     sessions.insert(id, session);
@@ -629,28 +635,54 @@ fn earlier_turns(
         return Ok(history::History::default());
     };
     let id = id.to_ascii_lowercase();
+    let cached_history = request
+        .thread_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| cache::valid_thread_key(k))
+        .and_then(|key| cache::load_history(key, Some(&id)));
     match target {
         MaviTarget::Local { root } => {
             let root = Path::new(root);
             let found = history::check(root, &id);
             match found.state {
-                history::MaviTranscriptState::Found => Ok(history::load(root, &id)
-                    .unwrap_or_else(|reason| history::unavailable(&reason))),
-                history::MaviTranscriptState::Elsewhere => Err(CommandError::plain(
-                    found.reason.unwrap_or_else(|| "This conversation belongs to another directory.".into()),
-                )),
-                _ => Ok(history::unavailable(
-                    found.reason.as_deref().unwrap_or("The transcript could not be found."),
-                )),
+                history::MaviTranscriptState::Elsewhere => {
+                    Err(CommandError::plain(found.reason.unwrap_or_else(|| {
+                        "This conversation belongs to another directory.".into()
+                    })))
+                }
+                history::MaviTranscriptState::Found => {
+                    if let Some(cached) = cached_history {
+                        return Ok(cached);
+                    }
+                    Ok(history::load(root, &id)
+                        .unwrap_or_else(|reason| history::unavailable(&reason)))
+                }
+                _ => {
+                    if let Some(cached) = cached_history {
+                        return Ok(cached);
+                    }
+                    Ok(history::unavailable(
+                        found
+                            .reason
+                            .as_deref()
+                            .unwrap_or("The transcript could not be found."),
+                    ))
+                }
             }
         }
-        MaviTarget::Ssh { host, dir } => match history::load_remote(host, dir, &id) {
-            Ok(history::RemoteLoad::Loaded(history)) => Ok(history),
-            Ok(history::RemoteLoad::Elsewhere) => Err(CommandError::plain(
-                "Claude Code saved this conversation for another directory on the host; it can only continue there.",
-            )),
-            Err(reason) => Ok(history::unavailable(&reason)),
-        },
+        MaviTarget::Ssh { host, dir } => {
+            if let Some(cached) = cached_history {
+                return Ok(cached);
+            }
+            match history::load_remote(host, dir, &id) {
+                Ok(history::RemoteLoad::Loaded(history)) => Ok(history),
+                Ok(history::RemoteLoad::Elsewhere) => Err(CommandError::plain(
+                    "Claude Code saved this conversation for another directory on the host; it can only continue there.",
+                )),
+                Err(reason) => Ok(history::unavailable(&reason)),
+            }
+        }
     }
 }
 
@@ -934,6 +966,37 @@ pub async fn cmd_mavi_summarize(
     let state = state.inner().clone();
     let workbench = workbench.inner().clone();
     off_thread(move || summary::summarize(&state, &workbench, request)).await
+}
+
+/// Returns cached redacted timeline entries persisted for `thread_key`, so a
+/// reopened thread renders its timeline and `mavi_turn_files` diffs immediately
+/// on relaunch before an agent is resumed.
+#[tauri::command(async)]
+pub async fn cmd_mavi_cached_events(
+    thread_key: String,
+) -> Result<Vec<session::MaviEntry>, IpcError> {
+    off_thread(move || {
+        let key = thread_key.trim();
+        if !cache::valid_thread_key(key) {
+            return Ok(Vec::new());
+        }
+        Ok(cache::load_entries(key)?)
+    })
+    .await
+}
+
+/// Deletes the persisted disk replay cache file for `thread_key` when a user
+/// forgets a thread or moves it to a terminal tab.
+#[tauri::command(async)]
+pub async fn cmd_mavi_forget_cache(thread_key: String) -> Result<(), IpcError> {
+    off_thread(move || {
+        let key = thread_key.trim();
+        if !cache::valid_thread_key(key) {
+            return Ok(());
+        }
+        Ok(cache::delete(key)?)
+    })
+    .await
 }
 
 #[cfg(test)]

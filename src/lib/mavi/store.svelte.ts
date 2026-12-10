@@ -21,7 +21,9 @@ import {
   type SharedContextKind,
 } from "./sharedContext";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
-import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
+import { MAVI_SSH_MODES, maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
+import { maviPrefs } from "./prefs.svelte";
+import { terminalHolding } from "./terminalGuard";
 import {
   readThreadRecords,
   threadStatus,
@@ -274,6 +276,49 @@ class MaviStore {
       const record = pane.key ? this.record(pane.key) : undefined;
       if (record) void this.#ensureLoaded(record);
     }
+    if (maviPrefs.autoResumeOnStartup) {
+      void this.#autoResumeSaved();
+    }
+  }
+
+  /**
+   * Opt-in startup auto-resume for idle local and SSH threads with saved
+   * conversation IDs. Enforces one-process-per-conversation (skips threads
+   * moved to or active in a terminal tab), one live local thread per worktree,
+   * the `MAX_LIVE` cap, and `MAVI_SSH_MODES` (while letting the Rust host
+   * enforce `repository_trust` and `bypass` acknowledgement).
+   */
+  async #autoResumeSaved(): Promise<void> {
+    const MAX_LIVE = 12;
+    const norm = (p: string) => p.replace(/[\\/]+$/, "").toLowerCase();
+    const liveLocalRoots = new Set<string>();
+    let liveCount = 0;
+    for (const record of this.records) {
+      const summary = this.summaryOf(record);
+      if (summary && summary.phase !== "ended") {
+        liveCount += 1;
+        if (record.target.kind === "local") liveLocalRoots.add(norm(record.target.root));
+      }
+    }
+    const candidates = [...this.records].sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+    for (const record of candidates) {
+      if (liveCount >= MAX_LIVE) break;
+      if (record.sessionId || !record.conversationId || record.movedToTerminalAt) continue;
+      if (terminalHolding(record.conversationId)) continue;
+      if (record.target.kind === "ssh" && !MAVI_SSH_MODES.includes(record.mode as MaviModeId)) continue;
+      if (record.target.kind === "local") {
+        const rootKey = norm(record.target.root);
+        if (liveLocalRoots.has(rootKey)) continue;
+      }
+      try {
+        await this.resume(record.key, false);
+        liveCount += 1;
+        if (record.target.kind === "local") liveLocalRoots.add(norm(record.target.root));
+      } catch {
+        // Untrusted repository, unacknowledged bypass, unreachable SSH host, or
+        // missing transcript: leave the thread idle with its cached timeline.
+      }
+    }
   }
 
   recordFor(sessionId: string): ThreadRecord | undefined {
@@ -446,7 +491,9 @@ class MaviStore {
       }
       // Status lines arrive often; storage is written only when a record moved.
       if (changed) this.#persist();
-      if (summary.phase === "idle" || summary.phase === "ready") void this.#flushQueue(record.key);
+      if ((summary.phase === "idle" || summary.phase === "ready") && !summary.reconnecting) {
+        void this.#flushQueue(record.key);
+      }
       if (summary.phase === "ended") this.#returnQueue(record.key);
     }
   }
@@ -530,8 +577,19 @@ class MaviStore {
   /** Fills a thread's timeline once: live events reach only timelines that exist. */
   async #ensureLoaded(record: ThreadRecord): Promise<void> {
     const key = record.key;
-    if (this.timelines[key] || !record.sessionId) {
-      if (!this.timelines[key]) this.timelines[key] = emptyThread();
+    if (this.timelines[key]) return;
+    if (!record.sessionId) {
+      this.timelines[key] = emptyThread();
+      const live = this.timelines[key]!;
+      try {
+        const cached = await maviClient.cachedEvents(key);
+        const current = this.record(key);
+        // Ignore stale cache hydration if the thread was forgotten or resumed while loading.
+        if (!current || current.sessionId || this.timelines[key] !== live) return;
+        for (const entry of cached) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
+      } catch {
+        /* cache missing or unreadable: keep empty timeline */
+      }
       return;
     }
     await this.#load(record);
@@ -744,7 +802,7 @@ class MaviStore {
     if (!record?.sessionId) throw new Error("Resume this thread before sending.");
     const items = [...(attachments ?? [])];
     const summary = this.summaries[record.sessionId];
-    if (summary && (summary.phase === "working" || summary.phase === "approval")) {
+    if (summary && (summary.phase === "working" || summary.phase === "approval" || summary.reconnecting)) {
       this.queues[key] = [...(this.queues[key] ?? []), text];
       this.queuedAttachments[key] = [...(this.queuedAttachments[key] ?? []), items];
       this.#saveUnsent();
@@ -839,6 +897,8 @@ class MaviStore {
     const queue = this.queues[key];
     const record = this.record(key);
     if (!queue?.length || !record?.sessionId) return;
+    const summary = this.summaryOf(record);
+    if (summary?.reconnecting) return;
     const queuedAtts = this.queuedAttachments[key] ?? [];
     this.#flushing.add(key);
     try {
@@ -977,6 +1037,7 @@ class MaviStore {
     if (record) {
       childTabs.forget(key);
       void closeThreadChildren(key).catch(() => {});
+      void maviClient.forgetCache(key).catch(() => {});
     }
     this.records = this.records.filter((r) => r.key !== key);
     delete this.timelines[key];
@@ -1008,6 +1069,7 @@ class MaviStore {
     if (!record) return;
     if (!!record.movedToTerminalAt === moved) return;
     record.movedToTerminalAt = moved ? Date.now() : null;
+    if (moved) void maviClient.forgetCache(key).catch(() => {});
     this.#persist();
     // Said in the conversation too, so the agent's exit that follows reads
     // as the hand-off it is, not as a failure.
