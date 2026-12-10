@@ -123,6 +123,10 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
     return watchPool.has(id);
   }
 
+  function releaseWatch(id: string): boolean {
+    return watchPool.release(id);
+  }
+
   const watcherRefreshPolicy = createWatcherRefreshPolicy({
     now,
     setTimer: (run, delayMs) => setTimeout(run, delayMs),
@@ -261,6 +265,7 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
     noteTabActivated,
     admitWatch,
     hasWatch,
+    releaseWatch,
     acquireWatch,
     unwatch,
     markEchoSuccess,

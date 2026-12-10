@@ -30,6 +30,8 @@ export interface BootStepDeps {
   listenRepoChanged(handler: (path?: string, change?: RepoChange | null) => void): Promise<() => void>;
   track(unlisten: () => void): void;
   onError(step: BootStepName, err: unknown): void;
+  /** Optional non-blocking idle background warm-up hook triggered only after boot finishes. */
+  scheduleIdleWarmup?: () => void;
 }
 
 /**
@@ -96,4 +98,12 @@ export async function runBootSequence(
       await deps.listenRepoChanged((path, change) => deps.handleRepoChanged(path, change)),
     );
   });
+
+  if (deps.scheduleIdleWarmup) {
+    try {
+      deps.scheduleIdleWarmup();
+    } catch {
+      /* background warm-up is strictly optional and must not affect boot completion */
+    }
+  }
 }

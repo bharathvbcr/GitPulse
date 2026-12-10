@@ -1,4 +1,6 @@
 import { get } from "svelte/store";
+import { DEFAULT_FAN_OUT, mapItems } from "../async/pool";
+import { readBackgroundDocument } from "../runtime/foreground";
 import type { createCommitDraftStore } from "../stores/commitDraftStore";
 import type { InvokeFn } from "../stores/graphStore";
 import { harnessStore } from "../stores/harnessStore";
@@ -11,7 +13,7 @@ import {
   repositoryTrustRefused,
   type createHydrationController,
 } from "./hydration";
-import { identityKey, sameRepo, type PathIdentityOptions } from "./paths";
+import { identityKey, normalizeRepoPath, sameRepo, type PathIdentityOptions } from "./paths";
 import {
   emptyWorkspace,
   loadPersistedWorkspace,
@@ -44,7 +46,7 @@ import {
   moveUnitToEdge,
   unitForTab,
 } from "./stripNav";
-import { type TabColor } from "./tabColors";
+import { normalizeTabColor, type TabColor } from "./tabColors";
 import {
   computeTabLayout,
   normalizeGroupName,
@@ -110,11 +112,11 @@ export interface TabActionsDeps {
     | "unwatch"
     | "refreshOwedFor"
     | "onActivated"
-  >;
+  > & { releaseWatch?: (id: string) => boolean };
   hydration: Pick<
     ReturnType<typeof createHydrationController>,
     "resolvePath" | "resolvedFields" | "snapshotIsFresh" | "hydrate"
-  > & Partial<Pick<ReturnType<typeof createHydrationController>, "cancelStatus">>;
+  > & Partial<Pick<ReturnType<typeof createHydrationController>, "cancelStatus" | "learnFamily">>;
   statusPoller: Pick<
     ReturnType<typeof createStatusPoller>,
     "ensure" | "stop" | "rearm" | "resetDuration"
@@ -172,6 +174,93 @@ export function createTabActions(deps: TabActionsDeps) {
 
   function familyOfTab(id: string) {
     return familyFromCommonDir(deps.getInternal().sessions[id]?.commonDir, options);
+  }
+
+  /**
+   * Applies a canonical `cmd_resolve_repo` result to an open tab, deduplicating
+   * or re-keying in place if the persisted path resolved to a canonical alias.
+   */
+  function reconcileResolvedIdentity(
+    id: string,
+    resolved: ResolvedRepo,
+  ): { id: string; path: string; merged: boolean; rekeyed: boolean; previousPath: string } {
+    const internal = deps.getInternal();
+    const currentSession = internal.sessions[id];
+    const currentTab = internal.workspace.tabs.find((tab) => tab.id === id);
+    const previousPath = currentSession?.path ?? currentTab?.path ?? resolved.path;
+    const canonicalPath = normalizeRepoPath(resolved.path) || resolved.path;
+    const canonicalKey = identityKey(canonicalPath, options);
+
+    if (!canonicalKey || canonicalKey === id) {
+      const fields = hydration.resolvedFields(id, resolved);
+      if (currentSession) {
+        deps.putSession({ ...currentSession, ...fields });
+      }
+      return { id, path: fields.path, merged: false, rekeyed: false, previousPath };
+    }
+
+    const fields = hydration.resolvedFields(canonicalKey, resolved);
+    const existingCanonical = internal.workspace.tabs.some((tab) => tab.id === canonicalKey);
+    const ws = internal.workspace;
+
+    if (existingCanonical) {
+      const nextWorkspace: WorkspaceTabs = {
+        ...ws,
+        tabs: ws.tabs.filter((tab) => tab.id !== id),
+        activeId: ws.activeId === id ? canonicalKey : ws.activeId,
+        recents: ws.recents.filter((item) => identityKey(item, options) !== id),
+        lastClosed: ws.lastClosed.filter((item) => identityKey(item, options) !== id),
+      };
+      const nextSessions = { ...internal.sessions };
+      delete nextSessions[id];
+      const target = nextSessions[canonicalKey];
+      if (target) {
+        nextSessions[canonicalKey] = { ...target, ...fields };
+      }
+      deps.replaceWorkspace(nextWorkspace);
+      deps.setSessions(nextSessions);
+      graph.evict(previousPath);
+      sessionBook.forget(id, previousPath);
+      return { id: canonicalKey, path: fields.path, merged: true, rekeyed: false, previousPath };
+    }
+
+    const replacePath = (list: readonly string[]): string[] => {
+      const out: string[] = [];
+      const seen = new Set<string>();
+      for (const item of list) {
+        const nextItem = identityKey(item, options) === id ? fields.path : item;
+        const key = identityKey(nextItem, options);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        out.push(nextItem);
+      }
+      return out;
+    };
+
+    const nextWorkspace: WorkspaceTabs = {
+      ...ws,
+      tabs: ws.tabs.map((tab) =>
+        tab.id === id ? { ...tab, id: canonicalKey, path: fields.path } : tab,
+      ),
+      activeId: ws.activeId === id ? canonicalKey : ws.activeId,
+      recents: replacePath(ws.recents),
+      lastClosed: replacePath(ws.lastClosed),
+    };
+    const nextSessions = { ...internal.sessions };
+    delete nextSessions[id];
+    if (currentSession) {
+      nextSessions[canonicalKey] = {
+        ...currentSession,
+        id: canonicalKey,
+        ...fields,
+      };
+    }
+    deps.replaceWorkspace(nextWorkspace);
+    deps.setSessions(nextSessions);
+    commitDrafts.move(id, canonicalKey);
+    graph.evict(previousPath);
+    sessionBook.forget(id, previousPath);
+    return { id: canonicalKey, path: fields.path, merged: false, rekeyed: true, previousPath };
   }
 
   /**
@@ -523,11 +612,13 @@ export function createTabActions(deps: TabActionsDeps) {
     deps.publish();
     if (!resolved) return true;
     if (extras.skipHydrate && !shouldPresent) return true;
-    await watchCoordinator.acquireWatch(opened.id, path, shouldPresent);
     if (shouldPresent && !extras.keepEpoch) {
       await watchCoordinator.noteTabActivated(path);
     }
-    await hydration.hydrate(opened.id, path, session.generation);
+    await Promise.all([
+      watchCoordinator.acquireWatch(opened.id, path, shouldPresent),
+      hydration.hydrate(opened.id, path, session.generation),
+    ]);
     const latest = deps.getInternal().sessions[opened.id];
     if (
       shouldPresent &&
@@ -596,14 +687,94 @@ export function createTabActions(deps: TabActionsDeps) {
     statusPoller.resetDuration();
     statusPoller.rearm();
     if (!extras.force) await watchCoordinator.noteTabActivated(session.path);
-    await watchCoordinator.acquireWatch(id, session.path, true);
-    if (
+
+    const needsResolve = familyUnknown.has(id);
+    const needHydrate =
+      needsResolve ||
       extras.force ||
       refreshOwed ||
-      !hydration.snapshotIsFresh(id, activation.generation)
-    ) {
-      await hydration.hydrate(id, session.path, activation.generation);
+      !hydration.snapshotIsFresh(id, activation.generation);
+
+    if (needsResolve) {
+      familyUnknown.delete(id);
+      let resolved: ResolvedRepo | null = null;
+      let resolveError: unknown = null;
+      const resolveTask = hydration
+        .resolvePath(session.path)
+        .then((result) => {
+          resolved = result;
+        })
+        .catch((err: unknown) => {
+          resolveError = err;
+        });
+
+      await Promise.all([
+        resolveTask,
+        watchCoordinator.acquireWatch(id, session.path, true),
+        hydration.hydrate(id, session.path, activation.generation),
+      ]);
+
+      const live = deps.getInternal().sessions[id];
+      if (!live || live.generation !== activation.generation) {
+        if (live && !live.commonDir) familyUnknown.add(id);
+        statusPoller.ensure();
+        deps.flushPersist();
+        return;
+      }
+
+      if (resolveError !== null) {
+        familyUnknown.add(id);
+        const refused = repositoryTrustRefused(resolveError);
+        const message = describeError(resolveError, "repo");
+        if (refused) {
+          deps.applyToSession(id, activation.generation, {
+            isLoading: false,
+            error: message,
+            trustRequired: true,
+          });
+          if (!extras.force) {
+            await grantTrust(id);
+          }
+          return;
+        }
+        if (!live.hasHydrated) {
+          deps.applyToSession(id, activation.generation, {
+            isLoading: false,
+            error: message,
+          });
+        }
+      } else if (resolved !== null) {
+        const reconciled = reconcileResolvedIdentity(id, resolved);
+        if (reconciled.merged || reconciled.rekeyed) {
+          await watchCoordinator.unwatch(reconciled.previousPath);
+          const targetSession = deps.getInternal().sessions[reconciled.id];
+          if (targetSession) {
+            deps.syncFilterFromSession(targetSession);
+            deps.publish();
+            deps.revealGraph(targetSession);
+            const targetNeedsHydrate =
+              !targetSession.hasHydrated ||
+              !hydration.snapshotIsFresh(reconciled.id, targetSession.generation);
+            await Promise.all([
+              watchCoordinator.acquireWatch(reconciled.id, targetSession.path, true),
+              targetNeedsHydrate
+                ? hydration.hydrate(reconciled.id, targetSession.path, targetSession.generation)
+                : Promise.resolve(),
+            ]);
+          }
+        } else {
+          deps.publish();
+        }
+      }
+    } else if (needHydrate) {
+      await Promise.all([
+        watchCoordinator.acquireWatch(id, session.path, true),
+        hydration.hydrate(id, session.path, activation.generation),
+      ]);
+    } else {
+      await watchCoordinator.acquireWatch(id, session.path, true);
     }
+
     statusPoller.ensure();
     deps.flushPersist();
   }
@@ -970,140 +1141,246 @@ export function createTabActions(deps: TabActionsDeps) {
       try {
         const persisted = loadPersistedWorkspace(storage, options);
         deps.resetLoadedWorkspace(persisted.epoch ?? 0);
-        deps.replaceWorkspace({
-          ...emptyWorkspace(),
-          recents: persisted.recents,
-          lastClosed: persisted.lastClosed,
-        });
-        deps.setSessions({});
         familyUnknown.clear();
-        const ordered = [...persisted.tabs];
-        let activated = false;
-        const isActive = (path: string) =>
-          !!persisted.activePath && sameRepo(path, persisted.activePath, options);
-        const presentRestored = async (id: string) => {
-          const session = deps.getInternal().sessions[id];
-          if (session?.error && !session.hasHydrated) {
-            deps.replaceWorkspace(activateWorkspaceTab(deps.getInternal().workspace, id));
-            deps.syncFilterFromSession(session);
-            deps.publish();
-            return;
-          }
-          await activateTab(id, { force: true });
-        };
 
-        const releasePublish = deps.holdPublish();
-        try {
-          for (const tab of ordered) {
-            await openRepo(tab.path, {
-              allowBroken: true,
-              deferTrust: true,
-              keepEpoch: true,
-              activate: false,
-              skipHydrate: true,
-              pinned: tab.pinned,
-              group: tab.group ?? null,
-              ...(tab.color ? { color: tab.color } : {}),
-              restore: {
-                viewTab: tab.viewTab,
-                viewSections: tab.viewSections,
-                historyList: sanitizeHistoryList(tab.historyList),
-                searchQuery: tab.searchQuery,
-                selectedBranch: tab.selectedBranch,
-                terminalOpen: tab.terminalOpen,
-              },
-            });
-          }
-        } finally {
-          releasePublish();
+        const tabs: TabRecord[] = [];
+        const sessions: Record<string, RepoSession> = {};
+        const seen = new Set<string>();
+
+        for (const tab of persisted.tabs) {
+          const normalized = normalizeRepoPath(tab.path);
+          if (!normalized) continue;
+          const id = identityKey(normalized, options);
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          const pinned = tab.pinned === true;
+          const group = normalizeGroupName(tab.group);
+          const color = normalizeTabColor(tab.color);
+          tabs.push({ id, path: normalized, pinned, group, color });
+          sessions[id] = createSession(
+            { id, path: normalized, pinned },
+            {
+              activeTab: tab.viewTab,
+              viewSections: tab.viewSections,
+              historyList: sanitizeHistoryList(tab.historyList),
+              searchQuery: tab.searchQuery,
+              selectedBranch: tab.selectedBranch,
+              terminalOpen: tab.terminalOpen,
+              isLoading: false,
+              error: null,
+              trustRequired: false,
+              watch: WATCH_PARKED,
+            },
+          );
+          familyUnknown.add(id);
+          if (tabs.length >= MAX_OPEN_TABS) break;
         }
+
         const activeTab = persisted.activePath
-          ? ordered.find((tab) => isActive(tab.path))
+          ? tabs.find((tab) => sameRepo(tab.path, persisted.activePath!, options))
           : undefined;
-        const activeSessionTab = activeTab
-          ? deps.getInternal().workspace.tabs.find((item) =>
-              sameRepo(item.path, activeTab.path, options),
-            )
-          : undefined;
-        if (activeSessionTab) {
-          activated = true;
-          await presentRestored(activeSessionTab.id);
-        }
-        const activeGroup = activated
-          ? deps.getInternal().workspace.tabs.find(
-              (tab) => tab.id === deps.getInternal().workspace.activeId,
-            )?.group
-          : null;
+        const desiredActive = activeTab ?? tabs[0];
+        const activeGroup = desiredActive?.group ?? null;
         const collapsedGroups = (persisted.collapsedGroups ?? []).filter(
           (group) => !activeGroup || group !== activeGroup,
         );
-        deps.replaceWorkspace(
-          restoreGroupColors(
-            { ...deps.getInternal().workspace, collapsedGroups },
-            persisted.groupColors,
-          ),
+        const initialWorkspace = restoreGroupColors(
+          {
+            ...emptyWorkspace(),
+            tabs,
+            activeId: desiredActive?.id ?? null,
+            recents: persisted.recents,
+            lastClosed: persisted.lastClosed,
+            collapsedGroups,
+          },
+          persisted.groupColors,
         );
-        deps.publish();
-        if (!activated) {
-          const desired = persisted.activePath
-            ? deps.getInternal().workspace.tabs.find((tab) =>
-                sameRepo(tab.path, persisted.activePath ?? "", options),
-              )
-            : deps.getInternal().workspace.tabs[0];
-          if (desired) {
-            await presentRestored(desired.id);
-          } else {
-            deps.syncFilterFromSession(undefined);
-            graph.showRepo(null);
-            deps.publish();
-          }
+
+        deps.replaceWorkspace(initialWorkspace);
+        deps.setSessions(sessions);
+
+        if (!desiredActive) {
+          deps.syncFilterFromSession(undefined);
+          graph.showRepo(null);
+          deps.publish();
+          return;
         }
-        const toRead: string[] = [];
-        const releaseParking = deps.holdPublish();
+
+        let resolved: ResolvedRepo | null = null;
+        let resolveError: unknown = null;
         try {
-          for (const tab of deps.getInternal().workspace.tabs) {
-            const session = deps.getInternal().sessions[tab.id];
-            if (
-              !session ||
-              session.hasHydrated ||
-              session.error ||
-              session.trustRequired
-            ) {
-              continue;
-            }
-            if (watchCoordinator.admitWatch(tab.id, false).admitted) {
-              toRead.push(tab.id);
-            } else {
-              deps.applyToSession(tab.id, session.generation, {
-                watch: WATCH_PARKED,
-                isLoading: false,
-              });
-            }
-          }
-        } finally {
-          releaseParking();
+          resolved = await hydration.resolvePath(desiredActive.path);
+        } catch (err: unknown) {
+          resolveError = err;
         }
-        for (const id of toRead) {
-          const session = deps.getInternal().sessions[id];
-          if (
-            !session ||
-            session.hasHydrated ||
-            session.error ||
-            session.trustRequired
-          ) {
-            continue;
-          }
-          await watchCoordinator.acquireWatch(id, session.path, false);
-          if (watchCoordinator.hasWatch(id)) {
-            await hydration.hydrate(id, session.path, session.generation);
-          } else {
-            deps.applyToSession(id, session.generation, { isLoading: false });
-          }
+
+        const activeCurrent = deps.getInternal().sessions[desiredActive.id];
+        if (!activeCurrent) {
+          deps.publish();
+          return;
         }
+
+        if (resolveError !== null || !resolved) {
+          const refused = resolveError !== null && repositoryTrustRefused(resolveError);
+          const message =
+            resolveError !== null
+              ? describeError(resolveError, "repo")
+              : "Repository is unavailable";
+          const failedSession: RepoSession = {
+            ...activeCurrent,
+            isLoading: false,
+            error: message,
+            trustRequired: refused,
+          };
+          deps.putSession(failedSession);
+          deps.syncFilterFromSession(failedSession);
+          deps.publish();
+          return;
+        }
+
+        const reconciled = reconcileResolvedIdentity(desiredActive.id, resolved);
+        const readySession = deps.getInternal().sessions[reconciled.id];
+        if (!readySession) {
+          deps.publish();
+          return;
+        }
+        const activation = deps.bumped({
+          ...readySession,
+          isLoading: !readySession.hasHydrated,
+          error: null,
+          trustRequired: false,
+        });
+        deps.putSession(activation);
+        deps.syncFilterFromSession(activation);
+        deps.publish();
+        deps.revealGraph(activation);
+
+        watchCoordinator.onActivated(activation.path);
+        statusPoller.resetDuration();
+        statusPoller.rearm();
+
+        await Promise.all([
+          watchCoordinator.acquireWatch(reconciled.id, activation.path, true),
+          hydration.hydrate(reconciled.id, activation.path, activation.generation),
+        ]);
+
         statusPoller.ensure();
       } finally {
         resumePersist();
       }
+    },
+    warmParkedTabs: async (
+      opts: {
+        signal?: AbortSignal;
+        isBackground?: () => boolean;
+        concurrency?: number;
+      } = {},
+    ): Promise<number> => {
+      const isBackground = opts.isBackground ?? readBackgroundDocument;
+      if (opts.signal?.aborted || isBackground()) return 0;
+
+      const candidateIds = deps
+        .getInternal()
+        .workspace.tabs.filter((tab) => {
+          const session = deps.getInternal().sessions[tab.id];
+          return (
+            !!session &&
+            !session.hasHydrated &&
+            !session.error &&
+            !session.trustRequired &&
+            !session.missing &&
+            !watchCoordinator.hasWatch(tab.id)
+          );
+        })
+        .map((tab) => tab.id);
+
+      if (candidateIds.length === 0) return 0;
+
+      let warmed = 0;
+      const concurrency = opts.concurrency ?? DEFAULT_FAN_OUT;
+
+      await mapItems(candidateIds, concurrency, async (id) => {
+        if (opts.signal?.aborted || isBackground()) return;
+        const current = deps.getInternal().sessions[id];
+        if (
+          !current ||
+          current.hasHydrated ||
+          current.error ||
+          current.trustRequired ||
+          current.missing ||
+          watchCoordinator.hasWatch(id)
+        ) {
+          return;
+        }
+        if (!watchCoordinator.admitWatch(id, false).admitted) return;
+
+        let targetId = id;
+        let targetSession: RepoSession | undefined = current;
+
+        if (familyUnknown.has(id)) {
+          familyUnknown.delete(id);
+          try {
+            const resolved = await hydration.resolvePath(targetSession.path);
+            if (opts.signal?.aborted || isBackground()) {
+              watchCoordinator.releaseWatch?.(id);
+              if (!deps.getInternal().sessions[id]?.commonDir) familyUnknown.add(id);
+              return;
+            }
+            const still = deps.getInternal().sessions[id];
+            if (!still || still.generation !== targetSession.generation) {
+              watchCoordinator.releaseWatch?.(id);
+              if (still && !still.commonDir) familyUnknown.add(id);
+              return;
+            }
+            const reconciled = reconcileResolvedIdentity(id, resolved);
+            targetId = reconciled.id;
+            targetSession = deps.getInternal().sessions[targetId];
+            if (!targetSession) {
+              watchCoordinator.releaseWatch?.(id);
+              return;
+            }
+            if (reconciled.merged || reconciled.rekeyed) {
+              watchCoordinator.releaseWatch?.(id);
+              if (!watchCoordinator.hasWatch(targetId) && !watchCoordinator.admitWatch(targetId, false).admitted) {
+                return;
+              }
+            }
+            deps.publish();
+          } catch (err: unknown) {
+            watchCoordinator.releaseWatch?.(id);
+            familyUnknown.add(id);
+            const refused = repositoryTrustRefused(err);
+            const message = describeError(err, "repo");
+            deps.applyToSession(id, targetSession.generation, {
+              isLoading: false,
+              error: message,
+              ...(refused ? { trustRequired: true } : {}),
+            });
+            return;
+          }
+        }
+
+        if (opts.signal?.aborted || isBackground()) {
+          watchCoordinator.releaseWatch?.(targetId);
+          return;
+        }
+        const live = deps.getInternal().sessions[targetId];
+        if (!live || live.hasHydrated || live.error || live.trustRequired || live.missing) {
+          watchCoordinator.releaseWatch?.(targetId);
+          return;
+        }
+
+        await Promise.all([
+          watchCoordinator.acquireWatch(targetId, live.path, false),
+          hydration.hydrate(targetId, live.path, live.generation),
+        ]);
+        if (!watchCoordinator.hasWatch(targetId)) {
+          deps.applyToSession(targetId, live.generation, { isLoading: false });
+        }
+        warmed += 1;
+      });
+
+      return warmed;
     },
     targetForPath: async (
       rawPath: string,
