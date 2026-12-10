@@ -9,6 +9,8 @@
   import { onMount, type ComponentProps } from "svelte";
   import type ProductTour from "./ProductTour.svelte";
   import { productTour } from "../../tools/productTour";
+  import { onboardingStore } from "../../tools/onboardingStore";
+  import { onboardingCoordinator } from "../../tools/onboardingCoordinator";
   import LazyView from "../LazyView.svelte";
   import { loadProductTour } from "../lazyLoaders";
 
@@ -18,7 +20,15 @@
   // Justified: read once on purpose; a tour does not change stores while it is
   // mounted, and `$tour` needs a plain store binding, not a reactive one.
   // svelte-ignore state_referenced_locally
+  const customTour = props.tour !== undefined;
+  // svelte-ignore state_referenced_locally
   const tour = props.tour ?? productTour;
+  const wizard = onboardingStore.wizard;
+  const tourVisible = $derived(
+    customTour
+      ? $tour.open && !$wizard.open
+      : $onboardingCoordinator.activeSlot === "productTour",
+  );
   // The saved progress decides whether the tour opens at launch (first run, or
   // left mid-way). ProductTour used to read it on its own mount, but it now
   // mounts only once the tour is open, so the gate reads it, at launch. It is
@@ -30,12 +40,12 @@
   // window event so App.svelte never statically imports `productTour` or
   // `ProductTour.svelte` into the entry chunk.
   onMount(() => {
-    const openWalkthrough = () => tour.open();
+    const openWalkthrough = () => tour.open("full");
     window.addEventListener("waylode:open-walkthrough", openWalkthrough);
     return () => window.removeEventListener("waylode:open-walkthrough", openWalkthrough);
   });
 </script>
 
-{#if $tour.open}
+{#if tourVisible}
   <LazyView load={loadProductTour} name="the product tour" {props} />
 {/if}

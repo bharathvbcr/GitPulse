@@ -69,19 +69,19 @@
     };
     // The step's own forward button lives in the tour's footer; a step body can hold primary
     // buttons of its own (the Tools step's "Install DevCouncil & Manvi").
-    const next = () => click(get(tour).step === 0 ? "Start tour" : body().querySelector("footer .gp-btn-primary").textContent.trim());
+    const next = () => click(body().querySelector("footer .gp-btn-primary").textContent.trim());
     const spot = () => document.querySelector('.tour-spotlight');
     try {
-      check("first launch opens", () => body());
-      check("accessible welcome modal", () => body().getAttribute("aria-modal") === "true");
+      check("first launch opens 3-step quickstart", () => body());
+      check("accessible quickstart mode modal", () => body().getAttribute("aria-modal") === "true");
       check("initial heading focus", () => document.activeElement.id === "product-tour-title");
-      check("progress visible for 9 steps", () => text().includes("1 of 9"));
-      check("9 clickable chapter pills rendered", () => body().querySelectorAll('nav[aria-label="Walkthrough steps"] button').length === 9);
-      check("active pill carries aria-current", () => body().querySelector('nav[aria-label="Walkthrough steps"] button[aria-current="step"]')?.getAttribute("aria-label")?.startsWith("Step 1 of 9:"));
-      check("back disabled at start", () => [...body().querySelectorAll("button")].find(b => b.textContent.trim() === "Back").disabled);
+      check("progress visible for 3 quickstart steps", () => text().includes("Quickstart · 1 of 3"));
+      check("3 clickable quickstart pills rendered", () => body().querySelectorAll('nav[aria-label="Quickstart steps"] button').length === 3);
+      check("active quickstart pill carries aria-current", () => body().querySelector('nav[aria-label="Quickstart steps"] button[aria-current="step"]')?.getAttribute("aria-label")?.startsWith("Step 1 of 3:"));
+      check("choose mode heading visible", () => text().includes("Choose how you work"));
       await next();
-      check("repository step", () => text().includes("Start with a repository"));
-      check("repository step lets users interact with the app", () => body().getAttribute("aria-modal") === "false");
+      check("quickstart repository step", () => text().includes("Start with a repository"));
+      check("quickstart repository step lets users interact with the app", () => body().getAttribute("aria-modal") === "false");
       check("focus follows step", () => document.activeElement.id === "product-tour-title");
       check("Open button highlighted", () => spot() && Math.abs(spot().getBoundingClientRect().left - document.querySelector('[data-tour="repository"]').getBoundingClientRect().left + 4) < 1);
       check("spotlight does not intercept clicks", () => getComputedStyle(spot()).pointerEvents === "none");
@@ -92,7 +92,7 @@
       check("keyboard can reach the actual control", () => document.activeElement === anchor);
       anchor.click(); await settle();
       check("the highlighted Open button delivers the picker callback", () => opened === 1);
-      check("canceled picker keeps tour active", () => body() && JSON.parse(saved).status === "active");
+      check("canceled picker keeps quickstart active", () => body() && JSON.parse(saved).status === "active");
       for (let i = 0; i < 30; i++) { try { if (!body().querySelector('[role="status"]')) break; } catch {} await settle(); } // exits are <=70 ms transitions
       check("canceled picker does not report success", () => !body().querySelector('[role="status"]'));
       picker = "wait"; await click("Choose a repository");
@@ -104,15 +104,38 @@
       picker = "cancel"; await click("Choose a repository");
       for (let i = 0; i < 30; i++) { try { if (!body().querySelector('[role="alert"]')) break; } catch {} await settle(); } // exits are <=70 ms transitions
       check("retry clears action error", () => !body().querySelector('[role="alert"]'));
+      picker = "open"; await click("Choose a repository");
+      check("opening repository mid-quickstart advances to Step 3 (Command palette)", () => get(tour).step === 2 && text().includes("Command palette"));
+      check("Pure Git/default quickstart does not pitch DevCouncil or Manvi", () => !text().includes("DevCouncil") && !text().includes("Manvi") && !body().querySelector('[data-testid="quickstart-optional-tools"]'));
+      await click("Finish");
+      for (let i = 0; i < 30; i++) { try { if (!body()) break; } catch {} await settle(); }
+      check("quickstart finish closes and persists completion", () => !body() && JSON.parse(saved).status === "completed");
+
+      // Open the full 9-chapter walkthrough on demand (Help -> Guided Walkthrough / Replay Tour)
+      patch({ path: null }); await settle();
+      await click("Walkthrough");
+      check("full walkthrough opens all 9 chapters", () => text().includes("Walkthrough · 1 of 9"));
+      check("9 clickable chapter pills rendered", () => body().querySelectorAll('nav[aria-label="Walkthrough steps"] button').length === 9);
+      check("active pill carries aria-current", () => body().querySelector('nav[aria-label="Walkthrough steps"] button[aria-current="step"]')?.getAttribute("aria-label")?.startsWith("Step 1 of 9:"));
+      check("back disabled at start", () => [...body().querySelectorAll("button")].find(b => b.textContent.trim() === "Back").disabled);
+      await next();
+      check("repository step in full walkthrough", () => text().includes("Start with a repository"));
+      await next();
+      check("palette step in full walkthrough", () => text().includes("Command palette") && text().includes("Command Palette (8 modes)"));
+      await click("Open Command Palette");
+      check("Open Command Palette callback fires", () => palette === 1);
+      await click("Keyboard Shortcuts");
+      check("Keyboard Shortcuts callback fires", () => shortcuts === 1);
+
       await next();
       check("views require an actual open repository", () => [...body().querySelectorAll('[aria-pressed]')].every(b => b.disabled));
       check("missing views explain how to proceed", () => text().includes("Open a repository to try"));
       for (let i = 0; i < 20 && spot(); i++) await settle(); // the spotlight fades out (<=70 ms)
       check("missing target removes old spotlight", () => !spot());
-      await click("Back"); picker = "open"; await click("Choose a repository");
+      await click("Back"); await click("Back"); picker = "open"; await click("Choose a repository");
       check("repository state confirms success", () => text().includes("Repository open."));
-      check("picker leaves current step active", () => get(tour).step === 1 && JSON.parse(saved).status === "active");
-      await next();
+      check("picker leaves current step active in full walkthrough", () => get(tour).step === 1 && JSON.parse(saved).status === "active");
+      await next(); await next();
       check("five live view controls", () => body().querySelectorAll('[aria-pressed]').length === 5);
       check("mac shortcut", () => text().includes("⌘K"));
       resetHostPlatformForTests({ os: "windows", dock_hiding: false }); await settle();
@@ -158,7 +181,7 @@
       // tour refreshes tool status when the wizard closes (af5b42313). Only the
       // final step's button leaves the tour; that is checked on the final step.
       await click("Set up optional tools");
-      check("tool setup callback keeps the tour open on its step", () => tools === 1 && body() && get(tour).step === 4 && JSON.parse(saved).status !== "deferred");
+      check("tool setup callback keeps the tour open on its step", () => tools === 1 && body() && get(tour).step === 5 && JSON.parse(saved).status !== "deferred");
       body().querySelector('[aria-label="Close walkthrough and resume later"]').click(); await settle();
       for (let i = 0; i < 20 && body(); i++) await settle(); // the tour fades out (<=70 ms)
       check("closing mid-tour defers it", () => !body() && JSON.parse(saved).status === "deferred");
@@ -192,20 +215,13 @@
       });
       check("3-layer privacy highlights visible", () => text().includes("Never Requested") && text().includes("No Camera"));
       await click("Open Settings");
-      check("Settings callback retains active tour", () => settings === 1 && body() && get(tour).step === 6);
+      check("Settings callback retains active tour", () => settings === 1 && body() && get(tour).step === 7);
       check("Settings gets focus above tour", () => document.querySelector('[aria-label="Settings fixture"]').contains(document.activeElement));
       await click("Close Settings");
       check("Settings return acknowledged without a grant claim", () => text().includes("Settings opened. No permission grant"));
       await click("Open Privacy & Permissions");
       check("Open Privacy & Permissions callback fires", () => permissions === 1 && get(workspace).settings);
       await click("Close Settings");
-
-      await next();
-      check("tips step", () => text().includes("Shortcuts and power tips") && text().includes("Command Palette (8 modes)"));
-      await click("Open Command Palette");
-      check("Open Command Palette callback fires", () => palette === 1);
-      await click("Keyboard Shortcuts");
-      check("Keyboard Shortcuts callback fires", () => shortcuts === 1);
 
       await next();
       check("final step", () => text().includes("Ready when you are"));
@@ -230,13 +246,13 @@
       for (let i = 0; i < 30; i++) { try { if (!body()) break; } catch {} await settle(); } // exits are <=70 ms transitions
       check("completed relaunch stays closed", () => !body());
       await click("Walkthrough");
-      check("replay starts at beginning", () => text().includes("Your work, in one place"));
+      check("replay starts at beginning", () => text().includes("Choose how you work"));
 
       const pills = [...body().querySelectorAll('nav[aria-label="Walkthrough steps"] button')];
-      pills[4].click(); await settle();
-      check("clicking chapter pill jumps directly to Tasks step", () => text().includes("Turn an idea into a task") && get(tour).step === 4);
+      pills[5].click(); await settle();
+      check("clicking chapter pill jumps directly to Tasks step", () => text().includes("Turn an idea into a task") && get(tour).step === 5);
       pills[0].click(); await settle();
-      check("clicking first pill jumps back to Welcome", () => text().includes("Your work, in one place") && get(tour).step === 0);
+      check("clicking first pill jumps back to Choose mode", () => text().includes("Choose how you work") && get(tour).step === 0);
 
       window.dispatchEvent(new CustomEvent("waylode:open-walkthrough")); await settle();
       check("waylode:open-walkthrough event opens tour", () => body());
@@ -247,7 +263,7 @@
       for (let i = 0; i < 30; i++) { try { if (!body() && JSON.parse(saved).status === "deferred") break; } catch {} await settle(); } // exits are <=70 ms transitions
       check("Escape defers", () => !body() && JSON.parse(saved).status === "deferred");
       await click("Walkthrough"); await next(); await click("Back");
-      check("Back returns to previous step", () => text().includes("Your work, in one place"));
+      check("Back returns to previous step", () => text().includes("Choose how you work"));
       fail = true; await click("Later"); await click("Close without saving");
       for (let i = 0; i < 30; i++) { try { if (!body()) break; } catch {} await settle(); } // exits are <=70 ms transitions
       check("explicit session exit", () => !body());

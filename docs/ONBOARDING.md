@@ -9,11 +9,14 @@ repository trust revocation, and capabilities Waylode does not request in one pl
 
 ---
 
-## 9-step interactive walkthrough
+## 3-step quickstart & 9-chapter guided walkthrough
 
-The guided walkthrough opens automatically the first time Waylode runs in a webview profile
-(and introduces itself to existing profiles without saved tour progress). You can replay or
-resume it at any time from:
+The **3-step quickstart** (`Choose mode`, `Open repository`, `Command palette`) opens automatically
+the first time Waylode runs in a webview profile. A shared onboarding overlay coordinator guarantees
+at most one `LAYERS.TOUR` surface renders at any moment (`SetupWizard > ProductTour > CoachMark`),
+so no floating cards or coach marks stack over the quickstart.
+
+You can open the full **9-chapter guided walkthrough** on demand at any time from:
 
 - **Help → Guided Walkthrough…** (native menu bar)
 - **Settings → Appearance → Guided walkthrough → Replay Tour**
@@ -27,17 +30,17 @@ Every step shows **clickable chapter pills** in the header/progress strip so you
 to any chapter, move forward/backward with **Continue** / **Skip step** / **Back**, or defer
 anytime with **Later**, the close button, or `Escape`.
 
-| # | Chapter | Focus & interactive actions |
-| --- | --- | --- |
-| 1 | **Welcome** | Introduces the local-first workspace model ("Your work, in one place") and how optional steps work. |
-| 2 | **Repository & Trust** | Guides opening or cloning a repository with **Choose a repository** and reviewing **Trust and Open**. Canceling the picker keeps you on the step without claiming success. |
-| 3 | **Five Views & 11 Lenses** | Interactive switcher for **Work** (`F10`), **Mavi** (`⌥⌘4` / `Ctrl+Shift+4`), **Code** (`⌥⌘1` / `Ctrl+Shift+1`), **History** (`⌥⌘2` / `Ctrl+Shift+2`), and **Insights** (`⌥⌘3` / `Ctrl+Shift+3`), explaining their 11 lenses. |
-| 4 | **Workspace — Fleet, Agents & Terminal Dock** | Covers the three global/docked surfaces: **Fleet** (`⌘⇧F` / `Ctrl+Shift+F`), **Agents** plane (`⌘⇧A` / `Ctrl+Shift+A`), and persistent **Terminal Dock** (`⌃\`` / `Ctrl+\``). |
-| 5 | **Shared Task Board** | Opens the real 5-column **Tasks** board (Backlog, Ready, In progress, Review, Done) without creating placeholder cards, and explains `waylode_add_task` and card-to-agent handoffs. |
-| 6 | **Connect Agents & Optional Tools** | Walks through **Settings → Agents → Connect your agent** (links bundled `waylode-mcp` and `waylode-hook` into `~/.local/bin`) and **Help → Set Up Optional Tools** (DevMap, Manvi). |
-| 7 | **Privacy & Permissions** | Opens **Settings → Privacy & Permissions** (without modifying grants or credentials), explaining OS folder access, Repository Trust, and capabilities Waylode does not request. |
-| 8 | **Command Palette & Power Tips** | Highlights `⌘K` / `Ctrl+K` with all 8 modes (`>` commands, `/` files, `%` repos, `#` commits, `@` branches, `:` symbols, `::` workspace symbols, `?` help) and `⌥1`–`⌥4` section chords. |
-| 9 | **Ready Checklist** | Summarizes completed vs. skipped chapters and offers **Finish** (or **Finish and open a repository**) to record completion. |
+| # | Chapter | Mode | Focus & interactive actions |
+| --- | --- | --- | --- |
+| 1 | **Choose mode** | Quickstart & Full | Pick a starting workspace mode (**Pure Git**, **Full Agentic**, or **Minimal**). |
+| 2 | **Open repository** | Quickstart & Full | Guides opening or cloning a repository with **Choose a repository** and reviewing **Trust and Open**. Opening a repository mid-quickstart advances directly to Step 3. |
+| 3 | **Command palette** | Quickstart & Full | Highlights `⌘K` / `Ctrl+K` with all 8 modes (`>` commands, `/` files, `%` repos, `#` commits, `@` branches, `:` symbols, `::` workspace symbols, `?` help). Offers an optional tools link only if **Full Agentic** is selected. |
+| 4 | **Five Views & 11 Lenses** | Full | Interactive switcher for **Work** (`F10`), **Mavi** (`⌥⌘4` / `Ctrl+Shift+4`), **Code** (`⌥⌘1` / `Ctrl+Shift+1`), **History** (`⌥⌘2` / `Ctrl+Shift+2`), and **Insights** (`⌥⌘3` / `Ctrl+Shift+3`), explaining their 11 lenses. |
+| 5 | **Workspace — Fleet, Agents & Terminal Dock** | Full | Covers the three global/docked surfaces: **Fleet** (`⌘⇧F` / `Ctrl+Shift+F`), **Agents** plane (`⌘⇧A` / `Ctrl+Shift+A`), and persistent **Terminal Dock** (`⌃\`` / `Ctrl+\``). |
+| 6 | **Shared Task Board** | Full | Opens the real 5-column **Tasks** board (Backlog, Ready, In progress, Review, Done) without creating placeholder cards, and explains `waylode_add_task` and card-to-agent handoffs. |
+| 7 | **Connect Agents & Optional Tools** | Full | Walks through **Settings → Agents → Connect your agent** (links bundled `waylode-mcp` and `waylode-hook` into `~/.local/bin`) and **Help → Set Up Optional Tools** (DevMap, Manvi). |
+| 8 | **Privacy & Permissions** | Full | Opens **Settings → Privacy & Permissions** (without modifying grants or credentials), explaining OS folder access, Repository Trust, and capabilities Waylode does not request. |
+| 9 | **Ready Checklist** | Full | Summarizes completed vs. skipped chapters and offers **Finish** (or **Finish and open a repository**) to record completion. |
 
 ### Persistence & error recovery
 
