@@ -334,13 +334,19 @@ pub(super) fn spawn<R: tauri::Runtime>(
             .map_err(|message| WorkbenchError::new("protocol_error", message))?,
         None => defaults.model_for(&source.provider).cloned(),
     };
+    let enforced_isolation = crate::isolation::effective::effective_isolation_policy_with_floor()
+        .map_err(|message| WorkbenchError::new("isolation_error", message))?;
     // Decided once, here, so the build is checked for the flags it is given.
     let hook = claude_hook::for_launch(&source.provider);
+    let hook_binary = hook
+        .require_for_trust_level(enforced_isolation.trust_level)
+        .map_err(|message| WorkbenchError::new("isolation_error", message))?;
     let options = terminal_command::LaunchOptions {
         notify: crate::tool_config::session_alerts().configure_agents,
         setting_sources: sources.as_deref(),
         model: recorded.as_ref(),
-        hook: hook.binary(),
+        hook: hook_binary,
+        floor_trust_level: enforced_isolation.trust_level,
     };
     terminal_command::check(
         &program,
@@ -391,13 +397,13 @@ fn start<R: tauri::Runtime>(
             launch: options,
         },
     )?;
-    let isolation_policy = crate::isolation::effective::effective_isolation_policy()
+    let enforced_isolation = crate::isolation::effective::effective_isolation_policy_with_floor()
         .map_err(|message| WorkbenchError::new("isolation_error", message))?;
-    let (args, isolation) = terminal_command::apply_isolation_posture(
+    let (args, isolation) = terminal_command::apply_isolation_posture_enforced(
         Some(&source.provider),
         Some(&source.permission_mode),
         std::path::Path::new(&source.cwd),
-        &isolation_policy,
+        &enforced_isolation,
         Some(args),
     )
     .map_err(|message| WorkbenchError::new("isolation_error", message))?;

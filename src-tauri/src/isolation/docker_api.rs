@@ -54,6 +54,28 @@ impl OciCliBackend {
         }
     }
 
+    /// Evaluates whether a degraded container launch must be rejected under the
+    /// active enterprise posture floor.
+    ///
+    /// When [`crate::isolation::effective::EnforcedIsolationPolicy::requires_non_degraded_launch`]
+    /// is true (`FloorTrustLevel::EnterpriseEnforced` with non-empty `allowed_domains_cap` or
+    /// `mandatory_deny_read`) and `egress_degraded_reason(cfg)` reports a degradation, this
+    /// returns `Err(...)` before the container is started.
+    pub fn check_egress_degraded_for_floor(
+        cfg: &ContainerLaunchConfig,
+        enforced: &crate::isolation::effective::EnforcedIsolationPolicy,
+    ) -> Result<Option<String>, String> {
+        let Some(note) = Self::egress_degraded_reason(cfg) else {
+            return Ok(None);
+        };
+        if enforced.requires_non_degraded_launch() {
+            return Err(format!(
+                "Refusing degraded container launch under EnterpriseEnforced posture floor: {note}"
+            ));
+        }
+        Ok(Some(note))
+    }
+
     /// Builds `docker run` / `podman run` / `kiri run` args, passing `--env-file <path>`
     /// when `env_file` is supplied so secrets never appear on CLI argv.
     pub fn build_run_args_with_env_file(
@@ -298,7 +320,8 @@ impl ContainerBackend for OciCliBackend {
     }
 
     fn start_lane(&self, cfg: &ContainerLaunchConfig) -> Result<String, String> {
-        if let Some(note) = Self::egress_degraded_reason(cfg) {
+        let enforced = crate::isolation::effective::effective_isolation_policy_with_floor()?;
+        if let Some(note) = Self::check_egress_degraded_for_floor(cfg, &enforced)? {
             log::warn!(target: "isolation", "{note}");
         }
         let (args, _env_file) = self.prepare_run_invocation(cfg)?;
@@ -527,5 +550,100 @@ mod tests {
         cfg.workspace_host_path = PathBuf::from("/tmp/host-repo/.git");
         let err = backend.build_run_args(&cfg).unwrap_err();
         assert!(err.contains("git-common-dir") || err.contains("git admin"));
+    }
+
+    #[test]
+    fn rejects_degraded_allowlist_container_launch_under_enterprise_enforced_floor() {
+        use crate::isolation::effective::{EnforcedIsolationPolicy, FloorTrustLevel};
+        use crate::isolation::policy::{EnterprisePostureFloor, IsolationPolicy, IsolationPosture};
+
+        let cfg = ContainerLaunchConfig {
+            lane_id: "ent-lane".into(),
+            boot_id: "boot-1".into(),
+            repo_hash: "abcdef".into(),
+            image: "ubuntu:24.04".into(),
+            workspace_host_path: PathBuf::from("/tmp/isolated-lane"),
+            git_common_dir: None,
+            limits: ResourceLimits::default(),
+            egress: EgressPolicy {
+                mode: EgressMode::Allowlist,
+                allowed_domains: vec!["api.anthropic.com".into()],
+                credential_bindings: Vec::new(),
+                ..Default::default()
+            },
+            egress_proxy_addr: Some("127.0.0.1:4555".into()),
+            env: HashMap::new(),
+            command: vec![],
+            extra_ro_mounts: vec![],
+            use_linux_named_caches: false,
+        };
+
+        let local = EnforcedIsolationPolicy {
+            saved_policy: IsolationPolicy::default(),
+            policy: IsolationPolicy::default(),
+            violations: Vec::new(),
+            floor: None,
+            trust_level: FloorTrustLevel::None,
+            org_id: None,
+        };
+        assert!(OciCliBackend::check_egress_degraded_for_floor(&cfg, &local)
+            .unwrap()
+            .is_some());
+
+        let advisory = EnforcedIsolationPolicy {
+            floor: Some(EnterprisePostureFloor {
+                min_posture: IsolationPosture::Container,
+                mandatory_deny_read: vec!["~/.ssh".into()],
+                allowed_domains_cap: vec!["api.anthropic.com".into()],
+                allow_break_glass_devcontainer: false,
+            }),
+            trust_level: FloorTrustLevel::LocalAdvisory,
+            org_id: Some("acme".into()),
+            ..local.clone()
+        };
+        assert!(
+            OciCliBackend::check_egress_degraded_for_floor(&cfg, &advisory)
+                .unwrap()
+                .is_some()
+        );
+
+        let enterprise_domains = EnforcedIsolationPolicy {
+            floor: Some(EnterprisePostureFloor {
+                min_posture: IsolationPosture::Container,
+                mandatory_deny_read: Vec::new(),
+                allowed_domains_cap: vec!["api.anthropic.com".into()],
+                allow_break_glass_devcontainer: false,
+            }),
+            trust_level: FloorTrustLevel::EnterpriseEnforced,
+            org_id: Some("acme".into()),
+            ..local.clone()
+        };
+        let err =
+            OciCliBackend::check_egress_degraded_for_floor(&cfg, &enterprise_domains).unwrap_err();
+        assert!(err.contains("EnterpriseEnforced"), "{err}");
+
+        let enterprise_deny_read = EnforcedIsolationPolicy {
+            floor: Some(EnterprisePostureFloor {
+                min_posture: IsolationPosture::Container,
+                mandatory_deny_read: vec!["~/.ssh".into()],
+                allowed_domains_cap: Vec::new(),
+                allow_break_glass_devcontainer: false,
+            }),
+            trust_level: FloorTrustLevel::EnterpriseEnforced,
+            org_id: Some("acme".into()),
+            ..local.clone()
+        };
+        assert!(
+            OciCliBackend::check_egress_degraded_for_floor(&cfg, &enterprise_deny_read).is_err()
+        );
+
+        // Non-degraded egress (DenyAll) is allowed even under EnterpriseEnforced.
+        let mut deny_all_cfg = cfg;
+        deny_all_cfg.egress.mode = EgressMode::DenyAll;
+        assert_eq!(
+            OciCliBackend::check_egress_degraded_for_floor(&deny_all_cfg, &enterprise_domains)
+                .unwrap(),
+            None
+        );
     }
 }

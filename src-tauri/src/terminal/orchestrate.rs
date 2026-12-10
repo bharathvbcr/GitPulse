@@ -3295,12 +3295,31 @@ fn settings_flags(launcher: &str, relative: &str, repo_root: &Path) -> Result<Ve
     Ok(vec!["--settings".to_string(), value])
 }
 
+#[cfg(test)]
 fn build_agent_child_args(
     launcher: &str,
     prompt: Option<&str>,
     options: &AgentLaunchOptions,
     resolved_resume_id: Option<&str>,
     repo_root: &Path,
+) -> Result<Option<Vec<String>>, String> {
+    build_agent_child_args_with_trust_level(
+        launcher,
+        prompt,
+        options,
+        resolved_resume_id,
+        repo_root,
+        crate::isolation::effective::FloorTrustLevel::None,
+    )
+}
+
+fn build_agent_child_args_with_trust_level(
+    launcher: &str,
+    prompt: Option<&str>,
+    options: &AgentLaunchOptions,
+    resolved_resume_id: Option<&str>,
+    repo_root: &Path,
+    trust_level: crate::isolation::effective::FloorTrustLevel,
 ) -> Result<Option<Vec<String>>, String> {
     // The mode is validated against the shared table here, and `bypass` is not
     // in the list a spawn may pick from, so it stays unreachable: it would also
@@ -3355,13 +3374,15 @@ fn build_agent_child_args(
     };
     let sources = defaults.claude_setting_sources_arg();
     let hook = crate::workbench::claude_hook::for_launch(launcher);
+    let hook_binary = hook.require_for_trust_level(trust_level)?;
     let with_flags = crate::workbench::terminal_command::with_launch_flags(
         Some(launcher),
         &crate::workbench::terminal_command::LaunchOptions {
             notify: crate::tool_config::session_alerts().configure_agents,
             setting_sources: sources.as_deref(),
             model: model_choice.as_ref(),
-            hook: hook.binary(),
+            hook: hook_binary,
+            floor_trust_level: trust_level,
         },
         prompt_args,
     )?;
@@ -3991,7 +4012,8 @@ fn spawn_child_internal(
     // Posture checks run before anything that records or creates state for the
     // child (the pool hash, a lane worktree and its branch), so a refused spawn
     // leaves the host as it found it.
-    let effective_policy = crate::isolation::effective::effective_isolation_policy()?;
+    let enforced_policy = crate::isolation::effective::effective_isolation_policy_with_floor()?;
+    let effective_policy = &enforced_policy.policy;
     let parent_posture = caller.isolation_posture(effective_policy.posture);
     enforce_child_spawn_posture(parent_posture, effective_policy.posture)?;
     let want_isolate = params.isolate_worktree.unwrap_or(false) || params.worktree_branch.is_some();
@@ -4142,12 +4164,13 @@ fn spawn_child_internal(
         } else {
             None
         };
-        let agent_args = build_agent_child_args(
+        let agent_args = build_agent_child_args_with_trust_level(
             &launcher,
             params.prompt.as_deref(),
             &agent_opts,
             resolved_resume_id.as_deref(),
             &target_wt_root,
+            enforced_policy.trust_level,
         )?;
         (Some(launcher.clone()), agent_args, None, true, None)
     };
@@ -4157,11 +4180,11 @@ fn spawn_child_internal(
     });
     let (args, child_isolation) =
         if effective_policy.posture != crate::isolation::policy::IsolationPosture::Native {
-            crate::workbench::terminal_command::apply_isolation_posture(
+            crate::workbench::terminal_command::apply_isolation_posture_enforced(
                 program.as_deref(),
                 resolved_agent_mode.as_deref(),
                 &resolved_cwd,
-                &effective_policy,
+                &enforced_policy,
                 args,
             )?
         } else {

@@ -127,10 +127,36 @@ pub(crate) enum HookInjection {
 
 impl HookInjection {
     /// The binary to inject, if this launch injects.
+    #[cfg(test)]
     pub(crate) fn binary(&self) -> Option<&Path> {
         match self {
             Self::Inject(path) => Some(path),
             _ => None,
+        }
+    }
+
+    /// Validates this hook decision against the active floor trust level.
+    ///
+    /// Under [`crate::isolation::effective::FloorTrustLevel::EnterpriseEnforced`],
+    /// a missing `waylode-hook` binary rejects the launch rather than allowing
+    /// Claude Code to start ungated. Local (`None` / `LocalAdvisory`) launches
+    /// keep their existing fail-open behavior.
+    pub(crate) fn require_for_trust_level(
+        &self,
+        trust_level: crate::isolation::effective::FloorTrustLevel,
+    ) -> Result<Option<&Path>, String> {
+        match self {
+            Self::Inject(path) => Ok(Some(path)),
+            Self::NotApplicable => Ok(None),
+            Self::BinaryMissing(reason) => {
+                if trust_level == crate::isolation::effective::FloorTrustLevel::EnterpriseEnforced {
+                    Err(format!(
+                        "Cannot launch Claude Code under EnterpriseEnforced posture floor without the Waylode hook binary: {reason}"
+                    ))
+                } else {
+                    Ok(None)
+                }
+            }
         }
     }
 }
@@ -515,6 +541,44 @@ mod tests {
             HookInjection::BinaryMissing("waylode-hook is not at /x".into())
         );
         assert!(decision.binary().is_none());
+    }
+
+    #[test]
+    fn missing_binary_is_rejected_under_enterprise_enforced_only() {
+        use crate::isolation::effective::FloorTrustLevel;
+
+        let missing = HookInjection::BinaryMissing("waylode-hook is not at /x".into());
+        assert_eq!(
+            missing
+                .require_for_trust_level(FloorTrustLevel::None)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            missing
+                .require_for_trust_level(FloorTrustLevel::LocalAdvisory)
+                .unwrap(),
+            None
+        );
+        let err = missing
+            .require_for_trust_level(FloorTrustLevel::EnterpriseEnforced)
+            .unwrap_err();
+        assert!(err.contains("EnterpriseEnforced"), "{err}");
+        assert!(err.contains("waylode-hook is not at /x"), "{err}");
+
+        let present = HookInjection::Inject(PathBuf::from("/usr/local/bin/waylode-hook"));
+        assert_eq!(
+            present
+                .require_for_trust_level(FloorTrustLevel::EnterpriseEnforced)
+                .unwrap(),
+            Some(Path::new("/usr/local/bin/waylode-hook"))
+        );
+        assert_eq!(
+            HookInjection::NotApplicable
+                .require_for_trust_level(FloorTrustLevel::EnterpriseEnforced)
+                .unwrap(),
+            None
+        );
     }
 
     /// Lockstep with the hook: the checking subcommands injected here are

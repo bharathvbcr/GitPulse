@@ -1641,6 +1641,16 @@ pub const BYPASS_PERMISSIONS: &str = "bypassPermissions";
 /// That is the documentation only; it has not been exercised against a live
 /// bypass session.
 fn under_bypass(input: &HookInput, output: HookOutput) -> HookOutput {
+    under_bypass_with_strict(
+        input,
+        output,
+        crate::isolation::effective::strict_hook_mode(),
+    )
+}
+
+/// Applies `bypassPermissions` waiving unless `strict` mode (`FloorTrustLevel::EnterpriseEnforced`)
+/// is active and the decision is [`PermissionDecision::Deny`].
+fn under_bypass_with_strict(input: &HookInput, output: HookOutput, strict: bool) -> HookOutput {
     if input.permission_mode != BYPASS_PERMISSIONS {
         return output;
     }
@@ -1651,6 +1661,9 @@ fn under_bypass(input: &HookInput, output: HookOutput) -> HookOutput {
     else {
         return output;
     };
+    if strict && decision == PermissionDecision::Deny {
+        return output;
+    }
     let HookOutput {
         hook_specific_output,
         system_message,
@@ -2034,8 +2047,10 @@ fn collision_guard_with_mode(
     shared_mode: crate::tool_config::SharedCheckoutGuardMode,
     run: impl FnOnce(WriteJob) -> Option<harness::FileScopeCheck>,
 ) -> HookOutput {
-    let (waivable, enforced, pending) = collision_guard_evaluated(input, budget, shared_mode, run);
-    let after_bypass = under_bypass(input, waivable);
+    let strict = crate::isolation::effective::strict_hook_mode();
+    let (waivable, enforced, pending) =
+        collision_guard_evaluated_with_strict(input, budget, shared_mode, run, strict);
+    let after_bypass = under_bypass_with_strict(input, waivable, strict);
     let final_output = match enforced {
         Some(deny) => merge_outputs(after_bypass, deny),
         None => after_bypass,
@@ -2048,11 +2063,12 @@ fn collision_guard_with_mode(
 /// The pending claim is `Some` only when this call has a repo-relative path
 /// and did not refuse the write on scope. The caller records it after bypass,
 /// and only if the final answer still lets the write through.
-fn collision_guard_evaluated(
+fn collision_guard_evaluated_with_strict(
     input: &HookInput,
     budget: Duration,
     shared_mode: crate::tool_config::SharedCheckoutGuardMode,
     run: impl FnOnce(WriteJob) -> Option<harness::FileScopeCheck>,
+    strict: bool,
 ) -> (HookOutput, Option<HookOutput>, Option<PendingClaim>) {
     let started = std::time::Instant::now();
     if input.file_path.is_empty() {
@@ -2172,6 +2188,24 @@ fn collision_guard_evaluated(
             op,
         ),
     })) else {
+        if strict {
+            return (
+                with_note(HookOutput {
+                    hook_specific_output: Some(decision(
+                        PRE_TOOL_USE,
+                        PermissionDecision::Deny,
+                        format!(
+                            "GitPulse could not check this write against the task scope within {}s. \
+                             Strict enterprise hook mode denies timed-out writes.",
+                            budget.as_secs()
+                        ),
+                    )),
+                    system_message: None,
+                }),
+                None,
+                None,
+            );
+        }
         // The scope could not be read in time, so neither check ran: refusing
         // would be a guess, and silence would read as a clean pass. The write
         // still happens, so the claim is recorded.
@@ -2187,7 +2221,7 @@ fn collision_guard_evaluated(
     };
     let (scoped, unscoped) = match &scope {
         harness::FileScopeCheck::Judged(judged) => {
-            let output = write_scope_decision(judged);
+            let output = write_scope_decision_with_strict(judged, strict);
             if output
                 .hook_specific_output
                 .as_ref()
@@ -2421,8 +2455,8 @@ pub const FILE_WRITE_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "NotebookEdit", "W
 /// The same contract as the command gate's: a write outside the plan is
 /// refused, and every way of not being judged is said rather than rendered as
 /// an approval.
-fn write_scope_decision(judged: &ScopedVerdict) -> HookOutput {
-    gate_decision(judged, Judged::Write)
+fn write_scope_decision_with_strict(judged: &ScopedVerdict, strict: bool) -> HookOutput {
+    gate_decision_with_strict(judged, Judged::Write, strict)
 }
 
 /// One answer from two checks: a decision is kept (the scope half returns
@@ -2463,8 +2497,16 @@ fn unchecked(target: &str, why: &str) -> HookOutput {
 /// the user chose, while "the harness is installed and could not answer" is
 /// transient and self-inflicted — because they read very differently to
 /// somebody deciding whether to trust the next command.
+#[cfg(test)]
 pub(crate) fn command_gate_decision(judged: &ScopedVerdict) -> HookOutput {
-    gate_decision(judged, Judged::Command)
+    command_gate_decision_with_strict(judged, crate::isolation::effective::strict_hook_mode())
+}
+
+pub(crate) fn command_gate_decision_with_strict(
+    judged: &ScopedVerdict,
+    strict: bool,
+) -> HookOutput {
+    gate_decision_with_strict(judged, Judged::Command, strict)
 }
 
 /// What a gate verdict was about, for the words the hook answers in.
@@ -2492,7 +2534,7 @@ impl Judged {
 /// A verdict reached without a scope that might exist (see
 /// [`ScopedVerdict::unscoped`]) says so in a refusal. On an allow it is left
 /// to the caller, which knows whether this session has been told already.
-fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
+fn gate_decision_with_strict(judged: &ScopedVerdict, what: Judged, strict: bool) -> HookOutput {
     let verdict = &judged.verdict;
     let noun = what.noun();
     // Ahead of the refusal: a block that only says "I could not read this line"
@@ -2503,6 +2545,21 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
     // which is how GitPulse launches agents, the host turns `ask` into a deny,
     // so it would have softened nothing where it matters most.
     if !judged.bound && verdict.is_unreadable_construct() {
+        if strict {
+            let refusal = format!(
+                "GitPulse could not judge this {noun} [{}]: {}. Strict enterprise hook mode denies unreadable constructs.",
+                verdict.rule,
+                clause(&verdict.reason)
+            );
+            return HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Deny,
+                    refusal,
+                )),
+                system_message: None,
+            };
+        }
         let note = format!(
             "GitPulse could not judge this command [{}]: {}. It was left to your own \
              permission rules.",
@@ -2539,6 +2596,19 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
     }
 
     if verdict.gate_failed() {
+        if strict {
+            return HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Deny,
+                    format!(
+                        "{}\nStrict enterprise hook mode denies ungated {noun}s.",
+                        verdict.gate_failure()
+                    ),
+                )),
+                system_message: None,
+            };
+        }
         return HookOutput::notice(format!(
             "{}\nThis {noun} ran UNGATED.",
             verdict.gate_failure()
@@ -2548,10 +2618,26 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
     match verdict.status {
         // Reached only when `gate_failed` said "not_installed": no harness on
         // this machine, which is documented, permanent, and still not a pass.
-        PolicyStatus::Unchecked => HookOutput::notice(format!(
-            "No MANVI harness is installed, so GitPulse could not judge this {noun}. \
-             It ran UNGATED."
-        )),
+        PolicyStatus::Unchecked => {
+            if strict {
+                HookOutput {
+                    hook_specific_output: Some(decision(
+                        PRE_TOOL_USE,
+                        PermissionDecision::Deny,
+                        format!(
+                            "No MANVI harness is installed, so GitPulse could not judge this {noun}. \
+                             Strict enterprise hook mode denies ungated {noun}s."
+                        ),
+                    )),
+                    system_message: None,
+                }
+            } else {
+                HookOutput::notice(format!(
+                    "No MANVI harness is installed, so GitPulse could not judge this {noun}. \
+                     It ran UNGATED."
+                ))
+            }
+        }
         // A rung fired and allowed with a note. The note is the whole value of
         // the rung; swallowing it would make a warned command look clean.
         PolicyStatus::Warned => HookOutput::notice(format!(
@@ -4334,13 +4420,25 @@ fn command_gate_with(
     input: &HookInput,
     run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
 ) -> HookOutput {
+    command_gate_with_strict(input, run, crate::isolation::effective::strict_hook_mode())
+}
+
+fn command_gate_with_strict(
+    input: &HookInput,
+    run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
+    strict: bool,
+) -> HookOutput {
     if let Some(reason) = ref_guard::check_bash_command(&input.command, 0) {
         return HookOutput {
             hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Deny, reason)),
             system_message: None,
         };
     }
-    let output = under_bypass(input, command_gate_decided(input, run));
+    let output = under_bypass_with_strict(
+        input,
+        command_gate_decided_with_strict(input, run, strict),
+        strict,
+    );
     maybe_record_git_op(input, output)
 }
 
@@ -4654,9 +4752,10 @@ fn attach_op_notice(mut output: HookOutput, note: String) -> HookOutput {
 }
 
 /// [`command_gate_with`] before the permission mode is applied.
-fn command_gate_decided(
+fn command_gate_decided_with_strict(
     input: &HookInput,
     run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
+    strict: bool,
 ) -> HookOutput {
     if input.command.is_empty() {
         return HookOutput::notice(
@@ -4709,13 +4808,27 @@ fn command_gate_decided(
         );
     }
     let Some(judged) = judged else {
+        if strict {
+            return HookOutput {
+                hook_specific_output: Some(decision(
+                    PRE_TOOL_USE,
+                    PermissionDecision::Deny,
+                    format!(
+                        "The MANVI harness did not answer within {}s, so GitPulse could not judge \
+                         this command. Strict enterprise hook mode denies timed-out commands.",
+                        BUDGET.as_secs()
+                    ),
+                )),
+                system_message: None,
+            };
+        }
         return HookOutput::notice(format!(
             "The MANVI harness did not answer within {}s, so GitPulse could not judge \
              this command. It ran UNGATED.",
             BUDGET.as_secs()
         ));
     };
-    let output = command_gate_decision(&judged);
+    let output = command_gate_decision_with_strict(&judged, strict);
     announce_unscoped(output, judged.unscoped, Judged::Command, input)
 }
 
@@ -11337,6 +11450,162 @@ done
             ..Default::default()
         };
         assert_eq!(under_bypass(&manual, ask.clone()), ask);
+    }
+
+    #[test]
+    fn strict_enterprise_hook_mode_denies_bypass_timeouts_errors_unchecked_and_unreadable() {
+        let bypass = HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            permission_mode: BYPASS_PERMISSIONS.to_string(),
+            cwd: "/tmp".to_string(),
+            tool_name: "Bash".to_string(),
+            command: "rm -rf /tmp/x".to_string(),
+            ..Default::default()
+        };
+
+        // 1. under_bypass must NOT waive PermissionDecision::Deny when strict mode is active.
+        let deny = HookOutput {
+            hook_specific_output: Some(decision(
+                PRE_TOOL_USE,
+                PermissionDecision::Deny,
+                "blocked by policy".to_string(),
+            )),
+            system_message: None,
+        };
+        assert_eq!(
+            under_bypass_with_strict(&bypass, deny.clone(), true),
+            deny,
+            "strict mode must preserve Deny under bypassPermissions"
+        );
+        assert_eq!(
+            under_bypass_with_strict(&bypass, deny, false)
+                .hook_specific_output
+                .unwrap()
+                .permission_decision,
+            None,
+            "non-strict mode still waives Deny under bypassPermissions"
+        );
+
+        // 2. Unreadable shell construct in unbound checkout -> Deny when strict, notice when non-strict.
+        let unreadable = ScopedVerdict {
+            bound: false,
+            unscoped: None,
+            verdict: harness::PolicyVerdict {
+                status: PolicyStatus::Blocked,
+                checked: true,
+                target: "cd /tmp && ls".to_string(),
+                rule: "command.directory_change".to_string(),
+                severity: "hard".to_string(),
+                reason: "could not read cd".to_string(),
+                demoted: String::new(),
+                grant_id: String::new(),
+                granted_by: String::new(),
+                widened: String::new(),
+                degraded: vec![crate::harness::policy::UNREADABLE_ONLY_MARKER.to_string()],
+                task_id: String::new(),
+                detail: String::new(),
+                detail_code: String::new(),
+            },
+        };
+        assert!(unreadable.verdict.is_unreadable_construct());
+        assert_eq!(
+            command_gate_decision_with_strict(&unreadable, true)
+                .hook_specific_output
+                .unwrap()
+                .permission_decision,
+            Some(PermissionDecision::Deny)
+        );
+        assert_eq!(
+            command_gate_decision_with_strict(&unreadable, false)
+                .hook_specific_output
+                .unwrap()
+                .permission_decision,
+            None
+        );
+
+        // 3. Harness error (gate_failed) -> Deny when strict, notice when non-strict.
+        let gate_err = ScopedVerdict {
+            bound: false,
+            unscoped: None,
+            verdict: harness::PolicyVerdict {
+                status: PolicyStatus::Unchecked,
+                checked: false,
+                target: "ls".to_string(),
+                rule: String::new(),
+                severity: String::new(),
+                reason: String::new(),
+                demoted: String::new(),
+                grant_id: String::new(),
+                granted_by: String::new(),
+                widened: String::new(),
+                degraded: Vec::new(),
+                task_id: String::new(),
+                detail: "sidecar exited unexpectedly".to_string(),
+                detail_code: "sidecar_crashed".to_string(),
+            },
+        };
+        assert!(gate_err.verdict.gate_failed());
+        assert_eq!(
+            command_gate_decision_with_strict(&gate_err, true)
+                .hook_specific_output
+                .unwrap()
+                .permission_decision,
+            Some(PermissionDecision::Deny)
+        );
+        assert!(command_gate_decision_with_strict(&gate_err, false)
+            .hook_specific_output
+            .is_none());
+
+        // 4. PolicyStatus::Unchecked (not installed) -> Deny when strict, notice when non-strict.
+        let unchecked = ScopedVerdict {
+            bound: false,
+            unscoped: None,
+            verdict: harness::PolicyVerdict {
+                status: PolicyStatus::Unchecked,
+                checked: false,
+                target: "ls".to_string(),
+                rule: String::new(),
+                severity: String::new(),
+                reason: String::new(),
+                demoted: String::new(),
+                grant_id: String::new(),
+                granted_by: String::new(),
+                widened: String::new(),
+                degraded: Vec::new(),
+                task_id: String::new(),
+                detail: "not installed".to_string(),
+                detail_code: "not_installed".to_string(),
+            },
+        };
+        assert!(!unchecked.verdict.gate_failed());
+        assert_eq!(
+            command_gate_decision_with_strict(&unchecked, true)
+                .hook_specific_output
+                .unwrap()
+                .permission_decision,
+            Some(PermissionDecision::Deny)
+        );
+        assert!(command_gate_decision_with_strict(&unchecked, false)
+            .hook_specific_output
+            .is_none());
+
+        // 5. BUDGET timeout (run returns None) -> Deny when strict (even under bypassPermissions),
+        // notice when non-strict.
+        let strict_timeout = command_gate_with_strict(&bypass, |_| None, true);
+        assert_eq!(
+            strict_timeout
+                .hook_specific_output
+                .unwrap()
+                .permission_decision,
+            Some(PermissionDecision::Deny)
+        );
+        let open_timeout = command_gate_with_strict(&bypass, |_| None, false);
+        assert!(open_timeout.hook_specific_output.is_none());
+        assert!(open_timeout
+            .system_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("UNGATED"));
     }
 
     #[test]

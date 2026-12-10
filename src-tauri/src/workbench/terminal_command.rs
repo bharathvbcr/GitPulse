@@ -606,6 +606,8 @@ pub struct LaunchOptions<'a> {
     /// The `gitpulse-hook` binary to run as this launch's PreToolUse hook,
     /// when the launch is to carry it (see [`claude_hook`]). Claude Code only.
     pub hook: Option<&'a Path>,
+    /// Active enterprise floor trust level for fail-closed settings folding.
+    pub floor_trust_level: crate::isolation::effective::FloorTrustLevel,
 }
 
 /// Every flag an agent launch adds for the user's settings rather than for
@@ -691,14 +693,39 @@ fn merge_settings_value_into_args(
                     .to_owned(),
             );
         };
-        let mut obj = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
-            .map_err(|_| {
-                "cannot apply Contained Claude Code sandbox: caller --settings must be a JSON object rather than a file path or invalid JSON"
-                    .to_owned()
+        if let Ok(mut obj) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
+        {
+            obj.insert(key.to_owned(), value);
+            args[at + 1] = serde_json::Value::Object(obj).to_string();
+            return Ok(());
+        }
+        if is_waylode_merged_settings_file(raw) {
+            let content = std::fs::read_to_string(Path::new(raw)).map_err(|e| {
+                format!(
+                    "cannot apply Contained Claude Code sandbox: failed to read merged --settings file '{raw}': {e}"
+                )
             })?;
-        obj.insert(key.to_owned(), value);
-        args[at + 1] = serde_json::Value::Object(obj).to_string();
-        return Ok(());
+            let mut obj =
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&content)
+                    .map_err(|e| {
+                        format!(
+                            "cannot apply Contained Claude Code sandbox: merged --settings file '{raw}' is not a JSON object: {e}"
+                        )
+                    })?;
+            obj.insert(key.to_owned(), value);
+            std::fs::write(Path::new(raw), serde_json::Value::Object(obj).to_string()).map_err(
+                |e| {
+                    format!(
+                        "cannot apply Contained Claude Code sandbox: failed to update merged --settings file '{raw}': {e}"
+                    )
+                },
+            )?;
+            return Ok(());
+        }
+        return Err(
+            "cannot apply Contained Claude Code sandbox: caller --settings must be a JSON object rather than a file path or invalid JSON"
+                .to_owned(),
+        );
     }
 
     let mut obj = serde_json::Map::new();
@@ -838,43 +865,186 @@ pub(crate) fn apply_isolation_posture(
     }
 }
 
+/// Rejects a degraded [`crate::isolation::policy::IsolationSpawnSpec`] when an
+/// `EnterpriseEnforced` posture floor mandates `allowed_domains_cap` or `mandatory_deny_read`.
+pub(crate) fn reject_degraded_for_enterprise_floor(
+    enforced: &crate::isolation::effective::EnforcedIsolationPolicy,
+    spec: &crate::isolation::policy::IsolationSpawnSpec,
+) -> Result<(), String> {
+    if !enforced.requires_non_degraded_launch() {
+        return Ok(());
+    }
+    if let Some(reason) = spec.effective().degraded_reason {
+        return Err(format!(
+            "Refusing degraded launch under EnterpriseEnforced posture floor: {reason}"
+        ));
+    }
+    Ok(())
+}
+
+/// Applies Waylode's configured isolation posture and rejects degraded launches
+/// when `enforced` is `EnterpriseEnforced` with `allowed_domains_cap` or `mandatory_deny_read`.
+pub(crate) fn apply_isolation_posture_enforced(
+    provider: Option<&str>,
+    permission_mode: Option<&str>,
+    repo_root: &Path,
+    enforced: &crate::isolation::effective::EnforcedIsolationPolicy,
+    args: Option<Vec<String>>,
+) -> Result<
+    (
+        Option<Vec<String>>,
+        Option<crate::isolation::policy::IsolationSpawnSpec>,
+    ),
+    String,
+> {
+    let (out_args, spec) =
+        apply_isolation_posture(provider, permission_mode, repo_root, &enforced.policy, args)?;
+    if let Some(ref spawn_spec) = spec {
+        reject_degraded_for_enterprise_floor(enforced, spawn_spec)?;
+    }
+    Ok((out_args, spec))
+}
+
+static MERGED_SETTINGS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const MERGED_SETTINGS_PREFIX: &str = "waylode-merged-settings-";
+
+fn write_merged_settings_temp_file(
+    merged: &serde_json::Map<String, serde_json::Value>,
+) -> Result<std::path::PathBuf, String> {
+    use std::io::Write as _;
+    let seq = MERGED_SETTINGS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "{MERGED_SETTINGS_PREFIX}{}-{seq}.json",
+        std::process::id()
+    ));
+    let body = serde_json::Value::Object(merged.clone()).to_string();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path).map_err(|e| {
+        format!(
+            "failed to create temporary merged --settings file '{}': {e}",
+            path.display()
+        )
+    })?;
+    if let Err(e) = file.write_all(body.as_bytes()).and_then(|()| file.flush()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!(
+            "failed to write temporary merged --settings file '{}': {e}",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+fn is_waylode_merged_settings_file(raw: &str) -> bool {
+    let path = Path::new(raw);
+    let temp_dir = std::env::temp_dir();
+    path.parent().is_some_and(|p| p == temp_dir)
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with(MERGED_SETTINGS_PREFIX) && name.ends_with(".json"))
+}
+
 /// Folds the launch's `--settings` object into one the caller already passed.
 ///
 /// `--settings` takes one value, so two occurrences would drop the first —
 /// the notification channel and the command gate along with it. The caller's
-/// keys win; their hooks stay and ours are added after them. A caller value
-/// that is a file path cannot be merged into, so the caller's is kept as it
-/// is and the launch's own settings are dropped, which is logged.
-fn fold_caller_settings(flags: Vec<String>, args: &mut [String], at: usize) -> Vec<String> {
+/// keys win; their hooks stay and ours are added after them. When the caller
+/// passes a file path, Waylode reads the JSON file, merges our hooks into a
+/// temporary settings file, and replaces the argument with the merged file
+/// path. Unreadable or invalid paths fail closed under
+/// [`crate::isolation::effective::FloorTrustLevel::EnterpriseEnforced`] and
+/// log a warning otherwise.
+fn fold_caller_settings(
+    flags: Vec<String>,
+    args: &mut [String],
+    at: usize,
+    trust_level: crate::isolation::effective::FloorTrustLevel,
+) -> Result<Vec<String>, String> {
     let Some(ours_at) = flags.iter().position(|flag| flag == "--settings") else {
-        return flags;
+        return Ok(flags);
     };
     let ours: Option<serde_json::Map<String, serde_json::Value>> = flags
         .get(ours_at + 1)
         .and_then(|raw| serde_json::from_str(raw).ok());
-    let theirs: Option<serde_json::Map<String, serde_json::Value>> = args
-        .get(at + 1)
-        .and_then(|raw| serde_json::from_str(raw).ok());
-    match (ours, theirs) {
-        (Some(ours), Some(mut theirs)) => {
-            for (key, value) in ours {
-                if key == "hooks" {
-                    let merged = claude_hook::merge_hooks(theirs.get("hooks"), value);
-                    theirs.insert(key, merged);
-                } else {
-                    theirs.entry(key).or_insert(value);
-                }
+    let strict = trust_level == crate::isolation::effective::FloorTrustLevel::EnterpriseEnforced;
+
+    let Some(ours) = ours else {
+        let mut rest = flags;
+        rest.drain(ours_at..(ours_at + 2).min(rest.len()));
+        return Ok(rest);
+    };
+
+    let merge_into = |mut theirs: serde_json::Map<String, serde_json::Value>,
+                      ours: serde_json::Map<String, serde_json::Value>| {
+        for (key, value) in ours {
+            if key == "hooks" {
+                let merged = claude_hook::merge_hooks(theirs.get("hooks"), value);
+                theirs.insert(key, merged);
+            } else {
+                theirs.entry(key).or_insert(value);
             }
-            args[at + 1] = serde_json::Value::Object(theirs).to_string();
         }
-        _ => log::warn!(
+        theirs
+    };
+
+    let Some(raw) = args.get(at + 1) else {
+        if strict {
+            return Err(
+                "Refusing Claude Code launch under EnterpriseEnforced posture floor: caller passed --settings without a value"
+                    .to_owned(),
+            );
+        }
+        log::warn!(
             target: "workbench",
-            "a launch's own --settings was dropped: the caller passed a --settings that is not a JSON object"
-        ),
+            "a launch's own --settings was dropped: the caller passed --settings without a value"
+        );
+        let mut rest = flags;
+        rest.drain(ours_at..(ours_at + 2).min(rest.len()));
+        return Ok(rest);
+    };
+
+    if let Ok(theirs) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw) {
+        let merged = merge_into(theirs, ours);
+        args[at + 1] = serde_json::Value::Object(merged).to_string();
+    } else {
+        let file_result = std::fs::read_to_string(Path::new(raw))
+            .map_err(|e| format!("failed to read caller --settings file '{raw}': {e}"))
+            .and_then(|contents| {
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&contents)
+                    .map_err(|e| {
+                        format!("caller --settings file '{raw}' is not a valid JSON object: {e}")
+                    })
+            });
+        match file_result {
+            Ok(theirs) => {
+                let merged = merge_into(theirs, ours);
+                let temp_path = write_merged_settings_temp_file(&merged)?;
+                args[at + 1] = temp_path.to_string_lossy().into_owned();
+            }
+            Err(reason) => {
+                if strict {
+                    return Err(format!(
+                        "Refusing Claude Code launch under EnterpriseEnforced posture floor: {reason}"
+                    ));
+                }
+                log::warn!(
+                    target: "workbench",
+                    "a launch's own --settings was dropped: {reason}"
+                );
+            }
+        }
     }
+
     let mut rest = flags;
     rest.drain(ours_at..(ours_at + 2).min(rest.len()));
-    rest
+    Ok(rest)
 }
 
 /// A plain agent tab's arguments with the [`launch_flags`] in front.
@@ -894,7 +1064,7 @@ pub(crate) fn with_launch_flags(
     };
     let mut caller = args.clone().unwrap_or_default();
     let flags = match caller_settings_at(&caller) {
-        Some(at) => fold_caller_settings(flags, &mut caller, at),
+        Some(at) => fold_caller_settings(flags, &mut caller, at, options.floor_trust_level)?,
         None => flags,
     };
     if flags.is_empty() {
@@ -2184,6 +2354,7 @@ mod tests {
             setting_sources,
             model: None,
             hook: None,
+            ..LaunchOptions::default()
         }
     }
 
@@ -3492,6 +3663,7 @@ mod model_tests {
                     setting_sources: Some("user"),
                     model: Some(&choice),
                     hook: None,
+                    ..LaunchOptions::default()
                 },
                 Some(vec!["--".into(), "Fix the failing test".into()]),
             )
@@ -3534,6 +3706,7 @@ mod model_tests {
                     setting_sources: None,
                     model: Some(&choice),
                     hook: None,
+                    ..LaunchOptions::default()
                 },
             },
         )
@@ -3801,6 +3974,7 @@ mod model_tests {
                     setting_sources: None,
                     model: Some(&choice),
                     hook: None,
+                    ..LaunchOptions::default()
                 },
             )
             .unwrap_or_else(|error| panic!("{launcher}: {}", error.message));
@@ -4061,6 +4235,56 @@ mod hook_launch_tests {
             .unwrap()
             .unwrap();
         assert_eq!(argv, caller);
+    }
+
+    #[test]
+    fn a_readable_settings_file_path_merges_waylode_hooks_into_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let caller_file = dir.path().join("caller-settings.json");
+        std::fs::write(
+            &caller_file,
+            r#"{"model":"opus","preferredNotifChannel":"iterm2","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"mine"}]}]}}"#,
+        )
+        .unwrap();
+
+        let caller = vec![
+            "--settings".to_owned(),
+            caller_file.to_string_lossy().into_owned(),
+            "--".to_owned(),
+            "hello".to_owned(),
+        ];
+        let argv = with_launch_flags(Some("claude"), &with_hook(true), Some(caller))
+            .unwrap()
+            .unwrap();
+        assert_eq!(argv.iter().filter(|a| *a == "--settings").count(), 1);
+        let merged_path = Path::new(&argv[1]);
+        assert_ne!(merged_path, caller_file.as_path());
+        assert!(merged_path.exists(), "merged temp settings file must exist");
+
+        let merged: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(merged_path).unwrap()).unwrap();
+        assert_eq!(merged["model"], "opus");
+        assert_eq!(merged["preferredNotifChannel"], "iterm2");
+        let groups = merged["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(groups.len(), 3, "caller hook + 2 Waylode PreToolUse hooks");
+        assert_eq!(groups[0]["hooks"][0]["command"], "mine");
+        assert_eq!(argv[argv.len() - 2..], ["--", "hello"]);
+
+        let _ = std::fs::remove_file(merged_path);
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_path_is_rejected_under_enterprise_enforced() {
+        use crate::isolation::effective::FloorTrustLevel;
+
+        let caller = vec![
+            "--settings".to_owned(),
+            "/tmp/definitely-missing-waylode-settings-12345.json".to_owned(),
+        ];
+        let mut opts = with_hook(true);
+        opts.floor_trust_level = FloorTrustLevel::EnterpriseEnforced;
+        let err = with_launch_flags(Some("claude"), &opts, Some(caller)).unwrap_err();
+        assert!(err.contains("EnterpriseEnforced"), "{err}");
     }
 
     #[test]
@@ -4490,6 +4714,101 @@ mod hook_launch_tests {
             )
             .unwrap();
             assert!(grok_spec.unwrap().owner.is_waylode_os_sandbox());
+        }
+    }
+
+    #[test]
+    fn apply_isolation_posture_enforced_rejects_degraded_launches_under_enterprise_floor() {
+        use crate::isolation::effective::{EnforcedIsolationPolicy, FloorTrustLevel};
+        use crate::isolation::policy::{
+            EgressMode, EgressPolicy, EnterprisePostureFloor, IsolationPolicy, IsolationPosture,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let contained_allowlist = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            egress: EgressPolicy {
+                mode: EgressMode::Allowlist,
+                allowed_domains: vec!["api.anthropic.com".into()],
+                credential_bindings: Vec::new(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let enterprise_floor = EnterprisePostureFloor {
+            min_posture: IsolationPosture::Contained,
+            mandatory_deny_read: vec!["~/.ssh".into()],
+            allowed_domains_cap: vec!["api.anthropic.com".into()],
+            allow_break_glass_devcontainer: false,
+        };
+        let enterprise_enforced = EnforcedIsolationPolicy {
+            saved_policy: contained_allowlist.clone(),
+            policy: contained_allowlist.clone(),
+            violations: Vec::new(),
+            floor: Some(enterprise_floor.clone()),
+            trust_level: FloorTrustLevel::EnterpriseEnforced,
+            org_id: Some("acme".into()),
+        };
+
+        // Codex Contained reports a degraded_reason -> rejected under EnterpriseEnforced.
+        let codex_err = super::apply_isolation_posture_enforced(
+            Some("codex"),
+            None,
+            dir.path(),
+            &enterprise_enforced,
+            None,
+        )
+        .unwrap_err();
+        assert!(codex_err.contains("EnterpriseEnforced"), "{codex_err}");
+
+        // Under FloorTrustLevel::None or LocalAdvisory, the same degraded launch is allowed.
+        let local_advisory = EnforcedIsolationPolicy {
+            trust_level: FloorTrustLevel::LocalAdvisory,
+            ..enterprise_enforced.clone()
+        };
+        assert!(super::apply_isolation_posture_enforced(
+            Some("codex"),
+            None,
+            dir.path(),
+            &local_advisory,
+            None,
+        )
+        .is_ok());
+
+        // Container posture with Allowlist reports EGRESS_OPEN_CONTAINER -> rejected under EnterpriseEnforced.
+        let container_enforced = EnforcedIsolationPolicy {
+            policy: IsolationPolicy {
+                posture: IsolationPosture::Container,
+                egress: contained_allowlist.egress.clone(),
+                ..Default::default()
+            },
+            ..enterprise_enforced.clone()
+        };
+        let container_err = super::apply_isolation_posture_enforced(
+            Some("claude"),
+            Some("edit"),
+            dir.path(),
+            &container_enforced,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            container_err.contains("EnterpriseEnforced"),
+            "{container_err}"
+        );
+
+        // Non-degraded Contained Claude launch succeeds even under EnterpriseEnforced.
+        #[cfg(not(windows))]
+        {
+            let (_args, spec) = super::apply_isolation_posture_enforced(
+                Some("claude"),
+                Some("edit"),
+                dir.path(),
+                &enterprise_enforced,
+                None,
+            )
+            .unwrap();
+            assert!(spec.unwrap().effective().degraded_reason.is_none());
         }
     }
 }
