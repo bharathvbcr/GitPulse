@@ -218,7 +218,7 @@ pub async fn cmd_terminal_transcript(
             state,
             &session_id,
             max_bytes.unwrap_or(crate::terminal::MAX_TRANSCRIPT_TAIL_BYTES),
-            redact.unwrap_or(false),
+            redact.unwrap_or(true),
             run_id.as_deref(),
         )
     })
@@ -563,7 +563,7 @@ pub async fn cmd_terminal_legacy_transcript(
             protocol,
             &session_id,
             max_bytes.unwrap_or(crate::terminal::MAX_TRANSCRIPT_TAIL_BYTES),
-            redact.unwrap_or(false),
+            redact.unwrap_or(true),
         )
     })
     .await
