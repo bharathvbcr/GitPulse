@@ -53,17 +53,19 @@ describe("SetupWizard with no repository open", () => {
 });
 
 describe("SetupWizard dialog accessibility", () => {
-  it("traps focus, closes on Escape, and restores focus through the shared action", () => {
-    expect(source).toContain('import { trapFocus } from "../../ui/focusTrap"');
-    expect(source).toMatch(/aria-modal="true"[\s\S]*?use:trapFocus/);
-    expect(source).toContain('event.key !== "Escape"');
-    expect(source).toContain("isImeComposition(event)");
-    expect(source).toContain("onkeydown={onDialogKeydown}");
+  it("traps focus, closes on Escape, and restores focus through Dialog.svelte", () => {
+    expect(source).toContain('import Dialog from "../Dialog.svelte"');
+    expect(source).toContain("<Dialog");
+    expect(source).toContain('layer="prompt"');
+    expect(source).not.toContain("use:trapFocus");
+    expect(source).not.toContain("gp-scrim");
   });
 
-  it("keeps the dialog role on the card, not the scrim", () => {
-    expect(source).toMatch(/<div\s+class="gp-scrim[^>]*role="presentation"/);
-    expect(source.match(/role="dialog"/g)).toHaveLength(1);
+  it("keeps the dialog role on the card, not the scrim (via Dialog.svelte)", () => {
+    const dialog = readFileSync(new URL("../Dialog.svelte", import.meta.url), "utf8");
+    expect(dialog).toContain('role="presentation"');
+    expect(dialog).toContain('role="dialog"');
+    expect(source).not.toContain('role="dialog"');
   });
 
   it("cannot Install before the selected tool's ladder has loaded", () => {

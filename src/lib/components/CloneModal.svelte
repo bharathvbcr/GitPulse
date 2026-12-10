@@ -1,18 +1,10 @@
 <script lang="ts">
   import Checkbox from "./Checkbox.svelte";
+  import Dialog from "./Dialog.svelte";
   import { invoke } from "../ipc/invoke";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { guardedDismiss } from "./modalGuard";
-  import { fade, scale } from "svelte/transition";
   import { repoStore } from "../stores/repoStore";
-  import {
-    backdropFade,
-    backdropFadeOut,
-    cardScale,
-    cardScaleOut,
-  } from "../ui/transitions";
-  import { trapFocus } from "../ui/focusTrap";
-  import { LAYERS } from "../ui/layers";
   import { reportPanelError } from "../diagnostics/report";
   import { Download, FolderOpen, Check } from "@lucide/svelte";
 
@@ -103,33 +95,21 @@
   }
 </script>
 
-{#if isOpen}
-  <div
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="clone-modal-title"
-    tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && requestClose()}
-    onkeydown={(e) => e.key === "Escape" && requestClose()}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
-    style="z-index: {LAYERS.MODAL}"
-  >
-    <div
-      use:trapFocus
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      class="w-full max-w-md gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
-    >
-      <div class="p-4 gp-section-edge flex items-center justify-between">
-        <h2 id="clone-modal-title" class="flex items-center gap-2 text-sm font-semibold text-textPrimary">
-          <Download size={16} class="text-accent" />
-          <span>Clone Git repository</span>
-        </h2>
-      </div>
+<Dialog
+  open={isOpen}
+  size="md"
+  titleId="clone-modal-title"
+  dismissable={!isCloning}
+  onclose={requestClose}
+>
+  {#snippet title()}
+    <span class="flex items-center gap-2 text-sm font-semibold text-textPrimary">
+      <Download size={16} class="text-accent" />
+      <span>Clone Git repository</span>
+    </span>
+  {/snippet}
 
-      <div class="p-4 space-y-3">
+  <div class="space-y-3">
         {#if errorMsg}
           <div class="p-2 bg-danger/10 border border-danger/35 rounded-xl text-danger text-xs">
             {errorMsg}
@@ -201,7 +181,7 @@
         {/if}
       </div>
 
-      <div class="p-4 gp-section-edge bg-surfaceHover/30 flex justify-end gap-2">
+      {#snippet footer()}
         <button onclick={requestClose} disabled={isCloning} class="gp-btn disabled:opacity-40 disabled:cursor-not-allowed">Cancel</button>
         <button
           onclick={handleClone}
@@ -211,7 +191,5 @@
           <Check size={14} />
           <span>{isCloning ? "Cloning…" : "Clone repository"}</span>
         </button>
-      </div>
-    </div>
-  </div>
-{/if}
+      {/snippet}
+</Dialog>

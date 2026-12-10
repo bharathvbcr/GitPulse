@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -6,7 +6,77 @@ import { describe, expect, it } from "vitest";
 const here = dirname(fileURLToPath(import.meta.url));
 const source = (path: string) => readFileSync(join(here, path), "utf8");
 
-describe("modal accessible-name contract", () => {
+function listSvelteFiles(dir: string, prefix = ""): string[] {
+  const results: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      results.push(...listSvelteFiles(join(dir, entry.name), rel));
+    } else if (entry.name.endsWith(".svelte")) {
+      results.push(rel);
+    }
+  }
+  return results;
+}
+
+const MIGRATED_MODALS = [
+  "BranchCleanupModal.svelte",
+  "CloneModal.svelte",
+  "CommandPalette.svelte",
+  "CrashReportDialog.svelte",
+  "DiagnosticsModal.svelte",
+  "MergeBranchDialog.svelte",
+  "NativeNotificationBridgeView.svelte",
+  "PolicyActivity.svelte",
+  "PromptModal.svelte",
+  "QuickEnhanceSheet.svelte",
+  "RebaseModal.svelte",
+  "SettingsModal.svelte",
+  "ShortcutsModal.svelte",
+  "TaskActionDialog.svelte",
+  "TaskHandoffSheet.svelte",
+  "TaskMergeDialog.svelte",
+  "forge/ForgeImportModal.svelte",
+  "onboarding/SetupWizard.svelte",
+  "settings/WorkspaceImportModal.svelte",
+  "pulse/PulseExportModal.svelte",
+] as const;
+
+describe("modal accessible-name and Dialog shell contract", () => {
+  it("routes every aria-modal='true' surface through Dialog.svelte (no hand-rolled modal shells)", () => {
+    const dialogSource = source("Dialog.svelte");
+    expect(dialogSource).toContain('aria-modal="true"');
+    expect(dialogSource).toContain("aria-labelledby={labelledBy}");
+
+    const offenders: string[] = [];
+    for (const file of listSvelteFiles(here)) {
+      if (file === "Dialog.svelte") continue;
+      const text = source(file);
+      // Exclude DOM querySelector strings (e.g. CommandPalette checking if another modal is open).
+      const withoutQuery = text.replace(/\[aria-modal="true"\]/g, "");
+      if (withoutQuery.includes('aria-modal="true"')) offenders.push(file);
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  it.each(MIGRATED_MODALS)(
+    "%s delegates its modal shell to Dialog.svelte without local scrim or trapFocus and supplies an accessible name",
+    (file) => {
+      const text = source(file);
+      expect(text).toMatch(/import Dialog from ["'](?:\.\/|\.\.\/)Dialog\.svelte["']/);
+      expect(text).toContain("<Dialog");
+      expect(text).not.toContain("gp-scrim");
+      expect(text).not.toContain("use:trapFocus");
+
+      const hasAccessibleName =
+        /\{#snippet title\(\)\}/.test(text) ||
+        /\btitle=/.test(text) ||
+        /\btitleId=/.test(text) ||
+        /\bariaLabel=/.test(text);
+      expect(hasAccessibleName, `${file} must pass title, titleId, or ariaLabel to Dialog`).toBe(true);
+    },
+  );
+
   it.each([
     ["CloneModal.svelte", "clone-modal-title"],
     ["RebaseModal.svelte", "rebase-modal-title"],
@@ -14,10 +84,9 @@ describe("modal accessible-name contract", () => {
     ["SettingsModal.svelte", "settings-modal-title"],
     ["QuickEnhanceSheet.svelte", "quick-enhance-title"],
     ["BranchCleanupModal.svelte", "deadbranch-title"],
-  ])("gives %s a title referenced by its dialog", (file, titleId) => {
+  ])("gives %s a stable titleId (%s) wired through Dialog", (file, titleId) => {
     const text = source(file);
-    expect(text).toContain(`aria-labelledby="${titleId}"`);
-    expect(text).toContain(`id="${titleId}"`);
+    expect(text).toContain(`titleId="${titleId}"`);
   });
 });
 

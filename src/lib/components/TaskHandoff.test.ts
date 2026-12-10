@@ -112,8 +112,8 @@ describe("the agent handoff has one implementation", () => {
     // `busy` stays set through it, and the terminal's start awaits repository
     // reads with no bound. Close, Escape and Done must not wait on that.
     expect(sheet).toContain("const closable = $derived(!busy || prepared);");
-    expect(sheet).toContain('event.key === "Escape" && closable)');
-    expect(sheet).toContain('aria-label="Close agent handoff" disabled={!closable}');
+    expect(sheet).toContain("dismissable={closable}");
+    expect(sheet).toContain('closeLabel="Close agent handoff"');
     expect(sheet).toMatch(/\{#if prepared\}\s*<span class="meta gate">/);
     expect(sheet).not.toContain("{#if prepared && !busy}");
   });

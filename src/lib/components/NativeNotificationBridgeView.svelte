@@ -5,9 +5,9 @@
   import { isTauri } from "../platform";
   import { createListenerTracker } from "../dom/listenerTracker";
   import { LAYERS } from "../ui/layers";
-  import { fade, scale } from "svelte/transition";
-  import { backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
-  import { trapFocus } from "../ui/focusTrap";
+  import { fade } from "svelte/transition";
+  import { backdropFadeOut } from "../ui/transitions";
+  import Dialog from "./Dialog.svelte";
   import Logo from "./Logo.svelte";
   import type { Attention, NotificationDelivery, Repository, Task, WorkspaceCard } from "../workbench/client";
   let {
@@ -78,12 +78,30 @@
 </script>
 
 {#if current}
-  <div class="native-activation gp-card gp-glass shadow-float" style:z-index={LAYERS.MODAL} role="dialog" aria-modal="true" aria-label="Notification review" tabindex="-1" use:trapFocus in:scale={cardScale()} out:scale={cardScaleOut()}>
+  <Dialog
+    open={true}
+    size="lg"
+    chromeless
+    dismissable={!busy}
+    scrimDismiss={false}
+    ariaLabel="Notification review"
+    cardClass="native-activation"
+    onclose={() => { void close(); }}
+  >
     <div class="receipt"><div class="receipt-head"><span class="receipt-logo" aria-hidden="true"><Logo size={20} variant="badge" /></span><strong>{notice?.title || "Waylode activity"}</strong></div><p>{notice?.target_status === "current" ? "Opened from a desktop notification. Review and task acceptance remain your decision." : notice ? `This notification’s target is ${notice.target_status.replaceAll("_", " ")}. Available task details show the current saved version.` : "Resolving the saved notification…"}</p>{#if error}<p role="alert">{error}</p>{/if}{#if !task}<button type="button" class="gp-btn" onclick={close} disabled={busy}>Close notification</button>{/if}</div>
     {#if Editor && task}<Editor value={task} {repositories} {workspaces} onSaved={(value) => { task = value; }} onClose={() => { void close(); }} />{/if}
-  </div>
+  </Dialog>
 {:else if error}<div class="activation-error gp-card shadow-float" style:z-index={LAYERS.MODAL} role="status" out:fade={backdropFadeOut()}><span class="receipt-logo" aria-hidden="true"><Logo size={16} variant="badge" /></span><span class="activation-error-body">{error}</span> <button type="button" class="gp-btn" onclick={() => { error = ""; }}>Dismiss</button></div>{/if}
 
 <style>
-  .native-activation{position:fixed;top:48px;bottom:24px;left:0;right:0;margin-inline:auto;width:min(620px,calc(100vw - 48px));overflow:hidden;display:flex;flex-direction:column;color:rgb(var(--c-text))}.native-activation :global(.task-editor){width:100%;box-sizing:border-box;border-left:0;flex:1;min-height:0;overflow:hidden}.receipt{flex-shrink:0;padding:16px 20px;font-size: var(--text-xs);border-bottom:1px solid rgb(var(--c-border))}.receipt-head{display:flex;align-items:center;gap:8px;margin-bottom:4px}.receipt-head strong{min-width:0;overflow-wrap:anywhere}.receipt-logo{display:inline-flex;flex-shrink:0}.receipt p{color:rgb(var(--c-text-muted));line-height:1.5}.activation-error{position:fixed;bottom:30px;right:20px;max-width:360px;padding:12px;font-size: var(--text-xs);display:flex;align-items:center;gap:8px}.activation-error-body{flex:1;min-width:0;overflow-wrap:anywhere}[role=alert]{color:rgb(var(--c-danger))}
+  .receipt { flex-shrink: 0; padding: 16px 20px; font-size: var(--text-xs); border-bottom: 1px solid rgb(var(--c-border)); }
+  .receipt-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+  .receipt-head strong { min-width: 0; overflow-wrap: anywhere; }
+  .receipt-logo { display: inline-flex; flex-shrink: 0; }
+  .receipt p { color: rgb(var(--c-text-muted)); line-height: 1.5; }
+  .activation-error { position: fixed; bottom: 30px; right: 20px; max-width: 360px; padding: 12px; font-size: var(--text-xs); display: flex; align-items: center; gap: 8px; }
+  .activation-error-body { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  [role="alert"] { color: rgb(var(--c-danger)); }
+  :global(.native-activation) { width: min(620px, calc(100vw - 48px)); color: rgb(var(--c-text)); }
+  :global(.native-activation .task-editor) { width: 100%; box-sizing: border-box; border-left: 0; flex: 1; min-height: 0; overflow: hidden; }
 </style>

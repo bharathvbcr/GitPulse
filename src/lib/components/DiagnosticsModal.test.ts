@@ -222,8 +222,8 @@ describe("DiagnosticsModal backend log context", () => {
     const { body } = render(DiagnosticsModal, { props: { isOpen: true } });
     expect(body).toContain("max-w-4xl");
     expect(body).not.toContain("max-w-xl");
-    expect(source).toContain("max-h-[calc(100vh-2rem)] min-h-0");
-    expect(source).toContain("min-h-0 flex-1 overflow-y-auto");
+    expect(body).toContain("max-h-[85vh]");
+    expect(body).toContain("min-h-0 flex-1 overflow-y-auto");
   });
 
   it("announces only the concise backend status instead of every log update", () => {

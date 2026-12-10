@@ -112,6 +112,8 @@ export interface TrapFocusOptions {
   autofocus?: boolean;
   /** Preferred initial-focus target; consulted only when autofocus is set. */
   initial?: () => HTMLElement | null;
+  /** Whether to restore focus to the opener on destroy (defaults to true). */
+  restoreFocus?: () => boolean;
 }
 
 /**
@@ -165,7 +167,7 @@ export function trapFocus(node: HTMLElement, options: TrapFocusOptions = {}) {
     },
     destroy() {
       node.removeEventListener("keydown", onKeyDown);
-      if (previous?.isConnected) previous.focus();
+      if ((config.restoreFocus?.() ?? true) && previous?.isConnected) previous.focus();
     },
   };
 }

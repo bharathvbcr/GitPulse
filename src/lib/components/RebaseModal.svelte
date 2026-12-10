@@ -3,16 +3,8 @@
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { guardedDismiss } from "./modalGuard";
   import { graphStore } from "../stores/graphStore";
-  import { fade, scale } from "svelte/transition";
-  import {
-    backdropFade,
-    backdropFadeOut,
-    cardScale,
-    cardScaleOut,
-  } from "../ui/transitions";
+  import Dialog from "./Dialog.svelte";
   import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, shouldReseed, type RebaseStep } from "../rebase/planner";
-  import { trapFocus } from "../ui/focusTrap";
-  import { LAYERS } from "../ui/layers";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { reportPanelError } from "../diagnostics/report";
   import { describeFailure } from "../ui/copy/describeFailure";
@@ -129,41 +121,32 @@
   }
 </script>
 
-{#if isOpen}
-  <div
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="rebase-modal-title"
-    tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && requestClose()}
-    onkeydown={(e) => e.key === "Escape" && requestClose()}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
-    style="z-index: {LAYERS.MODAL}"
-  >
-    <!-- Modal Card -->
-    <div
-      use:trapFocus
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      class="w-full max-w-xl gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
-    >
-      <div class="p-4 flex items-center justify-between">
-        <h2 id="rebase-modal-title" class="flex items-center gap-2 text-sm font-semibold text-textPrimary">
-          <GitMerge size={16} class="text-accent" />
-          <span>Interactive rebase</span>
-        </h2>
-        <div class="flex items-center gap-2">
-          <label for="rebase-onto" class="gp-label font-mono">Onto</label>
-          <input
-            id="rebase-onto"
-            type="text"
-            bind:value={ontoBranch}
-            class="gp-field w-28! font-mono"
-          />
-        </div>
-      </div>
+<Dialog
+  open={isOpen}
+  size="lg"
+  titleId="rebase-modal-title"
+  dismissable={!isExecuting}
+  bodyClass="p-0! flex flex-col overflow-hidden"
+  onclose={requestClose}
+>
+  {#snippet title()}
+    <span class="flex items-center gap-2 text-sm font-semibold text-textPrimary">
+      <GitMerge size={16} class="text-accent" />
+      <span>Interactive rebase</span>
+    </span>
+  {/snippet}
+
+  {#snippet headerActions()}
+    <div class="flex items-center gap-2">
+      <label for="rebase-onto" class="gp-label font-mono">Onto</label>
+      <input
+        id="rebase-onto"
+        type="text"
+        bind:value={ontoBranch}
+        class="gp-field w-28! font-mono"
+      />
+    </div>
+  {/snippet}
 
       {#if !planCurrent || planProblem || errorMsg}
         <div class="flex flex-col gap-2 px-4 pb-1">
@@ -253,7 +236,7 @@
       </div>
       </div>
 
-      <div class="p-4 bg-surfaceHover/30 flex justify-end gap-2">
+      {#snippet footer()}
         <button type="button" onclick={requestClose} disabled={isExecuting} class="gp-btn" data-variant="secondary">Cancel</button>
         <button
           type="button"
@@ -265,7 +248,5 @@
           <Check size={14} />
           <span>{isExecuting ? "Rebasing…" : "Start rebase"}</span>
         </button>
-      </div>
-    </div>
-  </div>
-{/if}
+      {/snippet}
+</Dialog>

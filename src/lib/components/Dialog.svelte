@@ -5,7 +5,8 @@
   import { isDialogEscape } from "../keyboard/dialogEscape";
   import { enumerateFocusables, type FocusableProbe } from "../ui/focusTrap";
 
-  export type DialogSize = "md" | "lg" | "sheet";
+  export type DialogSize = "md" | "lg" | "xl" | "full" | "sheet";
+  export type DialogLayer = "modal" | "prompt";
   export type SheetEdge = "left" | "right";
 
   /**
@@ -77,6 +78,7 @@
   import { backdropFade, backdropFadeOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
+  import { portal as portalAction } from "../dom/portal";
 
   /**
    * The one dialog and sheet shell (design language section 9): a scrim, a
@@ -85,12 +87,12 @@
    * enter and exit transitions and the reduced-motion handling, so a dialog
    * can no longer ship without an outro.
    *
-   * `size`: `md` is 480 wide, `lg` 720, and `sheet` is a full-height panel
-   * anchored to `edge` that slides in with a transform. Focus moves into the
-   * card on open and returns to the element that held it when the dialog
-   * closes (the focus trap records it on mount). In WebKit a mouse click does
-   * not focus a button, so a dialog opened by click returns focus to nothing
-   * in particular; it is exact for keyboard opens.
+   * `size`: `md` is 480 wide, `lg` 720, `xl` 896, `full` 1024, and `sheet` is
+   * a full-height panel anchored to `edge` that slides in with a transform.
+   * Focus moves into the card on open and returns to the element that held it
+   * when the dialog closes (the focus trap records it on mount). In WebKit a
+   * mouse click does not focus a button, so a dialog opened by click returns
+   * focus to nothing in particular; it is exact for keyboard opens.
    *
    * `open` is bindable and `onclose` fires after the shell sets it false. Set
    * `dismissable={false}` to disable Escape, the scrim click and the close
@@ -99,41 +101,142 @@
   let {
     open = $bindable(false),
     title,
+    subtitle,
+    headerActions,
     children,
     footer,
     size = "md",
+    layer = "modal",
+    portal = false,
     edge = "right",
     dismissable = true,
+    scrimDismiss = true,
+    header = true,
+    chromeless = false,
+    beforeClose,
     onclose,
     initialFocus,
+    restoreFocus,
+    titleId: customTitleId,
+    descriptionId,
+    ariaLabel,
+    ariaBusy,
+    testId,
+    closeLabel = "Close",
+    showEscHint = true,
+    dataCommandPalette = false,
+    onkeydown: onCardKeydown,
+    scrimClass = "",
+    cardClass = "",
+    cardStyle = "",
+    bodyClass = "",
+    scrollBody = true,
   }: {
     open?: boolean;
-    /** Plain text, or a snippet for a title with an icon. */
-    title: string | Snippet;
+    /** Plain text, or a snippet for a title with an icon. Optional in chromeless or header={false} mode. */
+    title?: string | Snippet;
+    /** Optional subtitle rendered directly beneath the title. */
+    subtitle?: string | Snippet;
+    /** Optional controls rendered on the right side of the header before the close button. */
+    headerActions?: Snippet;
     /** The body. */
     children: Snippet;
     /** Buttons row; omitted when the dialog has no actions of its own. */
     footer?: Snippet;
     size?: DialogSize;
-    /** Which edge a `sheet` is anchored to. Ignored for `md` and `lg`. */
+    /** Stacking layer: `modal` (LAYERS.MODAL) or `prompt` (LAYERS.PROMPT). */
+    layer?: DialogLayer;
+    /** Mount the scrim on `document.body` to avoid `contain:paint` clipping. */
+    portal?: boolean;
+    /** Which edge a `sheet` is anchored to. Ignored for centered sizes. */
     edge?: SheetEdge;
     dismissable?: boolean;
+    /** Whether clicking the scrim dismisses the dialog. Defaults to true. */
+    scrimDismiss?: boolean;
+    /** Whether to render the standard dialog header bar. Defaults to true. */
+    header?: boolean;
+    /** Render children directly inside the card without header or body padding. */
+    chromeless?: boolean;
+    /** Optional sync or async guard invoked before closing; return false to keep open. */
+    beforeClose?: () => boolean | Promise<boolean>;
     onclose?: () => void;
     /** Preferred element to focus on open; the first focusable otherwise. */
     initialFocus?: () => HTMLElement | null;
+    /** Whether to restore focus to the opener on close (defaults to true). */
+    restoreFocus?: () => boolean;
+    /** Override the generated title id for aria-labelledby. */
+    titleId?: string;
+    /** Optional id for aria-describedby (e.g. a subtitle or description element). */
+    descriptionId?: string;
+    /** Optional aria-label for dialogs without a visible title or requiring an explicit label. */
+    ariaLabel?: string;
+    /** Optional aria-busy state forwarded to role="dialog". */
+    ariaBusy?: boolean;
+    /** Optional data-testid forwarded to role="dialog". */
+    testId?: string;
+    /** Accessible label for the header close button. */
+    closeLabel?: string;
+    /** Show the subtle Esc keycap hint beside the close button when dismissable. */
+    showEscHint?: boolean;
+    /** Marks the dialog with data-command-palette for modal occupancy checks. */
+    dataCommandPalette?: boolean;
+    /** Optional additional keydown listener on the dialog card. */
+    onkeydown?: (event: KeyboardEvent) => void;
+    /** Optional extra classes on the scrim container. */
+    scrimClass?: string;
+    /** Optional extra classes on the dialog card. */
+    cardClass?: string;
+    /** Optional extra inline styles on the dialog card. */
+    cardStyle?: string;
+    /** Optional extra classes on the dialog body wrapper. */
+    bodyClass?: string;
+    /** When false, children manage their own scrollable [data-dialog-body] region. */
+    scrollBody?: boolean;
   } = $props();
 
   const uid = $props.id();
-  const titleId = `dialog-title-${uid}`;
+  const resolvedTitleId = $derived(customTitleId ?? `dialog-title-${uid}`);
+  const showHeader = $derived(header && !chromeless);
+  const labelledBy = $derived(
+    customTitleId ? customTitleId : showHeader && title !== undefined ? resolvedTitleId : undefined,
+  );
   const sheet = $derived(size === "sheet");
+  const zIndex = $derived(layer === "prompt" ? LAYERS.PROMPT : LAYERS.MODAL);
+  const widthClass = $derived(
+    size === "full"
+      ? "max-w-5xl"
+      : size === "xl"
+        ? "max-w-4xl"
+        : size === "lg"
+          ? "max-w-180"
+          : "max-w-120",
+  );
 
+  let closing = false;
   function close() {
     if (!dismissable) return;
+    if (beforeClose) {
+      if (closing) return;
+      closing = true;
+      void Promise.resolve(beforeClose())
+        .then((allowed) => {
+          if (allowed) {
+            open = false;
+            onclose?.();
+          }
+        })
+        .finally(() => {
+          closing = false;
+        });
+      return;
+    }
     open = false;
     onclose?.();
   }
 
   function onKeydown(event: KeyboardEvent) {
+    onCardKeydown?.(event);
+    if (event.defaultPrevented) return;
     if (!closesOnKey(event, dismissable)) return;
     event.preventDefault();
     event.stopPropagation();
@@ -149,7 +252,23 @@
   function onScrimClick(event: MouseEvent) {
     const hit = pressedOnScrim && event.target === event.currentTarget;
     pressedOnScrim = false;
-    if (hit) close();
+    if (hit && scrimDismiss) close();
+  }
+
+  function maybePortal(node: HTMLElement, enabled: boolean) {
+    let handle = enabled ? portalAction(node, "body") : null;
+    return {
+      update(next: boolean) {
+        if (next && !handle) handle = portalAction(node, "body");
+        else if (!next && handle) {
+          handle.destroy();
+          handle = null;
+        }
+      },
+      destroy() {
+        handle?.destroy();
+      },
+    };
   }
 
   function trapped(card: HTMLElement) {
@@ -160,6 +279,7 @@
         const preferred = preferredFocus(card);
         return preferred instanceof HTMLElement ? preferred : card;
       },
+      restoreFocus,
     });
   }
 
@@ -180,6 +300,7 @@
        key handler), so a key handler here would be a second, unreachable path. -->
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div
+    use:maybePortal={portal}
     role="presentation"
     data-dialog-scrim
     onpointerdown={onScrimPointerDown}
@@ -190,22 +311,27 @@
       ? edge === 'left'
         ? 'justify-start'
         : 'justify-end'
-      : 'items-center justify-center p-4'}"
-    style="z-index: {LAYERS.MODAL};"
+      : 'items-center justify-center p-4'} {scrimClass}"
+    style="z-index: {zIndex};"
   >
     {#if sheet}
       <div
         role="dialog"
         aria-modal="true"
-        aria-labelledby={titleId}
+        aria-labelledby={labelledBy}
+        aria-describedby={descriptionId}
+        aria-label={ariaLabel}
+        aria-busy={ariaBusy}
         tabindex="-1"
         data-dialog-size={size}
+        data-testid={testId}
+        data-command-palette={dataCommandPalette ? "" : undefined}
         use:trapped
         onkeydown={onKeydown}
         in:sheetSlide|global={{ edge }}
         out:sheetSlide|global={{ edge, outro: true }}
-        class="gp-card gp-gpu flex h-full w-full max-w-120 select-text flex-col overflow-hidden shadow-float"
-        style="border-radius: {sheetRadius}; --gp-r-outer: var(--gp-r-xl);"
+        class="gp-card gp-gpu flex h-full w-full max-w-120 select-text flex-col overflow-hidden shadow-float {cardClass}"
+        style="border-radius: {sheetRadius}; --gp-r-outer: var(--gp-r-xl); {cardStyle}"
       >
         {@render shell()}
       </div>
@@ -213,17 +339,20 @@
       <div
         role="dialog"
         aria-modal="true"
-        aria-labelledby={titleId}
+        aria-labelledby={labelledBy}
+        aria-describedby={descriptionId}
+        aria-label={ariaLabel}
+        aria-busy={ariaBusy}
         tabindex="-1"
         data-dialog-size={size}
+        data-testid={testId}
+        data-command-palette={dataCommandPalette ? "" : undefined}
         use:trapped
         onkeydown={onKeydown}
         in:scale|global={cardScale()}
         out:scale|global={cardScaleOut()}
-        class="gp-card gp-gpu flex max-h-[85vh] w-full select-text flex-col overflow-hidden shadow-float {size === 'lg'
-          ? 'max-w-180'
-          : 'max-w-120'}"
-        style="border-radius: var(--gp-r-xl); --gp-r-outer: var(--gp-r-xl);"
+        class="gp-card gp-gpu flex max-h-[85vh] w-full select-text flex-col overflow-hidden shadow-float {widthClass} {cardClass}"
+        style="border-radius: var(--gp-r-xl); --gp-r-outer: var(--gp-r-xl); {cardStyle}"
       >
         {@render shell()}
       </div>
@@ -232,22 +361,53 @@
 {/if}
 
 {#snippet shell()}
-  <div class="flex shrink-0 items-start gap-3 px-5 pt-5 pb-3">
-    <h2 id={titleId} class="m-0 min-w-0 flex-1 text-lg font-semibold text-textPrimary">
-      {#if typeof title === "string"}{title}{:else}{@render title()}{/if}
-    </h2>
-    {#if dismissable}
-      <button type="button" class="gp-icon-btn -mr-1.5 -mt-1 shrink-0" data-size="md" aria-label="Close" onclick={close}>
-        <X size={16} />
-      </button>
-    {/if}
-  </div>
-  <div data-dialog-body class="min-h-0 flex-1 overflow-y-auto px-5 py-2 text-xs text-textPrimary">
+  {#if chromeless}
     {@render children()}
-  </div>
-  {#if footer}
-    <div data-dialog-footer class="flex shrink-0 items-center justify-end gap-2 px-5 pt-3 pb-5">
-      {@render footer()}
-    </div>
+  {:else}
+    {#if showHeader}
+      <div class="flex shrink-0 items-start gap-3 px-5 pt-5 pb-3">
+        <div class="min-w-0 flex-1">
+          {#if title !== undefined}
+            <h2 id={resolvedTitleId} class="m-0 text-lg font-semibold text-textPrimary">
+              {#if typeof title === "string"}{title}{:else}{@render title()}{/if}
+            </h2>
+          {/if}
+          {#if subtitle !== undefined}
+            <p id={descriptionId} class="m-0 mt-0.5 text-xs text-textMuted">
+              {#if typeof subtitle === "string"}{subtitle}{:else}{@render subtitle()}{/if}
+            </p>
+          {/if}
+        </div>
+        {#if headerActions}
+          <div class="flex shrink-0 items-center gap-2">
+            {@render headerActions()}
+          </div>
+        {/if}
+        {#if dismissable}
+          <div class="flex shrink-0 items-center gap-1.5 -mr-1.5 -mt-1">
+            {#if showEscHint}
+              <kbd class="gp-keycap text-micro font-sans font-medium px-1.5 py-0.5 text-textMuted select-none" aria-hidden="true">Esc</kbd>
+            {/if}
+            <button type="button" class="gp-icon-btn shrink-0" data-size="md" aria-label={closeLabel} onclick={close}>
+              <X size={16} />
+            </button>
+          </div>
+        {/if}
+      </div>
+    {/if}
+    {#if scrollBody}
+      <div data-dialog-body class="min-h-0 flex-1 overflow-y-auto px-5 py-2 text-xs text-textPrimary {bodyClass}">
+        {@render children()}
+      </div>
+    {:else}
+      <div class="min-h-0 flex-1 overflow-hidden flex flex-col text-xs text-textPrimary {bodyClass}">
+        {@render children()}
+      </div>
+    {/if}
+    {#if footer}
+      <div data-dialog-footer class="flex shrink-0 items-center justify-end gap-2 px-5 pt-3 pb-5">
+        {@render footer()}
+      </div>
+    {/if}
   {/if}
 {/snippet}

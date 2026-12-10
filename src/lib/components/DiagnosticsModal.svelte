@@ -77,15 +77,7 @@
     redactDiagnosticText,
     staleBuildNote,
   } from "../diagnostics/diagnostics";
-  import {
-    backdropFade,
-    backdropFadeOut,
-    cardScale,
-    cardScaleOut,
-  } from "../ui/transitions";
-  import { trapFocus } from "../ui/focusTrap";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
-  import { LAYERS } from "../ui/layers";
   import { copyText } from "../desktop/clipboard";
   import { invoke } from "../ipc/invoke";
   import {
@@ -109,6 +101,7 @@
   } from "../diagnostics/logReport";
   import { hostPlatformNow } from "../stores/platformStore";
   import Checkbox from "./Checkbox.svelte";
+  import Dialog from "./Dialog.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
   import Toggle from "./Toggle.svelte";
   import { TriangleAlert, CircleAlert, ChevronDown, ClipboardCopy, Copy, Trash2, Activity, Check, FolderOpen, Bug } from "@lucide/svelte";
@@ -556,53 +549,45 @@
   }
 </script>
 
-{#if isOpen}
-  <div
-    role="dialog"
-    aria-modal="true"
-    aria-label="Diagnostics"
-    tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && onClose?.()}
-    onkeydown={(e) => e.key === "Escape" && onClose?.()}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
-    style="z-index: {LAYERS.MODAL}"
-  >
-    <div
-      use:trapFocus
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      class="w-full max-w-4xl max-h-[calc(100vh-2rem)] min-h-0 gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
-    >
-      <div class="p-4 gp-section-edge flex items-center justify-between gap-3">
-        <div class="flex items-center gap-2 text-sm font-semibold text-textPrimary shrink-0">
-          <Activity size={16} class="text-accent" />
-          <span>Diagnostics</span>
-          <span class="px-1.5 py-0.5 rounded bg-surfaceHover text-textMuted font-mono text-micro font-normal" data-app-version>v{APP_VERSION}</span>
-        </div>
-        <div class="gp-segmented" role="group" aria-label="Filter by severity">
-          {#each FILTERS as option (option.value)}
-            <button
-              type="button"
-              onclick={() => (filter = option.value)}
-              aria-pressed={filter === option.value}
-              data-active={filter === option.value ? "true" : "false"}
-              class="gp-seg-btn"
-              title="Show {option.label.toLowerCase()} only"
-            >
-              <span>{option.label}</span>
-              {#if option.value === "error" && errorCount > 0}
-                <span class="ml-1 px-1 rounded-full bg-danger/20 text-danger text-micro font-semibold">{errorCount}</span>
-              {:else if option.value === "warning" && warningCount > 0}
-                <span class="ml-1 px-1 rounded-full bg-warn/20 text-warn text-micro font-semibold">{warningCount}</span>
-              {/if}
-            </button>
-          {/each}
-        </div>
-      </div>
+<Dialog
+  open={isOpen}
+  size="xl"
+  ariaLabel="Diagnostics"
+  cardClass="max-h-[calc(100vh-2rem)]"
+  bodyClass="p-2! space-y-2 scroll-py-8"
+  onclose={onClose}
+>
+  {#snippet title()}
+    <span class="flex items-center gap-2 text-sm font-semibold text-textPrimary shrink-0">
+      <Activity size={16} class="text-accent" />
+      <span>Diagnostics</span>
+      <span class="px-1.5 py-0.5 rounded bg-surfaceHover text-textMuted font-mono text-micro font-normal" data-app-version>v{APP_VERSION}</span>
+    </span>
+  {/snippet}
 
-      <div class="min-h-0 flex-1 overflow-y-auto p-2 space-y-2 scroll-py-8" data-dialog-body use:scrollEdgeFade>
+  {#snippet headerActions()}
+    <div class="gp-segmented" role="group" aria-label="Filter by severity">
+      {#each FILTERS as option (option.value)}
+        <button
+          type="button"
+          onclick={() => (filter = option.value)}
+          aria-pressed={filter === option.value}
+          data-active={filter === option.value ? "true" : "false"}
+          class="gp-seg-btn"
+          title="Show {option.label.toLowerCase()} only"
+        >
+          <span>{option.label}</span>
+          {#if option.value === "error" && errorCount > 0}
+            <span class="ml-1 px-1 rounded-full bg-danger/20 text-danger text-micro font-semibold">{errorCount}</span>
+          {:else if option.value === "warning" && warningCount > 0}
+            <span class="ml-1 px-1 rounded-full bg-warn/20 text-warn text-micro font-semibold">{warningCount}</span>
+          {/if}
+        </button>
+      {/each}
+    </div>
+  {/snippet}
+
+  <div class="space-y-2" use:scrollEdgeFade>
         <section
           aria-label="Backend diagnostics"
           class="rounded-xl border border-edge bg-background px-3 py-2 space-y-2"
@@ -912,42 +897,42 @@
         {/if}
       {/snippet}
 
-      <div class="p-3 gp-section-edge bg-surfaceHover/30 shrink-0 space-y-2">
-        <p class="text-micro leading-relaxed text-textMuted">
-          Review local paths and command output before sharing. Copy only places the report on your
-          clipboard; it does not upload or delete any logs.
-        </p>
-        <div class="flex justify-between gap-2">
-          <div class="flex items-center gap-2">
-            {#if selectedGroups.length > 0}
-              <button type="button" class="gp-btn" data-variant="primary" onclick={copySelected} disabled={copying !== null}>
-                {@render copyButtonContent("selected", `Copy selected (${selectedGroups.length})`)}
+      {#snippet footer()}
+        <div class="w-full space-y-2">
+          <p class="text-micro leading-relaxed text-textMuted">
+            Review local paths and command output before sharing. Copy only places the report on your
+            clipboard; it does not upload or delete any logs.
+          </p>
+          <div class="flex justify-between gap-2">
+            <div class="flex items-center gap-2">
+              {#if selectedGroups.length > 0}
+                <button type="button" class="gp-btn" data-variant="primary" onclick={copySelected} disabled={copying !== null}>
+                  {@render copyButtonContent("selected", `Copy selected (${selectedGroups.length})`)}
+                </button>
+                <button type="button" class="gp-btn" onclick={copyReport} disabled={copying !== null}>
+                  {@render copyButtonContent("report", "Copy full report")}
+                </button>
+              {:else}
+                <button type="button" class="gp-btn" onclick={copyReport} disabled={copying !== null}>
+                  {@render copyButtonContent("report", "Copy report")}
+                </button>
+              {/if}
+              <DiagnosticsBundleCard compact />
+            </div>
+            <div class="flex gap-2">
+              <button
+                type="button"
+                class="gp-btn"
+                onclick={clearFrontend}
+                disabled={$diagnostics.length === 0}
+                title="Clear only the frontend diagnostics shown in this app; backend logs remain on disk"
+              >
+                <Trash2 size={13} />
+                <span>Clear frontend</span>
               </button>
-              <button type="button" class="gp-btn" onclick={copyReport} disabled={copying !== null}>
-                {@render copyButtonContent("report", "Copy full report")}
-              </button>
-            {:else}
-              <button type="button" class="gp-btn" onclick={copyReport} disabled={copying !== null}>
-                {@render copyButtonContent("report", "Copy report")}
-              </button>
-            {/if}
-            <DiagnosticsBundleCard compact />
-          </div>
-          <div class="flex gap-2">
-            <button
-              type="button"
-              class="gp-btn"
-              onclick={clearFrontend}
-              disabled={$diagnostics.length === 0}
-              title="Clear only the frontend diagnostics shown in this app; backend logs remain on disk"
-            >
-              <Trash2 size={13} />
-              <span>Clear frontend</span>
-            </button>
-            <button type="button" class="gp-btn" onclick={onClose}>Done</button>
+              <button type="button" class="gp-btn" onclick={onClose}>Done</button>
+            </div>
           </div>
         </div>
-      </div>
-    </div>
-  </div>
-{/if}
+      {/snippet}
+</Dialog>

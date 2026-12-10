@@ -54,8 +54,12 @@ describe("Settings and Shortcuts Escape handling (SO-8)", () => {
   const shortcuts = read("ShortcutsModal.svelte");
 
   it("both dialogs ignore an IME Escape", () => {
-    expect(settings).toContain("isDialogEscape(e) && onClose?.()");
-    expect(shortcuts).toContain("isDialogEscape(e) && close()");
+    // Both dialogs delegate Escape handling to Dialog.svelte, which routes
+    // through closesOnKey -> isDialogEscape (ignoring IME compositions).
+    const dialog = read("Dialog.svelte");
+    expect(settings).toContain('import Dialog from "./Dialog.svelte"');
+    expect(shortcuts).toContain('import Dialog from "./Dialog.svelte"');
+    expect(dialog).toContain("closesOnKey(event, dismissable)");
     expect(settings).not.toContain('e.key === "Escape" && onClose');
     expect(shortcuts).not.toContain('e.key === "Escape" && close');
   });
@@ -164,7 +168,8 @@ describe("Run setup from Settings (SO-3)", () => {
   });
 
   it("stacks the wizard on the PROMPT layer, above the MODAL layer Settings uses", () => {
-    expect(wizard).toContain("style=\"z-index: {LAYERS.PROMPT}\"");
+    expect(wizard).toContain('layer="prompt"');
+    expect(read("Dialog.svelte")).toContain('layer === "prompt" ? LAYERS.PROMPT : LAYERS.MODAL');
     expect(wizard).not.toMatch(/\bz-50\b/);
   });
 });

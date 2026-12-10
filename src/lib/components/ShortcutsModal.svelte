@@ -10,15 +10,11 @@
     validateKeybinding,
   } from "../keyboard/keymapEditing";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { fade, scale } from "svelte/transition";
-  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
-  import { trapFocus } from "../ui/focusTrap";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
-  import { LAYERS } from "../ui/layers";
-  import { Keyboard, X, Search, Layers, GitBranch, LayoutGrid, FileDiff, SquareTerminal } from "@lucide/svelte";
+  import Dialog from "./Dialog.svelte";
+  import { Keyboard, Search, Layers, GitBranch, LayoutGrid, FileDiff, SquareTerminal } from "@lucide/svelte";
   import { terminalGuideShortcuts } from "../terminal/shortcutGuide";
   import { isImeComposition } from "../keyboard/imeGuard";
-  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { isModalOccupied } from "../keyboard/modalOccupied";
   import type { HostOS } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
@@ -254,9 +250,6 @@
     if ((e.key === "?" || ((e.metaKey || e.ctrlKey) && e.key === "/")) && !isInput && !isOpen && !isModalOccupied()) {
       e.preventDefault();
       isOpen = true;
-    } else if (e.key === "Escape" && isOpen) {
-      e.preventDefault();
-      close();
     }
   }
 
@@ -274,61 +267,39 @@
   });
 </script>
 
-{#if isOpen}
-  <div
-    role="dialog"
-    aria-modal="true"
-    aria-label="Keyboard shortcuts"
-    tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && close()}
-    onkeydown={(e) => isDialogEscape(e) && close()}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/50 flex items-center justify-center p-4 select-none gp-gpu"
-    style="z-index: {LAYERS.MODAL};"
-  >
-    <!-- Modal Card -->
-    <div
-      use:trapFocus
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      class="w-full max-w-2xl max-h-[85vh] gp-card shadow-float rounded-2xl overflow-hidden flex flex-col gp-gpu bg-surface border border-edgeStrong"
-    >
-      <!-- Header -->
-      <div class="p-4 gp-section-edge flex items-center justify-between bg-surfaceHover/30">
-        <div class="flex items-center gap-2.5">
-          <div class="p-2 rounded-xl bg-accent/10 text-accent ring-1 ring-accent/25">
-            <Keyboard size={18} />
-          </div>
-          <div>
-            <h2 class="text-sm font-semibold text-textPrimary">Keyboard shortcuts</h2>
-            <p class="text-meta text-textMuted">Waylode navigation and workflow accelerators</p>
-          </div>
-        </div>
+<Dialog
+  open={isOpen}
+  size="lg"
+  ariaLabel="Keyboard shortcuts"
+  subtitle="Waylode navigation and workflow accelerators"
+  closeLabel="Close shortcuts modal"
+  cardClass="bg-surface border border-edgeStrong"
+  bodyClass="space-y-6 scroll-py-8"
+  onclose={close}
+>
+  {#snippet title()}
+    <span class="flex items-center gap-2.5 text-sm font-semibold text-textPrimary">
+      <span class="p-2 rounded-xl bg-accent/10 text-accent ring-1 ring-accent/25">
+        <Keyboard size={18} />
+      </span>
+      <span>Keyboard shortcuts</span>
+    </span>
+  {/snippet}
 
-        <div class="flex items-center gap-2">
-          <div class="relative">
-            <Search size={13} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted" />
-            <input
-              type="text"
-              bind:value={filterQuery}
-              placeholder="Search shortcuts…"
-              class="gp-field pl-7! text-xs! w-44!" data-size="sm"
-            />
-          </div>
-          <button
-            type="button"
-            onclick={close}
-            aria-label="Close shortcuts modal"
-            class="gp-icon-btn"
-          >
-            <X size={15} />
-          </button>
-        </div>
-      </div>
+  {#snippet headerActions()}
+    <div class="relative">
+      <Search size={13} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted" />
+      <input
+        type="text"
+        bind:value={filterQuery}
+        placeholder="Search shortcuts…"
+        class="gp-field pl-7! text-xs! w-44!" data-size="sm"
+      />
+    </div>
+  {/snippet}
 
-      <!-- Content -->
-      <div class="p-5 overflow-y-auto max-h-[60vh] space-y-6 scroll-py-8" data-dialog-body use:scrollEdgeFade>
+  <!-- Content -->
+  <div class="space-y-6" use:scrollEdgeFade>
         {#each filteredCategories as category (category.title)}
           {@const CatIcon = category.icon}
           <div>
@@ -427,11 +398,10 @@
         </div>
       </div>
 
-      <!-- Footer -->
-      <div class="p-3 gp-section-edge bg-surfaceHover/20 flex items-center justify-between text-meta text-textMuted px-5">
-        <span>Tip: Press <kbd class="gp-keycap">?</kbd> anywhere to reopen</span>
-        <button type="button" class="gp-btn px-3!" data-size="sm" onclick={close}>Done</button>
-      </div>
-    </div>
-  </div>
-{/if}
+      {#snippet footer()}
+        <div class="flex w-full items-center justify-between text-meta text-textMuted">
+          <span>Tip: Press <kbd class="gp-keycap">?</kbd> anywhere to reopen</span>
+          <button type="button" class="gp-btn px-3!" data-size="sm" onclick={close}>Done</button>
+        </div>
+      {/snippet}
+</Dialog>

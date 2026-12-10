@@ -361,3 +361,88 @@ describe("Dialog trap behavior through trapFocus", () => {
     expect(active()).toBe(field);
   });
 });
+
+describe("Dialog extended shell props", () => {
+  const body = createRawSnippet(() => ({ render: () => "<p>Body</p>" }));
+
+  it("supports xl (max-w-4xl) and full (max-w-5xl) size presets", () => {
+    const xl = render(Dialog, { props: { open: true, title: "XL", size: "xl", children: body } }).body;
+    expect(xl).toContain('data-dialog-size="xl"');
+    expect(xl).toContain("max-w-4xl");
+
+    const full = render(Dialog, { props: { open: true, title: "Full", size: "full", children: body } }).body;
+    expect(full).toContain('data-dialog-size="full"');
+    expect(full).toContain("max-w-5xl");
+  });
+
+  it("stacks on LAYERS.MODAL by default and LAYERS.PROMPT when layer='prompt'", () => {
+    const modal = render(Dialog, { props: { open: true, title: "Modal", children: body } }).body;
+    expect(modal).toContain(`z-index: ${LAYERS.MODAL}`);
+
+    const prompt = render(Dialog, { props: { open: true, title: "Prompt", layer: "prompt", children: body } }).body;
+    expect(prompt).toContain(`z-index: ${LAYERS.PROMPT}`);
+  });
+
+  it("wires optional portal mounting onto document.body", () => {
+    expect(source).toContain('import { portal as portalAction } from "../dom/portal"');
+    expect(source).toContain("use:maybePortal={portal}");
+  });
+
+  it("renders subtitle, headerActions, and links aria-describedby when descriptionId is passed", () => {
+    const headerActions = createRawSnippet(() => ({
+      render: () => `<button type="button">Filter</button>`,
+    }));
+    const { body: html } = render(Dialog, {
+      props: {
+        open: true,
+        title: "Merge branch",
+        subtitle: "Fast-forward when possible",
+        descriptionId: "merge-desc",
+        headerActions,
+        children: body,
+      },
+    });
+    expect(html).toContain("Fast-forward when possible");
+    expect(html).toContain('id="merge-desc"');
+    expect(html).toContain('aria-describedby="merge-desc"');
+    expect(html).toContain("Filter");
+  });
+
+  it("renders the subtle Esc keycap hint beside the close button when dismissable", () => {
+    const shown = render(Dialog, { props: { open: true, title: "Closable", children: body } }).body;
+    expect(shown).toContain(">Esc</kbd>");
+
+    const hidden = render(Dialog, { props: { open: true, title: "No hint", showEscHint: false, children: body } }).body;
+    expect(hidden).not.toContain(">Esc</kbd>");
+
+    const locked = render(Dialog, { props: { open: true, title: "Locked", dismissable: false, children: body } }).body;
+    expect(locked).not.toContain(">Esc</kbd>");
+  });
+
+  it("supports header={false}, chromeless, and scrollBody={false} modes", () => {
+    const noHeader = render(Dialog, {
+      props: { open: true, header: false, ariaLabel: "Prompt", children: body },
+    }).body;
+    expect(noHeader).toContain('aria-label="Prompt"');
+    expect(noHeader).not.toContain("<h2");
+    expect(noHeader).toContain("data-dialog-body");
+
+    const chromeless = render(Dialog, {
+      props: { open: true, chromeless: true, ariaLabel: "Command palette", children: body },
+    }).body;
+    expect(chromeless).toContain('aria-label="Command palette"');
+    expect(chromeless).not.toContain("<h2");
+    expect(chromeless).not.toContain("data-dialog-body");
+
+    const splitPane = render(Dialog, {
+      props: { open: true, title: "Settings", scrollBody: false, children: body },
+    }).body;
+    expect(splitPane).toContain("Settings");
+    expect(splitPane).not.toContain("data-dialog-body");
+  });
+
+  it("supports scrimDismiss={false} and sync/async beforeClose guards", () => {
+    expect(source).toContain("if (hit && scrimDismiss) close();");
+    expect(source).toContain("Promise.resolve(beforeClose())");
+  });
+});
