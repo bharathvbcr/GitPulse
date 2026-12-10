@@ -60,6 +60,26 @@ describe("MaviApproval keyboard triage", () => {
     expect(source).toContain('void answer(denying ? "deny" : "allow");');
     expect(source).toContain('event.key === "Backspace" || event.key === "Delete"');
   });
+
+  it("guards global keymap actions on pane focus, document visibility, and inert ancestry", () => {
+    const { body } = render(MaviApproval, {
+      props: {
+        tool: sampleTool,
+        root: "/repo",
+        canHandleShortcuts: false,
+        onAnswer: async () => {},
+      },
+    });
+    expect(body).toContain('class="mavi-approval');
+    expect(body).toContain('data-request="req-1"');
+
+    const source = readFileSync(new URL("./MaviApproval.svelte", import.meta.url), "utf8");
+    expect(source).toContain("canHandleShortcuts = true");
+    expect(source).toContain("bind:this={cardEl}");
+    expect(source).toContain("if (!canHandleShortcuts) return;");
+    expect(source).toContain('document.visibilityState !== "visible"');
+    expect(source).toContain('if (cardEl?.closest("[inert]")) return;');
+  });
 });
 
 describe("MaviRail keyboard navigation", () => {

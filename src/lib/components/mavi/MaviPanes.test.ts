@@ -3,14 +3,16 @@
  * entry, each with its own thread, header controls that only make sense with
  * more than one pane, and the pending shared context beside its composer.
  */
+import { readFileSync } from "node:fs";
 import { describe, expect, it, beforeEach } from "vitest";
 import { render } from "svelte/server";
 import MaviView from "./MaviView.svelte";
+import MaviQuestion from "./MaviQuestion.svelte";
 import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
 import { maviStore } from "../../mavi/store.svelte";
 import { emptyThread } from "../../mavi/reduce";
 import type { ThreadRecord } from "../../mavi/threads";
-import type { MaviSummary } from "../../mavi/types";
+import type { MaviSummary, ToolItem } from "../../mavi/types";
 
 function record(key: string, title: string): ThreadRecord {
   return {
@@ -108,5 +110,74 @@ describe("MaviView split panes", () => {
     expect(html).toContain("work summary from “Map the parser”");
     expect(html).toContain("Tokenizer is the hot spot.");
     expect(render(MaviSharedContextBar, { props: { threadKey: "a" } }).body).not.toContain("Goes with your next message");
+  });
+
+  it("forwards pane focus into MaviTimeline and MaviApproval without adding shortcuts to MaviQuestion", () => {
+    const paneSource = readFileSync(new URL("./MaviPane.svelte", import.meta.url), "utf8");
+    const timelineSource = readFileSync(new URL("./MaviTimeline.svelte", import.meta.url), "utf8");
+    const questionSource = readFileSync(new URL("./MaviQuestion.svelte", import.meta.url), "utf8");
+
+    expect(paneSource).toMatch(/<MaviTimeline[\s\S]*\{focused\}/);
+    expect(timelineSource).toContain("focused = true");
+    expect(timelineSource).toMatch(/<MaviApproval[\s\S]*canHandleShortcuts=\{focused\}/);
+    expect(questionSource).not.toContain("KEYMAP_ACTION_EVENT");
+  });
+
+  it("observes and reviews open MaviQuestion cards while ignoring answered or declined ones", () => {
+    const paneSource = readFileSync(new URL("./MaviPane.svelte", import.meta.url), "utf8");
+    expect(paneSource).toContain(
+      `const OPEN_PROMPT_REQUEST_SELECTOR = '.mavi-approval[data-request], .mavi-question[data-state="open"][data-request]';`,
+    );
+    expect(paneSource).toContain(
+      `const OPEN_PROMPT_FALLBACK_SELECTOR = '.mavi-approval, .mavi-question[data-state="open"]';`,
+    );
+    expect(paneSource).toContain("querySelectorAll<HTMLElement>(OPEN_PROMPT_REQUEST_SELECTOR)");
+    expect(paneSource).toContain("querySelector<HTMLElement>(OPEN_PROMPT_FALLBACK_SELECTOR)");
+
+    const makeQuestion = (state: "open" | "allowed" | "denied", status: "running" | "ok" | "denied"): ToolItem => ({
+      kind: "tool",
+      id: `q-${state}`,
+      turn: 1,
+      name: "AskUserQuestion",
+      input: {
+        questions: [
+          {
+            question: "Which runner should we use?",
+            options: [{ label: "Vitest" }, { label: "Bun" }],
+          },
+        ],
+      },
+      partialInput: "",
+      status,
+      result: status === "ok" ? "Vitest" : "",
+      patch: null,
+      parentId: null,
+      approval: { requestId: `req-${state}`, state, reason: null },
+      background: false,
+      startedAt: null,
+    });
+
+    const openHtml = render(MaviQuestion, {
+      props: {
+        tool: makeQuestion("open", "running"),
+        onSubmit: async () => {},
+        onDecline: async () => {},
+      },
+    }).body;
+    expect(openHtml).toContain('class="mavi-question');
+    expect(openHtml).toContain('data-state="open"');
+    expect(openHtml).toContain('data-request="req-open"');
+
+    const answeredHtml = render(MaviQuestion, {
+      props: { tool: makeQuestion("allowed", "ok") },
+    }).body;
+    expect(answeredHtml).toContain('data-state="answered"');
+    expect(answeredHtml).not.toContain('data-state="open"');
+
+    const declinedHtml = render(MaviQuestion, {
+      props: { tool: makeQuestion("denied", "denied") },
+    }).body;
+    expect(declinedHtml).toContain('data-state="declined"');
+    expect(declinedHtml).not.toContain('data-state="open"');
   });
 });

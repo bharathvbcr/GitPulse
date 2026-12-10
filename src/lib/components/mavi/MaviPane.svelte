@@ -471,6 +471,8 @@
   // for your answer" bar points only at those that are not, so it never covers
   // or repeats a card the reader can already see. Scoped to the pane: another
   // pane's cards are another thread's.
+  const OPEN_PROMPT_REQUEST_SELECTOR = '.mavi-approval[data-request], .mavi-question[data-state="open"][data-request]';
+  const OPEN_PROMPT_FALLBACK_SELECTOR = '.mavi-approval, .mavi-question[data-state="open"]';
   let onScreen = $state<ReadonlySet<string>>(new Set());
   let requestIds = $derived(approvals.map((a) => a.approval?.requestId ?? "").join(","));
   $effect(() => {
@@ -489,7 +491,7 @@
         }
         onScreen = new Set(seen);
       });
-      for (const el of paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")) observer.observe(el);
+      for (const el of paneEl.querySelectorAll<HTMLElement>(OPEN_PROMPT_REQUEST_SELECTOR)) observer.observe(el);
     });
     return () => {
       cancelled = true;
@@ -530,8 +532,8 @@
   function reviewApproval() {
     if (!paneEl) return;
     const target =
-      [...paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")].find((el) => !onScreen.has(el.dataset.request ?? "")) ??
-      paneEl.querySelector<HTMLElement>(".mavi-approval");
+      [...paneEl.querySelectorAll<HTMLElement>(OPEN_PROMPT_REQUEST_SELECTOR)].find((el) => !onScreen.has(el.dataset.request ?? "")) ??
+      paneEl.querySelector<HTMLElement>(OPEN_PROMPT_FALLBACK_SELECTOR);
     target?.scrollIntoView({ block: "center", behavior: "smooth" });
     target?.focus({ preventScroll: true });
   }
@@ -745,6 +747,7 @@
           {thread}
           {root}
           {working}
+          {focused}
           autoScroll={maviPrefs.autoScroll}
           showThinking={maviPrefs.showThinking}
           expandTools={maviPrefs.expandTools}

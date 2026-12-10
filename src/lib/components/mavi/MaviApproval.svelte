@@ -27,6 +27,7 @@
     onAnswer,
     compact = false,
     bypass = false,
+    canHandleShortcuts = true,
   }: {
     tool: ToolItem;
     root: string | null;
@@ -34,6 +35,8 @@
     compact?: boolean;
     /** The thread runs in Bypass, so this request came from a check Bypass does not switch off. */
     bypass?: boolean;
+    /** False when the card lives in an unfocused split pane so global keymap actions only hit the focused pane. */
+    canHandleShortcuts?: boolean;
   } = $props();
 
   let busy = $state(false);
@@ -42,6 +45,7 @@
   let note = $state("");
   let error = $state<string | null>(null);
   let copied = $state(false);
+  let cardEl: HTMLElement | undefined = $state();
   let denyNoteEl: HTMLTextAreaElement | undefined = $state();
   const commandCopy = createCopyFlash((value) => (copied = value), 1600);
 
@@ -105,6 +109,9 @@
   /** The keymap's `mavi.approve` / `mavi.deny` actions, answered as the buttons would. */
   function onKeymapAction(rawEvent: Event) {
     if (busy || rawEvent.defaultPrevented) return;
+    if (!canHandleShortcuts) return;
+    if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+    if (cardEl?.closest("[inert]")) return;
     const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
     if (action === "mavi.approve") {
       rawEvent.preventDefault();
@@ -134,6 +141,7 @@
      card takes focus only programmatically (tabindex -1, the composer's Review). -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
+  bind:this={cardEl}
   class="mavi-approval gp-card overflow-hidden"
   aria-label="Permission request: {tool.name}"
   data-request={tool.approval?.requestId}

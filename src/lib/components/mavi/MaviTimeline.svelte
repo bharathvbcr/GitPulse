@@ -56,6 +56,7 @@
     thread,
     root,
     working,
+    focused = true,
     autoScroll = true,
     showThinking = true,
     expandTools = false,
@@ -75,6 +76,7 @@
     thread: ThreadState;
     root: string | null;
     working: boolean;
+    focused?: boolean;
     autoScroll?: boolean;
     showThinking?: boolean;
     expandTools?: boolean;
@@ -340,6 +342,7 @@
                 tool={row.tool}
                 {root}
                 bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}
+                canHandleShortcuts={focused}
                 onAnswer={(decision, message) => onAnswer(row.tool.approval!.requestId, decision, message)}
               />
             {/if}
