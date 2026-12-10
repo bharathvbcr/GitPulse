@@ -121,7 +121,12 @@
   import AlertLinkButton from "./health/AlertLinkButton.svelte";
   import TerminalIncidentsSection from "./health/TerminalIncidentsSection.svelte";
   import HostReliefSection from "./health/HostReliefSection.svelte";
+  import RuntimeEscalationBanner from "./health/RuntimeEscalationBanner.svelte";
   import SecretsSection from "./health/SecretsSection.svelte";
+  import { hostLoadStatus } from "../stores/hostLoadStore";
+  import { manviSteward } from "../stores/stewardStore";
+  import { hostRelief } from "../health/hostRelief";
+  import { sessionLedgerStore, terminalIncidentsStore } from "../health/terminalIncidents";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { runManviAction } from "../terminal/manviAction";
   import { formatError } from "../ui/formatError";
@@ -367,6 +372,8 @@
   let summary = $derived.by<HealthSummary | null>(() => {
     const current = report;
     if (!current) return null;
+    const termState = $terminalIncidentsStore;
+    const ledgerState = $sessionLedgerStore;
     return summarizeHealth({
       report: current,
       dependabot,
@@ -384,6 +391,20 @@
             }
           : null,
       secrets: secretsReport,
+      terminalIncidents: {
+        incidents: termState.incidents,
+        ledgerOffers: ledgerState.offers,
+        ledgerUnreconciled: ledgerState.reconcile_pending === true,
+        loadError: termState.loadError,
+        ledgerError: ledgerState.error ?? null,
+        loaded: termState.loaded,
+        recoveryErrorCount: Object.keys(termState.ledgerRowErrors).length,
+      },
+      hostLoad: {
+        status: $hostLoadStatus,
+        relief: $hostRelief,
+        steward: $manviSteward,
+      },
     });
   });
 
@@ -421,6 +442,8 @@
       "packages",
       "code-graph",
       "dead-code",
+      "terminal-incidents",
+      "host-load",
     ]) {
       ids.add(id);
     }
@@ -1528,6 +1551,14 @@
       {#if summary}
         <HealthSection id="summary">
           <HealthSummaryCard {summary} rendered={renderedSections} />
+          <RuntimeEscalationBanner
+            {summary}
+            incidents={$terminalIncidentsStore.incidents}
+            ledgerOffers={$sessionLedgerStore.offers}
+            hostLoad={$hostLoadStatus}
+            relief={$hostRelief}
+            steward={$manviSteward}
+          />
         </HealthSection>
       {/if}
       {@render githubFreshness()}
@@ -2037,12 +2068,12 @@
         {/if}
       </HealthSection>
 
-      <TerminalIncidentsSection />
+      <TerminalIncidentsSection tone={facetTone("terminal-incidents")} />
 
       <!-- Machine-wide, not this repository's: the same readings under every
            repository's Health. Last, because it is context for the findings
            above rather than one of them. -->
-      <HealthSection id="host-load">
+      <HealthSection id="host-load" tone={facetTone("host-load")}>
         <HostLoadSection />
         <HostReliefSection />
       </HealthSection>

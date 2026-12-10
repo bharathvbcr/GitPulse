@@ -1,28 +1,28 @@
 <script lang="ts">
-  import { explainError } from "../../workbench/client";
   import {
     endRequestOutcome,
     hostRelief,
+    hostReliefActionStore,
     reliefStatusKey,
     requestEndTree,
     requestPauseTree,
-    requestResumeAll,
-    type FrozenTree,
+    triggerReliefTreeAction,
+    triggerResumeAll,
   } from "../../health/hostRelief";
   import HostReliefPanel from "./HostReliefPanel.svelte";
 
   /**
    * The Health row for the memory-pressure supervisor: reads the published
    * status (kept fresh while this is on screen) and sends the "Resume all"
-   * request. What it shows is `HostReliefPanel`.
+   * request through the shared action helper. What it shows is `HostReliefPanel`.
    */
-  let requesting = $state(false);
-  // The status the request was made against. The note that it was sent lasts
-  // only while the supervisor's account is still that one: once it moves on
-  // (the pause ended, or it reported again) the note is gone.
-  let requestedAgainst = $state<string | null>(null);
+  const requesting = $derived($hostReliefActionStore.requesting);
+  const requestedAgainst = $derived($hostReliefActionStore.requestedAgainst);
   const requested = $derived(requestedAgainst !== null && requestedAgainst === reliefStatusKey($hostRelief));
-  let error = $state("");
+  const error = $derived($hostReliefActionStore.error);
+  const note = $derived($hostReliefActionStore.note);
+  const endRequest = $derived($hostReliefActionStore.endRequest);
+
   // Ages are read from the clock each time the status is read, which is as
   // often as the poll that keeps it fresh.
   const now = $derived.by(() => {
@@ -30,10 +30,8 @@
     return Date.now();
   });
 
-  let note = $state("");
   // The End request being followed: what it says is read from the published
   // status, so "requested" is never shown as "ended" and a refusal is shown.
-  let endRequest = $state<{ tree: FrozenTree; at: number } | null>(null);
   const endNote = $derived.by(() => {
     if (!endRequest) return "";
     const current = $hostRelief;
@@ -50,50 +48,6 @@
         return "End requested. Waiting for the supervisor's next check.";
     }
   });
-
-  /**
-   * End or Pause one tree: the confirm comes first (it is `requestEndTree` /
-   * `requestPauseTree`'s), and the request is only left when it is accepted.
-   */
-  async function askTree(
-    tree: FrozenTree,
-    ask: (tree: FrozenTree) => Promise<boolean>,
-    sent: string | null,
-  ) {
-    if (requesting) return;
-    requesting = true;
-    error = "";
-    note = "";
-    endRequest = null;
-    try {
-      const at = Date.now();
-      if (await ask(tree)) {
-        if (sent === null) endRequest = { tree, at };
-        else note = sent;
-      }
-    } catch (cause) {
-      error = explainError(cause);
-    } finally {
-      requesting = false;
-    }
-  }
-
-  async function resumeAll() {
-    if (requesting) return;
-    requesting = true;
-    error = "";
-    try {
-      const against = reliefStatusKey($hostRelief);
-      await requestResumeAll();
-      // The list keeps showing what the supervisor publishes; this only says
-      // the request was left for it.
-      requestedAgainst = against;
-    } catch (cause) {
-      error = explainError(cause);
-    } finally {
-      requesting = false;
-    }
-  }
 </script>
 
 <HostReliefPanel
@@ -103,7 +57,7 @@
   {requested}
   {error}
   note={endNote || note}
-  onresume={() => void resumeAll()}
-  onend={(tree) => void askTree(tree, requestEndTree, null)}
-  onpause={(tree) => void askTree(tree, requestPauseTree, "Pause requested. The supervisor pauses it on its next check, if it still qualifies.")}
+  onresume={() => void triggerResumeAll($hostRelief)}
+  onend={(tree) => void triggerReliefTreeAction(tree, requestEndTree, null)}
+  onpause={(tree) => void triggerReliefTreeAction(tree, requestPauseTree, "Pause requested. The supervisor pauses it on its next check, if it still qualifies.")}
 />

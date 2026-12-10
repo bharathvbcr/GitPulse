@@ -1,125 +1,54 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import HealthSection from "./HealthSection.svelte";
-  import { createListenerTracker } from "../../dom/listenerTracker";
   import { ShieldCheck, RotateCw } from "@lucide/svelte";
   import EmptyState from "../EmptyState.svelte";
   import ListPreviewToggle from "../ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../../ui/previewList";
-  import { describeFailure } from "../../ui/copy/describeFailure";
   import {
     describeEndState,
     describeSender,
-    dismissSessionLedgerRow,
-    loadTerminalIncidents,
-    mergeIncident,
-    reopenAllSessionLedgerOffers,
+    dismissTerminalLedgerRow,
+    reopenAllTerminalLedgerOffers,
     reopenBannerHeading,
-    reopenSessionLedgerOffer,
+    reopenTerminalLedgerOffer,
     LEDGER_UNRECONCILED_TEXT,
     offerRows,
     reopenableOffers,
     topLevelOffers,
     sessionLedgerStore,
-    subscribeSessionLedger,
-    watchTerminalIncidents,
-    type SessionLedgerOffer,
+    subscribeTerminalIncidents,
+    terminalIncidentsStore,
   } from "../../health/terminalIncidents";
+  import type { HealthTone } from "../../health/summary";
   import { launcherLabel, type LauncherKind } from "../../terminal/tabs";
-  import type { TerminalIncident } from "../../terminal/incident";
+
+  let { tone = null }: { tone?: HealthTone | null } = $props();
 
   /**
    * Terminal sessions that died together from a signal GitPulse did not send,
    * plus durable recovery offers persisted across quit, crash, or reboot.
    */
-  let incidents = $state<TerminalIncident[]>([]);
-  let loadError = $state<string | null>(null);
-  let loaded = $state(false);
   let expanded = $state(false);
   let ledgerExpanded = $state(false);
-  let reopeningRowId = $state<string | null>(null);
-  let reopeningAll = $state(false);
-  let ledgerRowErrors = $state<Record<string, string>>({});
+
+  const incidents = $derived($terminalIncidentsStore.incidents);
+  const loadError = $derived($terminalIncidentsStore.loadError);
+  const loaded = $derived($terminalIncidentsStore.loaded);
+  const reopeningRowId = $derived($terminalIncidentsStore.reopeningRowId);
+  const reopeningAll = $derived($terminalIncidentsStore.reopeningAll);
+  const ledgerRowErrors = $derived($terminalIncidentsStore.ledgerRowErrors);
 
   const ledgerOffers = $derived($sessionLedgerStore.offers);
   const ledgerUnreconciled = $derived($sessionLedgerStore.reconcile_pending === true);
   const ledgerReopenable = $derived(reopenableOffers(topLevelOffers(ledgerOffers)));
 
-  function failureLine(verb: string, object: string, cause: unknown): string {
-    const failure = describeFailure({ verb, object }, cause);
-    return failure.detail ? `${failure.headline} ${failure.detail}` : failure.headline;
-  }
-
-  async function handleReopen(offer: SessionLedgerOffer) {
-    reopeningRowId = offer.row_id;
-    try {
-      const outcome = await reopenSessionLedgerOffer(offer);
-      if (!outcome.reopened) {
-        ledgerRowErrors = { ...ledgerRowErrors, [offer.row_id]: outcome.error };
-      } else if (offer.row_id in ledgerRowErrors) {
-        const next = { ...ledgerRowErrors };
-        delete next[offer.row_id];
-        ledgerRowErrors = next;
-      }
-    } finally {
-      reopeningRowId = null;
-    }
-  }
-
-  async function handleReopenAll() {
-    reopeningAll = true;
-    try {
-      const summary = await reopenAllSessionLedgerOffers(ledgerOffers);
-      const nextErrors = { ...ledgerRowErrors };
-      for (const item of summary.results) {
-        if (!item.reopened) nextErrors[item.offer.row_id] = item.error;
-        else delete nextErrors[item.offer.row_id];
-      }
-      ledgerRowErrors = nextErrors;
-    } finally {
-      reopeningAll = false;
-    }
-  }
-
-  async function handleDismiss(rowId: string) {
-    if (rowId in ledgerRowErrors) {
-      const next = { ...ledgerRowErrors };
-      delete next[rowId];
-      ledgerRowErrors = next;
-    }
-    try {
-      await dismissSessionLedgerRow(rowId);
-    } catch (cause) {
-      ledgerRowErrors = { ...ledgerRowErrors, [rowId]: failureLine("dismiss", "session offer", cause) };
-    }
-  }
-
   onMount(() => {
-    const listeners = createListenerTracker();
-    listeners.track(subscribeSessionLedger());
-    // Live events that arrive while the first read is in flight must survive it.
-    void watchTerminalIncidents((incident) => {
-      incidents = mergeIncident(incidents, incident);
-    })
-      .then((stop) => listeners.track(stop))
-      .catch((cause) => {
-        loadError = failureLine("watch", "terminal incidents", cause);
-      });
-    loadTerminalIncidents()
-      .then((rows) => {
-        incidents = rows.reduce((merged, row) => mergeIncident(merged, row), incidents);
-      })
-      .catch((cause) => {
-        loadError = failureLine("read", "terminal incidents", cause);
-      })
-      .finally(() => {
-        loaded = true;
-      });
-    return () => listeners.dispose();
+    return subscribeTerminalIncidents();
   });
 </script>
 
-<HealthSection id="terminal-incidents">
+<HealthSection id="terminal-incidents" {tone}>
   {#if loadError}
     <div role="alert" class="gp-notice" data-tone="unknown">
       <div class="min-w-0 flex-1">{loadError}</div>
@@ -141,7 +70,7 @@
             data-size="sm"
             data-testid="health-reopen-all-btn"
             disabled={reopeningAll}
-            onclick={() => void handleReopenAll()}
+            onclick={() => void reopenAllTerminalLedgerOffers(ledgerOffers)}
           >
             <RotateCw size={12} /> {reopenBannerHeading(ledgerReopenable.length)}
           </button>
@@ -186,7 +115,7 @@
                     data-size="sm"
                     data-testid="health-ledger-reopen-btn"
                     disabled={reopeningAll || reopeningRowId === offer.row_id}
-                    onclick={() => void handleReopen(offer)}
+                    onclick={() => void reopenTerminalLedgerOffer(offer)}
                   >
                     <RotateCw size={12} /> Reopen
                   </button>
@@ -198,7 +127,7 @@
                   data-testid="health-ledger-dismiss-btn"
                   aria-label="Dismiss session offer"
                   title="Dismiss"
-                  onclick={() => void handleDismiss(offer.row_id)}
+                  onclick={() => void dismissTerminalLedgerRow(offer.row_id)}
                 >✕</button>
               </div>
             </div>

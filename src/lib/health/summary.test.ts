@@ -488,3 +488,311 @@ describe("summarizeHealth — every facet has a jump target", () => {
     }
   });
 });
+
+describe("summarizeHealth — runtime telemetry facets (terminal-incidents and host-load)", () => {
+  const calmHostStatus = () => ({
+    platform: "governed" as const,
+    role: "reader" as const,
+    sensor: { state: "fresh" as const, age_ms: 500, level: "normal" as const, enabled: true, reason: null },
+    pressure: "normal" as const,
+    governor: {
+      verdict: {
+        admit: true,
+        shed: { background: false, reactive: false, cause: null },
+        reason: "healthy" as const,
+        tier: "clear" as const,
+        binding: null,
+        sensor: "fresh" as const,
+        age_ms: 500,
+        message: "memory pressure normal",
+        warnings: [],
+      },
+      refusing_for_s: null,
+      notice: false,
+      largest_foreign: null,
+      override_remaining_s: null,
+    },
+    profile: {
+      tier: "roomy" as const,
+      basis: "memory" as const,
+      memory_bytes: 36 * 2 ** 30,
+      logical_cores: 12,
+      budgets: { gpu_contexts: 8, gpu_hide_grace_ms: 300_000, graph_cache_repositories: 6 },
+    },
+    snapshot_path: null,
+    writer: null,
+    writer_is_self: false,
+    snapshot: null,
+    procs: null,
+    tick: { ticks: 10, overruns: 0, missed: 0, last_us: 1000, max_us: 2000, cpu_ns: 1000 },
+    problems: [],
+    previous_boot: null,
+  });
+
+  const calmRuntime = () => ({
+    terminalIncidents: {
+      incidents: [],
+      ledgerOffers: [],
+      ledgerUnreconciled: false,
+      loadError: null,
+      ledgerError: null,
+      loaded: true,
+    },
+    hostLoad: {
+      status: calmHostStatus(),
+      relief: { state: "absent" as const },
+      steward: null,
+    },
+  });
+
+  const sampleOffer = (over: Record<string, unknown> = {}) => ({
+    row_id: "row-1",
+    terminal_id: "term-1",
+    launcher: "claude",
+    native_id: "native-1",
+    repo_path: "/work/repo",
+    start_dir: null,
+    cwd: "/work/repo",
+    mode: "edit",
+    started_at: 1000,
+    ended_at: 2000,
+    end_state: "exited_signal" as const,
+    signal: "SIGKILL",
+    resumable: true,
+    reason: null,
+    last_error: null,
+    ...over,
+  });
+
+  const samplePausedTree = () => ({
+    pid: 4242,
+    start_us: 7,
+    agent_root_pid: 4000,
+    terminal_session_id: "term-4000",
+    repo_path: "/work/repo",
+    command: "cargo test --workspace",
+    footprint_bytes: 4 * 1024 ** 3,
+    since_ms: 900_000,
+    advised_only: false,
+  });
+
+  const sampleReliefStatus = (over: Record<string, unknown> = {}) => ({
+    version: 1,
+    written_at_ms: 1_000_000,
+    writer_pid: 321,
+    writer_start_us: 100,
+    mode: "act" as const,
+    rung: "freeze" as const,
+    binding: "memory_pressure" as const,
+    slowed: 0,
+    would_slow: 0,
+    frozen: [samplePausedTree()],
+    last_action: null,
+    failures: [],
+    cap_hits: 0,
+    ...over,
+  });
+
+  it("includes both runtime facets and stays clear when runtime telemetry is calm", () => {
+    const summary = summarizeHealth(cleanInput(calmRuntime()));
+    expect(summary.facets).toHaveLength(9);
+    expect(summary.clearClaimable).toBe(true);
+    expect(summary.tone).toBe("clear");
+    expect(facet(cleanInput(calmRuntime()), "terminal-incidents")).toMatchObject({
+      tone: "clear",
+      value: "none",
+    });
+    expect(facet(cleanInput(calmRuntime()), "host-load")).toMatchObject({
+      tone: "clear",
+      value: "calm",
+    });
+  });
+
+  it.each<[string, Partial<HealthSummaryInput>, string, HealthTone]>([
+    [
+      "externally killed terminal sessions exist",
+      {
+        ...calmRuntime(),
+        terminalIncidents: {
+          ...calmRuntime().terminalIncidents,
+          incidents: [
+            {
+              id: "inc-1",
+              signal: "SIGKILL",
+              at_ms: 1_000_000,
+              session_ids: ["t1", "t2"],
+              sender: null,
+              sender_note: "unknown",
+            },
+          ],
+        },
+      },
+      "terminal-incidents",
+      "critical",
+    ],
+    [
+      "reopenable session ledger offers exist",
+      {
+        ...calmRuntime(),
+        terminalIncidents: {
+          ...calmRuntime().terminalIncidents,
+          ledgerOffers: [sampleOffer()],
+        },
+      },
+      "terminal-incidents",
+      "warn",
+    ],
+    [
+      "corrupt unreadable ledger rows exist",
+      {
+        ...calmRuntime(),
+        terminalIncidents: {
+          ...calmRuntime().terminalIncidents,
+          ledgerOffers: [sampleOffer({ end_state: "unreadable", resumable: false, native_id: null })],
+        },
+      },
+      "terminal-incidents",
+      "critical",
+    ],
+    [
+      "session ledger is unreconciled",
+      {
+        ...calmRuntime(),
+        terminalIncidents: {
+          ...calmRuntime().terminalIncidents,
+          ledgerUnreconciled: true,
+        },
+      },
+      "terminal-incidents",
+      "unknown",
+    ],
+    [
+      "terminal incidents failed to load",
+      {
+        ...calmRuntime(),
+        terminalIncidents: {
+          ...calmRuntime().terminalIncidents,
+          loadError: "IPC unavailable",
+        },
+      },
+      "terminal-incidents",
+      "unknown",
+    ],
+    [
+      "memory protection paused a build",
+      {
+        ...calmRuntime(),
+        hostLoad: {
+          ...calmRuntime().hostLoad,
+          relief: { state: "fresh", status: sampleReliefStatus() },
+        },
+      },
+      "host-load",
+      "critical",
+    ],
+    [
+      "memory protection status is unreadable",
+      {
+        ...calmRuntime(),
+        hostLoad: {
+          ...calmRuntime().hostLoad,
+          relief: { state: "unreadable", reason: "corrupt json" },
+        },
+      },
+      "host-load",
+      "unknown",
+    ],
+    [
+      "memory protection status is stale",
+      {
+        ...calmRuntime(),
+        hostLoad: {
+          ...calmRuntime().hostLoad,
+          relief: {
+            state: "stale",
+            status: sampleReliefStatus({ rung: "none", frozen: [] }),
+            age_ms: 120_000,
+            cause: "age",
+          },
+        },
+      },
+      "host-load",
+      "unknown",
+    ],
+    [
+      "Manvi system steward critical throttling is active",
+      {
+        ...calmRuntime(),
+        hostLoad: {
+          ...calmRuntime().hostLoad,
+          steward: {
+            critical_throttle_active: true,
+            throttled_count: 3,
+          } as never,
+        },
+      },
+      "host-load",
+      "critical",
+    ],
+    [
+      "host load governor refuses new launches",
+      {
+        ...calmRuntime(),
+        hostLoad: {
+          ...calmRuntime().hostLoad,
+          status: {
+            ...calmHostStatus(),
+            governor: {
+              ...calmHostStatus().governor,
+              verdict: {
+                ...calmHostStatus().governor.verdict,
+                admit: false,
+                tier: "severe",
+                binding: "swap",
+                reason: "pressure",
+                message: "swap is nearly full",
+              },
+            },
+          },
+        },
+      },
+      "host-load",
+      "critical",
+    ],
+    [
+      "host load status has not been read yet",
+      {
+        ...calmRuntime(),
+        hostLoad: {
+          ...calmRuntime().hostLoad,
+          status: null,
+        },
+      },
+      "host-load",
+      "unknown",
+    ],
+    [
+      "host load sampler reports problems",
+      {
+        ...calmRuntime(),
+        hostLoad: {
+          ...calmRuntime().hostLoad,
+          status: {
+            ...calmHostStatus(),
+            problems: ["trace ring had a gap"],
+          },
+        },
+      },
+      "host-load",
+      "warn",
+    ],
+  ])("blocks clearClaimable when %s", (_label, override, facetId, expectedTone) => {
+    const summary = summarizeHealth(cleanInput(override));
+    expect(summary.clearClaimable).toBe(false);
+    expect(summary.tone).toBe(expectedTone);
+    const f = summary.facets.find((item) => item.id === facetId)!;
+    expect(f.tone).toBe(expectedTone);
+    expect(f.caveat).toBeTruthy();
+    expect(summary.caveats.length).toBeGreaterThan(0);
+  });
+});
