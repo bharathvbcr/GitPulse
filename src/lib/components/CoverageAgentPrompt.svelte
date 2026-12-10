@@ -9,6 +9,7 @@
   import { PROVIDER_LABELS } from "../workbench/taskHandoff";
   import { describeFailure, type FailureCopy } from "../ui/copy/describeFailure";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
+  import ActionButton from "./ActionButton.svelte";
   import Checkbox from "./Checkbox.svelte";
 
   let { repoPath, report, exclusions = [], scanFailed = false, focus, selectedScope = $bindable(false), onRescan, scanning = false }: {
@@ -115,30 +116,31 @@
     <select aria-label="Coverage coding agent" bind:value={launcher} class="gp-select max-w-40">
       {#each PROMPT_LAUNCHERS as kind (kind)}<option value={kind}>{PROVIDER_LABELS[kind]}</option>{/each}
     </select>
-    <button
-      type="button"
-      class="gp-btn"
-      data-variant="primary"
-      data-size="sm"
-      aria-label={`Run in ${PROVIDER_LABELS[launcher]}`}
+    <ActionButton
+      variant="primary"
+      size="sm"
+      label={actionLabel}
+      accessibleContext={`in ${PROVIDER_LABELS[launcher]}`}
       title="Runs in Waylode’s terminal with this repository as the working directory"
       disabled={!repoPath || launching}
       onclick={() => void runAgent(launcher)}
     >
-      {#if launching}<LoaderCircle size={12} class="animate-spin" />{:else}<Terminal size={12} />{/if} {actionLabel}
-    </button>
-    <button
-      type="button"
-      class="gp-btn"
-      data-size="sm"
+      {#snippet icon()}
+        {#if launching}<LoaderCircle size={12} class="animate-spin" />{:else}<Terminal size={12} />{/if}
+      {/snippet}
+    </ActionButton>
+    <ActionButton
+      size="sm"
+      label={copied ? "Copied" : "Copy prompt"}
+      accessibleContext="for coding agent"
       title="Copy the prompt for an agent session you already have open"
       disabled={!repoPath || copying}
       onclick={() => void copyPrompt()}
-      aria-label={copied ? "Agent prompt copied" : "Copy agent prompt"}
     >
-      {#if copying}<LoaderCircle size={12} class="animate-spin" />{:else if copied}<Check size={12} />{:else}<Clipboard size={12} />{/if}
-      {copied ? "Copied" : "Copy prompt"}
-    </button>
+      {#snippet icon()}
+        {#if copying}<LoaderCircle size={12} class="animate-spin" />{:else if copied}<Check size={12} />{:else}<Clipboard size={12} />{/if}
+      {/snippet}
+    </ActionButton>
     {#if focus}
       <span class="gp-chip min-w-0" data-tone="neutral" title="Scope the prompt to {focus.file.path}">
         <Checkbox id={focusId} ariaLabel="Focus on {focus.file.path}" checked={selectedScope} onchange={(next) => { selectedScope = next; }} />

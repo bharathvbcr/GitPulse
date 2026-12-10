@@ -47,6 +47,7 @@
   import { fetchAgentPeers, partitionPeersByLiveness } from "../agents/collaboration";
   import { terminalLaunchRequests } from "../terminal/launchRequests";
   import type { SessionKind, TabKind } from "../terminal/tabs";
+  import ActionButton from "./ActionButton.svelte";
   import AgentInbox from "./AgentInbox.svelte";
   import LauncherIcon from "./LauncherIcon.svelte";
   import PageHeader from "./PageHeader.svelte";
@@ -1190,23 +1191,23 @@
                 </div>
                 <div class="flex items-center gap-1 shrink-0 ml-auto">
                   {#if primaryAction}
-                    <button
-                      type="button"
-                      class="gp-btn"
-                      data-size="sm"
+                    <ActionButton
+                      size="sm"
                       data-action={primaryAction.kind}
-                      aria-label={primaryAction.ariaLabel}
+                      label={primaryAction.kind === "start" && starting === primaryAction.target.id ? "Starting…" : primaryAction.label}
+                      accessibleContext={primaryAction.accessibleContext}
                       title={primaryAction.title}
                       disabled={primaryAction.kind === "start" && starting !== null}
                       onclick={() => runAction(primaryAction)}
                     >
-                      {#if primaryAction.kind === "terminal"}<SquareTerminal size={11} />
-                      {:else if primaryAction.kind === "task"}<ListChecks size={11} />
-                      {:else if primaryAction.kind === "start"}<Play size={11} />
-                      {:else if primaryAction.kind === "review"}<FileDiff size={11} />
-                      {:else}<FolderOpen size={11} />{/if}
-                      <span>{primaryAction.kind === "start" && starting === primaryAction.target.id ? "Starting…" : primaryAction.label}</span>
-                    </button>
+                      {#snippet icon()}
+                        {#if primaryAction.kind === "terminal"}<SquareTerminal size={11} />
+                        {:else if primaryAction.kind === "task"}<ListChecks size={11} />
+                        {:else if primaryAction.kind === "start"}<Play size={11} />
+                        {:else if primaryAction.kind === "review"}<FileDiff size={11} />
+                        {:else}<FolderOpen size={11} />{/if}
+                      {/snippet}
+                    </ActionButton>
                   {/if}
                   {#if isInformationalRow(row)}
                     <button
@@ -1463,22 +1464,23 @@
                 </span>
                 <span class="mt-1 flex flex-wrap gap-1" data-testid="agents-row-actions">
                   {#each agentRowActions(row, row.parentId ? rowsById.get(row.parentId) ?? null : null, $interfaceStore.terminalLauncher) as action (action.kind)}
-                    <button
-                      type="button"
-                      class="gp-btn" data-size="sm"
+                    <ActionButton
+                      size="sm"
                       data-action={action.kind}
-                      aria-label={action.ariaLabel}
+                      label={action.kind === "start" && starting === action.target.id ? "Starting…" : action.label}
+                      accessibleContext={action.accessibleContext}
                       title={action.title}
                       disabled={action.kind === "start" && starting !== null}
                       onclick={() => runAction(action)}
                     >
-                      {#if action.kind === "terminal"}<SquareTerminal size={11} />
-                      {:else if action.kind === "task"}<ListChecks size={11} />
-                      {:else if action.kind === "start"}<Play size={11} />
-                      {:else if action.kind === "review"}<FileDiff size={11} />
-                      {:else}<FolderOpen size={11} />{/if}
-                      <span>{action.kind === "start" && starting === action.target.id ? "Starting…" : action.label}</span>
-                    </button>
+                      {#snippet icon()}
+                        {#if action.kind === "terminal"}<SquareTerminal size={11} />
+                        {:else if action.kind === "task"}<ListChecks size={11} />
+                        {:else if action.kind === "start"}<Play size={11} />
+                        {:else if action.kind === "review"}<FileDiff size={11} />
+                        {:else}<FolderOpen size={11} />{/if}
+                      {/snippet}
+                    </ActionButton>
                   {/each}
                 </span>
                   </span>

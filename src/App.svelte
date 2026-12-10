@@ -48,6 +48,7 @@
   import { createLazyMenuCommands } from "./lib/desktop/menuCommandsLazy";
   import { repoWindowTitle, syncWindowChrome } from "./lib/desktop/windowChrome";
   import Logo from "./lib/components/Logo.svelte";
+  import ActionButton from "./lib/components/ActionButton.svelte";
   import HarnessBadge from "./lib/components/HarnessBadge.svelte";
   import Sidebar from "./lib/components/Sidebar.svelte";
   import RepoPaneRecovery from "./lib/components/RepoPaneRecovery.svelte";
@@ -1820,23 +1821,19 @@
       <!-- "When recorded" hides this only while the log is genuinely empty,
            errors and warnings alike; the palette opens Diagnostics either way. -->
       {#if showsDiagnosticsButton($interfaceStore.diagnosticsButton, $diagnostics.length)}
-      <button
+      <ActionButton
         onclick={() => (isDiagnosticsOpen = true)}
         title="Diagnostics — errors, warnings and crash logs"
-        aria-label="Open Diagnostics"
+        ariaLabel="Open Diagnostics"
+        badge={diagnosticErrorCount > 0 ? (diagnosticErrorCount > 99 ? "99+" : String(diagnosticErrorCount)) : undefined}
+        badgeLabel={diagnosticErrorCount > 0 ? `${diagnosticErrorCount === 1 ? "error" : "errors"} recorded` : undefined}
+        badgeTitle={diagnosticErrorCount > 0 ? `${diagnosticErrorCount} error${diagnosticErrorCount === 1 ? "" : "s"} recorded` : undefined}
+        badgeClass="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-danger text-white text-micro leading-[15px] font-semibold text-center"
         data-waylode-protected="true"
-        class="gp-icon-btn relative"
+        class="relative"
       >
-        <Bug size={14} />
-        {#if diagnosticErrorCount > 0}
-          <span
-            class="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-danger text-white text-micro leading-[15px] font-semibold text-center"
-            title="{diagnosticErrorCount} error{diagnosticErrorCount === 1 ? '' : 's'} recorded"
-          >
-            {diagnosticErrorCount > 99 ? "99+" : diagnosticErrorCount}
-          </span>
-        {/if}
-      </button>
+        {#snippet icon()}<Bug size={14} />{/snippet}
+      </ActionButton>
       {/if}
     </div>
     </div>

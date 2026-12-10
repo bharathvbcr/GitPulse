@@ -31,7 +31,9 @@ export interface AgentRowAction {
   kind: AgentRowActionKind;
   /** Visible button text. */
   label: string;
-  /** Accessible name: says which row it acts on. */
+  /** Extra screen-reader context appended after `label` by `ActionButton`. */
+  accessibleContext: string;
+  /** Accessible name: visible `label` followed by `accessibleContext`. */
   ariaLabel: string;
   /** Hover text: what the click does and what it does not. */
   title: string;
@@ -55,13 +57,15 @@ function startAction(row: AgentRow, defaultLauncher: SessionKind): AgentRowActio
   const label = launcher === "shell"
     ? "Open terminal"
     : occupied ? `Start another ${name}` : `Start ${name}`;
+  const accessibleContext = `in ${row.checkout} for ${row.session}`;
   const already = occupied
     ? ` ${plural(row.outsideSessions, "agent process", "agent processes")} started outside this window ${row.outsideSessions === 1 ? "is" : "are"} already running there.`
     : "";
   return {
     kind: "start",
     label,
-    ariaLabel: `${label} in ${row.checkout} for ${row.session}`,
+    accessibleContext,
+    ariaLabel: `${label} ${accessibleContext}`,
     title: `Opens ${row.checkoutPath} and starts ${launcher === "shell" ? "a shell" : name} in its terminal dock.${already}`,
     target: row,
     launcher,
@@ -84,38 +88,50 @@ export function agentRowActions(
     // A child process: nothing here attaches to it, so the moves are its
     // parent's, said as the parent's.
     if (parent && (parent.liveKey || parent.taskRunId)) {
+      const label = "Show parent terminal";
+      const accessibleContext = `of ${parent.session}, which ${row.session} runs under`;
       actions.push({
         kind: "terminal",
-        label: "Show parent terminal",
-        ariaLabel: `Show the terminal of ${parent.session}, which ${row.session} runs under`,
+        label,
+        accessibleContext,
+        ariaLabel: `${label} ${accessibleContext}`,
         title: `Shows ${parent.session}. This child process has no terminal of its own here.`,
         target: parent,
       });
     }
     if (parent?.taskRunId) {
+      const label = "Open parent task";
+      const accessibleContext = `of ${parent.session}, which ${row.session} runs under`;
       actions.push({
         kind: "task",
-        label: "Open parent task",
-        ariaLabel: `Open the task of ${parent.session}, which ${row.session} runs under`,
+        label,
+        accessibleContext,
+        ariaLabel: `${label} ${accessibleContext}`,
         title: `Opens the task ${parent.session} runs for.`,
         target: parent,
       });
     }
   } else {
     if (row.liveKey || row.taskRunId) {
+      const label = "Show terminal";
+      const accessibleContext = `for ${row.session}`;
       actions.push({
         kind: "terminal",
-        label: "Show terminal",
-        ariaLabel: `Show terminal for ${row.session}`,
+        label,
+        accessibleContext,
+        ariaLabel: `${label} ${accessibleContext}`,
         title: row.liveKey ? "Brings this terminal on screen." : "Shows this run's terminal, starting it if it is not open here.",
         target: row,
       });
     }
     if (row.taskRunId) {
+      const label = "Open task";
+      const accessibleContext = `for ${row.session}`;
       actions.push({
         kind: "task",
-        label: "Open task",
-        ariaLabel: `Open task for ${row.session}`,
+        label,
+        accessibleContext,
+        ariaLabel: `${label} ${accessibleContext}`,
         title: "Opens the task this run belongs to.",
         target: row,
       });
@@ -129,20 +145,26 @@ export function agentRowActions(
 
   if (row.origin !== "session" && row.checkoutPath && row.dirtyKnown && (row.dirtyFiles ?? 0) > 0) {
     const files = plural(row.dirtyFiles ?? 0, "change", "changes");
+    const label = `Review ${files}`;
+    const accessibleContext = `in ${row.checkout} for ${row.session}`;
     actions.push({
       kind: "review",
-      label: `Review ${files}`,
-      ariaLabel: `Review ${files} in ${row.checkout} for ${row.session}`,
+      label,
+      accessibleContext,
+      ariaLabel: `${label} ${accessibleContext}`,
       title: `Opens ${row.checkoutPath} on its uncommitted changes.`,
       target: row,
     });
   }
 
   if (row.checkoutPath) {
+    const label = "Open checkout";
+    const accessibleContext = `${row.checkout} for ${row.session}`;
     actions.push({
       kind: "checkout",
-      label: "Open checkout",
-      ariaLabel: `Open checkout ${row.checkout} for ${row.session}`,
+      label,
+      accessibleContext,
+      ariaLabel: `${label} ${accessibleContext}`,
       title: `Opens ${row.checkoutPath} as a repository tab. Starts nothing.`,
       target: row,
     });
