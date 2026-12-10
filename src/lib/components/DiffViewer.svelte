@@ -388,10 +388,12 @@
   import { sendToAgentFromPage } from "../terminal/sendFromPage";
   import { composeMaviThread } from "../mavi/navigate";
   import { stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
+  import ReviewInspectorPanel from "./ReviewInspectorPanel.svelte";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
     type AddReviewCommentInput,
+    type ReviewComment,
     type ReviewCommentSide,
   } from "../diff/reviewComments";
   import { toastStore } from "../stores/toastStore";
@@ -1134,6 +1136,60 @@
   let commentDraftNote = $state("");
   let commentsDrawerOpen = $state(false);
   let sendingReviewComments = $state(false);
+  let activeCommentId = $state<string | null>(null);
+  let pendingJumpComment = $state<ReviewComment | null>(null);
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    if (repo) {
+      reviewCommentsStore.bindScopeRepo(reviewScopeKey, repo);
+      void reviewCommentsStore.hydrateRepo(repo);
+    }
+  });
+
+  function findLineIndexForComment(comment: ReviewComment): number | null {
+    let fallbackFileIndex: number | null = null;
+    for (let i = 0; i < lines.length; i += 1) {
+      const info = lineAnchorInfo(i);
+      if (!info || info.filePath !== comment.filePath) continue;
+      if (fallbackFileIndex === null) fallbackFileIndex = i;
+      if (
+        info.side === comment.side &&
+        info.lineNumber >= comment.startLine &&
+        info.lineNumber <= comment.endLine
+      ) {
+        return i;
+      }
+    }
+    if (fallbackFileIndex !== null) return fallbackFileIndex;
+    const section = outline.files.find((f) => f.path === comment.filePath);
+    return section ? section.startLine : null;
+  }
+
+  function jumpToReviewComment(comment: ReviewComment): void {
+    activeCommentId = comment.id;
+    const localIndex = findLineIndexForComment(comment);
+    if (localIndex !== null) {
+      pendingJumpComment = null;
+      scrollToLine(localIndex);
+      return;
+    }
+    const entry = rail.entries.find((e) => e.path === comment.filePath);
+    if (entry) {
+      pendingJumpComment = comment;
+      openRailEntry(entry);
+    }
+  }
+
+  $effect(() => {
+    const target = pendingJumpComment;
+    if (!target || pending || lines.length === 0) return;
+    const idx = findLineIndexForComment(target);
+    if (idx !== null) {
+      pendingJumpComment = null;
+      scrollToLine(idx);
+    }
+  });
 
   function lineAnchorInfo(index: number): {
     filePath: string;
@@ -1228,12 +1284,23 @@
           sendToMavi: (text) => composeMaviThread(text),
         },
       );
-      if (res.sent) {
-        toastStore.success(
-          target === "mavi"
-            ? `Opened Mavi composer with ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"}.`
-            : `Sent ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"} to agent.`,
-        );
+      if (res.error) {
+        toastStore.error(res.error);
+      } else if (res.sent) {
+        const countLabel = `${res.includedCount} review comment${res.includedCount === 1 ? "" : "s"}`;
+        if (res.mode === "file-bundle" && res.bundlePath) {
+          toastStore.success(
+            target === "mavi"
+              ? `Opened Mavi composer with ${countLabel} in one bundle (${res.bundlePath}).`
+              : `Sent ${countLabel} to agent in one bundle (${res.bundlePath}).`,
+          );
+        } else {
+          toastStore.success(
+            target === "mavi"
+              ? `Opened Mavi composer with ${countLabel}.`
+              : `Sent ${countLabel} to agent.`,
+          );
+        }
       }
     } finally {
       sendingReviewComments = false;
@@ -2676,7 +2743,7 @@
             title="Show or hide anchored review comments"
           >
             <MessageSquare size={13} />
-            <span>{reviewComments.length} comment{reviewComments.length === 1 ? "" : "s"}</span>
+            <span>Review Inspector ({reviewComments.length})</span>
           </button>
           <button
             type="button"
@@ -3080,6 +3147,26 @@
         {/if}
       </div>
     </div>
+
+    {#if commentsDrawerOpen && reviewComments.length > 0}
+      <div class="shrink-0 h-full" data-testid="diff-review-comments-drawer">
+        <ReviewInspectorPanel
+          comments={reviewComments}
+          label={changeLabel}
+          {activeCommentId}
+          sending={sendingReviewComments}
+          onJump={jumpToReviewComment}
+          onUpdate={(id, note) => reviewCommentsStore.update(reviewScopeKey, id, note)}
+          onRemove={(id) => reviewCommentsStore.remove(reviewScopeKey, id)}
+          onClear={() => {
+            reviewCommentsStore.clearScope(reviewScopeKey);
+            commentsDrawerOpen = false;
+          }}
+          onSend={(target) => void sendReviewComments(target)}
+          onClose={() => (commentsDrawerOpen = false)}
+        />
+      </div>
+    {/if}
   </div>
 
   <!-- Anchored comment composer -->
@@ -3133,74 +3220,6 @@
           Add comment
         </button>
       </div>
-    </div>
-  {/if}
-
-  <!-- Review comments drawer across files -->
-  {#if commentsDrawerOpen && reviewComments.length > 0}
-    <div
-      class="shrink-0 max-h-52 overflow-y-auto bg-surface/85 px-3 py-2 font-sans text-xs space-y-1.5"
-      data-testid="diff-review-comments-drawer"
-    >
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <span class="font-semibold text-textPrimary">
-          Anchored review comments ({reviewComments.length})
-        </span>
-        <div class="flex items-center gap-1.5">
-          <button
-            type="button"
-            class="gp-btn"
-            data-variant="primary"
-            data-size="sm"
-            disabled={sendingReviewComments}
-            onclick={() => void sendReviewComments("terminal")}
-          >
-            <Send size={12} />
-            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
-          </button>
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            disabled={sendingReviewComments}
-            data-testid="diff-send-review-comments-mavi"
-            onclick={() => void sendReviewComments("mavi")}
-          >
-            Send to Mavi
-          </button>
-          <button
-            type="button"
-            class="gp-btn"
-            data-variant="ghost"
-            data-size="sm"
-            onclick={() => {
-              reviewCommentsStore.clearScope(reviewScopeKey);
-              commentsDrawerOpen = false;
-            }}
-          >
-            Clear all
-          </button>
-        </div>
-      </div>
-      {#each reviewComments as comment (comment.id)}
-        <div class="flex items-start justify-between gap-2 rounded-lg border border-edge bg-background px-2.5 py-1.5">
-          <div class="min-w-0 flex-1">
-            <div class="font-mono text-micro text-accent">
-              {comment.filePath}:{comment.startLine}{comment.endLine > comment.startLine ? `-${comment.endLine}` : ""}
-            </div>
-            <p class="mt-0.5 text-meta text-textPrimary whitespace-pre-wrap break-words">{comment.note}</p>
-          </div>
-          <button
-            type="button"
-            class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
-            data-size="sm"
-            aria-label={`Remove comment on ${comment.filePath}:${comment.startLine}`}
-            onclick={() => reviewCommentsStore.remove(reviewScopeKey, comment.id)}
-          >
-            <Trash2 size={11} />
-          </button>
-        </div>
-      {/each}
     </div>
   {/if}
 

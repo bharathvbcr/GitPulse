@@ -589,6 +589,18 @@ pub fn run() {
             if let Err(error) = storage::hygiene::global::start_scheduler() {
                 log::error!("Cleaner scheduler failed to start: {error}", error = error.message());
             }
+            if let Err(error) = supervisor::spawn_once(
+                "review-bundle-prune",
+                "prune stale review handoff bundles",
+                || {
+                    let removed = diff::review_session::prune_review_bundles();
+                    if removed > 0 {
+                        log::info!(target: "review", "pruned {removed} stale review bundle file(s)");
+                    }
+                },
+            ) {
+                log::warn!(target: "review", "review bundle pruning did not start: {error}");
+            }
             if let Err(e) = desktop::install_menu(app.handle()) {
                 log::error!(target: "setup", "menu installation failed: {e}");
                 return Err(e.into());
@@ -795,6 +807,10 @@ pub fn run() {
             cmd_branch_cleanup_plan,
             cmd_tag_cleanup_plan,
             cmd_review_outgoing_commits,
+            cmd_review_session_load,
+            cmd_review_session_save,
+            cmd_review_session_clear,
+            cmd_review_session_write_bundle,
             cmd_fetch,
             cmd_auto_fetch,
             cmd_pull,
