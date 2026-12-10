@@ -378,9 +378,12 @@ export function pipedDownloads(yaml) {
  * @returns {string[]}
  */
 export function workflowPolicyFindings(dir) {
+  const missingPermissions = new Set(workflowsMissingPermissions(dir));
   return workflowFiles(dir).flatMap((name) => {
     const text = readFileSync(path.join(dir, name), "utf8");
     return [
+      ...(missingPermissions.has(name) ? [`${name}: missing workflow-level permissions block`] : []),
+      ...topLevelPermissionFindings(text).map((issue) => `${name}: ${issue}`),
       ...pipedDownloads(text).map((line) => `${name}: runs a download without checking it (${line})`),
       ...unpinnedActions(text).map((ref) => `${name}: ${ref} is not pinned to a 40-character commit SHA`),
       ...checkoutsPersistingCredentials(text).map(
@@ -721,6 +724,65 @@ export function parseWorkflowYaml(text) {
   const rest = peek();
   if (rest) throw fail(rest, "unexpected content after the document");
   return root;
+}
+
+/**
+ * Validates that any top-level `permissions:` declaration in `yaml` is strictly
+ * read-only: either `{}` or a block mapping whose values are `"read"` or
+ * `"none"`. Rejects `read-all`, `write-all`, any top-level `write` scope,
+ * non-empty flow maps, sequences, and YAML parse errors. Job-level
+ * `permissions:` overrides are left alone for publishing and analysis jobs.
+ *
+ * @param {string} yaml
+ * @returns {string[]}
+ */
+export function topLevelPermissionFindings(yaml) {
+  /** @type {YamlNode} */
+  let root;
+  try {
+    root = parseWorkflowYaml(yaml);
+  } catch (error) {
+    if (!(error instanceof YamlError)) throw error;
+    return [`cannot be parsed (${error.message}); top-level permissions could not be validated`];
+  }
+  if (!(root instanceof Map)) {
+    return ["workflow root must be a YAML mapping; top-level permissions could not be validated"];
+  }
+  const permissions = root.get("permissions");
+  if (permissions === undefined) return [];
+  if (Array.isArray(permissions)) {
+    return ["top-level permissions must be '{}' or a mapping with only 'read' or 'none' values (got sequence)"];
+  }
+  if (!(permissions instanceof Map)) {
+    if (permissions.kind === "flow") {
+      if (/^\{\s*\}$/.test(permissions.text)) return [];
+      return [`top-level permissions must be '{}' or a mapping with only 'read' or 'none' values (got ${permissions.text})`];
+    }
+    const got = permissions.value === "" ? "empty value" : JSON.stringify(permissions.value);
+    return [`top-level permissions must be '{}' or a mapping with only 'read' or 'none' values (got ${got})`];
+  }
+  /** @type {string[]} */
+  const findings = [];
+  for (const [scope, level] of permissions.entries()) {
+    const isAllowed =
+      !Array.isArray(level) &&
+      !(level instanceof Map) &&
+      level.kind === "scalar" &&
+      (level.value === "read" || level.value === "none");
+    if (!isAllowed) {
+      const got = Array.isArray(level)
+        ? "sequence"
+        : level instanceof Map
+          ? "mapping"
+          : level.kind === "flow"
+            ? level.text
+            : level.value === ""
+              ? "empty value"
+              : JSON.stringify(level.value);
+      findings.push(`top-level permissions.${scope} must be "read" or "none" (got ${got})`);
+    }
+  }
+  return findings;
 }
 
 /**

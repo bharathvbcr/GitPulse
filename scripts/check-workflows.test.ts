@@ -12,6 +12,7 @@ import {
   hasWorkflowLevelPermissions,
   interpret,
   pipedDownloads,
+  topLevelPermissionFindings,
   unpinnedActions,
   workflowFiles,
   workflowPolicyFindings,
@@ -71,6 +72,47 @@ describe("check:workflows", () => {
 
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     expect(workflowsMissingPermissions(dir)).toEqual([]);
+  });
+
+  it("enforces strictly read-only top-level permissions while allowing job-level overrides", () => {
+    // Missing permissions is reported by workflowsMissingPermissions; the value
+    // validator itself stays quiet when the key is absent.
+    expect(
+      topLevelPermissionFindings("on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n"),
+    ).toEqual([]);
+
+    // Accepted: empty flow map {} and block mappings with only read / none.
+    expect(
+      topLevelPermissionFindings(
+        "on: push\npermissions: {}\njobs:\n  a:\n    permissions:\n      security-events: write\n      id-token: write\n    runs-on: ubuntu-latest\n",
+      ),
+    ).toEqual([]);
+    expect(
+      topLevelPermissionFindings(
+        "on: push\npermissions:\n  contents: read\n  statuses: none\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      ),
+    ).toEqual([]);
+
+    // Rejected: read-all, write-all, top-level write scopes, non-empty flow maps, and invalid YAML.
+    expect(
+      topLevelPermissionFindings("on: push\npermissions: read-all\njobs:\n  a:\n    runs-on: ubuntu-latest\n"),
+    ).toHaveLength(1);
+    expect(
+      topLevelPermissionFindings("on: push\npermissions: write-all\njobs:\n  a:\n    runs-on: ubuntu-latest\n"),
+    ).toHaveLength(1);
+    expect(
+      topLevelPermissionFindings(
+        "on: push\npermissions:\n  contents: read\n  actions: write\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      ),
+    ).toEqual([expect.stringContaining("top-level permissions.actions")]);
+    expect(
+      topLevelPermissionFindings(
+        "on: push\npermissions: { contents: read }\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      ),
+    ).toHaveLength(1);
+    expect(
+      topLevelPermissionFindings("on: push\npermissions:\n\tcontents: read\n"),
+    ).toEqual([expect.stringMatching(/cannot be parsed/)]);
   });
 
   it("refuses a third-party action that is not pinned to a commit", () => {
@@ -143,6 +185,51 @@ describe("check:workflows", () => {
   it("holds every workflow in this repository to every rule", () => {
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     expect(workflowPolicyFindings(dir)).toEqual([]);
+  });
+
+  it("reports missing and overly broad top-level permissions through workflowPolicyFindings", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "workflow-perms-"));
+    try {
+      writeFileSync(
+        path.join(root, "missing.yml"),
+        "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      );
+      writeFileSync(
+        path.join(root, "read-all.yml"),
+        "on: push\npermissions: read-all\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      );
+      writeFileSync(
+        path.join(root, "write-all.yml"),
+        "on: push\npermissions: write-all\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      );
+      writeFileSync(
+        path.join(root, "top-write.yml"),
+        "on: push\npermissions:\n  contents: write\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      );
+      writeFileSync(
+        path.join(root, "flow-nonempty.yml"),
+        "on: push\npermissions: { contents: read }\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      );
+      writeFileSync(
+        path.join(root, "valid-empty.yml"),
+        "on: push\npermissions: {}\njobs:\n  a:\n    permissions:\n      issues: write\n    runs-on: ubuntu-latest\n",
+      );
+      writeFileSync(
+        path.join(root, "valid-read.yml"),
+        "on: push\npermissions:\n  contents: read\n  checks: none\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      );
+
+      const findings = workflowPolicyFindings(root);
+      expect(findings.some((f) => f.startsWith("missing.yml:") && f.includes("missing"))).toBe(true);
+      expect(findings.some((f) => f.startsWith("read-all.yml:") && f.includes("read-all"))).toBe(true);
+      expect(findings.some((f) => f.startsWith("write-all.yml:") && f.includes("write-all"))).toBe(true);
+      expect(findings.some((f) => f.startsWith("top-write.yml:") && f.includes("permissions.contents"))).toBe(true);
+      expect(findings.some((f) => f.startsWith("flow-nonempty.yml:") && f.includes("{ contents: read }"))).toBe(true);
+      expect(findings.some((f) => f.startsWith("valid-empty.yml:"))).toBe(false);
+      expect(findings.some((f) => f.startsWith("valid-read.yml:"))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("finds a download piped or process-substituted into a shell, and ignores comments", () => {
