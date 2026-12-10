@@ -8761,6 +8761,17 @@ pub fn create_branch_backup_ref(
     let backup_ref = format!("refs/gitpulse/backups/{label}-{ts}");
     validate_ref_name(&backup_ref)?;
     git_text(repo, &["update-ref", &backup_ref, commit_oid])?;
+    // Best-effort write-time retention sweep (7-day TTL, 50 refs, 5s budget)
+    // protecting the just-created backup ref so backup creation never fails on prune errors.
+    if let Err(err) =
+        crate::engine::ref_retention::sweep_backup_refs(repo, ts as i64, Some(&backup_ref))
+    {
+        log::warn!(
+            target: "ref_retention",
+            "backup ref {backup_ref} created but retention sweep failed: {}",
+            err.message()
+        );
+    }
     Ok(backup_ref)
 }
 
@@ -19961,6 +19972,67 @@ mod scan_once_adversarial_tests {
         assert_eq!(
             git_text(src, &["status", "--porcelain"]).unwrap(),
             src_porcelain
+        );
+    }
+
+    #[test]
+    fn create_branch_backup_ref_prunes_expired_and_over_cap_backups_preserving_new_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main"]);
+        git_text(repo, &["config", "user.name", "Test"]).unwrap();
+        git_text(repo, &["config", "user.email", "test@example.com"]).unwrap();
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git_text(repo, &["add", "README.md"]).unwrap();
+        git_text(repo, &["commit", "-m", "initial"]).unwrap();
+        let head_oid = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let now = crate::engine::ref_retention::now_unix_secs();
+        let expired_ref = format!(
+            "refs/gitpulse/backups/ancient-branch-{}",
+            now - (crate::engine::ref_retention::BACKUPS_TTL_SECS as i64) - 600
+        );
+        git_text(repo, &["update-ref", &expired_ref, &head_oid]).unwrap();
+
+        // Populate BACKUPS_MAX_KEEP + 3 fresh backup refs so creating one more
+        // triggers both TTL expiry and count-cap eviction on write.
+        let extra = crate::engine::ref_retention::BACKUPS_MAX_KEEP + 3;
+        for i in 0..extra {
+            let r = format!("refs/gitpulse/backups/lane-{i}-{}", now - 500 + i as i64);
+            git_text(repo, &["update-ref", &r, &head_oid]).unwrap();
+        }
+
+        let created = create_branch_backup_ref(repo, "feature/active", &head_oid)
+            .expect("create_branch_backup_ref must succeed");
+
+        let remaining: Vec<String> = git_text(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                crate::engine::ref_retention::BACKUPS_REF_PREFIX,
+            ],
+        )
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+
+        assert!(
+            !remaining.contains(&expired_ref),
+            "expired backup ref must be pruned on write"
+        );
+        assert!(
+            remaining.contains(&created),
+            "newly created backup ref {created} must be preserved"
+        );
+        assert_eq!(
+            remaining.len(),
+            crate::engine::ref_retention::BACKUPS_MAX_KEEP,
+            "backup refs must be bounded to BACKUPS_MAX_KEEP on write"
         );
     }
 }

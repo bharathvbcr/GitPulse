@@ -443,6 +443,11 @@ pub struct CleanerInventory {
     /// otherwise act on candidates nobody was shown. Internal to the run path.
     #[serde(skip)]
     pub scopes_complete: bool,
+    /// Discovered repositories under the configured roots. Used by the run path
+    /// to sweep expired/over-cap internal `refs/gitpulse/*` refs across idle
+    /// repositories. Internal to the run path (`serde(skip)` preserves IPC shape).
+    #[serde(skip)]
+    pub discovered_repos: BTreeSet<PathBuf>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CleanerItem {
@@ -1284,6 +1289,7 @@ impl Cleaner {
             unchecked_folders: 0,
             // Repositories discovery never reached were not shown either.
             scopes_complete: !found.partial,
+            discovered_repos: found.repos.clone(),
         };
         let start = Instant::now();
         let discovered: BTreeSet<PathBuf> = found.repos.clone();
@@ -2278,6 +2284,41 @@ impl Cleaner {
                     run.unlisted
                 ),
             );
+        }
+        // Sweep internal `refs/gitpulse/*` namespaces across discovered trusted
+        // repositories so idle repos also reclaim expired/over-cap internal refs.
+        if !self.cancel.load(Ordering::SeqCst) {
+            let sweep_now = super::now() as i64;
+            for repo in &inventory.discovered_repos {
+                if self.cancel.load(Ordering::SeqCst)
+                    || started.elapsed() > Duration::from_secs(300)
+                {
+                    break;
+                }
+                let Some(repo_str) = repo.to_str() else {
+                    continue;
+                };
+                if incomplete_repos.contains(repo_str) {
+                    continue;
+                }
+                let sweep = crate::engine::ref_retention::sweep_all_registered(repo, sweep_now);
+                if sweep.total_deleted > 0 || !sweep.errors.is_empty() {
+                    log::info!(
+                        target: "hygiene",
+                        "internal ref sweep for {repo_str}: deleted={} kept={} cas_conflicts={} errors={}",
+                        sweep.total_deleted,
+                        sweep.total_kept,
+                        sweep.total_cas_conflicts,
+                        sweep.errors.len()
+                    );
+                }
+                for err in sweep.errors {
+                    push_issue(
+                        &mut run.issues,
+                        format!("{repo_str}: internal ref sweep failed ({err})"),
+                    );
+                }
+            }
         }
         run.status = if self.cancel.load(Ordering::SeqCst) {
             "cancelled"

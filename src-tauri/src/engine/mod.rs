@@ -26,6 +26,7 @@ pub mod portless;
 pub mod process;
 pub mod provenance;
 pub mod ref_cache;
+pub mod ref_retention;
 pub mod remotes;
 pub mod repo_op;
 pub mod sqlite_wal;

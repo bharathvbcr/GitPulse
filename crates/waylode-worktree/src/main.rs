@@ -203,6 +203,9 @@ SUBCOMMANDS:
 
     ref-inventory        Read-only inventory of non-standard ref namespaces (refs/backup, refs/gitpulse, etc.)
       --repo <path>      Repository checkout path (required)
+
+    sweep-refs           Sweep expired and over-cap internal refs across all registered refs/gitpulse/* namespaces
+      --repo <path>      Repository checkout path (required)
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,6 +373,9 @@ enum Subcommand {
         force: bool,
     },
     RefInventory {
+        repo: String,
+    },
+    SweepRefs {
         repo: String,
     },
 }
@@ -1183,6 +1189,22 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             }
             Subcommand::RefInventory {
                 repo: require_flag(repo, "--repo", "ref-inventory").map_err(map_err)?,
+            }
+        }
+        "sweep-refs" => {
+            let mut repo = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--repo" => repo = Some(take_val(rest, &mut i, "--repo").map_err(map_err)?),
+                    other => {
+                        return Err((json_mode, format!("unknown flag for sweep-refs: {other}")))
+                    }
+                }
+                i += 1;
+            }
+            Subcommand::SweepRefs {
+                repo: require_flag(repo, "--repo", "sweep-refs").map_err(map_err)?,
             }
         }
         other => {
@@ -2517,6 +2539,28 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 "inventory": inventory,
             }))
         }
+        Subcommand::SweepRefs { repo } => {
+            waylode_lib::repository_trust::require(Path::new(&repo))
+                .map_err(CommandError::into_message)?;
+            let family =
+                resolve_worktree_family(&repo, &repo).map_err(CommandError::into_message)?;
+            let now_unix = waylode_lib::engine::ref_retention::now_unix_secs();
+            let report =
+                waylode_lib::engine::ref_retention::sweep_all_registered(&family.anchor, now_unix);
+            let summary = format!(
+                "Swept {} registered namespace(s): deleted {}, kept {}, cas_conflicts {}, errors {}",
+                report.namespaces.len(),
+                report.total_deleted,
+                report.total_kept,
+                report.total_cas_conflicts,
+                report.errors.len()
+            );
+            Ok(json!({
+                "ok": report.errors.is_empty(),
+                "summary": summary,
+                "report": report,
+            }))
+        }
     }
 }
 
@@ -3156,6 +3200,18 @@ mod tests {
                 },
             }
         );
+
+        let sweep_refs = parse_cli(&vec_str(&["sweep-refs", "--repo", "/tmp/repo", "--json"]))
+            .expect("sweep-refs");
+        assert_eq!(
+            sweep_refs,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::SweepRefs {
+                    repo: "/tmp/repo".to_string(),
+                },
+            }
+        );
     }
 
     #[test]
@@ -3167,6 +3223,10 @@ mod tests {
 
         // Untrusted repository is rejected before any engine call runs.
         assert!(execute_subcommand(Subcommand::RefInventory {
+            repo: repo_str.clone(),
+        })
+        .is_err());
+        assert!(execute_subcommand(Subcommand::SweepRefs {
             repo: repo_str.clone(),
         })
         .is_err());
@@ -3250,6 +3310,26 @@ mod tests {
         assert_eq!(swept["ok"], json!(true));
         assert_eq!(swept["report"]["deleted_excess"], json!(1));
         assert_eq!(swept["report"]["kept"], json!(1));
+
+        // 2b. sweep-refs across all registered internal namespaces
+        run_git(
+            repo,
+            &[
+                "update-ref",
+                "refs/gitpulse/backups/old-branch-1000",
+                &base_oid,
+            ],
+        );
+        let swept_all = execute_subcommand(Subcommand::SweepRefs {
+            repo: repo_str.clone(),
+        })
+        .expect("sweep-refs");
+        assert_eq!(swept_all["ok"], json!(true));
+        assert_eq!(
+            swept_all["report"]["namespaces"].as_array().unwrap().len(),
+            4
+        );
+        assert!(swept_all["report"]["total_deleted"].as_u64().unwrap() >= 1);
 
         // 3. checkpoint-restore
         std::fs::write(repo.join("base.txt"), "checkpoint-state\n").unwrap();

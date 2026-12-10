@@ -1425,11 +1425,22 @@ impl ProposalSweeper {
     /// Guarantees that any caller returning `Ok` was covered by a sweep that
     /// started listing *after* the caller arrived.
     pub fn sweep_branch(&self, repo: &Path, branch: &str) -> Result<SweepReport, CommandError> {
+        self.sweep_branch_protecting(repo, branch, None)
+    }
+
+    /// Coalesced sweep for `branch` using the current wall-clock time, protecting
+    /// an optional active ref (e.g. a proposal just written) from eviction.
+    pub fn sweep_branch_protecting(
+        &self,
+        repo: &Path,
+        branch: &str,
+        protected_ref: Option<&str>,
+    ) -> Result<SweepReport, CommandError> {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::ZERO)
             .as_secs() as i64;
-        self.sweep_branch_coalesced_at(repo, branch, now_unix)
+        self.sweep_branch_coalesced_at_protecting(repo, branch, now_unix, protected_ref)
     }
 
     /// Coalesced sweep at an explicit unix timestamp (in seconds).
@@ -1438,6 +1449,16 @@ impl ProposalSweeper {
         repo: &Path,
         branch: &str,
         now_unix: i64,
+    ) -> Result<SweepReport, CommandError> {
+        self.sweep_branch_coalesced_at_protecting(repo, branch, now_unix, None)
+    }
+
+    fn sweep_branch_coalesced_at_protecting(
+        &self,
+        repo: &Path,
+        branch: &str,
+        now_unix: i64,
+        protected_ref: Option<&str>,
     ) -> Result<SweepReport, CommandError> {
         let branch_hash = branch_proposal_hash(branch)?;
         let coord = coordinator_for(repo, &branch_hash);
@@ -1489,7 +1510,13 @@ impl ProposalSweeper {
             state.arrivals.max(ticket)
         };
 
-        let result = self.sweep_branch_at(repo, branch, now_unix);
+        let result = self.sweep_branch_with_hook_protecting(
+            repo,
+            branch,
+            now_unix,
+            protected_ref,
+            |_, _| {},
+        );
 
         let mut state = coord
             .state
@@ -1527,127 +1554,56 @@ impl ProposalSweeper {
         repo: &Path,
         branch: &str,
         now_unix: i64,
-        mut before_delete: impl FnMut(&str, &str),
+        before_delete: impl FnMut(&str, &str),
     ) -> Result<SweepReport, CommandError> {
+        self.sweep_branch_with_hook_protecting(repo, branch, now_unix, None, before_delete)
+    }
+
+    fn sweep_branch_with_hook_protecting(
+        &self,
+        repo: &Path,
+        branch: &str,
+        now_unix: i64,
+        protected_ref: Option<&str>,
+        before_delete: impl FnMut(&str, &str),
+    ) -> Result<SweepReport, CommandError> {
+        use crate::engine::ref_retention::{
+            proposal_classifier, prune_with_classifier_and_hook, PruneOptions, RetentionPolicy,
+        };
+
         let branch_hash = branch_proposal_hash(branch)?;
         let prefix = format!("{PROPOSAL_REF_PREFIX}{branch_hash}/");
-        let raw = git_text(
+        let policy = RetentionPolicy::new(prefix, self.ttl.as_secs(), self.max_per_branch, false);
+        let protected_slice: [&str; 1];
+        let protected_refs: &[&str] = match protected_ref {
+            Some(r) => {
+                protected_slice = [r];
+                &protected_slice
+            }
+            None => &[],
+        };
+        let opts = PruneOptions {
+            now_unix,
+            protected_refs,
+            cap_only_subkey: None,
+            budget: self.timeout,
+        };
+
+        let report = prune_with_classifier_and_hook(
             repo,
-            &[
-                "for-each-ref",
-                "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)%00%(committerdate:unix)",
-                &prefix,
-            ],
+            &policy,
+            &opts,
+            proposal_classifier,
+            before_delete,
         )?;
-
-        struct Candidate {
-            ref_name: String,
-            oid: String,
-            committer_unix: i64,
-        }
-
-        let mut report = SweepReport::default();
-        let mut survivors: Vec<Candidate> = Vec::new();
-        let ttl_secs = self.ttl.as_secs();
-
-        for line in raw.lines() {
-            if line.is_empty() {
-                continue;
-            }
-            let mut parts = line.split('\0');
-            let ref_name = parts.next().unwrap_or_default();
-            let oid = parts.next().unwrap_or_default().trim();
-            let obj_type = parts.next().unwrap_or_default().trim();
-            let symref = parts.next().unwrap_or_default().trim();
-            let committer_unix_str = parts.next().unwrap_or_default().trim();
-
-            if !symref.is_empty()
-                || obj_type != "commit"
-                || !is_valid_proposal_ref(ref_name)
-                || !is_full_lowercase_oid(oid)
-            {
-                report.skipped += 1;
-                continue;
-            }
-            let Ok(committer_unix) = committer_unix_str.parse::<i64>() else {
-                report.skipped += 1;
-                continue;
-            };
-
-            let expired =
-                now_unix > committer_unix && (now_unix - committer_unix) as u64 > ttl_secs;
-            if expired {
-                before_delete(ref_name, oid);
-                match cas_delete_proposal_ref(repo, ref_name, oid)? {
-                    CasDeleteOutcome::Deleted => report.deleted_expired += 1,
-                    CasDeleteOutcome::AlreadyGone => report.already_gone += 1,
-                    CasDeleteOutcome::Moved => report.cas_conflicts += 1,
-                }
-            } else {
-                survivors.push(Candidate {
-                    ref_name: ref_name.to_string(),
-                    oid: oid.to_string(),
-                    committer_unix,
-                });
-            }
-        }
-
-        // Keep the newest `max_per_branch`; CAS-delete excess oldest proposals.
-        survivors.sort_by(|a, b| {
-            b.committer_unix
-                .cmp(&a.committer_unix)
-                .then_with(|| b.oid.cmp(&a.oid))
-                .then_with(|| a.ref_name.cmp(&b.ref_name))
-        });
-
-        let keep_count = self.max_per_branch.min(survivors.len());
-        report.kept = keep_count;
-        for excess in survivors.into_iter().skip(keep_count) {
-            before_delete(&excess.ref_name, &excess.oid);
-            match cas_delete_proposal_ref(repo, &excess.ref_name, &excess.oid)? {
-                CasDeleteOutcome::Deleted => report.deleted_excess += 1,
-                CasDeleteOutcome::AlreadyGone => report.already_gone += 1,
-                CasDeleteOutcome::Moved => report.cas_conflicts += 1,
-            }
-        }
-
-        Ok(report)
-    }
-}
-
-enum CasDeleteOutcome {
-    Deleted,
-    AlreadyGone,
-    Moved,
-}
-
-/// CAS-safe delete equivalent to `OldOID = observed_oid, NewOID = ZeroOID`.
-/// Leaves any newer concurrent overwrite intact if the ref already moved.
-fn cas_delete_proposal_ref(
-    repo: &Path,
-    ref_name: &str,
-    observed_oid: &str,
-) -> Result<CasDeleteOutcome, CommandError> {
-    let zero_oid = absent_oid_for_len(observed_oid.len());
-    let stdin = format!("update {ref_name}\0{zero_oid}\0{observed_oid}\0");
-    let run = git_captured_with_stdin(
-        repo,
-        &["update-ref", "--no-deref", "--stdin", "-z"],
-        stdin.as_bytes(),
-    )?
-    .require_complete("git update-ref --stdin")?;
-    if run.success {
-        return Ok(CasDeleteOutcome::Deleted);
-    }
-    match read_exact_proposal_ref(repo, ref_name) {
-        Ok(None) => Ok(CasDeleteOutcome::AlreadyGone),
-        Ok(Some((current_oid, _))) if current_oid != observed_oid => Ok(CasDeleteOutcome::Moved),
-        Ok(Some(_)) => Err(format!(
-            "Failed deleting proposal ref {ref_name}: {}",
-            String::from_utf8_lossy(&run.stderr).trim()
-        )
-        .into()),
-        Err(_) => Ok(CasDeleteOutcome::Moved),
+        Ok(SweepReport {
+            deleted_expired: report.deleted_expired,
+            deleted_excess: report.deleted_excess,
+            kept: report.kept,
+            skipped: report.skipped,
+            cas_conflicts: report.cas_conflicts,
+            already_gone: report.already_gone,
+        })
     }
 }
 

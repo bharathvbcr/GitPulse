@@ -4609,3 +4609,139 @@ fn oversized_unstacked_devcouncil_in_worktree_is_reported() {
     assert!(issues[0].contains("lane-a"), "{issues:?}");
     assert!(issues[0].contains("devmap build --stacked"), "{issues:?}");
 }
+
+/// Scheduled/manual hygiene runs sweep expired and over-cap `proposals/*` and
+/// `backups/*` internal refs in discovered repositories without touching
+/// active branches (`refs/heads/*`).
+#[test]
+fn hygiene_run_sweeps_expired_and_over_cap_internal_proposals_and_backups() {
+    let _serial = crate::storage::hygiene::tests::serial();
+    let (_temp, cleaner, root) = fixture();
+    let repo = root.join("idle-repo");
+    fs::create_dir_all(&repo).unwrap();
+    crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("a.txt"), "a\n").unwrap();
+    crate::engine::git_cli::git_text(
+        &repo,
+        &["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."],
+    )
+    .unwrap();
+    crate::engine::git_cli::git_text(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    )
+    .unwrap();
+
+    let base = crate::engine::git_cli::git_text(&repo, &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+    let tree = crate::engine::git_cli::git_text(&repo, &["rev-parse", "HEAD^{tree}"])
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let now = super::super::now() as i64;
+    let make_dated_commit = |msg: &str, unix_ts: i64| -> String {
+        let date = format!("{unix_ts} +0000");
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .args(["commit-tree", &tree, "-p", &base, "-m", msg])
+            .output()
+            .expect("commit-tree");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // Expired + over-cap proposals under one branch hash.
+    let old_ts = now - (crate::engine::ref_retention::DEFAULT_TTL_SECS as i64) - 600;
+    let expired_prop_oid = make_dated_commit("old-prop", old_ts);
+    let expired_prop = format!("refs/gitpulse/proposals/0123456789abcdef/{expired_prop_oid}");
+    crate::engine::git_cli::git_text(&repo, &["update-ref", &expired_prop, &expired_prop_oid])
+        .unwrap();
+
+    for i in 0..(crate::engine::land_proposals::PROPOSAL_MAX_PER_BRANCH + 3) {
+        let oid = make_dated_commit(&format!("prop-{i}"), now - 500 + i as i64);
+        let r = format!("refs/gitpulse/proposals/0123456789abcdef/{oid}");
+        crate::engine::git_cli::git_text(&repo, &["update-ref", &r, &oid]).unwrap();
+    }
+
+    // Expired + over-cap backups.
+    let expired_backup = format!("refs/gitpulse/backups/old-branch-{old_ts}");
+    crate::engine::git_cli::git_text(&repo, &["update-ref", &expired_backup, &base]).unwrap();
+    for i in 0..(crate::engine::ref_retention::BACKUPS_MAX_KEEP + 3) {
+        let r = format!("refs/gitpulse/backups/b-{i}-{}", now - 500 + i as i64);
+        crate::engine::git_cli::git_text(&repo, &["update-ref", &r, &base]).unwrap();
+    }
+
+    scoped(&cleaner, &root, super::ReclaimScopes::default());
+    let saved = cleaner.state().unwrap().config;
+    cleaner
+        .cancel
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut run = journaled_run(&cleaner, "ref-retention-sweep-run");
+    {
+        let _run_lock = cleaner.lock("run.lock").unwrap();
+        cleaner
+            .perform_with_gate(&saved, &mut run, |_, _, _| Ok(()))
+            .unwrap();
+    }
+    assert_eq!(run.status, "completed", "{run:?}");
+
+    let props: Vec<String> = crate::engine::git_cli::git_text(
+        &repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/gitpulse/proposals/",
+        ],
+    )
+    .unwrap()
+    .lines()
+    .filter(|l| !l.is_empty())
+    .map(str::to_string)
+    .collect();
+    assert!(!props.contains(&expired_prop));
+    assert_eq!(
+        props.len(),
+        crate::engine::land_proposals::PROPOSAL_MAX_PER_BRANCH
+    );
+
+    let backups: Vec<String> = crate::engine::git_cli::git_text(
+        &repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/gitpulse/backups/",
+        ],
+    )
+    .unwrap()
+    .lines()
+    .filter(|l| !l.is_empty())
+    .map(str::to_string)
+    .collect();
+    assert!(!backups.contains(&expired_backup));
+    assert_eq!(
+        backups.len(),
+        crate::engine::ref_retention::BACKUPS_MAX_KEEP
+    );
+
+    let main_ref =
+        crate::engine::git_cli::git_text(&repo, &["rev-parse", "--verify", "refs/heads/main"])
+            .unwrap();
+    assert_eq!(main_ref.trim(), base);
+}

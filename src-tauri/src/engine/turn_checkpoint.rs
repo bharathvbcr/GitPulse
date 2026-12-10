@@ -1165,47 +1165,72 @@ fn create_ref_exclusive(
 /// checkpoint of any key older than `cfg.expiry_secs`, never `keep_ref`.
 /// Returns how many were deleted, or the first failure.
 fn prune(repo: &Path, key: &str, keep_ref: &str, cfg: &CaptureConfig) -> Result<usize, String> {
-    let tips = list_tips(repo, TURN_REF_PREFIX)?;
-    let now_secs = cfg.now_ms / 1000;
-    let mut removed = 0usize;
-    let mut survivors: Vec<&Tip> = Vec::new();
-    for tip in &tips {
-        let expired = tip.ref_name != keep_ref
-            && now_secs > tip.stamp_ms / 1000
-            && now_secs - tip.stamp_ms / 1000 > cfg.expiry_secs;
-        if expired {
-            delete_tip(repo, tip)?;
-            removed += 1;
-        } else if tip.key == key {
-            survivors.push(tip);
-        }
-    }
-    let keep = cfg.max_keep.max(1);
-    if survivors.len() > keep {
-        let excess = survivors.len() - keep;
-        for tip in survivors
-            .into_iter()
-            .filter(|tip| tip.ref_name != keep_ref)
-            .take(excess)
-        {
-            delete_tip(repo, tip)?;
-            removed += 1;
-        }
-    }
-    Ok(removed)
+    let report = prune_turns_with_retention(
+        repo,
+        (cfg.now_ms / 1000) as i64,
+        cfg.expiry_secs,
+        cfg.max_keep.max(1),
+        &[keep_ref],
+        Some(key),
+    )
+    .map_err(|e| e.into_message())?;
+    Ok(report.total_deleted())
 }
 
-fn delete_tip(repo: &Path, tip: &Tip) -> Result<(), String> {
-    let finished = run(repo, &["update-ref", "-d", &tip.ref_name, &tip.oid])?;
-    if finished.success {
-        Ok(())
-    } else {
-        Err(format!(
-            "could not delete {}: {}",
-            tip.ref_name,
-            stderr_text(&finished)
-        ))
-    }
+/// Sweeps expired and over-cap turn checkpoints across all keys using the shared
+/// retention engine (used by scheduled hygiene and `waylode-worktree sweep-refs`).
+pub(crate) fn prune_all_keys(
+    repo: &Path,
+    now_unix: i64,
+    ttl_secs: u64,
+    max_keep: usize,
+) -> Result<crate::engine::ref_retention::PruneReport, crate::ipc_error::CommandError> {
+    prune_turns_with_retention(repo, now_unix, ttl_secs, max_keep.max(1), &[], None)
+}
+
+fn prune_turns_with_retention(
+    repo: &Path,
+    now_unix: i64,
+    ttl_secs: u64,
+    max_keep: usize,
+    protected_refs: &[&str],
+    cap_only_subkey: Option<&str>,
+) -> Result<crate::engine::ref_retention::PruneReport, crate::ipc_error::CommandError> {
+    use crate::engine::ref_retention::{
+        prune_with_classifier, Candidate, ClassifyOutcome, PruneOptions, RetentionPolicy,
+        DEFAULT_SWEEP_BUDGET,
+    };
+
+    let policy = RetentionPolicy::new(TURN_REF_PREFIX, ttl_secs, max_keep, true);
+    let opts = PruneOptions {
+        now_unix,
+        protected_refs,
+        cap_only_subkey,
+        budget: DEFAULT_SWEEP_BUDGET,
+    };
+
+    prune_with_classifier(repo, &policy, &opts, |entry| {
+        let Some(rest) = entry.ref_name.strip_prefix(TURN_REF_PREFIX) else {
+            return ClassifyOutcome::Skip;
+        };
+        let Some((key, stamp)) = rest.split_once('/') else {
+            return ClassifyOutcome::Skip;
+        };
+        if !valid_key(key) || !valid_stamp(stamp) || validate_oid(&entry.oid).is_err() {
+            return ClassifyOutcome::Skip;
+        }
+        let Ok(stamp_ms) = stamp.parse::<u64>() else {
+            return ClassifyOutcome::Skip;
+        };
+        let subkey = key.to_string();
+        ClassifyOutcome::Keep(Candidate {
+            ref_name: entry.ref_name,
+            oid: entry.oid,
+            subkey: Some(subkey),
+            timestamp_secs: Some((stamp_ms / 1000) as i64),
+            sort_key: stamp_ms as i64,
+        })
+    })
 }
 
 // ── list ──────────────────────────────────────────────────────────────────────
