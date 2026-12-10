@@ -10499,6 +10499,7 @@ mod tests {
     fn modern_methods() -> Vec<(&'static str, Value)> {
         vec![
             ("server/discover", json!({})),
+            ("ping", json!({})),
             ("tools/list", json!({})),
             ("resources/list", json!({})),
             ("resources/templates/list", json!({})),
@@ -10939,6 +10940,94 @@ mod tests {
         let resp = call("initialize", json!({ "_meta": modern_meta() }));
         assert!(resp.result.is_none());
         assert_eq!(resp.error.expect("error")["code"], -32601);
+    }
+
+    /// Replays the shared MCP negotiation conformance transcript in-process
+    /// against [`process_request`].
+    ///
+    /// Canonical source: `DevCouncil/protocols/mcp/negotiation.v1.json`.
+    /// `GitPulse/protocols/mcp/negotiation.v1.json` is vendored identically from
+    /// DevCouncil — update both copies together whenever the contract changes.
+    #[test]
+    fn negotiation_transcript_conformance() {
+        #[derive(serde::Deserialize)]
+        struct Transcript {
+            cases: Vec<Case>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Case {
+            name: String,
+            request: Value,
+            error_code: Option<i64>,
+            #[serde(default)]
+            expect: std::collections::BTreeMap<String, Value>,
+        }
+
+        fn json_at<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
+            let mut cur = doc;
+            for part in path.split('.') {
+                match cur {
+                    Value::Object(map) => cur = map.get(part)?,
+                    Value::Array(arr) => cur = arr.get(part.parse::<usize>().ok()?)?,
+                    _ => return None,
+                }
+            }
+            Some(cur)
+        }
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../protocols/mcp/negotiation.v1.json");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let transcript: Transcript = serde_json::from_str(&raw).expect("valid negotiation.v1.json");
+        assert!(
+            !transcript.cases.is_empty(),
+            "negotiation transcript must not be empty"
+        );
+
+        for case in &transcript.cases {
+            let req: JsonRpcRequest = serde_json::from_value(case.request.clone())
+                .unwrap_or_else(|e| panic!("case {:?}: invalid request: {e}", case.name));
+            let mut era = Era::Unknown;
+            let resp = process_request(req, &mut era)
+                .unwrap_or_else(|| panic!("case {:?}: expected response", case.name));
+            let resp_val = serde_json::to_value(&resp).expect("serialize response");
+
+            if let Some(code) = case.error_code {
+                let got = json_at(&resp_val, "error.code");
+                assert_eq!(
+                    got,
+                    Some(&json!(code)),
+                    "case {:?}: error.code = {:?}, want {}; response {}",
+                    case.name,
+                    got,
+                    code,
+                    resp_val
+                );
+            } else {
+                assert!(
+                    resp_val.get("error").is_none(),
+                    "case {:?}: unexpected error: {}",
+                    case.name,
+                    resp_val
+                );
+            }
+
+            for (dotted, want) in &case.expect {
+                let got = json_at(&resp_val, dotted);
+                assert_eq!(
+                    got,
+                    Some(want),
+                    "case {:?}: {} = {:?}, want {}; response {}",
+                    case.name,
+                    dotted,
+                    got,
+                    want,
+                    resp_val
+                );
+            }
+        }
     }
 
     #[test]
