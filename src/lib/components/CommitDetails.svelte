@@ -7,7 +7,7 @@
   import { harnessStore, aiReadiness, describeAiTarget, type AiGeneration } from "../stores/harnessStore";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import {
-    GitCommit,
+    GitCommitHorizontal,
     Calendar,
     Plus,
     Minus,
@@ -15,7 +15,7 @@
     ShieldAlert,
     Sparkles,
     Loader,
-    AlertTriangle,
+    TriangleAlert,
     Copy,
     Check,
     Bug,
@@ -421,7 +421,7 @@
     ></div>
     <div class="gp-header justify-between">
       <div class="flex items-center gap-3 min-w-0">
-        <GitCommit size={16} class="text-accent shrink-0" />
+        <GitCommitHorizontal size={16} class="text-accent shrink-0" />
         <button
           type="button"
           onclick={() => copySha(selectedCommit.id)}
@@ -600,7 +600,7 @@
               </div>
               {#each explanation.warnings as warning}
                 <div class="text-micro text-warn flex items-start gap-1">
-                  <AlertTriangle size={11} class="mt-px shrink-0" />
+                  <TriangleAlert size={11} class="mt-px shrink-0" />
                   <span>{warning}</span>
                 </div>
               {/each}
@@ -685,14 +685,14 @@
           {/if}
         {:else if currentCommitId !== null}
           <EmptyState
-            icon={GitCommit}
+            icon={GitCommitHorizontal}
             title={$repoStore.selectionKind === "commit" && $repoStore.selectedFilePath
               ? "No changes in this file"
               : "No changes in this commit"}
             compact
           />
         {:else}
-          <EmptyState icon={GitCommit} title="No commit selected" hint="Select a commit to load its diff." compact />
+          <EmptyState icon={GitCommitHorizontal} title="No commit selected" hint="Select a commit to load its diff." compact />
         {/if}
       </div>
     </div>

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { openConflicts } from "../ui/workConflicts";
   import { onMount, tick, untrack } from "svelte";
-  import { AlertTriangle, ArrowRight, Check, Cloud, GitBranch, GitMerge, Search, X } from "@lucide/svelte";
+  import { TriangleAlert, ArrowRight, Check, Cloud, GitBranch, GitMerge, Search, X } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
   import { toastStore } from "../stores/toastStore";
   import { MERGE_MODES, mergeBlockedReason, mergeCandidates, mergeRef, type MergeRequest } from "../branches/mergeSelection";
@@ -178,7 +178,7 @@
     <div class="space-y-3">
       <p id="merge-choice-help" class="text-micro text-textMuted">Use arrow keys to choose a branch. Tab moves to merge options.</p>
       {#if selectionMissing}<p role="alert" class="gp-notice" data-tone="warn">The selected branch is no longer available. Choose another branch.</p>{/if}
-      {#if blocked}<p role="status" class="gp-notice" data-tone="warn"><AlertTriangle size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />{blocked}</p>{/if}
+      {#if blocked}<p role="status" class="gp-notice" data-tone="warn"><TriangleAlert size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />{blocked}</p>{/if}
       {#if error}<p role="alert" class="gp-notice break-words whitespace-pre-wrap" data-tone="danger">{error}</p>{/if}
       {#if $repoStore.statuses.length > 0 && !blocked && !error}<p class="text-textMuted">You have uncommitted changes. Git may require you to commit or stash them first.</p>{/if}
       <fieldset class="space-y-1.5" disabled={busy}>

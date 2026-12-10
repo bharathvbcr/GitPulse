@@ -11,8 +11,8 @@
     HardDrive,
     RefreshCw,
     Clipboard,
-    AlertTriangle,
-    Trash2,
+    TriangleAlert,
+    Trash,
     GitBranch,
     Boxes,
     Clock,
@@ -418,7 +418,7 @@
       </div>
     {:else if errorMsg && failure}
       <div class="gp-notice" data-tone="danger" role="alert">
-        <AlertTriangle size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
+        <TriangleAlert size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
         <div class="min-w-0 flex-1">
           <p class="font-medium">{failure.headline}</p>
           {#if failure.detail}
@@ -479,7 +479,7 @@
       {#if hygieneGaps.length > 0}
         <section class="gp-page-section">
           <h3 class="gp-label flex items-center gap-1.5">
-            <AlertTriangle size={11} class="text-warn" />
+            <TriangleAlert size={11} class="text-warn" />
             Hygiene gaps ({hygieneGaps.length})
           </h3>
           {#each previewSlice(hygieneGaps, expandedLists.gaps, LIST_PREVIEW_ROWS) as artifact (artifact.path)}
@@ -636,7 +636,7 @@
       {#if report.reclaim.length > 0}
         <section class="gp-page-section">
           <h3 class="gp-label flex items-center gap-1.5">
-            <Trash2 size={11} />
+            <Trash size={11} />
             Reclaim audit ({report.reclaim_summary.item_count})
           </h3>
           <div class="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-xs">
@@ -712,7 +712,7 @@
                   ></div>
                 </div>
                 <span class="font-mono text-textSecondary w-20 text-right">{humanBytes(artifact.bytes)}</span>
-                {#if artifact.checks_unexamined}<span title="Git did not answer whether this directory is ignored or tracked"><AlertTriangle size={12} class="text-warn" /></span>{:else if !artifact.scan_complete}<span title="The walk did not reach the end of this directory, so its size is a floor"><AlertTriangle size={12} class="text-warn" /></span>{:else if artifact.unignored}<span title="Not covered by .gitignore"><AlertTriangle size={12} class="text-warn" /></span>{/if}
+                {#if artifact.checks_unexamined}<span title="Git did not answer whether this directory is ignored or tracked"><TriangleAlert size={12} class="text-warn" /></span>{:else if !artifact.scan_complete}<span title="The walk did not reach the end of this directory, so its size is a floor"><TriangleAlert size={12} class="text-warn" /></span>{:else if artifact.unignored}<span title="Not covered by .gitignore"><TriangleAlert size={12} class="text-warn" /></span>{/if}
                 {#if artifact.tracked_files > 0}
                   <span class="text-micro font-mono text-danger" title="Committed files inside an artifact directory">
                     {artifact.tracked_files}✓
@@ -784,7 +784,7 @@
           <!-- The summary did not run, so the counts are unknown rather than zero. -->
           {@const unknown = unknownState("branch weight", report.branches.error)}
           <div class="gp-notice" data-tone="unknown" role="status">
-            <AlertTriangle size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
+            <TriangleAlert size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
             <div class="min-w-0 flex-1">
               <p class="font-medium">{unknown.title}</p>
               <p class="mt-1 text-textMuted wrap-break-word">{unknown.reason}</p>
@@ -829,7 +829,7 @@
           </h3>
           {#if series.length > 0}
             <button type="button" onclick={clearHistory} class="gp-btn" data-size="sm" title="Forget this repository's stored snapshots">
-              <Trash2 size={11} />
+              <Trash size={11} />
               Clear
             </button>
           {/if}

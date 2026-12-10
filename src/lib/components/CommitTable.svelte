@@ -75,7 +75,7 @@
    */
   const COMMIT_OVERSCAN = 8;
   import { LAYERS } from "../ui/layers";
-  import { GitCommit, Loader } from "@lucide/svelte";
+  import { GitCommitHorizontal, Loader } from "@lucide/svelte";
   import CommitRow from "./CommitRow.svelte";
   import EmptyState from "./EmptyState.svelte";
   import GraphNodeTooltip from "./GraphNodeTooltip.svelte";
@@ -1042,9 +1042,9 @@
     {#if totalCommits === 0 && !$graphStore.isLoading && !$graphStore.error}
       <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
         {#if $filterStore.searchQuery.trim() === "" && !$filterStore.selectedBranch}
-          <EmptyState icon={GitCommit} title="No commits yet" hint="This repository has no commits. Make one and it shows up here." compact />
+          <EmptyState icon={GitCommitHorizontal} title="No commits yet" hint="This repository has no commits. Make one and it shows up here." compact />
         {:else}
-          <EmptyState icon={GitCommit} title="No commits match the filters" hint="Clear the search or the branch filter to see the full history." compact />
+          <EmptyState icon={GitCommitHorizontal} title="No commits match the filters" hint="Clear the search or the branch filter to see the full history." compact />
         {/if}
       </div>
     {/if}

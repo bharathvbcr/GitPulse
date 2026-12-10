@@ -28,7 +28,7 @@
     DeadbranchScanResult,
   } from "../branches/types";
   import {
-    AlertCircle,
+    CircleAlert,
     Archive,
     Check,
     Clock,
@@ -38,7 +38,7 @@
     RotateCcw,
     Search,
     Shield,
-    Trash2,
+    Trash,
   } from "@lucide/svelte";
 
   let {
@@ -300,7 +300,7 @@
   {#snippet title()}
     <span class="inline-flex items-center gap-2.5 text-sm">
       <span class="w-7 h-7 rounded-lg bg-ok/10 text-ok inline-flex items-center justify-center shrink-0">
-        <Trash2 size={15} />
+        <Trash size={15} />
       </span>
       <span>Clean stale branches</span>
       <span class="gp-chip font-mono" data-tone="accent">deadbranch</span>
@@ -343,7 +343,7 @@
             {#if actionBanner.kind === 'ok'}
               <Check size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
             {:else}
-              <AlertCircle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
+              <CircleAlert size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
             {/if}
             <span>{actionBanner.text}</span>
           </div>
@@ -467,7 +467,7 @@
             <!-- A scan that could not run is not a clean repository: say it could not be determined. -->
             <div class="p-6">
               <div class="gp-notice mx-0! mt-0! flex items-center gap-2" data-tone="unknown" role="status">
-                <AlertCircle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
+                <CircleAlert size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
                 <span class="min-w-0 flex-1">Couldn't scan branches, so none is shown as stale or clean.</span>
                 <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void runScan()}>Rescan</button>
               </div>
@@ -604,7 +604,7 @@
               onclick={() => void executeClean()}
               disabled={selectedRefs.size === 0 || actionInProgress}
             >
-              <Trash2 size={13} />
+              <Trash size={13} />
               <span>{actionInProgress ? "Cleaning…" : `Clean selected (${selectedRefs.size})`}</span>
             </button>
           </div>
@@ -615,7 +615,7 @@
         <div class="flex-1 overflow-y-auto min-h-72 p-6 flex flex-col gap-1">
           {#if backupsError}
             <div role="alert" class="gp-notice mx-0! mt-0! flex flex-col items-center justify-center gap-2 py-8 text-center" data-tone="unknown">
-              <AlertCircle size={24} style="color: var(--gp-notice-ink)" aria-hidden="true" />
+              <CircleAlert size={24} style="color: var(--gp-notice-ink)" aria-hidden="true" />
               <p class="text-sm font-medium text-textPrimary">Couldn't read branch backups.</p>
               <p class="text-xs text-textMuted break-words max-w-md">{backupsError}</p>
               <button type="button" class="gp-btn mt-1" data-size="sm" disabled={backupsLoading} onclick={() => void loadBackups()}>

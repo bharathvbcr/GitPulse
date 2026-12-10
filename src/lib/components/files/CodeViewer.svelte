@@ -23,13 +23,13 @@
   import { askConfirm } from "../../stores/modalStore";
   import { createAsyncGuard } from "../../async/guard";
   import {
-    WrapText,
+    TextWrap,
     Copy,
     Check,
-    Edit3,
+    PenLine,
     Save,
     RotateCcw,
-    Loader2,
+    LoaderCircle,
     Send,
     ChevronDown,
     ListPlus,
@@ -1108,7 +1108,7 @@
         class="gp-icon-btn {wordWrap ? 'text-accent bg-accent/15' : 'text-textMuted hover:text-textPrimary'}"
         title="Word wrap (edit mode)"
       >
-        <WrapText size={13} />
+        <TextWrap size={13} />
       </button>
 
       <button
@@ -1148,7 +1148,7 @@
           title={editBlockedReason ?? undefined}
           class="gp-btn px-2.5! flex items-center gap-1 text-meta" data-size="sm"
         >
-          <Edit3 size={12} class="text-accent" />
+          <PenLine size={12} class="text-accent" />
           <span>Edit</span>
         </button>
       {:else if isEditing && !readOnly}
@@ -1167,7 +1167,7 @@
           class="gp-btn gap-1 text-meta" data-variant="primary" data-size="sm"
         >
           {#if isSaving}
-            <Loader2 size={12} class="animate-spin" />
+            <LoaderCircle size={12} class="animate-spin" />
           {:else}
             <Save size={12} />
           {/if}

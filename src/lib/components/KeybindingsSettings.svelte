@@ -1,6 +1,6 @@
 <script lang="ts">
   import {
-    AlertTriangle,
+    TriangleAlert,
     Check,
     Copy,
     Download,
@@ -190,7 +190,7 @@
 
       {#if conflicts.length > 0}
         <div class="gp-notice" data-tone="warn" role="alert" data-testid="keybindings-conflicts">
-          <AlertTriangle size={13} class="shrink-0" />
+          <TriangleAlert size={13} class="shrink-0" />
           <div class="text-micro">
             <strong>{conflicts.length} keybinding conflict{conflicts.length === 1 ? "" : "s"}:</strong>
             {#each conflicts as c (`${c.scope}:${c.chord}`)}

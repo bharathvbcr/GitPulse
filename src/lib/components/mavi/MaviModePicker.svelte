@@ -15,7 +15,7 @@
     Pencil,
     ShieldAlert,
     ShieldCheck,
-    ShieldQuestion,
+    ShieldQuestionMark,
     Sparkles,
   } from "@lucide/svelte";
   import { MAVI_MODES, MAVI_SSH_MODE_NOTE, maviModesFor, type MaviModeId } from "../../mavi/client";
@@ -28,7 +28,7 @@
 
   const MODE_ICONS: Record<MaviModeId, typeof Eye> = {
     inspect: Eye,
-    ask: ShieldQuestion,
+    ask: ShieldQuestionMark,
     edit: Pencil,
     auto_review: Sparkles,
     preapproved: ShieldCheck,

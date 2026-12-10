@@ -12,7 +12,7 @@
    * shell or editor change was the agent's.
    */
   import { untrack } from "svelte";
-  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
+  import { FileCodeCorner, FilePlusCorner, FileMinusCorner, ShieldQuestionMark, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
   import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
   import { formatMaviError, type MaviError } from "../../mavi/errors";
@@ -218,7 +218,7 @@
         <li class="mavi-file" class:mavi-file-open={open}>
           <button class="mavi-file-row flex items-center gap-2 w-full text-left" data-path={change.path} aria-expanded={open} onclick={() => toggle(change)}>
             {#if change.latestState === "proposed"}
-              <ShieldQuestion size={13} class="text-warn shrink-0" aria-hidden="true" />
+              <ShieldQuestionMark size={13} class="text-warn shrink-0" aria-hidden="true" />
             {:else if change.latestState === "applying"}
               <LoaderCircle size={13} class="text-accent shrink-0 animate-spin" aria-hidden="true" />
             {:else if change.latestState === "denied" || change.latestState === "not_applied"}
@@ -226,11 +226,11 @@
             {:else if change.latestState === "failed"}
               <TriangleAlert size={13} class="text-danger shrink-0" aria-hidden="true" />
             {:else if change.code?.includes("?") || change.edits.some((e) => e.toolName === "Write" && e.hunks[0]?.oldLines === 0)}
-              <FilePlus2 size={13} class="text-ok shrink-0" aria-hidden="true" />
+              <FilePlusCorner size={13} class="text-ok shrink-0" aria-hidden="true" />
             {:else if change.code?.includes("D")}
-              <FileMinus2 size={13} class="text-danger shrink-0" aria-hidden="true" />
+              <FileMinusCorner size={13} class="text-danger shrink-0" aria-hidden="true" />
             {:else}
-              <FileCode2 size={13} class="text-textMuted shrink-0" aria-hidden="true" />
+              <FileCodeCorner size={13} class="text-textMuted shrink-0" aria-hidden="true" />
             {/if}
             <span class="min-w-0 flex-1 truncate text-xs">
               <span class="text-textMuted">{parts.dir}</span><span class="text-textPrimary font-medium">{parts.name}</span>

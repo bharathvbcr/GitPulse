@@ -16,7 +16,7 @@
    * is not agreeing to edit `~/.claude.json`, and one merged total would hide
    * that.
    */
-  import { AlertTriangle, Check, ChevronRight, RefreshCw } from "@lucide/svelte";
+  import { TriangleAlert, Check, ChevronRight, RefreshCw } from "@lucide/svelte";
   import { describeFailureText } from "../ui/copy/describeFailure";
   import Skeleton from "./Skeleton.svelte";
   import { askConfirm } from "../stores/modalStore";
@@ -181,7 +181,7 @@
           >
             <span class="mt-0.5 shrink-0">
               {#if !plan.available}
-                <AlertTriangle size={11} class="text-warn" />
+                <TriangleAlert size={11} class="text-warn" />
               {:else if total === 0}
                 <Check size={11} class="text-ok" />
               {:else}

@@ -14,9 +14,9 @@
   import {
     Bot,
     Check,
-    CheckCircle2,
+    CircleCheck,
     GitBranch,
-    HelpCircle,
+    CircleQuestionMark,
     Inbox,
     Layers,
     ListTodo,
@@ -29,8 +29,8 @@
     Vote,
     FileCode,
     X,
-    XCircle,
-    AlertCircle,
+    CircleX,
+    CircleAlert,
     ChevronRight,
     Users,
   } from "@lucide/svelte";
@@ -1547,7 +1547,7 @@
   {#if error}
     <div class="inbox-alert">
       <div class="gp-notice" data-tone="danger" role="alert">
-        <AlertCircle class="w-4 h-4 shrink-0" style="color: var(--gp-notice-ink)" />
+        <CircleAlert class="w-4 h-4 shrink-0" style="color: var(--gp-notice-ink)" />
         <span class="min-w-0 flex-1">{error}</span>
         <button type="button" class="gp-icon-btn" data-size="sm" onclick={() => (error = "")} aria-label="Dismiss error">
           <X class="w-3.5 h-3.5" />
@@ -1559,7 +1559,7 @@
   {#if notice}
     <div class="inbox-alert">
       <div class="gp-notice" data-tone="ok" role="status">
-        <CheckCircle2 class="w-4 h-4 shrink-0" style="color: var(--gp-notice-ink)" />
+        <CircleCheck class="w-4 h-4 shrink-0" style="color: var(--gp-notice-ink)" />
         <span class="min-w-0 flex-1">{notice}</span>
         <button type="button" class="gp-icon-btn" data-size="sm" onclick={() => (notice = "")} aria-label="Dismiss notice">
           <X class="w-3.5 h-3.5" />
@@ -1593,7 +1593,7 @@
           data-testid="batch-withdraw-btn"
           title="Withdraw all open asks among selected threads"
         >
-          <XCircle class="w-3.5 h-3.5" /> Batch withdraw open asks ({selectedOpenCount})
+          <CircleX class="w-3.5 h-3.5" /> Batch withdraw open asks ({selectedOpenCount})
         </button>
         <input
           type="text"
@@ -1617,7 +1617,7 @@
           disabled={busy || !batchNote.trim()}
           data-testid="batch-resolve-btn"
         >
-          <CheckCircle2 class="w-3.5 h-3.5" /> Batch resolve note
+          <CircleCheck class="w-3.5 h-3.5" /> Batch resolve note
         </button>
       </div>
     </div>
@@ -1681,7 +1681,7 @@
                       </span>
                     {:else if ask === "answer"}
                       <span class="gp-chip" data-tone="warn" data-kind="label" title="Question ask">
-                        <HelpCircle class="w-3 h-3" /> Answer
+                        <CircleQuestionMark class="w-3 h-3" /> Answer
                       </span>
                     {:else if ask === "review"}
                       <span class="gp-chip" data-tone="neutral" data-kind="label" title="Review ask">
@@ -1793,7 +1793,7 @@
                 onclick={() => (isWithdrawing = true)}
                 title="Withdraw this ask"
               >
-                <XCircle class="w-3.5 h-3.5" /> Withdraw ask
+                <CircleX class="w-3.5 h-3.5" /> Withdraw ask
               </button>
             {/if}
           </div>
@@ -1886,7 +1886,7 @@
                 {:else if currentAsk.ask_type === "do"}
                   <ListTodo class="w-4 h-4" /> Structured action checklist
                 {:else if currentAsk.ask_type === "answer"}
-                  <HelpCircle class="w-4 h-4" /> Information request
+                  <CircleQuestionMark class="w-4 h-4" /> Information request
                 {:else if currentAsk.ask_type === "review"}
                   <FileCode class="w-4 h-4" /> Code review request
                 {/if}
@@ -1940,7 +1940,7 @@
                   onclick={() => selectedDecision && handleAnswerDecision(selectedDecision)}
                   data-testid="confirm-decision-btn"
                 >
-                  <CheckCircle2 class="w-3.5 h-3.5" /> Confirm decision
+                  <CircleCheck class="w-3.5 h-3.5" /> Confirm decision
                 </button>
               </div>
 
@@ -1982,7 +1982,7 @@
                   onclick={handleCompleteSteps}
                   data-testid="complete-steps-btn"
                 >
-                  <CheckCircle2 class="w-3.5 h-3.5" /> Mark steps done
+                  <CircleCheck class="w-3.5 h-3.5" /> Mark steps done
                 </button>
               </div>
 
@@ -2072,14 +2072,14 @@
         {#if selectedThread.status === "answered"}
           <div class="thread-status-banner">
             <div class="gp-notice" data-tone="ok">
-              <CheckCircle2 class="w-4 h-4 shrink-0" style="color: var(--gp-notice-ink)" />
+              <CircleCheck class="w-4 h-4 shrink-0" style="color: var(--gp-notice-ink)" />
               <span>This ask has been answered and resolved.</span>
             </div>
           </div>
         {:else if selectedThread.status === "withdrawn"}
           <div class="thread-status-banner">
             <div class="gp-notice" data-tone="info">
-              <XCircle class="w-4 h-4 shrink-0" style="color: var(--gp-notice-ink)" />
+              <CircleX class="w-4 h-4 shrink-0" style="color: var(--gp-notice-ink)" />
               <span>This ask was withdrawn.</span>
             </div>
           </div>

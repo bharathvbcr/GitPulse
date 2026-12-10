@@ -13,7 +13,7 @@
    * defaults panel must not produce.
    */
   import { onMount } from "svelte";
-  import { AlertTriangle } from "@lucide/svelte";
+  import { TriangleAlert } from "@lucide/svelte";
   import {
     agentDefaultsStore,
     loadAgentDefaults,
@@ -95,7 +95,7 @@
 
   {#if error}
     <div class="flex items-start gap-1.5 text-warn text-micro mb-2">
-      <AlertTriangle size={12} class="shrink-0 mt-px" />
+      <TriangleAlert size={12} class="shrink-0 mt-px" />
       <span data-testid="agent-defaults-error">{error}</span>
     </div>
   {/if}
@@ -136,7 +136,7 @@
       class="flex items-start gap-1.5 text-warn text-micro mt-2.5"
       data-testid="agent-defaults-bypass-note"
     >
-      <AlertTriangle size={12} class="shrink-0 mt-px" />
+      <TriangleAlert size={12} class="shrink-0 mt-px" />
       <span>
         {bypassing.map(launcherLabel).join(" and ")}
         {bypassing.length > 1 ? "start" : "starts"} with no permission checks and no sandbox.

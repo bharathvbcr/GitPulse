@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, untrack, type Snippet } from "svelte";
-  import { AlertTriangle, Bug, CheckCircle2, ListPlus, LoaderCircle, RefreshCw } from "@lucide/svelte";
+  import { TriangleAlert, Bug, CircleCheck, ListPlus, LoaderCircle, RefreshCw } from "@lucide/svelte";
   import { bindForegroundChanges } from "../runtime/foreground";
   import { isTauri } from "../platform";
   import { createListenerTracker } from "../dom/listenerTracker";
@@ -293,7 +293,7 @@
       onclick={openTasksView}
       title={`Issue #${issue.number} is in tasks. Open the Tasks board.`}
     >
-      <CheckCircle2 size={11} class="text-ok" />
+      <CircleCheck size={11} class="text-ok" />
       <span>In tasks</span>
     </button>
   {:else}
@@ -381,7 +381,7 @@
 
   {#if importPaused && repoTasksError}
     <div class="gp-notice mb-2" data-tone="unknown" role="status">
-      <AlertTriangle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
+      <TriangleAlert size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
       <span class="min-w-0 flex-1">Task import paused. Couldn't read the existing task list ({repoTasksError}), so issues are not checked against it.</span>
     </div>
   {/if}

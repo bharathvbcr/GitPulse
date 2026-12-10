@@ -23,7 +23,7 @@
   import { boundedJoin, tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
   import { blastGlance, confidenceLabel } from "../codeintel/blastGlance";
   import { nodeLabel } from "../codeintel/codeMap";
-  import { ChevronDown, ChevronRight, Loader2 } from "@lucide/svelte";
+  import { ChevronDown, ChevronRight, LoaderCircle } from "@lucide/svelte";
   import { currentRepoPath } from "../stores/repoStore";
   import MissingToolNotice from "./MissingToolNotice.svelte";
 
@@ -63,7 +63,7 @@
   <div
     class="flex items-center gap-1.5 rounded-lg border border-edgeSoft bg-background/50 px-2.5 py-1.5 text-meta text-textMuted"
   >
-    <Loader2 size={12} class="animate-spin" />
+    <LoaderCircle size={12} class="animate-spin" />
     <span>Measuring what this change reaches…</span>
   </div>
 {:else if blast}

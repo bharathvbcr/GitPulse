@@ -25,7 +25,7 @@
   import { filterStore } from "../stores/filterStore";
   import { filterReflogEntries } from "../branches/reflogFilter";
   import { invoke } from "../ipc/invoke";
-  import { AlertCircle, History, RotateCcw } from "@lucide/svelte";
+  import { CircleAlert, RotateCcwClock, RotateCcw } from "@lucide/svelte";
   import EmptyState from "./EmptyState.svelte";
   import Checkbox from "./Checkbox.svelte";
   import SettingSegment from "./SettingSegment.svelte";
@@ -349,20 +349,20 @@
     {:else if errorMsg}
       <div class="p-4">
         <div class="gp-notice" data-tone="unknown" role="alert">
-          <AlertCircle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+          <CircleAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
           <span class="min-w-0 flex-1 break-words">{errorMsg}</span>
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={load}>Try again</button>
         </div>
       </div>
     {:else if entries.length === 0}
       <EmptyState
-        icon={History}
+        icon={RotateCcwClock}
         title="No reflog entries"
         hint="Reference updates (commits, checkouts, resets, merges) will appear here."
       />
     {:else if shown.length === 0}
       <EmptyState
-        icon={History}
+        icon={RotateCcwClock}
         title="No reflog entries match"
         hint="The commit filter narrows the entries already loaded. Clear it to see them all."
       />
@@ -451,7 +451,7 @@
           </div>
           {#if undoError}
             <div class="gp-notice" data-tone="unknown" role="alert">
-              <AlertCircle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+              <CircleAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
               <span class="min-w-0 flex-1 break-words">{undoError}</span>
             </div>
           {/if}
@@ -486,7 +486,7 @@
       {:else if opErrorMsg}
         <div class="p-4">
           <div class="gp-notice" data-tone="unknown" role="alert">
-            <AlertCircle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+            <CircleAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
             <span class="min-w-0 flex-1 break-words">{opErrorMsg}</span>
             <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={loadOps}>Try again</button>
           </div>

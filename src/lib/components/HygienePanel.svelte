@@ -4,7 +4,7 @@
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import { onMount } from "svelte";
   import { invoke } from "../ipc/invoke";
-  import { RefreshCw, ShieldCheck, FolderTree, Clock, X, GitBranch, Trash2 } from "@lucide/svelte";
+  import { RefreshCw, ShieldCheck, FolderTree, Clock, X, GitBranch, Trash } from "@lucide/svelte";
   import type { StorageReport } from "../storage/types";
   import type { CacheInventory, HygienePlan, HygieneOutcome } from "../storage/hygiene/types";
   import { DEFAULT_HYGIENE_DEFAULTS, INHERITED_OVERRIDE, RETENTION_CHOICES, ignoreRule, loadHygieneSettings, resolveRetention, reviewDue, saveDefaults, saveOverride, type HygieneDefaults, type RepoHygieneOverride } from "../storage/hygiene/preferences";
@@ -183,7 +183,7 @@
       data-size="sm"
       onclick={() => window.dispatchEvent(new CustomEvent("gitpulse:branch-cleanup"))}
     >
-      <Trash2 size={12} />
+      <Trash size={12} />
       <span>Clean branches…</span>
     </button>
   </div>

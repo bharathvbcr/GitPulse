@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Archive, ArrowLeft, Bot, Calendar, Check, CircleDot, Clipboard, Copy, Hash, Minus, Plus, Sparkles, SquareCheck, SquarePen, Tag, Trash2, User } from "@lucide/svelte";
+  import { Archive, ArrowLeft, Bot, Calendar, Check, CircleDot, Clipboard, Copy, Hash, Minus, Plus, Sparkles, SquareCheck, SquarePen, Tag, Trash, User } from "@lucide/svelte";
   import { portal } from "../dom/portal";
   import { popover, popoverExit } from "../ui/popover";
   import { cycleFocus } from "../ui/focusTrap";
@@ -238,7 +238,7 @@
   <!-- The same glyph the board header's Archive toggle carries, so the row
        and the panel it files into read as one thing. -->
   {:else if name === "archive"}<Archive size={13} />
-  {:else if name === "delete"}<Trash2 size={13} class={danger ? "text-danger" : ""} />
+  {:else if name === "delete"}<Trash size={13} class={danger ? "text-danger" : ""} />
   {/if}
 {/snippet}
 

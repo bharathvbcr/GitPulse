@@ -321,7 +321,7 @@
   import { Unicode11Addon } from "@xterm/addon-unicode11";
   import { WebglAddon } from "@xterm/addon-webgl";
   import "@xterm/xterm/css/xterm.css";
-  import { AlertCircle, AlertTriangle, Check, Clipboard, Columns, Copy, Eye, FileCode, LoaderCircle, RotateCw, Search, ChevronUp, ChevronDown, X, Minus, Plus, ArrowDownToLine, ExternalLink, FileText, Send, Terminal } from "@lucide/svelte";
+  import { CircleAlert, TriangleAlert, Check, Clipboard, Columns2, Copy, Eye, FileCode, LoaderCircle, RotateCw, Search, ChevronUp, ChevronDown, X, Minus, Plus, ArrowDownToLine, ExternalLink, FileText, Send, Terminal } from "@lucide/svelte";
   import { get } from "svelte/store";
   import { interfaceStore } from "../stores/interfaceStore";
   import { harnessStore } from "../stores/harnessStore";
@@ -4167,7 +4167,7 @@
         aria-labelledby="gp-bypass-title-{tabId}"
         aria-describedby="gp-bypass-body-{tabId}"
       >
-        <AlertTriangle size={18} class="text-warn shrink-0" aria-hidden="true" />
+        <TriangleAlert size={18} class="text-warn shrink-0" aria-hidden="true" />
         <span id="gp-bypass-title-{tabId}" class="text-textPrimary text-xs font-medium">
           Start {launcherLabel(launcher)} with no permission checks?
         </span>
@@ -4230,7 +4230,7 @@
         <LoaderCircle size={13} class="animate-spin text-accent shrink-0" />
         <span aria-hidden="true" class="text-textMuted text-meta">{startingLabel}</span>
       {:else if error}
-        <AlertCircle size={13} class="text-danger shrink-0" />
+        <CircleAlert size={13} class="text-danger shrink-0" />
         <span role="alert" class="text-danger flex-1 min-w-0 break-words whitespace-pre-wrap max-h-24 overflow-y-auto text-meta">{trustNeeded
           ? "This repository is not trusted for terminals and agents. Git and Waylode's read tools work here; starting a session in it needs your approval."
           : error}</span>
@@ -4379,7 +4379,7 @@
           closeContextMenu(() => { void openContextHtml(target, "split"); }, { focusTerminal: false });
         }}
       >
-        <Columns size={12} class="shrink-0 text-accent" />
+        <Columns2 size={12} class="shrink-0 text-accent" />
         <span>Open Code &amp; Preview</span>
       </button>
       <button
@@ -4424,7 +4424,7 @@
           closeContextMenu(() => { void openContextSvg(target, "split"); }, { focusTerminal: false });
         }}
       >
-        <Columns size={12} class="shrink-0 text-accent" />
+        <Columns2 size={12} class="shrink-0 text-accent" />
         <span>Open Code &amp; Preview</span>
       </button>
       <button

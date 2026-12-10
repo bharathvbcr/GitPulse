@@ -33,7 +33,7 @@
     type OperationAction,
     type OperationState,
   } from "../repos/operation";
-  import { AlertTriangle, GitMerge, HelpCircle, Loader2 } from "@lucide/svelte";
+  import { TriangleAlert, GitMerge, CircleQuestionMark, LoaderCircle } from "@lucide/svelte";
 
   async function defaultRunBisect(verdict: BisectVerdict): Promise<{ ok: boolean; output?: string; error?: string }> {
     const repoPath = get(repoStore).currentPath;
@@ -152,7 +152,7 @@
     data-compact={compact ? "true" : undefined}
     role="status"
   >
-    <HelpCircle size={compact ? 14 : 15} class="{compact ? '' : 'mt-0.5 '}shrink-0 text-unknown" />
+    <CircleQuestionMark size={compact ? 14 : 15} class="{compact ? '' : 'mt-0.5 '}shrink-0 text-unknown" />
     {#if compact}
       <p class="min-w-0 flex-1 truncate text-meta text-textMuted">
         <strong class="font-semibold text-textPrimary">Repository state unknown.</strong>
@@ -205,7 +205,7 @@
               data-size="sm"
               data-variant="primary"
             >
-              {#if bisectBusy === "good"}<Loader2 size={11} class="animate-spin" />{/if}
+              {#if bisectBusy === "good"}<LoaderCircle size={11} class="animate-spin" />{/if}
               <span>Good</span>
             </button>
             <button
@@ -218,7 +218,7 @@
               data-size="sm"
               data-variant="danger"
             >
-              {#if bisectBusy === "bad"}<Loader2 size={11} class="animate-spin" />{/if}
+              {#if bisectBusy === "bad"}<LoaderCircle size={11} class="animate-spin" />{/if}
               <span>Bad</span>
             </button>
             <button
@@ -230,7 +230,7 @@
               class="gp-btn"
               data-size="sm"
             >
-              {#if bisectBusy === "skip"}<Loader2 size={11} class="animate-spin" />{/if}
+              {#if bisectBusy === "skip"}<LoaderCircle size={11} class="animate-spin" />{/if}
               <span>Skip</span>
             </button>
           {/if}
@@ -248,7 +248,7 @@
               data-variant={action === 'continue' ? 'primary' : isArmed ? 'danger' : undefined}
             >
               {#if busy === action}
-                <Loader2 size={11} class="animate-spin" />
+                <LoaderCircle size={11} class="animate-spin" />
               {/if}
               <span>{armedLabel(label, isArmed)}</span>
             </button>
@@ -271,7 +271,7 @@
         <ul class="mt-1 space-y-0.5">
           {#each keyedList(operation.warnings, (warning) => warning) as { item: warning, key: renderKey } (renderKey)}
             <li class="flex items-start gap-1.5 text-meta text-warn">
-              <AlertTriangle size={11} class="mt-0.5 shrink-0" />
+              <TriangleAlert size={11} class="mt-0.5 shrink-0" />
               <span class="min-w-0 wrap-break-word">{warning}</span>
             </li>
           {/each}
@@ -323,7 +323,7 @@
             <ul class="mt-1.5 space-y-0.5">
               {#each keyedList(operation.warnings, (warning) => warning) as { item: warning, key: renderKey } (renderKey)}
                 <li class="flex items-start gap-1.5 text-meta text-warn">
-                  <AlertTriangle size={11} class="mt-0.5 shrink-0" />
+                  <TriangleAlert size={11} class="mt-0.5 shrink-0" />
                   <span class="min-w-0 wrap-break-word">{warning}</span>
                 </li>
               {/each}
@@ -350,7 +350,7 @@
                 data-size="sm"
                 data-variant="primary"
               >
-                {#if bisectBusy === "good"}<Loader2 size={11} class="animate-spin" />{/if}
+                {#if bisectBusy === "good"}<LoaderCircle size={11} class="animate-spin" />{/if}
                 <span>Good</span>
               </button>
               <button
@@ -363,7 +363,7 @@
                 data-size="sm"
                 data-variant="danger"
               >
-                {#if bisectBusy === "bad"}<Loader2 size={11} class="animate-spin" />{/if}
+                {#if bisectBusy === "bad"}<LoaderCircle size={11} class="animate-spin" />{/if}
                 <span>Bad</span>
               </button>
               <button
@@ -375,7 +375,7 @@
                 class="gp-btn"
                 data-size="sm"
               >
-                {#if bisectBusy === "skip"}<Loader2 size={11} class="animate-spin" />{/if}
+                {#if bisectBusy === "skip"}<LoaderCircle size={11} class="animate-spin" />{/if}
                 <span>Skip</span>
               </button>
             {/if}
@@ -393,7 +393,7 @@
                 data-variant={action === 'continue' ? 'primary' : isArmed ? 'danger' : undefined}
               >
                 {#if busy === action}
-                  <Loader2 size={11} class="animate-spin" />
+                  <LoaderCircle size={11} class="animate-spin" />
                 {/if}
                 <span>{armedLabel(label, isArmed)}</span>
               </button>

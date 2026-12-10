@@ -10,7 +10,7 @@
 <script lang="ts">
   import { onDestroy, tick } from "svelte";
   import {
-    AlertTriangle,
+    TriangleAlert,
     Bot,
     Check,
     ChevronDown,
@@ -500,7 +500,7 @@
 
     {#if error ?? (!notice && blockedReason)}
       <div role="alert" class="gp-notice" data-tone={error ? "danger" : "info"}>
-        <AlertTriangle size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
+        <TriangleAlert size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
         <span class="break-words min-w-0">{error ?? blockedReason}</span>
       </div>
     {/if}

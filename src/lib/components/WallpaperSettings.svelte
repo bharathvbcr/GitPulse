@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Check, ImagePlus, Trash2 } from "@lucide/svelte";
+  import { Check, ImagePlus, Trash } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { WALLPAPER_INTENSITY_RANGE, appearanceNotes } from "../ui/appearance/apply";
   import { BUILTIN_BACKDROPS, builtinBackdropUrl, type BackdropId } from "../ui/appearance/backdrops";
@@ -170,7 +170,7 @@
     </button>
     {#if custom.status === "ready"}
       <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={removeImage}>
-        <Trash2 size={12} />
+        <Trash size={12} />
         {isVideo ? "Remove video" : "Remove image"}
       </button>
     {/if}

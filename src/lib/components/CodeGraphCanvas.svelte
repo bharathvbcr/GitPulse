@@ -45,7 +45,7 @@
   import { observeResize } from "../dom/observeResize";
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
   import { themeStore } from "../stores/themeStore";
-  import { Filter, Info, Minus, Network, Plus } from "@lucide/svelte";
+  import { Funnel, Info, Minus, Network, Plus } from "@lucide/svelte";
   import Checkbox from "./Checkbox.svelte";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
@@ -770,7 +770,7 @@
     {#if !loading && load?.available && model.nodes.length === 0}
       <div class="map-empty"><EmptyState icon={Network} title="No nodes to display" hint="This graph payload is empty." compact /></div>
     {:else if !loading && load?.available && matches.length === 0}
-      <div class="map-empty"><EmptyState icon={Filter} title="No nodes match the current filters" hint="Clear filters to show all loaded nodes." compact /></div>
+      <div class="map-empty"><EmptyState icon={Funnel} title="No nodes match the current filters" hint="Clear filters to show all loaded nodes." compact /></div>
     {/if}
 
     <div class="map-zoom" aria-label="Graph view controls">

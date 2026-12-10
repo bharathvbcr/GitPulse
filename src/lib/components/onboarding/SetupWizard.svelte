@@ -10,7 +10,7 @@
     ChevronRight,
     Clipboard,
     Terminal,
-    AlertTriangle,
+    TriangleAlert,
     FolderOpen,
   } from "@lucide/svelte";
   import { invoke } from "../../ipc/invoke";
@@ -196,7 +196,7 @@
 
 {#snippet readFailure()}
   <div class="gp-notice" data-tone="danger" role="alert" data-testid="setup-read-error">
-    <AlertTriangle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+    <TriangleAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
     <div class="min-w-0 flex-1 space-y-1.5">
       <p class="text-meta">Couldn't read the install options. {$loadError}</p>
       <button type="button" class="gp-btn" data-size="sm" onclick={() => retryWizardLoad($wizard.tool)}>
@@ -755,7 +755,7 @@
               </div>
               {#if installSpec.note}
                 <div class="gp-notice" data-tone="warn">
-                  <AlertTriangle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+                  <TriangleAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
                   <div class="space-y-1.5 text-micro">
                     <p>{installSpec.note}</p>
                     <button type="button" class="gp-btn" data-size="sm" onclick={() => setWizardStep("source")}>
@@ -827,7 +827,7 @@
                 {#if $verify.ok}
                   <Check size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
                 {:else}
-                  <AlertTriangle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+                  <TriangleAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
                 {/if}
                 <div class="min-w-0 flex-1 space-y-1.5">
                   <div class="font-medium">{$verify.detail}</div>

@@ -9,7 +9,7 @@
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { reportPanelError } from "../diagnostics/report";
   import { describeFailure } from "../ui/copy/describeFailure";
-  import { GitMerge, Check, AlertCircle, ArrowUp, ArrowDown } from "@lucide/svelte";
+  import { GitMerge, Check, CircleAlert, ArrowUp, ArrowDown } from "@lucide/svelte";
 
   let {
     isOpen = false,
@@ -180,7 +180,7 @@
       {/if}
       {#if errorMsg}
         <div role="alert" class="gp-notice" data-tone="danger">
-          <AlertCircle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
+          <CircleAlert size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
           <span class="min-w-0 flex-1 break-words">{errorMsg}</span>
         </div>
       {/if}

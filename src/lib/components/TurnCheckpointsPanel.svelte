@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ArrowLeft, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
+  import { ArrowLeft, Funnel, RotateCcwClock, RefreshCw, ShieldAlert } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
@@ -246,7 +246,7 @@
   {:else}
     <div class="shrink-0 flex items-center gap-1 px-2 py-1.5">
       <div class="gp-field-shell flex-1 min-w-0 flex items-center gap-1.5 rounded-full border border-edge bg-background px-2 py-0.5">
-        <Filter size={11} class="shrink-0 text-textMuted" />
+        <Funnel size={11} class="shrink-0 text-textMuted" />
         <input
           bind:value={query}
           type="text"
@@ -277,7 +277,7 @@
         </div>
       {:else if filtered.length === 0}
         <div class="flex flex-col items-center justify-center gap-1.5 p-4 text-center text-micro text-textMuted">
-          <History size={16} />
+          <RotateCcwClock size={16} />
           <span>{listData?.entries.length ? "No turns match filter." : "No turn checkpoints recorded yet."}</span>
           <span class="opacity-75">Agent turn snapshots appear here automatically after each turn.</span>
           <details class="mt-1 text-micro">

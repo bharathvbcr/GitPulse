@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import {
-    AlertTriangle,
+    TriangleAlert,
     Bell,
     ExternalLink,
     FolderLock,
@@ -219,7 +219,7 @@
             data-testid="permissions-translocated-notice"
             role="status"
           >
-            <AlertTriangle size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
+            <TriangleAlert size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
             <div class="min-w-0 flex-1 leading-relaxed">
               <div class="font-medium text-textPrimary">App Translocation is active</div>
               <p class="text-textMuted mt-0.5">{translocationWarningCopy()}</p>

@@ -20,7 +20,7 @@
     Moon,
     TrendingDown,
     TrendingUp,
-    Trash2,
+    Trash,
     Users,
   } from "@lucide/svelte";
   import type { FleetPulse, FleetLanguageMix } from "../fleet/pulse";
@@ -251,7 +251,7 @@
                       data-testid="fleet-dormant-remove"
                       onclick={() => onRemove?.(repo.path)}
                     >
-                      <Trash2 size={10} />
+                      <Trash size={10} />
                     </button>
                   </li>
                 {/each}

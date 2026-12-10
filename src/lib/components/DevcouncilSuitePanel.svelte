@@ -18,7 +18,7 @@
    *   trusted repository to run in; without one the warnings section says so
    *   instead of showing an empty, reassuring list.
    */
-  import { AlertTriangle, Check, RefreshCw, Wrench } from "@lucide/svelte";
+  import { TriangleAlert, Check, RefreshCw, Wrench } from "@lucide/svelte";
   import { describeFailureText } from "../ui/copy/describeFailure";
   import Skeleton from "./Skeleton.svelte";
   import { getDevcouncilSuite } from "../codeintel/client";
@@ -126,7 +126,7 @@
               {:else if component.need === "optional"}
                 <span class="text-textMuted text-meta leading-none">—</span>
               {:else}
-                <AlertTriangle size={11} class="text-warn" />
+                <TriangleAlert size={11} class="text-warn" />
               {/if}
             </span>
             <div class="min-w-0 flex-1">

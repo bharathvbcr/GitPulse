@@ -7,7 +7,7 @@
   import {
     ArrowUpRight,
     Eraser,
-    FileCode2,
+    FileCodeCorner,
     FileDiff,
     GitBranch,
     Minimize2,
@@ -176,7 +176,7 @@
               onmouseenter={() => onHoverIndex(i)}
               onclick={() => onSelectFile(path)}
             >
-              <FileCode2 size={13} class="text-textMuted shrink-0" aria-hidden="true" />
+              <FileCodeCorner size={13} class="text-textMuted shrink-0" aria-hidden="true" />
               <span class="flex items-baseline min-w-0 flex-1 font-mono">
                 {#if parts.dir}
                   <span class="truncate min-w-0 text-meta text-textMuted">{parts.dir}</span>

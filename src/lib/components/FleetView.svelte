@@ -86,7 +86,7 @@
     Search,
     ShieldAlert,
     SquareCode,
-    Trash2,
+    Trash,
     Trees,
     X,
   } from "@lucide/svelte";
@@ -1387,7 +1387,7 @@
                     void removeRow(row);
                   }}
                 >
-                  <Trash2 size={12} />
+                  <Trash size={12} />
                 </button>
               </td>
             </tr>

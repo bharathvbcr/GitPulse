@@ -25,7 +25,7 @@
    */
   import { onDestroy, onMount, tick } from "svelte";
   import { get } from "svelte/store";
-  import { AlertCircle, ArrowLeft, ArrowRight, Camera, CornerUpLeft, Crosshair, ExternalLink, FileCode2, Globe, LoaderCircle, RefreshCw, RotateCw, Server } from "@lucide/svelte";
+  import { CircleAlert, ArrowLeft, ArrowRight, Camera, CornerUpLeft, Crosshair, ExternalLink, FileCodeCorner, Globe, LoaderCircle, RefreshCw, RotateCw, Server } from "@lucide/svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { openExternal } from "../desktop/openExternal";
@@ -666,7 +666,7 @@
   </form>
   {#if error && !terminated}
     <div class="shrink-0 px-3 py-1 bg-danger/10 text-danger text-meta flex items-start gap-1.5" role="alert" data-testid="browser-session-error">
-      <AlertCircle size={12} class="shrink-0 mt-0.5" />
+      <CircleAlert size={12} class="shrink-0 mt-0.5" />
       <span class="flex-1" style="overflow-wrap:anywhere">{error}</span>
       {#if unreachable}
         <button type="button" class="text-xs underline hover:text-textPrimary" data-testid="browser-session-retry" onclick={() => step("reload")}>Try again</button>
@@ -679,7 +679,7 @@
       <div class="h-full flex flex-col items-center justify-center gap-3 p-4 text-center text-textMuted text-xs overflow-auto">
         {#if terminated}
           <div class="flex flex-col items-center gap-2" role="alert" data-testid="browser-session-terminated">
-            <AlertCircle size={18} class="text-danger" />
+            <CircleAlert size={18} class="text-danger" />
             <span class="text-text">The browser page stopped unexpectedly.</span>
             <div class="flex items-center gap-2">
               <button type="button" class="gp-btn" data-size="sm" onclick={() => submit()}>
@@ -731,7 +731,7 @@
             {#if serverDiscovery?.run_script}
               <div class="flex items-center justify-between gap-2 pt-1.5 text-micro">
                 <span class="flex items-center gap-1.5 font-mono text-textMuted min-w-0">
-                  <FileCode2 size={11} class="shrink-0" />
+                  <FileCodeCorner size={11} class="shrink-0" />
                   <span class="truncate">{serverDiscovery.run_script.path}</span>
                   {#if serverDiscovery.run_script.preview_url}
                     <span class="gp-chip shrink-0" data-tone={serverDiscovery.run_script.preview_listening ? "ok" : "neutral"}>

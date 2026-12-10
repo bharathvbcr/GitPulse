@@ -9,7 +9,7 @@
    * Codex in an isolated worktree or warm managed session.
    */
   import { untrack } from "svelte";
-  import { Bot, Layers, Link2, MessageSquare, Plus, Send, X } from "@lucide/svelte";
+  import { Bot, Layers, LinkHorizontal, MessageSquare, Plus, Send, X } from "@lucide/svelte";
   import type { AgentInboxThread } from "../agents/inboxTypes";
   import {
     KICKOFF_PROVIDERS,
@@ -611,7 +611,7 @@
         disabled={disabled || searching || !query.trim()}
         onclick={() => void search()}
       >
-        <Link2 size={12} /> Find
+        <LinkHorizontal size={12} /> Find
       </button>
     </div>
     {#if results.length}

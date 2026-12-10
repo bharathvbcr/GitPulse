@@ -274,16 +274,16 @@
     Eye,
     FileCode,
     GitBranch,
-    History,
+    RotateCcwClock,
     MessageSquare,
     MessageSquarePlus,
-    AlertTriangle,
+    TriangleAlert,
     Palette,
     PanelLeftOpen,
     PictureInPicture2,
     Send,
-    Trash2,
-    WrapText,
+    Trash,
+    TextWrap,
   } from "@lucide/svelte";
   import { openPopoutWindow } from "../windowing/popout";
   import LazyMount from "./LazyMount.svelte";
@@ -2558,7 +2558,7 @@
         title="{turnsShowing ? 'Back to the file list' : 'Agent turn checkpoints'} ({shortcutTextLabel('⌥T', $hostPlatform.os)})"
         data-diff-turns-toggle
       >
-        <History size={13} />
+        <RotateCcwClock size={13} />
         <span class="hidden sm:inline">Turns</span>
       </button>
     {/if}
@@ -2735,7 +2735,7 @@
           data-size="sm"
           aria-label="Toggle word wrap"
         >
-          <WrapText size={13} />
+          <TextWrap size={13} />
           <span class="hidden md:inline">Wrap</span>
         </button>
 
@@ -2826,7 +2826,7 @@
 
   {#if truncatedSource}
     <div class="gp-notice flex shrink-0 items-center gap-2 font-sans" data-tone="warn" role="status">
-      <AlertTriangle size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
+      <TriangleAlert size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
       <span>
         {#if cutByBackend}
           <!-- The backend says WHY. This asserted "larger than we read in one
@@ -2849,7 +2849,7 @@
        reach the next file except by leaving for the Graph. -->
   {#if filesError}
     <div class="gp-notice flex shrink-0 items-center gap-2 font-sans" data-tone="unknown" role="status">
-      <AlertTriangle size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
+      <TriangleAlert size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
       <span class="min-w-0 truncate">
         {filesFailure?.headline}
         {filesFailure?.detail ?? ""}
@@ -2972,7 +2972,7 @@
         {:else if diffError}
           <div class="flex flex-1 items-center justify-center px-4 font-sans">
             <div class="gp-notice flex items-center gap-2" data-tone="unknown" role="alert">
-              <AlertTriangle size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
+              <TriangleAlert size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
               <span class="min-w-0">
                 {diffFailure?.headline}
                 {diffFailure?.detail ?? ""}
@@ -3202,7 +3202,7 @@
             aria-label={`Remove comment on ${comment.filePath}:${comment.startLine}`}
             onclick={() => reviewCommentsStore.remove(reviewScopeKey, comment.id)}
           >
-            <Trash2 size={11} />
+            <Trash size={11} />
           </button>
         </div>
       {/each}

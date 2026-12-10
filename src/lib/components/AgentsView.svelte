@@ -18,15 +18,14 @@
    */
   import { get } from "svelte/store";
   import {
-    AlertCircle,
     Bell,
     Bot,
     Check,
-    CheckCircle2,
+    CircleCheck,
     ChevronDown,
     ChevronRight,
     CircleAlert,
-    CircleHelp,
+    CircleQuestionMark,
     Columns3,
     FileDiff,
     FolderGit2,
@@ -34,7 +33,7 @@
     Inbox,
     LayoutList,
     ListChecks,
-    Loader2,
+    LoaderCircle,
     Play,
     RefreshCw,
     Rows3,
@@ -1086,11 +1085,11 @@
       >
         <div class="flex flex-wrap items-center gap-2 min-w-0">
           {#if trayCounts.error > 0}
-            <AlertCircle size={13} class="text-danger shrink-0" aria-hidden="true" />
+            <CircleAlert size={13} class="text-danger shrink-0" aria-hidden="true" />
           {:else if trayCounts.blocking > 0}
             <ShieldAlert size={13} class="text-warn shrink-0" aria-hidden="true" />
           {:else}
-            <CheckCircle2 size={13} class="text-ok shrink-0" aria-hidden="true" />
+            <CircleCheck size={13} class="text-ok shrink-0" aria-hidden="true" />
           {/if}
           <span class="text-meta font-semibold text-textPrimary">{trayHeading}</span>
           {#if trayCounts.blocking > 0}
@@ -1145,11 +1144,11 @@
                 data-row-id={row.id}
               >
                 {#if tone === "danger"}
-                  <AlertCircle size={12} class="text-danger shrink-0" aria-hidden="true" />
+                  <CircleAlert size={12} class="text-danger shrink-0" aria-hidden="true" />
                 {:else if tone === "warn"}
                   <ShieldAlert size={12} class="text-warn shrink-0" aria-hidden="true" />
                 {:else if isRowDone(row) && row.attention.includes("finished")}
-                  <CheckCircle2 size={12} class="text-ok shrink-0" aria-hidden="true" />
+                  <CircleCheck size={12} class="text-ok shrink-0" aria-hidden="true" />
                 {:else}
                   <Bell size={12} class="text-info shrink-0" aria-hidden="true" />
                 {/if}
@@ -1364,7 +1363,7 @@
                     <span class="gp-chip" data-kind="count" data-tone="neutral">{group.total}</span>
                     {#if group.running > 0}
                       <span class="gp-chip" data-tone="accent" data-testid="agents-repo-group-running">
-                        <Loader2 size={11} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
+                        <LoaderCircle size={11} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
                         <span>{group.running} running</span>
                       </span>
                     {/if}
@@ -1376,7 +1375,7 @@
                     {/if}
                     {#if group.done > 0}
                       <span class="gp-chip" data-tone="info" data-testid="agents-repo-group-done">
-                        <CheckCircle2 size={11} class="text-ok shrink-0" aria-hidden="true" />
+                        <CircleCheck size={11} class="text-ok shrink-0" aria-hidden="true" />
                         <span>{group.done} done</span>
                       </span>
                     {/if}
@@ -1441,7 +1440,7 @@
                   <span class="min-w-0">
                 <span class="flex items-center gap-1.5 font-medium text-textPrimary">
                   {#if activelyRunning && !columnVisible("attention")}
-                    <Loader2 size={11} class="gp-agent-spinner animate-spin text-accent shrink-0" aria-hidden="true" />
+                    <LoaderCircle size={11} class="gp-agent-spinner animate-spin text-accent shrink-0" aria-hidden="true" />
                   {/if}
                   <span class="truncate">{row.session}</span>
                 </span>
@@ -1503,7 +1502,7 @@
                       data-tone="unknown"
                       title="Nothing in this window watches what this process asks for."
                     >
-                      <CircleHelp size={11} />
+                      <CircleQuestionMark size={11} />
                       <span>Not observed</span>
                     </span>
                   {:else if row.attention.length > 0 || row.attentionLabel}
@@ -1515,15 +1514,15 @@
                         data-urgency={row.attentionUrgency ?? undefined}
                       >
                         {#if tone === "danger"}
-                          <AlertCircle size={11} />
+                          <CircleAlert size={11} />
                         {:else if tone === "warn"}
                           <ShieldAlert size={11} />
                         {:else if rowDone && row.attention.includes("finished")}
-                          <CheckCircle2 size={11} class="text-ok shrink-0" />
+                          <CircleCheck size={11} class="text-ok shrink-0" />
                         {:else if tone === "info"}
                           <Bell size={11} />
                         {:else if tone === "unknown"}
-                          <CircleHelp size={11} />
+                          <CircleQuestionMark size={11} />
                         {:else}
                           <FileDiff size={11} />
                         {/if}
@@ -1562,7 +1561,7 @@
                   {:else if activelyRunning}
                     <div class="flex flex-wrap items-center gap-1.5 min-w-0">
                       <span class="gp-chip font-medium" data-tone="accent" data-testid="agents-running-indicator">
-                        <Loader2 size={11} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
+                        <LoaderCircle size={11} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
                         <span>Working</span>
                       </span>
                       {#if attTs !== null}
@@ -1577,7 +1576,7 @@
                   {:else if row.presence === "live"}
                     <div class="flex flex-wrap items-center gap-1.5 min-w-0">
                       <span class="gp-chip font-medium" data-tone="neutral">
-                        <CheckCircle2 size={11} class="text-ok shrink-0" aria-hidden="true" />
+                        <CircleCheck size={11} class="text-ok shrink-0" aria-hidden="true" />
                         <span>Idle</span>
                       </span>
                       {#if attTs !== null}

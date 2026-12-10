@@ -6,7 +6,7 @@
    * `updateHostLoadSettings` like the input rows, so no row saves another's
    * stale copy.
    */
-  import { AlertTriangle } from "@lucide/svelte";
+  import { TriangleAlert } from "@lucide/svelte";
   import { explainError } from "../workbench/client";
   import {
     DEFAULT_THRESHOLDS,
@@ -159,7 +159,7 @@
   {/if}
   {#if error}
     <div class="flex items-start gap-1.5 text-warn text-micro">
-      <AlertTriangle size={12} class="shrink-0 mt-px" />
+      <TriangleAlert size={12} class="shrink-0 mt-px" />
       <span data-testid={`host-load-guard-${guard}-error`}>{error}</span>
     </div>
   {/if}

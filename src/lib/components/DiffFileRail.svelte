@@ -27,7 +27,7 @@
     ChevronRight,
     EyeOff,
     FileCode,
-    Filter,
+    Funnel,
     GitBranch,
     GitCommitHorizontal,
     GitCompareArrows,
@@ -393,7 +393,7 @@
   {:else}
   <!-- Row 2: filter input, optional collapse-viewed toggle, and list/tree layout switch. -->
   <div class="flex items-center gap-1 px-2 py-1" data-testid="rail-controls-row">
-    <Filter size={11} class="shrink-0 text-textMuted" />
+    <Funnel size={11} class="shrink-0 text-textMuted" />
     <input
       bind:value={query}
       type="text"

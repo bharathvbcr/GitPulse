@@ -13,7 +13,7 @@
    * `loadFileHistory`, which keeps a failed or unsupported read distinct from
    * a file with no commits, and says when the list is only the newest N.
    */
-  import { History } from "@lucide/svelte";
+  import { RotateCcwClock } from "@lucide/svelte";
   import { tick, untrack } from "svelte";
   import { invoke } from "../../ipc/invoke";
   import { portal } from "../../dom/portal";
@@ -133,7 +133,7 @@
     data-file-history-toggle
     title="Previous changes to this file: open one on the Diff page"
   >
-    <History size={11} />
+    <RotateCcwClock size={11} />
     <span>History</span>
   </button>
   {#if open}

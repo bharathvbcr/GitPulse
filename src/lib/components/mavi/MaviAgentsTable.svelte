@@ -5,7 +5,7 @@
    * treegrid on purpose: a thread is neither a PTY nor a worktree, and the
    * plane's projection is about those (see `mavi/agentsRows.ts`).
    */
-  import { MessagesSquare, Square, ArrowUpRight, Loader2, Plus, AlertCircle, ShieldAlert, CheckCircle2 } from "@lucide/svelte";
+  import { MessagesSquare, Square, ArrowUpRight, LoaderCircle, Plus, CircleAlert, ShieldAlert, CircleCheck } from "@lucide/svelte";
   import type { MaviAgentRow } from "../../mavi/agentsRows";
   import { maviStore } from "../../mavi/store.svelte";
   import { composeMaviThread, showMaviThread } from "../../mavi/navigate";
@@ -118,7 +118,7 @@
             <td class="px-3 {cellPad} align-top">
               {#if row.presence === "Working" || row.status === "working"}
                 <span class="inline-flex items-center gap-1.5 text-accent font-medium" data-testid="mavi-running-indicator">
-                  <Loader2 size={11} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
+                  <LoaderCircle size={11} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
                   <span>{row.presence}</span>
                 </span>
               {:else}
@@ -132,11 +132,11 @@
                 {@const attTone = attentionChipTone(row.status)}
                 <span class="gp-chip font-medium" data-tone={attTone}>
                   {#if attTone === "danger"}
-                    <AlertCircle size={11} aria-hidden="true" />
+                    <CircleAlert size={11} aria-hidden="true" />
                   {:else if attTone === "warn"}
                     <ShieldAlert size={11} aria-hidden="true" />
                   {:else}
-                    <CheckCircle2 size={11} aria-hidden="true" />
+                    <CircleCheck size={11} aria-hidden="true" />
                   {/if}
                   <span>{row.attention}</span>
                 </span>

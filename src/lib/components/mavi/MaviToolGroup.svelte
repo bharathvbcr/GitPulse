@@ -6,7 +6,7 @@
    * line; a call with output expands again to show it.
    */
   import { onDestroy, untrack } from "svelte";
-  import { ChevronRight, LoaderCircle, TriangleAlert, FileCode2, Ban, Copy, Check } from "@lucide/svelte";
+  import { ChevronRight, LoaderCircle, TriangleAlert, FileCodeCorner, Ban, Copy, Check } from "@lucide/svelte";
   import type { ToolItem } from "../../mavi/types";
   import { describeTool, isEditTool, toolPath, shortPath } from "../../mavi/rows";
   import { copyText } from "../../desktop/clipboard";
@@ -106,7 +106,7 @@
     <div class="flex flex-wrap gap-1.5 mt-1.5 ml-4">
       {#each editedFiles.slice(0, 8) as file (file)}
         <button class="gp-chip" data-tone="accent" title="Show the change to {file}" onclick={() => onOpenFile(file)}>
-          <FileCode2 size={10} aria-hidden="true" />{file}
+          <FileCodeCorner size={10} aria-hidden="true" />{file}
         </button>
       {/each}
       {#if editedFiles.length > 8}<span class="gp-chip">+{editedFiles.length - 8}</span>{/if}

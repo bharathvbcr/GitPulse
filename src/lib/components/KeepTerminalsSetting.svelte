@@ -14,7 +14,7 @@
    * reported by the terminal host.
    */
   import { onMount } from "svelte";
-  import { AlertTriangle } from "@lucide/svelte";
+  import { TriangleAlert } from "@lucide/svelte";
   import { agentDefaultsStore, loadAgentDefaults, saveAgentDefaults } from "../stores/agentDefaultsStore";
   import { hostPlatform } from "../stores/platformStore";
   import { keepsTerminalsRunning, withKeepTerminalsRunning } from "../terminal/agentDefaults";
@@ -131,19 +131,19 @@
   {/if}
   {#if backendError}
     <div class="flex items-start gap-1.5 text-warn text-micro mt-1.5">
-      <AlertTriangle size={12} class="shrink-0 mt-px" />
+      <TriangleAlert size={12} class="shrink-0 mt-px" />
       <span data-testid="keep-terminals-backend-error">Couldn't read which process holds the terminals. {backendError}</span>
     </div>
   {/if}
   {#each backend?.trouble ?? [] as trouble (trouble)}
     <div class="flex items-start gap-1.5 text-warn text-micro mt-1.5">
-      <AlertTriangle size={12} class="shrink-0 mt-px" />
+      <TriangleAlert size={12} class="shrink-0 mt-px" />
       <span data-testid="keep-terminals-trouble">{trouble}</span>
     </div>
   {/each}
   {#if error}
     <div class="flex items-start gap-1.5 text-warn text-micro mt-1.5">
-      <AlertTriangle size={12} class="shrink-0 mt-px" />
+      <TriangleAlert size={12} class="shrink-0 mt-px" />
       <span data-testid="keep-terminals-error">{error}</span>
     </div>
   {/if}

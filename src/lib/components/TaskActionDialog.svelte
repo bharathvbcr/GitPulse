@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
-  import { Trash2 } from "@lucide/svelte";
+  import { Trash } from "@lucide/svelte";
   import Dialog from "./Dialog.svelte";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { LAYERS } from "../ui/layers";
@@ -63,7 +63,7 @@
   {#snippet footer()}
     <button bind:this={cancelButton} type="button" class="gp-btn" data-variant="secondary" disabled={busy || uncertain} onclick={close}>{started ? "Done" : "Cancel"}</button>
     {#if busy}<button type="button" class="gp-btn" data-variant="secondary" disabled={stopped} onclick={() => { stopped = true; batch.stop(); }}>Pause after current task</button>
-    {:else if !started || uncertain || waiting}<button type="button" class="gp-btn" data-variant={deleting ? "danger" : "primary"} onclick={run}>{#if deleting}<Trash2 size={13} />{/if}{uncertain ? "Try again" : started ? "Continue remaining tasks" : deleting ? `Delete ${rows.length} ${rows.length === 1 ? "task" : "tasks"}` : `Update ${rows.length} ${rows.length === 1 ? "task" : "tasks"}`}</button>{/if}
+    {:else if !started || uncertain || waiting}<button type="button" class="gp-btn" data-variant={deleting ? "danger" : "primary"} onclick={run}>{#if deleting}<Trash size={13} />{/if}{uncertain ? "Try again" : started ? "Continue remaining tasks" : deleting ? `Delete ${rows.length} ${rows.length === 1 ? "task" : "tasks"}` : `Update ${rows.length} ${rows.length === 1 ? "task" : "tasks"}`}</button>{/if}
   {/snippet}
 </Dialog>
 <style>

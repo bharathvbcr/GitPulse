@@ -62,7 +62,7 @@
     ShieldAlert,
     RefreshCw,
     Package,
-    AlertTriangle,
+    TriangleAlert,
     Clipboard,
     LoaderCircle,
     Sparkles,
@@ -1775,7 +1775,7 @@
             {#each keyedList(previewed("issues", shownReport.issues), (issue) => `${issue.code}:${issue.path ?? ""}:${issue.message}`) as { item: issue, key } (key)}
               <div class="gp-notice flex-col" data-tone={issueNoticeTone(issue.severity)}>
                 <div class="flex items-center gap-2 min-w-0 w-full">
-                  <AlertTriangle size={12} class="shrink-0" style="color: var(--gp-notice-ink)" aria-hidden="true" />
+                  <TriangleAlert size={12} class="shrink-0" style="color: var(--gp-notice-ink)" aria-hidden="true" />
                   <span class="font-medium text-micro shrink-0">{severityLabel(issue.severity)}</span>
                   <!-- A flex item has to be allowed to shrink before `truncate`
                        can clip it; without `min-w-0` it sizes to its content. -->

@@ -117,7 +117,7 @@
   import { tick, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
   import { harnessStore, type Guarded } from "../stores/harnessStore";
-  import { Check, GitMerge, AlertTriangle, ChevronUp, ChevronDown, FileCode2, Search, RotateCcw, Loader2 } from "@lucide/svelte";
+  import { Check, GitMerge, TriangleAlert, ChevronUp, ChevronDown, FileCodeCorner, Search, RotateCcw, LoaderCircle } from "@lucide/svelte";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { LAYERS } from "../ui/layers";
@@ -760,7 +760,7 @@
             <button class="file-row" class:current={selectedFile === file.path} disabled={isSaving}
               aria-current={selectedFile === file.path ? "true" : undefined} title={file.path}
               onclick={() => selectedFile = file.path}>
-              <FileCode2 size={15} />
+              <FileCodeCorner size={15} />
               <span class="file-name"><strong>{file.path.split("/").pop()}</strong><small>{file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : "Repository root"}</small></span>
               {#if saved}<small>{saved.pending ? "Stage pending" : saved.whole ? "Side chosen" : `${saved.resolved}/${saved.total}`}</small>{:else}<span class="file-dot" aria-label="Unmerged"></span>{/if}
             </button>
@@ -771,7 +771,7 @@
       </aside>
       <section class="editor-main" aria-label="Conflict editor">
         <div class="file-toolbar">
-          <div class="file-title"><FileCode2 size={15} /><span title={selectedFile ?? ""}>{selectedFile}</span></div>
+          <div class="file-title"><FileCodeCorner size={15} /><span title={selectedFile ?? ""}>{selectedFile}</span></div>
           <select class="gp-select mobile-file-select" aria-label="Conflicted file" bind:value={selectedFile} disabled={isSaving}>
             {#each conflictedFiles as file (file.path)}<option value={file.path}>{file.path}</option>{/each}
           </select>
@@ -798,12 +798,12 @@
           <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving || isLoading} onclick={() => retryRevision += 1} title="Re-read and compare the source; retains previous drafts">Refresh source</button>
           <button onclick={saveResolved} disabled={!canSave}
             class="gp-btn shrink-0" data-variant="success" data-size="md" title={hasUnresolved ? "Resolve every block in this file before saving" : "Write the resolved file and stage it"}>
-            {#if isSaving}<Loader2 size={14} class="animate-spin" />{:else}<Check size={14} />{/if}
+            {#if isSaving}<LoaderCircle size={14} class="animate-spin" />{:else}<Check size={14} />{/if}
             {isSaving ? "Saving & staging…" : pendingStage ? "Stage file again" : wholeChoice === "WorkingTree" ? "Stage working file" : "Save & stage file"}
           </button>
         </div>
-        {#if saveError}<div class="error-notice" role="alert"><AlertTriangle size={14} /><span>{saveError}</span></div>{/if}
-        {#if sourceNotice}<div class="source-notice" role="status"><AlertTriangle size={14} /><span>{sourceNotice}</span></div>{/if}
+        {#if saveError}<div class="error-notice" role="alert"><TriangleAlert size={14} /><span>{saveError}</span></div>{/if}
+        {#if sourceNotice}<div class="source-notice" role="status"><TriangleAlert size={14} /><span>{sourceNotice}</span></div>{/if}
         {#if draft && !isLoading && !loadError}
           {#if !parsedDoc || Boolean(wholeChoice)}
             <div class="whole-file-actions">
@@ -831,7 +831,7 @@
         {#if isLoading}
           <div class="editor-state" role="status"><Skeleton variant="code-lines" count={6} class="max-w-md" /><h3>Loading conflicts…</h3><p>Reading the selected file.</p></div>
         {:else if loadError}
-          <div class="editor-state" role="alert"><AlertTriangle size={24} /><h3>Couldn't load this file</h3><p>{loadError}</p><button class="gp-btn" data-size="md" onclick={() => retryRevision += 1}><RotateCcw size={13} />Try again</button></div>
+          <div class="editor-state" role="alert"><TriangleAlert size={24} /><h3>Couldn't load this file</h3><p>{loadError}</p><button class="gp-btn" data-size="md" onclick={() => retryRevision += 1}><RotateCcw size={13} />Try again</button></div>
         {:else if parsedDoc}
           <div class="resolution-toolbar">
             <div class="progress-copy" role="status"><span class:all-resolved={!hasUnresolved}>{resolvedCount} / {chunks.length} resolved</span><progress max={Math.max(1, chunks.length)} value={resolvedCount} aria-label="Conflicts resolved in this file"></progress></div>
