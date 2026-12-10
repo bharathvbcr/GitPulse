@@ -436,12 +436,17 @@ pub fn evaluate_relay_gate(
         .relay_url
         .as_deref()
         .is_some_and(|u| !u.trim().is_empty() && u.trim() != DEFAULT_CLOUD_RELAY_URL)
-        && !cfg.allow_insecure_loopback
     {
-        return Err(RelayGateError::InvalidRelayUrl(format!(
-            "custom BYOC relay_url is only permitted on enterprise tier (got tier '{}')",
-            cfg.tier.as_str()
-        )));
+        let loopback_override_allowed = cfg.allow_insecure_loopback
+            && url::Url::parse(&relay_url)
+                .ok()
+                .is_some_and(|parsed| is_loopback_host(parsed.host_str()));
+        if !loopback_override_allowed {
+            return Err(RelayGateError::InvalidRelayUrl(format!(
+                "custom BYOC relay_url is only permitted on enterprise tier (got tier '{}')",
+                cfg.tier.as_str()
+            )));
+        }
     }
 
     validate_relay_url(&relay_url, cfg.allow_insecure_loopback)?;
@@ -457,6 +462,10 @@ pub fn evaluate_relay_gate(
     })
 }
 
+fn is_loopback_host(host: Option<&str>) -> bool {
+    matches!(host, Some("127.0.0.1" | "localhost" | "[::1]" | "::1"))
+}
+
 fn validate_relay_url(raw: &str, allow_insecure_loopback: bool) -> Result<(), RelayGateError> {
     let parsed = url::Url::parse(raw)
         .map_err(|e| RelayGateError::InvalidRelayUrl(format!("invalid relay_url {raw:?}: {e}")))?;
@@ -470,11 +479,7 @@ fn validate_relay_url(raw: &str, allow_insecure_loopback: bool) -> Result<(), Re
             Ok(())
         }
         "ws" if allow_insecure_loopback => {
-            let is_loopback = matches!(
-                parsed.host_str(),
-                Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
-            );
-            if !is_loopback {
+            if !is_loopback_host(parsed.host_str()) {
                 return Err(RelayGateError::InvalidRelayUrl(
                     "plaintext ws:// is refused for non-loopback hosts".into(),
                 ));

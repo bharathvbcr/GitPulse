@@ -298,6 +298,90 @@ fn pro_team_and_enterprise_byoc_bundle_validation() {
 }
 
 #[test]
+fn allow_insecure_loopback_cannot_bypass_enterprise_custom_relay_restriction() {
+    let now = now_secs();
+
+    for tier in [Tier::Pro, Tier::Team] {
+        for rejected_url in [
+            "wss://custom.example.invalid",
+            "wss://localhost.example.invalid",
+            "wss://127.0.0.1.example.invalid",
+            "wss://[::ffff:127.0.0.1]:8443",
+            "wss://127.0.0.1@custom.example.invalid",
+            "ws://custom.example.invalid:8080",
+            "not-a-valid-url",
+        ] {
+            let cfg = RemoteControlConfig {
+                tier,
+                remote_control_enabled: true,
+                relay_url: Some(rejected_url.into()),
+                allow_insecure_loopback: true,
+                ..Default::default()
+            };
+            let err = evaluate_relay_gate(&cfg, None, now).unwrap_err();
+            assert!(
+                matches!(err, RelayGateError::InvalidRelayUrl(_)),
+                "expected InvalidRelayUrl for tier={tier:?} url={rejected_url:?}, got {err:?}"
+            );
+            assert_eq!(err.exit_code(), 1);
+        }
+
+        for allowed_loopback in [
+            "ws://127.0.0.1:18080",
+            "ws://localhost:18080",
+            "ws://[::1]:18080",
+            "wss://127.0.0.1:18443",
+        ] {
+            let cfg = RemoteControlConfig {
+                tier,
+                remote_control_enabled: true,
+                relay_url: Some(allowed_loopback.into()),
+                allow_insecure_loopback: true,
+                ..Default::default()
+            };
+            let eff = evaluate_relay_gate(&cfg, None, now).unwrap_or_else(|err| {
+                panic!(
+                    "expected loopback url={allowed_loopback:?} to be allowed for tier={tier:?}, got {err:?}"
+                )
+            });
+            assert_eq!(eff.relay_url, allowed_loopback);
+        }
+
+        // Without allow_insecure_loopback, even loopback custom URLs are refused on Pro/Team.
+        let loopback_without_flag = RemoteControlConfig {
+            tier,
+            remote_control_enabled: true,
+            relay_url: Some("ws://127.0.0.1:18080".into()),
+            allow_insecure_loopback: false,
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_relay_gate(&loopback_without_flag, None, now),
+            Err(RelayGateError::InvalidRelayUrl(_))
+        ));
+    }
+
+    // Enterprise without a signed OrgPolicyBundle must continue to reject custom
+    // relay_url even when allow_insecure_loopback is true.
+    for ent_url in ["wss://custom.example.invalid", "ws://127.0.0.1:18080"] {
+        let ent_no_bundle = RemoteControlConfig {
+            tier: Tier::Enterprise,
+            remote_control_enabled: true,
+            relay_url: Some(ent_url.into()),
+            allow_insecure_loopback: true,
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                evaluate_relay_gate(&ent_no_bundle, None, now),
+                Err(RelayGateError::InvalidEnterpriseBundle(_))
+            ),
+            "expected InvalidEnterpriseBundle for enterprise without bundle url={ent_url:?}"
+        );
+    }
+}
+
+#[test]
 fn relay_lock_is_independent_of_catchup_lock_and_single_owner() {
     let dir = tempfile::tempdir().unwrap();
     let catchup_lock = match daemon_lock::acquire(dir.path(), "0.2.0") {
