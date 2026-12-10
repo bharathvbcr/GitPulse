@@ -7,6 +7,7 @@
 //! Windows uses `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Waylode`,
 //! and Linux uses `~/.config/autostart/Waylode.desktop`.
 
+use crate::ipc_error::CommandError;
 use std::path::Path;
 #[cfg(not(target_os = "windows"))]
 use std::path::PathBuf;
@@ -787,6 +788,369 @@ pub fn refresh_autostart(name: &str, enable: impl FnOnce() -> Result<(), String>
     }
 }
 
+/// Feature-specific error strings for a managed macOS LaunchAgent.
+///
+/// Each background feature (Keep Awake backstop, closed-app repository hygiene)
+/// surfaces distinct user-facing and IPC error messages so callers can tell
+/// which agent failed without duplicating lifecycle logic.
+#[derive(Debug, Clone, Copy)]
+pub struct AgentMessages {
+    /// Returned when the running executable is not inside a valid `.app` bundle.
+    pub requires_app_bundle: &'static str,
+    /// Returned when an existing plist is not a regular file or exceeds [`MAX_PLIST`].
+    pub not_bounded_regular_file: &'static str,
+    /// Returned when an existing plist does not carry a recognized ownership marker and label.
+    pub foreign_plist: &'static str,
+    /// Returned when `launchctl print` finds a loaded job without an owned plist on disk.
+    pub foreign_service: &'static str,
+    /// Returned when `launchctl bootout` returns `Ok(false)`.
+    pub stop_failed: &'static str,
+    /// Returned when `launchctl bootstrap` returns `Ok(false)`.
+    pub load_failed: &'static str,
+    /// Returned when ownership re-verification fails immediately before deleting the plist.
+    pub changed_during_removal: &'static str,
+    /// Returned by [`configure`] when `enable` is `true` on non-macOS targets.
+    pub macos_only: &'static str,
+    /// Agent phrase interpolated into [`refresh_if_stale`] error messages
+    /// (for example `"the cleaner LaunchAgent"`).
+    pub refresh_subject: &'static str,
+    /// Returned by [`refresh_if_stale`] when a legacy pre-rename agent exists
+    /// and the current app is running from an App Translocation path.
+    pub legacy_translocated: &'static str,
+}
+
+/// Static descriptor for a Waylode-managed per-user macOS LaunchAgent.
+///
+/// Parameterizes plist rendering, bounded ownership verification, legacy label
+/// retirement, and `launchctl` lifecycle operations inside this module so
+/// security checks and error handling stay consistent across agents.
+#[derive(Debug, Clone, Copy)]
+pub struct ManagedAgentSpec {
+    /// Reverse-DNS `Label` written into the plist and used as `<label>.plist`.
+    pub label: &'static str,
+    /// Pre-rename labels retired on every `configure` and migrated on `refresh_if_stale`.
+    pub legacy_labels: &'static [&'static str],
+    /// XML comment marker written into newly generated plists to prove ownership.
+    pub owner_marker: &'static str,
+    /// Additional pre-rename XML comment markers still accepted as owned.
+    pub legacy_owner_markers: &'static [&'static str],
+    /// Headless CLI flag appended after the executable in `ProgramArguments`.
+    pub cli_arg: &'static str,
+    /// Whether [`app_executable`] rejects Gatekeeper App Translocation paths.
+    pub reject_translocated_in_executable: bool,
+    /// Feature-specific error strings surfaced by lifecycle operations.
+    pub messages: AgentMessages,
+}
+
+/// Builds the `launchd` property list XML for `spec` targeting `executable`.
+///
+/// Escapes XML metacharacters in `executable` so bundle paths containing `&`,
+/// quotes, or angle brackets produce a valid plist without shell expansion.
+pub fn plist_document(spec: &ManagedAgentSpec, executable: &str) -> String {
+    let escaped = executable
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;");
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         {owner}\n\
+         <plist version=\"1.0\"><dict>\n\
+         <key>Label</key><string>{label}</string>\n\
+         <key>ProgramArguments</key><array><string>{escaped}</string><string>{cli_arg}</string></array>\n\
+         <key>StartInterval</key><integer>60</integer>\n\
+         <key>RunAtLoad</key><true/>\n\
+         <key>ProcessType</key><string>Background</string>\n\
+         </dict></plist>\n",
+        owner = spec.owner_marker,
+        label = spec.label,
+        cli_arg = spec.cli_arg,
+    )
+}
+
+/// Validates that `path` is a regular, symlink-free executable inside an
+/// installed `.app/Contents/MacOS/` bundle suitable for `spec`.
+#[cfg(any(target_os = "macos", test))]
+pub fn app_executable<'a>(
+    spec: &ManagedAgentSpec,
+    path: &'a Path,
+) -> Result<&'a str, CommandError> {
+    let text = path.to_str().ok_or("Application path is not UTF-8")?;
+    if !path.is_absolute()
+        || text.len() > 4096
+        || text.chars().any(char::is_control)
+        || (spec.reject_translocated_in_executable && is_translocated(path))
+        || !path.parent().is_some_and(|p| p.ends_with("Contents/MacOS"))
+        || !path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .is_some_and(|p| p.extension().is_some_and(|e| e == "app"))
+    {
+        return Err(spec.messages.requires_app_bundle.into());
+    }
+    crate::storage::hygiene::tree::no_symlinks(path)?;
+    if !std::fs::metadata(path)
+        .map_err(|e| e.to_string())?
+        .is_file()
+    {
+        return Err("Application executable is not a regular file".into());
+    }
+    Ok(text)
+}
+
+/// Verifies whether `path` is a bounded, symlink-free regular plist owned by
+/// `spec` and registered under `label`. Returns `Ok(false)` when absent and an
+/// error when foreign, oversized, or symlinked so third-party files are never
+/// overwritten or deleted.
+#[cfg(any(target_os = "macos", test))]
+pub fn owned_as(spec: &ManagedAgentSpec, path: &Path, label: &str) -> Result<bool, CommandError> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string().into()),
+        Ok(meta) => {
+            if !meta.is_file() || meta.len() > MAX_PLIST {
+                return Err(spec.messages.not_bounded_regular_file.into());
+            }
+            crate::storage::hygiene::tree::no_symlinks(path)?;
+            use std::io::Read;
+            let mut text = String::new();
+            std::fs::File::open(path)
+                .map_err(|e| e.to_string())?
+                .take(MAX_PLIST + 1)
+                .read_to_string(&mut text)
+                .map_err(|e| e.to_string())?;
+            let has_owner = text.contains(spec.owner_marker)
+                || spec
+                    .legacy_owner_markers
+                    .iter()
+                    .any(|marker| text.contains(marker));
+            if text.len() as u64 > MAX_PLIST
+                || !has_owner
+                || !text.contains(&format!("<string>{label}</string>"))
+            {
+                return Err(spec.messages.foreign_plist.into());
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// Resolves `~/Library/LaunchAgents/<label>.plist` after verifying `$HOME` is
+/// absolute and contains no symlinks.
+#[cfg(target_os = "macos")]
+pub fn plist_location(label: &str) -> Result<PathBuf, CommandError> {
+    let home = std::env::var_os("HOME").ok_or("Home directory unavailable")?;
+    let home = PathBuf::from(home);
+    if !home.is_absolute() {
+        return Err("Home directory must be absolute".into());
+    }
+    crate::storage::hygiene::tree::no_symlinks(&home)?;
+    Ok(home
+        .join("Library/LaunchAgents")
+        .join(format!("{label}.plist")))
+}
+
+/// Runs `/bin/launchctl` with a 5-second timeout, treating `"Could not find service"`
+/// on `print` as `Ok(false)` while surfacing all other failures as errors.
+#[cfg(target_os = "macos")]
+pub fn launchctl(args: &[&str]) -> Result<bool, CommandError> {
+    let output = crate::engine::process::capture_command(
+        "/bin/launchctl",
+        args,
+        None,
+        std::time::Duration::from_secs(5),
+        &[],
+    )?;
+    if output.success {
+        return Ok(true);
+    }
+    // launchctl identifies an absent service explicitly. Other failures
+    // (permissions, invalid GUI domain, timeout) remain errors.
+    if args.first() == Some(&"print") && output.stderr_text().contains("Could not find service") {
+        return Ok(false);
+    }
+    Err(format!(
+        "launchctl failed: {}",
+        output.stderr_text().chars().take(1024).collect::<String>()
+    )
+    .into())
+}
+
+/// Installs (`document = Some(_)`) or removes (`document = None`) the managed
+/// LaunchAgent at `path` within `domain`, preserving foreign files and foreign
+/// loaded services without invoking destructive actions.
+#[cfg(any(target_os = "macos", test))]
+pub fn configure_at(
+    spec: &ManagedAgentSpec,
+    path: &Path,
+    document: Option<&str>,
+    domain: &str,
+    mut launch: impl FnMut(&[&str]) -> Result<bool, CommandError>,
+) -> Result<(), CommandError> {
+    let exists = owned_as(spec, path, spec.label)?;
+    if !exists && document.is_none() {
+        return Ok(());
+    }
+    let parent = path.parent().ok_or("Missing LaunchAgent directory")?;
+    for ancestor in parent.ancestors() {
+        if ancestor.try_exists().map_err(|e| e.to_string())? {
+            crate::storage::hygiene::tree::no_symlinks(ancestor)?;
+            break;
+        }
+    }
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    crate::storage::hygiene::tree::no_symlinks(parent)?;
+
+    let target = format!("{domain}/{}", spec.label);
+    if launch(&["print", &target])? {
+        if !exists {
+            return Err(spec.messages.foreign_service.into());
+        }
+        if !launch(&["bootout", &target])? {
+            return Err(spec.messages.stop_failed.into());
+        }
+    }
+    if let Some(document) = document {
+        devmap_query::write_atomic(path, document.as_bytes()).map_err(|e| e.to_string())?;
+        if !launch(&[
+            "bootstrap",
+            domain,
+            path.to_str().ok_or("Invalid LaunchAgent path")?,
+        ])? {
+            return Err(spec.messages.load_failed.into());
+        }
+    } else {
+        if !owned_as(spec, path, spec.label)? {
+            return Err(spec.messages.changed_during_removal.into());
+        }
+        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Stops and removes the pre-rename agent registered under `legacy_label` if
+/// owned by `spec`. Returns whether a legacy agent was retired, leaving any
+/// foreign file untouched.
+#[cfg(any(target_os = "macos", test))]
+pub fn retire_legacy_at(
+    spec: &ManagedAgentSpec,
+    path: &Path,
+    legacy_label: &str,
+    domain: &str,
+    mut launch: impl FnMut(&[&str]) -> Result<bool, CommandError>,
+) -> Result<bool, CommandError> {
+    // A file at the old name that we did not write (or cannot read) is not
+    // ours to stop or remove, and is no reason to fail the new agent.
+    if !owned_as(spec, path, legacy_label).unwrap_or(false) {
+        return Ok(false);
+    }
+    let target = format!("{domain}/{legacy_label}");
+    if launch(&["print", &target])? && !launch(&["bootout", &target])? {
+        return Err("The pre-rename LaunchAgent could not be stopped".into());
+    }
+    if !owned_as(spec, path, legacy_label)? {
+        return Err("The pre-rename LaunchAgent changed during removal".into());
+    }
+    std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Whether the running executable is eligible to register `spec` on macOS.
+pub fn supported(spec: &ManagedAgentSpec) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::current_exe().is_ok_and(|p| app_executable(spec, &p).is_ok())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = spec;
+        false
+    }
+}
+
+/// Installs/loads (`enable = true`) or unloads/removes (`enable = false`) the
+/// LaunchAgent described by `spec`, retiring any configured `legacy_labels`.
+pub fn configure(spec: &ManagedAgentSpec, enable: bool) -> Result<(), CommandError> {
+    #[cfg(target_os = "macos")]
+    {
+        let path = plist_location(spec.label)?;
+        let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+        let document = if enable {
+            Some(plist_document(spec, app_executable(spec, &executable)?))
+        } else {
+            None
+        };
+        // SAFETY: `geteuid` has no preconditions or side effects.
+        let domain = format!("gui/{}", unsafe { libc::geteuid() });
+        configure_at(spec, &path, document.as_deref(), &domain, launchctl)?;
+        for legacy in spec.legacy_labels {
+            retire_legacy_at(spec, &plist_location(legacy)?, legacy, &domain, launchctl)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if enable {
+            Err(spec.messages.macos_only.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Refreshes an already-installed managed LaunchAgent when it points at a
+/// different executable (or migrates any pre-rename legacy agent first).
+/// Never creates an agent that was not previously installed, and refuses to
+/// register a Gatekeeper App Translocation path.
+pub fn refresh_if_stale(spec: &ManagedAgentSpec) -> Result<Registration, CommandError> {
+    #[cfg(target_os = "macos")]
+    {
+        if !spec.legacy_labels.is_empty() {
+            let has_legacy = spec.legacy_labels.iter().any(|legacy| {
+                plist_location(legacy).is_ok_and(|p| owned_as(spec, &p, legacy).unwrap_or(false))
+            });
+            if has_legacy {
+                let current = std::env::current_exe().map_err(|e| e.to_string())?;
+                if is_translocated(&current) {
+                    return Err(spec.messages.legacy_translocated.into());
+                }
+                configure(spec, true)?;
+                return Ok(Registration::Current);
+            }
+        }
+        let path = plist_location(spec.label)?;
+        if !owned_as(spec, &path, spec.label)? {
+            return Ok(Registration::Absent);
+        }
+        let current = std::env::current_exe().map_err(|e| e.to_string())?;
+        let found = inspect(&path, &current)?;
+        if let Registration::Stale { registered } = &found {
+            if is_translocated(&current) {
+                return Err(format!(
+                    "{} starts {registered:?}, but this copy runs from a translocated path; move Waylode to Applications and reopen it",
+                    spec.messages.refresh_subject
+                )
+                .into());
+            }
+            configure(spec, true).map_err(|error| {
+                format!(
+                    "{} starts {registered:?} and could not be re-registered: {}",
+                    spec.messages.refresh_subject,
+                    error.message()
+                )
+            })?;
+        }
+        Ok(found)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = spec;
+        Ok(Registration::Absent)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1392,5 +1756,295 @@ mod tests {
                 "{stdout:?}"
             );
         }
+    }
+
+    const TEST_MESSAGES: AgentMessages = AgentMessages {
+        requires_app_bundle: "Test agent requires an installed macOS application bundle",
+        not_bounded_regular_file: "Test LaunchAgent is not a bounded regular file",
+        foreign_plist: "Existing LaunchAgent is not owned by Test; preserved it",
+        foreign_service: "A foreign service uses the test label; preserved it",
+        stop_failed: "Test LaunchAgent could not be stopped",
+        load_failed: "Test LaunchAgent could not be loaded",
+        changed_during_removal: "Test LaunchAgent changed during removal",
+        macos_only: "Test agent is supported only on macOS",
+        refresh_subject: "the test LaunchAgent",
+        legacy_translocated: "the pre-rename test LaunchAgent is still registered, but this copy runs from a translocated path; move Waylode to Applications and reopen it",
+    };
+
+    const TEST_SPEC: ManagedAgentSpec = ManagedAgentSpec {
+        label: "dev.vbcr.waylode.test",
+        legacy_labels: &["dev.vbcr.gitpulse.test"],
+        owner_marker: "<!-- Waylode test agent v1 -->",
+        legacy_owner_markers: &["<!-- GitPulse test agent v1 -->"],
+        cli_arg: "--test-agent",
+        reject_translocated_in_executable: true,
+        messages: TEST_MESSAGES,
+    };
+
+    #[test]
+    fn managed_agent_plist_document_escapes_xml_and_embeds_spec_fields() {
+        let xml = plist_document(
+            &TEST_SPEC,
+            "/Applications/A & <B> \"C\" 'D'.app/Contents/MacOS/waylode",
+        );
+        assert!(xml.contains(TEST_SPEC.owner_marker));
+        assert!(xml.contains("<key>Label</key><string>dev.vbcr.waylode.test</string>"));
+        assert!(xml.contains("A &amp; &lt;B&gt; &quot;C&quot; &apos;D&apos;"));
+        assert!(xml.contains("<string>--test-agent</string>"));
+        assert!(xml.contains("<key>StartInterval</key><integer>60</integer>"));
+        assert!(xml.contains("<key>RunAtLoad</key><true/>"));
+        assert!(xml.contains("<key>ProcessType</key><string>Background</string>"));
+        assert!(!xml.contains("KeepAlive"));
+    }
+
+    #[test]
+    fn managed_agent_owned_as_checks_bounds_markers_and_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(dir.path()).unwrap();
+        let path = root.join("agent.plist");
+
+        assert!(!owned_as(&TEST_SPEC, &path, TEST_SPEC.label).unwrap());
+
+        std::fs::write(
+            &path,
+            plist_document(
+                &TEST_SPEC,
+                "/Applications/Waylode.app/Contents/MacOS/waylode",
+            ),
+        )
+        .unwrap();
+        assert!(owned_as(&TEST_SPEC, &path, TEST_SPEC.label).unwrap());
+        assert_eq!(
+            owned_as(&TEST_SPEC, &path, "other.label")
+                .unwrap_err()
+                .message(),
+            TEST_SPEC.messages.foreign_plist
+        );
+
+        let legacy_doc = plist_document(
+            &TEST_SPEC,
+            "/Applications/Waylode.app/Contents/MacOS/waylode",
+        )
+        .replace(TEST_SPEC.owner_marker, TEST_SPEC.legacy_owner_markers[0])
+        .replace(TEST_SPEC.label, TEST_SPEC.legacy_labels[0]);
+        std::fs::write(&path, legacy_doc).unwrap();
+        assert!(owned_as(&TEST_SPEC, &path, TEST_SPEC.legacy_labels[0]).unwrap());
+
+        std::fs::write(&path, "foreign").unwrap();
+        assert_eq!(
+            owned_as(&TEST_SPEC, &path, TEST_SPEC.label)
+                .unwrap_err()
+                .message(),
+            TEST_SPEC.messages.foreign_plist
+        );
+
+        std::fs::write(&path, "x".repeat(MAX_PLIST as usize + 1)).unwrap();
+        assert_eq!(
+            owned_as(&TEST_SPEC, &path, TEST_SPEC.label)
+                .unwrap_err()
+                .message(),
+            TEST_SPEC.messages.not_bounded_regular_file
+        );
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(root.join("target"), &path).unwrap();
+            assert_eq!(
+                owned_as(&TEST_SPEC, &path, TEST_SPEC.label)
+                    .unwrap_err()
+                    .message(),
+                TEST_SPEC.messages.not_bounded_regular_file
+            );
+        }
+    }
+
+    #[test]
+    fn managed_agent_configure_at_enforces_side_effect_order_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(dir.path()).unwrap();
+        let path = root.join("LaunchAgents/dev.vbcr.waylode.test.plist");
+        let doc = plist_document(
+            &TEST_SPEC,
+            "/Applications/Waylode.app/Contents/MacOS/waylode",
+        );
+
+        // Foreign loaded service when plist is absent is rejected before writing.
+        assert_eq!(
+            configure_at(&TEST_SPEC, &path, Some(&doc), "gui/1", |_| Ok(true))
+                .unwrap_err()
+                .message(),
+            TEST_SPEC.messages.foreign_service
+        );
+        assert!(!path.exists());
+
+        // Fresh install: print -> bootstrap.
+        let mut calls = Vec::new();
+        configure_at(&TEST_SPEC, &path, Some(&doc), "gui/1", |args| {
+            calls.push(args[0].to_string());
+            Ok(args[0] != "print")
+        })
+        .unwrap();
+        assert_eq!(calls, ["print", "bootstrap"]);
+        assert!(owned_as(&TEST_SPEC, &path, TEST_SPEC.label).unwrap());
+
+        // Update while loaded: print -> bootout -> bootstrap.
+        calls.clear();
+        configure_at(&TEST_SPEC, &path, Some(&doc), "gui/1", |args| {
+            calls.push(args[0].to_string());
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(calls, ["print", "bootout", "bootstrap"]);
+
+        // Bootout returning Ok(false) surfaces stop_failed.
+        assert_eq!(
+            configure_at(&TEST_SPEC, &path, Some(&doc), "gui/1", |args| {
+                Ok(args[0] != "bootout")
+            })
+            .unwrap_err()
+            .message(),
+            TEST_SPEC.messages.stop_failed
+        );
+
+        // Bootstrap returning Ok(false) surfaces load_failed.
+        assert_eq!(
+            configure_at(&TEST_SPEC, &path, Some(&doc), "gui/1", |args| {
+                Ok(args[0] != "bootstrap")
+            })
+            .unwrap_err()
+            .message(),
+            TEST_SPEC.messages.load_failed
+        );
+
+        // Uninstall: print -> bootout -> remove.
+        calls.clear();
+        configure_at(&TEST_SPEC, &path, None, "gui/1", |args| {
+            calls.push(args[0].to_string());
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(calls, ["print", "bootout"]);
+        assert!(!path.exists());
+
+        // Uninstall when already absent is a no-op without invoking launchctl.
+        configure_at(&TEST_SPEC, &path, None, "gui/1", |_| {
+            panic!("already absent")
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn managed_agent_retire_legacy_at_stops_and_removes_owned_legacy_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(dir.path()).unwrap();
+        let path = root.join("old.plist");
+        let legacy_label = TEST_SPEC.legacy_labels[0];
+        let legacy_doc = plist_document(&TEST_SPEC, "app")
+            .replace(TEST_SPEC.owner_marker, TEST_SPEC.legacy_owner_markers[0])
+            .replace(TEST_SPEC.label, legacy_label);
+
+        std::fs::write(&path, "foreign").unwrap();
+        assert!(
+            !retire_legacy_at(&TEST_SPEC, &path, legacy_label, "gui/1", |_| {
+                panic!("foreign file must not invoke launchctl")
+            })
+            .unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "foreign");
+
+        std::fs::write(&path, &legacy_doc).unwrap();
+        assert_eq!(
+            retire_legacy_at(&TEST_SPEC, &path, legacy_label, "gui/1", |args| {
+                Ok(args[0] != "bootout")
+            })
+            .unwrap_err()
+            .message(),
+            "The pre-rename LaunchAgent could not be stopped"
+        );
+        assert!(path.exists());
+
+        let mut calls = Vec::new();
+        assert!(
+            retire_legacy_at(&TEST_SPEC, &path, legacy_label, "gui/1", |args| {
+                calls.push(args.join(" "));
+                Ok(true)
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            calls,
+            [
+                format!("print gui/1/{legacy_label}"),
+                format!("bootout gui/1/{legacy_label}"),
+            ]
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn managed_agent_app_executable_respects_reject_translocated_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(dir.path()).unwrap();
+
+        let installed = root.join("Waylode.app/Contents/MacOS/waylode");
+        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::write(&installed, b"bin").unwrap();
+
+        let translocated = root.join("AppTranslocation/ABC/d/Waylode.app/Contents/MacOS/waylode");
+        std::fs::create_dir_all(translocated.parent().unwrap()).unwrap();
+        std::fs::write(&translocated, b"bin").unwrap();
+
+        let reject_spec = ManagedAgentSpec {
+            reject_translocated_in_executable: true,
+            ..TEST_SPEC
+        };
+        let allow_spec = ManagedAgentSpec {
+            reject_translocated_in_executable: false,
+            ..TEST_SPEC
+        };
+
+        assert_eq!(
+            app_executable(&reject_spec, &installed).unwrap(),
+            installed.to_str().unwrap()
+        );
+        assert_eq!(
+            app_executable(&allow_spec, &installed).unwrap(),
+            installed.to_str().unwrap()
+        );
+
+        assert_eq!(
+            app_executable(&reject_spec, &translocated)
+                .unwrap_err()
+                .message(),
+            TEST_SPEC.messages.requires_app_bundle
+        );
+        assert_eq!(
+            app_executable(&allow_spec, &translocated).unwrap(),
+            translocated.to_str().unwrap()
+        );
+
+        assert_eq!(
+            app_executable(&reject_spec, Path::new("/tmp/waylode"))
+                .unwrap_err()
+                .message(),
+            TEST_SPEC.messages.requires_app_bundle
+        );
+        assert_eq!(
+            app_executable(&allow_spec, Path::new("/tmp/waylode"))
+                .unwrap_err()
+                .message(),
+            TEST_SPEC.messages.requires_app_bundle
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn managed_agent_configure_returns_macos_only_message_on_non_macos() {
+        assert_eq!(
+            configure(&TEST_SPEC, true).unwrap_err().message(),
+            TEST_SPEC.messages.macos_only
+        );
+        assert!(configure(&TEST_SPEC, false).is_ok());
     }
 }
