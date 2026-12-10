@@ -41,8 +41,24 @@ export function fetchFileCoverage(repoPath: string, filePath: string): Promise<F
   return invoke("cmd_get_file_coverage", { repoPath, filePath }).then(parseFileCoverage);
 }
 
+/**
+ * Formats a line execution count to fit within the fixed-width gutter badge.
+ *
+ * Counts above 999 are abbreviated with SI suffixes and capped at `1T+` so
+ * large counts — including saturated `u64::MAX` (`18446744073709551615`)
+ * counters emitted by `llvm-cov` — never overflow the `w-8` gutter column.
+ */
+export function formatHitCount(hits: number): string {
+  if (!Number.isFinite(hits) || hits < 0) return "0";
+  if (hits < 1_000) return String(Math.floor(hits));
+  if (hits < 1_000_000) return `${Math.floor(hits / 1_000)}k`;
+  if (hits < 1_000_000_000) return `${Math.floor(hits / 1_000_000)}M`;
+  if (hits < 1_000_000_000_000) return `${Math.floor(hits / 1_000_000_000)}B`;
+  return "1T+";
+}
+
 export function hitBadgeClass(hits: number | undefined): string {
   const tone =
     hits === undefined ? "text-transparent" : hits > 0 ? "text-ok" : "text-danger";
-  return `w-8 px-1 text-right text-micro tabular-nums shrink-0 ${tone}`;
+  return `w-8 px-1 text-right text-micro tabular-nums shrink-0 overflow-hidden ${tone}`;
 }
