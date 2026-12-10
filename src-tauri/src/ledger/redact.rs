@@ -787,6 +787,52 @@ pub fn text(value: &str) -> String {
     redact_value_at_depth(value, 0)
 }
 
+/// Output of [`text_report`]: the scrubbed text and the total number of
+/// redaction hits recorded across contextual and vendor-token stages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedactionReport {
+    pub text: String,
+    pub hits: usize,
+}
+
+/// Redacts `value` in the same contextual-before-vendor order as [`text`] and
+/// returns the total hit count for callers that audit redaction counts (such as
+/// replay bundle export).
+///
+/// Running contextual redaction before `dc_redact::redact_secrets_report`
+/// ensures multiline PEM private key blocks are removed whole instead of having
+/// their header rewritten line-by-line by `dc_redact`, which would leave the
+/// key body unredacted.
+pub fn text_report(value: &str) -> RedactionReport {
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(value) {
+        let redacted = redact_parsed_json(value, parsed, 0);
+        let hits = usize::from(redacted != value);
+        return RedactionReport {
+            text: redacted,
+            hits,
+        };
+    }
+
+    let arrays = redact_embedded_cli_arrays_at_depth(value, 0);
+    let array_hit = usize::from(arrays.as_ref() != value);
+
+    let contextual = redact_contextual(Cow::Borrowed(arrays.as_ref()));
+    let contextual_hit = usize::from(contextual.as_ref() != arrays.as_ref());
+
+    let dc_report = dc_redact::redact_secrets_report(&contextual);
+    let after_vendor = redact_vendor_tokens(Cow::Borrowed(&dc_report.text));
+    let extra_vendor_hit = usize::from(after_vendor.as_ref() != dc_report.text.as_str());
+
+    let after_vendor_str = after_vendor.into_owned();
+    let final_text = redact_userinfo_tokens(Cow::Borrowed(&after_vendor_str));
+    let userinfo_hit = usize::from(final_text != after_vendor_str);
+
+    RedactionReport {
+        text: final_text,
+        hits: array_hit + contextual_hit + dc_report.spans + extra_vendor_hit + userinfo_hit,
+    }
+}
+
 /// Whether `text` carries anything the secret gate would stop.
 ///
 /// Used where a value must be *refused* rather than stored redacted: a field
@@ -2806,5 +2852,74 @@ mod deferred_gate_tests {
     #[test]
     fn the_threshold_is_a_small_bounded_count() {
         assert!((1..=1024).contains(&UNGATED_CALLS));
+    }
+}
+
+#[cfg(test)]
+mod text_report_tests {
+    use super::*;
+
+    fn synthetic_pem(label: &str, body_lines: &[&str]) -> String {
+        let mut out = format!("-----BEGIN {label} PRIVATE KEY-----\n");
+        for line in body_lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str(&format!("-----END {label} PRIVATE KEY-----"));
+        out
+    }
+
+    #[test]
+    fn text_report_redacts_multiline_pem_blocks_and_counts_hits() {
+        let clean = text_report("ordinary log line with no secrets");
+        assert_eq!(clean.text, "ordinary log line with no secrets");
+        assert_eq!(clean.hits, 0);
+
+        for (label, body) in [
+            (
+                "RSA",
+                &["rsa-body-line-1-secret", "rsa-body-line-2-secret"][..],
+            ),
+            (
+                "EC",
+                &["ec-body-line-1-secret", "ec-body-line-2-secret"][..],
+            ),
+            (
+                "OPENSSH",
+                &["openssh-body-line-1-secret", "openssh-body-line-2-secret"][..],
+            ),
+        ] {
+            let pem = synthetic_pem(label, body);
+            let input = format!("before\n{pem}\nafter");
+            let report = text_report(&input);
+            assert!(report.hits >= 1, "expected hit for {label} PEM");
+            assert!(
+                report.text.contains("<private key redacted>"),
+                "expected placeholder for {label} PEM: {}",
+                report.text
+            );
+            for line in body {
+                assert!(
+                    !report.text.contains(line),
+                    "{label} PEM body line leaked: {}",
+                    report.text
+                );
+            }
+            assert!(report.text.contains("before"));
+            assert!(report.text.contains("after"));
+        }
+
+        let ghp = format!("{}_{}", "ghp", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let combined = format!(
+            "{}\ntoken_val {ghp}\n",
+            synthetic_pem("RSA", &["combined-rsa-secret-body"])
+        );
+        let report = text_report(&combined);
+        assert!(
+            report.hits >= 2,
+            "expected contextual + vendor hits: {report:?}"
+        );
+        assert!(!report.text.contains("combined-rsa-secret-body"));
+        assert!(!report.text.contains(&ghp));
     }
 }
