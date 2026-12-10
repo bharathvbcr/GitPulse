@@ -426,7 +426,7 @@ export const CONTRACTS = Object.freeze([
   // ApprovalView is not here; see UNCHECKED in scripts/ipc-type-coverage-contract.test.ts.
   { label: "runners", rustPath: rust("runner", "types.rs"), tsPath: ts("runners", "client.ts"), structs: ["ApprovalList", "CloudPreflight", "CloudPreflightCheck", "ProvisionBudgetView", "RunnerProbe", "RunnerSession", "RunnerStatus", "RunnerView", "StopOutcome", "TeardownOutcome"] },
   { label: "runner-cloud-vms", rustPath: rust("runner", "provision.rs"), tsPath: ts("runners", "client.ts"), structs: ["CloudVmsConfigView"] },
-  { label: "runner-bring-back", rustPath: rust("runner", "bundle.rs"), tsPath: ts("runners", "client.ts"), structs: ["SnapshotReview"] },
+  { label: "runner-bring-back", rustPath: rust("runner", "bundle.rs"), tsPath: ts("runners", "client.ts"), structs: ["SnapshotReview", "RunnerSecretFinding", "RunnerQuarantineEntry", "RunnerQuarantineAcceptOutcome"] },
   // Campaign DAGs and best-of-N races: the matrix panel renders node and
   // candidate state from these.
   { label: "campaigns", rustPath: rust("campaigns", "commands.rs"), tsPath: ts("campaigns", "client.ts"), structs: ["CampaignDagView", "ReplayBundleExport"] },

@@ -1,7 +1,9 @@
 //! Remote runner & Cloud VM commands (100% Primary, zero sign-in/paywall).
 
 use super::*;
-use crate::runner::bundle::{SnapshotFilePage, SnapshotReview};
+use crate::runner::bundle::{
+    RunnerQuarantineAcceptOutcome, RunnerQuarantineEntry, SnapshotFilePage, SnapshotReview,
+};
 use crate::runner::provision::ProvisionRequest;
 use crate::runner::service::{BootstrapRequest, RunnerService};
 use crate::runner::transport::remote_ops::{BootstrapTool, BootstrapTrigger};
@@ -371,6 +373,59 @@ pub async fn cmd_runner_bootstrap_helper(
                 install_dir: install_dir.as_deref(),
                 trigger,
             })
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Lists persisted runner quarantine entries for a local repository.
+#[tauri::command(async)]
+pub async fn cmd_runner_quarantine_list(
+    repo_path: String,
+) -> Result<Vec<RunnerQuarantineEntry>, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .quarantine_list(&repo_path)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Loads the diff, secret scan findings, and metadata for a runner quarantine entry.
+#[tauri::command(async)]
+pub async fn cmd_runner_quarantine_review(
+    repo_path: String,
+    id: String,
+) -> Result<SnapshotReview, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .quarantine_review(&repo_path, &id)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Accepts a runner quarantine entry onto a local branch after native confirmation.
+#[tauri::command(async)]
+pub async fn cmd_runner_quarantine_accept(
+    repo_path: String,
+    id: String,
+    branch: String,
+) -> Result<RunnerQuarantineAcceptOutcome, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .quarantine_accept(&repo_path, &id, &branch)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Discards a runner quarantine entry and deletes its quarantine refs.
+#[tauri::command(async)]
+pub async fn cmd_runner_quarantine_reject(repo_path: String, id: String) -> Result<(), IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .quarantine_reject(&repo_path, &id)
             .map_err(CommandError::from)
     })
     .await

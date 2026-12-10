@@ -657,15 +657,38 @@ fn move_work_start_bring_back_lands_in_quarantine() {
     );
     assert_eq!(review.lane, format!("runners/mini/{sid}"));
     assert_eq!(review.manifest.base_oid, lgit(r, &["rev-parse", "HEAD"]));
+    assert!(
+        super::bundle::valid_id(&review.id),
+        "quarantine id must be persistent hex-hex, got {}",
+        review.id
+    );
+    assert!(!review.diverged);
+    assert!(
+        review.diff.contains("agent-committed.txt"),
+        "review diff should include committed file: {}",
+        review.diff
+    );
     let refs = lgit(
         r,
         &[
             "for-each-ref",
             "--format=%(refname)",
-            "refs/gitpulse/quarantine",
+            "refs/gitpulse/quarantine-runner",
         ],
     );
     assert!(refs.contains(&format!("runners/mini/{sid}")), "{refs}");
+    let snapshot_refs = lgit(
+        r,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/gitpulse/quarantine/",
+        ],
+    );
+    assert!(
+        snapshot_refs.is_empty(),
+        "runner quarantine must not collide with snapshot quarantine: {snapshot_refs}"
+    );
     assert_eq!(
         branch_refs(r),
         before.1,
@@ -5671,7 +5694,7 @@ fn sync_incremental_peeks_and_fetches_checkpoint_mid_session() {
     let review = pulled.review.expect("checkpoint review returned");
     assert!(review
         .quarantine_ref
-        .starts_with("refs/gitpulse/quarantine/"));
+        .starts_with("refs/gitpulse/quarantine-runner/"));
     assert!(
         review.files.iter().any(|f| f.path == "mid_session.txt"),
         "expected mid_session.txt in {:?}",
@@ -5753,7 +5776,7 @@ fn submodule_gitlink_round_trips_without_running_hooks() {
     let review = w.service.bring_back(&sid).unwrap();
     assert!(review
         .quarantine_ref
-        .starts_with("refs/gitpulse/quarantine/"));
+        .starts_with("refs/gitpulse/quarantine-runner/"));
     let q_ls = lgit(r, &["ls-tree", &review.quarantine_ref, "deps/sub"]);
     assert!(
         q_ls.starts_with(&format!("160000 commit {sub_c1}")),
@@ -5795,7 +5818,7 @@ fn bring_back_succeeds_after_remote_rebase_and_marks_review_diverged() {
         .expect("bring_back must succeed after remote rebase");
     assert!(review
         .quarantine_ref
-        .starts_with("refs/gitpulse/quarantine/"));
+        .starts_with("refs/gitpulse/quarantine-runner/"));
     assert!(review.diverged, "rebased review must be marked diverged");
     assert_eq!(
         review.merge_base, c1,
@@ -5917,4 +5940,189 @@ fn keychain_read_error_returns_mac_signin_unavailable() {
         "{}",
         error.message()
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn bring_back_recovers_amended_remote_history_via_merge_base_and_scans_secrets() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    // Create an extra commit on the laptop so HEAD has a parent we can amend against.
+    std::fs::write(r.join("base-extra.txt"), "before amend\n").unwrap();
+    git_in(r, &["add", "-A"]);
+    git_in(r, &["commit", "-m", "second commit"]);
+    let parent_oid = lgit(r, &["rev-parse", "HEAD~1"]);
+
+    let runner = w.add();
+    let sid = w.start(r, &runner, &Recorder::new()).unwrap();
+
+    // On the runner, amend HEAD (rewriting history) and introduce a fake credential token.
+    let checkout = w.runner_dir("mini").join("worktrees").join(&sid);
+    let fake_token = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+    std::fs::write(
+        checkout.join("amended.txt"),
+        format!("amended work\ntoken={fake_token}\n"),
+    )
+    .unwrap();
+    git_in(&checkout, &["add", "amended.txt"]);
+    git_in(&checkout, &["commit", "--amend", "-m", "amended on runner"]);
+
+    let review = w
+        .service
+        .bring_back(&sid)
+        .expect("amended remote history should recover via merge-base");
+    assert!(review.diverged, "amended history must be marked diverged");
+    assert_eq!(review.merge_base, parent_oid);
+    assert_eq!(review.manifest.base_oid, parent_oid);
+    assert!(
+        review.diff.contains("amended.txt"),
+        "diff must include amended file: {}",
+        review.diff
+    );
+    assert!(
+        review
+            .secrets
+            .iter()
+            .any(|f| f.path == "amended.txt" && f.line == Some(2)),
+        "dc_redact inbound scan must detect credential in amended.txt: {:?}",
+        review.secrets
+    );
+
+    // Listing and re-reading the quarantine entry must return the persisted review.
+    let entries = w.service.quarantine_list(repo_text(&repo)).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, review.id);
+    let reloaded = w
+        .service
+        .quarantine_review(repo_text(&repo), &review.id)
+        .unwrap();
+    assert_eq!(reloaded.id, review.id);
+    assert!(reloaded.diverged);
+    assert_eq!(reloaded.secrets, review.secrets);
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_quarantine_accept_and_reject_enforce_safety_and_clean_all_three_refs() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    git_in(r, &["add", "-A"]);
+    git_in(r, &["commit", "-m", "clean start"]);
+    let start_head = lgit(r, &["rev-parse", "HEAD"]);
+    let runner = w.add();
+    let sid = w.start(r, &runner, &Recorder::new()).unwrap();
+
+    let checkout = w.runner_dir("mini").join("worktrees").join(&sid);
+    std::fs::write(checkout.join("feature.txt"), "hello from runner\n").unwrap();
+    git_in(&checkout, &["add", "feature.txt"]);
+    git_in(&checkout, &["commit", "-m", "runner feature"]);
+
+    let review = w.service.bring_back(&sid).expect("bring back succeeds");
+    let id = review.id.clone();
+
+    // All three quarantine refs exist.
+    let all_three = |repo_dir: &std::path::Path, qid: &str| {
+        let lane = lgit(
+            repo_dir,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                &format!("refs/gitpulse/quarantine-runner/{qid}"),
+            ],
+        );
+        let base = lgit(
+            repo_dir,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                &format!("refs/gitpulse/quarantine-runner-base/{qid}"),
+            ],
+        );
+        let meta = lgit(
+            repo_dir,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                &format!("refs/gitpulse/quarantine-runner-meta/{qid}"),
+            ],
+        );
+        (!lane.is_empty(), !base.is_empty(), !meta.is_empty())
+    };
+    assert_eq!(all_three(r, &id), (true, true, true));
+
+    // Refuses checked-out branch (`main` is checked out in the worktree).
+    let err = w
+        .service
+        .quarantine_accept(repo_text(&repo), &id, "main")
+        .unwrap_err();
+    assert_eq!(err.code(), Some(Code::SnapshotRefused));
+    assert!(err.message().contains("checked out"), "{}", err.message());
+
+    // Refuses a branch whose tip does not match the reviewed base commit.
+    git_in(r, &["branch", "other-tip", "HEAD~1"]);
+    let err = w
+        .service
+        .quarantine_accept(repo_text(&repo), &id, "other-tip")
+        .unwrap_err();
+    assert_eq!(err.code(), Some(Code::SnapshotRefused));
+    assert!(
+        err.message()
+            .contains("the commit this review was based on"),
+        "{}",
+        err.message()
+    );
+
+    // Refuses when native confirmation is declined.
+    w.yes.store(false, Ordering::SeqCst);
+    let err = w
+        .service
+        .quarantine_accept(repo_text(&repo), &id, "runner/accepted")
+        .unwrap_err();
+    assert_eq!(err.code(), Some(Code::Declined));
+    w.yes.store(true, Ordering::SeqCst);
+
+    // Accepting onto a fresh branch succeeds, does not touch working tree, and removes all 3 refs.
+    let before_status = status_without_ledger(r);
+    let outcome = w
+        .service
+        .quarantine_accept(repo_text(&repo), &id, "runner/accepted")
+        .expect("accept onto fresh branch");
+    assert!(outcome.created);
+    assert_eq!(outcome.before_oid, None);
+    assert_eq!(outcome.after_oid, review.manifest.tip_oid);
+    assert_eq!(
+        lgit(r, &["rev-parse", "refs/heads/runner/accepted"]),
+        review.manifest.tip_oid
+    );
+    assert_eq!(lgit(r, &["rev-parse", "HEAD"]), start_head);
+    assert_eq!(status_without_ledger(r), before_status);
+    assert_eq!(all_three(r, &id), (false, false, false));
+
+    // Bring back again and test discard (reject).
+    std::fs::write(checkout.join("feature2.txt"), "second change\n").unwrap();
+    git_in(&checkout, &["add", "feature2.txt"]);
+    git_in(&checkout, &["commit", "-m", "second change"]);
+    let review2 = w.service.bring_back(&sid).expect("second bring back");
+    assert_eq!(all_three(r, &review2.id), (true, true, true));
+
+    let branch_refs_now = || {
+        lgit(
+            r,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+        )
+    };
+    let before_branches = branch_refs_now();
+    w.service
+        .quarantine_reject(repo_text(&repo), &review2.id)
+        .expect("reject removes refs");
+    assert_eq!(all_three(r, &review2.id), (false, false, false));
+    assert_eq!(branch_refs_now(), before_branches);
+    assert_eq!(status_without_ledger(r), before_status);
 }

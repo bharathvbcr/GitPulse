@@ -9,8 +9,8 @@
 
 use super::approval::{self, GrantRequest, Tier};
 use super::bundle::{
-    self as local_bundle, git_out, hardened, is_hex_oid, Built, LocalBundleError, SnapshotFilePage,
-    SnapshotReview,
+    self as local_bundle, git_out, hardened, is_hex_oid, Built, LocalBundleError,
+    RunnerQuarantineAcceptOutcome, RunnerQuarantineEntry, SnapshotFilePage, SnapshotReview,
 };
 use super::error::{Code, RunnerError, RunnerRefusal};
 use super::launch::{self, SignIn};
@@ -251,6 +251,7 @@ impl From<LocalBundleError> for RunnerError {
             LocalBundleError::SnapshotRefused(message) => {
                 Self::Refused(refuse(Code::SnapshotRefused, message))
             }
+            LocalBundleError::Declined(message) => Self::Refused(refuse(Code::Declined, message)),
             LocalBundleError::Command(command) => Self::Command(command),
         }
     }
@@ -4391,10 +4392,10 @@ impl RunnerService {
 
     // ------------------------------------------------------------ bring back, clean up
 
-    /// Brings the session's work back into the repository's quarantine, to be
-    /// reviewed and accepted by the person as any snapshot is.
+    /// Brings the session's work back into the repository's runner quarantine,
+    /// to be reviewed, scanned for secrets, and accepted or discarded locally.
     pub fn bring_back(&self, session_id: &str) -> Result<SnapshotReview, RunnerError> {
-        self.gate(true)?;
+        self.gate(false)?;
         let file = self.load()?;
         let (runner, session) = Self::session_in(&file, session_id)?;
         let (runner, session) = (runner.clone(), session.clone());
@@ -4516,7 +4517,7 @@ impl RunnerService {
         Ok(review)
     }
 
-    /// Imports fetched remote commits into `refs/gitpulse/quarantine/`, computing
+    /// Imports fetched remote commits into `refs/gitpulse/quarantine-runner/`, computing
     /// the actual `merge-base` when `session.head` is no longer an ancestor
     /// (e.g. after a remote rebase) and flagging the resulting `SnapshotReview`
     /// as diverged instead of refusing.
@@ -4560,6 +4561,47 @@ impl RunnerService {
                 )
                 .into());
             };
+            // The merge base becomes the reviewed base commit, so it must be
+            // something the laptop already holds on a branch, remote branch or tag.
+            let mb_on_local_ref = git_out(
+                repo,
+                &["cat-file", "-e", &format!("{merge_base}^{{commit}}")],
+            )
+            .is_ok()
+                && !git_out(
+                    repo,
+                    &[
+                        "for-each-ref",
+                        "--contains",
+                        &merge_base,
+                        "--count=1",
+                        "--format=%(refname)",
+                        "refs/heads",
+                        "refs/remotes",
+                        "refs/tags",
+                    ],
+                )
+                .map(|out| out.trim().is_empty())
+                .unwrap_or(true);
+            if !mb_on_local_ref {
+                return Err(refuse(
+                    Code::SnapshotRefused,
+                    format!(
+                        "The remote history diverged and its common ancestor ({}) is not reachable \
+                         from any local branch, remote branch or tag here, so it was not brought back.",
+                        short(&merge_base)
+                    ),
+                )
+                .into());
+            }
+            if fetched.tip == merge_base {
+                return Err(refuse(
+                    Code::SnapshotRefused,
+                    "The runner's tip is an ancestor of the session's starting commit with no new \
+                     commits to bring back.",
+                )
+                .into());
+            }
             let note = format!(
                 "Remote session history diverged or was rebased from {} (common ancestor {}). \
                  Review carefully before accepting.",
@@ -4578,16 +4620,19 @@ impl RunnerService {
             &session.repo_key,
             u64::try_from(self.now_ms()).unwrap_or(0),
         )?;
-        let mut review = local_bundle::import_into_quarantine(&session.repo_path, &bundle)?;
-        review.diverged = diverged;
-        review.divergence_note = divergence_note;
+        let review = local_bundle::import_into_quarantine_with_divergence(
+            &session.repo_path,
+            &bundle,
+            diverged,
+            divergence_note,
+        )?;
         Ok(review)
     }
 
     /// Mid-session incremental sync: uses `collect.v1.sh` `peek` mode to inspect
     /// live remote changes without touching the remote worktree, and when
     /// `pull_checkpoint` is true and changes exist, snapshots and incrementally
-    /// fetches `refs/waylode/out/<sid>` into `refs/gitpulse/quarantine/`.
+    /// fetches `refs/waylode/out/<sid>` into `refs/gitpulse/quarantine-runner/`.
     pub fn sync_incremental(
         &self,
         session_id: &str,
@@ -4689,22 +4734,28 @@ impl RunnerService {
 
         // Seed git fetch negotiation with session.head and any prior quarantine
         // ref for this session so only the incremental delta transfers.
+        // Runner quarantine refs are `refs/gitpulse/quarantine-runner/<id>/<lane>`,
+        // so match every prior entry whose lane is this session's.
         let mut known = vec![session.head.clone()];
-        let quarantine_ref = format!(
-            "refs/gitpulse/quarantine/runners/{}/{}",
-            runner.alias, session.id
-        );
-        if let Ok(prev) = git_out(
+        let lane_suffix = format!("/runners/{}/{}", runner.alias, session.id);
+        if let Ok(listed) = git_out(
             &repo,
             &[
-                "rev-parse",
-                "--verify",
-                &format!("{quarantine_ref}^{{commit}}"),
+                "for-each-ref",
+                "--format=%(objectname) %(refname)",
+                local_bundle::QUARANTINE_PREFIX,
             ],
         ) {
-            let prev = prev.trim();
-            if is_hex_oid(prev) && !known.iter().any(|k| k == prev) {
-                known.push(prev.to_string());
+            for line in listed.lines() {
+                let Some((oid, name)) = line.split_once(' ') else {
+                    continue;
+                };
+                if name.ends_with(&lane_suffix)
+                    && is_hex_oid(oid)
+                    && !known.iter().any(|k| k == oid)
+                {
+                    known.push(oid.to_string());
+                }
             }
         }
 
@@ -4773,6 +4824,45 @@ impl RunnerService {
             offset,
             limit,
         )?)
+    }
+
+    /// Lists persisted runner quarantine entries in `repo_path`.
+    pub fn quarantine_list(
+        &self,
+        repo_path: &str,
+    ) -> Result<Vec<RunnerQuarantineEntry>, RunnerError> {
+        self.gate(false)?;
+        Ok(local_bundle::quarantine_list(repo_path)?)
+    }
+
+    /// Loads the review for a persisted runner quarantine entry.
+    pub fn quarantine_review(
+        &self,
+        repo_path: &str,
+        id: &str,
+    ) -> Result<SnapshotReview, RunnerError> {
+        self.gate(false)?;
+        Ok(local_bundle::quarantine_review(repo_path, id)?)
+    }
+
+    /// Accepts a runner quarantine entry onto `branch` after a native OS confirmation.
+    pub fn quarantine_accept(
+        &self,
+        repo_path: &str,
+        id: &str,
+        branch: &str,
+    ) -> Result<RunnerQuarantineAcceptOutcome, RunnerError> {
+        self.gate(false)?;
+        let confirm = self.deps().confirm.clone();
+        Ok(local_bundle::quarantine_accept(
+            repo_path, id, branch, &*confirm,
+        )?)
+    }
+
+    /// Discards a runner quarantine entry, removing all three quarantine refs.
+    pub fn quarantine_reject(&self, repo_path: &str, id: &str) -> Result<(), RunnerError> {
+        self.gate(false)?;
+        Ok(local_bundle::quarantine_reject(repo_path, id)?)
     }
 
     /// Removes a session's files from the runner. Refused while it runs; asks
