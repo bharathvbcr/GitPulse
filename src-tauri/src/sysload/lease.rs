@@ -729,6 +729,34 @@ pub fn path_with_bin_first(bin: &Path, existing: Option<&std::ffi::OsStr>) -> st
     std::env::join_paths(&entries).unwrap_or_else(|_| bin.as_os_str().to_os_string())
 }
 
+/// Whether build-lease wrapper injection is enabled for a local agent launch on
+/// this platform under the current lease and Manvi steward configuration.
+///
+/// The `lease-bin` links are Unix shell wrappers (`hooks::lease_wrapper`), so
+/// non-Unix platforms always return `false`.
+pub fn should_inject_for_launch() -> bool {
+    #[cfg(unix)]
+    {
+        let steward_settings = crate::tool_config::manvi_steward_settings();
+        let (steward_forced, _) = crate::harness::steward::env_override_of(
+            std::env::var(crate::harness::steward::STEWARD_ENV)
+                .ok()
+                .as_deref(),
+        );
+        // The steward can only slow builds when Manvi is configured, so a user
+        // without Manvi keeps exactly the PATH their lease setting gives.
+        crate::hooks::lease_wrapper::should_inject_lease_bin(
+            crate::tool_config::host_load_leases().mode,
+            crate::harness::steward::any_slow_policy_enabled(&steward_settings, steward_forced)
+                && crate::harness::steward::manvi_ready_cached(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// What a session GitPulse launches is given so its builds go through the
 /// wrapper: `PATH` led by [`bin_dir`] and `GITPULSE_LEASE_BIN`. `None` for a
 /// value means "remove it": a stale one inherited from a parent GitPulse must

@@ -19,7 +19,7 @@ use crate::remote::pty_gate::sha256_hex;
 use crate::supervisor;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -120,6 +120,9 @@ pub struct CodexLaunchConfig {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+    /// Environment overrides applied to the child process (such as session IDs
+    /// and build-lease wrapper `PATH` / `WAYLODE_LEASE_BIN`).
+    pub env: BTreeMap<String, String>,
     pub approval_policy: CodexApprovalPolicy,
     pub sandbox_mode: CodexSandboxMode,
     pub rpc_timeout: Duration,
@@ -131,6 +134,7 @@ impl CodexLaunchConfig {
             program: PathBuf::from("codex"),
             args: vec!["app-server".to_string()],
             cwd: cwd.into(),
+            env: BTreeMap::new(),
             approval_policy: CodexApprovalPolicy::OnRequest,
             sandbox_mode: CodexSandboxMode::WorkspaceWrite,
             rpc_timeout: Duration::from_secs(15),
@@ -335,6 +339,15 @@ impl CodexAppServerClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        for name in [
+            crate::hooks::lease_env::BIN_ENV,
+            crate::hooks::lease_env::LEGACY_BIN_ENV,
+        ] {
+            cmd.env_remove(name);
+        }
+        for (key, value) in &config.env {
+            cmd.env(key, value);
+        }
 
         // Started through procguard, like every long-lived child: trust
         // admission, its own process group, and the quit sweep.

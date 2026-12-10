@@ -459,6 +459,14 @@ impl AcpClient {
             path_var.as_deref(),
             home.as_deref(),
         );
+        for name in [
+            crate::hooks::lease_env::BIN_ENV,
+            crate::hooks::lease_env::LEGACY_BIN_ENV,
+        ] {
+            if !config.env.contains_key(name) {
+                cmd.env_remove(name);
+            }
+        }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

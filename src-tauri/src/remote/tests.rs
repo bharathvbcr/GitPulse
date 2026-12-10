@@ -1139,6 +1139,7 @@ done
         program: script_path,
         args: vec![],
         cwd: temp.path().to_path_buf(),
+        env: std::collections::BTreeMap::new(),
         approval_policy: CodexApprovalPolicy::OnRequest,
         sandbox_mode: CodexSandboxMode::WorkspaceWrite,
         rpc_timeout: Duration::from_secs(5),
@@ -1215,6 +1216,51 @@ done
         .expect("turn/interrupt");
     assert_eq!(intr["interrupted"], true);
 
+    client.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_app_server_spawn_applies_env_overrides() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let script_path = temp.path().join("mock-codex-env.sh");
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"session":"%s","legacy":"%s","lease":"%s"}}\n' \
+        "$WAYLODE_SESSION_ID" "$GITPULSE_SESSION_ID" "$WAYLODE_LEASE_BIN"
+      ;;
+  esac
+done
+"#;
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg = CodexLaunchConfig::default_for_repo(temp.path());
+    cfg.program = script_path;
+    cfg.args = vec![];
+    cfg.rpc_timeout = Duration::from_secs(5);
+    cfg.env.insert(
+        crate::alerts::bridge::SESSION_ENV.to_owned(),
+        "mavi-42-1".to_owned(),
+    );
+    cfg.env.insert(
+        crate::alerts::bridge::LEGACY_SESSION_ENV.to_owned(),
+        "mavi-42-1".to_owned(),
+    );
+    cfg.env.insert(
+        crate::hooks::lease_env::BIN_ENV.to_owned(),
+        "/tmp/fake-lease-bin".to_owned(),
+    );
+
+    let client = CodexAppServerClient::spawn(cfg).expect("spawn mock codex with env");
+    let init = client.initialize().await.expect("initialize");
+    assert_eq!(init["session"], "mavi-42-1");
+    assert_eq!(init["legacy"], "mavi-42-1");
+    assert_eq!(init["lease"], "/tmp/fake-lease-bin");
     client.shutdown().await;
 }
 
