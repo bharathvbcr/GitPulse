@@ -2783,11 +2783,11 @@
     if (options.focusTerminal !== false && active) term?.focus();
   }
 
-  function pastePlainText(raw: string, current: XTerm) {
+  function pastePlainText(raw: string, current: XTerm, options?: { focus?: boolean }) {
     const plan = planPaste(raw, current.modes.bracketedPasteMode);
     if (!plan.question) {
       current.paste(plan.text);
-      current.focus();
+      if (options?.focus !== false) current.focus();
       return;
     }
     void askConfirm({ ...plan.question, confirmLabel: "Paste" }).then((confirmed) => {
@@ -2826,10 +2826,13 @@
       });
   }
 
-  async function pasteFromContextMenu() {
-    contextMenu = null;
-    contextHtmlTarget = null;
-    contextSvgTarget = null;
+  /**
+   * Reads the OS clipboard (native file paths first, then image or text) and
+   * runs it through the same pipeline as DOM `paste` events, so keyboard
+   * (`Ctrl+Shift+V`) and context-menu pastes share the bracketed-paste
+   * stripping, confirmation guard and file/image handling.
+   */
+  async function pasteFromClipboard(options?: { focus?: boolean }) {
     const current = term;
     if (disposed || exited || !current) return;
 
@@ -2859,10 +2862,17 @@
       return;
     }
     if (read.kind === "text") {
-      pastePlainText(read.text, current);
+      pastePlainText(read.text, current, options);
       return;
     }
     if (active) current.focus();
+  }
+
+  async function pasteFromContextMenu() {
+    contextMenu = null;
+    contextHtmlTarget = null;
+    contextSvgTarget = null;
+    await pasteFromClipboard({ focus: true });
   }
 
   export async function exportOutput() {
@@ -3178,6 +3188,13 @@
       event.preventDefault();
       event.stopPropagation();
       void copySelection();
+      return true;
+    }
+    if (chord === "paste") {
+      if (!container || !(event.target instanceof Node) || !container.contains(event.target)) return false;
+      event.preventDefault();
+      event.stopPropagation();
+      void pasteFromClipboard();
       return true;
     }
     event.preventDefault();

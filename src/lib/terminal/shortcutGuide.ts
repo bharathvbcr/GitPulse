@@ -43,6 +43,8 @@ export function terminalGuideShortcuts(os: HostOS): GuideShortcut[] {
     { keys: mac ? [cmd, opt, "0"] : ["Ctrl", opt, "0"], description: "Close split view and keep active session" },
     { keys: mac ? [cmd, opt, shift, "1–4"] : ["Ctrl", opt, "Shift", "1–4"], description: "Dock: Shell, Agents, Explorer (toggle) or Console" },
     { keys: [cmd, "1–9"], description: "Jump to a repository tab, from the terminal too; 9 is the last" },
+    { keys: mac ? [cmd, "C"] : ["Ctrl", "Shift", "C"], description: "Copy selection" },
+    { keys: mac ? [cmd, "V"] : ["Ctrl", "Shift", "V"], description: "Paste from clipboard" },
     { keys: mac ? [cmd, "F"] : ["Ctrl", "Shift", "F"], description: "Find in the terminal" },
     { keys: ["Enter"], description: "Next match" },
     { keys: ["Shift", "Enter"], description: "Previous match" },

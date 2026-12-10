@@ -118,7 +118,8 @@ export type TerminalViewChord =
   | "zoom-out"
   | "zoom-reset"
   | "copy-selection"
-  | "copy-last-output";
+  | "copy-last-output"
+  | "paste";
 
 /**
  * Leave readline's Ctrl+F, Command+K, and Ctrl+C (SIGINT) intact. On macOS
@@ -150,6 +151,8 @@ export function terminalViewChord(event: {
     case "c":
       if (os === "macos") return event.shiftKey ? "copy-last-output" : "copy-selection";
       return "copy-selection";
+    case "v":
+      return controlShift ? "paste" : null;
     case "=":
     case "+": return "zoom-in";
     case "_":
