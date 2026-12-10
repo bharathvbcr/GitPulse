@@ -72,6 +72,7 @@ export interface GitHubRunsReport {
   available: boolean;
   checked: boolean;
   cli_present: boolean;
+  host?: string;
   owner: string;
   repo: string;
   runs: WorkflowRunInfo[];

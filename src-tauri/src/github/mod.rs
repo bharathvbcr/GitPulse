@@ -322,6 +322,11 @@ pub struct GitHubRunsReport {
     /// other field is unknown rather than empty.
     pub checked: bool,
     pub cli_present: bool,
+    /// Forge hostname (e.g. `github.com`, `gitlab.com`, `bitbucket.org`).
+    /// Defaults to empty for legacy payloads; [`outcome::repository_key_parts`]
+    /// normalizes an empty host to `github.com`.
+    #[serde(default)]
+    pub host: String,
     pub owner: String,
     pub repo: String,
     pub runs: Vec<WorkflowRunInfo>,
@@ -350,6 +355,7 @@ impl GitHubRunsReport {
             available: false,
             checked: false,
             cli_present,
+            host: remote.map(|r| r.host.clone()).unwrap_or_default(),
             owner: remote.map(|r| r.owner.clone()).unwrap_or_default(),
             repo: remote.map(|r| r.name.clone()).unwrap_or_default(),
             runs: Vec::new(),
@@ -427,6 +433,7 @@ fn request_workflow_runs_report(repo_path: &str, remote_name: Option<&str>) -> G
             available: true,
             checked: true,
             cli_present: true,
+            host: remote.host.clone(),
             owner: remote.owner.clone(),
             repo: remote.name.clone(),
             runs: page.items,
@@ -439,6 +446,30 @@ fn request_workflow_runs_report(repo_path: &str, remote_name: Option<&str>) -> G
         },
         Err(error) => GitHubRunsReport::unavailable(true, Some(&remote), error.into_message()),
     }
+}
+
+/// Hard byte cap on raw failure logs fetched before playbook sanitization
+/// (`extract_framed_log_snippet` enforces the 16 KiB final snippet limit).
+const MAX_RAW_FAILED_LOG_BYTES: usize = 256 * 1024;
+
+/// Fetches bounded failed-step logs for a GitHub Actions workflow run via
+/// `gh run view <run_id> --log-failed`. Callers must enforce repository trust
+/// before invoking this and must sanitize the returned text through
+/// [`ci_watch_playbook::extract_framed_log_snippet`].
+pub fn fetch_failed_run_log(remote: &GitHubRepoRef, run_id: u64) -> Result<String, CommandError> {
+    let id = run_id.to_string();
+    let stdout = run_gh(
+        remote,
+        &["run", "view", &id, "--log-failed"],
+        Duration::from_secs(15),
+        None,
+    )?;
+    let slice = if stdout.len() > MAX_RAW_FAILED_LOG_BYTES {
+        &stdout[stdout.len() - MAX_RAW_FAILED_LOG_BYTES..]
+    } else {
+        &stdout[..]
+    };
+    Ok(String::from_utf8_lossy(slice).into_owned())
 }
 
 /// One open Dependabot alert, shaped for the Health view.

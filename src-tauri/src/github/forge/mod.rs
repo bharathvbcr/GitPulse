@@ -15,9 +15,9 @@ pub mod trackers;
 
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::github::{
-    is_github_host, load_github_context, outcome, read_gh_resolved_bases, GitHubContext, IssueInfo,
-    PrAction, PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff, PullRequestInfo,
-    ReleaseInfo, WorkflowRunInfo,
+    is_github_host, load_github_context, outcome, read_gh_resolved_bases, GitHubContext,
+    GitHubRunsReport, IssueInfo, PrAction, PrMergeMethod, PrReviewVerdict, PullRequestDetail,
+    PullRequestDiff, PullRequestInfo, ReleaseInfo, WorkflowRunInfo,
 };
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
@@ -65,6 +65,19 @@ impl ForgeKind {
             Self::Bitbucket => "Bitbucket",
             Self::Gitea => "Gitea",
             Self::Forgejo => "Forgejo",
+        }
+    }
+
+    /// Wire source identifier recorded in `signals.record` (`github`, `gitlab`, `bitbucket`).
+    /// The vendored `dc-store` accepts only those three; the CI watcher never
+    /// records Gitea/Forgejo signals (see `HostBackend::remote`).
+    pub fn source_id(self) -> &'static str {
+        match self {
+            Self::GitHub => "github",
+            Self::GitLab => "gitlab",
+            Self::Bitbucket => "bitbucket",
+            Self::Gitea => "gitea",
+            Self::Forgejo => "forgejo",
         }
     }
 
@@ -127,6 +140,12 @@ impl ForgeRepoRef {
 
     pub fn slug(&self) -> String {
         self.full_path.clone()
+    }
+
+    /// Host-qualified baseline key (`{host}/{full_path}`) so identical slugs on
+    /// different forge hosts never share a CI baseline.
+    pub fn repository_key(&self) -> String {
+        outcome::repository_key(&self.host, &self.full_path)
     }
 }
 
@@ -1425,6 +1444,96 @@ fn gh_resolved_bases_for(repo_path: &str) -> Vec<String> {
     validate_repo(repo_path)
         .map(|repo| read_gh_resolved_bases(&repo))
         .unwrap_or_default()
+}
+
+/// Polls pipelines for a non-GitHub forge (`GitLab` or `Bitbucket`) via
+/// [`ForgeProvider::list_pipelines`], converts them into [`WorkflowRunInfo`],
+/// and folds a checked listing into the shared [`outcome`] observer.
+pub fn watch_forge_pipelines_report(repo: &ForgeRepoRef) -> GitHubRunsReport {
+    let requested_at = std::time::Instant::now();
+    let unsupported = match repo.kind {
+        ForgeKind::GitLab | ForgeKind::Bitbucket => None,
+        ForgeKind::GitHub => Some("Use GitHub provider for GitHub remotes".to_string()),
+        // The background watcher records `github`, `gitlab` and `bitbucket`
+        // signals only; Gitea/Forgejo pipelines stay panel-only for now.
+        ForgeKind::Gitea | ForgeKind::Forgejo => Some(format!(
+            "CI watching is not supported for {} remotes",
+            repo.kind.label()
+        )),
+    };
+    if let Some(error) = unsupported {
+        return GitHubRunsReport {
+            available: false,
+            checked: false,
+            cli_present: true,
+            host: repo.host.clone(),
+            owner: repo.owner.clone(),
+            repo: repo.name.clone(),
+            runs: Vec::new(),
+            truncated: false,
+            total_count: None,
+            has_more: false,
+            next_cursor: None,
+            error: Some(error),
+            went_red: Vec::new(),
+        };
+    }
+    let registry = ForgeRegistry::new();
+    let report = match registry.provider(repo.kind).list_pipelines(repo) {
+        Ok(pipelines) => GitHubRunsReport {
+            available: true,
+            checked: true,
+            cli_present: true,
+            host: repo.host.clone(),
+            owner: repo.owner.clone(),
+            repo: repo.name.clone(),
+            runs: pipelines.into_iter().map(WorkflowRunInfo::from).collect(),
+            truncated: false,
+            total_count: None,
+            has_more: false,
+            next_cursor: None,
+            error: None,
+            went_red: Vec::new(),
+        },
+        Err(err) => GitHubRunsReport {
+            available: false,
+            checked: false,
+            cli_present: true,
+            host: repo.host.clone(),
+            owner: repo.owner.clone(),
+            repo: repo.name.clone(),
+            runs: Vec::new(),
+            truncated: false,
+            total_count: None,
+            has_more: false,
+            next_cursor: None,
+            error: Some(err.into_message()),
+            went_red: Vec::new(),
+        },
+    };
+    outcome::observe_report(&report, requested_at);
+    report
+}
+
+/// Fetches bounded failure logs for a failed pipeline run on any supported
+/// forge. Callers must enforce repository trust first and sanitize the output
+/// through [`crate::github::ci_watch_playbook::extract_framed_log_snippet`].
+pub fn fetch_forge_failed_pipeline_log(
+    repo: &ForgeRepoRef,
+    run_id: u64,
+) -> Result<String, CommandError> {
+    match repo.kind {
+        ForgeKind::GitHub => {
+            let gh_ref = crate::github::GitHubRepoRef {
+                host: repo.host.clone(),
+                owner: repo.owner.clone(),
+                name: repo.name.clone(),
+            };
+            crate::github::fetch_failed_run_log(&gh_ref, run_id)
+        }
+        ForgeKind::GitLab => gitlab::GitLabProvider::new().fetch_failed_pipeline_log(repo, run_id),
+        ForgeKind::Bitbucket | ForgeKind::Gitea | ForgeKind::Forgejo => Ok(String::new()),
+    }
 }
 
 /// Loads unified context for a non-GitHub forge using [`ForgeProvider`].

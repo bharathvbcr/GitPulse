@@ -75,6 +75,7 @@ pub async fn cmd_github_runs(
         available: false,
         checked: false,
         cli_present: false,
+        host: String::new(),
         owner: String::new(),
         repo: String::new(),
         runs: Vec::new(),

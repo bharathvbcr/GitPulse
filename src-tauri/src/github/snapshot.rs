@@ -800,6 +800,7 @@ mod tests {
             available: true,
             checked: true,
             cli_present: true,
+            host: "github.com".to_string(),
             owner: "acme".to_string(),
             repo: "waylode".to_string(),
             runs: vec![WorkflowRunInfo {

@@ -45,14 +45,19 @@
 
 use super::intake;
 use super::{query, WorkbenchError, WorkbenchState};
+use crate::github::ci_watch_playbook::{
+    CiAutoFixPlaybook, CiFailureEvent, CiFixLaneLaunchSpec, CiPlaybookEngine, PlaybookEvaluation,
+};
+use crate::github::forge::{ForgeKind, ForgeRepoRef};
 use crate::github::outcome::{Finished, RunOutcome};
 use crate::github::GitHubRunsReport;
 use dc_store::Store;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// A run that ended this long ago is no longer waited on.
@@ -79,6 +84,152 @@ const MAX_PAGES: usize = 3;
 const SWEEP_PERIOD: Duration = Duration::from_secs(5);
 const RELAXED_SWEEP_PERIOD: Duration = Duration::from_secs(30);
 const ATTEMPT_PREFIX: &str = "refs/heads/gitpulse/";
+/// Hard size cap on `.gitpulse/ci-watch.json` (read only for trusted repos).
+const MAX_REPO_CONFIG_BYTES: usize = 64 * 1024;
+/// Bounded queue of push-triggered wake notifications waiting for the next sweep.
+const MAX_PUSH_WAKE_QUEUE: usize = 64;
+/// Bounded queue of reviewable playbook proposals awaiting explicit user approval.
+const MAX_PENDING_PROPOSALS: usize = 32;
+
+/// Per-repository opt-in CI watcher configuration loaded from
+/// `.gitpulse/ci-watch.json` for trusted repositories.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RepoWatchConfig {
+    /// When true, active task runs on standard (non-`refs/heads/gitpulse/`)
+    /// branches are watched and matched by exact branch name. Commit-based
+    /// attribution remains strictly forbidden.
+    #[serde(default)]
+    pub watch_standard_branches: bool,
+    /// Opt-in declarative auto-fix playbooks evaluated on settled CI failures
+    /// for trusted repositories. Emits reviewable [`CiFixLaneLaunchSpec`]
+    /// proposals only and never launches an agent lane automatically.
+    #[serde(default)]
+    pub playbooks: Vec<CiAutoFixPlaybook>,
+}
+
+/// Reads `.gitpulse/ci-watch.json` from a **trusted** repository root.
+/// Refuses symlinks, non-regular files, and files over [`MAX_REPO_CONFIG_BYTES`].
+pub(crate) fn load_repo_watch_config(checkout: &str) -> RepoWatchConfig {
+    let path = Path::new(checkout).join(".gitpulse").join("ci-watch.json");
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(_) => return RepoWatchConfig::default(),
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_REPO_CONFIG_BYTES as u64 {
+        log::warn!(
+            target: "workbench",
+            "ci watch {checkout}: refusing .gitpulse/ci-watch.json (not a regular file under {MAX_REPO_CONFIG_BYTES} bytes)"
+        );
+        return RepoWatchConfig::default();
+    }
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) => {
+            log::warn!(target: "workbench", "ci watch {checkout}: could not read .gitpulse/ci-watch.json: {error}");
+            return RepoWatchConfig::default();
+        }
+    };
+    match serde_json::from_str(&raw) {
+        Ok(config) => config,
+        Err(error) => {
+            log::warn!(target: "workbench", "ci watch {checkout}: invalid .gitpulse/ci-watch.json: {error}");
+            RepoWatchConfig::default()
+        }
+    }
+}
+
+/// Push-triggered wake channel connecting local `git push` commands to the
+/// background watcher loop.
+struct PushWakeSignal {
+    queue: Mutex<VecDeque<String>>,
+    cvar: Condvar,
+}
+
+impl PushWakeSignal {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn push(&self, checkout: String) {
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if queue.len() >= MAX_PUSH_WAKE_QUEUE {
+            queue.pop_front();
+        }
+        queue.push_back(checkout);
+        self.cvar.notify_one();
+    }
+
+    fn take_all(&self) -> Vec<String> {
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.drain(..).collect()
+    }
+
+    fn wait_timeout(&self, timeout: Duration) {
+        let queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !queue.is_empty() {
+            return;
+        }
+        let _ = self.cvar.wait_timeout(queue, timeout);
+    }
+}
+
+fn push_wake_signal() -> &'static PushWakeSignal {
+    static SIGNAL: OnceLock<PushWakeSignal> = OnceLock::new();
+    SIGNAL.get_or_init(PushWakeSignal::new)
+}
+
+/// Resolves a pushed worktree or repository path to its canonical main checkout
+/// path so it matches `Candidate::checkout`.
+fn canonical_checkout_for_push(repo_path: &str) -> String {
+    let path = Path::new(repo_path);
+    if let Ok(common) = crate::engine::git_cli::git_text(
+        path,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ) {
+        let common_path = Path::new(common.trim());
+        if common_path.file_name().and_then(|n| n.to_str()) == Some(".git") {
+            if let Some(parent) = common_path.parent() {
+                if let Ok(canon) = parent.canonicalize() {
+                    if let Some(s) = canon.to_str() {
+                        return s.to_owned();
+                    }
+                }
+                if let Some(s) = parent.to_str() {
+                    return s.to_owned();
+                }
+            }
+        }
+    }
+    path.canonicalize()
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_owned))
+        .unwrap_or_else(|| repo_path.to_owned())
+}
+
+/// Notifies the CI watcher that a local `git push` succeeded for `repo_path`.
+/// Wakes the background loop immediately so the next sweep resets `next_due`
+/// for the repository (while still honoring `MAX_CALLS` and failure backoff).
+pub(crate) fn notify_push(repo_path: &str) {
+    let checkout = canonical_checkout_for_push(repo_path);
+    push_wake_signal().push(checkout);
+}
+
+fn host_proposals() -> &'static Mutex<VecDeque<CiFixLaneLaunchSpec>> {
+    static PROPOSALS: OnceLock<Mutex<VecDeque<CiFixLaneLaunchSpec>>> = OnceLock::new();
+    PROPOSALS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
 
 /// A run the watcher is following: where it works and what CI should say about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,11 +238,22 @@ pub(crate) struct Candidate {
     pub task_id: String,
     /// The branch the attempt works on, without `refs/heads/`.
     pub branch: Option<String>,
-    /// The branch is an attempt branch. Only these are matched by branch name
-    /// and only these make a repository worth polling.
+    /// The branch is an attempt branch (`refs/heads/gitpulse/…`). By default
+    /// only these are matched by branch name and make a repository worth
+    /// polling; repositories with `watch_standard_branches` enabled also watch
+    /// active task runs on standard named branches.
     pub attempt: bool,
     /// The repository's main checkout, which outlives the attempt's worktree.
     pub checkout: String,
+}
+
+impl Candidate {
+    /// Whether this candidate makes its repository eligible for polling and
+    /// branch-name matching under `watch_standard_branches`.
+    pub(crate) fn watchable(&self, watch_standard_branches: bool) -> bool {
+        self.attempt
+            || (watch_standard_branches && self.branch.as_deref().is_some_and(|b| !b.is_empty()))
+    }
 }
 
 /// Whether a run still deserves watching, and what it is, from a `runs.list` item.
@@ -159,20 +321,34 @@ fn watch_set(store: &Store, now: i64) -> Result<(Vec<Candidate>, bool), Workbenc
     Ok((found, more))
 }
 
-/// The attempt a finished CI run belongs to: the one whose attempt branch is
-/// the branch GitHub says the run ran on.
+/// The attempt a finished CI run belongs to: the one whose branch is the
+/// branch the forge says the run ran on.
 ///
 /// Never by commit. A run's `head_oid` is the commit the attempt *started*
 /// from, not a tip it pushed, so CI on that commit is the base branch's own
 /// (main's push run, say) and is nobody's result here. The store holds no
 /// attempt tip, so branch is the only honest key.
+#[cfg(test)]
 pub(crate) fn matching<'a>(
     candidates: &'a [Candidate],
     run: &crate::github::WorkflowRunInfo,
 ) -> Option<&'a Candidate> {
+    matching_with_options(candidates, run, false)
+}
+
+/// Variant of [`matching`] that honors a repository's opt-in
+/// `watch_standard_branches` setting while keeping commit-based attribution
+/// strictly forbidden.
+pub(crate) fn matching_with_options<'a>(
+    candidates: &'a [Candidate],
+    run: &crate::github::WorkflowRunInfo,
+    watch_standard_branches: bool,
+) -> Option<&'a Candidate> {
+    if run.head_branch.is_empty() {
+        return None;
+    }
     candidates.iter().find(|candidate| {
-        candidate.attempt
-            && !run.head_branch.is_empty()
+        candidate.watchable(watch_standard_branches)
             && candidate.branch.as_deref() == Some(run.head_branch.as_str())
     })
 }
@@ -187,15 +363,45 @@ pub(crate) fn backoff(failures: u32) -> Duration {
 pub(crate) trait Backend {
     /// `Ok(false)` is "not trusted"; `Err` is "could not tell".
     fn trusted(&self, checkout: &str) -> Result<bool, String>;
-    /// The `owner/repo` the checkout's remote names, read from git and never
-    /// from GitHub, so a finish can be attributed before this watcher has
-    /// asked the repository itself. `Ok(None)` is "the repository has no
-    /// GitHub remote"; `Err` is "could not tell". Each costs a `git`
-    /// process, so the caller asks rarely.
-    fn remote(&self, checkout: &str) -> Result<Option<String>, String>;
-    /// One `gh` listing for the repository at `checkout`. It folds a checked
-    /// report into the shared baseline (`github::outcome`) before it returns.
-    fn runs(&self, checkout: &str) -> GitHubRunsReport;
+    /// The forge remote the checkout names, read from git and never from the
+    /// forge API, so a finish can be attributed before this watcher has asked
+    /// the repository itself. `Ok(None)` is "the repository has no supported
+    /// forge remote"; `Err` is "could not tell". Each costs a `git` process,
+    /// so the caller asks rarely.
+    fn remote(&self, checkout: &str) -> Result<Option<ForgeRepoRef>, String>;
+    /// One CI listing for the repository at `checkout`, routed by `remote`'s
+    /// [`ForgeKind`]. It folds a checked report into the shared baseline
+    /// (`github::outcome`) before it returns.
+    fn runs(&self, checkout: &str, remote: Option<&ForgeRepoRef>) -> GitHubRunsReport;
+    /// Per-repository opt-in CI watch configuration (standard-branch matching
+    /// and opt-in playbooks). Implementations must enforce repository trust
+    /// before reading repository-local config.
+    fn repo_config(&self, checkout: &str) -> RepoWatchConfig {
+        let _ = checkout;
+        RepoWatchConfig::default()
+    }
+    /// Drains repository checkout paths that received a local `git push` since
+    /// the last sweep.
+    fn take_pushed_repos(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Fetches bounded raw failure logs for a settled CI failure when an
+    /// opt-in playbook is enabled on a trusted repository. Returns empty string
+    /// when unavailable.
+    fn failure_log(
+        &self,
+        checkout: &str,
+        remote: Option<&ForgeRepoRef>,
+        run: &crate::github::WorkflowRunInfo,
+    ) -> String {
+        let _ = (checkout, remote, run);
+        String::new()
+    }
+    /// Records a reviewable [`CiFixLaneLaunchSpec`] proposal for explicit user
+    /// approval. Must never launch an agent lane automatically.
+    fn emit_playbook_proposal(&self, candidate: &Candidate, spec: &CiFixLaneLaunchSpec) {
+        let _ = (candidate, spec);
+    }
     /// The finishes the baseline has seen since the last call, oldest first.
     fn take_finished(&self, max: usize) -> Vec<Finished>;
     /// Finishes that were lost because nobody drained them in time.
@@ -243,8 +449,12 @@ pub(crate) struct RepoStatus {
 }
 
 struct Repo {
-    /// `owner/repo` once git or a listing has said so.
+    /// Host-qualified `{host}/{full_path}` once git or a listing has said so.
     remote: Option<String>,
+    /// Classified forge remote (`GitHub`, `GitLab`, `Bitbucket`) once git has said so.
+    remote_ref: Option<ForgeRepoRef>,
+    /// Whether this repository opts into watching standard (non-`gitpulse/`) task branches.
+    watch_standard_branches: bool,
     /// Not before this is the remote read from git again. A repository whose
     /// remote could not be found would otherwise cost a process every sweep.
     remote_retry: Instant,
@@ -252,6 +462,15 @@ struct Repo {
     failures: u32,
     moving: bool,
     status: RepoStatus,
+}
+
+impl Repo {
+    fn forge_kind(&self) -> ForgeKind {
+        self.remote_ref
+            .as_ref()
+            .map(|r| r.kind)
+            .unwrap_or(ForgeKind::GitHub)
+    }
 }
 
 /// What a sweep did, for the log line and for tests.
@@ -265,6 +484,8 @@ pub(crate) struct Report {
     /// Repositories whose listing turned capped this sweep (it was complete, or
     /// unread, the time before).
     pub newly_capped: usize,
+    /// Reviewable playbook auto-fix proposals emitted this sweep (never auto-launched).
+    pub proposals: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -289,6 +510,11 @@ pub(crate) struct Watcher {
     repos: HashMap<String, Repo>,
     calls: VecDeque<Instant>,
     retry: VecDeque<Pending>,
+    /// Per-checkout stateful playbook engines (preserving retry budgets,
+    /// cooldowns, and head-SHA deduplication across sweeps).
+    playbooks: HashMap<String, CiPlaybookEngine>,
+    /// Bounded queue of reviewable playbook proposals emitted by this watcher.
+    pending_proposals: VecDeque<CiFixLaneLaunchSpec>,
     /// Finishes dropped upstream, as of the last sweep, so a change is reported once.
     dropped_seen: u64,
     /// Whether the watch set was cut off by the page bound, as of the last sweep.
@@ -402,8 +628,14 @@ impl Watcher {
             return report;
         }
         let now = backend.now();
+        let pushed: HashSet<String> = backend.take_pushed_repos().into_iter().collect();
         let set = match self.watch.take() {
-            Some(set) if now.saturating_duration_since(set.read_at) < ACTIVE_POLL => set,
+            Some(set)
+                if pushed.is_empty()
+                    && now.saturating_duration_since(set.read_at) < ACTIVE_POLL =>
+            {
+                set
+            }
             _ => match watch_set(store, backend.unix_now()) {
                 Ok((candidates, capped)) => WatchSet {
                     read_at: now,
@@ -424,10 +656,19 @@ impl Watcher {
             }
         }
         let by_checkout = group_by_checkout(candidates);
+        let mut standard_branch_opts: HashMap<String, bool> = HashMap::new();
         for (checkout, runs) in &by_checkout {
-            if runs.iter().any(|run| run.attempt) {
-                self.repos.entry(checkout.clone()).or_insert_with(|| Repo {
+            let watch_standard = if matches!(backend.trusted(checkout), Ok(true)) {
+                backend.repo_config(checkout).watch_standard_branches
+            } else {
+                false
+            };
+            standard_branch_opts.insert(checkout.clone(), watch_standard);
+            if runs.iter().any(|run| run.watchable(watch_standard)) {
+                let entry = self.repos.entry(checkout.clone()).or_insert_with(|| Repo {
                     remote: None,
+                    remote_ref: None,
+                    watch_standard_branches: watch_standard,
                     remote_retry: now,
                     next_due: now,
                     failures: 0,
@@ -439,6 +680,7 @@ impl Watcher {
                         capped: false,
                     },
                 });
+                entry.watch_standard_branches = watch_standard;
             }
         }
         // The panel's poll can fold a finish into the shared baseline before
@@ -451,12 +693,27 @@ impl Watcher {
                 Self::find_remote(checkout, repo, backend, now);
             }
         }
-        // A repository that lost its last attempt branch is no longer watched.
+        // A repository that lost its last watched branch is no longer watched.
         self.repos.retain(|checkout, _| {
+            let watch_standard = standard_branch_opts.get(checkout).copied().unwrap_or(false);
             by_checkout
                 .get(checkout)
-                .is_some_and(|runs| runs.iter().any(|run| run.attempt))
+                .is_some_and(|runs| runs.iter().any(|run| run.watchable(watch_standard)))
         });
+        // Push-triggered wakeup: reset `next_due` for pushed repositories while
+        // respecting failure backoff, throttling, and trust/remote states.
+        for checkout in &pushed {
+            if let Some(repo) = self.repos.get_mut(checkout) {
+                if repo.failures == 0
+                    && matches!(
+                        repo.status.state,
+                        WatchState::Waiting | WatchState::Watching
+                    )
+                {
+                    repo.next_due = now;
+                }
+            }
+        }
         let mut due: Vec<String> = self
             .repos
             .iter()
@@ -466,7 +723,11 @@ impl Watcher {
             })
             .map(|(checkout, _)| checkout.clone())
             .collect();
-        due.sort();
+        due.sort_by(|a, b| {
+            let a_pushed = pushed.contains(a);
+            let b_pushed = pushed.contains(b);
+            b_pushed.cmp(&a_pushed).then_with(|| a.cmp(b))
+        });
         for checkout in due.into_iter().take(POLLS_PER_SWEEP) {
             if backend.cancelled() {
                 self.watch = Some(set);
@@ -481,8 +742,9 @@ impl Watcher {
         report
     }
 
-    /// Reads the repository's GitHub remote from git, if the checkout is
-    /// trusted. Whatever the answer, the next read is an idle period away.
+    /// Reads the repository's supported forge remote (GitHub, GitLab, or
+    /// Bitbucket) from git, if the checkout is trusted. Whatever the answer,
+    /// the next read is an idle period away.
     fn find_remote(checkout: &str, repo: &mut Repo, backend: &dyn Backend, now: Instant) {
         repo.remote_retry = now + IDLE_POLL;
         if !Path::new(checkout).is_dir() || !matches!(backend.trusted(checkout), Ok(true)) {
@@ -490,7 +752,8 @@ impl Watcher {
         }
         match backend.remote(checkout) {
             Ok(Some(found)) => {
-                repo.remote = Some(found);
+                repo.remote = Some(found.repository_key());
+                repo.remote_ref = Some(found);
                 if repo.status.state == WatchState::NoRemote {
                     repo.status.state = WatchState::Waiting;
                     repo.status.reason = String::new();
@@ -499,11 +762,13 @@ impl Watcher {
             }
             Ok(None) => {
                 if repo.status.state != WatchState::NoRemote {
-                    log::info!(target: "workbench", "ci watch {checkout}: the repository has no GitHub remote");
+                    log::info!(target: "workbench", "ci watch {checkout}: the repository has no supported forge remote");
                 }
+                repo.remote_ref = None;
                 repo.status.state = WatchState::NoRemote;
                 repo.status.reason =
-                    "the repository has no GitHub remote, so there is no CI to read".into();
+                    "the repository has no supported GitHub, GitLab, or Bitbucket remote, so there is no CI to read"
+                        .into();
                 repo.status.capped = false;
                 repo.next_due = now + IDLE_POLL;
             }
@@ -514,7 +779,7 @@ impl Watcher {
         }
     }
 
-    /// Asks one repository, unless it must not be asked. True when `gh` ran.
+    /// Asks one repository, unless it must not be asked. True when a forge call ran.
     fn poll(
         &mut self,
         checkout: &str,
@@ -525,6 +790,7 @@ impl Watcher {
         let Some(repo) = self.repos.get_mut(checkout) else {
             return false;
         };
+        let forge_label = repo.forge_kind().label();
         let defer = |repo: &mut Repo, state: WatchState, reason: String, wait: Duration| {
             if repo.status.state != state {
                 log::warn!(target: "workbench", "ci watch {checkout}: {state:?}: {reason}");
@@ -548,7 +814,7 @@ impl Watcher {
                 defer(
                     repo,
                     WatchState::Untrusted,
-                    "the repository is not trusted, so GitHub was not asked".into(),
+                    format!("the repository is not trusted, so {forge_label} was not asked"),
                     IDLE_POLL,
                 );
                 return false;
@@ -575,7 +841,7 @@ impl Watcher {
                 repo,
                 WatchState::Throttled,
                 format!(
-                    "{MAX_CALLS} GitHub calls were made in the last {} minutes",
+                    "{MAX_CALLS} CI forge calls were made in the last {} minutes",
                     CALL_WINDOW.as_secs() / 60
                 ),
                 ACTIVE_POLL,
@@ -583,9 +849,19 @@ impl Watcher {
             return false;
         }
         self.calls.push_back(now);
-        let report = backend.runs(checkout);
+        let remote_ref = repo.remote_ref.clone();
+        let report = backend.runs(checkout, remote_ref.as_ref());
         if !report.owner.is_empty() {
-            repo.remote = Some(crate::github::outcome::repository_key(
+            let host = if report.host.is_empty() {
+                remote_ref
+                    .as_ref()
+                    .map(|r| r.host.as_str())
+                    .unwrap_or("github.com")
+            } else {
+                report.host.as_str()
+            };
+            repo.remote = Some(crate::github::outcome::repository_key_parts(
+                host,
                 &report.owner,
                 &report.repo,
             ));
@@ -612,7 +888,7 @@ impl Watcher {
             let reason = report
                 .error
                 .clone()
-                .unwrap_or_else(|| "GitHub could not be read".into());
+                .unwrap_or_else(|| format!("{forge_label} could not be read"));
             defer(
                 repo,
                 WatchState::Unavailable,
@@ -652,28 +928,53 @@ impl Watcher {
         // finish can exist for a repository this watcher would not have asked.
         let mut admitted: HashMap<String, bool> = HashMap::new();
         for mut item in work {
-            let in_repository: Vec<Candidate> = self
-                .repos
-                .iter()
-                .filter(|(checkout, repo)| {
-                    repo.remote.as_deref() == Some(item.finished.repository.as_str())
-                        && *admitted
-                            .entry((*checkout).clone())
-                            .or_insert_with(|| matches!(backend.trusted(checkout), Ok(true)))
-                })
-                .flat_map(|(checkout, _)| {
-                    candidates.iter().filter(move |c| &c.checkout == checkout)
-                })
-                .cloned()
-                .collect();
-            let Some(candidate) = matching(&in_repository, &item.finished.run) else {
+            let mut matched: Option<(Candidate, ForgeKind, Option<ForgeRepoRef>)> = None;
+            for (checkout, repo) in &self.repos {
+                if repo.remote.as_deref() != Some(item.finished.repository.as_str()) {
+                    continue;
+                }
+                let trusted = *admitted
+                    .entry(checkout.clone())
+                    .or_insert_with(|| matches!(backend.trusted(checkout), Ok(true)));
+                if !trusted {
+                    continue;
+                }
+                let checkout_candidates: Vec<Candidate> = candidates
+                    .iter()
+                    .filter(|c| &c.checkout == checkout)
+                    .cloned()
+                    .collect();
+                if let Some(candidate) = matching_with_options(
+                    &checkout_candidates,
+                    &item.finished.run,
+                    repo.watch_standard_branches,
+                ) {
+                    matched = Some((
+                        candidate.clone(),
+                        repo.forge_kind(),
+                        repo.remote_ref.clone(),
+                    ));
+                    break;
+                }
+            }
+            let Some((candidate, forge, remote_ref)) = matched else {
                 report.unmatched += 1;
                 continue;
             };
-            match record(store, candidate, &item.finished.run) {
+            match record(store, &candidate, &item.finished.run, forge) {
                 Ok(Recorded::New) => {
                     report.recorded += 1;
                     woke = true;
+                    if item.finished.run.outcome == RunOutcome::Failed {
+                        self.evaluate_playbooks(
+                            store,
+                            backend,
+                            &candidate,
+                            remote_ref.as_ref(),
+                            &item.finished.run,
+                            report,
+                        );
+                    }
                 }
                 Ok(Recorded::Repeat) => report.already_recorded += 1,
                 Ok(Recorded::Unrecordable(why)) => {
@@ -693,6 +994,70 @@ impl Watcher {
         }
         if woke {
             backend.wake();
+        }
+    }
+
+    /// Evaluates opt-in playbooks for a newly recorded CI failure on a trusted
+    /// repository, attaching the sanitized framed log snippet to the task and
+    /// emitting a reviewable [`CiFixLaneLaunchSpec`] proposal without ever
+    /// launching an agent lane automatically.
+    fn evaluate_playbooks(
+        &mut self,
+        store: &Store,
+        backend: &dyn Backend,
+        candidate: &Candidate,
+        remote_ref: Option<&ForgeRepoRef>,
+        run: &crate::github::WorkflowRunInfo,
+        report: &mut Report,
+    ) {
+        if !matches!(backend.trusted(&candidate.checkout), Ok(true)) {
+            return;
+        }
+        let config = backend.repo_config(&candidate.checkout);
+        if !config.playbooks.iter().any(|pb| pb.enabled) {
+            return;
+        }
+        let workflow = workflow_name_of(run);
+        // Workflow-level runs do not carry a stable per-job check name (`run.title`
+        // is the per-commit display title), so use the workflow name as the stable
+        // check identifier for playbook matching, cooldowns, and retry budgets.
+        let check = workflow.clone();
+        let raw_log = backend.failure_log(&candidate.checkout, remote_ref, run);
+        let event = CiFailureEvent {
+            repo_path: candidate.checkout.clone(),
+            run_id: run.id,
+            workflow_name: workflow,
+            check_name: check,
+            branch: run.head_branch.clone(),
+            head_sha: run.head_sha.clone(),
+            conclusion: run.conclusion.trim().to_ascii_lowercase(),
+            outcome: run.outcome,
+            run_url: run.url.clone(),
+            raw_log,
+            observed_at_secs: backend.unix_now().max(0) as u64,
+        };
+        let engine = self
+            .playbooks
+            .entry(candidate.checkout.clone())
+            .or_default();
+        engine.playbooks = config.playbooks;
+        if let PlaybookEvaluation::Trigger(spec) = engine.evaluate(&event) {
+            let block = playbook_proposal_block(&spec, intake::now_millis());
+            if let Err(error) = leave_block(store, &candidate.task_id, &block) {
+                log::warn!(
+                    target: "workbench",
+                    "ci watch generated playbook proposal {} for task {} but could not write its log block: {}",
+                    spec.playbook_id,
+                    candidate.task_id,
+                    error.message
+                );
+            }
+            if self.pending_proposals.len() >= MAX_PENDING_PROPOSALS {
+                self.pending_proposals.pop_front();
+            }
+            self.pending_proposals.push_back((*spec).clone());
+            backend.emit_playbook_proposal(candidate, &spec);
+            report.proposals += 1;
         }
     }
 }
@@ -747,13 +1112,25 @@ fn kind_of(outcome: RunOutcome) -> Option<&'static str> {
     }
 }
 
+fn workflow_name_of(run: &crate::github::WorkflowRunInfo) -> String {
+    if run.name.trim().is_empty() {
+        "workflow".to_owned()
+    } else {
+        run.name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect()
+    }
+}
+
 /// The log block a failure leaves on the task. Names the workflow, the run, the
-/// commit and the conclusion; it never carries the run's output, which can hold
-/// secrets a workflow printed.
+/// commit and the conclusion; it never carries raw un-sanitized output.
 pub(crate) fn failure_block(
     branch: &str,
     workflow: &str,
     run: &crate::github::WorkflowRunInfo,
+    forge: ForgeKind,
     at_ms: i64,
 ) -> String {
     let line = |value: &str| {
@@ -763,13 +1140,29 @@ pub(crate) fn failure_block(
             .collect::<String>()
     };
     format!(
-        "--- CI failed on {} ({}) ---\nworkflow: {}\nconclusion: {}\nrun: {}\nhead: {}\nThis is GitHub's result for the attempt's branch; open the run for its output.",
+        "--- CI failed on {} ({}) ---\nworkflow: {}\nconclusion: {}\nrun: {}\nhead: {}\nThis is {}'s result for the attempt's branch; open the run for its output.",
         line(branch),
         intake::timestamp(at_ms),
         line(workflow),
         line(&run.conclusion),
         line(&run.url),
         line(&run.head_sha),
+        forge.label(),
+    )
+}
+
+/// The sanitized, framed log block an opt-in playbook proposal attaches to a
+/// task for review before explicit user approval.
+pub(crate) fn playbook_proposal_block(spec: &CiFixLaneLaunchSpec, at_ms: i64) -> String {
+    format!(
+        "--- CI auto-fix proposal ({}) ---\nplaybook: {}\ntitle: {}\nlauncher: {}\nattempt: {} (remaining retries: {})\nstatus: awaiting_approval (no agent lane launched automatically)\n{}",
+        intake::timestamp(at_ms),
+        spec.playbook_id,
+        spec.task_title,
+        spec.launcher,
+        spec.attempt_number,
+        spec.remaining_retries,
+        spec.snippet.framed_text,
     )
 }
 
@@ -892,6 +1285,7 @@ fn record(
     store: &Store,
     candidate: &Candidate,
     run: &crate::github::WorkflowRunInfo,
+    forge: ForgeKind,
 ) -> Result<Recorded, WorkbenchError> {
     let Some(kind) = kind_of(run.outcome) else {
         return Ok(Recorded::Unrecordable(format!(
@@ -908,11 +1302,12 @@ fn record(
     }
     let head_sha = run.head_sha.trim().to_ascii_lowercase();
     if ![40, 64].contains(&head_sha.len()) || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Ok(Recorded::Unrecordable(
-            "GitHub reported no usable head commit for the run".into(),
-        ));
+        return Ok(Recorded::Unrecordable(format!(
+            "{} reported no usable head commit for the run",
+            forge.label()
+        )));
     }
-    // The branch is what GitHub reported for the run, and it has to be the
+    // The branch is what the forge reported for the run, and it has to be the
     // attempt's: a signal must never name a branch the run was not on.
     let branch = run.head_branch.clone();
     if branch.is_empty() || candidate.branch.as_deref() != Some(branch.as_str()) {
@@ -921,20 +1316,12 @@ fn record(
             run.head_branch, candidate.branch
         )));
     }
-    let workflow = if run.name.trim().is_empty() {
-        "workflow".to_owned()
-    } else {
-        run.name
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(200)
-            .collect()
-    };
+    let workflow = workflow_name_of(run);
     let mut input = json!({
         "request_id": fresh_request_id(),
         "run_id": candidate.run_id,
         "task_id": candidate.task_id,
-        "source": "github",
+        "source": forge.source_id(),
         "external_id": run.id.to_string(),
         "kind": kind,
         "conclusion": conclusion,
@@ -952,7 +1339,7 @@ fn record(
         return Ok(Recorded::Repeat);
     }
     if run.outcome == RunOutcome::Failed {
-        let block = failure_block(&branch, &workflow, run, intake::now_millis());
+        let block = failure_block(&branch, &workflow, run, forge, intake::now_millis());
         if let Err(error) = leave_block(store, &candidate.task_id, &block) {
             // The notice exists; only the card's log is missing. Retrying the
             // signal would find it recorded and skip the block, so say so here.
@@ -981,28 +1368,119 @@ fn leave_block(store: &Store, task_id: &str, block: &str) -> Result<(), Workbenc
     ))
 }
 
-/// The live backend: GitHub through the existing loader, trust through the
-/// repository trust gate, the clock, and the host's notification coordinator.
+/// The live backend: multi-forge discovery and polling through the existing
+/// forge layer, trust through the repository trust gate, push wakeups, the
+/// clock, and the host's notification coordinator.
 pub(crate) struct HostBackend(pub WorkbenchState);
 
 impl Backend for HostBackend {
     fn trusted(&self, checkout: &str) -> Result<bool, String> {
         crate::repository_trust::inspect(checkout)
-            // The CI watch runs `gh` in the checkout, which an inert repository
-            // does not cover: it needs a person's approval.
+            // The CI watch runs `gh` or forge API calls in the checkout, which
+            // an inert repository does not cover: it needs a person's approval.
             .map(|preview| preview.scope.runs_code())
             .map_err(|error| error.into_message())
     }
-    fn remote(&self, checkout: &str) -> Result<Option<String>, String> {
-        crate::github::discover_github_remote(checkout)
+    fn remote(&self, checkout: &str) -> Result<Option<ForgeRepoRef>, String> {
+        crate::github::forge::discover_forge_remote(checkout)
             .map(|found| {
-                found.map(|found| crate::github::outcome::repository_key(&found.owner, &found.name))
+                // Only GitHub, GitLab and Bitbucket CI is watched (the vendored
+                // `dc-store` signal sources); Gitea/Forgejo stay `NoRemote`.
+                found.filter(|r| {
+                    matches!(
+                        r.kind,
+                        ForgeKind::GitHub | ForgeKind::GitLab | ForgeKind::Bitbucket
+                    )
+                })
             })
             .map_err(|error| error.into_message())
     }
-    fn runs(&self, checkout: &str) -> GitHubRunsReport {
-        // Not the panel's loader: that one moves the panel's own baseline.
-        crate::github::watch_workflow_runs_report(checkout)
+    fn runs(&self, checkout: &str, remote: Option<&ForgeRepoRef>) -> GitHubRunsReport {
+        let discovered;
+        let target = match remote {
+            Some(found) => Some(found),
+            None => match crate::github::forge::discover_forge_remote(checkout) {
+                Ok(found) => {
+                    discovered = found;
+                    discovered.as_ref()
+                }
+                Err(_) => None,
+            },
+        };
+        match target.map(|r| r.kind) {
+            Some(ForgeKind::GitLab)
+            | Some(ForgeKind::Bitbucket)
+            | Some(ForgeKind::Gitea)
+            | Some(ForgeKind::Forgejo) => {
+                crate::github::forge::watch_forge_pipelines_report(target.expect("target present"))
+            }
+            Some(ForgeKind::GitHub) | None => {
+                // Not the panel's loader: that one moves the panel's own baseline.
+                crate::github::watch_workflow_runs_report(checkout)
+            }
+        }
+    }
+    fn repo_config(&self, checkout: &str) -> RepoWatchConfig {
+        if !matches!(self.trusted(checkout), Ok(true)) {
+            return RepoWatchConfig::default();
+        }
+        load_repo_watch_config(checkout)
+    }
+    fn take_pushed_repos(&self) -> Vec<String> {
+        push_wake_signal().take_all()
+    }
+    fn failure_log(
+        &self,
+        checkout: &str,
+        remote: Option<&ForgeRepoRef>,
+        run: &crate::github::WorkflowRunInfo,
+    ) -> String {
+        if !matches!(self.trusted(checkout), Ok(true)) {
+            return String::new();
+        }
+        let discovered;
+        let target = match remote {
+            Some(found) => Some(found),
+            None => match crate::github::forge::discover_forge_remote(checkout) {
+                Ok(found) => {
+                    discovered = found;
+                    discovered.as_ref()
+                }
+                Err(_) => None,
+            },
+        };
+        let Some(repo) = target else {
+            return String::new();
+        };
+        match crate::github::forge::fetch_forge_failed_pipeline_log(repo, run.id) {
+            Ok(log_text) => log_text,
+            Err(error) => {
+                log::warn!(
+                    target: "workbench",
+                    "ci watch {checkout}: could not fetch failed log for run {}: {}",
+                    run.id,
+                    error.into_message()
+                );
+                String::new()
+            }
+        }
+    }
+    fn emit_playbook_proposal(&self, candidate: &Candidate, spec: &CiFixLaneLaunchSpec) {
+        let mut guard = host_proposals()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_PENDING_PROPOSALS {
+            guard.pop_front();
+        }
+        guard.push_back(spec.clone());
+        log::info!(
+            target: "workbench",
+            "ci watch emitted reviewable playbook proposal '{}' for task {} (attempt {}, launcher '{}'); awaiting explicit user approval",
+            spec.playbook_id,
+            candidate.task_id,
+            spec.attempt_number,
+            spec.launcher
+        );
     }
     fn take_finished(&self, max: usize) -> Vec<Finished> {
         crate::github::outcome::with_observer(|observer| observer.take_pending(max))
@@ -1115,7 +1593,8 @@ pub(crate) fn install(host: WorkbenchState) {
                 super::external_changes::is_main_window_on_screen(),
                 watcher.watch_set_is_empty(),
             );
-            std::thread::sleep(sleep_for);
+            // A push wakes the sweep early; otherwise it sleeps the adaptive period.
+            push_wake_signal().wait_timeout(sleep_for);
         }
     }) {
         log::warn!(target: "workbench", "ci watch did not start: {error}");
