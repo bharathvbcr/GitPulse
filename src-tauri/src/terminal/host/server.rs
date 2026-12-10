@@ -295,14 +295,18 @@ impl Link {
 /// reader answers the program's queries. The app answers them otherwise: its
 /// views, as they did before the host existed, or the app itself for a
 /// request no view there was shown (`HostClient`'s `output`).
-fn link_sink(link: Arc<Link>) -> OutputSink {
+fn link_sink(link: Arc<Link>, engine: Engine) -> OutputSink {
     OutputSink::from_fn(move |session, data| match data {
-        Some(bytes) => link.send(
-            &HostFrame::Output {
-                session: session.to_owned(),
-            },
-            bytes,
-        ),
+        Some(bytes) => {
+            let written = crate::terminal::engine_session_written(&engine, session);
+            link.send(
+                &HostFrame::Output {
+                    session: session.to_owned(),
+                    written,
+                },
+                bytes,
+            )
+        }
         None => link.send(
             &HostFrame::End {
                 session: session.to_owned(),
@@ -400,7 +404,7 @@ impl Host {
     }
 
     fn sink(&self) -> OutputSink {
-        link_sink(self.link.clone())
+        link_sink(self.link.clone(), self.engine.clone())
     }
 
     fn control(&self, request: Request) -> Result<serde_json::Value, String> {
@@ -476,11 +480,13 @@ impl Host {
                 session,
                 rows,
                 cols,
+                since_offset,
             } => json(engine::attach_session(
                 &self.engine,
                 &session,
                 rows,
                 cols,
+                since_offset,
                 self.sink(),
             )?),
             Request::AttachTracked { run_id, rows, cols } => json(engine::attach_tracked_session(
