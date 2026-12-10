@@ -175,6 +175,18 @@ export interface ThinkingItem {
   text: string;
 }
 
+export type MaviApprovalDecision = "allow" | "deny" | "allow_session";
+
+/** One host-sanitized `addRules` session suggestion for a permission request. */
+export interface SessionRuleSuggestion {
+  /** Zero-based index into the host's sanitized `session_rules` list for this request. */
+  readonly index: number;
+  /** Human-readable scope label shown on the approval card. */
+  readonly label: string;
+  /** Tool names covered by this rule entry. */
+  readonly tools: readonly string[];
+}
+
 export interface ToolItem {
   readonly kind: "tool";
   /** The agent's `tool_use` id. */
@@ -196,6 +208,8 @@ export interface ToolItem {
     reason: string | null;
     /** Set when the host withheld the request's input (its size in bytes). */
     hiddenBytes?: number;
+    /** Host-sanitized `addRules` session rules offered for this request. */
+    sessionRules?: readonly SessionRuleSuggestion[];
   } | null;
   /** Running in the background after its call returned. */
   background: boolean;

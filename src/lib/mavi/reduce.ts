@@ -22,6 +22,7 @@ import type {
   MaviAttachmentInfo,
   MaviAttachmentKind,
   MaviHunk,
+  SessionRuleSuggestion,
   ThinkingItem,
   ThreadState,
   TimelineItem,
@@ -384,6 +385,45 @@ function onUser(state: ThreadState, line: Json): void {
   }
 }
 
+function parseSessionRules(raw: unknown): SessionRuleSuggestion[] {
+  const out: SessionRuleSuggestion[] = [];
+  for (const entry of arr(raw)) {
+    const item = obj(entry);
+    if (!item) continue;
+    if (item.type !== "addRules" || item.behavior !== "allow" || item.destination !== "session") {
+      continue;
+    }
+    const rawRules = arr(item.rules);
+    if (rawRules.length === 0) continue;
+    const parts: string[] = [];
+    const tools: string[] = [];
+    let valid = true;
+    for (const rawRule of rawRules) {
+      const rule = obj(rawRule);
+      const toolName = rule ? str(rule.toolName)?.trim() : null;
+      if (!toolName) {
+        valid = false;
+        break;
+      }
+      const rawContent = rule?.ruleContent;
+      if (rawContent !== undefined && rawContent !== null && typeof rawContent !== "string") {
+        valid = false;
+        break;
+      }
+      const content = typeof rawContent === "string" ? rawContent.trim() : "";
+      tools.push(toolName);
+      parts.push(content ? `${toolName} (${content})` : toolName);
+    }
+    if (!valid || parts.length === 0) continue;
+    out.push({
+      index: out.length,
+      label: parts.join(", "),
+      tools,
+    });
+  }
+  return out;
+}
+
 function onControlRequest(state: ThreadState, line: Json): void {
   const request = obj(line.request);
   const requestId = str(line.request_id);
@@ -394,13 +434,17 @@ function onControlRequest(state: ThreadState, line: Json): void {
   // answers with the agent's real input.
   const hidden = typeof sent.mavi_input_hidden === "string";
   const input = hidden ? {} : sent;
-  const tool = toolById(state, toolId) ?? newTool(state, toolId, str(request.tool_name) ?? "tool", input, null);
+  const toolName = str(request.tool_name) ?? "tool";
+  const tool = toolById(state, toolId) ?? newTool(state, toolId, toolName, input, null);
   if (Object.keys(tool.input).length === 0) tool.input = input;
+  const sessionRules =
+    hidden || tool.name === "AskUserQuestion" ? [] : parseSessionRules(request.permission_suggestions);
   tool.approval = {
     requestId,
     state: "open",
     reason: str(request.description) ?? str(request.decision_reason),
     ...(hidden ? { hiddenBytes: num(sent.bytes) ?? 0 } : {}),
+    ...(sessionRules.length > 0 ? { sessionRules } : {}),
   };
 }
 
@@ -556,7 +600,8 @@ function onMavi(state: ThreadState, line: Json): void {
       const requestId = str(line.request_id);
       for (const item of state.items) {
         if (item.kind === "tool" && item.approval?.requestId === requestId) {
-          item.approval.state = line.decision === "allow" ? "allowed" : "denied";
+          item.approval.state =
+            line.decision === "allow" || line.decision === "allow_session" ? "allowed" : "denied";
         }
       }
       break;

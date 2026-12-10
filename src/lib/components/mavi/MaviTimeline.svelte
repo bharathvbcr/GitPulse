@@ -50,7 +50,7 @@
     type ScrollMetrics,
   } from "../../mavi/scrollPin";
   import { LAYERS } from "../../ui/layers";
-  import type { ThreadState, ThreadWorkSummary, TurnEndItem } from "../../mavi/types";
+  import type { MaviApprovalDecision, ThreadState, ThreadWorkSummary, TurnEndItem } from "../../mavi/types";
 
   let {
     thread,
@@ -84,7 +84,12 @@
     workSummary?: ThreadWorkSummary | null;
     summarizing?: boolean;
     summaryError?: string | null;
-    onAnswer: (requestId: string, decision: "allow" | "deny", message?: string) => Promise<void>;
+    onAnswer: (
+      requestId: string,
+      decision: MaviApprovalDecision,
+      message?: string,
+      ruleIndices?: readonly number[],
+    ) => Promise<void>;
     onShowTurn: (turn: number) => void;
     onOpenFile: (path: string) => void;
     onOpenAttachment?: (relPath: string) => void;
@@ -340,7 +345,8 @@
                 tool={row.tool}
                 {root}
                 bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}
-                onAnswer={(decision, message) => onAnswer(row.tool.approval!.requestId, decision, message)}
+                onAnswer={(decision, message, ruleIndices) =>
+                  onAnswer(row.tool.approval!.requestId, decision, message, ruleIndices)}
               />
             {/if}
           </div>

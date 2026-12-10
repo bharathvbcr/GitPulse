@@ -5,6 +5,7 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import type {
+  MaviApprovalDecision,
   MaviAttachmentInfo,
   MaviAttachmentInput,
   MaviConversationCheck,
@@ -71,8 +72,19 @@ export const maviClient = {
     invoke<MaviAttachmentInfo[]>("cmd_mavi_pick_files", { defaultDir: defaultDir ?? null }),
   inspectAttachments: (paths: readonly string[]) =>
     invoke<MaviAttachmentInfo[]>("cmd_mavi_inspect_attachments", { paths }),
-  answer: (id: string, requestId: string, decision: "allow" | "deny", message?: string) =>
-    invoke<void>("cmd_mavi_answer", { id, requestId, decision, message: message ?? null }),
+  answer: (
+    id: string,
+    requestId: string,
+    decision: MaviApprovalDecision,
+    message?: string,
+    ruleIndices?: readonly number[],
+  ) =>
+    invoke<void>(
+      "cmd_mavi_answer",
+      ruleIndices !== undefined
+        ? { id, requestId, decision, message: message ?? null, ruleIndices }
+        : { id, requestId, decision, message: message ?? null },
+    ),
   setMode: (id: string, mode: MaviModeId, acknowledged = false) =>
     invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged }),
   interrupt: (id: string) => invoke<void>("cmd_mavi_interrupt", { id }),

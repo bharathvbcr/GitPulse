@@ -923,14 +923,16 @@ pub(crate) fn set_permission_mode(request_id: &str, mode: &str) -> String {
 
 /// How the person answered a permission request.
 ///
-/// There is no "allow for the rest of the session": the rules Claude Code
-/// suggests with a request can be a `setMode` (for an Edit, `acceptEdits`),
-/// which would raise the session's permission mode behind the mode chip and
-/// around the policy table (`apply_permission_mode`). A wider mode is chosen
-/// when the thread starts, where the person can see it.
+/// `AllowSession` echoes ONLY host-sanitized `addRules` (`behavior: "allow"`,
+/// `destination: "session"`) entries held in [`Pending`]; `setMode`,
+/// `setPermissionMode`, `addDirectories`, `replaceRules`, non-session
+/// destinations, `inspect`-mode write/exec rules, `AskUserQuestion` requests,
+/// and hidden-input requests are rejected so the session's permission mode
+/// behind the mode chip can never be altered silently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Decision {
     Allow,
+    AllowSession,
     Deny,
 }
 
@@ -938,18 +940,192 @@ impl Decision {
     pub(crate) fn parse(text: &str) -> Option<Self> {
         match text {
             "allow" => Some(Self::Allow),
+            "allow_session" => Some(Self::AllowSession),
             "deny" => Some(Self::Deny),
             _ => None,
         }
     }
 }
 
+/// Returns true when `tool_name` grants file-write or command-execution
+/// authority that must be rejected for session rules in `inspect` mode.
+fn is_write_or_exec_tool(tool_name: &str) -> bool {
+    let base = tool_name
+        .split('(')
+        .next()
+        .unwrap_or(tool_name)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "edit"
+            | "write"
+            | "multiedit"
+            | "notebookedit"
+            | "todowrite"
+            | "bash"
+            | "bashoutput"
+            | "killshell"
+            | "killbash"
+            | "shell"
+            | "terminal"
+            | "runcommand"
+            | "execute"
+            | "fileedit"
+            | "filewrite"
+            | "applypatch"
+            | "deletefile"
+    )
+}
+
+/// Returns true when a `control_request` line already carries the host's
+/// `mavi_input_hidden` marker.
+fn has_hidden_input(line: &Value) -> bool {
+    line.pointer("/request/input/mavi_input_hidden")
+        .and_then(Value::as_str)
+        .is_some()
+}
+
+/// Sanitizes `request.permission_suggestions` from a `can_use_tool` request.
+///
+/// Keeps ONLY canonical `{"type":"addRules","rules":[...],"behavior":"allow","destination":"session"}`
+/// entries. Strips `setMode`, `setPermissionMode`, `addDirectories`,
+/// `replaceRules`, non-session destinations, non-allow behaviors, and any
+/// malformed rules. Also returns empty for `AskUserQuestion`, hidden-input
+/// requests, and (when `mode == Some("inspect")`) rules granting write or
+/// command-execution tools.
+pub(crate) fn sanitize_permission_suggestions(
+    line: &Value,
+    mode: Option<&str>,
+    input_hidden: bool,
+) -> Vec<Value> {
+    if input_hidden || has_hidden_input(line) {
+        return Vec::new();
+    }
+    let tool_name = line
+        .pointer("/request/tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if tool_name == ASK_TOOL {
+        return Vec::new();
+    }
+    let Some(raw_suggestions) = line
+        .pointer("/request/permission_suggestions")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let inspect_mode = mode == Some("inspect");
+    let mut sanitized = Vec::new();
+
+    for entry in raw_suggestions {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        if obj.get("type").and_then(Value::as_str) != Some("addRules") {
+            continue;
+        }
+        if obj.get("behavior").and_then(Value::as_str) != Some("allow") {
+            continue;
+        }
+        if obj.get("destination").and_then(Value::as_str) != Some("session") {
+            continue;
+        }
+        let Some(raw_rules) = obj.get("rules").and_then(Value::as_array) else {
+            continue;
+        };
+        if raw_rules.is_empty() {
+            continue;
+        }
+
+        let mut clean_rules = Vec::with_capacity(raw_rules.len());
+        let mut entry_valid = true;
+        for rule in raw_rules {
+            let Some(rule_obj) = rule.as_object() else {
+                entry_valid = false;
+                break;
+            };
+            let Some(rule_tool) = rule_obj
+                .get("toolName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 200 && !s.chars().any(char::is_control))
+            else {
+                entry_valid = false;
+                break;
+            };
+            if inspect_mode && is_write_or_exec_tool(rule_tool) {
+                entry_valid = false;
+                break;
+            }
+            let mut canonical_rule = serde_json::Map::new();
+            canonical_rule.insert("toolName".into(), Value::String(rule_tool.to_owned()));
+            match rule_obj.get("ruleContent") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(content)) => {
+                    let trimmed = content.trim();
+                    if !trimmed.is_empty() {
+                        if trimmed.len() > 1000 || trimmed.chars().any(char::is_control) {
+                            entry_valid = false;
+                            break;
+                        }
+                        canonical_rule
+                            .insert("ruleContent".into(), Value::String(trimmed.to_owned()));
+                    }
+                }
+                Some(_) => {
+                    entry_valid = false;
+                    break;
+                }
+            }
+            clean_rules.push(Value::Object(canonical_rule));
+        }
+
+        if entry_valid && !clean_rules.is_empty() {
+            sanitized.push(json!({
+                "type": "addRules",
+                "rules": clean_rules,
+                "behavior": "allow",
+                "destination": "session",
+            }));
+        }
+    }
+
+    sanitized
+}
+
+/// Replaces `request.permission_suggestions` on a page-bound `control_request`
+/// JSON object with ONLY the host-sanitized session rules (or removes the
+/// field when empty).
+pub(crate) fn apply_sanitized_suggestions_to_page(value: &mut Value, rules: &[Value]) {
+    if let Some(request) = value.get_mut("request").and_then(Value::as_object_mut) {
+        if rules.is_empty() {
+            request.remove("permission_suggestions");
+        } else {
+            request.insert(
+                "permission_suggestions".into(),
+                Value::Array(rules.to_vec()),
+            );
+        }
+    }
+}
+
+/// One open permission request held by the host.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingEntry {
+    pub tool: String,
+    pub input: Value,
+    pub session_rules: Vec<Value>,
+    pub input_hidden: bool,
+}
+
 /// The permission requests a session has open, keyed by request id. The input
-/// is what the agent sent, held so the answer echoes it.
+/// and sanitized session rules are what the agent sent, held so the answer
+/// echoes only host-verified payloads.
 #[derive(Default)]
 pub(crate) struct Pending {
-    /// Request id to the tool the agent asked about and the input it sent.
-    open: HashMap<String, (String, Value)>,
+    /// Request id to the host-held request metadata.
+    open: HashMap<String, PendingEntry>,
 }
 
 impl Pending {
@@ -957,8 +1133,22 @@ impl Pending {
     /// requests refuses new ones. The agent then waits, and the page still
     /// shows the request with no way to answer it, which is honest.
     pub(crate) fn record(&mut self, request_id: &str, line: &Value) -> bool {
+        self.record_with_mode(request_id, line, None, has_hidden_input(line))
+            .is_some()
+    }
+
+    /// Records a `can_use_tool` request with the session's active permission
+    /// mode and hidden-input flag, returning the host-sanitized session rules
+    /// on success or `None` if [`MAX_PENDING`] was reached.
+    pub(crate) fn record_with_mode(
+        &mut self,
+        request_id: &str,
+        line: &Value,
+        mode: Option<&str>,
+        input_hidden: bool,
+    ) -> Option<Vec<Value>> {
         if self.open.len() >= MAX_PENDING && !self.open.contains_key(request_id) {
-            return false;
+            return None;
         }
         let input = line
             .pointer("/request/input")
@@ -969,8 +1159,18 @@ impl Pending {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        self.open.insert(request_id.to_owned(), (tool, input));
-        true
+        let hidden = input_hidden || has_hidden_input(line);
+        let session_rules = sanitize_permission_suggestions(line, mode, hidden);
+        self.open.insert(
+            request_id.to_owned(),
+            PendingEntry {
+                tool,
+                input,
+                session_rules: session_rules.clone(),
+                input_hidden: hidden,
+            },
+        );
+        Some(session_rules)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -980,11 +1180,7 @@ impl Pending {
     /// Every open request is a question (`AskUserQuestion`), none a
     /// permission. False when nothing is open.
     pub(crate) fn questions_only(&self) -> bool {
-        !self.open.is_empty()
-            && self
-                .open
-                .values()
-                .all(|(tool, _)| tool == "AskUserQuestion")
+        !self.open.is_empty() && self.open.values().all(|entry| entry.tool == ASK_TOOL)
     }
 
     /// Every open request is void once the process is gone or the turn ended.
@@ -1001,49 +1197,117 @@ impl Pending {
         decision: Decision,
         message: Option<&str>,
     ) -> Result<String, String> {
-        let Some((tool, input)) = self.peek(request_id) else {
+        self.answer_with_rules(request_id, decision, message, None)
+    }
+
+    /// Test helper answering an open request with optional host-validated rule
+    /// indices for [`Decision::AllowSession`].
+    #[cfg(test)]
+    pub(crate) fn answer_with_rules(
+        &mut self,
+        request_id: &str,
+        decision: Decision,
+        message: Option<&str>,
+        rule_indices: Option<&[usize]>,
+    ) -> Result<String, String> {
+        let Some(entry) = self.peek_entry(request_id) else {
             return Err("That request is no longer waiting for an answer.".into());
         };
         // An answer the host refuses leaves the request open.
-        let line = Self::respond(request_id, &tool, &input, decision, message)?;
-        self.take(request_id);
+        let line = Self::respond_entry(request_id, &entry, decision, message, rule_indices)?;
+        self.take_entry(request_id);
         Ok(line)
     }
 
     /// The tool and input of an open request, without closing it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn peek(&self, request_id: &str) -> Option<(String, Value)> {
+        self.open
+            .get(request_id)
+            .map(|entry| (entry.tool.clone(), entry.input.clone()))
+    }
+
+    /// Full host-held entry of an open request, without closing it.
+    pub(crate) fn peek_entry(&self, request_id: &str) -> Option<PendingEntry> {
         self.open.get(request_id).cloned()
     }
 
-    /// Closes a request, returning the tool and input the agent sent with it.
-    pub(crate) fn take(&mut self, request_id: &str) -> Option<(String, Value)> {
+    /// Closes a request, returning its full host-held entry.
+    pub(crate) fn take_entry(&mut self, request_id: &str) -> Option<PendingEntry> {
         self.open.remove(request_id)
     }
 
     /// Reopens a request whose answer could not be delivered.
-    pub(crate) fn restore(&mut self, request_id: &str, tool: String, input: Value) {
-        self.open.insert(request_id.to_owned(), (tool, input));
+    pub(crate) fn restore_entry(&mut self, request_id: &str, entry: PendingEntry) {
+        self.open.insert(request_id.to_owned(), entry);
     }
 
-    /// The line answering `request_id` for `tool`. A question is answered by
-    /// [`question_response`]; every other tool echoes its own input. This is
-    /// the one place that picks, so no caller can answer a question the
-    /// generic way (an Allow with no answers, which Claude Code reports to the
-    /// model as "The user did not answer the questions").
-    pub(crate) fn respond(
+    /// Builds the `control_response` line answering `request_id` from a
+    /// host-held [`PendingEntry`], validating rule indices and echoing only
+    /// host-sanitized `addRules` entries in `updatedPermissions` when
+    /// `decision == Decision::AllowSession`.
+    pub(crate) fn respond_entry(
         request_id: &str,
-        tool: &str,
-        input: &Value,
+        entry: &PendingEntry,
         decision: Decision,
         message: Option<&str>,
+        rule_indices: Option<&[usize]>,
     ) -> Result<String, String> {
-        if tool == ASK_TOOL {
-            return question_response(request_id, input, decision, message);
+        if entry.tool == ASK_TOOL {
+            if decision == Decision::AllowSession {
+                return Err("Questions cannot create session permission rules.".into());
+            }
+            return question_response(request_id, &entry.input, decision, message);
         }
-        Ok(Self::response(request_id, input, decision, message))
+        match decision {
+            Decision::Allow | Decision::Deny => {
+                if rule_indices.is_some_and(|indices| !indices.is_empty()) {
+                    return Err("Session rule indices are only valid with allow_session.".into());
+                }
+                Ok(Self::response(request_id, &entry.input, decision, message))
+            }
+            Decision::AllowSession => {
+                if entry.input_hidden {
+                    return Err(
+                        "Requests with hidden input cannot create session permission rules.".into(),
+                    );
+                }
+                if entry.session_rules.is_empty() {
+                    return Err("No sanitized session rules are available for this request.".into());
+                }
+                let selected = match rule_indices {
+                    None => entry.session_rules.clone(),
+                    Some([]) => {
+                        return Err("Select at least one session rule.".into());
+                    }
+                    Some(indices) => {
+                        let mut picked = Vec::with_capacity(indices.len());
+                        let mut seen = Vec::with_capacity(indices.len());
+                        for &idx in indices {
+                            let Some(rule) = entry.session_rules.get(idx) else {
+                                return Err(format!(
+                                    "Session rule index {idx} is out of range ({} available).",
+                                    entry.session_rules.len()
+                                ));
+                            };
+                            if !seen.contains(&idx) {
+                                seen.push(idx);
+                                picked.push(rule.clone());
+                            }
+                        }
+                        picked
+                    }
+                };
+                Ok(Self::response_with_permissions(
+                    request_id,
+                    &entry.input,
+                    &selected,
+                ))
+            }
+        }
     }
 
-    /// The `control_response` line answering `request_id`.
+    /// The `control_response` line answering `request_id` for `Allow` or `Deny`.
     pub(crate) fn response(
         request_id: &str,
         input: &Value,
@@ -1051,7 +1315,9 @@ impl Pending {
         message: Option<&str>,
     ) -> String {
         let response = match decision {
-            Decision::Allow => json!({"behavior":"allow","updatedInput":input}),
+            Decision::Allow | Decision::AllowSession => {
+                json!({"behavior":"allow","updatedInput":input})
+            }
             Decision::Deny => {
                 let text = message
                     .map(str::trim)
@@ -1064,6 +1330,25 @@ impl Pending {
         json!({
             "type":"control_response",
             "response":{"subtype":"success","request_id":request_id,"response":response}
+        })
+        .to_string()
+    }
+
+    /// The `control_response` line answering `request_id` with host-held
+    /// sanitized `updatedPermissions`.
+    fn response_with_permissions(
+        request_id: &str,
+        input: &Value,
+        updated_permissions: &[Value],
+    ) -> String {
+        let response = json!({
+            "behavior": "allow",
+            "updatedInput": input,
+            "updatedPermissions": updated_permissions,
+        });
+        json!({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": request_id, "response": response}
         })
         .to_string()
     }
@@ -1101,6 +1386,9 @@ pub(crate) fn question_response(
     let response = match decision {
         Decision::Allow => {
             json!({"behavior":"allow","updatedInput":merge_answers(input, message)?})
+        }
+        Decision::AllowSession => {
+            return Err("Questions cannot create session permission rules.".into());
         }
         Decision::Deny => {
             let note: String = message
@@ -1314,6 +1602,8 @@ fn request_without_input(value: &Value, why: &str, bytes: usize) -> String {
             "input".into(),
             json!({"mavi_input_hidden": why, "bytes": bytes}),
         );
+        // Hidden-input requests never expose or allow session rules.
+        request.remove("permission_suggestions");
     }
     dc_redact::redact_secrets(&copy.to_string())
 }
@@ -1345,6 +1635,10 @@ pub(crate) fn prepare(line: String) -> Prepared {
         };
     }
     let raw = matches!(signal, Signal::PermissionRequest { .. }).then(|| value.clone());
+    if raw.is_some() {
+        let sanitized = sanitize_permission_suggestions(&value, None, false);
+        apply_sanitized_suggestions_to_page(&mut value, &sanitized);
+    }
     slim(&mut value);
     let text = value.to_string();
     if raw.is_some() && text.len() > MAX_LINE_BYTES {
@@ -1475,10 +1769,14 @@ mod tests {
     }
 
     #[test]
-    fn deny_carries_a_message_and_no_session_rules_are_ever_forwarded() {
+    fn deny_carries_a_message_and_allow_omits_session_rules() {
         let mut pending = Pending::default();
         let value = classify(REQ).1.unwrap();
-        assert_eq!(Decision::parse("allow_session"), None);
+        assert_eq!(
+            Decision::parse("allow_session"),
+            Some(Decision::AllowSession)
+        );
+        assert_eq!(Decision::parse("other"), None);
         pending.record("r-1", &value);
         let allow: Value =
             serde_json::from_str(&pending.answer("r-1", Decision::Allow, None).unwrap()).unwrap();
@@ -1501,6 +1799,179 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("declined"));
+    }
+
+    #[test]
+    fn pending_record_sanitizes_session_rules_and_emits_updated_permissions_only_for_allow_session()
+    {
+        let raw = json!({
+            "type": "control_request",
+            "request_id": "r-mix",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "WebFetch",
+                "input": { "url": "https://docs.rs/serde" },
+                "tool_use_id": "toolu_mix",
+                "permission_suggestions": [
+                    { "type": "setMode", "mode": "acceptEdits", "destination": "session" },
+                    { "type": "setPermissionMode", "mode": "bypassPermissions", "destination": "session" },
+                    { "type": "addDirectories", "directories": ["/tmp"], "destination": "session" },
+                    { "type": "replaceRules", "rules": [{ "toolName": "WebFetch" }], "behavior": "allow", "destination": "session" },
+                    { "type": "addRules", "rules": [{ "toolName": "WebFetch" }], "behavior": "allow", "destination": "userSettings" },
+                    { "type": "addRules", "rules": [{ "toolName": "WebFetch" }], "behavior": "deny", "destination": "session" },
+                    {
+                        "type": "addRules",
+                        "rules": [{ "toolName": "WebFetch", "ruleContent": "domain:docs.rs", "extra": "ignored" }],
+                        "behavior": "allow",
+                        "destination": "session",
+                        "injected": true
+                    },
+                    {
+                        "type": "addRules",
+                        "rules": [{ "toolName": "mcp__github__list_issues" }],
+                        "behavior": "allow",
+                        "destination": "session"
+                    }
+                ]
+            }
+        });
+
+        // prepare() strips all unsafe suggestions before exposing metadata to the page.
+        let prepared = prepare(raw.to_string());
+        let page = prepared.value.as_ref().unwrap();
+        let page_suggestions = page["request"]["permission_suggestions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(page_suggestions.len(), 2);
+        assert_eq!(page_suggestions[0]["type"], "addRules");
+        assert_eq!(page_suggestions[0]["rules"][0]["toolName"], "WebFetch");
+        assert_eq!(
+            page_suggestions[0]["rules"][0]["ruleContent"],
+            "domain:docs.rs"
+        );
+        assert!(page_suggestions[0].get("injected").is_none());
+        assert!(page_suggestions[0]["rules"][0].get("extra").is_none());
+        assert_eq!(
+            page_suggestions[1]["rules"][0]["toolName"],
+            "mcp__github__list_issues"
+        );
+
+        let mut pending = Pending::default();
+        assert!(pending.record("r-mix", &raw));
+        let entry = pending.peek_entry("r-mix").unwrap();
+        assert_eq!(entry.session_rules.len(), 2);
+
+        // Out-of-range or empty rule indices are rejected and leave the request open.
+        assert!(pending
+            .answer_with_rules("r-mix", Decision::AllowSession, None, Some(&[2]))
+            .is_err());
+        assert!(pending
+            .answer_with_rules("r-mix", Decision::AllowSession, None, Some(&[]))
+            .is_err());
+        assert_eq!(pending.len(), 1);
+
+        // Selecting index 0 echoes only the host-held canonicalized rule in updatedPermissions.
+        let reply: Value = serde_json::from_str(
+            &pending
+                .answer_with_rules("r-mix", Decision::AllowSession, None, Some(&[0]))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply["response"]["response"]["behavior"], "allow");
+        assert_eq!(
+            reply["response"]["response"]["updatedInput"]["url"],
+            "https://docs.rs/serde"
+        );
+        let perms = reply["response"]["response"]["updatedPermissions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(perms.len(), 1);
+        assert_eq!(
+            perms[0],
+            json!({
+                "type": "addRules",
+                "rules": [{ "toolName": "WebFetch", "ruleContent": "domain:docs.rs" }],
+                "behavior": "allow",
+                "destination": "session"
+            })
+        );
+    }
+
+    #[test]
+    fn inspect_mode_rejects_write_and_exec_session_rules_but_keeps_read_only() {
+        let req = json!({
+            "type": "control_request",
+            "request_id": "r-inspect",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "WebFetch",
+                "input": { "url": "https://example.com" },
+                "permission_suggestions": [
+                    { "type": "addRules", "rules": [{ "toolName": "Edit" }], "behavior": "allow", "destination": "session" },
+                    { "type": "addRules", "rules": [{ "toolName": "Write" }], "behavior": "allow", "destination": "session" },
+                    { "type": "addRules", "rules": [{ "toolName": "Bash", "ruleContent": "git status:*" }], "behavior": "allow", "destination": "session" },
+                    { "type": "addRules", "rules": [{ "toolName": "Bash(ls)" }], "behavior": "allow", "destination": "session" },
+                    { "type": "addRules", "rules": [{ "toolName": "WebFetch", "ruleContent": "domain:example.com" }], "behavior": "allow", "destination": "session" }
+                ]
+            }
+        });
+        let mut pending = Pending::default();
+        let rules = pending
+            .record_with_mode("r-inspect", &req, Some("inspect"), false)
+            .unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["rules"][0]["toolName"], "WebFetch");
+    }
+
+    #[test]
+    fn ask_user_question_and_hidden_input_never_allow_session_rules() {
+        let mut pending = Pending::default();
+        let ask = json!({
+            "type": "control_request",
+            "request_id": "q-sess",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "input": { "questions": [{ "question": "Scope?", "options": [{ "label": "A" }] }] },
+                "permission_suggestions": [
+                    { "type": "addRules", "rules": [{ "toolName": "AskUserQuestion" }], "behavior": "allow", "destination": "session" }
+                ]
+            }
+        });
+        assert!(pending.record("q-sess", &ask));
+        assert!(pending
+            .peek_entry("q-sess")
+            .unwrap()
+            .session_rules
+            .is_empty());
+        assert!(pending
+            .answer_with_rules(
+                "q-sess",
+                Decision::AllowSession,
+                Some(r#"{"answers":{"Scope?":"A"}}"#),
+                Some(&[0])
+            )
+            .is_err());
+
+        let hidden = json!({
+            "type": "control_request",
+            "request_id": "h-sess",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "WebFetch",
+                "input": { "url": "https://example.com" },
+                "permission_suggestions": [
+                    { "type": "addRules", "rules": [{ "toolName": "WebFetch" }], "behavior": "allow", "destination": "session" }
+                ]
+            }
+        });
+        let rules = pending
+            .record_with_mode("h-sess", &hidden, Some("ask"), true)
+            .unwrap();
+        assert!(rules.is_empty());
+        assert!(pending
+            .answer_with_rules("h-sess", Decision::AllowSession, None, Some(&[0]))
+            .is_err());
     }
 
     #[test]

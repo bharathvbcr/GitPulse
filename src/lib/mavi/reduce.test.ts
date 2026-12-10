@@ -169,11 +169,84 @@ describe("approvals and live changes", () => {
     applyLine(state, JSON.stringify({
       type: "control_request",
       request_id: "r2",
-      request: { subtype: "can_use_tool", tool_name: "Write", tool_use_id: "w1", input: { mavi_input_hidden: "too_large", bytes: 900000 } },
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "Write",
+        tool_use_id: "w1",
+        input: { mavi_input_hidden: "too_large", bytes: 900000 },
+        permission_suggestions: [
+          { type: "addRules", rules: [{ toolName: "Write" }], behavior: "allow", destination: "session" },
+        ],
+      },
     }));
     const [open] = openApprovals(state);
     expect(open!.approval).toMatchObject({ requestId: "r2", hiddenBytes: 900000 });
+    expect(open!.approval?.sessionRules).toBeUndefined();
     expect(open!.input).toEqual({});
+  });
+
+  it("projects sanitized addRules session suggestions onto ToolItem.approval and ignores unsafe suggestion types", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "check docs", turn: 1 }));
+    applyLine(state, JSON.stringify({
+      type: "control_request",
+      request_id: "r-web",
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "WebFetch",
+        tool_use_id: "wf1",
+        input: { url: "https://docs.rs/serde" },
+        permission_suggestions: [
+          { type: "setMode", mode: "acceptEdits", destination: "session" },
+          { type: "setPermissionMode", mode: "bypassPermissions", destination: "session" },
+          { type: "addDirectories", directories: ["/tmp"], destination: "session" },
+          { type: "replaceRules", rules: [{ toolName: "WebFetch" }], behavior: "allow", destination: "session" },
+          { type: "addRules", rules: [{ toolName: "WebFetch" }], behavior: "allow", destination: "userSettings" },
+          { type: "addRules", rules: [{ toolName: "WebFetch" }], behavior: "deny", destination: "session" },
+          {
+            type: "addRules",
+            rules: [{ toolName: "WebFetch", ruleContent: "domain:docs.rs" }],
+            behavior: "allow",
+            destination: "session",
+          },
+          {
+            type: "addRules",
+            rules: [{ toolName: "mcp__github__list_issues" }],
+            behavior: "allow",
+            destination: "session",
+          },
+        ],
+      },
+    }));
+    const [open] = openApprovals(state);
+    expect(open!.approval?.sessionRules).toEqual([
+      { index: 0, label: "WebFetch (domain:docs.rs)", tools: ["WebFetch"] },
+      { index: 1, label: "mcp__github__list_issues", tools: ["mcp__github__list_issues"] },
+    ]);
+
+    applyLine(state, JSON.stringify({ type: "mavi_answered", request_id: "r-web", decision: "allow_session" }));
+    expect(open!.approval?.state).toBe("allowed");
+    expect(openApprovals(state)).toHaveLength(0);
+  });
+
+  it("never attaches sessionRules to AskUserQuestion requests", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "ask", turn: 1 }));
+    applyLine(state, JSON.stringify({
+      type: "control_request",
+      request_id: "q-1",
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "AskUserQuestion",
+        tool_use_id: "ask1",
+        input: { questions: [{ question: "Scope?", options: [{ label: "A" }] }] },
+        permission_suggestions: [
+          { type: "addRules", rules: [{ toolName: "AskUserQuestion" }], behavior: "allow", destination: "session" },
+        ],
+      },
+    }));
+    const [open] = openApprovals(state);
+    expect(open!.approval?.sessionRules).toBeUndefined();
   });
 
   it("voids open approvals on interrupt and on exit", () => {

@@ -760,7 +760,8 @@
               model: maviPrefs.summaryModel,
             })}
           onDismissSummary={() => maviStore.clearSummary(record.key)}
-          onAnswer={(requestId, decision, message) => maviStore.answer(record.key, requestId, decision, message)}
+          onAnswer={(requestId, decision, message, ruleIndices) =>
+            maviStore.answer(record.key, requestId, decision, message, ruleIndices)}
           onShowTurn={showTurn}
           onOpenFile={showFile}
           onOpenAttachment={openAttachmentFile}
