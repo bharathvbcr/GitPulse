@@ -1,31 +1,60 @@
 name: Dependency audit
 
 # GitHub's dependency graph does not read bun.lock, so Dependabot raises no
-# alerts or security PRs for transitive JS dependencies. The bun job covers
-# that. cargo-deny covers src-tauri: RustSec advisories (including unsound,
-# unmaintained and yanked crates), licences and sources, under
-# src-tauri/deny.toml. The weekly run catches advisories published against an
-# unchanged lockfile.
+# alerts or security PRs for transitive JS dependencies. The bun matrix covers
+# root, packages/waylode-core, and apps/mobile. The cargo-deny matrix covers
+# all five first-party Rust crates against src-tauri/deny.toml (RustSec
+# advisories including unsound, unmaintained and yanked crates, licences and
+# sources). govulncheck covers go/go.mod. The weekly run catches advisories
+# published against unchanged lockfiles.
 on:
   push:
     paths:
       - "package.json"
       - "bun.lock"
+      - "packages/waylode-core/package.json"
+      - "packages/waylode-core/bun.lock"
+      - "apps/mobile/package.json"
+      - "apps/mobile/bun.lock"
       - "src-tauri/Cargo.toml"
       - "src-tauri/Cargo.lock"
       - "src-tauri/deny.toml"
       - "src-tauri/framework/**/Cargo.toml"
       - "src-tauri/vendored/**/Cargo.toml"
+      - "crates/waylode-worktree/Cargo.toml"
+      - "crates/waylode-worktree/Cargo.lock"
+      - "crates/waylode-gate-proxy/Cargo.toml"
+      - "crates/waylode-gate-proxy/Cargo.lock"
+      - "src-tauri/crates/waylode-vt/Cargo.toml"
+      - "src-tauri/crates/waylode-vt/Cargo.lock"
+      - "src-tauri/crates/waylode-protocol/Cargo.toml"
+      - "src-tauri/crates/waylode-protocol/Cargo.lock"
+      - "go/go.mod"
+      - "go/go.sum"
       - ".github/workflows/bun-audit.yml"
   pull_request:
     paths:
       - "package.json"
       - "bun.lock"
+      - "packages/waylode-core/package.json"
+      - "packages/waylode-core/bun.lock"
+      - "apps/mobile/package.json"
+      - "apps/mobile/bun.lock"
       - "src-tauri/Cargo.toml"
       - "src-tauri/Cargo.lock"
       - "src-tauri/deny.toml"
       - "src-tauri/framework/**/Cargo.toml"
       - "src-tauri/vendored/**/Cargo.toml"
+      - "crates/waylode-worktree/Cargo.toml"
+      - "crates/waylode-worktree/Cargo.lock"
+      - "crates/waylode-gate-proxy/Cargo.toml"
+      - "crates/waylode-gate-proxy/Cargo.lock"
+      - "src-tauri/crates/waylode-vt/Cargo.toml"
+      - "src-tauri/crates/waylode-vt/Cargo.lock"
+      - "src-tauri/crates/waylode-protocol/Cargo.toml"
+      - "src-tauri/crates/waylode-protocol/Cargo.lock"
+      - "go/go.mod"
+      - "go/go.sum"
       - ".github/workflows/bun-audit.yml"
   schedule:
     - cron: "0 6 * * 1"
@@ -37,8 +66,16 @@ permissions:
 
 jobs:
   audit:
+    name: bun audit (${{ matrix.dir }})
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        dir:
+          - "."
+          - "packages/waylode-core"
+          - "apps/mobile"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -56,13 +93,28 @@ jobs:
       # the built dist/. Every other advisory still fails this job.
       # revisit by 2027-01-15, or as soon as deepmerge/picomatch publish fixes:
       # scripts/bun-audit-ignores-contract.test.ts fails after that date.
-      - name: bun audit
+      - name: bun audit (root)
+        if: matrix.dir == '.'
+        working-directory: ${{ matrix.dir }}
         run: bun audit --ignore=GHSA-gcqx-w48m-w2h4 --ignore=GHSA-fc5q-39xc-vjpf
+      - name: bun audit
+        if: matrix.dir != '.'
+        working-directory: ${{ matrix.dir }}
+        run: bun audit
 
   cargo-deny:
-    name: cargo deny (src-tauri)
+    name: cargo deny (${{ matrix.manifest }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest:
+          - "src-tauri/Cargo.toml"
+          - "crates/waylode-worktree/Cargo.toml"
+          - "crates/waylode-gate-proxy/Cargo.toml"
+          - "src-tauri/crates/waylode-vt/Cargo.toml"
+          - "src-tauri/crates/waylode-protocol/Cargo.toml"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -72,6 +124,61 @@ jobs:
       - name: cargo deny check
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
-          manifest-path: src-tauri/Cargo.toml
+          manifest-path: ${{ matrix.manifest }}
           command: check
-          arguments: --all-features
+          arguments: --config src-tauri/deny.toml --all-features
+
+  govulncheck:
+    name: govulncheck (go)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      DEVCOUNCIL_PIN: 3b58dd7ce790fedb8510fa581cba492727e749ad
+      GUSSET_PIN: 92c205609f02ab116a12844a074a8b424c121359
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout DevCouncil
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/DevCouncil
+          ref: ${{ env.DEVCOUNCIL_PIN }}
+          path: third_party/DevCouncil
+          persist-credentials: false
+
+      - name: Checkout Gusset
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ env.GUSSET_PIN }}
+          path: third_party/gusset
+          persist-credentials: false
+
+      - name: Link the siblings where go.mod looks
+        shell: bash
+        run: |
+          set -euo pipefail
+          parent="$(dirname "$GITHUB_WORKSPACE")"
+          for name in DevCouncil gusset; do
+            if [[ -e "$parent/$name" || -L "$parent/$name" ]]; then
+              echo "::error::$parent/$name already exists; refusing to replace it"
+              exit 1
+            fi
+            ln -s "$GITHUB_WORKSPACE/third_party/$name" "$parent/$name"
+          done
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go/go.mod
+          cache: false
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+
+      - name: Run govulncheck
+        working-directory: go
+        run: govulncheck ./...

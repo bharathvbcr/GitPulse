@@ -100,6 +100,14 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Dependency audits
+
+Run the same multi-manifest checks locally that `.github/workflows/bun-audit.yml` runs in CI:
+
+- **Bun (`bun.lock`)**: run `bun audit --ignore=GHSA-gcqx-w48m-w2h4 --ignore=GHSA-fc5q-39xc-vjpf` at the repository root (matching the dated dev-only ignores in `.github/workflows/bun-audit.yml`), and unmodified `bun audit` in `packages/waylode-core` and `apps/mobile`.
+- **Rust (`Cargo.lock`)**: run `cargo deny --manifest-path <manifest> check --config src-tauri/deny.toml --all-features` for each of `src-tauri/Cargo.toml`, `crates/waylode-worktree/Cargo.toml`, `crates/waylode-gate-proxy/Cargo.toml`, `src-tauri/crates/waylode-vt/Cargo.toml`, and `src-tauri/crates/waylode-protocol/Cargo.toml`.
+- **Go (`go/go.mod`)**: with the `DevCouncil` and `gusset` sibling checkouts present beside this repository (matching the `replace` directives in `go/go.mod`), run `govulncheck ./...` from `go/` (install with `go install golang.org/x/vuln/cmd/govulncheck@v1.10.0`).
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.

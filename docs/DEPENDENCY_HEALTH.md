@@ -227,6 +227,37 @@ check` → `advisories ok, bans ok, licenses ok, sources ok`, exit 0. Removing
 MPL-2.0 from the allow-list made `check licenses` fail with exit 4 and 10
 rejections, so the licence gate is live.
 
+### Multi-manifest dependency audits (Bun, Cargo, Go)
+
+`.github/workflows/bun-audit.yml` audits every first-party manifest with
+`fail-fast: false` on push, pull request, and the Monday 06:00 UTC schedule,
+and `scripts/manifest-coverage-contract.test.ts` fails CI if a newly tracked
+first-party `bun.lock`, `Cargo.lock`, or `go.mod` is omitted from either
+`.github/workflows/bun-audit.yml` or `.github/dependabot.yml`.
+
+Run the same checks locally:
+
+```sh
+# Bun (root keeps its dated dev-only --ignore list; subpackages run unmodified)
+bun audit --ignore=GHSA-gcqx-w48m-w2h4 --ignore=GHSA-fc5q-39xc-vjpf
+(cd packages/waylode-core && bun audit)
+(cd apps/mobile && bun audit)
+
+# Rust (all five first-party manifests share src-tauri/deny.toml)
+for manifest in \
+  src-tauri/Cargo.toml \
+  crates/waylode-worktree/Cargo.toml \
+  crates/waylode-gate-proxy/Cargo.toml \
+  src-tauri/crates/waylode-vt/Cargo.toml \
+  src-tauri/crates/waylode-protocol/Cargo.toml; do
+  cargo deny --manifest-path "$manifest" check --config src-tauri/deny.toml --all-features
+done
+
+# Go (requires sibling ../DevCouncil and ../gusset checkouts matching go/go.mod)
+go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+(cd go && govulncheck ./...)
+```
+
 ### Release SBOMs and checksums
 
 A new `attest` job in `release.yml` runs after every platform has uploaded and

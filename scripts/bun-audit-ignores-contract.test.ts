@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { parseWorkflowYaml } from "./check-workflows.mjs";
 
 /**
  * `bun audit --ignore=<GHSA>` accepts an advisory the dependency tree cannot
@@ -48,10 +49,34 @@ describe("bun audit ignores", () => {
     expect(ignoreProblems(workflow, new Date())).toEqual([]);
   });
 
-  it("still audits: the job runs bun audit and the ignore is the only relaxation", () => {
+  it("still audits all three JS manifests: ignores stay root-only and subpackages run unmodified bun audit", () => {
     const audits = workflow.split("\n").filter((l) => /^\s+run: bun audit\b/.test(l));
-    expect(audits).toHaveLength(1);
-    expect(audits[0]).toMatch(/^\s+run: bun audit(?: --ignore=GHSA-[0-9a-z-]+)+$/);
+    expect(audits).toHaveLength(2);
+    for (const line of audits) {
+      expect(line).toMatch(/^\s+run: bun audit(?: --ignore=GHSA-[0-9a-z-]+)*$/);
+    }
+
+    const parsed = parseWorkflowYaml(workflow);
+    expect(parsed).toBeInstanceOf(Map);
+    const jobs = (parsed as Map<string, unknown>).get("jobs") as Map<string, unknown>;
+    const auditJob = jobs.get("audit") as Map<string, unknown>;
+    const strategy = auditJob.get("strategy") as Map<string, unknown>;
+    expect((strategy.get("fail-fast") as { value?: string })?.value).toBe("false");
+
+    const matrix = strategy.get("matrix") as Map<string, unknown>;
+    const dirs = (matrix.get("dir") as Array<{ value?: string }>).map((d) => d.value);
+    expect(dirs).toEqual([".", "packages/waylode-core", "apps/mobile"]);
+
+    const steps = auditJob.get("steps") as Array<Map<string, unknown>>;
+    const auditSteps = steps.filter((s) => /^bun audit\b/.test((s.get("run") as { value?: string })?.value ?? ""));
+    expect(auditSteps).toHaveLength(2);
+
+    const rootStep = auditSteps.find((s) => (s.get("if") as { value?: string })?.value === "matrix.dir == '.'");
+    const subpackageStep = auditSteps.find((s) => (s.get("if") as { value?: string })?.value === "matrix.dir != '.'");
+    expect(rootStep, "root bun audit step is gated to matrix.dir == '.'").toBeDefined();
+    expect(subpackageStep, "subpackage bun audit step is gated to matrix.dir != '.'").toBeDefined();
+    expect((rootStep!.get("run") as { value?: string })?.value).toMatch(/^bun audit(?: --ignore=GHSA-[0-9a-z-]+)+$/);
+    expect((subpackageStep!.get("run") as { value?: string })?.value).toBe("bun audit");
   });
 
   describe("the rule fails on the shapes it is for", () => {
