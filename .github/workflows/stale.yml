@@ -8,6 +8,10 @@ on:
     - cron: "17 3 * * *"
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 # Fail closed: the job gets only what it writes below.
 permissions: {}
 
