@@ -60,14 +60,18 @@ function toValuesConstName(name) {
  * @returns {string | null}
  */
 function refName(schema) {
-  if (!schema || typeof schema !== "object" || typeof schema.$ref !== "string") {
+  if (!schema || typeof schema !== "object") {
+    return null;
+  }
+  const ref = /** @type {{ $ref?: unknown }} */ (schema).$ref;
+  if (typeof ref !== "string") {
     return null;
   }
   const prefix = "#/$defs/";
-  if (!schema.$ref.startsWith(prefix)) {
-    throw new Error(`Unsupported $ref format: ${schema.$ref}`);
+  if (!ref.startsWith(prefix)) {
+    throw new Error(`Unsupported $ref format: ${ref}`);
   }
-  return schema.$ref.slice(prefix.length);
+  return ref.slice(prefix.length);
 }
 
 /**
@@ -77,13 +81,13 @@ function refName(schema) {
  */
 function unwrapNullable(prop) {
   if (Array.isArray(prop?.type) && prop.type.includes("null")) {
-    const rest = prop.type.filter((t) => t !== "null");
+    const rest = prop.type.filter((/** @type {unknown} */ t) => t !== "null");
     if (rest.length === 1) {
       return { nullable: true, inner: { ...prop, type: rest[0] } };
     }
   }
   if (Array.isArray(prop?.anyOf)) {
-    const nonNull = prop.anyOf.filter((s) => s?.type !== "null");
+    const nonNull = prop.anyOf.filter((/** @type {any} */ s) => s?.type !== "null");
     if (nonNull.length === 1 && nonNull.length < prop.anyOf.length) {
       return { nullable: true, inner: nonNull[0] };
     }
@@ -294,11 +298,11 @@ function renderObjectParserBody(schema, typeName, indent = "  ") {
  */
 function extractStringEnumVariants(schema) {
   if (Array.isArray(schema?.oneOf) && schema.oneOf.length > 0) {
-    if (schema.oneOf.every((v) => v?.type === "string" && typeof v?.const === "string")) {
-      return schema.oneOf.map((v) => v.const);
+    if (schema.oneOf.every((/** @type {any} */ v) => v?.type === "string" && typeof v?.const === "string")) {
+      return schema.oneOf.map((/** @type {any} */ v) => v.const);
     }
   }
-  if (Array.isArray(schema?.enum) && schema.enum.every((v) => typeof v === "string")) {
+  if (Array.isArray(schema?.enum) && schema.enum.every((/** @type {unknown} */ v) => typeof v === "string")) {
     return schema.enum;
   }
   return null;
