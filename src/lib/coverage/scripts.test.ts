@@ -3,12 +3,17 @@ import {
   coverageCommandsAreCumulative,
   coverageFamilyRunLabel,
   coverageFamilyViews,
+  formatScopedCommand,
   missingCoveragePipelines,
   setupCoverageCommands,
   suggestedCoverageCommands,
 } from "./scripts";
 import { tokenizeCommand } from "../terminal/tokenize";
-import type { CoverageFamilyStatus } from "./types";
+import type { CoverageFamilyStatus, ScopedCoverageCommand } from "./types";
+
+function cmd(command: string, cwd?: string): ScopedCoverageCommand {
+  return cwd ? { cwd, command } : { command };
+}
 
 function family(overrides: Partial<CoverageFamilyStatus> = {}): CoverageFamilyStatus {
   return {
@@ -19,7 +24,9 @@ function family(overrides: Partial<CoverageFamilyStatus> = {}): CoverageFamilySt
     expected_paths: ["lcov.info"],
     found: false,
     suggested_commands: [
-      "cargo llvm-cov --manifest-path src-tauri/Cargo.toml --workspace --lcov --output-path src-tauri/lcov.info",
+      cmd(
+        "cargo llvm-cov --manifest-path src-tauri/Cargo.toml --workspace --lcov --output-path src-tauri/lcov.info",
+      ),
     ],
     setup_commands: [],
     tool_ready: true,
@@ -34,7 +41,7 @@ describe("suggestedCoverageCommands", () => {
     const status = family();
     const commands = suggestedCoverageCommands(status);
     expect(commands).toEqual(status.suggested_commands);
-    commands.push("rm -rf /");
+    commands.push(cmd("rm -rf /"));
     expect(suggestedCoverageCommands(status)).toEqual(status.suggested_commands);
   });
 
@@ -72,19 +79,48 @@ describe("suggestedCoverageCommands", () => {
     expect(suggestedCoverageCommands(family({ suggested_commands: [] }))).toEqual([]);
     expect(
       suggestedCoverageCommands(
-        family({ suggested_commands: ["", "  ", "npm run coverage", 3 as unknown as string] }),
+        family({
+          suggested_commands: [
+            "" as unknown as ScopedCoverageCommand,
+            "  " as unknown as ScopedCoverageCommand,
+            "npm run coverage" as unknown as ScopedCoverageCommand,
+            3 as unknown as ScopedCoverageCommand,
+          ],
+        }),
       ),
-    ).toEqual(["npm run coverage"]);
+    ).toEqual([cmd("npm run coverage")]);
     expect(
       suggestedCoverageCommands({ suggested_commands: undefined } as unknown as CoverageFamilyStatus),
     ).toEqual([]);
+  });
+
+  it("preserves explicit subproject cwd and normalizes root cwd", () => {
+    expect(
+      suggestedCoverageCommands(
+        family({
+          suggested_commands: [
+            { cwd: "apps/web", command: "pnpm run coverage" },
+            { cwd: ".", command: "npm run coverage" },
+            { cwd: "  ", command: "yarn run coverage" },
+          ],
+        }),
+      ),
+    ).toEqual([
+      { cwd: "apps/web", command: "pnpm run coverage" },
+      { command: "npm run coverage" },
+      { command: "yarn run coverage" },
+    ]);
+    expect(formatScopedCommand({ cwd: "apps/web", command: "pnpm run coverage" })).toBe(
+      "(in apps/web) pnpm run coverage",
+    );
+    expect(formatScopedCommand({ command: "npm run coverage" })).toBe("npm run coverage");
   });
 });
 
 describe("missingCoveragePipelines", () => {
   it("builds a per-language pipeline of setup then generate for missing families", () => {
     const families = [
-      family({ family: "javascript", found: true, suggested_commands: ["npm run coverage"] }),
+      family({ family: "javascript", found: true, suggested_commands: [cmd("npm run coverage")] }),
       family({
         family: "rust",
         found: false,
@@ -92,11 +128,13 @@ describe("missingCoveragePipelines", () => {
         tool_detail: "cargo-llvm-cov is not installed.",
         duration_hint: "Installing cargo-llvm-cov and generating Rust coverage can take several minutes.",
         setup_commands: [
-          "rustup component add llvm-tools-preview",
-          "cargo install cargo-llvm-cov --locked",
+          cmd("rustup component add llvm-tools-preview"),
+          cmd("cargo install cargo-llvm-cov --locked"),
         ],
         suggested_commands: [
-          "cargo llvm-cov --manifest-path src-tauri/Cargo.toml --workspace --lcov --output-path src-tauri/lcov.info",
+          cmd(
+            "cargo llvm-cov --manifest-path src-tauri/Cargo.toml --workspace --lcov --output-path src-tauri/lcov.info",
+          ),
         ],
       }),
       family({ family: "native", found: false, suggested_commands: [] }),
@@ -138,7 +176,7 @@ describe("missingCoveragePipelines", () => {
         family: "javascript",
         tool_ready: true,
         duration_hint: "Frontend coverage usually finishes in about a minute.",
-        suggested_commands: ["npm run coverage"],
+        suggested_commands: [cmd("npm run coverage")],
       }),
     ]);
     expect(pipelines).toHaveLength(1);
@@ -154,20 +192,35 @@ describe("missingCoveragePipelines", () => {
       family({
         family: "javascript",
         suggested_commands: [
-          "npx --no-install vitest run --coverage",
-          "npx --no-install jest --coverage",
+          cmd("npx --no-install vitest run --coverage"),
+          cmd("npx --no-install jest --coverage"),
         ],
       }),
     ]);
     expect(pipelines[0]?.mode).toBe("first_success");
     expect(pipelines[0]?.steps).toHaveLength(2);
 
+    const multiSubprojectJs = missingCoveragePipelines([
+      family({
+        family: "javascript",
+        suggested_commands: [
+          cmd("pnpm run coverage", "apps/web"),
+          cmd("pnpm run coverage", "packages/ui"),
+        ],
+      }),
+    ]);
+    expect(multiSubprojectJs[0]?.mode).toBe("all");
+    expect(multiSubprojectJs[0]?.steps).toEqual([
+      { family: "javascript", cwd: "apps/web", command: "pnpm run coverage", kind: "generate" },
+      { family: "javascript", cwd: "packages/ui", command: "pnpm run coverage", kind: "generate" },
+    ]);
+
     const rust = missingCoveragePipelines([
       family({
         family: "rust",
         suggested_commands: [
-          "cargo llvm-cov --manifest-path a/Cargo.toml --workspace --lcov --output-path a/lcov.info",
-          "cargo llvm-cov --manifest-path b/Cargo.toml --workspace --lcov --output-path b/lcov.info",
+          cmd("cargo llvm-cov --manifest-path a/Cargo.toml --workspace --lcov --output-path a/lcov.info"),
+          cmd("cargo llvm-cov --manifest-path b/Cargo.toml --workspace --lcov --output-path b/lcov.info"),
         ],
       }),
     ]);
@@ -177,8 +230,8 @@ describe("missingCoveragePipelines", () => {
       family({
         family: "go",
         suggested_commands: [
-          "go -C api test ./... -coverprofile=coverage.out",
-          "go -C cli test ./... -coverprofile=coverage.out",
+          cmd("go -C api test ./... -coverprofile=coverage.out"),
+          cmd("go -C cli test ./... -coverprofile=coverage.out"),
         ],
       }),
     ]);
@@ -192,8 +245,8 @@ describe("missingCoveragePipelines", () => {
       {
         family: "rust",
         found: false,
-        suggested_commands: ["cargo llvm-cov --workspace --lcov --output-path lcov.info"],
-        setup_commands: ["cargo install cargo-llvm-cov --locked"],
+        suggested_commands: [cmd("cargo llvm-cov --workspace --lcov --output-path lcov.info")],
+        setup_commands: [cmd("cargo install cargo-llvm-cov --locked")],
       } as CoverageFamilyStatus,
     ]);
     expect(pipelines[0]?.toolReady).toBe(true);
@@ -227,9 +280,9 @@ describe("setupCoverageCommands", () => {
     expect(setupCoverageCommands(family())).toEqual([]);
     expect(
       setupCoverageCommands(
-        family({ setup_commands: ["cargo install cargo-llvm-cov --locked"] }),
+        family({ setup_commands: [cmd("cargo install cargo-llvm-cov --locked")] }),
       ),
-    ).toEqual(["cargo install cargo-llvm-cov --locked"]);
+    ).toEqual([cmd("cargo install cargo-llvm-cov --locked")]);
     expect(setupCoverageCommands(undefined)).toEqual([]);
   });
 });
@@ -246,10 +299,10 @@ describe("install-then-generate pipelines (regression)", () => {
         tool_ready: false,
         tool_detail: "pytest is not installed.",
         setup_commands: [
-          "python3 -m venv .venv",
-          ".venv/bin/python -m pip install pytest pytest-cov",
+          cmd("python3 -m venv .venv"),
+          cmd(".venv/bin/python -m pip install pytest pytest-cov"),
         ],
-        suggested_commands: [".venv/bin/python -m pytest --cov --cov-report=xml"],
+        suggested_commands: [cmd(".venv/bin/python -m pytest --cov --cov-report=xml")],
       }),
     ]);
     expect(pipeline.steps.map((step) => [step.kind, step.command])).toEqual([
@@ -270,8 +323,8 @@ describe("install-then-generate pipelines (regression)", () => {
         found: false,
         tool_ready: false,
         tool_detail: "Vitest is present but no coverage provider is declared.",
-        setup_commands: ["npm install --save-dev @vitest/coverage-v8"],
-        suggested_commands: ["npx --no-install vitest run --coverage"],
+        setup_commands: [cmd("npm install --save-dev @vitest/coverage-v8")],
+        suggested_commands: [cmd("npx --no-install vitest run --coverage")],
       }),
     ]);
     expect(pipeline.steps).toEqual([
@@ -296,8 +349,8 @@ describe("install-then-generate pipelines (regression)", () => {
         family: "python",
         found: false,
         tool_ready: true,
-        setup_commands: [".venv/bin/python -m pip install pytest pytest-cov"],
-        suggested_commands: [".venv/bin/python -m pytest --cov --cov-report=xml"],
+        setup_commands: [cmd(".venv/bin/python -m pip install pytest pytest-cov")],
+        suggested_commands: [cmd(".venv/bin/python -m pytest --cov --cov-report=xml")],
       }),
     ]);
     expect(pipeline.steps.every((step) => step.kind === "generate")).toBe(true);
@@ -312,7 +365,7 @@ describe("install-then-generate pipelines (regression)", () => {
           found: false,
           tool_ready: false,
           tool_detail: "No CMakeLists.txt or Makefile in this repository.",
-          setup_commands: ["make install-deps"],
+          setup_commands: [cmd("make install-deps")],
           suggested_commands: [],
         }),
       ]),
@@ -337,7 +390,7 @@ describe("coverageFamilyViews (one decision point)", () => {
         family: "",
         found: false,
         tool_ready: true,
-        suggested_commands: ["npm run coverage"],
+        suggested_commands: [cmd("npm run coverage")],
       }),
     ]);
     expect(views).toEqual([]);
@@ -349,7 +402,7 @@ describe("coverageFamilyViews (one decision point)", () => {
         family: "javascript",
         found: false,
         tool_ready: true,
-        suggested_commands: ["npm run coverage"],
+        suggested_commands: [cmd("npm run coverage")],
       }),
     ]);
     expect(good).toHaveLength(1);
@@ -385,8 +438,8 @@ describe("coverageFamilyViews (one decision point)", () => {
         found: false,
         tool_ready: false,
         tool_detail: "pytest is not installed.",
-        setup_commands: [".venv/bin/python -m pip install pytest pytest-cov"],
-        suggested_commands: [".venv/bin/python -m pytest --cov --cov-report=xml"],
+        setup_commands: [cmd(".venv/bin/python -m pip install pytest pytest-cov")],
+        suggested_commands: [cmd(".venv/bin/python -m pytest --cov --cov-report=xml")],
       }),
     ]);
     expect(unready.commands).toEqual([]);
@@ -397,15 +450,15 @@ describe("coverageFamilyViews (one decision point)", () => {
         family: "python",
         found: false,
         tool_ready: true,
-        suggested_commands: [".venv/bin/python -m pytest --cov --cov-report=xml"],
+        suggested_commands: [cmd(".venv/bin/python -m pytest --cov --cov-report=xml")],
       }),
     ]);
-    expect(ready.commands).toEqual([".venv/bin/python -m pytest --cov --cov-report=xml"]);
+    expect(ready.commands).toEqual([cmd(".venv/bin/python -m pytest --cov --cov-report=xml")]);
   });
 
   it("offers nothing for a family that already has a report", () => {
     const [view] = coverageFamilyViews([
-      family({ family: "go", found: true, tool_ready: true, suggested_commands: ["go test ./..."] }),
+      family({ family: "go", found: true, tool_ready: true, suggested_commands: [cmd("go test ./...")] }),
     ]);
     expect(view.found).toBe(true);
     expect(view.pipeline).toBeNull();
@@ -417,16 +470,19 @@ describe("coverageFamilyViews (one decision point)", () => {
       null as unknown as CoverageFamilyStatus,
       undefined as unknown as CoverageFamilyStatus,
       "nope" as unknown as CoverageFamilyStatus,
-      family({ family: 7 as unknown as string, suggested_commands: ["rm -rf /"] }),
+      family({ family: 7 as unknown as string, suggested_commands: [cmd("rm -rf /")] }),
       family({
         family: "rust",
         found: false,
         tool_ready: true,
-        suggested_commands: [42 as unknown as string, "cargo llvm-cov --workspace"],
+        suggested_commands: [
+          42 as unknown as ScopedCoverageCommand,
+          "cargo llvm-cov --workspace" as unknown as ScopedCoverageCommand,
+        ],
       }),
     ]);
     expect(views).toHaveLength(1);
     expect(views[0].family).toBe("rust");
-    expect(views[0].commands).toEqual(["cargo llvm-cov --workspace"]);
+    expect(views[0].commands).toEqual([cmd("cargo llvm-cov --workspace")]);
   });
 });

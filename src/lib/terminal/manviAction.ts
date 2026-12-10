@@ -22,6 +22,8 @@ export const MANVI_ACTION_GRACE_MS = 30_000;
 export type ManviActionRequest = {
   repoPath: string;
   argv: string[];
+  /** Optional working directory relative to repoPath (null/undefined = repository root). */
+  cwd?: string | null;
   /** The backend's policy bucket: `coverage`, `coverage_generator`, `health`. */
   actionKind: string;
   /** The journal entry's kind (`coverage-step`, `remediation-step`, ...). */
@@ -38,7 +40,7 @@ export type ManviActionRequest = {
  * state; a rejection is rethrown after being recorded.
  */
 export async function runManviAction(request: ManviActionRequest): Promise<TerminalRunResult> {
-  const { repoPath, argv, actionKind, journalKind, label } = request;
+  const { repoPath, argv, cwd, actionKind, journalKind, label } = request;
   let res: TerminalRunResult;
   try {
     res = await invoke<TerminalRunResult>(
@@ -48,6 +50,7 @@ export async function runManviAction(request: ManviActionRequest): Promise<Termi
         args: argv,
         actionKind,
         timeoutSecs: MANVI_ACTION_TIMEOUT_SECS,
+        ...(cwd ? { cwd } : {}),
       },
       { deadlineMs: MANVI_ACTION_TIMEOUT_SECS * 1000 + MANVI_ACTION_GRACE_MS },
     );

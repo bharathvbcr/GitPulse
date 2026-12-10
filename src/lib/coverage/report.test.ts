@@ -234,12 +234,18 @@ describe("formatCoverageReport", () => {
     report.families = [
       family({
         found: false,
-        suggested_commands: ["cargo llvm-cov --manifest-path one/Cargo.toml", "cargo llvm-cov --manifest-path two/Cargo.toml"],
+        suggested_commands: [
+          { command: "cargo llvm-cov --manifest-path one/Cargo.toml" },
+          { command: "cargo llvm-cov --manifest-path two/Cargo.toml" },
+        ],
       }),
       family({
         family: "javascript",
         found: false,
-        suggested_commands: ["npm run coverage", "npx --no-install vitest run --coverage"],
+        suggested_commands: [
+          { command: "npm run coverage" },
+          { command: "npx --no-install vitest run --coverage" },
+        ],
       }),
     ];
 
@@ -358,20 +364,34 @@ describe("formatCoverageReport", () => {
         family: "rust",
         found: false,
         suggested_commands: [
-          "cargo llvm-cov --manifest-path src-tauri/Cargo.toml --workspace --lcov --output-path src-tauri/lcov.info",
+          {
+            command:
+              "cargo llvm-cov --manifest-path src-tauri/Cargo.toml --workspace --lcov --output-path src-tauri/lcov.info",
+          },
         ],
       }),
       family({
         family: "javascript",
         found: false,
-        suggested_commands: ["npm run coverage", "npx --no-install jest --coverage"],
+        suggested_commands: [
+          { command: "npm run coverage" },
+          { command: "npx --no-install jest --coverage" },
+        ],
       }),
       family({
         family: "go",
         found: false,
         suggested_commands: [
-          "go -C api test ./... -coverprofile=coverage.out",
-          "go -C cli test ./... -coverprofile=coverage.out",
+          { command: "go -C api test ./... -coverprofile=coverage.out" },
+          { command: "go -C cli test ./... -coverprofile=coverage.out" },
+        ],
+      }),
+      family({
+        family: "python",
+        found: false,
+        suggested_commands: [
+          { cwd: "services/billing", command: ".venv/bin/python -m pytest --cov --cov-report=xml" },
+          { cwd: "services/worker", command: ".venv/bin/python -m pytest --cov --cov-report=xml" },
         ],
       }),
     ];
@@ -384,6 +404,9 @@ describe("formatCoverageReport", () => {
     );
     expect(text).toContain(
       "- go (expected: lcov.info, cobertura.xml) — run `go -C api test ./... -coverprofile=coverage.out` then `go -C cli test ./... -coverprofile=coverage.out`",
+    );
+    expect(text).toContain(
+      "- python (expected: lcov.info, cobertura.xml) — run `(in services/billing) .venv/bin/python -m pytest --cov --cov-report=xml` then `(in services/worker) .venv/bin/python -m pytest --cov --cov-report=xml`",
     );
   });
 
@@ -398,11 +421,14 @@ describe("formatCoverageReport", () => {
         duration_hint:
           "Installing cargo-llvm-cov and generating Rust coverage can take several minutes.",
         setup_commands: [
-          "rustup component add llvm-tools-preview",
-          "cargo install cargo-llvm-cov --locked",
+          { command: "rustup component add llvm-tools-preview" },
+          { command: "cargo install cargo-llvm-cov --locked" },
         ],
         suggested_commands: [
-          "cargo llvm-cov --manifest-path src-tauri/Cargo.toml --workspace --lcov --output-path src-tauri/lcov.info",
+          {
+            command:
+              "cargo llvm-cov --manifest-path src-tauri/Cargo.toml --workspace --lcov --output-path src-tauri/lcov.info",
+          },
         ],
       }),
     ];

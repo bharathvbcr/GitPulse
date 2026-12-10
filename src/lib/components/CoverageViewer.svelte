@@ -67,6 +67,7 @@
   } from "../coverage/recovery";
   import {
     coverageFamilyViews,
+    formatScopedCommand,
     type CoverageFamilyView,
     type MissingCoveragePipeline,
   } from "../coverage/scripts";
@@ -850,8 +851,8 @@
     ].join("\n");
   }
 
-  function scriptKey(family: string, command: string): string {
-    return `${family}:${command}`;
+  function scriptKey(family: string, command: string, cwd?: string | null): string {
+    return cwd ? `${family}:${cwd}:${command}` : `${family}:${command}`;
   }
 
   /**
@@ -912,10 +913,12 @@
     argv: string[],
     repoPath: string,
     actionLabel: string,
+    cwd?: string | null,
   ): Promise<TerminalRunResult> {
     return runManviAction({
       repoPath,
       argv,
+      cwd: cwd ?? null,
       actionKind: "coverage_generator",
       journalKind: "coverage-script",
       label: actionLabel,
@@ -926,6 +929,7 @@
     family: string,
     command: string,
     options: {
+      cwd?: string | null;
       rescan?: boolean;
       guard?: AsyncGuard;
       kind?: "setup" | "generate";
@@ -936,9 +940,11 @@
   ): Promise<boolean> {
     const repoPath = $repoStore.currentPath;
     if (!repoPath || issueSubmitting) return false;
-    const key = scriptKey(family, command);
+    const cwd = options.cwd ?? null;
+    const key = scriptKey(family, command, cwd);
     const tokenized = tokenizeCommand(command);
-    const label = options.kind === "setup" ? `setup: ${command}` : command;
+    const displayCommand = formatScopedCommand({ cwd, command });
+    const label = options.kind === "setup" ? `setup: ${displayCommand}` : displayCommand;
     if (!tokenized.ok) {
       scriptStatuses[key] = {
         label,
@@ -946,11 +952,11 @@
         status: "failed",
         detail: tokenized.error,
       };
-      reportPanelError("coverage", `Invalid coverage command "${command}": ${tokenized.error}`);
+      reportPanelError("coverage", `Invalid coverage command "${displayCommand}": ${tokenized.error}`);
       harnessStore.recordAction({
         repoPath,
         kind: "coverage-script",
-        label: command,
+        label: displayCommand,
         ok: false,
       });
       return false;
@@ -967,7 +973,7 @@
 
     let passed = false;
     try {
-      const res = await invokeCoverageCommand(tokenized.argv, repoPath, command);
+      const res = await invokeCoverageCommand(tokenized.argv, repoPath, displayCommand, cwd);
       if (!guard.isLive()) return false;
 
       passed = runPassed(res);
@@ -1113,6 +1119,7 @@
     for (const step of setup) {
       if (!guard.isLive()) return false;
       const passed = await runCoverageScript(step.family, step.command, {
+        cwd: step.cwd ?? null,
         rescan: false,
         guard,
         kind: step.kind,
@@ -1131,8 +1138,9 @@
     let ranClean = false;
     for (const step of generate) {
       if (!guard.isLive()) return false;
-      const key = scriptKey(step.family, step.command);
+      const key = scriptKey(step.family, step.command, step.cwd ?? null);
       const passed = await runCoverageScript(step.family, step.command, {
+        cwd: step.cwd ?? null,
         rescan: false,
         guard,
         kind: step.kind,
@@ -1164,7 +1172,7 @@
       if (produced === null) return false;
       if (produced) return true;
       for (const step of generate) {
-        markProducedNoCoverage(scriptKey(step.family, step.command), step.family);
+        markProducedNoCoverage(scriptKey(step.family, step.command, step.cwd ?? null), step.family);
       }
       return false;
     }
@@ -1458,15 +1466,16 @@
      ready, so a chip can never stand in for a pipeline whose first step
      installs the tool the command needs. -->
 {#snippet commandChips(view: CoverageFamilyView)}
-  {#each view.commands as cmd (`${view.family}:${cmd}`)}
+  {#each view.commands as cmd (scriptKey(view.family, cmd.command, cmd.cwd))}
+    {@const display = formatScopedCommand(cmd)}
     <button
       type="button"
       class="gp-btn min-w-0 max-w-full truncate font-mono"
       data-size="sm"
-      title="Run with Manvi: {cmd}"
+      title="Run with Manvi: {display}"
       disabled={runControlsDisabled}
-      onclick={() => void runCoverageScript(view.family, cmd, { durationHint: view.durationHint })}
-    >{cmd}</button>
+      onclick={() => void runCoverageScript(view.family, cmd.command, { cwd: cmd.cwd ?? null, durationHint: view.durationHint })}
+    >{display}</button>
   {/each}
 {/snippet}
 
@@ -2060,7 +2069,7 @@
                 {@const setup = view.pipeline.steps.filter((step) => step.kind === "setup")}
                 {#if setup.length > 0}
                   <p class="text-meta text-textMuted">
-                    First installs: {#each setup as step, i (step.command)}<code class="font-mono text-textPrimary/80">{step.command}</code>{i < setup.length - 1 ? ", " : ""}{/each}
+                    First installs: {#each setup as step, i (scriptKey(step.family, step.command, step.cwd))}<code class="font-mono text-textPrimary/80">{formatScopedCommand(step)}</code>{i < setup.length - 1 ? ", " : ""}{/each}
                   </p>
                 {/if}
                 {#if view.commands.length > 0}
@@ -2070,7 +2079,7 @@
                   </div>
                 {:else}
                   <p class="text-meta text-textMuted">
-                    Then runs: {#each view.pipeline.steps.filter((step) => step.kind === "generate") as step (step.command)}<code class="font-mono text-textPrimary/80">{step.command}</code>{" "}{/each}
+                    Then runs: {#each view.pipeline.steps.filter((step) => step.kind === "generate") as step (scriptKey(step.family, step.command, step.cwd))}<code class="font-mono text-textPrimary/80">{formatScopedCommand(step)}</code>{" "}{/each}
                   </p>
                 {/if}
                 {#if view.durationHint}

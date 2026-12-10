@@ -1,9 +1,9 @@
 //! Terminal execution module: PTY session management and bounded command execution.
 
 use crate::coverage_toolchain::{
-    repo_local_program, GCOVR_MODULE, GCOVR_PACKAGES, JS_COVERAGE_PROVIDERS,
-    NATIVE_COVERAGE_BUILD_DIR, NATIVE_COVERAGE_FLAG, NATIVE_COVERAGE_LCOV, PYTEST_PACKAGES,
-    VENV_DIR_NAMES,
+    repo_local_program, COVERAGE_EXPORT_SUBCOMMANDS, GCOVR_MODULE, GCOVR_PACKAGES,
+    JS_COVERAGE_PROVIDERS, JS_LOCAL_RUNNERS, NATIVE_COVERAGE_BUILD_DIR, NATIVE_COVERAGE_FLAG,
+    NATIVE_COVERAGE_LCOV, PYTEST_PACKAGES, PYTHON_COVERAGE_RUNNERS, VENV_DIR_NAMES,
 };
 use crate::engine::git_cli::{sandbox_join, sandbox_join_canonical, validate_repo};
 use crate::engine::process::{
@@ -7477,7 +7477,7 @@ pub fn run_terminal(
     args: &[String],
     timeout_secs: Option<u64>,
 ) -> Result<TerminalRunResult, CommandError> {
-    run_terminal_inner(repo_path, args, timeout_secs, None)
+    run_terminal_inner(repo_path, args, timeout_secs, None, None)
 }
 
 /// Executes one command proposed by MANVI's local-model plane.
@@ -7492,11 +7492,18 @@ pub fn run_manvi_action(
     args: &[String],
     action_kind: ManviActionKind,
     timeout_secs: Option<u64>,
+    cwd: Option<&str>,
 ) -> Result<TerminalRunResult, CommandError> {
     validate_manvi_action(args, action_kind)?;
     let repo = validate_repo(repo_path)?;
-    validate_manvi_paths(&repo, args, action_kind)?;
-    run_terminal_inner(repo_path, args, timeout_secs, Some(action_kind))
+    let exec_dir = validate_manvi_paths_in_cwd(&repo, cwd, args, action_kind)?;
+    run_terminal_inner(
+        repo_path,
+        args,
+        timeout_secs,
+        Some(action_kind),
+        Some(&exec_dir),
+    )
 }
 
 fn run_terminal_inner(
@@ -7504,6 +7511,7 @@ fn run_terminal_inner(
     args: &[String],
     timeout_secs: Option<u64>,
     manvi_action: Option<ManviActionKind>,
+    exec_cwd: Option<&std::path::Path>,
 ) -> Result<TerminalRunResult, CommandError> {
     if args.is_empty() {
         return Err("No command provided".into());
@@ -7552,10 +7560,11 @@ fn run_terminal_inner(
         .unwrap_or(DEFAULT_RUN_TIMEOUT);
 
     let started = Instant::now();
+    let effective_cwd = exec_cwd.unwrap_or(&repo);
     let outcome = run_captured(
         program,
         &arg_refs[1..],
-        Some(&repo),
+        Some(effective_cwd),
         timeout,
         &[],
         TERMINAL_TAIL_CAP_BYTES,
@@ -7899,33 +7908,49 @@ pub(crate) fn check_venv_interpreter(
     repo: &std::path::Path,
     relative: &str,
 ) -> Result<(), &'static str> {
+    check_venv_interpreter_in_dir(repo, repo, relative)
+}
+
+/// Validates a project or subproject virtualenv interpreter.
+///
+/// `exec_dir` is the canonicalized subproject root (inside `repo_root`);
+/// `pyvenv.cfg` and the lexical interpreter path live under `exec_dir`, while
+/// the trust boundary for external symlinks stays anchored to `repo_root` so a
+/// symlink pointing elsewhere inside the same repository is never mistaken for
+/// a host interpreter.
+pub(crate) fn check_venv_interpreter_in_dir(
+    repo_root: &std::path::Path,
+    exec_dir: &std::path::Path,
+    relative: &str,
+) -> Result<(), &'static str> {
     let Some(venv_dir) = relative.split('/').next().filter(|dir| !dir.is_empty()) else {
         return Err("has no virtualenv directory");
     };
     // Presence only. Its CONTENTS are never read: it is repository content,
     // and nothing a repository writes should influence what gets executed.
-    match sandbox_join_canonical(repo, &format!("{venv_dir}/pyvenv.cfg")) {
+    match sandbox_join_canonical(exec_dir, &format!("{venv_dir}/pyvenv.cfg")) {
         Ok(cfg) if cfg.is_file() => {}
         _ => return Err("is not inside a virtualenv (no pyvenv.cfg)"),
     }
-    let Ok(interpreter) = sandbox_join(repo, relative) else {
+    let Ok(interpreter) = sandbox_join(exec_dir, relative) else {
         return Err("is not a repository-relative path");
     };
     if !interpreter.is_file() {
         return Err("is not a repository file");
     }
-    if !resolves_to_trusted_python(repo, &interpreter) {
+    if !resolves_to_trusted_python(repo_root, &interpreter) {
         return Err("does not resolve to a Python interpreter outside the repository");
     }
     Ok(())
 }
 
-fn validate_venv_interpreter(
-    repo: &std::path::Path,
+fn validate_venv_interpreter_in_dir(
+    repo_root: &std::path::Path,
+    exec_dir: &std::path::Path,
     relative: &str,
     kind: ManviActionKind,
 ) -> Result<(), String> {
-    check_venv_interpreter(repo, relative).map_err(|detail| {
+    check_venv_interpreter_in_dir(repo_root, exec_dir, relative).map_err(|detail| {
         format!(
             "MANVI {} action refused: virtualenv interpreter '{relative}' {detail}; Waylode will not execute it",
             kind.label()
@@ -8106,15 +8131,51 @@ fn npm_run_is_verification(args: &[String]) -> bool {
 
 fn local_js_runner(args: &[String], flag_index: usize) -> bool {
     matches!(
-        (
-            args.get(flag_index).map(String::as_str),
-            args.get(flag_index + 1).map(String::as_str)
-        ),
-        (
-            Some("--no" | "--no-install"),
-            Some("vitest" | "jest" | "c8" | "nyc")
-        )
-    )
+        args.get(flag_index).map(String::as_str),
+        Some("--no" | "--no-install")
+    ) && args
+        .get(flag_index + 1)
+        .map(String::as_str)
+        .is_some_and(|tool| JS_LOCAL_RUNNERS.contains(&tool))
+}
+
+fn pnpm_or_yarn_local_exec(args: &[String]) -> bool {
+    let Some(program) = args.first().map(|s| normalized_program(s)) else {
+        return false;
+    };
+    if !matches!(program.as_str(), "pnpm" | "yarn") {
+        return false;
+    }
+    // `pnpm exec <tool>` and `yarn exec <tool>` run only local workspace
+    // binaries (never auto-downloading from the registry like `npm exec`).
+    args.get(2)
+        .map(String::as_str)
+        .is_some_and(|tool| JS_LOCAL_RUNNERS.contains(&tool))
+}
+
+fn uv_or_poetry_coverage_allowed(args: &[String], kind: ManviActionKind) -> bool {
+    if !matches!(
+        kind,
+        ManviActionKind::Coverage | ManviActionKind::CoverageGenerator
+    ) {
+        return false;
+    }
+    if args.get(1).map(String::as_str) != Some("run") {
+        return false;
+    }
+    let Some(tool) = args.get(2).map(String::as_str) else {
+        return false;
+    };
+    if !PYTHON_COVERAGE_RUNNERS.contains(&tool) {
+        return false;
+    }
+    if tool == "coverage" {
+        return args
+            .get(3)
+            .map(String::as_str)
+            .is_some_and(|sub| COVERAGE_EXPORT_SUBCOMMANDS.contains(&sub));
+    }
+    true
 }
 
 fn build_tool_tasks_allowed(args: &[String], kind: ManviActionKind) -> bool {
@@ -8176,7 +8237,8 @@ fn node_package_command_allowed(args: &[String], kind: ManviActionKind) -> bool 
             "run" => npm_run_is_verification(args),
             // npm exec may otherwise download a missing package. `--no` makes
             // this a local-dependency-only execution on supported npm builds.
-            "exec" => local_js_runner(args, 2),
+            // pnpm exec and yarn exec are strictly local-only.
+            "exec" => local_js_runner(args, 2) || pnpm_or_yarn_local_exec(args),
             _ => false,
         },
         // Generation may additionally install the missing coverage provider.
@@ -8184,7 +8246,7 @@ fn node_package_command_allowed(args: &[String], kind: ManviActionKind) -> bool 
         ManviActionKind::CoverageGenerator => match subcommand.as_str() {
             "test" => true,
             "run" => npm_run_is_verification(args),
-            "exec" => local_js_runner(args, 2),
+            "exec" => local_js_runner(args, 2) || pnpm_or_yarn_local_exec(args),
             "install" | "i" | "add" => node_coverage_provider_install_allowed(args),
             _ => false,
         },
@@ -8341,8 +8403,9 @@ pub(crate) fn validate_manvi_action(args: &[String], kind: ManviActionKind) -> R
             matches!(
                 kind,
                 ManviActionKind::Coverage | ManviActionKind::CoverageGenerator
-            ) && command_is_one_of(args, &["run", "report", "html", "xml", "json", "lcov"])
+            ) && command_is_one_of(args, COVERAGE_EXPORT_SUBCOMMANDS)
         }
+        "uv" | "poetry" => uv_or_poetry_coverage_allowed(args, kind),
         "go" => match kind {
             ManviActionKind::Health => command_is_one_of(args, &["get", "mod", "test", "list"]),
             ManviActionKind::Coverage | ManviActionKind::CoverageGenerator => {
@@ -8427,6 +8490,51 @@ pub(crate) fn validate_manvi_action(args: &[String], kind: ManviActionKind) -> R
     Ok(())
 }
 
+/// Canonicalizes an optional repository-relative working directory before
+/// spawning a MANVI action. Rejects control characters, absolute paths, `..`
+/// traversal, symlinks resolving outside the repository, and non-directories.
+pub(crate) fn resolve_manvi_cwd(
+    repo: &std::path::Path,
+    cwd: Option<&str>,
+    kind: ManviActionKind,
+) -> Result<std::path::PathBuf, String> {
+    let Some(raw) = cwd else {
+        return Ok(repo.to_path_buf());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(repo.to_path_buf());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(format!(
+            "MANVI {} action refused: working directory cannot contain control characters",
+            kind.label()
+        ));
+    }
+    if has_parent_or_absolute_path(trimmed) {
+        return Err(format!(
+            "MANVI {} action refused: working directory '{}' must stay inside the open repository",
+            kind.label(),
+            trimmed
+        ));
+    }
+    let resolved = sandbox_join_canonical(repo, trimmed).map_err(|e| {
+        format!(
+            "MANVI {} action refused: working directory '{}' escapes the open repository: {e}",
+            kind.label(),
+            trimmed
+        )
+    })?;
+    if !resolved.is_dir() {
+        return Err(format!(
+            "MANVI {} action refused: working directory '{}' is not a directory inside the open repository",
+            kind.label(),
+            trimmed
+        ));
+    }
+    Ok(resolved)
+}
+
 /// Resolves every path-bearing option the supported tools can write or read.
 /// Lexical checks above reject obvious `/` and `..` escapes; canonical
 /// resolution here also refuses a repository symlink that points outside.
@@ -8435,6 +8543,18 @@ pub(crate) fn validate_manvi_paths(
     args: &[String],
     kind: ManviActionKind,
 ) -> Result<(), String> {
+    validate_manvi_paths_in_cwd(repo, None, args, kind).map(|_| ())
+}
+
+/// Same as [`validate_manvi_paths`], but canonicalizes an optional
+/// repository-relative `cwd` first and resolves `repo_local_program` paths and
+/// path-bearing arguments relative to that validated working directory.
+pub(crate) fn validate_manvi_paths_in_cwd(
+    repo: &std::path::Path,
+    cwd: Option<&str>,
+    args: &[String],
+    kind: ManviActionKind,
+) -> Result<std::path::PathBuf, String> {
     const NEXT_PATH_FLAGS: &[&str] = &[
         "--manifest-path",
         "--output-path",
@@ -8471,21 +8591,24 @@ pub(crate) fn validate_manvi_paths(
         "--coverage=",
     ];
 
+    let exec_dir = resolve_manvi_cwd(repo, cwd, kind)?;
+
     let program_raw = args.first().map(String::as_str).unwrap_or_default();
     // Programs that are files in the repository rather than names on PATH:
     // build wrappers, the project virtualenv's interpreter, vendored phpunit.
     // The allowlist has already pinned the spelling; this proves the path
-    // resolves to a real file that has not been symlinked out of the tree.
+    // resolves to a real file inside `exec_dir` (and `repo`) that has not been
+    // symlinked out of the tree.
     if program_is_repo_local(program_raw) {
         let normalized = program_raw.replace('\\', "/");
         let relative = normalized.trim_prefix("./");
         // The virtualenv interpreter is validated on its own terms; every
-        // other repository-local program must canonically resolve inside the
-        // tree. Both fall through to the argument checks below.
+        // other repository-local program must canonically resolve inside
+        // `exec_dir` (which is already proven canonical inside `repo`).
         if repo_local_program(&normalized_program(program_raw)) == Some("python") {
-            validate_venv_interpreter(repo, relative, kind)?;
+            validate_venv_interpreter_in_dir(repo, &exec_dir, relative, kind)?;
         } else {
-            let wrapper = sandbox_join_canonical(repo, relative).map_err(|e| {
+            let wrapper = sandbox_join_canonical(&exec_dir, relative).map_err(|e| {
                 format!(
                     "MANVI {} action refused: wrapper '{}' escapes the open repository: {e}",
                     kind.label(),
@@ -8539,7 +8662,7 @@ pub(crate) fn validate_manvi_paths(
                 kind.label()
             ));
         }
-        sandbox_join_canonical(repo, value).map_err(|e| {
+        sandbox_join_canonical(&exec_dir, value).map_err(|e| {
             format!(
                 "MANVI {} action refused: path '{}' escapes the open repository: {e}",
                 kind.label(),
@@ -8547,7 +8670,7 @@ pub(crate) fn validate_manvi_paths(
             )
         })?;
     }
-    Ok(())
+    Ok(exec_dir)
 }
 
 #[cfg(test)]
@@ -12255,6 +12378,7 @@ mod tests {
             &["npm".into(), "test".into()],
             ManviActionKind::Health,
             Some(5),
+            None,
         )
         .expect("an allowed shape should run to an ordinary process result");
         assert!(
@@ -12349,6 +12473,152 @@ mod tests {
             chdir_err.contains("escapes the open repository"),
             "{chdir_err}"
         );
+    }
+
+    #[test]
+    fn manvi_cwd_resolution_rejects_traversal_absolute_control_and_non_directories() {
+        let dir = TempDir::new().unwrap();
+        init_test_repo(dir.path());
+        std::fs::create_dir_all(dir.path().join("apps/web")).unwrap();
+        std::fs::write(dir.path().join("apps/web/file.txt"), "hi").unwrap();
+        let repo = validate_repo(dir.path().to_str().unwrap()).unwrap();
+
+        // Valid relative subdirectory resolves inside repo
+        let resolved =
+            resolve_manvi_cwd(&repo, Some("apps/web"), ManviActionKind::CoverageGenerator)
+                .expect("valid subdir");
+        assert!(resolved.ends_with("apps/web"));
+
+        // None or empty resolves to repo root
+        assert_eq!(
+            resolve_manvi_cwd(&repo, None, ManviActionKind::CoverageGenerator).unwrap(),
+            repo
+        );
+        assert_eq!(
+            resolve_manvi_cwd(&repo, Some(""), ManviActionKind::CoverageGenerator).unwrap(),
+            repo
+        );
+
+        // Traversal, absolute paths, control characters, missing dirs, and files are refused
+        for bad in [
+            "../outside",
+            "apps/../../outside",
+            "/etc",
+            "apps\0/web",
+            "apps\nweb",
+            "apps/missing",
+            "apps/web/file.txt",
+        ] {
+            assert!(
+                resolve_manvi_cwd(&repo, Some(bad), ManviActionKind::CoverageGenerator).is_err(),
+                "cwd {bad:?} must be refused"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let outside = TempDir::new().unwrap();
+            std::os::unix::fs::symlink(outside.path(), dir.path().join("apps/escape")).unwrap();
+            let err = resolve_manvi_cwd(
+                &repo,
+                Some("apps/escape"),
+                ManviActionKind::CoverageGenerator,
+            )
+            .unwrap_err();
+            assert!(err.contains("escapes the open repository"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manvi_cwd_paths_reject_repo_internal_venv_symlink_and_allow_nested_tools() {
+        let dir = TempDir::new().unwrap();
+        init_test_repo(dir.path());
+        std::fs::create_dir_all(dir.path().join("services/api/.venv/bin")).unwrap();
+        std::fs::create_dir_all(dir.path().join("services/api/vendor/bin")).unwrap();
+        std::fs::write(dir.path().join("services/api/evil.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(
+            dir.path().join("services/api/vendor/bin/phpunit"),
+            "#!/bin/sh\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("services/api/evil.sh"),
+            dir.path().join("services/api/.venv/bin/python"),
+        )
+        .unwrap();
+
+        let repo = validate_repo(dir.path().to_str().unwrap()).unwrap();
+        let _cwd = resolve_manvi_cwd(
+            &repo,
+            Some("services/api"),
+            ManviActionKind::CoverageGenerator,
+        )
+        .unwrap();
+
+        // A nested .venv/bin/python symlink pointing to another file inside the repo must be refused
+        let venv_args = vec![
+            ".venv/bin/python".into(),
+            "-m".into(),
+            "pytest".into(),
+            "--cov".into(),
+        ];
+        assert!(
+            validate_manvi_paths_in_cwd(
+                &repo,
+                Some("services/api"),
+                &venv_args,
+                ManviActionKind::CoverageGenerator
+            )
+            .is_err(),
+            "repo-internal .venv/bin/python symlink must be refused"
+        );
+
+        // Nested vendor/bin/phpunit inside valid cwd must be allowed
+        let phpunit_args = vec![
+            "vendor/bin/phpunit".into(),
+            "--coverage-clover".into(),
+            "coverage.xml".into(),
+        ];
+        validate_manvi_action(&phpunit_args, ManviActionKind::CoverageGenerator)
+            .expect("vendor/bin/phpunit allowed");
+        validate_manvi_paths_in_cwd(
+            &repo,
+            Some("services/api"),
+            &phpunit_args,
+            ManviActionKind::CoverageGenerator,
+        )
+        .expect("nested vendor/bin/phpunit path allowed in cwd");
+    }
+
+    #[test]
+    fn manvi_coverage_allowlist_bounds_uv_and_poetry_runners() {
+        let allowed: &[&[&str]] = &[
+            &["uv", "run", "pytest", "--cov", "--cov-report=xml"],
+            &["uv", "run", "coverage", "xml", "-o", "coverage.xml"],
+            &["poetry", "run", "pytest", "--cov", "--cov-report=xml"],
+            &["poetry", "run", "coverage", "lcov", "-o", "coverage.lcov"],
+        ];
+        for argv in allowed {
+            let owned: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            validate_manvi_action(&owned, ManviActionKind::CoverageGenerator)
+                .unwrap_or_else(|e| panic!("expected {argv:?} to be allowed, got: {e}"));
+        }
+
+        let refused: &[&[&str]] = &[
+            &["uv", "run", "bash", "-c", "id"],
+            &["uv", "run", "--with", "evil", "pytest"],
+            &["uv", "pip", "install", "requests"],
+            &["poetry", "run", "python", "-c", "print(1)"],
+            &["poetry", "add", "evil"],
+        ];
+        for argv in refused {
+            let owned: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                validate_manvi_action(&owned, ManviActionKind::CoverageGenerator).is_err(),
+                "expected {argv:?} to be refused"
+            );
+        }
     }
 
     /// The exclusion GitPulse appends when it recovers a pytest collection

@@ -691,9 +691,16 @@ pub async fn cmd_manvi_run_action(
     args: Vec<String>,
     action_kind: crate::terminal::ManviActionKind,
     timeout_secs: Option<u64>,
+    cwd: Option<String>,
 ) -> Result<crate::terminal::TerminalRunResult, IpcError> {
     off_thread(move || {
-        crate::terminal::run_manvi_action(&repo_path, &args, action_kind, timeout_secs)
+        crate::terminal::run_manvi_action(
+            &repo_path,
+            &args,
+            action_kind,
+            timeout_secs,
+            cwd.as_deref(),
+        )
     })
     .await
 }

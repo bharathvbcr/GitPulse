@@ -192,6 +192,32 @@ impl CoverageTotals {
     }
 }
 
+/// A coverage command paired with an optional repository-relative working
+/// directory. `cwd: None` runs at the repository root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedCoverageCommand {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    pub command: String,
+}
+
+impl ScopedCoverageCommand {
+    pub(crate) fn root(command: impl Into<String>) -> Self {
+        Self {
+            cwd: None,
+            command: command.into(),
+        }
+    }
+
+    pub(crate) fn in_dir(dir: &str, command: impl Into<String>) -> Self {
+        let trimmed = dir.trim().trim_matches('/');
+        Self {
+            cwd: (!trimmed.is_empty()).then(|| trimmed.to_string()),
+            command: command.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CoverageFamilyStatus {
     pub family: String,
@@ -203,10 +229,10 @@ pub struct CoverageFamilyStatus {
     /// Repo-aware commands that produce artifacts this family can parse.
     /// Empty when GitPulse cannot plan a no-shell command for the layout.
     /// Planned even when `found` is true so a stale report can be regenerated.
-    pub suggested_commands: Vec<String>,
+    pub suggested_commands: Vec<ScopedCoverageCommand>,
     /// Tool-install steps MANVI must run before `suggested_commands` when
     /// `tool_ready` is false (e.g. `cargo install cargo-llvm-cov --locked`).
-    pub setup_commands: Vec<String>,
+    pub setup_commands: Vec<ScopedCoverageCommand>,
     /// True when a version probe confirmed the generator toolchain. False
     /// means setup is required; it is never reported as a successful generate.
     pub tool_ready: bool,
@@ -399,11 +425,16 @@ static COVERAGE_CACHE: std::sync::OnceLock<
 /// Monotonic insertion counter for FIFO eviction order.
 static CACHE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Schema version mixed into [`limits_tag`] so cached reports are cleanly
+/// invalidated whenever the `CoverageReport` payload shape changes.
+const COVERAGE_CACHE_SCHEMA_VERSION: u64 = 2;
+
 fn limits_tag(limits: &ScanLimits) -> u64 {
     // Stable across processes for identical limit values; only used to
     // distinguish limit sets from each other, never persisted.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in [
+        COVERAGE_CACHE_SCHEMA_VERSION,
         limits.max_artifact_bytes,
         limits.max_artifacts as u64,
         limits.max_files as u64,
@@ -548,7 +579,7 @@ impl CoverageScanner {
                     overall: CoverageTotals::default(),
                     // An empty report from a cut listing is "unknown", not a
                     // clean "nothing to scan".
-                    truncated: detected.listing_partial,
+                    truncated: detected.discovery.listing_partial,
                     limit_notices: Vec::new(),
                     go_modules: Vec::new(),
                     go_modules_partial: false,
@@ -557,22 +588,11 @@ impl CoverageScanner {
             ));
         }
 
-        let mut truncated = detected.listing_partial;
+        let mut truncated = detected.discovery.listing_partial;
         let mut limit_notices: Vec<CoverageScanLimit> = Vec::new();
         let candidates = {
-            let mut c = collect_candidates(
-                &families,
-                &detected.cargo_dirs,
-                &detected.go_mod_dirs,
-                &detected.jvm_dirs,
-            );
-            if extend_directory_candidates(
-                &repo,
-                &families,
-                &detected.cargo_dirs,
-                &detected.jvm_dirs,
-                &mut c,
-            ) {
+            let mut c = collect_candidates(&families, &detected.discovery);
+            if extend_directory_candidates(&repo, &families, &detected.discovery, &mut c) {
                 // A probed directory dropped an artifact-shaped entry beyond
                 // the MAX_DIR_ENTRIES window; readdir order is arbitrary, so
                 // real artifacts may have been left unseen.
@@ -586,8 +606,12 @@ impl CoverageScanner {
         // and starve families whose real artifacts sit later in the list.
         let mut present: Vec<Candidate> = Vec::new();
         let mut absent: Vec<Candidate> = Vec::new();
+        let mut python_coverage_db_dirs: BTreeSet<String> = BTreeSet::new();
         for cand in candidates {
             if repo.join(&cand.rel).metadata().is_ok() {
+                if cand.format == CoverageFormat::CoveragePyDb {
+                    python_coverage_db_dirs.insert(rel_parent_dir(&cand.rel));
+                }
                 present.push(cand);
             } else {
                 absent.push(cand);
@@ -656,7 +680,7 @@ impl CoverageScanner {
             fill_suggested_commands(
                 &repo,
                 &mut report.families,
-                CoverageCommandLayout::from_scan(&detected),
+                CoverageCommandLayout::from_scan(&detected, &python_coverage_db_dirs),
             );
             return Ok((report, maps));
         }
@@ -896,7 +920,7 @@ impl CoverageScanner {
         fill_suggested_commands(
             &repo,
             &mut family_list,
-            CoverageCommandLayout::from_scan(&detected),
+            CoverageCommandLayout::from_scan(&detected, &python_coverage_db_dirs),
         );
 
         // Populated for exactly the repositories whose plan contains a
@@ -910,7 +934,8 @@ impl CoverageScanner {
         // Keying this on an empty listing alone missed the first case
         // entirely: a workspace plans the root command however many modules
         // the listing found.
-        let go_root_command_planned = detected.go_work_at_root || detected.go_mod_dirs.is_empty();
+        let go_root_command_planned =
+            detected.discovery.go_work_at_root || detected.discovery.dirs_for("go").is_empty();
         let (go_modules, go_modules_partial) =
             if go_root_command_planned && family_list.iter().any(|f| f.family == "go") {
                 discover_go_modules(&repo)
@@ -1399,10 +1424,31 @@ fn manifest_is_file(repo: &Path, rel: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn read_root_package_json(repo: &Path) -> Option<serde_json::Value> {
-    let path = sandbox_join_canonical(repo, "package.json").ok()?;
+fn join_rel(dir: &str, rel: &str) -> String {
+    let dir = dir.trim().trim_matches('/');
+    let rel = rel.trim().trim_start_matches('/');
+    if dir.is_empty() {
+        rel.to_string()
+    } else if rel.is_empty() {
+        dir.to_string()
+    } else {
+        format!("{dir}/{rel}")
+    }
+}
+
+fn manifest_is_file_in(repo: &Path, dir: &str, rel: &str) -> bool {
+    manifest_is_file(repo, &join_rel(dir, rel))
+}
+
+fn read_package_json_in(repo: &Path, dir: &str) -> Option<serde_json::Value> {
+    let rel = join_rel(dir, "package.json");
+    let path = sandbox_join_canonical(repo, &rel).ok()?;
     let bytes = read_capped(&path, MAX_PACKAGE_JSON_BYTES).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+fn read_root_package_json(repo: &Path) -> Option<serde_json::Value> {
+    read_package_json_in(repo, "")
 }
 
 fn package_has_dep(pkg: &serde_json::Value, name: &str) -> bool {
@@ -1424,44 +1470,186 @@ fn javascript_has_vitest_coverage_provider(pkg: &serde_json::Value) -> bool {
         .any(|provider| package_has_dep(pkg, provider))
 }
 
-fn javascript_coverage_commands(repo: &Path) -> Vec<String> {
-    let mut commands = Vec::new();
-    let Some(pkg) = read_root_package_json(repo) else {
-        return commands;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum JsPackageManager {
+    Npm,
+    Pnpm,
+    Yarn,
+    Bun,
+}
+
+impl JsPackageManager {
+    fn program(self) -> &'static str {
+        match self {
+            Self::Npm => "npm",
+            Self::Pnpm => "pnpm",
+            Self::Yarn => "yarn",
+            Self::Bun => "bun",
+        }
+    }
+
+    fn from_package_manager_field(pkg: &serde_json::Value) -> Option<Self> {
+        let raw = pkg.get("packageManager")?.as_str()?.trim();
+        let name = raw.split('@').next()?.trim().to_ascii_lowercase();
+        match name.as_str() {
+            "pnpm" => Some(Self::Pnpm),
+            "yarn" => Some(Self::Yarn),
+            "bun" => Some(Self::Bun),
+            "npm" => Some(Self::Npm),
+            _ => None,
+        }
+    }
+
+    fn run_script(self, script: &str) -> String {
+        format!("{} run {script}", self.program())
+    }
+
+    fn exec_local(self, tool: &str, args: &str) -> String {
+        match self {
+            Self::Npm | Self::Bun => format!("npx --no-install {tool} {args}"),
+            Self::Pnpm => format!("pnpm exec {tool} {args}"),
+            Self::Yarn => format!("yarn exec {tool} {args}"),
+        }
+    }
+
+    fn install_dev(self, package: &str) -> String {
+        match self {
+            Self::Npm => format!("npm install --save-dev {package}"),
+            Self::Pnpm => format!("pnpm add -D {package}"),
+            Self::Yarn => format!("yarn add -D {package}"),
+            Self::Bun => format!("bun add -D {package}"),
+        }
+    }
+}
+
+fn detect_js_package_manager(
+    repo: &Path,
+    sub_dir: &str,
+    pkg: Option<&serde_json::Value>,
+) -> JsPackageManager {
+    if let Some(pkg) = pkg {
+        if let Some(pm) = JsPackageManager::from_package_manager_field(pkg) {
+            return pm;
+        }
+    }
+    if !sub_dir.is_empty() {
+        if let Some(root_pkg) = read_root_package_json(repo) {
+            if let Some(pm) = JsPackageManager::from_package_manager_field(&root_pkg) {
+                return pm;
+            }
+        }
+    }
+    let dirs_to_check: [&str; 2] = if sub_dir.is_empty() {
+        ["", ""]
+    } else {
+        [sub_dir, ""]
     };
-    // Prefer a declared coverage script over a generic vitest/jest argv.
+    for dir in dirs_to_check {
+        if manifest_is_file_in(repo, dir, "pnpm-lock.yaml") {
+            return JsPackageManager::Pnpm;
+        }
+        if manifest_is_file_in(repo, dir, "yarn.lock") {
+            return JsPackageManager::Yarn;
+        }
+        if manifest_is_file_in(repo, dir, "bun.lock") || manifest_is_file_in(repo, dir, "bun.lockb")
+        {
+            return JsPackageManager::Bun;
+        }
+        if manifest_is_file_in(repo, dir, "package-lock.json") {
+            return JsPackageManager::Npm;
+        }
+        if dir.is_empty() {
+            break;
+        }
+    }
+    if manifest_is_file(repo, "pnpm-workspace.yaml") {
+        return JsPackageManager::Pnpm;
+    }
+    JsPackageManager::Npm
+}
+
+fn javascript_subproject_commands(
+    repo: &Path,
+    sub_dir: &str,
+    pkg: &serde_json::Value,
+    pm: JsPackageManager,
+) -> Vec<ScopedCoverageCommand> {
+    let mut commands = Vec::new();
+    // Prefer a declared coverage script over a generic runner argv.
     // `coverage` is the historical name; `test:coverage` is the npm
     // convention ScholarLM and others actually ship. Do not pick every
     // script whose name contains "coverage" (`test:rust:coverage` is not
     // a JavaScript generator). Never invent `npx --no-install vitest|jest`
-    // when the checkout has no local runner — npx then fails with
-    // "missing packages and no YES option" or a missing coverage provider.
-    if package_script(&pkg, "coverage").is_some() {
-        commands.push("npm run coverage".into());
-    } else if package_script(&pkg, "test:coverage").is_some() {
-        commands.push("npm run test:coverage".into());
+    // when the checkout has no local runner.
+    if package_script(pkg, "coverage").is_some() {
+        commands.push(ScopedCoverageCommand::in_dir(
+            sub_dir,
+            pm.run_script("coverage"),
+        ));
+    } else if package_script(pkg, "test:coverage").is_some() {
+        commands.push(ScopedCoverageCommand::in_dir(
+            sub_dir,
+            pm.run_script("test:coverage"),
+        ));
     } else {
-        if package_has_dep(&pkg, "vitest") && javascript_has_vitest_coverage_provider(&pkg) {
-            commands.push("npx --no-install vitest run --coverage".into());
+        if package_has_dep(pkg, "vitest") && javascript_has_vitest_coverage_provider(pkg) {
+            commands.push(ScopedCoverageCommand::in_dir(
+                sub_dir,
+                pm.exec_local("vitest", "run --coverage"),
+            ));
         }
-        if package_has_dep(&pkg, "jest") || package_has_dep(&pkg, "@jest/core") {
-            commands.push("npx --no-install jest --coverage".into());
+        if package_has_dep(pkg, "jest") || package_has_dep(pkg, "@jest/core") {
+            commands.push(ScopedCoverageCommand::in_dir(
+                sub_dir,
+                pm.exec_local("jest", "--coverage"),
+            ));
+        }
+        if package_has_dep(pkg, "c8") && package_script(pkg, "test").is_some() {
+            commands.push(ScopedCoverageCommand::in_dir(
+                sub_dir,
+                pm.exec_local("c8", &format!("--reporter=lcov {} test", pm.program())),
+            ));
+        }
+        if package_has_dep(pkg, "nyc") && package_script(pkg, "test").is_some() {
+            commands.push(ScopedCoverageCommand::in_dir(
+                sub_dir,
+                pm.exec_local("nyc", &format!("--reporter=lcov {} test", pm.program())),
+            ));
+        }
+        if commands.is_empty()
+            && pm == JsPackageManager::Bun
+            && (package_script(pkg, "test").is_some()
+                || package_has_dep(pkg, "bun-types")
+                || manifest_is_file_in(repo, sub_dir, "bunfig.toml"))
+        {
+            commands.push(ScopedCoverageCommand::in_dir(
+                sub_dir,
+                "bun test --coverage",
+            ));
         }
     }
     commands
 }
 
-fn javascript_unready_detail(repo: &Path) -> String {
-    match read_root_package_json(repo) {
-        None => "No package.json coverage script or local vitest/jest runner.".into(),
-        Some(pkg)
-            if package_has_dep(&pkg, "vitest") && !javascript_has_vitest_coverage_provider(&pkg) =>
-        {
-            "Vitest is present but no coverage provider (@vitest/coverage-v8 or @vitest/coverage-istanbul) is declared.".into()
+fn javascript_unready_detail(repo: &Path, sub_dirs: &[String]) -> String {
+    let mut saw_pkg = false;
+    let check_dirs: Vec<String> = if sub_dirs.is_empty() {
+        vec![String::new()]
+    } else {
+        sub_dirs.to_vec()
+    };
+    for dir in check_dirs {
+        if let Some(pkg) = read_package_json_in(repo, &dir) {
+            saw_pkg = true;
+            if package_has_dep(&pkg, "vitest") && !javascript_has_vitest_coverage_provider(&pkg) {
+                return "Vitest is present but no coverage provider (@vitest/coverage-v8 or @vitest/coverage-istanbul) is declared.".into();
+            }
         }
-        Some(_) => {
-            "No coverage script or local vitest/jest coverage runner in package.json.".into()
-        }
+    }
+    if !saw_pkg {
+        "No package.json coverage script or local vitest/jest runner.".into()
+    } else {
+        "No coverage script or local vitest/jest/c8/nyc/bun coverage runner in package.json.".into()
     }
 }
 
@@ -1788,19 +1976,29 @@ fn rust_coverage_commands(repo: &Path, cargo_dirs: &[String]) -> Vec<String> {
 /// platform is still recognized on the other.
 /// The project's existing virtualenv interpreter, if one is checked out.
 ///
-/// Presence is not enough: the interpreter must also pass the same trust rule
-/// the command gate applies before executing it, or planning a command around
-/// it would produce a step that is guaranteed to be refused.
-fn existing_venv_python(repo: &Path) -> Result<Option<&'static str>, &'static str> {
+/// Discovers a trusted virtualenv interpreter inside a repository root or
+/// nested subproject directory (`sub_dir = ""` for root).
+fn existing_venv_python_in_dir(
+    repo: &Path,
+    sub_dir: &str,
+) -> Result<Option<&'static str>, &'static str> {
+    let exec_dir = if sub_dir.is_empty() {
+        repo.to_path_buf()
+    } else {
+        let Ok(canon) = sandbox_join_canonical(repo, sub_dir) else {
+            return Ok(None);
+        };
+        canon
+    };
     let mut rejection = None;
     for rel in VENV_PYTHON_RELPATHS.iter().copied() {
         // Lexical existence check: a virtualenv interpreter is a symlink out
         // to the host toolchain by construction, so canonical containment
         // (`manifest_is_file`) would report every real virtualenv as absent.
-        if !repo.join(rel).is_file() {
+        if !exec_dir.join(rel).is_file() {
             continue;
         }
-        match crate::terminal::check_venv_interpreter(repo, rel) {
+        match crate::terminal::check_venv_interpreter_in_dir(repo, &exec_dir, rel) {
             Ok(()) => return Ok(Some(rel)),
             Err(reason) => rejection = Some(reason),
         }
@@ -1811,27 +2009,85 @@ fn existing_venv_python(repo: &Path) -> Result<Option<&'static str>, &'static st
     }
 }
 
-/// True when the virtualenv actually has pytest installed.
-///
-/// Decided from the filesystem, never by running the interpreter. Probing with
-/// `python -m pytest --version` cost 0.1s from a shell and hung *indefinitely*
-/// in the installed app: a Finder-launched bundle executing an unsigned
-/// interpreter reached through a symlink chain into the host toolchain never
-/// returned, and `TOOL_PROBE_TIMEOUT` did not bound it, so the whole coverage
-/// scan wedged on any repository that had a virtualenv. A scan must never be
-/// able to hang on an optional readiness check; `pip install pytest` writes
-/// the console script next to the interpreter, so its presence answers the
-/// same question for free.
+/// True when the virtualenv actually has pytest installed (filesystem-only).
 fn interpreter_has_pytest(repo: &Path, python_rel: &str) -> bool {
-    interpreter_has_console_script(repo, python_rel, "pytest")
+    interpreter_has_console_script_in(repo, "", python_rel, "pytest")
 }
 
-/// True when `pip install <tool>` has already run for this interpreter.
-///
-/// Generalized from the pytest probe so the C/C++ planner asks the same
-/// question about gcovr the same way — and, critically, inherits the same
-/// rule: never by executing the interpreter.
-fn interpreter_has_console_script(repo: &Path, python_rel: &str, tool: &str) -> bool {
+fn interpreter_has_pytest_in(repo: &Path, sub_dir: &str, python_rel: &str) -> bool {
+    interpreter_has_console_script_in(repo, sub_dir, python_rel, "pytest")
+}
+
+/// True when the virtualenv has a given package installed in its site-packages
+/// directory, checked strictly via the filesystem without executing Python.
+fn venv_has_site_package(
+    repo: &Path,
+    sub_dir: &str,
+    python_rel: &str,
+    package_prefix: &str,
+) -> bool {
+    let Some(venv_dir) = python_rel.split('/').next().filter(|d| !d.is_empty()) else {
+        return false;
+    };
+    let venv_rel = join_rel(sub_dir, venv_dir);
+    let Ok(venv_path) = sandbox_join(repo, &venv_rel) else {
+        return false;
+    };
+    let mut site_dirs = Vec::new();
+    // Windows layout: <venv>/Lib/site-packages
+    site_dirs.push(venv_path.join("Lib").join("site-packages"));
+    // Unix layouts: <venv>/lib/python3.x/site-packages and lib64/python3.x/site-packages
+    for lib_name in ["lib", "lib64"] {
+        let lib_dir = venv_path.join(lib_name);
+        if let Ok(entries) = std::fs::read_dir(&lib_dir) {
+            for entry in entries.flatten().take(MAX_DIR_ENTRIES) {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with("python") {
+                    site_dirs.push(entry.path().join("site-packages"));
+                }
+            }
+        }
+    }
+    let prefix_lower = package_prefix.to_ascii_lowercase();
+    let dist_prefix = format!("{prefix_lower}-");
+    for site in site_dirs {
+        if site.join(package_prefix).exists() {
+            return true;
+        }
+        if let Ok(entries) = std::fs::read_dir(&site) {
+            for entry in entries.flatten().take(1024) {
+                let name = entry.file_name();
+                let lower = name.to_string_lossy().to_ascii_lowercase();
+                if lower == prefix_lower
+                    || lower.starts_with(&dist_prefix)
+                        && (lower.ends_with(".dist-info") || lower.ends_with(".egg-info"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Filesystem-only check for `pytest-cov` inside a virtualenv's site-packages.
+fn interpreter_has_pytest_cov_in(repo: &Path, sub_dir: &str, python_rel: &str) -> bool {
+    venv_has_site_package(repo, sub_dir, python_rel, "pytest_cov")
+}
+
+/// Filesystem-only check for `coverage` (`coverage.py`) inside a virtualenv.
+fn interpreter_has_coverage_in(repo: &Path, sub_dir: &str, python_rel: &str) -> bool {
+    interpreter_has_console_script_in(repo, sub_dir, python_rel, "coverage")
+        || venv_has_site_package(repo, sub_dir, python_rel, "coverage")
+}
+
+fn interpreter_has_console_script_in(
+    repo: &Path,
+    sub_dir: &str,
+    python_rel: &str,
+    tool: &str,
+) -> bool {
     let Some((bin_dir, _)) = python_rel.rsplit_once('/') else {
         return false;
     };
@@ -1842,10 +2098,203 @@ fn interpreter_has_console_script(repo: &Path, python_rel: &str, tool: &str) -> 
         [tool, exe.as_str()]
     };
     candidates.iter().any(|name| {
-        sandbox_join(repo, &format!("{bin_dir}/{name}"))
+        let rel = join_rel(sub_dir, &format!("{bin_dir}/{name}"));
+        sandbox_join(repo, &rel)
             .map(|path| path.is_file())
             .unwrap_or(false)
     })
+}
+
+/// Reads bounded text from a manifest file inside `sub_dir`.
+fn read_manifest_text_in(repo: &Path, sub_dir: &str, filename: &str) -> Option<String> {
+    let rel = join_rel(sub_dir, filename);
+    let path = sandbox_join_canonical(repo, &rel).ok()?;
+    let bytes = read_capped(&path, MAX_PACKAGE_JSON_BYTES).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Parses `testpaths` from `[tool.pytest.ini_options]` in `pyproject.toml` and
+/// `[tool:pytest]` in `setup.cfg` for `sub_dir`.
+fn python_configured_testpaths(repo: &Path, sub_dir: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Some(text) = read_manifest_text_in(repo, sub_dir, "pyproject.toml") {
+        let mut in_section = false;
+        let mut collecting_array = false;
+        let mut array_buf = String::new();
+        for raw_line in text.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                if collecting_array {
+                    collecting_array = false;
+                }
+                let header = line[1..line.len() - 1].trim();
+                in_section = header == "tool.pytest.ini_options";
+                continue;
+            }
+            if !in_section {
+                continue;
+            }
+            if collecting_array {
+                array_buf.push(' ');
+                array_buf.push_str(line);
+                if line.contains(']') {
+                    collecting_array = false;
+                    extract_quoted_items(&array_buf, &mut paths);
+                    array_buf.clear();
+                }
+                continue;
+            }
+            if let Some((key, val)) = line.split_once('=') {
+                if key.trim() == "testpaths" {
+                    let val = val.trim();
+                    if val.starts_with('[') {
+                        if val.contains(']') {
+                            extract_quoted_items(val, &mut paths);
+                        } else {
+                            collecting_array = true;
+                            array_buf.clear();
+                            array_buf.push_str(val);
+                        }
+                    } else if let Some(single) = strip_quotes(val) {
+                        if !single.is_empty() {
+                            paths.push(single.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(text) = read_manifest_text_in(repo, sub_dir, "setup.cfg") {
+        let mut in_section = false;
+        let mut collecting_multiline = false;
+        for raw_line in text.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                collecting_multiline = false;
+                let header = trimmed[1..trimmed.len() - 1].trim();
+                in_section = header == "tool:pytest" || header == "pytest";
+                continue;
+            }
+            if !in_section {
+                continue;
+            }
+            let indented = raw_line.starts_with(' ') || raw_line.starts_with('\t');
+            if collecting_multiline && indented {
+                for tok in trimmed.split(|c: char| c.is_whitespace() || c == ',') {
+                    let tok = tok.trim();
+                    if !tok.is_empty() {
+                        paths.push(tok.to_string());
+                    }
+                }
+                continue;
+            }
+            collecting_multiline = false;
+            if let Some((key, val)) = trimmed.split_once('=') {
+                if key.trim() == "testpaths" {
+                    collecting_multiline = true;
+                    for tok in val.split(|c: char| c.is_whitespace() || c == ',') {
+                        let tok = tok.trim();
+                        if !tok.is_empty() {
+                            paths.push(tok.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+fn strip_quotes(s: &str) -> Option<&str> {
+    let s = s.trim();
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        Some(&s[1..s.len() - 1])
+    } else {
+        None
+    }
+}
+
+fn extract_quoted_items(buf: &str, out: &mut Vec<String>) {
+    let inner = buf
+        .trim()
+        .trim_start_matches('[')
+        .split(']')
+        .next()
+        .unwrap_or("");
+    for part in inner.split(',') {
+        if let Some(item) = strip_quotes(part.trim()) {
+            let trimmed = item.trim().trim_matches('/');
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+}
+
+fn python_uses_uv(repo: &Path, sub_dir: &str) -> bool {
+    if manifest_is_file_in(repo, sub_dir, "uv.lock")
+        || (!sub_dir.is_empty() && manifest_is_file(repo, "uv.lock"))
+    {
+        return true;
+    }
+    read_manifest_text_in(repo, sub_dir, "pyproject.toml")
+        .is_some_and(|t| t.lines().any(|l| l.trim().starts_with("[tool.uv")))
+}
+
+fn python_uses_poetry(repo: &Path, sub_dir: &str) -> bool {
+    if manifest_is_file_in(repo, sub_dir, "poetry.lock")
+        || (!sub_dir.is_empty() && manifest_is_file(repo, "poetry.lock"))
+    {
+        return true;
+    }
+    read_manifest_text_in(repo, sub_dir, "pyproject.toml")
+        .is_some_and(|t| t.lines().any(|l| l.trim().starts_with("[tool.poetry")))
+}
+
+/// True when `sub_dir` has Python tests either by standard pytest filename
+/// conventions or via `testpaths` in `pyproject.toml` / `setup.cfg`.
+fn python_subproject_has_tests(
+    repo: &Path,
+    sub_dir: &str,
+    python_test_dirs: &BTreeSet<String>,
+) -> bool {
+    let prefix = if sub_dir.is_empty() {
+        String::new()
+    } else {
+        format!("{sub_dir}/")
+    };
+    if python_test_dirs.iter().any(|dir| {
+        if sub_dir.is_empty() {
+            true
+        } else {
+            dir == sub_dir || dir.starts_with(&prefix)
+        }
+    }) {
+        return true;
+    }
+    // Check configured testpaths in pyproject.toml / setup.cfg.
+    for tp in python_configured_testpaths(repo, sub_dir) {
+        if tp.contains("..") || tp.starts_with('/') {
+            continue;
+        }
+        let rel = join_rel(sub_dir, &tp);
+        if let Ok(resolved) = sandbox_join_canonical(repo, &rel) {
+            if resolved.is_dir() || resolved.is_file() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The interpreter GitPulse creates virtualenvs with. `python3` first: on
@@ -2072,15 +2521,15 @@ fn family_present(families: &[CoverageFamilyStatus], name: &str) -> bool {
 
 #[derive(Clone)]
 struct LanguageCoveragePlan {
-    generate: Vec<String>,
-    setup: Vec<String>,
+    generate: Vec<ScopedCoverageCommand>,
+    setup: Vec<ScopedCoverageCommand>,
     tool_ready: bool,
     tool_detail: String,
     duration_hint: String,
 }
 
 impl LanguageCoveragePlan {
-    fn ready(generate: Vec<String>, duration_hint: &str) -> Self {
+    fn ready(generate: Vec<ScopedCoverageCommand>, duration_hint: &str) -> Self {
         let duration_hint = if generate.is_empty() {
             String::new()
         } else {
@@ -2093,6 +2542,16 @@ impl LanguageCoveragePlan {
             tool_detail: String::new(),
             duration_hint,
         }
+    }
+
+    fn ready_root(generate: Vec<String>, duration_hint: &str) -> Self {
+        Self::ready(
+            generate
+                .into_iter()
+                .map(ScopedCoverageCommand::root)
+                .collect(),
+            duration_hint,
+        )
     }
 
     /// No generate command: the UI shows `tool_detail` and does not offer a
@@ -2113,7 +2572,10 @@ fn rust_coverage_plan(
     cargo_dirs: &[String],
     llvm_cov_ready: bool,
 ) -> LanguageCoveragePlan {
-    let generate = rust_coverage_commands(repo, cargo_dirs);
+    let generate: Vec<ScopedCoverageCommand> = rust_coverage_commands(repo, cargo_dirs)
+        .into_iter()
+        .map(ScopedCoverageCommand::root)
+        .collect();
     if generate.is_empty() {
         return LanguageCoveragePlan::unavailable(
             "No first-party Cargo.toml in this repository, so there is no crate to run cargo llvm-cov against.",
@@ -2128,8 +2590,8 @@ fn rust_coverage_plan(
     LanguageCoveragePlan {
         generate,
         setup: vec![
-            "rustup component add llvm-tools-preview".into(),
-            "cargo install cargo-llvm-cov --locked".into(),
+            ScopedCoverageCommand::root("rustup component add llvm-tools-preview"),
+            ScopedCoverageCommand::root("cargo install cargo-llvm-cov --locked"),
         ],
         tool_ready: false,
         tool_detail: "cargo-llvm-cov is not installed.".into(),
@@ -2139,160 +2601,390 @@ fn rust_coverage_plan(
     }
 }
 
-/// The one JavaScript setup step that is both bounded and correct: a checkout
-/// that already depends on vitest but declares no coverage provider. The
-/// provider is a devDependency of this project, so installing it is a
-/// repository change (package.json + lockfile), not a host change.
-///
-/// Deliberately narrow: a checkout with no test runner at all is not a missing
-/// package, it is a missing test suite, and `npm install vitest` would leave
-/// the user with a runner and nothing to run.
-fn javascript_provider_setup(repo: &Path) -> Option<(String, String)> {
-    let pkg = read_root_package_json(repo)?;
-    if !package_has_dep(&pkg, "vitest") || javascript_has_vitest_coverage_provider(&pkg) {
-        return None;
-    }
-    Some((
-        format!("npm install --save-dev {DEFAULT_JS_COVERAGE_PROVIDER}"),
-        format!(
-            "Vitest is present but no coverage provider is declared. Waylode will add {DEFAULT_JS_COVERAGE_PROVIDER} to devDependencies."
-        ),
-    ))
-}
+/// Plans JavaScript/TypeScript coverage across root and nested workspace
+/// subprojects, resolving package managers (`packageManager`, lockfiles,
+/// `pnpm-workspace.yaml`), scripts, and local runners (`vitest`, `jest`, `c8`,
+/// `nyc`, `bun`).
+fn javascript_coverage_plan_with<F>(
+    repo: &Path,
+    js_dirs: &[String],
+    pm_ready: F,
+) -> LanguageCoveragePlan
+where
+    F: Fn(JsPackageManager) -> bool,
+{
+    let candidate_dirs: Vec<String> = if js_dirs.is_empty() {
+        if manifest_is_file(repo, "package.json") {
+            vec![String::new()]
+        } else {
+            Vec::new()
+        }
+    } else {
+        js_dirs
+            .iter()
+            .filter(|d| !rel_is_command_unsafe(d))
+            .take(MAX_SUBPROJECT_COVERAGE_COMMANDS)
+            .cloned()
+            .collect()
+    };
 
-fn javascript_coverage_plan(repo: &Path, npm_ready: bool) -> LanguageCoveragePlan {
-    let generate = javascript_coverage_commands(repo);
-    if !generate.is_empty() {
-        if !npm_ready {
-            // Every command this planner emits is `npm run …` or `npx …`.
-            // Publishing them without npm on PATH is a Run button that fails
-            // at spawn.
-            return LanguageCoveragePlan::unavailable(
-                "npm is not installed, so the coverage script cannot run. Install Node.js, then rescan.",
-            );
+    let mut generate: Vec<ScopedCoverageCommand> = Vec::new();
+    let mut setup: Vec<ScopedCoverageCommand> = Vec::new();
+    let mut setup_details: Vec<String> = Vec::new();
+    let mut needed_pms: BTreeSet<JsPackageManager> = BTreeSet::new();
+
+    for dir in &candidate_dirs {
+        let Some(pkg) = read_package_json_in(repo, dir) else {
+            continue;
+        };
+        let pm = detect_js_package_manager(repo, dir, Some(&pkg));
+        let sub_cmds = javascript_subproject_commands(repo, dir, &pkg, pm);
+        if !sub_cmds.is_empty() {
+            needed_pms.insert(pm);
+            generate.extend(sub_cmds);
+            continue;
         }
-        return LanguageCoveragePlan::ready(
-            generate,
-            "Frontend coverage usually finishes in about a minute.",
-        );
+        if package_has_dep(&pkg, "vitest") && !javascript_has_vitest_coverage_provider(&pkg) {
+            needed_pms.insert(pm);
+            setup.push(ScopedCoverageCommand::in_dir(
+                dir,
+                pm.install_dev(DEFAULT_JS_COVERAGE_PROVIDER),
+            ));
+            generate.push(ScopedCoverageCommand::in_dir(
+                dir,
+                pm.exec_local("vitest", "run --coverage"),
+            ));
+            setup_details.push(format!(
+                "Vitest is present but no coverage provider is declared. Waylode will add {DEFAULT_JS_COVERAGE_PROVIDER} to devDependencies."
+            ));
+        }
     }
-    if let Some((setup, detail)) = javascript_provider_setup(repo) {
-        if !npm_ready {
-            return LanguageCoveragePlan::unavailable(
-                "npm is not installed, so the coverage provider cannot be installed. Install Node.js, then rescan.",
-            );
+
+    if generate.is_empty() {
+        return LanguageCoveragePlan::unavailable(&javascript_unready_detail(
+            repo,
+            &candidate_dirs,
+        ));
+    }
+
+    let missing_pm = needed_pms.iter().copied().find(|pm| !pm_ready(*pm));
+    if let Some(pm) = missing_pm {
+        let name = pm.program();
+        if !setup.is_empty() {
+            return LanguageCoveragePlan::unavailable(&format!(
+                "{name} is not installed, so the coverage provider cannot be installed. Install {name} / Node.js, then rescan."
+            ));
         }
+        return LanguageCoveragePlan::unavailable(&format!(
+            "{name} is not installed, so the coverage script cannot run. Install {name} / Node.js, then rescan."
+        ));
+    }
+
+    if !setup.is_empty() {
         return LanguageCoveragePlan {
-            generate: vec!["npx --no-install vitest run --coverage".into()],
-            setup: vec![setup],
+            generate,
+            setup,
             tool_ready: false,
-            tool_detail: detail,
+            tool_detail: setup_details.into_iter().next().unwrap_or_else(|| {
+                format!(
+                    "Vitest is present but no coverage provider is declared. Waylode will add {DEFAULT_JS_COVERAGE_PROVIDER} to devDependencies."
+                )
+            }),
             duration_hint:
                 "Installing the coverage provider and running the suite usually takes a minute or two."
                     .into(),
         };
     }
-    LanguageCoveragePlan::unavailable(&javascript_unready_detail(repo))
+
+    LanguageCoveragePlan::ready(
+        generate,
+        "Frontend coverage usually finishes in about a minute.",
+    )
 }
 
-/// Python coverage, including the setup needed to get there.
-///
-/// "pytest is not installed" used to end the story: no generate command, no
-/// setup, nothing to press. But pytest is installable, so the honest answer is
-/// a plan, not a dead end. Installation is deliberately confined to a
-/// project-local virtualenv: the host interpreter may be externally managed
-/// (PEP 668), where a plain `pip install` either fails or requires
-/// `--break-system-packages`, and mutating the system Python to render a
-/// coverage number is not a trade this app gets to make on the user's behalf.
-///
-/// An interpreter that already has pytest is used as-is — GitPulse does not
-/// impose a virtualenv on a project whose toolchain already works.
-fn python_coverage_plan(repo: &Path, has_python_tests: bool) -> LanguageCoveragePlan {
-    let venv = match existing_venv_python(repo) {
-        Ok(found) => found,
-        Err(reason) => {
-            // A virtualenv exists but GitPulse will not run its interpreter.
-            // Say which rule it failed rather than silently falling back to
-            // the host interpreter or planning a step the gate would refuse.
-            return LanguageCoveragePlan::unavailable(&format!(
-                "The project virtualenv {reason}, so Waylode will not use it. Recreate it with `python3 -m venv .venv`, then rescan."
-            ));
+fn javascript_coverage_plan(
+    repo: &Path,
+    js_dirs: &[String],
+    npm_ready: bool,
+) -> LanguageCoveragePlan {
+    javascript_coverage_plan_with(repo, js_dirs, |pm| match pm {
+        JsPackageManager::Npm => npm_ready,
+        JsPackageManager::Pnpm => program_on_path("pnpm"),
+        JsPackageManager::Yarn => program_on_path("yarn"),
+        JsPackageManager::Bun => program_on_path("bun"),
+    })
+}
+
+/// Host/tool availability probes injected into [`python_coverage_plan_with`] so
+/// unit tests can exercise `uv`, `poetry`, `pytest`, `coverage`, and managed
+/// virtualenv paths deterministically without depending on host PATH.
+struct PythonToolProbes<'a> {
+    uv_ready: bool,
+    poetry_ready: bool,
+    pytest_on_path: bool,
+    coverage_on_path: bool,
+    host_python: Option<&'a str>,
+}
+
+impl<'a> PythonToolProbes<'a> {
+    fn probe_host(repo: &Path) -> Self {
+        Self {
+            uv_ready: program_on_path("uv"),
+            poetry_ready: program_on_path("poetry"),
+            pytest_on_path: program_on_path("pytest"),
+            coverage_on_path: program_on_path("coverage"),
+            host_python: host_python_program(repo),
         }
-    };
-    // pytest without collectable tests exits 5 ("no tests ran") and the
-    // auto-generator logs that as a coverage ERROR. A lone script is a missing
-    // suite, the same way JavaScript without a runner is not offered vitest.
-    if !has_python_tests {
-        return LanguageCoveragePlan::unavailable(
-            "No Python tests found (pytest's test_*.py / *_test.py, conftest.py, pytest.ini, or a tests/ directory). Running pytest would collect nothing.",
-        );
     }
-    if let Some(python) = venv {
-        let generate = vec![pytest_generate_command(Some(python))];
-        if interpreter_has_pytest(repo, python) {
-            return LanguageCoveragePlan::ready(
-                generate,
-                "Python coverage can take a few minutes.",
+}
+
+/// Python coverage across root and nested subprojects, including per-subproject
+/// `.venv` discovery, filesystem-only `pytest-cov` checks, `.coverage` XML
+/// exports, `pyproject.toml`/`setup.cfg` `testpaths`, and `uv`/`poetry` runners.
+fn python_coverage_plan_with(
+    repo: &Path,
+    python_dirs: &[String],
+    python_test_dirs: &BTreeSet<String>,
+    coverage_db_dirs: &BTreeSet<String>,
+    probes: &PythonToolProbes<'_>,
+) -> LanguageCoveragePlan {
+    let mut sub_dirs: BTreeSet<String> = BTreeSet::new();
+    for dir in python_dirs {
+        if !rel_is_command_unsafe(dir) {
+            sub_dirs.insert(dir.clone());
+        }
+    }
+    for dir in coverage_db_dirs {
+        if !rel_is_command_unsafe(dir) {
+            sub_dirs.insert(dir.clone());
+        }
+    }
+    if sub_dirs.is_empty() {
+        sub_dirs.insert(String::new());
+    }
+
+    let mut generate: Vec<ScopedCoverageCommand> = Vec::new();
+    let mut setup: Vec<ScopedCoverageCommand> = Vec::new();
+    let mut first_detail: Option<String> = None;
+    let mut rejection_detail: Option<String> = None;
+    let mut saw_tests_or_db = false;
+    let mut any_setup_needed = false;
+
+    for dir in sub_dirs.into_iter().take(MAX_SUBPROJECT_COVERAGE_COMMANDS) {
+        let has_db = coverage_db_dirs.contains(&dir);
+        let has_tests = python_subproject_has_tests(repo, &dir, python_test_dirs);
+        if !has_db && !has_tests {
+            continue;
+        }
+        saw_tests_or_db = true;
+
+        let venv = match existing_venv_python_in_dir(repo, &dir) {
+            Ok(found) => found,
+            Err(reason) => {
+                if rejection_detail.is_none() {
+                    rejection_detail = Some(format!(
+                        "The project virtualenv {reason}, so Waylode will not use it. Recreate it with `python3 -m venv .venv`, then rescan."
+                    ));
+                }
+                continue;
+            }
+        };
+
+        let uses_uv = python_uses_uv(repo, &dir);
+        let uses_poetry = python_uses_poetry(repo, &dir);
+
+        // If a binary `.coverage` database is already sitting in this subproject,
+        // offer a fast XML export command scoped to `dir` so `coverage.xml` is
+        // written beside `.coverage` and parsed on rescan.
+        if has_db {
+            if let Some(python) = venv {
+                if interpreter_has_coverage_in(repo, &dir, python) {
+                    generate.push(ScopedCoverageCommand::in_dir(
+                        &dir,
+                        format!("{python} -m coverage xml"),
+                    ));
+                    continue;
+                }
+            }
+            if uses_uv && probes.uv_ready {
+                generate.push(ScopedCoverageCommand::in_dir(&dir, "uv run coverage xml"));
+                continue;
+            }
+            if uses_poetry && probes.poetry_ready {
+                generate.push(ScopedCoverageCommand::in_dir(
+                    &dir,
+                    "poetry run coverage xml",
+                ));
+                continue;
+            }
+            if probes.coverage_on_path {
+                generate.push(ScopedCoverageCommand::in_dir(&dir, "coverage xml"));
+                continue;
+            }
+            if let Some(python) = venv {
+                any_setup_needed = true;
+                setup.push(ScopedCoverageCommand::in_dir(
+                    &dir,
+                    format!("{python} -m pip install {}", pytest_install_arguments()),
+                ));
+                generate.push(ScopedCoverageCommand::in_dir(
+                    &dir,
+                    format!("{python} -m coverage xml"),
+                ));
+                if first_detail.is_none() {
+                    first_detail = Some(format!(
+                        "coverage is not installed in the project virtualenv ({python}) to export .coverage."
+                    ));
+                }
+                continue;
+            }
+            if !has_tests {
+                if let Some(host_python) = probes.host_python {
+                    let python = managed_venv_python();
+                    any_setup_needed = true;
+                    setup.push(ScopedCoverageCommand::in_dir(
+                        &dir,
+                        format!("{host_python} -m venv {MANAGED_VENV_DIR}"),
+                    ));
+                    setup.push(ScopedCoverageCommand::in_dir(
+                        &dir,
+                        format!("{python} -m pip install {}", pytest_install_arguments()),
+                    ));
+                    generate.push(ScopedCoverageCommand::in_dir(
+                        &dir,
+                        format!("{python} -m coverage xml"),
+                    ));
+                    if first_detail.is_none() {
+                        first_detail = Some(format!(
+                            "coverage is not installed to export .coverage. Waylode will create {MANAGED_VENV_DIR} and install pytest-cov there."
+                        ));
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if !has_tests {
+            continue;
+        }
+
+        if let Some(python) = venv {
+            let has_pytest = interpreter_has_pytest_in(repo, &dir, python);
+            let has_pytest_cov = interpreter_has_pytest_cov_in(repo, &dir, python);
+            generate.push(ScopedCoverageCommand::in_dir(
+                &dir,
+                pytest_generate_command(Some(python)),
+            ));
+            if !(has_pytest && has_pytest_cov) {
+                any_setup_needed = true;
+                setup.push(ScopedCoverageCommand::in_dir(
+                    &dir,
+                    format!("{python} -m pip install {}", pytest_install_arguments()),
+                ));
+                if first_detail.is_none() {
+                    first_detail = Some(if !has_pytest {
+                        format!("pytest is not installed in the project virtualenv ({python}).")
+                    } else {
+                        format!("pytest-cov is not installed in the project virtualenv ({python}).")
+                    });
+                }
+            }
+            continue;
+        }
+
+        if uses_uv && probes.uv_ready {
+            generate.push(ScopedCoverageCommand::in_dir(
+                &dir,
+                "uv run pytest --cov --cov-report=xml",
+            ));
+            continue;
+        }
+
+        if uses_poetry && probes.poetry_ready {
+            generate.push(ScopedCoverageCommand::in_dir(
+                &dir,
+                "poetry run pytest --cov --cov-report=xml",
+            ));
+            continue;
+        }
+
+        if probes.pytest_on_path {
+            generate.push(ScopedCoverageCommand::in_dir(
+                &dir,
+                pytest_generate_command(None),
+            ));
+            continue;
+        }
+
+        if let Some(host_python) = probes.host_python {
+            let python = managed_venv_python();
+            any_setup_needed = true;
+            setup.push(ScopedCoverageCommand::in_dir(
+                &dir,
+                format!("{host_python} -m venv {MANAGED_VENV_DIR}"),
+            ));
+            setup.push(ScopedCoverageCommand::in_dir(
+                &dir,
+                format!("{python} -m pip install {}", pytest_install_arguments()),
+            ));
+            generate.push(ScopedCoverageCommand::in_dir(
+                &dir,
+                pytest_generate_command(Some(python)),
+            ));
+            if first_detail.is_none() {
+                first_detail = Some(format!(
+                    "pytest is not installed. Waylode will create {MANAGED_VENV_DIR} in this repository and install pytest there; your system Python is not touched."
+                ));
+            }
+        }
+    }
+
+    if generate.is_empty() {
+        if let Some(detail) = rejection_detail {
+            return LanguageCoveragePlan::unavailable(&detail);
+        }
+        if !saw_tests_or_db {
+            return LanguageCoveragePlan::unavailable(
+                "No Python tests found (pytest's test_*.py / *_test.py, conftest.py, pytest.ini, pyproject.toml testpaths, or a tests/ directory). Running pytest would collect nothing.",
             );
         }
-        return LanguageCoveragePlan {
-            generate,
-            setup: vec![format!(
-                "{python} -m pip install {}",
-                pytest_install_arguments()
-            )],
-            tool_ready: false,
-            tool_detail: format!("pytest is not installed in the project virtualenv ({python})."),
-            duration_hint:
-                "Installing pytest and generating Python coverage can take a few minutes.".into(),
-        };
-    }
-
-    if program_on_path("pytest") {
-        return LanguageCoveragePlan::ready(
-            vec![pytest_generate_command(None)],
-            "Python coverage can take a few minutes.",
-        );
-    }
-
-    let Some(host_python) = host_python_program(repo) else {
-        // Nothing to build a virtualenv with. Installing a Python runtime is a
-        // host-level change with no bounded command; say so instead of
-        // planning a step that cannot succeed.
         return LanguageCoveragePlan::unavailable(
             "No Python interpreter on PATH, so pytest cannot be installed. Install Python, then rescan.",
         );
-    };
+    }
 
-    let python = managed_venv_python();
+    if !any_setup_needed {
+        return LanguageCoveragePlan::ready(generate, "Python coverage can take a few minutes.");
+    }
+
     LanguageCoveragePlan {
-        generate: vec![pytest_generate_command(Some(python))],
-        setup: vec![
-            format!("{host_python} -m venv {MANAGED_VENV_DIR}"),
-            format!("{python} -m pip install {}", pytest_install_arguments()),
-        ],
+        generate,
+        setup,
         tool_ready: false,
-        tool_detail: format!(
-            "pytest is not installed. Waylode will create {MANAGED_VENV_DIR} in this repository and install pytest there; your system Python is not touched."
-        ),
-        duration_hint:
-            "Creating the virtualenv, installing pytest and generating coverage can take a few minutes."
-                .into(),
+        tool_detail: first_detail
+            .unwrap_or_else(|| "pytest and pytest-cov must be installed before running.".into()),
+        duration_hint: "Installing pytest and generating Python coverage can take a few minutes."
+            .into(),
     }
 }
 
+fn python_coverage_plan(
+    repo: &Path,
+    python_dirs: &[String],
+    python_test_dirs: &BTreeSet<String>,
+    coverage_db_dirs: &BTreeSet<String>,
+) -> LanguageCoveragePlan {
+    let probes = PythonToolProbes::probe_host(repo);
+    python_coverage_plan_with(
+        repo,
+        python_dirs,
+        python_test_dirs,
+        coverage_db_dirs,
+        &probes,
+    )
+}
+
 /// Go coverage.
-///
-/// `go_ready` is not optional decoration. This was the one ready-producing
-/// planner in the file that probed nothing: swift, dotnet, dart, ruby, jvm and
-/// rust each check for their tool, and go asserted `tool_ready: true` purely
-/// because a `go.mod` existed. On a machine without the Go toolchain that
-/// published a Run button which failed at spawn — a check that never ran,
-/// reported exactly like a check that ran and passed.
-///
-/// Like swift/dotnet/dart, a missing toolchain is stated rather than installed:
-/// there is no bounded, repository-local command that installs a language
-/// runtime, and doing it host-wide is not this app's call to make.
 fn go_coverage_plan(
     repo: &Path,
     go_mod_dirs: &[String],
@@ -2310,13 +3002,13 @@ fn go_coverage_plan(
             "Install Go, then rescan.",
         ));
     }
-    LanguageCoveragePlan::ready(generate, "Go coverage can take a few minutes.")
+    LanguageCoveragePlan::ready_root(generate, "Go coverage can take a few minutes.")
 }
 
 fn jvm_coverage_plan(repo: &Path, mvn_ready: bool) -> LanguageCoveragePlan {
     let generate = jvm_coverage_commands(repo, mvn_ready);
     if !generate.is_empty() {
-        return LanguageCoveragePlan::ready(generate, "JVM coverage can take a few minutes.");
+        return LanguageCoveragePlan::ready_root(generate, "JVM coverage can take a few minutes.");
     }
     if manifest_is_file(repo, "pom.xml") && !mvn_ready {
         return LanguageCoveragePlan::unavailable(
@@ -2360,18 +3052,13 @@ impl GcovrRoute {
     }
 }
 
-/// Decides how gcovr will be run, installing it into a project-local
-/// virtualenv when it is absent.
-///
-/// Identical policy to the Python planner, for identical reasons: the host
-/// interpreter may be externally managed (PEP 668), and mutating the system
-/// Python to render a coverage number is not a trade this app makes on the
-/// user's behalf.
-fn gcovr_route(repo: &Path) -> GcovrRoute {
+/// Decides how gcovr will be run for `sub_dir`, installing it into a
+/// subproject-local virtualenv when it is absent.
+fn gcovr_route_in_dir(repo: &Path, sub_dir: &str) -> GcovrRoute {
     if program_on_path(GCOVR_MODULE) {
         return GcovrRoute::OnPath;
     }
-    let venv = match existing_venv_python(repo) {
+    let venv = match existing_venv_python_in_dir(repo, sub_dir) {
         Ok(found) => found,
         Err(reason) => {
             return GcovrRoute::None(format!(
@@ -2380,7 +3067,7 @@ fn gcovr_route(repo: &Path) -> GcovrRoute {
         }
     };
     if let Some(python) = venv {
-        let setup = if interpreter_has_console_script(repo, python, GCOVR_MODULE) {
+        let setup = if interpreter_has_console_script_in(repo, sub_dir, python, GCOVR_MODULE) {
             Vec::new()
         } else {
             vec![format!(
@@ -2405,35 +3092,38 @@ fn gcovr_route(repo: &Path) -> GcovrRoute {
     }
 }
 
-/// C/C++ coverage, via an out-of-tree instrumented CMake build.
-///
-/// This family used to be a flat dead end: "GitPulse cannot add coverage flags
-/// to this project's build files." The premise was right — editing a
-/// checkout's `CMakeLists.txt` is not something this app may do — but the
-/// conclusion was too strong. CMake takes compiler and linker flags on the
-/// *configure command line*, into a *separate* build directory, so an
-/// instrumented build needs no edit to the project at all:
-///
-/// ```text
-/// cmake -S . -B build-gitpulse-coverage -DCMAKE_C_FLAGS=--coverage …
-/// cmake --build build-gitpulse-coverage
-/// ctest --test-dir build-gitpulse-coverage --output-on-failure
-/// <gcovr> -r . build-gitpulse-coverage --lcov build-gitpulse-coverage/lcov.info
-/// ```
-///
-/// The project's own `build/` is untouched, and the whole experiment is one
-/// removable directory.
-///
-/// Make-only projects stay a dead end, and that is not an oversight. There is
-/// no portable way to inject flags into an arbitrary Makefile: `make
-/// CFLAGS=--coverage` *overrides* the variable rather than appending to it,
-/// which drops the flags the project needs to compile at all. A refusal that
-/// explains itself beats a Run button that breaks the build.
-fn native_coverage_plan(repo: &Path, cmake_ready: bool, gcovr: GcovrRoute) -> LanguageCoveragePlan {
-    let has_cmake_project = manifest_is_file(repo, "CMakeLists.txt");
-    let has_make = manifest_is_file(repo, "Makefile") || manifest_is_file(repo, "GNUmakefile");
+/// C/C++ coverage, via an out-of-tree instrumented CMake build in each
+/// discovered CMake subproject.
+fn native_coverage_plan_in_dirs<F>(
+    repo: &Path,
+    native_dirs: &[String],
+    cmake_ready: bool,
+    route_for_dir: F,
+) -> LanguageCoveragePlan
+where
+    F: Fn(&str) -> GcovrRoute,
+{
+    let candidate_dirs: Vec<String> = if native_dirs.is_empty() {
+        vec![String::new()]
+    } else {
+        native_dirs
+            .iter()
+            .filter(|d| !rel_is_command_unsafe(d))
+            .take(MAX_SUBPROJECT_COVERAGE_COMMANDS)
+            .cloned()
+            .collect()
+    };
 
-    if !has_cmake_project {
+    let cmake_dirs: Vec<String> = candidate_dirs
+        .iter()
+        .filter(|d| manifest_is_file_in(repo, d, "CMakeLists.txt"))
+        .cloned()
+        .collect();
+    let has_make = candidate_dirs.iter().any(|d| {
+        manifest_is_file_in(repo, d, "Makefile") || manifest_is_file_in(repo, d, "GNUmakefile")
+    });
+
+    if cmake_dirs.is_empty() {
         if has_make {
             return LanguageCoveragePlan::unavailable(
                 "This project builds with Make, and there is no portable way to add coverage flags to an arbitrary Makefile (`make CFLAGS=--coverage` replaces the project's own flags rather than adding to them). Generate lcov into coverage/ yourself, then rescan.",
@@ -2448,26 +3138,55 @@ fn native_coverage_plan(repo: &Path, cmake_ready: bool, gcovr: GcovrRoute) -> La
             "cmake is not installed, so an instrumented C/C++ build cannot be configured. Install CMake, then rescan.",
         );
     }
-    let Some(gcovr_program) = gcovr.program() else {
-        let GcovrRoute::None(reason) = gcovr else {
-            unreachable!("only GcovrRoute::None has no program")
-        };
-        return LanguageCoveragePlan::unavailable(&reason);
-    };
 
-    let setup = gcovr.setup();
-    let generate = vec![
-        format!(
-            "cmake -S . -B {dir} -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS={flag} -DCMAKE_CXX_FLAGS={flag} -DCMAKE_EXE_LINKER_FLAGS={flag}",
-            dir = NATIVE_COVERAGE_BUILD_DIR,
-            flag = NATIVE_COVERAGE_FLAG,
-        ),
-        format!("cmake --build {NATIVE_COVERAGE_BUILD_DIR}"),
-        format!("ctest --test-dir {NATIVE_COVERAGE_BUILD_DIR} --output-on-failure"),
-        format!(
-            "{gcovr_program} -r . {NATIVE_COVERAGE_BUILD_DIR} --lcov {NATIVE_COVERAGE_LCOV}"
-        ),
-    ];
+    let mut generate: Vec<ScopedCoverageCommand> = Vec::new();
+    let mut setup: Vec<ScopedCoverageCommand> = Vec::new();
+    let mut first_error: Option<String> = None;
+
+    for dir in &cmake_dirs {
+        let gcovr = route_for_dir(dir);
+        let Some(gcovr_program) = gcovr.program() else {
+            if let GcovrRoute::None(reason) = gcovr {
+                if first_error.is_none() {
+                    first_error = Some(reason);
+                }
+            }
+            continue;
+        };
+        for s in gcovr.setup() {
+            setup.push(ScopedCoverageCommand::in_dir(dir, s));
+        }
+        generate.push(ScopedCoverageCommand::in_dir(
+            dir,
+            format!(
+                "cmake -S . -B {dir_name} -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS={flag} -DCMAKE_CXX_FLAGS={flag} -DCMAKE_EXE_LINKER_FLAGS={flag}",
+                dir_name = NATIVE_COVERAGE_BUILD_DIR,
+                flag = NATIVE_COVERAGE_FLAG,
+            ),
+        ));
+        generate.push(ScopedCoverageCommand::in_dir(
+            dir,
+            format!("cmake --build {NATIVE_COVERAGE_BUILD_DIR}"),
+        ));
+        generate.push(ScopedCoverageCommand::in_dir(
+            dir,
+            format!("ctest --test-dir {NATIVE_COVERAGE_BUILD_DIR} --output-on-failure"),
+        ));
+        generate.push(ScopedCoverageCommand::in_dir(
+            dir,
+            format!(
+                "{gcovr_program} -r . {NATIVE_COVERAGE_BUILD_DIR} --lcov {NATIVE_COVERAGE_LCOV}"
+            ),
+        ));
+    }
+
+    if generate.is_empty() {
+        return LanguageCoveragePlan::unavailable(
+            first_error
+                .as_deref()
+                .unwrap_or("gcovr is not installed and cannot be installed."),
+        );
+    }
 
     if setup.is_empty() {
         return LanguageCoveragePlan::ready(
@@ -2488,6 +3207,11 @@ fn native_coverage_plan(repo: &Path, cmake_ready: bool, gcovr: GcovrRoute) -> La
     }
 }
 
+#[cfg(test)]
+fn native_coverage_plan(repo: &Path, cmake_ready: bool, gcovr: GcovrRoute) -> LanguageCoveragePlan {
+    native_coverage_plan_in_dirs(repo, &[], cmake_ready, |_| gcovr.clone())
+}
+
 fn swift_coverage_plan(
     repo: &Path,
     package_swift_dirs: &[String],
@@ -2504,7 +3228,7 @@ fn swift_coverage_plan(
             "Install the Swift toolchain, then rescan.",
         ));
     }
-    LanguageCoveragePlan::ready(
+    LanguageCoveragePlan::ready_root(
         generate,
         "Swift test coverage usually finishes in a few minutes.",
     )
@@ -2512,10 +3236,10 @@ fn swift_coverage_plan(
 
 fn dotnet_coverage_plan(
     repo: &Path,
-    has_dotnet_proj: bool,
+    dotnet_dirs: &[String],
     dotnet_ready: bool,
 ) -> LanguageCoveragePlan {
-    if !has_dotnet_proj {
+    if dotnet_dirs.is_empty() {
         return LanguageCoveragePlan::unavailable("No .sln/.csproj/.fsproj in this repository.");
     }
     if !dotnet_ready {
@@ -2525,25 +3249,54 @@ fn dotnet_coverage_plan(
             "Install the .NET SDK, then rescan.",
         ));
     }
+    let generate: Vec<ScopedCoverageCommand> = if dotnet_dirs.iter().any(|d| d.is_empty()) {
+        vec![ScopedCoverageCommand::root(
+            "dotnet test --collect:\"XPlat Code Coverage\"",
+        )]
+    } else {
+        dotnet_dirs
+            .iter()
+            .filter(|d| !rel_is_command_unsafe(d))
+            .take(MAX_SUBPROJECT_COVERAGE_COMMANDS)
+            .map(|d| {
+                ScopedCoverageCommand::in_dir(d, "dotnet test --collect:\"XPlat Code Coverage\"")
+            })
+            .collect()
+    };
     LanguageCoveragePlan::ready(
-        vec!["dotnet test --collect:\"XPlat Code Coverage\"".into()],
+        generate,
         ".NET test coverage usually finishes in a few minutes.",
     )
 }
 
-fn php_coverage_commands(repo: &Path) -> Vec<String> {
+fn php_coverage_commands(repo: &Path, php_dirs: &[String]) -> Vec<ScopedCoverageCommand> {
+    let candidate_dirs: Vec<String> = if php_dirs.is_empty() {
+        vec![String::new()]
+    } else {
+        php_dirs
+            .iter()
+            .filter(|d| !rel_is_command_unsafe(d))
+            .take(MAX_SUBPROJECT_COVERAGE_COMMANDS)
+            .cloned()
+            .collect()
+    };
     let mut commands = Vec::new();
-    if manifest_is_file(repo, "vendor/bin/phpunit") {
-        commands.push("vendor/bin/phpunit --coverage-clover coverage.xml".into());
-    }
-    if manifest_is_file(repo, "composer.json") {
-        commands.push("composer test".into());
+    for dir in candidate_dirs {
+        if manifest_is_file_in(repo, &dir, "vendor/bin/phpunit") {
+            commands.push(ScopedCoverageCommand::in_dir(
+                &dir,
+                "vendor/bin/phpunit --coverage-clover coverage.xml",
+            ));
+        }
+        if manifest_is_file_in(repo, &dir, "composer.json") {
+            commands.push(ScopedCoverageCommand::in_dir(&dir, "composer test"));
+        }
     }
     commands
 }
 
-fn php_coverage_plan(repo: &Path, php_ready: bool) -> LanguageCoveragePlan {
-    let generate = php_coverage_commands(repo);
+fn php_coverage_plan(repo: &Path, php_dirs: &[String], php_ready: bool) -> LanguageCoveragePlan {
+    let generate = php_coverage_commands(repo, php_dirs);
     if generate.is_empty() {
         return LanguageCoveragePlan::unavailable(
             "No composer.json or vendor/bin/phpunit in this repository.",
@@ -2557,11 +3310,24 @@ fn php_coverage_plan(repo: &Path, php_ready: bool) -> LanguageCoveragePlan {
             "php is not installed, so PHPUnit cannot run. Install PHP, then rescan.",
         );
     }
-    // A composer project whose vendor/ has never been installed has the
-    // manifest but not the runner. `composer install` is a project-local
-    // materialization of dependencies already pinned in composer.lock.
-    let vendored = manifest_is_file(repo, "vendor/bin/phpunit");
-    if !vendored && manifest_is_file(repo, "composer.json") {
+    let candidate_dirs: Vec<String> = if php_dirs.is_empty() {
+        vec![String::new()]
+    } else {
+        php_dirs
+            .iter()
+            .filter(|d| !rel_is_command_unsafe(d))
+            .take(MAX_SUBPROJECT_COVERAGE_COMMANDS)
+            .cloned()
+            .collect()
+    };
+    let mut setup = Vec::new();
+    for dir in &candidate_dirs {
+        let vendored = manifest_is_file_in(repo, dir, "vendor/bin/phpunit");
+        if !vendored && manifest_is_file_in(repo, dir, "composer.json") {
+            setup.push(ScopedCoverageCommand::in_dir(dir, "composer install"));
+        }
+    }
+    if !setup.is_empty() {
         if !program_on_path("composer") {
             return LanguageCoveragePlan::unavailable(
                 "composer is not installed, so PHP dependencies cannot be installed. Install Composer, then rescan.",
@@ -2569,7 +3335,7 @@ fn php_coverage_plan(repo: &Path, php_ready: bool) -> LanguageCoveragePlan {
         }
         return LanguageCoveragePlan {
             generate,
-            setup: vec!["composer install".into()],
+            setup,
             tool_ready: false,
             tool_detail: "PHP dependencies are not installed (no vendor/bin/phpunit).".into(),
             duration_hint: "Installing dependencies and running the suite can take a few minutes."
@@ -2582,16 +3348,28 @@ fn php_coverage_plan(repo: &Path, php_ready: bool) -> LanguageCoveragePlan {
     )
 }
 
-fn ruby_coverage_commands(repo: &Path) -> Vec<String> {
+fn ruby_coverage_commands(repo: &Path, ruby_dirs: &[String]) -> Vec<ScopedCoverageCommand> {
+    let candidate_dirs: Vec<String> = if ruby_dirs.is_empty() {
+        vec![String::new()]
+    } else {
+        ruby_dirs
+            .iter()
+            .filter(|d| !rel_is_command_unsafe(d))
+            .take(MAX_SUBPROJECT_COVERAGE_COMMANDS)
+            .cloned()
+            .collect()
+    };
     let mut commands = Vec::new();
-    if manifest_is_file(repo, "Gemfile") {
-        commands.push("bundle exec rspec".into());
+    for dir in candidate_dirs {
+        if manifest_is_file_in(repo, &dir, "Gemfile") {
+            commands.push(ScopedCoverageCommand::in_dir(&dir, "bundle exec rspec"));
+        }
     }
     commands
 }
 
-fn ruby_coverage_plan(repo: &Path) -> LanguageCoveragePlan {
-    let generate = ruby_coverage_commands(repo);
+fn ruby_coverage_plan(repo: &Path, ruby_dirs: &[String]) -> LanguageCoveragePlan {
+    let generate = ruby_coverage_commands(repo, ruby_dirs);
     if generate.is_empty() {
         return LanguageCoveragePlan::unavailable("No Gemfile in this repository.");
     }
@@ -2600,12 +3378,28 @@ fn ruby_coverage_plan(repo: &Path) -> LanguageCoveragePlan {
             "bundler is not installed, so Ruby dependencies cannot be installed. Install Bundler, then rescan.",
         );
     }
-    // No Gemfile.lock means the bundle has never been resolved, so
-    // `bundle exec` would fail before the suite ever starts.
-    if !manifest_is_file(repo, "Gemfile.lock") {
+    let candidate_dirs: Vec<String> = if ruby_dirs.is_empty() {
+        vec![String::new()]
+    } else {
+        ruby_dirs
+            .iter()
+            .filter(|d| !rel_is_command_unsafe(d))
+            .take(MAX_SUBPROJECT_COVERAGE_COMMANDS)
+            .cloned()
+            .collect()
+    };
+    let mut setup = Vec::new();
+    for dir in &candidate_dirs {
+        if manifest_is_file_in(repo, dir, "Gemfile")
+            && !manifest_is_file_in(repo, dir, "Gemfile.lock")
+        {
+            setup.push(ScopedCoverageCommand::in_dir(dir, "bundle install"));
+        }
+    }
+    if !setup.is_empty() {
         return LanguageCoveragePlan {
             generate,
-            setup: vec!["bundle install".into()],
+            setup,
             tool_ready: false,
             tool_detail: "Ruby dependencies are not installed (no Gemfile.lock).".into(),
             duration_hint: "Installing gems and running the suite can take a few minutes.".into(),
@@ -2617,8 +3411,8 @@ fn ruby_coverage_plan(repo: &Path) -> LanguageCoveragePlan {
     )
 }
 
-fn dart_coverage_plan(repo: &Path, has_pubspec: bool, dart_ready: bool) -> LanguageCoveragePlan {
-    if !has_pubspec {
+fn dart_coverage_plan(repo: &Path, dart_dirs: &[String], dart_ready: bool) -> LanguageCoveragePlan {
+    if dart_dirs.is_empty() {
         return LanguageCoveragePlan::unavailable("No pubspec.yaml in this repository.");
     }
     if !dart_ready {
@@ -2628,22 +3422,19 @@ fn dart_coverage_plan(repo: &Path, has_pubspec: bool, dart_ready: bool) -> Langu
             "Install the Dart SDK, then rescan.",
         ));
     }
+    let generate: Vec<ScopedCoverageCommand> = dart_dirs
+        .iter()
+        .filter(|d| !rel_is_command_unsafe(d))
+        .take(MAX_SUBPROJECT_COVERAGE_COMMANDS)
+        .map(|d| ScopedCoverageCommand::in_dir(d, "dart test --coverage=coverage"))
+        .collect();
     LanguageCoveragePlan::ready(
-        vec!["dart test --coverage=coverage".into()],
+        generate,
         "Dart test coverage usually finishes in about a minute.",
     )
 }
 
 /// Applies a plan and enforces the family-row invariant.
-///
-/// `tool_ready == true` asserts "a generator for this family is available".
-/// Every `ready(...)` constructor took a command list that could be empty
-/// (`native` with no CMakeLists/Makefile, `php` with no composer.json, `ruby`
-/// with no Gemfile, and the catch-all arm), so that assertion was published
-/// without ever being checked: the row rendered as a bare label with no Run
-/// button, no reason, and no duration — byte-identical to a family GitPulse
-/// simply had no opinion about. Enforcing it here rather than at each call
-/// site covers families added later too.
 fn apply_language_plan(status: &mut CoverageFamilyStatus, plan: LanguageCoveragePlan) {
     status.suggested_commands = plan.generate;
     status.setup_commands = plan.setup;
@@ -2661,27 +3452,18 @@ fn apply_language_plan(status: &mut CoverageFamilyStatus, plan: LanguageCoverage
     }
 }
 
-/// Manifests and listing flags the command planner needs besides `families`.
+/// Discovered subproject layout and `.coverage` database locations the command
+/// planner needs besides `families`.
 struct CoverageCommandLayout<'a> {
-    cargo_dirs: &'a [String],
-    go_mod_dirs: &'a [String],
-    go_work_at_root: bool,
-    package_swift_dirs: &'a [String],
-    has_python_tests: bool,
-    has_pubspec: bool,
-    has_dotnet_proj: bool,
+    discovery: &'a ProjectDiscovery,
+    python_coverage_db_dirs: &'a BTreeSet<String>,
 }
 
 impl<'a> CoverageCommandLayout<'a> {
-    fn from_scan(detected: &'a FamilyScan) -> Self {
+    fn from_scan(detected: &'a FamilyScan, python_coverage_db_dirs: &'a BTreeSet<String>) -> Self {
         CoverageCommandLayout {
-            cargo_dirs: &detected.cargo_dirs,
-            go_mod_dirs: &detected.go_mod_dirs,
-            go_work_at_root: detected.go_work_at_root,
-            package_swift_dirs: &detected.package_swift_dirs,
-            has_python_tests: detected.has_python_tests,
-            has_pubspec: detected.has_pubspec,
-            has_dotnet_proj: detected.has_dotnet_proj,
+            discovery: &detected.discovery,
+            python_coverage_db_dirs,
         }
     }
 }
@@ -2701,22 +3483,39 @@ fn fill_suggested_commands(
     } else {
         true
     };
+    let js_dirs = layout.discovery.dirs_for("javascript");
+    let cargo_dirs = layout.discovery.dirs_for("rust");
+    let python_dirs = layout.discovery.dirs_for("python");
+    let go_mod_dirs = layout.discovery.dirs_for("go");
+    let native_dirs = layout.discovery.dirs_for("native");
+    let package_swift_dirs = layout.discovery.dirs_for("swift");
+    let dotnet_dirs = layout.discovery.dirs_for("dotnet");
+    let php_dirs = layout.discovery.dirs_for("php");
+    let ruby_dirs = layout.discovery.dirs_for("ruby");
+    let dart_dirs = layout.discovery.dirs_for("dart");
+
     // Each probe is gated on its family being present: a repository with no
     // Go in it must not pay for a `go version` spawn.
-    let javascript = javascript_coverage_plan(
-        repo,
-        !family_present(families, "javascript") || program_on_path("npm"),
-    );
-    let rust = rust_coverage_plan(repo, layout.cargo_dirs, llvm_cov_ready);
+    let javascript = if family_present(families, "javascript") {
+        javascript_coverage_plan(repo, &js_dirs, program_on_path("npm"))
+    } else {
+        LanguageCoveragePlan::ready(Vec::new(), "")
+    };
+    let rust = rust_coverage_plan(repo, &cargo_dirs, llvm_cov_ready);
     let python = if family_present(families, "python") {
-        python_coverage_plan(repo, layout.has_python_tests)
+        python_coverage_plan(
+            repo,
+            &python_dirs,
+            &layout.discovery.python_test_dirs,
+            layout.python_coverage_db_dirs,
+        )
     } else {
         LanguageCoveragePlan::ready(Vec::new(), "")
     };
     let go = go_coverage_plan(
         repo,
-        layout.go_mod_dirs,
-        layout.go_work_at_root,
+        &go_mod_dirs,
+        layout.discovery.go_work_at_root,
         !family_present(families, "go") || program_on_path("go"),
     );
     let jvm = if family_present(families, "jvm") {
@@ -2726,15 +3525,18 @@ fn fill_suggested_commands(
         LanguageCoveragePlan::ready(Vec::new(), "")
     };
     let native = if family_present(families, "native") {
-        native_coverage_plan(repo, program_on_path("cmake"), gcovr_route(repo))
+        let cmake_ready = program_on_path("cmake");
+        native_coverage_plan_in_dirs(repo, &native_dirs, cmake_ready, |dir| {
+            gcovr_route_in_dir(repo, dir)
+        })
     } else {
         LanguageCoveragePlan::ready(Vec::new(), "")
     };
     let swift = if family_present(families, "swift") {
         swift_coverage_plan(
             repo,
-            layout.package_swift_dirs,
-            !layout.package_swift_dirs.is_empty() && program_on_path("swift"),
+            &package_swift_dirs,
+            !package_swift_dirs.is_empty() && program_on_path("swift"),
         )
     } else {
         LanguageCoveragePlan::ready(Vec::new(), "")
@@ -2742,22 +3544,27 @@ fn fill_suggested_commands(
     let dotnet = if family_present(families, "dotnet") {
         dotnet_coverage_plan(
             repo,
-            layout.has_dotnet_proj,
-            layout.has_dotnet_proj && program_on_path("dotnet"),
+            &dotnet_dirs,
+            !dotnet_dirs.is_empty() && program_on_path("dotnet"),
         )
     } else {
         LanguageCoveragePlan::ready(Vec::new(), "")
     };
-    let php = php_coverage_plan(
-        repo,
-        !family_present(families, "php") || program_on_path("php"),
-    );
-    let ruby = ruby_coverage_plan(repo);
+    let php = if family_present(families, "php") {
+        php_coverage_plan(repo, &php_dirs, program_on_path("php"))
+    } else {
+        LanguageCoveragePlan::ready(Vec::new(), "")
+    };
+    let ruby = if family_present(families, "ruby") {
+        ruby_coverage_plan(repo, &ruby_dirs)
+    } else {
+        LanguageCoveragePlan::ready(Vec::new(), "")
+    };
     let dart = if family_present(families, "dart") {
         dart_coverage_plan(
             repo,
-            layout.has_pubspec,
-            layout.has_pubspec && program_on_path("dart"),
+            &dart_dirs,
+            !dart_dirs.is_empty() && program_on_path("dart"),
         )
     } else {
         LanguageCoveragePlan::ready(Vec::new(), "")
@@ -2792,33 +3599,201 @@ fn fill_suggested_commands(
     }
 }
 
-/// Output of [`detect_families`]: seeded families, cargo/Go module dirs, and
-/// whether the `ls-files` listing was cut short (git's 64 MB cap or
-/// [`LISTING_ENTRY_CAP`] entries).
-struct FamilyScan {
-    families: BTreeMap<String, CoverageFamilyStatus>,
-    cargo_dirs: Vec<String>,
-    go_mod_dirs: Vec<String>,
-    /// Non-root directories holding a Maven or Gradle build file: the modules
-    /// whose own `target/site/jacoco` or `build/reports/jacoco` is probed.
-    jvm_dirs: Vec<String>,
-    go_work_at_root: bool,
-    package_swift_dirs: Vec<String>,
-    has_python_tests: bool,
-    has_pubspec: bool,
-    has_dotnet_proj: bool,
-    listing_partial: bool,
+/// Per-ecosystem cap on discovered subprojects so huge monorepos degrade
+/// gracefully with `listing_partial = true`.
+const MAX_SUBPROJECTS_PER_FAMILY: usize = 128;
+/// Cap on subproject coverage commands emitted per family so a monorepo with
+/// dozens of packages does not drown the UI in buttons.
+const MAX_SUBPROJECT_COVERAGE_COMMANDS: usize = 8;
+
+/// One discovered subproject root within a repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Subproject {
+    /// Repository-relative directory (`""` for the repository root).
+    pub dir: String,
+    /// Primary manifest filename found in `dir`.
+    pub manifest: String,
 }
 
-/// Returns the detected coverage families, every directory that holds a
-/// `Cargo.toml` or `go.mod` (repo root as `""`), whether a root `go.work`
-/// is present, and whether the `ls-files` listing was incomplete.
-///
-/// The listing degrades to a prefix instead of failing: on a huge checkout,
-/// erroring here would kill the whole coverage scan even though family
-/// seeding from a partial path list is still useful. The caller surfaces the
-/// partial flag through the report's `truncated` so the UI says "scan capped"
-/// rather than presenting a silently reduced view as complete.
+/// Unified, bounded subproject discovery across all supported ecosystems.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProjectDiscovery {
+    pub subprojects: BTreeMap<&'static str, Vec<Subproject>>,
+    pub go_work_at_root: bool,
+    pub python_test_dirs: BTreeSet<String>,
+    pub listing_partial: bool,
+}
+
+impl ProjectDiscovery {
+    fn record_subproject(&mut self, family: &'static str, dir: String, manifest: &str) {
+        if !dir.is_empty() && coverage_third_party_dir(&dir) {
+            return;
+        }
+        let list = self.subprojects.entry(family).or_default();
+        if let Some(existing) = list.iter_mut().find(|s| s.dir == dir) {
+            // Prefer CMakeLists.txt over Makefile if both exist in the same dir.
+            if family == "native" && manifest == "CMakeLists.txt" {
+                existing.manifest = manifest.to_string();
+            }
+            return;
+        }
+        if list.len() >= MAX_SUBPROJECTS_PER_FAMILY {
+            self.listing_partial = true;
+            return;
+        }
+        list.push(Subproject {
+            dir,
+            manifest: manifest.to_string(),
+        });
+    }
+
+    pub(crate) fn subprojects_for(&self, family: &str) -> &[Subproject] {
+        self.subprojects
+            .get(family)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub(crate) fn dirs_for(&self, family: &str) -> Vec<String> {
+        self.subprojects_for(family)
+            .iter()
+            .map(|s| s.dir.clone())
+            .collect()
+    }
+
+    fn finalize(&mut self, repo: &Path) {
+        for list in self.subprojects.values_mut() {
+            list.sort_by(|a, b| a.dir.cmp(&b.dir));
+        }
+        self.apply_js_workspace_exclusions(repo);
+    }
+
+    /// Reads negated exclusion patterns (`!pattern`) from `pnpm-workspace.yaml`
+    /// and root `package.json` `workspaces`, dropping excluded JS subprojects.
+    fn apply_js_workspace_exclusions(&mut self, repo: &Path) {
+        let exclusions = read_js_workspace_exclusions(repo);
+        if exclusions.is_empty() {
+            return;
+        }
+        if let Some(js_list) = self.subprojects.get_mut("javascript") {
+            js_list.retain(|sub| {
+                if sub.dir.is_empty() {
+                    return true;
+                }
+                !exclusions
+                    .iter()
+                    .any(|pattern| workspace_glob_matches(pattern, &sub.dir))
+            });
+        }
+    }
+}
+
+/// Extracts negated workspace exclusion patterns (`!packages/ignored`, `!**/test/**`)
+/// from `pnpm-workspace.yaml` and root `package.json` `workspaces`.
+fn read_js_workspace_exclusions(repo: &Path) -> Vec<String> {
+    let mut exclusions = Vec::new();
+    if let Some(text) = read_manifest_text_in(repo, "", "pnpm-workspace.yaml") {
+        let mut in_packages = false;
+        for raw_line in text.lines() {
+            let line = raw_line.split('#').next().unwrap_or("");
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !raw_line.starts_with(' ')
+                && !raw_line.starts_with('\t')
+                && !trimmed.starts_with('-')
+            {
+                in_packages = trimmed == "packages:" || trimmed.starts_with("packages:");
+                continue;
+            }
+            if in_packages {
+                if let Some(item) = trimmed.strip_prefix('-') {
+                    let item = item.trim();
+                    let unquoted = strip_quotes(item).unwrap_or(item).trim();
+                    if let Some(neg) = unquoted.strip_prefix('!') {
+                        let pat = neg.trim().trim_start_matches("./").trim_matches('/');
+                        if !pat.is_empty() {
+                            exclusions.push(pat.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(pkg) = read_root_package_json(repo) {
+        let arr = pkg.get("workspaces").and_then(|w| {
+            w.as_array()
+                .or_else(|| w.get("packages").and_then(|p| p.as_array()))
+        });
+        if let Some(items) = arr {
+            for item in items {
+                if let Some(raw) = item.as_str() {
+                    if let Some(neg) = raw.trim().strip_prefix('!') {
+                        let pat = neg.trim().trim_start_matches("./").trim_matches('/');
+                        if !pat.is_empty() {
+                            exclusions.push(pat.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    exclusions
+}
+
+/// Bounded segment-aware glob matcher for workspace exclusion patterns
+/// (`packages/ignored`, `packages/*`, `**/fixtures/**`, `apps/legacy*`).
+fn workspace_glob_matches(pattern: &str, path: &str) -> bool {
+    let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    fn match_segs(pat: &[&str], path: &[&str]) -> bool {
+        match (pat.first(), path.first()) {
+            (None, None) => true,
+            (Some(&"**"), _) => {
+                match_segs(&pat[1..], path) || (!path.is_empty() && match_segs(pat, &path[1..]))
+            }
+            (Some(p), Some(s)) => match_wildcard(p, s) && match_segs(&pat[1..], &path[1..]),
+            _ => false,
+        }
+    }
+    fn match_wildcard(pat: &str, text: &str) -> bool {
+        let p = pat.as_bytes();
+        let t = text.as_bytes();
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let (mut star_p, mut star_t) = (None, 0usize);
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && p[pi] == b'*' {
+                star_p = Some(pi);
+                star_t = ti;
+                pi += 1;
+            } else if let Some(sp) = star_p {
+                pi = sp + 1;
+                star_t += 1;
+                ti = star_t;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && p[pi] == b'*' {
+            pi += 1;
+        }
+        pi == p.len()
+    }
+    match_segs(&pat_segs, &path_segs)
+}
+
+/// Output of [`detect_families`]: seeded families and unified [`ProjectDiscovery`].
+struct FamilyScan {
+    families: BTreeMap<String, CoverageFamilyStatus>,
+    discovery: ProjectDiscovery,
+}
+
+/// Returns the detected coverage families and bounded [`ProjectDiscovery`]
+/// across all supported ecosystems.
 fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
     let (stdout, mut listing_partial) = git_text_partial(
         repo,
@@ -2831,14 +3806,7 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
         ],
     )?;
     let mut families: BTreeMap<String, CoverageFamilyStatus> = BTreeMap::new();
-    let mut cargo_dirs: Vec<String> = Vec::new();
-    let mut go_mod_dirs: Vec<String> = Vec::new();
-    let mut jvm_dirs: Vec<String> = Vec::new();
-    let mut go_work_at_root = false;
-    let mut package_swift_dirs: Vec<String> = Vec::new();
-    let mut has_python_tests = false;
-    let mut has_pubspec = false;
-    let mut has_dotnet_proj = false;
+    let mut discovery = ProjectDiscovery::default();
     let mut classified = 0usize;
     for rel in stdout.split('\0') {
         let rel = LanguageDetector::normalize_rel_path(rel);
@@ -2853,36 +3821,40 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
         }
         classified += 1;
         let name = file_name_of_rel(&rel);
+        let dir = rel_parent_dir(&rel);
         if name == "Cargo.toml" {
-            let dir = rel_parent_dir(&rel);
-            if !cargo_dirs.contains(&dir) {
-                cargo_dirs.push(dir);
-            }
+            discovery.record_subproject("rust", dir, name);
         } else if name == "go.mod" {
-            let dir = rel_parent_dir(&rel);
-            if !go_mod_dirs.contains(&dir) {
-                go_mod_dirs.push(dir);
-            }
+            discovery.record_subproject("go", dir, name);
+        } else if name == "go.work" && dir.is_empty() {
+            discovery.go_work_at_root = true;
         } else if matches!(name, "pom.xml" | "build.gradle" | "build.gradle.kts") {
-            let dir = rel_parent_dir(&rel);
-            if !dir.is_empty() && !coverage_third_party_dir(&dir) && !jvm_dirs.contains(&dir) {
-                if jvm_dirs.len() >= MAX_JVM_MODULES {
-                    // Modules past the bound are never probed; say so rather
-                    // than present the modules read as the whole build.
-                    listing_partial = true;
-                } else {
-                    jvm_dirs.push(dir);
-                }
-            }
-        } else if name == "go.work" && rel_parent_dir(&rel).is_empty() {
-            go_work_at_root = true;
+            discovery.record_subproject("jvm", dir, name);
+        } else if name == "package.json" {
+            discovery.record_subproject("javascript", dir, name);
+        } else if matches!(
+            name,
+            "pyproject.toml"
+                | "setup.cfg"
+                | "setup.py"
+                | "pytest.ini"
+                | "tox.ini"
+                | "requirements.txt"
+                | "Pipfile"
+                | "poetry.lock"
+                | "uv.lock"
+        ) {
+            discovery.record_subproject("python", dir, name);
+        } else if matches!(name, "CMakeLists.txt" | "Makefile" | "GNUmakefile") {
+            discovery.record_subproject("native", dir, name);
         } else if name.eq_ignore_ascii_case("Package.swift") {
-            let dir = rel_parent_dir(&rel);
-            if !coverage_third_party_dir(&dir) && !package_swift_dirs.contains(&dir) {
-                package_swift_dirs.push(dir);
-            }
+            discovery.record_subproject("swift", dir, name);
+        } else if matches!(name, "composer.json" | "phpunit.xml" | "phpunit.xml.dist") {
+            discovery.record_subproject("php", dir, name);
+        } else if name == "Gemfile" {
+            discovery.record_subproject("ruby", dir, name);
         } else if name.eq_ignore_ascii_case("pubspec.yaml") {
-            has_pubspec = true;
+            discovery.record_subproject("dart", dir, name);
         } else {
             let lower = name.to_ascii_lowercase();
             if lower.ends_with(".csproj")
@@ -2890,11 +3862,11 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
                 || lower.ends_with(".vbproj")
                 || lower.ends_with(".sln")
             {
-                has_dotnet_proj = true;
+                discovery.record_subproject("dotnet", dir, name);
             }
         }
-        if is_python_test_path(&rel) {
-            has_python_tests = true;
+        if is_python_test_path(&rel) && discovery.python_test_dirs.len() < 4096 {
+            discovery.python_test_dirs.insert(rel_parent_dir(&rel));
         }
         let info = LanguageDetector::detect_from_path(&rel);
         let Some(family) = LanguageDetector::coverage_family_hint(&rel, &info) else {
@@ -2940,29 +3912,17 @@ fn detect_families(repo: &Path) -> Result<FamilyScan, CommandError> {
     for status in families.values_mut() {
         status.languages.sort();
     }
-    cargo_dirs.sort();
-    go_mod_dirs.sort();
-    jvm_dirs.sort();
-    package_swift_dirs.sort();
+    discovery.listing_partial |= listing_partial;
+    discovery.finalize(repo);
     Ok(FamilyScan {
         families,
-        cargo_dirs,
-        go_mod_dirs,
-        jvm_dirs,
-        go_work_at_root,
-        package_swift_dirs,
-        has_python_tests,
-        has_pubspec,
-        has_dotnet_proj,
-        listing_partial,
+        discovery,
     })
 }
 
 fn collect_candidates(
     families: &BTreeMap<String, CoverageFamilyStatus>,
-    cargo_dirs: &[String],
-    go_mod_dirs: &[String],
-    jvm_dirs: &[String],
+    discovery: &ProjectDiscovery,
 ) -> Vec<Candidate> {
     let mut out = Vec::new();
     // One candidate per artifact PATH: several families can list the same
@@ -2980,48 +3940,17 @@ fn collect_candidates(
                 });
             }
         }
-    }
-    for dir in cargo_dirs {
-        if dir.is_empty() {
-            continue; // root specs already cover the repo root
-        }
-        for (tail, format) in nested_rust_specs() {
-            let rel = format!("{dir}/{tail}");
-            if seen.insert(rel.clone()) {
-                out.push(Candidate {
-                    rel,
-                    format: *format,
-                    family: "rust".to_string(),
-                });
+        for sub in discovery.subprojects_for(family) {
+            if sub.dir.is_empty() {
+                continue; // root specs already cover the repo root
             }
-        }
-    }
-    for dir in go_mod_dirs {
-        if dir.is_empty() {
-            continue; // root specs already cover the repo root
-        }
-        for (tail, format) in nested_go_specs() {
-            let rel = format!("{dir}/{tail}");
-            if seen.insert(rel.clone()) {
-                out.push(Candidate {
-                    rel,
-                    format: *format,
-                    family: "go".to_string(),
-                });
-            }
-        }
-    }
-    // Multi-module Maven/Gradle builds write each module's report under that
-    // module, never at the root; the root specs above miss all of them.
-    if families.contains_key("jvm") {
-        for dir in jvm_dirs {
-            for (tail, format) in nested_jvm_specs() {
-                let rel = format!("{dir}/{tail}");
+            for (tail, format) in specs_for(family) {
+                let rel = format!("{}/{tail}", sub.dir);
                 if seen.insert(rel.clone()) {
                     out.push(Candidate {
                         rel,
                         format: *format,
-                        family: "jvm".to_string(),
+                        family: family.clone(),
                     });
                 }
             }
@@ -3030,80 +3959,13 @@ fn collect_candidates(
     out
 }
 
-/// Cap on Maven/Gradle module directories probed for their own reports. A
-/// monorepo with hundreds of build files must not turn a scan into hundreds of
-/// stats; hitting it marks the scan capped.
-const MAX_JVM_MODULES: usize = 128;
-
-/// Report locations relative to a non-root Maven or Gradle module directory.
-fn nested_jvm_specs() -> &'static [(&'static str, CoverageFormat)] {
-    &[
-        ("target/site/jacoco/jacoco.xml", CoverageFormat::Jacoco),
-        (
-            "build/reports/jacoco/test/jacocoTestReport.xml",
-            CoverageFormat::Jacoco,
-        ),
-        ("build/reports/jacoco/jacoco.xml", CoverageFormat::Jacoco),
-    ]
-}
-
-/// Report directories probed relative to a non-root Maven or Gradle module.
-fn nested_jvm_dirs() -> &'static [&'static str] {
-    &[
-        "target/site/jacoco",
-        "build/reports/jacoco",
-        "build/reports/jacoco/test",
-    ]
-}
-
-/// Artifact locations relative to a non-root Go module directory.
-fn nested_go_specs() -> &'static [(&'static str, CoverageFormat)] {
-    &[
-        ("coverage.out", CoverageFormat::GoCover),
-        ("cover.out", CoverageFormat::GoCover),
-        ("coverage.txt", CoverageFormat::GoCover),
-    ]
-}
-
-/// Artifact locations relative to a non-root cargo workspace directory.
-fn nested_rust_specs() -> &'static [(&'static str, CoverageFormat)] {
-    &[
-        ("lcov.info", CoverageFormat::Lcov),
-        ("cobertura.xml", CoverageFormat::Cobertura),
-        ("target/llvm-cov/lcov.info", CoverageFormat::Lcov),
-        ("target/llvm-cov/cobertura.xml", CoverageFormat::Cobertura),
-        ("target/llvm-cov-target/lcov.info", CoverageFormat::Lcov),
-        ("target/tarpaulin/cobertura.xml", CoverageFormat::Cobertura),
-        ("target/coverage/lcov.info", CoverageFormat::Lcov),
-    ]
-}
-
-/// Directories probed for unknown-named artifacts relative to a non-root
-/// cargo workspace directory.
-fn nested_rust_dirs() -> &'static [&'static str] {
-    &[
-        "coverage",
-        "target/llvm-cov",
-        "target/llvm-cov-target",
-        "target/coverage",
-    ]
-}
-
 /// Returns true when any probed directory held an artifact-shaped filename
 /// beyond its MAX_DIR_ENTRIES window (so a real artifact may have been
 /// dropped unseen).
-///
-/// Contract (audit M2): junk beyond the window must NOT raise the flag.
-/// Flagging every over-64 probe dir marked nearly every Python repo (large
-/// generated `htmlcov/`) "scan capped" forever, teaching users to ignore the
-/// chip. Within the window behavior is unchanged; past it we stop collecting
-/// candidates but still screen names, so a genuinely missed artifact still
-/// fires exactly once, at the first hit.
 fn extend_directory_candidates(
     repo: &Path,
     families: &BTreeMap<String, CoverageFamilyStatus>,
-    cargo_dirs: &[String],
-    jvm_dirs: &[String],
+    discovery: &ProjectDiscovery,
     out: &mut Vec<Candidate>,
 ) -> bool {
     let mut seen: BTreeSet<String> = out.iter().map(|c| c.rel.clone()).collect();
@@ -3149,19 +4011,12 @@ fn extend_directory_candidates(
         for dir in extra_dirs_for(family) {
             scan_dir(dir, family, &mut seen, out);
         }
-    }
-    for dir in cargo_dirs {
-        if dir.is_empty() {
-            continue; // root extras already cover the repo root
-        }
-        for tail in nested_rust_dirs() {
-            scan_dir(&format!("{dir}/{tail}"), "rust", &mut seen, out);
-        }
-    }
-    if families.contains_key("jvm") {
-        for dir in jvm_dirs {
-            for tail in nested_jvm_dirs() {
-                scan_dir(&format!("{dir}/{tail}"), "jvm", &mut seen, out);
+        for sub in discovery.subprojects_for(family) {
+            if sub.dir.is_empty() {
+                continue; // root extras already cover the repo root
+            }
+            for tail in extra_dirs_for(family) {
+                scan_dir(&format!("{}/{tail}", sub.dir), family, &mut seen, out);
             }
         }
     }
@@ -4128,14 +4983,6 @@ fn module_dir_of(artifact_rel: &str) -> &str {
     }
 }
 
-fn join_rel(base: &str, rest: &str) -> String {
-    if base.is_empty() {
-        rest.to_string()
-    } else {
-        format!("{}/{}", base.trim_end_matches('/'), rest)
-    }
-}
-
 /// Source layouts JVM tools omit from their `package/File.java` keys.
 const JVM_SOURCE_PREFIXES: &[&str] = &[
     "src/main/java",
@@ -4928,7 +5775,7 @@ mod tests {
                 duration_hint: String::new(),
             },
         );
-        let cands = collect_candidates(&families, &[], &[], &[]);
+        let cands = collect_candidates(&families, &ProjectDiscovery::default());
         assert!(cands.iter().any(|c| c.rel == "lcov.info"));
         assert!(!cands.iter().any(|c| c.format == CoverageFormat::Jacoco));
         assert!(!cands.iter().any(|c| c.format == CoverageFormat::GoCover));
@@ -4953,7 +5800,7 @@ mod tests {
                 duration_hint: String::new(),
             },
         );
-        let cands = collect_candidates(&families, &[], &[], &[]);
+        let cands = collect_candidates(&families, &ProjectDiscovery::default());
         assert!(cands.iter().any(|c| c.rel == "coverage.xml"));
         assert!(!cands.iter().any(|c| c.format == CoverageFormat::GoCover));
         assert!(!cands.iter().any(|c| c.format == CoverageFormat::Jacoco));
@@ -5298,7 +6145,9 @@ src/main.go:4.1,4.8 1 0
         assert!(!rust.found);
         assert_eq!(
             rust.suggested_commands,
-            vec!["cargo llvm-cov --workspace --lcov --output-path lcov.info".to_string()],
+            vec![ScopedCoverageCommand::root(
+                "cargo llvm-cov --workspace --lcov --output-path lcov.info"
+            )],
             "root Cargo.toml must not be planned as a nested workspace: {:?}",
             rust.suggested_commands
         );
@@ -5507,11 +6356,12 @@ src/main.go:4.1,4.8 1 0
         );
     }
 
-    fn assert_argv_safe(commands: &[String]) {
+    fn assert_argv_safe(commands: &[ScopedCoverageCommand]) {
         for command in commands {
             assert!(
-                command_line_is_argv_safe(command),
-                "planned command must be no-shell argv: {command}"
+                command_line_is_argv_safe(&command.command),
+                "planned command must be no-shell argv: {:?}",
+                command
             );
         }
     }
@@ -5537,8 +6387,8 @@ src/main.go:4.1,4.8 1 0
             assert_eq!(
                 rust.setup_commands,
                 vec![
-                    "rustup component add llvm-tools-preview".to_string(),
-                    "cargo install cargo-llvm-cov --locked".to_string(),
+                    ScopedCoverageCommand::root("rustup component add llvm-tools-preview"),
+                    ScopedCoverageCommand::root("cargo install cargo-llvm-cov --locked"),
                 ]
             );
             assert!(
@@ -5564,8 +6414,8 @@ src/main.go:4.1,4.8 1 0
         assert_eq!(
             plan.setup,
             vec![
-                "rustup component add llvm-tools-preview".to_string(),
-                "cargo install cargo-llvm-cov --locked".to_string(),
+                ScopedCoverageCommand::root("rustup component add llvm-tools-preview"),
+                ScopedCoverageCommand::root("cargo install cargo-llvm-cov --locked"),
             ]
         );
         assert!(plan.tool_detail.contains("cargo-llvm-cov"));
@@ -5599,7 +6449,9 @@ src/main.go:4.1,4.8 1 0
             .find(|f| f.family == "rust")
             .expect("rust family")
             .suggested_commands
-            .clone()
+            .iter()
+            .map(|c| c.command.clone())
+            .collect()
     }
 
     /// Regression (ojas, 2026-10-01): a sixteen-member workspace was planned
@@ -5809,7 +6661,12 @@ src/main.go:4.1,4.8 1 0
         std::fs::create_dir_all(repo.path().join(".venv/bin")).unwrap();
         symlink("/bin/sh", repo.path().join(".venv/bin/python")).unwrap();
 
-        let plan = python_coverage_plan(repo.path(), true);
+        let plan = python_coverage_plan(
+            repo.path(),
+            &[String::new()],
+            &BTreeSet::from([String::new()]),
+            &BTreeSet::new(),
+        );
         assert!(plan.generate.is_empty(), "no step may be planned around it");
         assert!(plan.setup.is_empty());
         assert!(!plan.tool_ready);
@@ -5832,7 +6689,10 @@ src/main.go:4.1,4.8 1 0
 
         // `false` = no system maven, the case that used to be a dead end.
         let plan = jvm_coverage_plan(repo.path(), false);
-        assert_eq!(plan.generate, vec!["./mvnw verify".to_string()]);
+        assert_eq!(
+            plan.generate,
+            vec![ScopedCoverageCommand::root("./mvnw verify")]
+        );
         assert!(plan.tool_ready);
     }
 
@@ -5915,16 +6775,25 @@ src/main.go:4.1,4.8 1 0
              nothing must fail here rather than be read as a refused virtualenv"
         );
 
-        let plan = python_coverage_plan(repo.path(), true);
+        let plan = python_coverage_plan(
+            repo.path(),
+            &[String::new()],
+            &BTreeSet::from([String::new()]),
+            &BTreeSet::new(),
+        );
         assert!(!plan.tool_ready, "a venv without pytest is not ready");
         assert_eq!(
             plan.generate,
-            vec![format!("{rel} -m pytest --cov --cov-report=xml")],
+            vec![ScopedCoverageCommand::root(format!(
+                "{rel} -m pytest --cov --cov-report=xml"
+            ))],
             "the generate step must run the project interpreter, not a host one"
         );
         assert_eq!(
             plan.setup,
-            vec![format!("{rel} -m pip install pytest pytest-cov")],
+            vec![ScopedCoverageCommand::root(format!(
+                "{rel} -m pip install pytest pytest-cov"
+            ))],
             "installation must target the project virtualenv only"
         );
         assert!(plan.tool_detail.contains("pytest"));
@@ -5943,7 +6812,12 @@ src/main.go:4.1,4.8 1 0
             "app/test_main.py",
             "def test_ok():\n    assert True\n",
         );
-        let plan = python_coverage_plan(repo.path(), true);
+        let plan = python_coverage_plan(
+            repo.path(),
+            &[String::new()],
+            &BTreeSet::from([String::new()]),
+            &BTreeSet::new(),
+        );
         if plan.tool_detail.contains("No Python interpreter") {
             // No interpreter to build a venv with: an honest refusal, not a
             // silent one.
@@ -5961,14 +6835,17 @@ src/main.go:4.1,4.8 1 0
                 "not-ready must mean 'here are the steps', never 'give up'"
             );
             assert!(
-                plan.setup.iter().any(|cmd| cmd.contains("pip install")),
+                plan.setup
+                    .iter()
+                    .any(|cmd| cmd.command.contains("pip install")),
                 "the plan must actually install pytest: {:?}",
                 plan.setup
             );
             assert!(
-                plan.setup
-                    .iter()
-                    .all(|cmd| !cmd.contains("--user") && !cmd.contains("--break-system-packages")),
+                plan.setup.iter().all(|cmd| {
+                    !cmd.command.contains("--user")
+                        && !cmd.command.contains("--break-system-packages")
+                }),
                 "the host interpreter must never be mutated: {:?}",
                 plan.setup
             );
@@ -6036,13 +6913,17 @@ src/main.go:4.1,4.8 1 0
         let ready = swift_coverage_plan(Path::new("."), &[String::new()], true);
         assert_eq!(
             ready.generate,
-            vec!["swift test --enable-code-coverage".to_string()]
+            vec![ScopedCoverageCommand::root(
+                "swift test --enable-code-coverage"
+            )]
         );
         assert!(ready.tool_ready);
         let nested = swift_coverage_plan(Path::new("."), &["ios".to_string()], true);
         assert_eq!(
             nested.generate,
-            vec!["swift test --package-path ios --enable-code-coverage".to_string()]
+            vec![ScopedCoverageCommand::root(
+                "swift test --package-path ios --enable-code-coverage"
+            )]
         );
         let vendored = swift_coverage_plan(
             Path::new("."),
@@ -6107,7 +6988,8 @@ src/main.go:4.1,4.8 1 0
             .iter()
             .find(|f| f.family == "swift")
             .expect("swift");
-        let expected = "swift test --package-path ios --enable-code-coverage".to_string();
+        let expected =
+            ScopedCoverageCommand::root("swift test --package-path ios --enable-code-coverage");
         if swift.suggested_commands.is_empty() {
             assert!(!swift.tool_ready);
             assert!(
@@ -6168,7 +7050,7 @@ src/main.go:4.1,4.8 1 0
                 python
                     .suggested_commands
                     .iter()
-                    .any(|c| c.contains("pytest")),
+                    .any(|c| c.command.contains("pytest")),
                 "generate must be pytest: {:?}",
                 python.suggested_commands
             );
@@ -6205,10 +7087,9 @@ src/main.go:4.1,4.8 1 0
         assert!(!rust.found, "no rust artifact was written");
         assert_eq!(
             rust.suggested_commands,
-            vec![
+            vec![ScopedCoverageCommand::root(
                 "cargo llvm-cov --manifest-path src-tauri/Cargo.toml --workspace --lcov --output-path src-tauri/lcov.info"
-                    .to_string()
-            ]
+            )]
         );
         assert_rust_llvm_cov_plan(rust);
 
@@ -6217,7 +7098,10 @@ src/main.go:4.1,4.8 1 0
             .iter()
             .find(|f| f.family == "javascript")
             .expect("javascript family");
-        assert_eq!(js.suggested_commands, vec!["npm run coverage".to_string()]);
+        assert_eq!(
+            js.suggested_commands,
+            vec![ScopedCoverageCommand::root("npm run coverage")]
+        );
         assert!(js.tool_ready);
         assert!(js.setup_commands.is_empty());
         assert!(
@@ -6226,7 +7110,9 @@ src/main.go:4.1,4.8 1 0
             js.duration_hint
         );
         assert!(
-            !js.suggested_commands.iter().any(|c| c.contains("jest")),
+            !js.suggested_commands
+                .iter()
+                .any(|c| c.command.contains("jest")),
             "a coverage script must win over jest: {:?}",
             js.suggested_commands
         );
@@ -6250,10 +7136,14 @@ src/main.go:4.1,4.8 1 0
             .expect("javascript family");
         assert_eq!(
             js.suggested_commands,
-            vec!["npx --no-install vitest run --coverage".to_string()]
+            vec![ScopedCoverageCommand::root(
+                "npx --no-install vitest run --coverage"
+            )]
         );
         assert!(
-            !js.suggested_commands.iter().any(|c| c.contains("jest")),
+            !js.suggested_commands
+                .iter()
+                .any(|c| c.command.contains("jest")),
             "jest must not be offered when the manifest has only vitest: {:?}",
             js.suggested_commands
         );
@@ -6306,12 +7196,16 @@ src/main.go:4.1,4.8 1 0
             .expect("javascript family");
         assert_eq!(
             js.setup_commands,
-            vec!["npm install --save-dev @vitest/coverage-v8".to_string()],
+            vec![ScopedCoverageCommand::root(
+                "npm install --save-dev @vitest/coverage-v8"
+            )],
             "the missing provider must be installable"
         );
         assert_eq!(
             js.suggested_commands,
-            vec!["npx --no-install vitest run --coverage".to_string()],
+            vec![ScopedCoverageCommand::root(
+                "npx --no-install vitest run --coverage"
+            )],
         );
         assert!(
             !js.tool_ready,
@@ -6360,12 +7254,12 @@ src/main.go:4.1,4.8 1 0
             .expect("javascript family");
         assert_eq!(
             js.suggested_commands,
-            vec!["npm run test:coverage".to_string()]
+            vec![ScopedCoverageCommand::root("npm run test:coverage")]
         );
         assert!(
             !js.suggested_commands
                 .iter()
-                .any(|c| c.contains("vitest") || c.contains("test:rust")),
+                .any(|c| c.command.contains("vitest") || c.command.contains("test:rust")),
             "declared test:coverage must win over vitest argv and rust scripts: {:?}",
             js.suggested_commands
         );
@@ -6387,7 +7281,10 @@ src/main.go:4.1,4.8 1 0
             .iter()
             .find(|f| f.family == "javascript")
             .expect("javascript family");
-        assert_eq!(js.suggested_commands, vec!["npm run coverage".to_string()]);
+        assert_eq!(
+            js.suggested_commands,
+            vec![ScopedCoverageCommand::root("npm run coverage")]
+        );
     }
 
     #[test]
@@ -6457,7 +7354,10 @@ src/main.go:4.1,4.8 1 0
             .iter()
             .find(|f| f.family == "native")
             .expect("native");
-        assert_eq!(native.suggested_commands, Vec::<String>::new());
+        assert_eq!(
+            native.suggested_commands,
+            Vec::<ScopedCoverageCommand>::new()
+        );
         assert!(native.setup_commands.is_empty());
         assert!(native.duration_hint.is_empty());
         let swift = report
@@ -6502,7 +7402,10 @@ src/main.go:4.1,4.8 1 0
     /// holds on a host without the Go toolchain. The scan path must then
     /// either publish that same plan or explain the missing runtime — never
     /// an empty ready family. macos-26 CI only has Go in the tool cache.
-    fn assert_go_scan_matches_ready_plan(go: &CoverageFamilyStatus, ready_generate: &[String]) {
+    fn assert_go_scan_matches_ready_plan(
+        go: &CoverageFamilyStatus,
+        ready_generate: &[ScopedCoverageCommand],
+    ) {
         if go.suggested_commands.is_empty() {
             assert!(
                 !go.tool_ready,
@@ -6539,13 +7442,15 @@ src/main.go:4.1,4.8 1 0
         );
         assert_eq!(
             planned.generate,
-            vec!["go -C backend/go_orchestrator test ./... -coverprofile=coverage.out".to_string()]
+            vec![ScopedCoverageCommand::root(
+                "go -C backend/go_orchestrator test ./... -coverprofile=coverage.out"
+            )]
         );
         assert!(
             !planned
                 .generate
                 .iter()
-                .any(|c| c == "go test ./... -coverprofile=coverage.out"),
+                .any(|c| c.command == "go test ./... -coverprofile=coverage.out"),
             "root ./... must not be planned when go.mod is nested: {:?}",
             planned.generate
         );
@@ -6568,7 +7473,9 @@ src/main.go:4.1,4.8 1 0
         let planned = go_coverage_plan(repo.path(), &[String::new()], false, true);
         assert_eq!(
             planned.generate,
-            vec!["go test ./... -coverprofile=coverage.out".to_string()]
+            vec![ScopedCoverageCommand::root(
+                "go test ./... -coverprofile=coverage.out"
+            )]
         );
 
         let report = CoverageScanner::scan(repo.path().to_str().unwrap()).expect("scan");
@@ -6602,10 +7509,12 @@ src/main.go:4.1,4.8 1 0
             go_coverage_plan(repo.path(), &["backend/go_orchestrator".into()], true, true);
         assert_eq!(
             planned.generate,
-            vec!["go test ./... -coverprofile=coverage.out".to_string()]
+            vec![ScopedCoverageCommand::root(
+                "go test ./... -coverprofile=coverage.out"
+            )]
         );
         assert!(
-            !planned.generate.iter().any(|c| c.contains("-C")),
+            !planned.generate.iter().any(|c| c.command.contains("-C")),
             "workspace root must not emit per-module -C: {:?}",
             planned.generate
         );
@@ -6638,8 +7547,8 @@ src/main.go:4.1,4.8 1 0
         assert_eq!(
             planned.generate,
             vec![
-                "go -C api test ./... -coverprofile=coverage.out".to_string(),
-                "go -C cli test ./... -coverprofile=coverage.out".to_string(),
+                ScopedCoverageCommand::root("go -C api test ./... -coverprofile=coverage.out"),
+                ScopedCoverageCommand::root("go -C cli test ./... -coverprofile=coverage.out"),
             ]
         );
         assert_argv_safe(&planned.generate);
@@ -6704,7 +7613,9 @@ src/main.go:4.1,4.8 1 0
             .expect("jvm");
         assert_eq!(
             jvm.suggested_commands,
-            vec!["./gradlew test jacocoTestReport".to_string()]
+            vec![ScopedCoverageCommand::root(
+                "./gradlew test jacocoTestReport"
+            )]
         );
     }
 
@@ -7531,8 +8442,14 @@ src/main.go:4.1,4.8 1 0
                     "swift",
                     swift_coverage_plan(repo.path(), &[String::new()], false),
                 ),
-                ("dotnet", dotnet_coverage_plan(repo.path(), true, false)),
-                ("dart", dart_coverage_plan(repo.path(), true, false)),
+                (
+                    "dotnet",
+                    dotnet_coverage_plan(repo.path(), &[String::new()], false),
+                ),
+                (
+                    "dart",
+                    dart_coverage_plan(repo.path(), &[String::new()], false),
+                ),
             ];
             for (family, plan) in plans {
                 assert!(!plan.tool_ready, "{family} must stay unready");
@@ -7592,11 +8509,14 @@ src/main.go:4.1,4.8 1 0
                 r#"{"scripts":{"coverage":"vitest run --coverage"}}"#,
             );
 
-            let ready = javascript_coverage_plan(repo.path(), true);
+            let ready = javascript_coverage_plan(repo.path(), &[String::new()], true);
             assert!(ready.tool_ready);
-            assert_eq!(ready.generate, vec!["npm run coverage".to_string()]);
+            assert_eq!(
+                ready.generate,
+                vec![ScopedCoverageCommand::root("npm run coverage")]
+            );
 
-            let missing = javascript_coverage_plan(repo.path(), false);
+            let missing = javascript_coverage_plan(repo.path(), &[String::new()], false);
             assert!(!missing.tool_ready);
             assert!(missing.generate.is_empty());
             assert!(
@@ -7612,11 +8532,11 @@ src/main.go:4.1,4.8 1 0
             write(repo.path(), "composer.json", "{}");
             write(repo.path(), "vendor/bin/phpunit", "#!/usr/bin/env php\n");
 
-            let ready = php_coverage_plan(repo.path(), true);
+            let ready = php_coverage_plan(repo.path(), &[String::new()], true);
             assert!(ready.tool_ready);
             assert!(!ready.generate.is_empty());
 
-            let missing = php_coverage_plan(repo.path(), false);
+            let missing = php_coverage_plan(repo.path(), &[String::new()], false);
             assert!(!missing.tool_ready);
             assert!(missing.generate.is_empty());
             assert!(
@@ -7650,14 +8570,26 @@ src/main.go:4.1,4.8 1 0
                     "go",
                     go_coverage_plan(repo.path(), &[String::new()], false, false),
                 ),
-                ("javascript", javascript_coverage_plan(repo.path(), false)),
-                ("php", php_coverage_plan(repo.path(), false)),
+                (
+                    "javascript",
+                    javascript_coverage_plan(repo.path(), &[String::new()], false),
+                ),
+                (
+                    "php",
+                    php_coverage_plan(repo.path(), &[String::new()], false),
+                ),
                 (
                     "swift",
                     swift_coverage_plan(repo.path(), &[String::new()], false),
                 ),
-                ("dotnet", dotnet_coverage_plan(repo.path(), true, false)),
-                ("dart", dart_coverage_plan(repo.path(), true, false)),
+                (
+                    "dotnet",
+                    dotnet_coverage_plan(repo.path(), &[String::new()], false),
+                ),
+                (
+                    "dart",
+                    dart_coverage_plan(repo.path(), &[String::new()], false),
+                ),
             ];
             for (family, plan) in unready {
                 assert!(
@@ -7777,24 +8709,25 @@ src/main.go:4.1,4.8 1 0
                 });
 
             let mut checked = 0;
-            for (kind, command) in status
+            for (kind, scoped) in status
                 .setup_commands
                 .iter()
                 .map(|c| ("setup", c))
                 .chain(status.suggested_commands.iter().map(|c| ("generate", c)))
             {
+                let command = scoped.command.as_str();
                 planned_command_is_unambiguous(command)
-                    .unwrap_or_else(|why| panic!("{family} {kind} command {command:?} {why}"));
+                    .unwrap_or_else(|why| panic!("{family} {kind} command {scoped:?} {why}"));
                 let argv = split_planned(command);
                 assert!(
                     !argv.is_empty(),
-                    "{family} {kind} command {command:?} tokenized to nothing"
+                    "{family} {kind} command {scoped:?} tokenized to nothing"
                 );
                 validate_manvi_action(&argv, ManviActionKind::CoverageGenerator).unwrap_or_else(
                     |err| {
                         panic!(
                             "the planner published a {family} {kind} command the gate refuses.\n  \
-                             command: {command}\n  argv:    {argv:?}\n  refusal: {err}"
+                             command: {scoped:?}\n  argv:    {argv:?}\n  refusal: {err}"
                         )
                     },
                 );
@@ -7927,7 +8860,9 @@ src/main.go:4.1,4.8 1 0
             let planned = go_coverage_plan(repo.path(), &["svc".into()], false, true);
             assert_eq!(
                 planned.generate,
-                vec!["go -C svc test ./... -coverprofile=coverage.out".to_string()]
+                vec![ScopedCoverageCommand::root(
+                    "go -C svc test ./... -coverprofile=coverage.out"
+                )]
             );
             let checked = assert_published_commands_are_runnable(&repo, "go");
             if checked == 0 {
@@ -8034,17 +8969,23 @@ src/main.go:4.1,4.8 1 0
                     "swift",
                     swift_coverage_plan(Path::new("."), &[String::new()], true),
                 ),
-                ("dotnet", dotnet_coverage_plan(Path::new("."), true, true)),
-                ("dart", dart_coverage_plan(root, true, true)),
+                (
+                    "dotnet",
+                    dotnet_coverage_plan(Path::new("."), &[String::new()], true),
+                ),
+                ("dart", dart_coverage_plan(root, &[String::new()], true)),
                 ("rust", rust_coverage_plan(root, &["".to_string()], true)),
                 (
                     "rust(setup)",
                     rust_coverage_plan(root, &["".to_string()], false),
                 ),
                 ("jvm", jvm_coverage_plan(root, true)),
-                ("php", php_coverage_plan(root, true)),
-                ("ruby", ruby_coverage_plan(root)),
-                ("javascript", javascript_coverage_plan(root, true)),
+                ("php", php_coverage_plan(root, &[String::new()], true)),
+                ("ruby", ruby_coverage_plan(root, &[String::new()])),
+                (
+                    "javascript",
+                    javascript_coverage_plan(root, &[String::new()], true),
+                ),
                 (
                     "native",
                     native_coverage_plan(root, true, GcovrRoute::OnPath),
@@ -8070,20 +9011,21 @@ src/main.go:4.1,4.8 1 0
 
             let mut checked = 0;
             for (label, plan) in plans {
-                for (kind, command) in plan
+                for (kind, scoped) in plan
                     .setup
                     .iter()
                     .map(|c| ("setup", c))
                     .chain(plan.generate.iter().map(|c| ("generate", c)))
                 {
+                    let command = scoped.command.as_str();
                     planned_command_is_unambiguous(command)
-                        .unwrap_or_else(|why| panic!("{label} {kind} command {command:?} {why}"));
+                        .unwrap_or_else(|why| panic!("{label} {kind} command {scoped:?} {why}"));
                     let argv = split_planned(command);
                     validate_manvi_action(&argv, ManviActionKind::CoverageGenerator)
                         .unwrap_or_else(|err| {
                             panic!(
                                 "the planner published a {label} {kind} command the gate refuses.\n  \
-                                 command: {command}\n  argv:    {argv:?}\n  refusal: {err}"
+                                 command: {scoped:?}\n  argv:    {argv:?}\n  refusal: {err}"
                             )
                         });
                     checked += 1;
@@ -8921,5 +9863,468 @@ mod mapping_tests {
             "{:?}",
             report.limit_notices
         );
+    }
+
+    mod subproject_execution_tests {
+        use super::*;
+        use crate::terminal::{
+            resolve_manvi_cwd, validate_manvi_action, validate_manvi_paths_in_cwd, ManviActionKind,
+        };
+
+        #[test]
+        fn project_discovery_finds_nested_manifests_and_honors_workspace_exclusions() {
+            let repo = git_repo();
+            write(
+                repo.path(),
+                "pnpm-workspace.yaml",
+                "packages:\n  - 'apps/*'\n  - '!apps/ignored'\n",
+            );
+            write(repo.path(), "apps/web/package.json", r#"{"name":"web"}"#);
+            write(
+                repo.path(),
+                "apps/web/src/index.ts",
+                "export const a = 1;\n",
+            );
+            write(
+                repo.path(),
+                "apps/ignored/package.json",
+                r#"{"name":"ignored"}"#,
+            );
+            write(
+                repo.path(),
+                "apps/ignored/src/index.ts",
+                "export const b = 2;\n",
+            );
+            write(
+                repo.path(),
+                "services/billing/pyproject.toml",
+                "[project]\nname = \"billing\"\n",
+            );
+            write(
+                repo.path(),
+                "services/billing/tests/test_bill.py",
+                "def test_ok():\n    assert True\n",
+            );
+            write(
+                repo.path(),
+                "native/libfoo/CMakeLists.txt",
+                "project(libfoo)\n",
+            );
+            write(
+                repo.path(),
+                "native/libfoo/foo.c",
+                "int foo(void) { return 1; }\n",
+            );
+            write(
+                repo.path(),
+                "services/legacy-php/composer.json",
+                r#"{"name":"acme/legacy"}"#,
+            );
+            write(
+                repo.path(),
+                "services/legacy-php/src/App.php",
+                "<?php class App {}\n",
+            );
+            write(
+                repo.path(),
+                "services/billing-rb/Gemfile",
+                "source 'https://rubygems.org'\n",
+            );
+            write(
+                repo.path(),
+                "services/billing-rb/lib/app.rb",
+                "class App; end\n",
+            );
+
+            let detected = detect_families(repo.path()).expect("detect families");
+            let js_dirs = detected.discovery.dirs_for("javascript");
+            assert!(
+                js_dirs.contains(&"apps/web".to_string()),
+                "apps/web must be discovered: {js_dirs:?}"
+            );
+            assert!(
+                !js_dirs.contains(&"apps/ignored".to_string()),
+                "pnpm-workspace.yaml !apps/ignored must be excluded: {js_dirs:?}"
+            );
+            assert!(detected
+                .discovery
+                .dirs_for("python")
+                .contains(&"services/billing".to_string()));
+            assert!(detected
+                .discovery
+                .dirs_for("native")
+                .contains(&"native/libfoo".to_string()));
+            assert!(detected
+                .discovery
+                .dirs_for("php")
+                .contains(&"services/legacy-php".to_string()));
+            assert!(detected
+                .discovery
+                .dirs_for("ruby")
+                .contains(&"services/billing-rb".to_string()));
+        }
+
+        #[test]
+        fn js_planner_supports_pnpm_yarn_bun_c8_nyc_and_nested_subprojects() {
+            // 1. pnpm workspace with nested apps/web (coverage script) and packages/api (missing vitest provider)
+            let pnpm_repo = git_repo();
+            write(
+                pnpm_repo.path(),
+                "pnpm-lock.yaml",
+                "lockfileVersion: '9.0'\n",
+            );
+            write(
+                pnpm_repo.path(),
+                "apps/web/package.json",
+                r#"{"name":"web","scripts":{"coverage":"vitest run --coverage"}}"#,
+            );
+            write(
+                pnpm_repo.path(),
+                "packages/api/package.json",
+                r#"{"name":"api","devDependencies":{"vitest":"2.0.0"}}"#,
+            );
+            let pnpm_plan = javascript_coverage_plan_with(
+                pnpm_repo.path(),
+                &["apps/web".into(), "packages/api".into()],
+                |_| true,
+            );
+            assert_eq!(
+                pnpm_plan.generate,
+                vec![
+                    ScopedCoverageCommand::in_dir("apps/web", "pnpm run coverage"),
+                    ScopedCoverageCommand::in_dir(
+                        "packages/api",
+                        "pnpm exec vitest run --coverage",
+                    ),
+                ]
+            );
+            assert_eq!(
+                pnpm_plan.setup,
+                vec![ScopedCoverageCommand::in_dir(
+                    "packages/api",
+                    "pnpm add -D @vitest/coverage-v8",
+                )]
+            );
+            assert!(!pnpm_plan.tool_ready);
+
+            // 2. yarn with vitest + provider
+            let yarn_repo = git_repo();
+            write(yarn_repo.path(), "yarn.lock", "# yarn lockfile v1\n");
+            write(
+                yarn_repo.path(),
+                "package.json",
+                r#"{"name":"app","devDependencies":{"vitest":"2.0.0","@vitest/coverage-v8":"2.0.0"}}"#,
+            );
+            let yarn_plan =
+                javascript_coverage_plan_with(yarn_repo.path(), &[String::new()], |_| true);
+            assert!(yarn_plan.tool_ready);
+            assert_eq!(
+                yarn_plan.generate,
+                vec![ScopedCoverageCommand::root(
+                    "yarn exec vitest run --coverage"
+                )]
+            );
+
+            // 3. bun test --coverage
+            let bun_repo = git_repo();
+            write(bun_repo.path(), "bun.lock", "{}\n");
+            write(
+                bun_repo.path(),
+                "package.json",
+                r#"{"name":"app","scripts":{"test":"bun test"}}"#,
+            );
+            let bun_plan =
+                javascript_coverage_plan_with(bun_repo.path(), &[String::new()], |_| true);
+            assert!(bun_plan.tool_ready);
+            assert_eq!(
+                bun_plan.generate,
+                vec![ScopedCoverageCommand::root("bun test --coverage")]
+            );
+
+            // 4. c8 / nyc with scripts.test
+            let c8_repo = git_repo();
+            write(
+                c8_repo.path(),
+                "package.json",
+                r#"{"name":"app","scripts":{"test":"node --test"},"devDependencies":{"c8":"10.0.0"}}"#,
+            );
+            let c8_plan = javascript_coverage_plan_with(c8_repo.path(), &[String::new()], |_| true);
+            assert!(c8_plan.tool_ready);
+            assert_eq!(
+                c8_plan.generate,
+                vec![ScopedCoverageCommand::root(
+                    "npx --no-install c8 --reporter=lcov npm test"
+                )]
+            );
+
+            let nyc_repo = git_repo();
+            write(
+                nyc_repo.path(),
+                "package.json",
+                r#"{"name":"app","scripts":{"test":"mocha"},"devDependencies":{"nyc":"17.0.0"}}"#,
+            );
+            let nyc_plan =
+                javascript_coverage_plan_with(nyc_repo.path(), &[String::new()], |_| true);
+            assert!(nyc_plan.tool_ready);
+            assert_eq!(
+                nyc_plan.generate,
+                vec![ScopedCoverageCommand::root(
+                    "npx --no-install nyc --reporter=lcov npm test"
+                )]
+            );
+        }
+
+        #[test]
+        fn python_planner_handles_nested_subprojects_coverage_export_testpaths_and_uv_poetry() {
+            // 1. Nested subproject with .coverage data file and uv.lock -> uv run coverage xml
+            let uv_export_repo = git_repo();
+            write(
+                uv_export_repo.path(),
+                "services/billing/pyproject.toml",
+                "[project]\nname = \"billing\"\n",
+            );
+            write(
+                uv_export_repo.path(),
+                "services/billing/uv.lock",
+                "version = 1\n",
+            );
+            write(
+                uv_export_repo.path(),
+                "services/billing/.coverage",
+                "sqlite",
+            );
+            let uv_probes = PythonToolProbes {
+                uv_ready: true,
+                poetry_ready: false,
+                pytest_on_path: false,
+                coverage_on_path: false,
+                host_python: Some("python3"),
+            };
+            let export_plan = python_coverage_plan_with(
+                uv_export_repo.path(),
+                &["services/billing".into()],
+                &BTreeSet::new(),
+                &BTreeSet::from(["services/billing".into()]),
+                &uv_probes,
+            );
+            assert!(export_plan.tool_ready);
+            assert_eq!(
+                export_plan.generate,
+                vec![ScopedCoverageCommand::in_dir(
+                    "services/billing",
+                    "uv run coverage xml",
+                )]
+            );
+
+            // 2. Nested subproject with pyproject.toml testpaths (no test_*.py) + poetry.lock
+            let poetry_repo = git_repo();
+            write(
+                poetry_repo.path(),
+                "services/ml/pyproject.toml",
+                "[tool.poetry]\nname = \"ml\"\n[tool.pytest.ini_options]\ntestpaths = [\"custom_specs\"]\n",
+            );
+            write(
+                poetry_repo.path(),
+                "services/ml/custom_specs/check_model.py",
+                "def check_ok():\n    assert True\n",
+            );
+            write(
+                poetry_repo.path(),
+                "services/ml/poetry.lock",
+                "package = []\n",
+            );
+            let poetry_probes = PythonToolProbes {
+                uv_ready: false,
+                poetry_ready: true,
+                pytest_on_path: false,
+                coverage_on_path: false,
+                host_python: Some("python3"),
+            };
+            let poetry_plan = python_coverage_plan_with(
+                poetry_repo.path(),
+                &["services/ml".into()],
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &poetry_probes,
+            );
+            assert!(poetry_plan.tool_ready);
+            assert_eq!(
+                poetry_plan.generate,
+                vec![ScopedCoverageCommand::in_dir(
+                    "services/ml",
+                    "poetry run pytest --cov --cov-report=xml",
+                )]
+            );
+
+            // 3. Nested .venv with pytest script present but NO pytest-cov dist-info -> must require setup
+            #[cfg(unix)]
+            {
+                let venv_repo = git_repo();
+                write(
+                    venv_repo.path(),
+                    "services/api/pyproject.toml",
+                    "[project]\nname = \"api\"\n",
+                );
+                write(
+                    venv_repo.path(),
+                    "services/api/tests/test_api.py",
+                    "def test_ok():\n    assert True\n",
+                );
+                write(
+                    venv_repo.path(),
+                    "services/api/.venv/pyvenv.cfg",
+                    "home = /usr/bin\n",
+                );
+                std::fs::create_dir_all(venv_repo.path().join("services/api/.venv/bin")).unwrap();
+                write(
+                    venv_repo.path(),
+                    "services/api/.venv/bin/pytest",
+                    "#!/bin/sh\n",
+                );
+                // Link python to a real host python if available, or skip if none on host
+                if let Some(host_py) = ["/usr/bin/python3", "/usr/local/bin/python3"]
+                    .iter()
+                    .find(|p| Path::new(p).exists())
+                {
+                    std::os::unix::fs::symlink(
+                        host_py,
+                        venv_repo.path().join("services/api/.venv/bin/python"),
+                    )
+                    .unwrap();
+                    let probes = PythonToolProbes {
+                        uv_ready: false,
+                        poetry_ready: false,
+                        pytest_on_path: false,
+                        coverage_on_path: false,
+                        host_python: Some("python3"),
+                    };
+                    let missing_cov = python_coverage_plan_with(
+                        venv_repo.path(),
+                        &["services/api".into()],
+                        &BTreeSet::from(["services/api".into()]),
+                        &BTreeSet::new(),
+                        &probes,
+                    );
+                    assert!(
+                        !missing_cov.tool_ready,
+                        "venv without pytest-cov dist-info must not be marked ready"
+                    );
+                    assert!(
+                        !missing_cov.setup.is_empty(),
+                        "venv missing pytest-cov must emit scoped pip install setup: {:?}",
+                        missing_cov.setup
+                    );
+                    assert_eq!(missing_cov.setup[0].cwd.as_deref(), Some("services/api"));
+
+                    // Once pytest_cov dist-info exists in site-packages, it becomes ready!
+                    write(
+                        venv_repo.path(),
+                        "services/api/.venv/lib/python3.12/site-packages/pytest_cov-6.0.0.dist-info/METADATA",
+                        "Name: pytest-cov\n",
+                    );
+                    let ready_cov = python_coverage_plan_with(
+                        venv_repo.path(),
+                        &["services/api".into()],
+                        &BTreeSet::from(["services/api".into()]),
+                        &BTreeSet::new(),
+                        &probes,
+                    );
+                    assert!(
+                        ready_cov.tool_ready,
+                        "venv with pytest-cov dist-info must be ready: {}",
+                        ready_cov.tool_detail
+                    );
+                    assert!(ready_cov.setup.is_empty());
+                    assert_eq!(ready_cov.generate[0].cwd.as_deref(), Some("services/api"));
+                }
+            }
+        }
+
+        #[test]
+        fn native_php_ruby_nested_subprojects_emit_scoped_cwd_commands_passing_manvi_gate() {
+            let repo = git_repo();
+            write(
+                repo.path(),
+                "native/libfoo/CMakeLists.txt",
+                "project(foo)\n",
+            );
+            write(
+                repo.path(),
+                "services/legacy-php/composer.json",
+                r#"{"name":"acme/legacy"}"#,
+            );
+            write(
+                repo.path(),
+                "services/legacy-php/vendor/bin/phpunit",
+                "#!/bin/sh\nexit 0\n",
+            );
+            write(
+                repo.path(),
+                "services/billing-rb/Gemfile",
+                "source 'https://rubygems.org'\n",
+            );
+            let validated_repo = validate_repo(repo.path().to_str().unwrap()).unwrap();
+
+            let native =
+                native_coverage_plan_in_dirs(repo.path(), &["native/libfoo".into()], true, |_| {
+                    GcovrRoute::OnPath
+                });
+            assert!(native.tool_ready);
+            assert!(!native.generate.is_empty());
+            for cmd in &native.generate {
+                assert_eq!(cmd.cwd.as_deref(), Some("native/libfoo"));
+            }
+
+            let php = php_coverage_plan(repo.path(), &["services/legacy-php".into()], true);
+            assert!(php.tool_ready);
+            assert_eq!(
+                php.generate,
+                vec![
+                    ScopedCoverageCommand::in_dir(
+                        "services/legacy-php",
+                        "vendor/bin/phpunit --coverage-clover coverage.xml",
+                    ),
+                    ScopedCoverageCommand::in_dir("services/legacy-php", "composer test"),
+                ]
+            );
+
+            let ruby = ruby_coverage_plan(repo.path(), &["services/billing-rb".into()]);
+            for cmd in ruby.setup.iter().chain(ruby.generate.iter()) {
+                assert_eq!(cmd.cwd.as_deref(), Some("services/billing-rb"));
+            }
+
+            // Every emitted command across native, php, and ruby must pass both
+            // allowlist validation and cwd-scoped path confinement.
+            for scoped in native
+                .setup
+                .iter()
+                .chain(native.generate.iter())
+                .chain(php.setup.iter())
+                .chain(php.generate.iter())
+                .chain(ruby.setup.iter())
+                .chain(ruby.generate.iter())
+            {
+                let argv: Vec<String> = scoped
+                    .command
+                    .split_whitespace()
+                    .map(ToOwned::to_owned)
+                    .collect();
+                validate_manvi_action(&argv, ManviActionKind::CoverageGenerator)
+                    .unwrap_or_else(|e| panic!("gate refused {scoped:?}: {e}"));
+                let _resolved = resolve_manvi_cwd(
+                    &validated_repo,
+                    scoped.cwd.as_deref(),
+                    ManviActionKind::CoverageGenerator,
+                )
+                .unwrap_or_else(|e| panic!("cwd refused for {scoped:?}: {e}"));
+                validate_manvi_paths_in_cwd(
+                    &validated_repo,
+                    scoped.cwd.as_deref(),
+                    &argv,
+                    ManviActionKind::CoverageGenerator,
+                )
+                .unwrap_or_else(|e| panic!("path check refused {scoped:?}: {e}"));
+            }
+        }
     }
 }

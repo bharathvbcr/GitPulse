@@ -1,5 +1,10 @@
 import { formatCoveragePercent } from "./format";
-import { coverageCommandsAreCumulative } from "./scripts";
+import {
+  coverageCommandsAreCumulative,
+  formatScopedCommand,
+  setupCoverageCommands,
+  suggestedCoverageCommands,
+} from "./scripts";
 import { observedTotal } from "../scan/limits";
 import { boundAgentPrompt, clipUtf8, safeText } from "../terminal/agentPromptText";
 import type {
@@ -275,12 +280,13 @@ export function formatCoverageReport(
       const formats = Array.isArray(family.expected_formats)
         ? family.expected_formats.map(safeText).filter(Boolean).join(", ")
         : "";
-      const commands = Array.isArray(family.suggested_commands)
-        ? family.suggested_commands.map(safeText).filter(Boolean)
-        : [];
-      const setup = Array.isArray(family.setup_commands)
-        ? family.setup_commands.map(safeText).filter(Boolean)
-        : [];
+      const rawCommands = suggestedCoverageCommands(family);
+      const commands = rawCommands
+        .map((cmd) => safeText(formatScopedCommand(cmd)))
+        .filter(Boolean);
+      const setup = setupCoverageCommands(family)
+        .map((cmd) => safeText(formatScopedCommand(cmd)))
+        .filter(Boolean);
       const toolReady = family.tool_ready !== false;
       const toolDetail = safeText(family.tool_detail);
       const duration = safeText(family.duration_hint);
@@ -290,7 +296,9 @@ export function formatCoverageReport(
         parts.push(`setup ${setup.map((cmd) => `\`${cmd}\``).join(" then ")}`);
       }
       if (commands.length > 0) {
-        const separator = coverageCommandsAreCumulative(family.family) ? " then " : " or ";
+        const separator = coverageCommandsAreCumulative(family.family, rawCommands)
+          ? " then "
+          : " or ";
         parts.push(`run ${commands.map((cmd) => `\`${cmd}\``).join(separator)}`);
       }
       if (duration) parts.push(duration);
@@ -617,7 +625,10 @@ export function classifyCoverageFailure(
   }
   if (TEST_SUITE_RAN_FAILURE.some((pattern) => pattern.test(output))) {
     const cmd = typeof command === "string" ? command : "";
-    return { kind: "tests_failed", generatorRan: /\bvitest\b|\bjest\b|npm run/.test(cmd) };
+    return {
+      kind: "tests_failed",
+      generatorRan: /\bvitest\b|\bjest\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run|test|exec)\b/.test(cmd),
+    };
   }
   return null;
 }

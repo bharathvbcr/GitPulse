@@ -72,6 +72,7 @@ export const TERMINAL_STRUCTS = Object.freeze([
  */
 export const CHECKED_STRUCTS = Object.freeze([
   "CoverageTotals",
+  "ScopedCoverageCommand",
   "CoverageFamilyStatus",
   "CoverageArtifact",
   "FileCoverageSummary",

@@ -32,6 +32,22 @@ describe("runManviAction", () => {
     );
   });
 
+  it("forwards subproject cwd when specified", async () => {
+    invoke.mockResolvedValue(result());
+    await runManviAction({ ...request, cwd: "apps/web" });
+    expect(invoke).toHaveBeenCalledWith(
+      "cmd_manvi_run_action",
+      {
+        repoPath: "/repo",
+        args: ["npm", "test"],
+        actionKind: "coverage",
+        timeoutSecs: MANVI_ACTION_TIMEOUT_SECS,
+        cwd: "apps/web",
+      },
+      { deadlineMs: MANVI_ACTION_TIMEOUT_SECS * 1000 + MANVI_ACTION_GRACE_MS },
+    );
+  });
+
   it("journals the outcome once, with the verdict, and a non-zero exit as not ok", async () => {
     invoke.mockResolvedValue(result({ exit_code: 2, policy: { decision: "allow" } }));
     const res = await runManviAction(request);
