@@ -2782,8 +2782,10 @@ impl<'a> StoreQueryEngine<'a> {
                         presence: SkeletonPresence::NotInIndex,
                         items: Vec::new(),
                         shown: 0,
+                        hidden: 0,
                         total: 0,
                         truncated: false,
+                        walk_incomplete: None,
                         source_freshness: freshness,
                         resolution: ResolutionAvailability::Unavailable {
                             reason: "no persisted generation is available".to_string(),
@@ -2795,8 +2797,10 @@ impl<'a> StoreQueryEngine<'a> {
                     presence: SkeletonPresence::NotInIndex,
                     items: Vec::new(),
                     shown: 0,
+                    hidden: 0,
                     total: 0,
                     truncated: false,
+                    walk_incomplete: None,
                     source_freshness: freshness,
                     resolution: ResolutionAvailability::Available,
                 });
@@ -2808,8 +2812,10 @@ impl<'a> StoreQueryEngine<'a> {
                     presence: SkeletonPresence::Empty,
                     items: Vec::new(),
                     shown: 0,
+                    hidden: 0,
                     total: 0,
                     truncated: false,
+                    walk_incomplete: None,
                     source_freshness: freshness,
                     resolution: ResolutionAvailability::Available,
                 });
@@ -2886,8 +2892,10 @@ impl<'a> StoreQueryEngine<'a> {
                 presence: SkeletonPresence::Indexed,
                 items: packed.items,
                 shown: packed.shown,
+                hidden: packed.hidden,
                 total: packed.total,
                 truncated: packed.truncated,
+                walk_incomplete: None,
                 source_freshness: freshness,
                 resolution: ResolutionAvailability::Available,
             })

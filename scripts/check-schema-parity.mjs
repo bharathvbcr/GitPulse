@@ -267,8 +267,12 @@ export function schemasAt(devcouncil, rev, run = spawnSync) {
 }
 
 export const TOOL_NAMES_READER = "Waylode devmap tools (vs devmap-serve TOOL_NAMES)";
+export const CONTRACT_PARITY_READER = "Waylode MCP contract & outputSchema parity (vs devmap-query / devmap-serve)";
 const UPSTREAM_TOOLS_FILE = "devmap-serve/src/mcp.rs";
+const CONTRACT_FILE = "devmap-query/src/contract.rs";
 const GITPULSE_TOOLS_FILE = path.join("src-tauri", "src", "mcp", "devmap_parity.rs");
+const GITPULSE_MCP_FILE = path.join("src-tauri", "src", "mcp", "mod.rs");
+const GITPULSE_CODEINTEL_FILE = path.join("src-tauri", "src", "codeintel", "mod.rs");
 
 /**
  * The quoted strings in the `[...]` that follows `declaration`, or null when
@@ -310,6 +314,390 @@ export function upstreamToolNames(source) {
  */
 export function gitpulseToolNames(source) {
   return rustListNames(source, /\bconst\s+TOOL_NAMES\b[^=]*=\s*&\[/, /"([^"]+)"/g);
+}
+
+/**
+ * Required canonical contract fields that both `waylode-mcp` and `devmap mcp`
+ * must expose through the shared `devmap_query::contract` module.
+ */
+export const CANONICAL_CONTRACT_REQUIREMENTS = Object.freeze({
+  statusRequired: [
+    "query_ready",
+    "is_fresh",
+    "rebuild_required",
+    "schema_outdated",
+    "degraded_reason",
+    "source_freshness",
+    "repository",
+  ],
+  envelopeRequired: [
+    "source_freshness",
+    "items",
+    "shown",
+    "hidden",
+    "total",
+    "truncated",
+    "tokens_used",
+    "resolution",
+    "repository",
+  ],
+  codeintelEnvelopeRequired: [
+    "source_freshness",
+    "available",
+    "items",
+    "total",
+    "shown",
+    "hidden",
+    "truncated",
+    "repository",
+  ],
+  envelopeOptional: ["walk_incomplete", "note", "rungs", "scope", "unresolved_namesakes"],
+  deadSymbolEnvelope: [
+    "dead_clusters",
+    "dead_clusters_truncated",
+    "dead_clusters_incomplete",
+    "excluded",
+  ],
+  repositoryRequired: ["root", "store", "resolved_from"],
+  sourceFreshnessFields: ["fresh", "generation_id", "reason", "verified_age_ms"],
+  previewDeltaFields: [
+    "file_path",
+    "parse_status",
+    "delta_available",
+    "file_is_indexed",
+    "compared_against",
+    "degraded_reason",
+    "symbols",
+    "bodies_not_compared",
+    "ambiguous_callers",
+    "broken_callers",
+  ],
+});
+
+/**
+ * Extracts a `pub const NAME: &[&str] = &[...];` list from Rust source.
+ *
+ * @param {string} source
+ * @param {string} name
+ * @returns {string[] | null}
+ */
+export function rustConstStringList(source, name) {
+  return rustListNames(source, new RegExp(`\\bpub\\s+const\\s+${name}\\b[^=]*=\\s*&\\[`), /"([^"]+)"/g);
+}
+
+/**
+ * Verifies that `devmap-query/src/contract.rs`, `devmap-serve/src/mcp.rs`,
+ * `src-tauri/src/mcp/devmap_parity.rs`, `src-tauri/src/mcp/mod.rs`, and
+ * `src-tauri/src/codeintel/mod.rs` all uphold the shared DevMap MCP contract.
+ *
+ * @param {{
+ *   upstreamContractSource: string,
+ *   vendoredContractSource: string,
+ *   upstreamMcpSource: string,
+ *   gitpulseParitySource: string,
+ *   gitpulseMcpSource: string,
+ *   gitpulseCodeintelSource: string,
+ * }} sources
+ * @returns {Row}
+ */
+export function checkContractParity(sources) {
+  /** @type {string[]} */
+  const diffs = [];
+
+  /** @type {Array<[string, readonly string[]]>} */
+  const contractLists = [
+    ["CANONICAL_STATUS_REQUIRED_FIELDS", CANONICAL_CONTRACT_REQUIREMENTS.statusRequired],
+    ["CANONICAL_ENVELOPE_REQUIRED_FIELDS", CANONICAL_CONTRACT_REQUIREMENTS.envelopeRequired],
+    [
+      "CANONICAL_CODEINTEL_ENVELOPE_REQUIRED_FIELDS",
+      CANONICAL_CONTRACT_REQUIREMENTS.codeintelEnvelopeRequired,
+    ],
+    ["CANONICAL_DEAD_SYMBOL_ENVELOPE_FIELDS", CANONICAL_CONTRACT_REQUIREMENTS.deadSymbolEnvelope],
+    ["CANONICAL_PREVIEW_DELTA_FIELDS", CANONICAL_CONTRACT_REQUIREMENTS.previewDeltaFields],
+  ];
+
+  const upstreamVer = rustConstant(sources.upstreamContractSource, "HOST_CONTRACT_VERSION");
+  const vendoredVer = rustConstant(sources.vendoredContractSource, "HOST_CONTRACT_VERSION");
+  if (upstreamVer === null || vendoredVer === null) {
+    diffs.push("HOST_CONTRACT_VERSION missing from devmap-query/src/contract.rs");
+  } else if (upstreamVer !== vendoredVer) {
+    diffs.push(`HOST_CONTRACT_VERSION drift: upstream=${upstreamVer}, vendored=${vendoredVer}`);
+  }
+
+  for (const [constName, expected] of contractLists) {
+    const up = rustConstStringList(sources.upstreamContractSource, constName);
+    const vend = rustConstStringList(sources.vendoredContractSource, constName);
+    if (!up || !vend) {
+      diffs.push(`${constName} missing from contract.rs`);
+      continue;
+    }
+    const missingUp = expected.filter((f) => !up.includes(f));
+    const missingVend = expected.filter((f) => !vend.includes(f));
+    if (missingUp.length > 0) diffs.push(`upstream ${constName} missing: ${missingUp.join(", ")}`);
+    if (missingVend.length > 0) diffs.push(`vendored ${constName} missing: ${missingVend.join(", ")}`);
+    const upOnly = up.filter((f) => !vend.includes(f));
+    const vendOnly = vend.filter((f) => !up.includes(f));
+    if (upOnly.length > 0 || vendOnly.length > 0) {
+      diffs.push(`${constName} differs between upstream and vendored (${[...upOnly.map((f) => `+up:${f}`), ...vendOnly.map((f) => `+vend:${f}`)].join(", ")})`);
+    }
+  }
+
+  const upstreamMcpCode = withoutComments(sources.upstreamMcpSource);
+  for (const sym of [
+    "budgeted_envelope_schema",
+    "status_output_schema",
+    "with_dead_symbol_envelope_fields",
+    "preview_output_schema",
+    "with_repository_output",
+    "validate_output_against_schema",
+  ]) {
+    if (!upstreamMcpCode.includes(sym)) {
+      diffs.push(`devmap-serve/src/mcp.rs does not use shared contract helper ${sym}`);
+    }
+  }
+  if (/"walk_incomplete"\s*:\s*\{\s*"type"\s*:\s*"boolean"/.test(upstreamMcpCode)) {
+    diffs.push("devmap-serve/src/mcp.rs still declares walk_incomplete as boolean");
+  }
+
+  const parityCode = withoutComments(sources.gitpulseParitySource);
+  for (const sym of [
+    "codeintel_envelope_schema",
+    "with_repository_output",
+    "composite_response_schema",
+    "status_output_schema",
+    "with_dead_symbol_envelope_fields",
+    "dead_symbol_item_schema",
+    "preview_output_schema",
+    "source_freshness_schema",
+    "RepositoryAttribution",
+  ]) {
+    if (!parityCode.includes(sym)) {
+      diffs.push(`devmap_parity.rs does not use shared contract helper ${sym}`);
+    }
+  }
+
+  const mcpCode = withoutComments(sources.gitpulseMcpSource);
+  for (const sym of [
+    "codeintel_envelope_schema",
+    "with_repository_output",
+    "with_dead_symbol_envelope_fields",
+    "validate_output_against_schema",
+  ]) {
+    if (!mcpCode.includes(sym)) {
+      diffs.push(`mcp/mod.rs does not use shared contract helper ${sym}`);
+    }
+  }
+
+  const codeintelCode = withoutComments(sources.gitpulseCodeintelSource);
+  const fromEngineMatch = /fn\s+from_engine\b[\s\S]*?let\s+Response\s*\{([\s\S]*?)\}\s*=\s*response/.exec(codeintelCode);
+  if (!fromEngineMatch) {
+    diffs.push("codeintel/mod.rs missing Response destructure in from_engine");
+  } else if (/\.\./.test(fromEngineMatch[1])) {
+    diffs.push("codeintel/mod.rs from_engine uses wildcard `..` destructure on Response");
+  }
+
+  if (diffs.length > 0) {
+    return {
+      reader: CONTRACT_PARITY_READER,
+      verdict: "stale",
+      detail: diffs.join("; "),
+    };
+  }
+  return {
+    reader: CONTRACT_PARITY_READER,
+    verdict: "match",
+    detail: `HOST_CONTRACT_VERSION=${vendoredVer}; all canonical envelope, status, dead-symbol, preview, and repository contract invariants match`,
+  };
+}
+
+/**
+ * Diffs exported MCP `outputSchema` definitions from `tools/list` for
+ * `waylode-mcp` and (optionally) `devmap mcp`, catching any missing or
+ * altered canonical field.
+ *
+ * @param {Array<{ name?: string, outputSchema?: any }>} waylodeTools
+ * @param {Array<{ name?: string, outputSchema?: any }>} [devmapTools]
+ * @returns {string[]} list of violations (empty means parity holds)
+ */
+export function diffToolOutputSchemas(waylodeTools, devmapTools = []) {
+  /** @type {string[]} */
+  const errors = [];
+  const byName = (/** @type {Array<{ name?: string, outputSchema?: any }>} */ list) =>
+    new Map(list.filter((t) => typeof t?.name === "string").map((t) => [/** @type {string} */ (t.name), t]));
+
+  const waylodeMap = byName(waylodeTools);
+  const devmapMap = byName(devmapTools);
+
+  const hasType = (/** @type {any} */ prop, /** @type {string} */ expected) => {
+    if (!prop || typeof prop !== "object") return false;
+    if (prop.type === expected) return true;
+    return Array.isArray(prop.type) && prop.type.includes(expected);
+  };
+
+  const checkToolSchema = (/** @type {string} */ label, /** @type {string} */ name, /** @type {any} */ schema) => {
+    if (!schema || typeof schema !== "object") {
+      errors.push(`${label} ${name}: missing outputSchema`);
+      return;
+    }
+    const props = schema.properties ?? {};
+    const req = Array.isArray(schema.required) ? schema.required : [];
+
+    // Every devmap_* and waylode_codeintel_* tool requires repository attribution.
+    if (!props.repository || !req.includes("repository")) {
+      errors.push(`${label} ${name}: outputSchema must declare and require repository`);
+    } else {
+      const repoReq = Array.isArray(props.repository.required) ? props.repository.required : [];
+      for (const f of CANONICAL_CONTRACT_REQUIREMENTS.repositoryRequired) {
+        if (!props.repository.properties?.[f] || !repoReq.includes(f)) {
+          errors.push(`${label} ${name}: repository missing required field ${f}`);
+        }
+      }
+    }
+
+    if (name === "devmap_status") {
+      for (const f of CANONICAL_CONTRACT_REQUIREMENTS.statusRequired) {
+        if (!props[f] || !req.includes(f)) {
+          errors.push(`${label} ${name}: missing required canonical status field ${f}`);
+        }
+      }
+      if (!props.degraded_reason) {
+        errors.push(`${label} ${name}: missing degraded_reason`);
+      }
+      const sf = props.source_freshness;
+      if (!hasType(sf, "object")) {
+        errors.push(`${label} ${name}: source_freshness must be a 4-field object`);
+      } else {
+        for (const f of CANONICAL_CONTRACT_REQUIREMENTS.sourceFreshnessFields) {
+          if (!sf.properties?.[f]) {
+            errors.push(`${label} ${name}: source_freshness missing field ${f}`);
+          }
+        }
+      }
+    }
+
+    const envelopeTools = new Set([
+      "devmap_search",
+      "devmap_dependencies",
+      "devmap_impact",
+      "devmap_trace",
+      "devmap_neighbors",
+      "devmap_dead_symbols",
+      "waylode_codeintel_search",
+      "waylode_codeintel_impact",
+      "waylode_codeintel_dependencies",
+      "waylode_codeintel_trace",
+      "waylode_codeintel_dead_symbols",
+    ]);
+    if (envelopeTools.has(name)) {
+      const expectedReq =
+        label === "waylode-mcp"
+          ? CANONICAL_CONTRACT_REQUIREMENTS.codeintelEnvelopeRequired
+          : CANONICAL_CONTRACT_REQUIREMENTS.envelopeRequired;
+      for (const f of expectedReq) {
+        if (!props[f] || !req.includes(f)) {
+          errors.push(`${label} ${name}: missing required envelope field ${f}`);
+        }
+      }
+      for (const f of CANONICAL_CONTRACT_REQUIREMENTS.envelopeOptional) {
+        if (!props[f]) {
+          errors.push(`${label} ${name}: missing canonical envelope field ${f}`);
+        }
+      }
+      if (props.walk_incomplete && !hasType(props.walk_incomplete, "string")) {
+        errors.push(`${label} ${name}: walk_incomplete must allow string (not bare boolean)`);
+      }
+    }
+
+    if (name === "devmap_dead_symbols" || name === "waylode_codeintel_dead_symbols") {
+      for (const f of CANONICAL_CONTRACT_REQUIREMENTS.deadSymbolEnvelope) {
+        if (!props[f]) {
+          errors.push(`${label} ${name}: missing dead-symbol envelope field ${f}`);
+        }
+      }
+      if (!props.items?.items?.properties?.evidence) {
+        errors.push(`${label} ${name}: dead-symbol item schema missing evidence`);
+      }
+    }
+
+    if (name === "devmap_preview") {
+      for (const f of CANONICAL_CONTRACT_REQUIREMENTS.previewDeltaFields) {
+        if (!props[f]) {
+          errors.push(`${label} ${name}: preview schema missing delta field ${f}`);
+        }
+      }
+    }
+  };
+
+  for (const [name, tool] of waylodeMap) {
+    if (name.startsWith("devmap_") || name.startsWith("waylode_codeintel_")) {
+      checkToolSchema("waylode-mcp", name, tool.outputSchema);
+    }
+  }
+  for (const [name, tool] of devmapMap) {
+    if (name.startsWith("devmap_")) {
+      checkToolSchema("devmap mcp", name, tool.outputSchema);
+    }
+  }
+  // Cross-check shared devmap_* tools when both catalogs are supplied.
+  for (const [name, wTool] of waylodeMap) {
+    if (!name.startsWith("devmap_")) continue;
+    const dTool = devmapMap.get(name);
+    if (!dTool) continue;
+    const wProps = Object.keys(wTool.outputSchema?.properties ?? {});
+    const dProps = Object.keys(dTool.outputSchema?.properties ?? {});
+    const canonicalShared = [
+      ...CANONICAL_CONTRACT_REQUIREMENTS.envelopeRequired,
+      ...CANONICAL_CONTRACT_REQUIREMENTS.envelopeOptional,
+      "repository",
+    ];
+    for (const f of canonicalShared) {
+      if (dProps.includes(f) && !wProps.includes(f)) {
+        errors.push(`cross-server drift on ${name}: devmap mcp declares ${f} but waylode-mcp omits it`);
+      }
+    }
+  }
+
+  return errors;
+}
+
+/**
+ * Checks contract parity between DevCouncil at `rev` (or HEAD when `rev` is null)
+ * and Waylode's vendored + MCP sources.
+ *
+ * @param {string} devcouncil
+ * @param {string | null} rev
+ * @param {typeof spawnSync} [run]
+ * @param {string} [repoRoot]
+ * @returns {Row}
+ */
+export function contractParityRowAt(devcouncil, rev, run = spawnSync, repoRoot = REPO_ROOT) {
+  const readUpstream = (/** @type {string} */ rel) => {
+    if (rev !== null) {
+      const shown = run("git", ["show", `${rev}:${OWNER_PREFIX}/${rel}`], {
+        cwd: devcouncil,
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+      if (shown.status === 0) return String(shown.stdout);
+    }
+    return readFileSync(path.join(devcouncil, OWNER_PREFIX, rel), "utf8");
+  };
+  try {
+    return checkContractParity({
+      upstreamContractSource: readUpstream(CONTRACT_FILE),
+      vendoredContractSource: readFileSync(path.join(repoRoot, VENDORED_PREFIX, CONTRACT_FILE), "utf8"),
+      upstreamMcpSource: readUpstream(UPSTREAM_TOOLS_FILE),
+      gitpulseParitySource: readFileSync(path.join(repoRoot, GITPULSE_TOOLS_FILE), "utf8"),
+      gitpulseMcpSource: readFileSync(path.join(repoRoot, GITPULSE_MCP_FILE), "utf8"),
+      gitpulseCodeintelSource: readFileSync(path.join(repoRoot, GITPULSE_CODEINTEL_FILE), "utf8"),
+    });
+  } catch (err) {
+    return {
+      reader: CONTRACT_PARITY_READER,
+      verdict: "unverifiable",
+      detail: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 /**
@@ -718,7 +1106,9 @@ export async function collect({ app, timeoutMs, env = process.env }) {
 
   const rows = readings.map((reading) => judge(owner, reading));
   rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi));
-  rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
+  const vendoredRev = vendoredDevmapRev();
+  rows.push(toolNamesRowAt(devcouncil, vendoredRev));
+  rows.push(contractParityRowAt(devcouncil, vendoredRev));
   return { owner, ownerError: null, devcouncil, rows };
 }
 

@@ -69,6 +69,7 @@ export interface CodeintelDeadSymbol {
   confidence: number;
   is_exempt: boolean;
   exemption_reason?: string | null;
+  evidence?: Record<string, unknown> | null;
 }
 
 export interface CodeintelRungHistogram {
@@ -109,24 +110,44 @@ export interface CodeintelResponse<T> {
   items: T[];
   total: number;
   shown: number;
+  hidden?: number;
   truncated: boolean;
   /** Producer stopped early — distinct from budget truncation. Omitted when absent. */
   walk_incomplete?: string;
+  /** Advisory note on a complete answer — distinct from walk_incomplete. Omitted when absent. */
+  note?: string;
   /** What the uncommitted-worktree overlay contributed or could not (fallback-scan symbols, an unreadable overlay, a failed or capped live change list). Present means the answer is not a plain index read; it is not an early stop. Omitted when absent. */
   overlay_note?: string;
   /** Population across the resolution ladder before any min_rung filter. Omitted when absent. */
   rungs?: CodeintelRungHistogram;
+  /** Abandoned dead-code clusters (dead_symbols only). Omitted when absent. */
+  dead_clusters?: unknown[];
+  /** Clusters omitted by DEAD_CLUSTER_CAP (never folded into hidden). */
+  dead_clusters_truncated?: number;
+  /** Why dead_clusters is absent when the pass refused. */
+  dead_clusters_incomplete?: string;
+  /** Symbols excluded from dead-code analysis by visibility or exemption. */
+  excluded?: Record<string, unknown>;
+  /** Unresolved call sites naming an impact target. */
+  unresolved_namesakes?: Record<string, unknown>;
   /** The path, language and kind filters the answer was restricted to, with the scoped and whole corpus sizes. */
   scope?: ScopeReport;
 }
 
 export interface CodeintelStatus {
   available: boolean;
+  query_ready?: boolean;
   /** A stale generation can remain available for navigation. */
   is_fresh?: boolean | null;
+  rebuild_required?: boolean;
+  rebuild_reason?: string | null;
+  schema_outdated?: boolean;
+  degraded_reason?: string | null;
   freshness_reason?: string | null;
-  /** Independent evidence; null or absent means unverified. */
-  source_freshness?: boolean | null;
+  /** Canonical 4-field whole-tree freshness object (or legacy boolean/null). */
+  source_freshness?: SourceFreshness | boolean | null;
+  /** Compatibility alias carrying the raw verified boolean. */
+  source_freshness_verified?: boolean | null;
   analyzer_freshness?: boolean | null;
   pending_count?: number | null;
   db_path: string;
@@ -135,6 +156,7 @@ export interface CodeintelStatus {
   total_symbols?: number | null;
   total_edges?: number | null;
   reason?: string | null;
+  host_contract_version?: number;
 }
 
 function optionalBoolean(value: unknown): boolean | null | undefined {
@@ -439,15 +461,37 @@ export function parseCodeintelStatus(
   if (value.available && typeof value.db_path !== "string") {
     throw new Error(`${command} claimed availability without db_path`);
   }
+  const parsedSourceFreshness =
+    value.source_freshness === undefined ||
+    value.source_freshness === null ||
+    typeof value.source_freshness === "boolean"
+      ? optionalBoolean(value.source_freshness)
+      : parseSourceFreshness(value.source_freshness, command);
+  const queryReady = optionalBoolean(value.query_ready);
+  const rebuildRequired = optionalBoolean(value.rebuild_required);
+  const schemaOutdated = optionalBoolean(value.schema_outdated);
+  const hostContractVersion = optionalFiniteNumber(value.host_contract_version);
   return {
     available: value.available,
+    ...(typeof queryReady === "boolean" ? { query_ready: queryReady } : {}),
     is_fresh: optionalBoolean(value.is_fresh),
+    ...(typeof rebuildRequired === "boolean" ? { rebuild_required: rebuildRequired } : {}),
+    ...(value.rebuild_reason !== undefined
+      ? { rebuild_reason: boundStatusReason(optionalString(value.rebuild_reason)) }
+      : {}),
+    ...(typeof schemaOutdated === "boolean" ? { schema_outdated: schemaOutdated } : {}),
+    ...(value.degraded_reason !== undefined
+      ? { degraded_reason: boundStatusReason(optionalString(value.degraded_reason)) }
+      : {}),
     // Prose, and long in practice — the analyzer-freshness reason runs to a
     // couple of hundred characters explaining which grammar could not be
     // checked. Bounded here for the same reason `reason` is, so no panel has
     // to remember.
     freshness_reason: boundStatusReason(optionalString(value.freshness_reason)),
-    source_freshness: optionalBoolean(value.source_freshness),
+    source_freshness: parsedSourceFreshness,
+    ...(value.source_freshness_verified !== undefined
+      ? { source_freshness_verified: optionalBoolean(value.source_freshness_verified) }
+      : {}),
     analyzer_freshness: optionalBoolean(value.analyzer_freshness),
     pending_count: optionalFiniteNumber(value.pending_count),
     db_path: typeof value.db_path === "string" ? value.db_path : "",
@@ -456,6 +500,9 @@ export function parseCodeintelStatus(
     total_symbols: optionalFiniteNumber(value.total_symbols),
     total_edges: optionalFiniteNumber(value.total_edges),
     reason: boundReason(optionalString(value.reason)),
+    ...(typeof hostContractVersion === "number"
+      ? { host_contract_version: hostContractVersion }
+      : {}),
   };
 }
 
