@@ -567,9 +567,15 @@ pub fn terminals() -> waylode_lib::terminal::TerminalSessions {
         let id = NEXT_HOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = root.path().join(format!("h{id}"));
         std::fs::create_dir_all(&dir).expect("bench host dir");
+        let binary = std::env::current_exe().ok().and_then(|exe| {
+            exe.ancestors().skip(1).take(6).find_map(|ancestor| {
+                let candidate = ancestor.join("waylode-ptyd");
+                candidate.is_file().then_some(candidate)
+            })
+        });
         waylode_lib::terminal::TerminalSessions::with_host(
             waylode_lib::terminal::host::client::HostConfig {
-                binary: None,
+                binary,
                 idle_exit: Some(Duration::from_secs(3)),
                 log_dir: Some(dir.join("logs")),
                 dir,

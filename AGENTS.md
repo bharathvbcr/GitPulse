@@ -100,6 +100,25 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Benchmarks and baselines
+
+Shared-harness Rust benchmarks live under `src-tauri/benches/` (21 targets using `benches/common/mod.rs`) and run nightly in `.github/workflows/benches.yml` against `src-tauri/benches/baselines/ubuntu-latest.json` and `src-tauri/benches/baselines/macos-latest.json`.
+
+- Run a benchmark in smoke mode and write its JSON report:
+  ```bash
+  GITPULSE_BENCH_JSON_DIR=/tmp/bench-results \
+    cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench <name> -- --smoke
+  ```
+- Compare a run directory against a committed runner baseline (exits `0` on pass, `1` on work-counter change or gated timing regression, `2` on missing baseline or class mismatch):
+  ```bash
+  node scripts/bench-compare.mjs --results /tmp/bench-results --baseline src-tauri/benches/baselines/<runner-class>.json
+  ```
+- Seed or refresh a local baseline file from a clean run:
+  ```bash
+  node scripts/bench-compare.mjs --results /tmp/bench-results --write-baseline src-tauri/benches/baselines/<runner-class>.json
+  ```
+- Refresh CI runner baselines (`ubuntu-latest` / `macos-latest`) by triggering `.github/workflows/benches.yml` via `workflow_dispatch` with `capture_baseline: true` and committing the uploaded `bench-baseline-<os>` artifacts in a pull request.
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.

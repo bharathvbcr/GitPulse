@@ -232,12 +232,36 @@ describe("the CLI", () => {
 });
 
 describe("committed baselines", () => {
+  const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+  const benchesDir = path.join(repoRoot, "src-tauri", "benches");
   const files = existsSync(baselinesDir)
-    ? readdirSync(baselinesDir).filter((name) => name.endsWith(".json"))
+    ? readdirSync(baselinesDir).filter((name) => name.endsWith(".json")).sort()
     : [];
 
-  it("exist for at least one runner class", () => {
-    expect(files.length).toBeGreaterThan(0);
+  const cargoToml = readFileSync(path.join(repoRoot, "src-tauri", "Cargo.toml"), "utf8");
+  const sharedHarnessBenches = [...cargoToml.matchAll(/\[\[bench\]\]\s*\nname\s*=\s*"([^"]+)"/g)]
+    .map((m) => m[1])
+    .filter((name) => {
+      const sourcePath = path.join(benchesDir, `${name}.rs`);
+      return existsSync(sourcePath) && readFileSync(sourcePath, "utf8").includes("mod common;");
+    })
+    .sort();
+
+  const benchesYml = readFileSync(path.join(repoRoot, ".github", "workflows", "benches.yml"), "utf8");
+  const workflowBenches = (/^\s*BENCHES:\s*(.+)$/m.exec(benchesYml)?.[1] ?? "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .sort();
+
+  it("exist for both CI runner classes (ubuntu-latest and macos-latest)", () => {
+    expect(files).toContain("ubuntu-latest.json");
+    expect(files).toContain("macos-latest.json");
+  });
+
+  it("runs every shared-harness [[bench]] target from Cargo.toml in benches.yml", () => {
+    expect(sharedHarnessBenches).toHaveLength(21);
+    expect(workflowBenches).toEqual(sharedHarnessBenches);
   });
 
   it.each(files)("%s is a well-formed schema-1 baseline named for its class", (file) => {
@@ -253,4 +277,12 @@ describe("committed baselines", () => {
       }
     }
   });
+
+  it.each(["ubuntu-latest.json", "macos-latest.json"])(
+    "%s covers all 21 shared-harness benchmarks in benches.yml",
+    (file) => {
+      const baseline = JSON.parse(readFileSync(path.join(baselinesDir, file), "utf8"));
+      expect(Object.keys(baseline.benches).sort()).toEqual(workflowBenches);
+    },
+  );
 });

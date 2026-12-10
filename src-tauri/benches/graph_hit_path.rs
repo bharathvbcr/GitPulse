@@ -173,16 +173,17 @@ fn timed(path: &str, window: usize, arm: Arm, token: Option<&str>) -> Obs {
     }
 }
 
-/// An APFS clone of `source` with timestamps kept (a copy stamped "now" would
+/// A clone of `source` with timestamps kept (a copy stamped "now" would
 /// leave its ref directories inside the racy window and no token would issue).
+/// Uses APFS clonefile (`-cRp`) on macOS and `--reflink=auto` on Linux.
 fn clone_repo(source: &Path, dest: &Path) -> String {
-    let status = std::process::Command::new("cp")
-        .arg("-cRp")
-        .arg(source)
-        .arg(dest)
-        .status_locked()
-        .expect("spawn cp");
-    assert!(status.success(), "cp -cRp failed");
+    let mut cmd = std::process::Command::new("cp");
+    #[cfg(target_os = "macos")]
+    cmd.arg("-cRp");
+    #[cfg(not(target_os = "macos"))]
+    cmd.args(["-Rp", "--reflink=auto"]);
+    let status = cmd.arg(source).arg(dest).status_locked().expect("spawn cp");
+    assert!(status.success(), "cp clone failed");
     trust_repo(dest);
     dest.to_str().expect("utf-8").to_string()
 }
@@ -358,6 +359,7 @@ fn main() {
         rounds
     ));
     let mut rows: Vec<Row> = Vec::new();
+    let mut unrecorded: Vec<Row> = Vec::new();
 
     for (label, commits, window) in SIZES {
         let source = temp.path().join(format!("src-{commits}"));
@@ -534,18 +536,29 @@ fn main() {
                 let mut ns: Vec<u64> = obs.iter().map(|o| o.ns).collect();
                 ns.sort_unstable();
                 debug_assert!(percentile(&ns, 0.5) > 0);
-                rows.push(Row {
-                    name: format!("{label} {} {}", pair.name, Pair::label(arm)),
+                let mut row_counters = std::collections::BTreeMap::new();
+                let key = format!("{} {}", pair.name, Pair::label(arm));
+                if let Some((_, count)) = counters.iter().find(|(k, _)| *k == key) {
+                    row_counters.insert("git_processes", *count);
+                }
+                let row = Row {
+                    name: format!("{label} {key}"),
                     time_gated: false,
                     ns,
-                    counters: Default::default(),
+                    counters: row_counters,
                     metrics: Default::default(),
                     // No metrics, so no ranges beside them.
                     metric_ranges: Default::default(),
-                });
+                };
+                if pair.first == pair.second {
+                    unrecorded.push(row);
+                } else {
+                    rows.push(row);
+                }
             }
         }
     }
-    report.extend_unrecorded(rows);
+    report.extend(rows);
+    report.extend_unrecorded(unrecorded);
     report.finish();
 }
