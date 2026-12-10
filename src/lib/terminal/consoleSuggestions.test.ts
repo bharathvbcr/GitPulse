@@ -128,6 +128,7 @@ describe("buildConsoleSuggestions", () => {
           gated: false,
           policy: null,
           timed_out: false,
+          cancelled: false,
           exit_code: 1,
           stdout_tail: "",
           stderr_tail: "Cannot find module 'vitest'",

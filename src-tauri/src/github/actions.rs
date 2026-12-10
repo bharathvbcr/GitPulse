@@ -10,7 +10,7 @@
 //! form for `-R`; these subcommands have no separate `--hostname` flag.
 
 use super::{
-    discover_github_remote, gh_cli_reported_present, gh_unavailable_reason, probe_gh_cli,
+    gh_cli_reported_present, gh_unavailable_reason, probe_gh_cli, resolve_github_remote,
     GitHubRepoRef, MAX_GH_ERROR_BYTES,
 };
 use crate::engine::git_cli::validate_repo;
@@ -350,8 +350,15 @@ pub(crate) fn run_gh_in(repo_path: &str, args: &[String]) -> Result<String, Comm
 /// [`super::load_github_context`] does: every preventing condition comes back
 /// as an unavailable report with an explicit reason, never as "no workflows".
 pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
-    if let Ok(Some(forge_ref)) = super::forge::discover_forge_remote(repo_path) {
-        if forge_ref.kind != super::forge::ForgeKind::GitHub {
+    load_workflows_report_for_remote(repo_path, None)
+}
+
+pub fn load_workflows_report_for_remote(
+    repo_path: &str,
+    remote_name: Option<&str>,
+) -> WorkflowsReport {
+    if let Ok(named) = super::forge::resolve_forge_remote(repo_path, remote_name) {
+        if named.repo.kind != super::forge::ForgeKind::GitHub {
             // GitHub Actions workflows do not exist on other forges; their
             // pipelines come through the Remote context instead.
             return WorkflowsReport::unavailable(true, None);
@@ -359,8 +366,8 @@ pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
     }
     let gh = probe_gh_cli();
     let cli_present = gh_cli_reported_present(&gh);
-    let remote = match discover_github_remote(repo_path) {
-        Ok(Some(r)) => r,
+    let remote = match resolve_github_remote(repo_path, remote_name) {
+        Ok(Some(named)) => named.github,
         Ok(None) => {
             return WorkflowsReport::unavailable(
                 cli_present,
@@ -389,12 +396,14 @@ pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
 
 pub fn load_workflows_page(
     repo_path: &str,
+    remote_name: Option<&str>,
     cursor: Option<&str>,
     page_size: Option<usize>,
 ) -> Result<WorkflowsPage, CommandError> {
     let gh = probe_gh_cli();
-    let remote = discover_github_remote(repo_path)?
-        .ok_or_else(|| CommandError::from("No GitHub remote configured"))?;
+    let remote = resolve_github_remote(repo_path, remote_name)?
+        .ok_or_else(|| CommandError::from("No GitHub remote configured"))?
+        .github;
     if let Some(reason) = gh_unavailable_reason(&gh) {
         return Err(CommandError::from(reason));
     }

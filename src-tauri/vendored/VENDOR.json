@@ -82,7 +82,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-redact",
-        "commit": "c2a294b07ef9269236d23ad3ab8f0d1d08c2cb90"
+        "commit": "cc4522613a1a7022b3571f77c6ebffccd47b2f7a"
       },
       "omitted": [
         "tests/",
@@ -95,7 +95,7 @@
       ],
       "files": {
         "Cargo.toml": "f926f726ce54502333f89422d668e145a7bec9b947e0f96feb46b00193e7617f",
-        "src/lib.rs": "ba17ef84b9d9ef654e9ef690a42a909ae5d7ff0e6ebcfbefb88dbb5137cbe959"
+        "src/lib.rs": "08ce01a45763978f03745a34b2dc70b57009417e8571d83c446be9babeb2be8e"
       }
     },
     {
@@ -219,7 +219,7 @@
         "src/workbench/runs.sql": "03b207aafb7c99df78b3ab465314b322e36e8056f339c3db26af001bd92cbe59",
         "src/workbench/schema.sql": "d1e7452b7a5eb0e5bf2fdf71aa0b6a0590cd0f130665dfd2f00e9bfd511b2c19",
         "src/workbench/scope.rs": "526f28122b77aa9dc1590976dafefd7918a707e4a559732009bcdd78b0a859b1",
-        "src/workbench/signals.rs": "a89bfe71f37513af9ba5dbb0c26a73134a640e7691b48227776cfca23d61cccf",
+        "src/workbench/signals.rs": "f3b28911fe78b7d77459a6ba56adae0f6b42709e82459160d0b54e3d67d4b7d9",
         "src/workbench/status_merge.sql": "575cd6d54cdd9cccaed9ac0b88dcaf5568577c42040ab751dcb8471a9999b91f",
         "src/workbench/vacuum.rs": "cc06ae85043721d71d00d04c5564750449943bb5eaa488a88e2b56e49fc64f59"
       }

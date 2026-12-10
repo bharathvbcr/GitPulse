@@ -144,6 +144,9 @@
   let forgeModalMounted = $state(false);
   let accountsDrawerOpen = $state(false);
   let selectedRemote = $state<string | null>(null);
+  let settingDefaultRemote = $state(false);
+  /** The repository the remote selection belongs to; a switch starts from its default. */
+  let selectedRemoteRepo = "";
   $effect(() => {
     if (forgeModalOpen) forgeModalMounted = true;
   });
@@ -398,10 +401,15 @@
    * the path moved, and applying it would show one repository's runs under
    * another's name.
    */
-  async function pollRunsOnce(repo: string): Promise<boolean> {
+  async function pollRunsOnce(repo: string, remote: string | null): Promise<boolean> {
     try {
-      const report = await invoke<GitHubRunsReport>("cmd_github_runs", { repoPath: repo });
+      const report = await invoke<GitHubRunsReport>(
+        "cmd_github_runs",
+        remote ? { repoPath: repo, remoteName: remote } : { repoPath: repo },
+      );
       if ($repoStore.currentPath !== repo) return false;
+      // A switch to another remote mid-poll: these are the old remote's runs.
+      if (runsRemote !== remote) return false;
       liveRuns = report;
       if (report.checked) {
         // Which runs just went red is the native observer's call, the one the
@@ -439,14 +447,17 @@
    * lose the session budget every time a run's timestamp ticked over.
    */
   let livePoll: ReturnType<typeof createLivePoll> | null = null;
+  /** The GitHub remote the run poll targets; other forges' runs come from the context. */
+  const runsRemote = $derived(isGitHubForge ? selectedRemote : null);
   $effect(() => {
     const repo = $currentRepoPath;
+    const remote = runsRemote;
     liveRuns = null;
     failureNotice = null;
     liveState = { kind: "idle", reason: "" };
     if (!repo) return;
     const driver = createLivePoll({
-      poll: () => pollRunsOnce(repo),
+      poll: () => pollRunsOnce(repo, remote),
       onState: (next) => (liveState = next),
     });
     livePoll = driver;
@@ -582,6 +593,38 @@
     actionError = null;
     resetPaginationState();
     void loadFor(repo, true, nextRemote);
+    void loadWorkflowsFor(repo, nextRemote);
+  }
+
+  /**
+   * Marks the selected GitHub remote as the repository default by writing
+   * `remote.<name>.gh-resolved = base`, the key `gh` itself reads, so the app
+   * and `gh` agree on which repository an unqualified action targets.
+   */
+  async function setDefaultRemote(remoteName: string) {
+    const repo = $repoStore.currentPath;
+    if (!repo || settingDefaultRemote) return;
+    settingDefaultRemote = true;
+    actionError = null;
+    actionNotice = null;
+    try {
+      const result = await invoke<Guarded<string>>("cmd_github_set_default_remote", {
+        repoPath: repo,
+        remoteName,
+      });
+      fileVerdict(result, repo);
+      invalidateRemoteContext(repo);
+      // The command answers with the remote's name, not a sentence; say what happened.
+      await reloadThenNotice(
+        actionMessage({ ...result, output: `Set ${result.output || remoteName} as the default remote.` }, ""),
+      );
+    } catch (err: unknown) {
+      if ($repoStore.currentPath === repo) {
+        actionError = describeFailureText({ verb: "set", object: `${remoteName} as the default remote` }, err);
+      }
+    } finally {
+      settingDefaultRemote = false;
+    }
   }
 
   /**
@@ -597,6 +640,7 @@
   async function refreshQuietly(repo: string) {
     if (quietRefreshing || loading || $repoStore.currentPath !== repo) return;
     quietRefreshing = true;
+    const remote = selectedRemote;
     try {
       const next = await readRemoteContext<RemoteContext>(repo, {
         force: false,
@@ -606,6 +650,8 @@
       // even when the screen has moved on; a failed read is not recorded.
       notePullRequests(repo, next);
       if ($repoStore.currentPath !== repo || loading) return;
+      // The person switched remotes while this read was out: it is the old one's.
+      if (selectedRemote !== remote) return;
       if (next.error) {
         backgroundError = `Couldn't refresh ${activeForgeLabel} in the background. ${next.error}`;
         return;
@@ -630,13 +676,16 @@
     actionError = `${describeFailureText({ verb: "refresh", object: "the remote" }, message)} — showing ${fetchedAgo ? `data fetched ${fetchedAgo}` : "the last data read"}`;
   }
 
-  async function loadWorkflowsFor(repo: string) {
+  async function loadWorkflowsFor(repo: string, remote: string | null = selectedRemote) {
     workflowsInflight?.cancel();
     const guard = createAsyncGuard();
     workflowsInflight = guard;
     workflowsLoading = true;
     try {
-      const next = await invoke<WorkflowsReport>("cmd_github_workflows", { repoPath: repo });
+      const next = await invoke<WorkflowsReport>(
+        "cmd_github_workflows",
+        remote ? { repoPath: repo, remoteName: remote } : { repoPath: repo },
+      );
       if (!guard.isLive()) return;
       workflows = next;
       workflowsCache.set(repo, next);
@@ -689,6 +738,7 @@
         repoPath: repo,
         cursor: current.prs_next_cursor,
         pageSize: 50,
+        ...(selectedRemote ? { remoteName: selectedRemote } : {}),
       });
       if ($repoStore.currentPath !== repo || ctx !== current) return;
       const merged = mergeUniqueByKey(current.pull_requests, page.items, (pr) => pr.number);
@@ -723,6 +773,7 @@
         repoPath: repo,
         cursor: current.issues_next_cursor,
         pageSize: 50,
+        ...(selectedRemote ? { remoteName: selectedRemote } : {}),
       });
       if ($repoStore.currentPath !== repo || ctx !== current) return;
       const merged = mergeUniqueByKey(current.issues, page.items, (issue) => issue.number);
@@ -757,6 +808,7 @@
         repoPath: repo,
         cursor: current.releases_next_cursor,
         pageSize: 50,
+        ...(selectedRemote ? { remoteName: selectedRemote } : {}),
       });
       if ($repoStore.currentPath !== repo || ctx !== current) return;
       const merged = mergeUniqueByKey(current.releases, page.items, (r) => r.tag_name || r.name);
@@ -791,6 +843,7 @@
         repoPath: repo,
         cursor: current.next_cursor,
         pageSize: 50,
+        ...(selectedRemote ? { remoteName: selectedRemote } : {}),
       });
       if ($repoStore.currentPath !== repo || workflows !== current) return;
       const merged = mergeUniqueByKey(current.workflows, page.items, (wf) => wf.id);
@@ -825,6 +878,7 @@
         repoPath: repo,
         cursor,
         pageSize: 20,
+        ...(runsRemote ? { remoteName: runsRemote } : {}),
       });
       if ($repoStore.currentPath !== repo) return;
       if (runsFromPoll && liveRuns) {
@@ -935,6 +989,13 @@
     const repo = $currentRepoPath;
     const branch = checkedOutBranch;
     return untrack(() => {
+      // A remote picked in one repository means nothing in the next: start
+      // from that repository's default rather than asking for a remote it
+      // may not have.
+      if ((repo ?? "") !== selectedRemoteRepo) {
+        selectedRemoteRepo = repo ?? "";
+        selectedRemote = null;
+      }
       // Hydrate last-known data synchronously so a revisit renders instantly;
       // the fetches below then refresh it in place.
       ctx = ctxCache.get(repo ?? "") ?? null;
@@ -1035,7 +1096,7 @@
     actionError = null;
     actionNotice = null;
     try {
-      const result = await openPullRequestWorktree(repo, number);
+      const result = await openPullRequestWorktree(repo, number, selectedRemote);
       // No repoStore refresh: the checkout this panel shows did not change, and
       // a refresh reloads its commit graph (the github-panel harness pins that).
       if ($repoStore.currentPath !== repo) return;
@@ -1123,6 +1184,7 @@
         repoPath: repo,
         workflow: workflow.path,
         gitRef: refName,
+        ...(selectedRemote ? { remoteName: selectedRemote } : {}),
       });
       fileVerdict(result, repo);
       actionNotice = actionMessage(
@@ -1147,6 +1209,7 @@
       const result = await invoke<Guarded<string>>("cmd_github_rerun_run", {
         repoPath: repo,
         runId: run.id,
+        ...(selectedRemote ? { remoteName: selectedRemote } : {}),
       });
       fileVerdict(result, repo);
       actionNotice = actionMessage(result, `Re-running “${run.title || run.name}”.`);
@@ -1176,6 +1239,7 @@
       const result = await invoke<Guarded<string>>("cmd_github_cancel_run", {
         repoPath: repo,
         runId: run.id,
+        ...(selectedRemote ? { remoteName: selectedRemote } : {}),
       });
       fileVerdict(result, repo);
       actionNotice = actionMessage(
@@ -1224,16 +1288,29 @@
           <select
             class="gp-select text-meta font-mono text-textPrimary"
             aria-label="Switch Git forge remote"
-            value={selectedRemote ?? availableRemotes[0]?.remote_name ?? ""}
+            value={selectedRemote ?? ctx?.default_remote ?? availableRemotes[0]?.remote_name ?? ""}
             onchange={(e) => handleSelectRemote((e.currentTarget as HTMLSelectElement).value)}
           >
             {#each availableRemotes as item (item.remote_name)}
               <option value={item.remote_name}>
-                {forgeKindLabel(item.repo.kind)} · {item.repo.host}/{item.repo.full_path} ({item.remote_name})
+                {forgeKindLabel(item.repo.kind)} · {item.repo.host}/{item.repo.full_path} ({item.remote_name}){item.remote_name === ctx?.default_remote ? " · default" : ""}
               </option>
             {/each}
           </select>
         </label>
+        {#if isGitHubForge && selectedRemote && ctx?.default_remote && selectedRemote !== ctx.default_remote}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="remote-set-default-btn"
+            disabled={settingDefaultRemote}
+            title="Make {selectedRemote} the remote unqualified GitHub actions target (gh-resolved)"
+            onclick={() => selectedRemote && void setDefaultRemote(selectedRemote)}
+          >
+            {settingDefaultRemote ? "Saving default…" : "Set as default"}
+          </button>
+        {/if}
       {:else if activeForge}
         <button
           type="button"
@@ -1538,6 +1615,7 @@
             <PullRequestCreate
               repoPath={$repoStore.currentPath}
               slug="{ctx.owner}/{ctx.repo}"
+              remoteName={selectedRemote}
               headBranch={currentBranch}
               defaultBase={$repoStore.defaultBranch ?? "main"}
               forgeKind={activeForgeKind}
@@ -1772,7 +1850,7 @@
               </label>
             {/if}
           </div>
-          <IssueTaskActions issues={ctx.issues} onReported={() => void loadAll()}>
+          <IssueTaskActions issues={ctx.issues} remoteName={selectedRemote} onReported={() => void loadAll()}>
             {#snippet children(rowAction)}
           {#if c.issues_error}
             <div class="gp-notice" data-tone="unknown" role="status">

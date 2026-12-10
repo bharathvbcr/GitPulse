@@ -295,3 +295,56 @@ fn devmap_and_gitpulse_state_dirs_are_never_copied_by_worktreeinclude() {
         ".worktreeinclude must never raw-copy sibling DevMap or GitPulse state"
     );
 }
+
+#[test]
+fn read_and_save_worktree_include_writes_atomically_and_enforces_limits() {
+    let (_main, _parent, anchor, _worktree) = repo(".env\n");
+    let empty = read_worktree_include(&anchor).unwrap();
+    assert!(!empty.exists);
+    assert!(empty.content.is_empty());
+
+    let saved = save_worktree_include(&anchor, ".env\n.env.local\n").unwrap();
+    assert!(saved.exists);
+    assert_eq!(saved.content, ".env\n.env.local\n");
+
+    let reread = read_worktree_include(&anchor).unwrap();
+    assert_eq!(reread, saved);
+
+    let nul_err = save_worktree_include(&anchor, ".env\0bad").unwrap_err();
+    assert!(
+        nul_err.contains("NUL"),
+        "{nul_err}",
+        nul_err = nul_err.message()
+    );
+
+    let huge = "a".repeat((MAX_WORKTREE_INCLUDE_BYTES as usize) + 1);
+    let size_err = save_worktree_include(&anchor, &huge).unwrap_err();
+    assert!(
+        size_err.contains("byte limit"),
+        "{size_err}",
+        size_err = size_err.message()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_include_editor_refuses_symlinks() {
+    let (_main, _parent, anchor, _worktree) = repo(".env\n");
+    let outside = tempfile::tempdir().unwrap();
+    write(outside.path(), "real", ".env\n");
+    std::os::unix::fs::symlink(outside.path().join("real"), anchor.join(".worktreeinclude"))
+        .unwrap();
+
+    let read_err = read_worktree_include(&anchor).unwrap_err();
+    assert!(
+        read_err.contains("not a regular file"),
+        "{read_err}",
+        read_err = read_err.message()
+    );
+    let save_err = save_worktree_include(&anchor, ".env\n").unwrap_err();
+    assert!(
+        save_err.contains("not a regular file"),
+        "{save_err}",
+        save_err = save_err.message()
+    );
+}

@@ -707,7 +707,7 @@ fn run_launcher(launcher: &Path, args: &[String]) -> Result<Launch, CommandError
             status: run.status_code,
             stderr: run.stderr_tail.trim().to_string(),
         }),
-        RunOutcome::TimedOut(_) => Ok(Launch::TimedOut),
+        RunOutcome::TimedOut(_, _) | RunOutcome::Cancelled(_) => Ok(Launch::TimedOut),
     }
 }
 

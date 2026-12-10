@@ -84,6 +84,8 @@ describe("PolicyActivity rendering", () => {
     expect(body).toContain("Agent activity (0)");
     expect(body).toContain("Activity history status");
     expect(body).toContain("No activity rows are currently available.");
+    expect(body).toContain('data-testid="policy-activity-refresh"');
+    expect(source).toContain("harnessStore.catchUp(repo, { force: true })");
   });
 
   it("anchors the card for deep links and takes focus with the scroll", () => {
@@ -263,5 +265,22 @@ describe("PolicyActivity journal", () => {
   it("copies and clears the journal", () => {
     expect(source).toContain("copyText(lines.join(");
     expect(source).toContain("harnessStore.clearActions()");
+  });
+
+  it("exposes a manual Refresh control that runs forced catch-up with loading and error states", () => {
+    const { body } = render(PolicyActivity, { props: { open: true } });
+    expect(body).toContain('data-testid="policy-activity-refresh"');
+    expect(body).toContain("Refresh");
+    expect(source).toContain("harnessStore.catchUp(repo, { force: true })");
+    expect(source).toContain('refreshingActivity ? "Refreshing…" : "Refresh"');
+    expect(source).toContain('data-testid="policy-activity-refresh-error"');
+  });
+
+  it("renders wayloded supervision status and manual Refresh button when open", () => {
+    const { body } = render(PolicyActivity, { props: { open: true } });
+    expect(body).toContain('data-testid="wayloded-supervision-status"');
+    expect(body).toContain('data-testid="policy-activity-refresh"');
+    expect(body).toContain("Refresh");
+    expect(source).toContain('invoke<WaylodedStatus>("cmd_wayloded_status"');
   });
 });

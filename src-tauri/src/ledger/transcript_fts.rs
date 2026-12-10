@@ -125,10 +125,12 @@ pub fn fts_db_path(repo_path: &str) -> PathBuf {
         .join("transcript_fts.sqlite")
 }
 
-/// Scrubs text through `dc_redact` + `ledger::redact` before disk persistence.
+/// Scrubs text through `ledger::redact::text` (contextual redaction including
+/// multiline PEM blocks before `dc_redact` vendor-token redaction, which
+/// `ledger::redact` delegates to) before disk persistence. A single pass: the
+/// input is not scanned by `dc_redact` twice.
 fn scrub_for_index(raw: &str) -> String {
-    let stage1 = dc_redact::redact_secrets(raw);
-    crate::ledger::redact::text(&stage1)
+    crate::ledger::redact::text(raw)
 }
 
 /// Strips ANSI/VT escape sequences and non-printable control characters from
@@ -322,8 +324,8 @@ impl TranscriptFtsStore {
     }
 
     /// Upserts a batch of [`ProvenanceDoc`] records in a single transaction,
-    /// scrubbing all text through `dc_redact`, and runs bounded `TRUNCATE` WAL
-    /// checkpointing afterwards.
+    /// scrubbing all text through `ledger::redact::text`, and runs bounded
+    /// `TRUNCATE` WAL checkpointing afterwards.
     pub fn index_docs(&mut self, docs: &[ProvenanceDoc]) -> Result<usize, String> {
         if docs.is_empty() {
             return Ok(0);
@@ -1123,14 +1125,18 @@ pub fn build_fts5_or_fallback_query(raw: &str) -> Option<String> {
     }
 }
 
-/// Helper opening an existing or fresh FTS5 store for `repo_path`, syncing
-/// recent ledger, saved terminal transcript, and turn-checkpoint entries,
-/// and executing `query`.
+/// Helper opening an existing or fresh FTS5 store for `repo_path`, running a
+/// bounded, fresh coalesced catch-up pass when the repository is trusted,
+/// syncing recent ledger, saved terminal transcript, and turn-checkpoint
+/// entries, and executing `query`.
 pub fn search_repo_provenance(
     repo_path: &str,
     query: &str,
     limit: usize,
 ) -> Result<Vec<TranscriptFtsHit>, String> {
+    if crate::repository_trust::require(Path::new(repo_path)).is_ok() {
+        let _ = crate::ingest::catch_up_coalesced_fresh(repo_path);
+    }
     let db = fts_db_path(repo_path);
     let mut store = TranscriptFtsStore::open(&db)?;
     let _ = store.sync_repo_sources(repo_path);
@@ -1342,6 +1348,49 @@ mod tests {
         assert_eq!(busy, 0);
         assert_eq!(log_frames, 0);
         assert_eq!(checkpointed, 0);
+    }
+
+    #[test]
+    fn fts5_scrubs_multiline_pem_via_dc_redact() {
+        let mut store = TranscriptFtsStore::open_in_memory().expect("in-memory FTS5");
+        let pem_head = concat!("-----BEGIN RSA PRIVATE", " KEY-----");
+        let pem_end = concat!("-----END RSA PRIVATE", " KEY-----");
+        let body_line_1 = "MIIEowIBAAKCAQEAuniquePemBodyLineOne1234567890";
+        let body_line_2 = "SecondBase64KeyBodyLineABCDEF9876543210==";
+        let body = format!(
+            "Investigated tls_cert_rotation.rs with pasted key:\n{pem_head}\n{body_line_1}\n{body_line_2}\n{pem_end}\npost-key note"
+        );
+        store
+            .index_docs(&[ProvenanceDoc {
+                doc_id: "tx-pem".into(),
+                source_kind: "transcript".into(),
+                session_id: "sess-pem".into(),
+                file_path: Some("src/tls_cert_rotation.rs".into()),
+                timestamp: "2026-11-28T00:16:00.000Z".into(),
+                body,
+            }])
+            .unwrap();
+
+        let hits = store.search("tls_cert_rotation.rs", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(
+            !hits[0].snippet.contains(body_line_1),
+            "PEM body line 1 leaked into FTS5 snippet: {}",
+            hits[0].snippet
+        );
+        assert!(
+            !hits[0].snippet.contains(body_line_2),
+            "PEM body line 2 leaked into FTS5 snippet: {}",
+            hits[0].snippet
+        );
+        assert!(
+            store.search(body_line_1, 5).unwrap().is_empty(),
+            "PEM body line 1 must not be searchable in FTS5"
+        );
+        assert!(
+            store.search(body_line_2, 5).unwrap().is_empty(),
+            "PEM body line 2 must not be searchable in FTS5"
+        );
     }
 
     #[test]
@@ -1873,6 +1922,261 @@ mod tests {
         assert!(
             hits[0].snippet.contains("[[verifier]]") || hits[0].snippet.contains("[[auth"),
             "expected [[...]] highlight in {hits:?}"
+        );
+    }
+
+    #[test]
+    fn fts5_scrubs_multiline_pem_private_key_blocks() {
+        let mut store = TranscriptFtsStore::open_in_memory().expect("in-memory FTS5");
+        let cases = [
+            ("RSA", "rsa_fts_body_line_one", "rsa_fts_body_line_two"),
+            ("EC", "ec_fts_body_line_one", "ec_fts_body_line_two"),
+            (
+                "OPENSSH",
+                "openssh_fts_body_line_one",
+                "openssh_fts_body_line_two",
+            ),
+        ];
+        for (idx, (label, line1, line2)) in cases.iter().enumerate() {
+            let pem = format!(
+                "-----BEGIN {label} PRIVATE KEY-----\n{line1}\n{line2}\n-----END {label} PRIVATE KEY-----"
+            );
+            store
+                .index_docs(&[ProvenanceDoc {
+                    doc_id: format!("tx-pem-{idx}"),
+                    source_kind: "transcript".into(),
+                    session_id: "sess-pem".into(),
+                    file_path: Some("src/tls.rs".into()),
+                    timestamp: "2026-11-28T00:16:00.000Z".into(),
+                    body: format!("Rotated key in tls.rs:\n{pem}\ndone"),
+                }])
+                .unwrap();
+
+            let stored_body: String = store
+                .conn
+                .query_row(
+                    "SELECT body FROM fts_docs WHERE doc_id = ?1",
+                    params![format!("tx-pem-{idx}")],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                !stored_body.contains(line1) && !stored_body.contains(line2),
+                "{label} PEM body leaked into fts_docs: {stored_body}"
+            );
+            assert!(
+                stored_body.contains("<private key redacted>"),
+                "expected redaction marker for {label} PEM: {stored_body}"
+            );
+            assert!(
+                store.search(line1, 5).unwrap().is_empty(),
+                "{label} PEM body indexed in provenance_fts"
+            );
+        }
+    }
+
+    #[test]
+    fn search_repo_provenance_ingests_all_four_transcript_sources_before_searching() {
+        let serial = crate::test_support::env::env_serial();
+        let claude_root = tempfile::tempdir().unwrap();
+        let codex_root = tempfile::tempdir().unwrap();
+        let agy_root = tempfile::tempdir().unwrap();
+        let cursor_root = tempfile::tempdir().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = crate::test_support::canonical_slash_path(dir.path()).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::trust_repo(&repo);
+
+        std::fs::write(
+            claude_root.path().join("c1.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "assistant",
+                    "sessionId": "fts-claude-1",
+                    "timestamp": "2026-10-05T10:00:01Z",
+                    "version": "2.1.0",
+                    "cwd": &repo_str,
+                    "message": { "content": [
+                        { "type": "tool_use", "name": "Write", "input": { "file_path": format!("{repo_str}/src/claude_hit.rs") } }
+                    ]}
+                })
+            ),
+        )
+        .unwrap();
+
+        std::fs::write(
+            codex_root.path().join("rollout-fts.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "timestamp": "2026-10-05T10:00:02Z",
+                    "type": "session_meta",
+                    "payload": { "id": "fts-codex-1", "cwd": &repo_str, "cli_version": "0.149.1" }
+                }),
+                serde_json::json!({
+                    "timestamp": "2026-10-05T10:00:03Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": "exec_command",
+                        "arguments": serde_json::json!({ "cmd": "cargo check --bin codex_hit" }).to_string()
+                    }
+                })
+            ),
+        )
+        .unwrap();
+
+        std::fs::write(
+            agy_root.path().join("agy-fts.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "toolCall",
+                    "schemaVersion": "1.0",
+                    "conversationId": "fts-agy-1",
+                    "cwd": &repo_str,
+                    "timestamp": "2026-10-05T10:00:04Z",
+                    "toolCall": { "name": "write_file", "args": { "Path": format!("{repo_str}/src/agy_hit.rs") } }
+                })
+            ),
+        )
+        .unwrap();
+
+        std::fs::write(
+            cursor_root.path().join("cursor-fts.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "tool_call",
+                    "schema_version": 1,
+                    "conversation_id": "fts-cursor-1",
+                    "cwd": &repo_str,
+                    "timestamp": "2026-10-05T10:00:05Z",
+                    "tool_name": "Write",
+                    "tool_input": { "file_path": format!("{repo_str}/src/cursor_hit.ts") }
+                })
+            ),
+        )
+        .unwrap();
+
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("GITPULSE_TRANSCRIPT_ROOT", claude_root.path())
+            .set("GITPULSE_CODEX_TRANSCRIPT_ROOT", codex_root.path())
+            .set("WAYLODE_ANTIGRAVITY_TRANSCRIPT_ROOT", agy_root.path())
+            .set("WAYLODE_CURSOR_TRANSCRIPT_ROOT", cursor_root.path());
+
+        let claude_hits = search_repo_provenance(&repo_str, "claude_hit.rs", 10).unwrap();
+        assert!(
+            claude_hits.iter().any(|h| h.session_id == "fts-claude-1"),
+            "expected Claude hit in {claude_hits:?}"
+        );
+
+        let codex_hits = search_repo_provenance(&repo_str, "codex_hit", 10).unwrap();
+        assert!(
+            codex_hits.iter().any(|h| h.session_id == "fts-codex-1"),
+            "expected Codex hit in {codex_hits:?}"
+        );
+
+        let agy_hits = search_repo_provenance(&repo_str, "agy_hit.rs", 10).unwrap();
+        assert!(
+            agy_hits.iter().any(|h| h.session_id == "fts-agy-1"),
+            "expected Antigravity hit in {agy_hits:?}"
+        );
+
+        let cursor_hits = search_repo_provenance(&repo_str, "cursor_hit.ts", 10).unwrap();
+        assert!(
+            cursor_hits.iter().any(|h| h.session_id == "fts-cursor-1"),
+            "expected Cursor hit in {cursor_hits:?}"
+        );
+    }
+
+    fn write_claude_transcript(
+        dir: &std::path::Path,
+        repo: &str,
+        session: &str,
+        ts: &str,
+        file: &str,
+    ) {
+        let slug = dir.join("project-slug");
+        std::fs::create_dir_all(&slug).unwrap();
+        let line = serde_json::json!({
+            "type": "assistant",
+            "sessionId": session,
+            "timestamp": ts,
+            "version": "2.1.241",
+            "cwd": repo,
+            "gitBranch": "main",
+            "message": { "content": [
+                { "type": "tool_use", "name": "Edit", "input": { "file_path": file } }
+            ]}
+        })
+        .to_string();
+        std::fs::write(slug.join(format!("{session}.jsonl")), line + "\n").unwrap();
+    }
+
+    #[test]
+    fn search_repo_provenance_runs_catch_up_for_trusted_repo_and_indexes_transcripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("seed.txt"), "seed\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "seed.txt"]);
+        crate::test_support::git_in(&repo, &["commit", "-m", "seed"]);
+        crate::test_support::trust_repo(&repo);
+
+        let corpus = tempfile::tempdir().unwrap();
+        let edited_file = repo.join("src/oauth_refresh.rs");
+        write_claude_transcript(
+            corpus.path(),
+            &repo_str,
+            "sess-search-catchup",
+            "2026-12-01T10:00:00Z",
+            edited_file.to_str().unwrap(),
+        );
+
+        let hits = crate::ingest::test_transcript_root::with(corpus.path(), || {
+            search_repo_provenance(&repo_str, "oauth_refresh.rs", 10)
+        })
+        .unwrap();
+        assert!(
+            hits.iter().any(|h| h.session_id == "sess-search-catchup"),
+            "expected search-time catch-up to ingest transcript, got {hits:?}"
+        );
+    }
+
+    #[test]
+    fn search_repo_provenance_skips_catch_up_for_untrusted_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("seed.txt"), "seed\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "seed.txt"]);
+        crate::test_support::git_in(&repo, &["commit", "-m", "seed"]);
+        crate::test_support::name_a_program(&repo);
+        let _ = crate::repository_trust::revoke(&repo_str);
+
+        let corpus = tempfile::tempdir().unwrap();
+        let edited_file = repo.join("src/untrusted_secret.rs");
+        write_claude_transcript(
+            corpus.path(),
+            &repo_str,
+            "sess-untrusted",
+            "2026-12-01T10:05:00Z",
+            edited_file.to_str().unwrap(),
+        );
+
+        let hits = crate::ingest::test_transcript_root::with(corpus.path(), || {
+            search_repo_provenance(&repo_str, "untrusted_secret.rs", 10)
+        })
+        .unwrap();
+        assert!(
+            hits.is_empty(),
+            "untrusted repo must not trigger catch-up during search, got {hits:?}"
         );
     }
 }

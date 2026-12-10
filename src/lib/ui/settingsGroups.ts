@@ -69,7 +69,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "git-code", label: "Opening a diff", settings: ["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"] },
   { section: "git-code", label: "Code display", settings: ["tab-width", "preferred-editor"] },
   { section: "git-code", label: "Analysis", settings: ["auto-github-alerts", "auto-coverage"] },
-  { section: "git-code", label: "Hygiene", settings: ["hygiene-defaults", "global-cleaner"] },
+  { section: "git-code", label: "Hygiene", settings: ["default-clone-dir", "hygiene-defaults", "global-cleaner"] },
 
   // Terminal
   { section: "terminal", label: "Dock & new tab", settings: ["terminal-dock"] },

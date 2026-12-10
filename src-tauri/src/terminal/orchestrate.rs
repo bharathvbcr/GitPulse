@@ -21,8 +21,8 @@ use crate::engine::git_cli::{sandbox_join_canonical, validate_repo};
 use crate::terminal::screen_feed::{Batch, Lag, ScreenFeed};
 use crate::terminal::{
     bounded_pty_size, clock_ms, detach_session, foreground_fast, is_interactive_shell_or_editor,
-    is_session_id, spawn_at_with_isolation, write_input, write_input_with_origin, InputOrigin,
-    OutputSink, Place, SessionEvents, SharedSessionTelemetry, TerminalSessions,
+    is_session_id, spawn_at_with_isolation, write_input_with_origin, InputOrigin, OutputSink,
+    Place, SessionEvents, SharedSessionTelemetry, TerminalSessions,
 };
 use crate::terminal::{KillOrigin, KillOutcome};
 #[cfg(unix)]
@@ -863,6 +863,7 @@ struct OrchestratedRecord {
     parent_session_id: Option<String>,
     repo_path: String,
     cwd: String,
+    authorized_worktree_root: std::path::PathBuf,
     launcher: String,
     title: Option<String>,
     name: Option<String>,
@@ -1176,10 +1177,9 @@ impl OrchestrationRegistry {
         child_meta: Option<ChildSpawnMeta>,
     ) -> Result<(), String> {
         let digest = hash_token(token)?;
-        let canonical_repo = std::fs::canonicalize(repo_path)
-            .unwrap_or_else(|_| repo_path.to_path_buf())
-            .to_string_lossy()
-            .into_owned();
+        let canonical_repo_buf =
+            std::fs::canonicalize(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
+        let canonical_repo = canonical_repo_buf.to_string_lossy().into_owned();
         let size = bounded_pty_size(rows, cols);
         let (
             parent_session_id,
@@ -1226,6 +1226,7 @@ impl OrchestrationRegistry {
                 parent_session_id,
                 repo_path: canonical_repo,
                 cwd: cwd.to_string_lossy().into_owned(),
+                authorized_worktree_root: canonical_repo_buf,
                 launcher: effective_launcher,
                 title,
                 name,
@@ -1357,9 +1358,9 @@ impl OrchestrationRegistry {
         let mut tracked = false;
         for snap in snapshots {
             let size = bounded_pty_size(snap.rows, snap.cols);
-            let canonical_repo = std::fs::canonicalize(&snap.repo)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| snap.repo.clone());
+            let canonical_repo_buf = std::fs::canonicalize(&snap.repo)
+                .unwrap_or_else(|_| std::path::PathBuf::from(&snap.repo));
+            let canonical_repo = canonical_repo_buf.to_string_lossy().into_owned();
             let decoded_hash = snap
                 .token_hash_hex
                 .as_deref()
@@ -1407,6 +1408,7 @@ impl OrchestrationRegistry {
                     parent_session_id: snap.parent_session_id.clone(),
                     repo_path: canonical_repo,
                     cwd: snap.cwd.clone(),
+                    authorized_worktree_root: canonical_repo_buf,
                     launcher: effective_launcher,
                     title: snap.child_title.clone(),
                     name: None,
@@ -2261,6 +2263,10 @@ pub enum OrchestrateCall {
         title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_lines: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        isolate_worktree: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_branch: Option<String>,
     },
     OpenFile {
         repo_path: String,
@@ -2686,6 +2692,7 @@ impl OrchestrateCall {
                 pattern,
                 title,
                 max_lines,
+                worktree_branch,
                 ..
             } => {
                 check_common(
@@ -2724,6 +2731,9 @@ impl OrchestrateCall {
                     return Err(format!(
                         "orchestrate max_lines must be in 1..={MAX_READ_LINES}"
                     ));
+                }
+                if let Some(branch) = worktree_branch {
+                    validate_worktree_branch(branch)?;
                 }
                 Ok(())
             }
@@ -2975,7 +2985,61 @@ fn validate_child_input_bytes(input: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn gate_lines(cwd: &str, text: &str) -> Result<(bool, Option<String>), String> {
+/// Validates that a child shell's live working directory (`live_cwd`, e.g. from
+/// OSC 7 `tel.cwd`) remains inside its canonical `authorized_worktree_root`.
+///
+/// Security note: under [`crate::isolation::policy::IsolationPosture::Native`],
+/// this boundary check and [`gate_lines`] stop multi-step directory escapes
+/// across `Exec`/`Send` turns on macOS, Linux, and Windows, but application-layer
+/// command gating cannot prevent a single obfuscated or subshell command from
+/// writing outside the worktree. Use `Contained` or `Container` isolation
+/// posture when OS-level filesystem containment is required.
+fn validate_live_cwd_within_worktree(
+    live_cwd: &str,
+    authorized_worktree_root: &Path,
+) -> Result<std::path::PathBuf, String> {
+    let canonical_root = std::fs::canonicalize(authorized_worktree_root)
+        .unwrap_or_else(|_| authorized_worktree_root.to_path_buf());
+    let raw = Path::new(live_cwd.trim());
+    if raw.as_os_str().is_empty() {
+        return Err(format!(
+            "worktree_boundary_violation: child shell cwd is empty (authorized worktree root: '{}'); reset the shell back into the worktree or close and respawn it",
+            canonical_root.display()
+        ));
+    }
+    let canonical_cwd = std::fs::canonicalize(raw).map_err(|_| {
+        format!(
+            "worktree_boundary_violation: child shell cwd '{}' could not be canonicalized within authorized worktree root '{}'; reset the shell or close and respawn it",
+            live_cwd,
+            canonical_root.display()
+        )
+    })?;
+    if !canonical_cwd.starts_with(&canonical_root) {
+        return Err(format!(
+            "worktree_boundary_violation: child shell cwd '{}' is outside authorized worktree root '{}'; reset the shell back into the worktree or close and respawn it",
+            canonical_cwd.display(),
+            canonical_root.display()
+        ));
+    }
+    Ok(canonical_cwd)
+}
+
+struct GateLinesOutcome {
+    checked: bool,
+    notice: Option<String>,
+    verdict_json: String,
+}
+
+struct GateLinesBlocked {
+    reason: String,
+    verdict_json: String,
+}
+
+fn gate_lines(
+    cwd: &str,
+    authorized_worktree_root: &Path,
+    text: &str,
+) -> Result<GateLinesOutcome, GateLinesBlocked> {
     let mut notices: Vec<String> = Vec::new();
     let mut checked_all = true;
     let mut any_line = false;
@@ -2985,20 +3049,137 @@ fn gate_lines(cwd: &str, text: &str) -> Result<(bool, Option<String>), String> {
             continue;
         }
         any_line = true;
-        if let Some(notice) = crate::hooks::gate_child_command(cwd, trimmed)? {
-            if notice.contains("UNGATED") {
-                checked_all = false;
+        match crate::hooks::gate_child_command(cwd, authorized_worktree_root, trimmed) {
+            Ok(Some(notice)) => {
+                if notice.contains("UNGATED") {
+                    checked_all = false;
+                }
+                if !notices.contains(&notice) {
+                    notices.push(notice);
+                }
             }
-            if !notices.contains(&notice) {
-                notices.push(notice);
+            Ok(None) => {}
+            Err(refusal) => {
+                let verdict_json = json!({
+                    "decision": refusal.decision,
+                    "gate_checked": true,
+                    "reason": refusal.reason,
+                })
+                .to_string();
+                return Err(GateLinesBlocked {
+                    reason: refusal.reason,
+                    verdict_json,
+                });
             }
         }
     }
     if !any_line {
-        return Ok((true, None));
+        let verdict_json = json!({
+            "decision": "allow",
+            "gate_checked": true,
+        })
+        .to_string();
+        return Ok(GateLinesOutcome {
+            checked: true,
+            notice: None,
+            verdict_json,
+        });
     }
     let combined = (!notices.is_empty()).then(|| notices.join("\n"));
-    Ok((checked_all, combined))
+    let verdict_json = json!({
+        "decision": "allow",
+        "gate_checked": checked_all,
+        "gate_notice": combined,
+    })
+    .to_string();
+    Ok(GateLinesOutcome {
+        checked: checked_all,
+        notice: combined,
+        verdict_json,
+    })
+}
+
+struct OrchestratedCommandAudit {
+    repository: String,
+    session_id: Option<String>,
+    parent_session_id: String,
+    call_type: &'static str,
+    command: String,
+    outcome: crate::ledger::Outcome,
+    /// Optional `"ok"` / `"error"` marker matching `runTimeline.itemOf` when the
+    /// command's execution result was directly observed (e.g., confirmed exit code
+    /// or write/wait failure). `None` leaves the row unobserved on timelines.
+    result: Option<&'static str>,
+    verdict_json: Option<String>,
+    exit_code: Option<i32>,
+    duration_ms: Option<i64>,
+}
+
+/// Records `session.command` for an orchestrated child command on a background
+/// thread via `crate::supervisor::spawn_once`. Uses `crate::ledger::record` so
+/// redaction runs before persistence and write failures surface through
+/// `LedgerStatus` without delaying or refusing PTY operations.
+fn record_orchestrated_command(audit: OrchestratedCommandAudit) {
+    let drop_repo = audit.repository.clone();
+    let work = move || {
+        let address = crate::ledger::bindings::repository_address(&audit.repository).ok();
+        let ledger_repo = address
+            .as_ref()
+            .map(|address| address.anchor.clone())
+            .unwrap_or_else(|| audit.repository.clone());
+        let worktree_path = address.as_ref().and_then(|address| {
+            (address.worktree != address.anchor).then(|| address.worktree.clone())
+        });
+        let task_id = address.and_then(|address| {
+            crate::ledger::bindings::resolve(&address.anchor, &address.worktree)
+                .ok()
+                .flatten()
+        });
+        let mut detail = serde_json::Map::new();
+        detail.insert(
+            "parent_session_id".to_string(),
+            Value::String(audit.parent_session_id),
+        );
+        detail.insert(
+            "call_type".to_string(),
+            Value::String(audit.call_type.to_string()),
+        );
+        if let Some(result) = audit.result {
+            detail.insert("result".to_string(), Value::String(result.to_string()));
+        }
+        if let Some(code) = audit.exit_code {
+            detail.insert("exit_code".to_string(), Value::from(code));
+        }
+        let _ = crate::ledger::record(crate::ledger::Draft {
+            repo_path: ledger_repo,
+            worktree_path,
+            actor_kind: Some(crate::ledger::ActorKind::Agent),
+            actor_id: Some("orchestrator".to_string()),
+            session_id: audit.session_id,
+            task_id,
+            action: "session.command".to_string(),
+            object: Some(audit.command),
+            argv_json: None,
+            outcome: Some(audit.outcome),
+            verdict_json: audit.verdict_json,
+            before_ref: None,
+            after_ref: None,
+            duration_ms: audit.duration_ms,
+            detail_json: Some(Value::Object(detail).to_string()),
+            event_stamp: None,
+        });
+    };
+    if let Err(error) = crate::supervisor::spawn_once(
+        "session-command-ledger",
+        "terminal orchestrate ledger record",
+        work,
+    ) {
+        let ledger_repo = crate::ledger::bindings::repository_address(&drop_repo)
+            .map(|address| address.anchor)
+            .unwrap_or(drop_repo);
+        crate::ledger::record_dropped_append(&ledger_repo);
+        log::warn!(target: "terminal", "session.command was not recorded: {error}");
+    }
 }
 
 fn canonical_trusted_repo(repo_path: &str) -> Result<std::path::PathBuf, String> {
@@ -3305,12 +3486,31 @@ fn settings_flags(launcher: &str, relative: &str, repo_root: &Path) -> Result<Ve
     Ok(vec!["--settings".to_string(), value])
 }
 
+#[cfg(test)]
 fn build_agent_child_args(
     launcher: &str,
     prompt: Option<&str>,
     options: &AgentLaunchOptions,
     resolved_resume_id: Option<&str>,
     repo_root: &Path,
+) -> Result<Option<Vec<String>>, String> {
+    build_agent_child_args_with_floor(
+        launcher,
+        prompt,
+        options,
+        resolved_resume_id,
+        repo_root,
+        None,
+    )
+}
+
+fn build_agent_child_args_with_floor(
+    launcher: &str,
+    prompt: Option<&str>,
+    options: &AgentLaunchOptions,
+    resolved_resume_id: Option<&str>,
+    repo_root: &Path,
+    floor: Option<&crate::isolation::policy::EnterprisePostureFloor>,
 ) -> Result<Option<Vec<String>>, String> {
     // The mode is validated against the shared table here, and `bypass` is not
     // in the list a spawn may pick from, so it stays unreachable: it would also
@@ -3363,8 +3563,12 @@ fn build_agent_child_args(
         }
         None => (!leading.is_empty()).then_some(leading),
     };
+    let strict_hooks = floor.is_some_and(|f| f.require_strict_hooks);
+    let gated_tool_patterns: &[String] = floor
+        .map(|f| f.gated_tool_patterns.as_slice())
+        .unwrap_or(&[]);
     let sources = defaults.claude_setting_sources_arg();
-    let hook = crate::workbench::claude_hook::for_launch(launcher);
+    let hook = crate::workbench::claude_hook::for_launch_strict(launcher, strict_hooks)?;
     let with_flags = crate::workbench::terminal_command::with_launch_flags(
         Some(launcher),
         &crate::workbench::terminal_command::LaunchOptions {
@@ -3372,6 +3576,8 @@ fn build_agent_child_args(
             setting_sources: sources.as_deref(),
             model: model_choice.as_ref(),
             hook: hook.binary(),
+            strict_hooks,
+            gated_tool_patterns,
         },
         prompt_args,
     )?;
@@ -3756,6 +3962,7 @@ struct SpawnResult {
     child_session_id: String,
     launcher: String,
     cwd: String,
+    authorized_worktree_root: std::path::PathBuf,
     split: bool,
     gate_checked: bool,
     gate_notice: Option<String>,
@@ -4060,7 +4267,8 @@ fn spawn_child_internal(
     // Posture checks run before anything that records or creates state for the
     // child (the pool hash, a lane worktree and its branch), so a refused spawn
     // leaves the host as it found it.
-    let effective_policy = crate::isolation::effective::effective_isolation_policy()?;
+    let enforced_isolation = crate::isolation::effective::effective_isolation_policy_with_floor()?;
+    let effective_policy = enforced_isolation.policy.clone();
     let parent_posture = caller.isolation_posture(effective_policy.posture);
     enforce_child_spawn_posture(parent_posture, effective_policy.posture)?;
     let want_isolate = params.isolate_worktree.unwrap_or(false) || params.worktree_branch.is_some();
@@ -4145,15 +4353,17 @@ fn spawn_child_internal(
     if !resolved_cwd.is_dir() {
         return Err("requested child cwd is not an existing directory inside repo_path".into());
     }
+    let canonical_wt_root =
+        std::fs::canonicalize(&target_wt_root).unwrap_or_else(|_| target_wt_root.clone());
     let resolved_cwd_str = resolved_cwd.to_string_lossy().into_owned();
-    let spawn_repo_str = target_wt_root.to_string_lossy().into_owned();
+    let spawn_repo_str = canonical_wt_root.to_string_lossy().into_owned();
 
-    let shared_cwd_warning = if !want_isolate && launcher != "shell" {
+    let shared_cwd_warning = if !want_isolate {
         let inner = state.orchestration.lock();
         let peers: Vec<&str> = inner
             .sessions
             .iter()
-            .filter(|(_, rec)| !rec.ended && rec.cwd == resolved_cwd_str && rec.launcher != "shell")
+            .filter(|(_, rec)| !rec.ended && rec.cwd == resolved_cwd_str)
             .map(|(sid, _)| sid.as_str())
             .collect();
         (!peers.is_empty()).then(|| {
@@ -4168,74 +4378,100 @@ fn spawn_child_internal(
     };
 
     let agent_mode = params.agent.as_ref().and_then(|a| a.mode.clone());
-    let (program, args, initial_shell_cmd, gate_checked, gate_notice) = if launcher == "shell" {
-        if params.prompt.is_some() {
-            return Err("prompt applies only to agent launchers; pass command for shell".into());
-        }
-        if params.agent.is_some() {
-            return Err(
-                "model, mode and settings apply only to an agent launcher; use launcher claude, agy, codex or grok instead of shell"
-                    .into(),
-            );
-        }
-        if let Some(cmd) = params.command {
-            validate_child_input_bytes(&cmd)?;
-            let (checked, notice) = gate_lines(&resolved_cwd_str, &cmd)?;
-            (None, None, Some(cmd), checked, notice)
-        } else {
-            (None, None, None, true, None)
-        }
-    } else {
-        if params.command.is_some() {
-            return Err(
-                "command applies only to shell launcher; pass prompt for agent launchers".into(),
-            );
-        }
-        let agent_opts = params.agent.clone().unwrap_or_default();
-        let resolved_resume_id = if let Some(cid) = agent_opts.resume_conversation_id.as_deref() {
-            Some(cid.trim().to_owned())
-        } else if let Some(row_id) = agent_opts.resume_row_id.as_deref() {
-            let reopen = state.session_ledger.check_reopen(row_id.trim())?;
-            if !same_repo_family(&reopen.offer.repo_path, canonical_repo) {
-                return Err("resume_row_id belongs to another repository".into());
+    let (program, args, initial_shell_cmd, initial_cmd_verdict_json, gate_checked, gate_notice) =
+        if launcher == "shell" {
+            if params.prompt.is_some() {
+                return Err(
+                    "prompt applies only to agent launchers; pass command for shell".into(),
+                );
             }
-            if reopen.offer.launcher != launcher {
-                return Err(format!(
-                    "resume_row_id launcher '{}' does not match '{launcher}'",
-                    reopen.offer.launcher
-                ));
+            if params.agent.is_some() {
+                return Err(
+                    "model, mode and settings apply only to an agent launcher; use launcher claude, agy, codex or grok instead of shell"
+                        .into(),
+                );
             }
-            Some(reopen.offer.native_id.ok_or_else(|| {
-                format!("session ledger row '{row_id}' has no bound conversation_id")
-            })?)
+            if let Some(cmd) = params.command {
+                validate_child_input_bytes(&cmd)?;
+                match gate_lines(&resolved_cwd_str, &canonical_wt_root, &cmd) {
+                    Ok(gated) => (
+                        None,
+                        None,
+                        Some(cmd),
+                        Some(gated.verdict_json),
+                        gated.checked,
+                        gated.notice,
+                    ),
+                    Err(blocked) => {
+                        record_orchestrated_command(OrchestratedCommandAudit {
+                            repository: spawn_repo_str.clone(),
+                            session_id: Some(caller.parent_key().to_owned()),
+                            parent_session_id: caller.parent_key().to_owned(),
+                            call_type: "spawn",
+                            command: cmd,
+                            outcome: crate::ledger::Outcome::Blocked,
+                            result: Some("error"),
+                            verdict_json: Some(blocked.verdict_json),
+                            exit_code: None,
+                            duration_ms: None,
+                        });
+                        return Err(blocked.reason);
+                    }
+                }
+            } else {
+                (None, None, None, None, true, None)
+            }
         } else {
-            None
+            if params.command.is_some() {
+                return Err(
+                    "command applies only to shell launcher; pass prompt for agent launchers"
+                        .into(),
+                );
+            }
+            let agent_opts = params.agent.clone().unwrap_or_default();
+            let resolved_resume_id = if let Some(cid) = agent_opts.resume_conversation_id.as_deref()
+            {
+                Some(cid.trim().to_owned())
+            } else if let Some(row_id) = agent_opts.resume_row_id.as_deref() {
+                let reopen = state.session_ledger.check_reopen(row_id.trim())?;
+                if !same_repo_family(&reopen.offer.repo_path, canonical_repo) {
+                    return Err("resume_row_id belongs to another repository".into());
+                }
+                if reopen.offer.launcher != launcher {
+                    return Err(format!(
+                        "resume_row_id launcher '{}' does not match '{launcher}'",
+                        reopen.offer.launcher
+                    ));
+                }
+                Some(reopen.offer.native_id.ok_or_else(|| {
+                    format!("session ledger row '{row_id}' has no bound conversation_id")
+                })?)
+            } else {
+                None
+            };
+            let agent_args = build_agent_child_args_with_floor(
+                &launcher,
+                params.prompt.as_deref(),
+                &agent_opts,
+                resolved_resume_id.as_deref(),
+                &target_wt_root,
+                enforced_isolation.floor.as_ref(),
+            )?;
+            (Some(launcher.clone()), agent_args, None, None, true, None)
         };
-        let agent_args = build_agent_child_args(
-            &launcher,
-            params.prompt.as_deref(),
-            &agent_opts,
-            resolved_resume_id.as_deref(),
-            &target_wt_root,
-        )?;
-        (Some(launcher.clone()), agent_args, None, true, None)
-    };
 
     let resolved_agent_mode = agent_mode.or_else(|| {
         matches!(launcher.as_str(), "claude" | "agy" | "codex" | "grok").then(|| "ask".to_owned())
     });
     let (args, child_isolation) =
-        if effective_policy.posture != crate::isolation::policy::IsolationPosture::Native {
-            crate::workbench::terminal_command::apply_isolation_posture(
-                program.as_deref(),
-                resolved_agent_mode.as_deref(),
-                &resolved_cwd,
-                &effective_policy,
-                args,
-            )?
-        } else {
-            (args, None)
-        };
+        crate::workbench::terminal_command::apply_isolation_posture_with_floor(
+            program.as_deref(),
+            resolved_agent_mode.as_deref(),
+            &resolved_cwd,
+            &effective_policy,
+            enforced_isolation.floor.as_ref(),
+            args,
+        )?;
     if child_isolation
         .as_ref()
         .is_none_or(|spec| spec.owner == crate::isolation::policy::SandboxOwner::None)
@@ -4258,6 +4494,7 @@ fn spawn_child_internal(
         Duration::from_millis(500),
     )?;
 
+    let spawn_ledger_repo = spawn_repo_str.clone();
     let spawned = spawn_at_with_isolation(
         state,
         Place::Repo {
@@ -4287,11 +4524,14 @@ fn spawn_child_internal(
     )
     .map_err(|e| e.into_message())?;
 
-    if let Some(permit) = rate_permit {
+    {
         let mut inner = state.orchestration.lock();
         if let Some(record) = inner.sessions.get_mut(&spawned.id) {
-            if !record.ended {
-                record.rate_permit = Some(permit);
+            record.authorized_worktree_root = canonical_wt_root.clone();
+            if let Some(permit) = rate_permit {
+                if !record.ended {
+                    record.rate_permit = Some(permit);
+                }
             }
         }
     }
@@ -4301,11 +4541,33 @@ fn spawn_child_internal(
     let _ = detach_session(state, &spawned.id);
 
     if let Some(cmd) = initial_shell_cmd {
-        let mut line = cmd;
+        let mut line = cmd.clone();
         if !line.ends_with('\n') {
             line.push('\n');
         }
-        write_input(state, &spawned.id, line.as_bytes())?;
+        let write_res = write_input_with_origin(
+            state,
+            &spawned.id,
+            line.as_bytes(),
+            InputOrigin::Orchestrator,
+        );
+        record_orchestrated_command(OrchestratedCommandAudit {
+            repository: spawn_ledger_repo,
+            session_id: Some(spawned.id.clone()),
+            parent_session_id: caller.parent_key().to_owned(),
+            call_type: "spawn",
+            command: cmd,
+            outcome: if write_res.is_ok() {
+                crate::ledger::Outcome::Ok
+            } else {
+                crate::ledger::Outcome::Failed
+            },
+            result: write_res.is_err().then_some("error"),
+            verdict_json: initial_cmd_verdict_json,
+            exit_code: None,
+            duration_ms: None,
+        });
+        write_res?;
     }
 
     #[cfg(test)]
@@ -4345,6 +4607,7 @@ fn spawn_child_internal(
         child_session_id: spawned.id,
         launcher,
         cwd: spawned.cwd,
+        authorized_worktree_root: canonical_wt_root,
         split: want_split,
         gate_checked,
         gate_notice,
@@ -5276,6 +5539,8 @@ pub(crate) fn execute_with_shell_reads(
             split,
             title,
             max_lines,
+            isolate_worktree,
+            worktree_branch,
         } => {
             let repo_buf = canonical_trusted_repo(&repo_path)?;
             let canonical_repo = repo_buf.to_string_lossy().into_owned();
@@ -5289,7 +5554,10 @@ pub(crate) fn execute_with_shell_reads(
             validate_child_input_bytes(&command)?;
             let keep = keep_open.unwrap_or(true);
 
-            let (target_id, spawned_new, effective_cwd) = if let Some(cid) = child_session_id {
+            let (target_id, spawned_new, effective_cwd, authorized_worktree_root, exec_repo) =
+                if let Some(cid) =
+                child_session_id
+            {
                 let resolved_cid = {
                     let inner = state.orchestration.lock();
                     resolve_child_target(&inner, caller.parent_key(), &cid, &canonical_repo)?
@@ -5303,9 +5571,9 @@ pub(crate) fn execute_with_shell_reads(
                 }
                 if rec.launcher != "shell" {
                     return Err(
-                        "exec targets only 'shell' child sessions; use spawn/send for agent launchers"
-                            .into(),
-                    );
+                            "exec targets only 'shell' child sessions; use spawn/send for agent launchers"
+                                .into(),
+                        );
                 }
                 let tel = rec
                     .telemetry
@@ -5313,7 +5581,12 @@ pub(crate) fn execute_with_shell_reads(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let dir = tel.cwd.clone().unwrap_or_else(|| rec.cwd.clone());
-                (resolved_cid, false, dir)
+                let wt_root = rec.authorized_worktree_root.clone();
+                let exec_repo = rec.repo_path.clone();
+                drop(tel);
+                drop(inner);
+                validate_live_cwd_within_worktree(&dir, &wt_root)?;
+                (resolved_cid, false, dir, wt_root, exec_repo)
             } else {
                 let res = spawn_child_internal(
                     state,
@@ -5334,30 +5607,49 @@ pub(crate) fn execute_with_shell_reads(
                         name: None,
                         labels: None,
                         outlive_parent: None,
-                        isolate_worktree: None,
-                        worktree_branch: None,
+                        isolate_worktree,
+                        worktree_branch,
                         pool_id: None,
                     },
                 )?;
-                (res.child_session_id, true, res.cwd)
+                (
+                    res.child_session_id,
+                    true,
+                    res.cwd,
+                    res.authorized_worktree_root,
+                    canonical_repo.clone(),
+                )
             };
 
-            let (gate_checked, gate_notice) = match gate_lines(&effective_cwd, &command) {
-                Ok(gated) => gated,
-                Err(err) => {
-                    if spawned_new {
-                        let _ = close_child_internal(
-                            state,
-                            ui,
-                            caller.parent_key(),
-                            &target_id,
-                            &canonical_repo,
-                            KillOrigin::AgentExecCleanup,
-                        );
+            let (gate_checked, gate_notice, gate_verdict_json) =
+                match gate_lines(&effective_cwd, &authorized_worktree_root, &command) {
+                    Ok(gated) => (gated.checked, gated.notice, gated.verdict_json),
+                    Err(blocked) => {
+                        record_orchestrated_command(OrchestratedCommandAudit {
+                            repository: exec_repo,
+                            session_id: Some(target_id.clone()),
+                            parent_session_id: caller.parent_key().to_owned(),
+                            call_type: "exec",
+                            command: command.clone(),
+                            outcome: crate::ledger::Outcome::Blocked,
+                            result: Some("error"),
+                            verdict_json: Some(blocked.verdict_json),
+                            exit_code: None,
+                            duration_ms: None,
+                        });
+                        if spawned_new {
+                            let _ = close_child_internal(
+                                state,
+                                ui,
+                                caller.parent_key(),
+                                &target_id,
+                                &canonical_repo,
+                                KillOrigin::AgentExecCleanup,
+                            );
+                        }
+                        return Err(blocked.reason);
                     }
-                    return Err(err);
-                }
-            };
+                };
 
             let _ = state
                 .orchestration
@@ -5382,9 +5674,29 @@ pub(crate) fn execute_with_shell_reads(
             let exec_tag = format!("gpexec_{}", &nonce[SESSION_TOKEN_PREFIX.len()..21]);
             let exit_after = !keep && spawned_new;
             let wire = encode_exec_wrapper(&command, &exec_tag, exit_after);
-            write_input(state, &target_id, wire.as_bytes())?;
+            let exec_started = std::time::Instant::now();
+            if let Err(err) = write_input_with_origin(
+                state,
+                &target_id,
+                wire.as_bytes(),
+                InputOrigin::Orchestrator,
+            ) {
+                record_orchestrated_command(OrchestratedCommandAudit {
+                    repository: exec_repo,
+                    session_id: Some(target_id.clone()),
+                    parent_session_id: caller.parent_key().to_owned(),
+                    call_type: "exec",
+                    command: command.clone(),
+                    outcome: crate::ledger::Outcome::Failed,
+                    result: Some("error"),
+                    verdict_json: Some(gate_verdict_json),
+                    exit_code: None,
+                    duration_ms: i64::try_from(exec_started.elapsed().as_millis()).ok(),
+                });
+                return Err(err);
+            }
 
-            let wait = wait_child_internal(
+            let wait = match wait_child_internal(
                 state,
                 caller.parent_key(),
                 &target_id,
@@ -5395,7 +5707,24 @@ pub(crate) fn execute_with_shell_reads(
                 Some(baseline_seq),
                 Some(&exec_tag),
                 false,
-            )?;
+            ) {
+                Ok(wait) => wait,
+                Err(err) => {
+                    record_orchestrated_command(OrchestratedCommandAudit {
+                        repository: exec_repo,
+                        session_id: Some(target_id.clone()),
+                        parent_session_id: caller.parent_key().to_owned(),
+                        call_type: "exec",
+                        command: command.clone(),
+                        outcome: crate::ledger::Outcome::Failed,
+                        result: Some("error"),
+                        verdict_json: Some(gate_verdict_json),
+                        exit_code: None,
+                        duration_ms: i64::try_from(exec_started.elapsed().as_millis()).ok(),
+                    });
+                    return Err(err);
+                }
+            };
 
             let eff_max = max_lines.unwrap_or(DEFAULT_READ_LINES);
             let _ = state
@@ -5441,6 +5770,27 @@ pub(crate) fn execute_with_shell_reads(
                     rec.ended || tel.ended,
                 )
             };
+
+            let (exec_outcome, exec_result) =
+                if wait.timed_out || cmd_exit_code.is_some_and(|code| code != 0) {
+                    (crate::ledger::Outcome::Failed, Some("error"))
+                } else if cmd_exit_code == Some(0) {
+                    (crate::ledger::Outcome::Ok, Some("ok"))
+                } else {
+                    (crate::ledger::Outcome::Ok, None)
+                };
+            record_orchestrated_command(OrchestratedCommandAudit {
+                repository: exec_repo,
+                session_id: Some(target_id.clone()),
+                parent_session_id: caller.parent_key().to_owned(),
+                call_type: "exec",
+                command,
+                outcome: exec_outcome,
+                result: exec_result,
+                verdict_json: Some(gate_verdict_json),
+                exit_code: cmd_exit_code,
+                duration_ms: i64::try_from(exec_started.elapsed().as_millis()).ok(),
+            });
 
             let closed_now = if !keep && !wait.timed_out {
                 let _ = close_child_internal(
@@ -5894,7 +6244,9 @@ pub(crate) fn execute_with_shell_reads(
 
             let (
                 launcher,
+                rec_repo,
                 effective_cwd,
+                authorized_worktree_root,
                 bracketed_paste_mode,
                 needs_input_open,
                 human_busy,
@@ -5924,7 +6276,9 @@ pub(crate) fn execute_with_shell_reads(
                     || (tel.last_output_ms > 0 && now_ms.saturating_sub(tel.last_output_ms) < 500);
                 (
                     rec.launcher.clone(),
+                    rec.repo_path.clone(),
                     tel.cwd.clone().unwrap_or_else(|| rec.cwd.clone()),
+                    rec.authorized_worktree_root.clone(),
                     tel.bracketed_paste_mode,
                     tel.agent_prompt.is_some(),
                     human_busy,
@@ -5960,14 +6314,46 @@ pub(crate) fn execute_with_shell_reads(
                             }
                         }
                     }
+                } else {
+                    validate_live_cwd_within_worktree(&effective_cwd, &authorized_worktree_root)?;
                 }
             }
 
-            let (gate_checked, gate_notice) =
+            let audit_command = match key.as_deref() {
+                Some(k) => format!("[key:{k}]"),
+                None => input.clone(),
+            };
+
+            let (gate_checked, gate_notice, gate_verdict_json) =
                 if is_pure_interrupt || key_bytes.is_some() || launcher != "shell" {
-                    (true, None)
+                    (
+                        true,
+                        None,
+                        json!({
+                            "decision": "not_gated",
+                            "gate_checked": true,
+                        })
+                        .to_string(),
+                    )
                 } else {
-                    gate_lines(&effective_cwd, &input)?
+                    match gate_lines(&effective_cwd, &authorized_worktree_root, &input) {
+                        Ok(gated) => (gated.checked, gated.notice, gated.verdict_json),
+                        Err(blocked) => {
+                            record_orchestrated_command(OrchestratedCommandAudit {
+                                repository: rec_repo,
+                                session_id: Some(resolved_id.clone()),
+                                parent_session_id: caller.parent_key().to_owned(),
+                                call_type: "send",
+                                command: audit_command,
+                                outcome: crate::ledger::Outcome::Blocked,
+                                result: Some("error"),
+                                verdict_json: Some(blocked.verdict_json),
+                                exit_code: None,
+                                duration_ms: None,
+                            });
+                            return Err(blocked.reason);
+                        }
+                    }
                 };
 
             let baseline_seq = {
@@ -6051,11 +6437,28 @@ pub(crate) fn execute_with_shell_reads(
                 }
             };
 
-            if let Ok(lane) = state.input_lane(&resolved_id) {
-                lane.run_blocking("terminal_orchestrate_send", run_write)?;
+            let write_res = if let Ok(lane) = state.input_lane(&resolved_id) {
+                lane.run_blocking("terminal_orchestrate_send", run_write)
             } else {
-                run_write()?;
-            }
+                run_write()
+            };
+            record_orchestrated_command(OrchestratedCommandAudit {
+                repository: rec_repo,
+                session_id: Some(resolved_id.clone()),
+                parent_session_id: caller.parent_key().to_owned(),
+                call_type: "send",
+                command: audit_command,
+                outcome: if write_res.is_ok() {
+                    crate::ledger::Outcome::Ok
+                } else {
+                    crate::ledger::Outcome::Failed
+                },
+                result: write_res.is_err().then_some("error"),
+                verdict_json: Some(gate_verdict_json),
+                exit_code: None,
+                duration_ms: None,
+            });
+            write_res?;
 
             Ok(json!({
                 "ok": true,
@@ -9010,6 +9413,8 @@ pub(crate) mod tests {
                 split: Some(false),
                 title: Some("ephemeral-run".into()),
                 max_lines: Some(40),
+                isolate_worktree: None,
+                worktree_branch: None,
             },
         )
         .expect("ephemeral exec");
@@ -9040,6 +9445,8 @@ pub(crate) mod tests {
                 split: Some(false),
                 title: Some("worker-1".into()),
                 max_lines: None,
+                isolate_worktree: None,
+                worktree_branch: None,
             },
         )
         .expect("exec shell 1 start");
@@ -9063,6 +9470,8 @@ pub(crate) mod tests {
                 split: Some(false),
                 title: Some("worker-2".into()),
                 max_lines: None,
+                isolate_worktree: None,
+                worktree_branch: None,
             },
         )
         .expect("exec shell 2 start");
@@ -9087,6 +9496,8 @@ pub(crate) mod tests {
                 split: None,
                 title: None,
                 max_lines: None,
+                isolate_worktree: None,
+                worktree_branch: None,
             },
         )
         .expect("exec shell 1 follow-up");
@@ -11077,5 +11488,996 @@ pub(crate) mod tests {
             Some(&format!("ext-mavi-{thread_uuid}")),
         )
         .expect("owning Mavi thread authorized");
+    }
+
+    #[test]
+    fn exec_and_send_block_out_of_bounds_live_cwd_while_allowing_pure_interrupt() {
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        #[cfg(not(unix))]
+        let outside = tempfile::tempdir().unwrap();
+        #[cfg(not(unix))]
+        let outside_str = outside.path().to_string_lossy().into_owned();
+
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-92001-1";
+        let parent_token = state.orchestration.register_test_parent(parent, repo_path);
+
+        let spawned = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(parent_token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: Some("guard-shell".into()),
+                split: Some(false),
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .expect("spawn shell");
+        let cid = spawned["child_session_id"].as_str().unwrap().to_string();
+
+        // Let the shell finish startup and emit its initial OSC 7 prompt so
+        // settle_screen does not overwrite our simulated out-of-bounds tel.cwd.
+        let _ = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Exec {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(parent_token.clone()),
+                external_caller_id: None,
+                child_session_id: Some(cid.clone()),
+                cwd: None,
+                command: "echo READY".into(),
+                timeout_ms: Some(10_000),
+                pattern: None,
+                keep_open: Some(true),
+                split: None,
+                title: None,
+                max_lines: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+            },
+        )
+        .expect("initial in-worktree exec should succeed");
+        let _ = settle_screen(&state, &cid, SCREEN_SYNC_BUDGET);
+
+        // Simulate live OSC 7 cwd drift outside the authorized worktree root.
+        // On Unix, the detached PTY host syncs `tel.cwd` from real PTY OSC 7
+        // output during `settle_screen`, so drive the child shell's actual cwd
+        // to the parent directory and emit OSC 7 directly on the PTY.
+        let canonical_repo = std::fs::canonicalize(repo_path).unwrap();
+        {
+            let inner = state.orchestration.lock();
+            let rec = inner.sessions.get(&cid).unwrap();
+            assert_eq!(rec.authorized_worktree_root, canonical_repo);
+        }
+        #[cfg(unix)]
+        {
+            crate::terminal::write_input(
+                &state,
+                &cid,
+                b"cd .. && printf '\\033]7;file://localhost%s\\007' \"$PWD\"\n",
+            )
+            .expect("write simulated cwd escape to child PTY");
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut drifted = false;
+            while std::time::Instant::now() < deadline {
+                let _ = settle_screen(&state, &cid, SCREEN_SYNC_BUDGET);
+                let live_cwd = {
+                    let inner = state.orchestration.lock();
+                    let rec = inner.sessions.get(&cid).unwrap();
+                    let tel = rec.telemetry.0.lock().unwrap();
+                    tel.cwd.clone()
+                };
+                if let Some(ref c) = live_cwd {
+                    if let Ok(canon) = std::fs::canonicalize(c) {
+                        if !canon.starts_with(&canonical_repo) {
+                            drifted = true;
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                drifted,
+                "expected child shell live tel.cwd to drift outside {}",
+                canonical_repo.display()
+            );
+            // `write_input` records human-typing state; clear it so `Send` reaches
+            // the worktree boundary check rather than returning `human_typing_active`.
+            let mut inner = state.orchestration.lock();
+            if let Some(rec) = inner.sessions.get_mut(&cid) {
+                rec.last_human_input_ms = None;
+                rec.human_dirty_prompt = false;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let inner = state.orchestration.lock();
+            let rec = inner.sessions.get(&cid).unwrap();
+            let mut tel = rec.telemetry.0.lock().unwrap();
+            tel.cwd = Some(outside_str.clone());
+        }
+
+        // Exec must reject when live tel.cwd is outside authorized_worktree_root.
+        let exec_err = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Exec {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(parent_token.clone()),
+                external_caller_id: None,
+                child_session_id: Some(cid.clone()),
+                cwd: None,
+                command: "echo should-block".into(),
+                timeout_ms: Some(5_000),
+                pattern: None,
+                keep_open: Some(true),
+                split: None,
+                title: None,
+                max_lines: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            exec_err.contains("worktree_boundary_violation"),
+            "{exec_err}"
+        );
+
+        // Send with normal input must also reject when live tel.cwd is out of bounds.
+        let send_err = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(parent_token.clone()),
+                external_caller_id: None,
+                child_session_id: cid.clone(),
+                input: "echo should-block".into(),
+                key: None,
+                submit: None,
+                append_newline: Some(true),
+                allow_raw_multiline: None,
+                if_idle: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            send_err.contains("worktree_boundary_violation"),
+            "{send_err}"
+        );
+
+        // Pure interrupt (Ctrl-C) MUST still be allowed even when tel.cwd is out of bounds.
+        let interrupt_res = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(parent_token.clone()),
+                external_caller_id: None,
+                child_session_id: cid.clone(),
+                input: String::new(),
+                key: Some("ctrl-c".into()),
+                submit: None,
+                append_newline: Some(false),
+                allow_raw_multiline: None,
+                if_idle: None,
+            },
+        )
+        .expect("pure interrupt must not be blocked when cwd is out of bounds");
+        assert_eq!(interrupt_res["ok"], true, "{interrupt_res}");
+
+        let _ = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Close {
+                repo_path: repo,
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(parent_token),
+                external_caller_id: None,
+                child_session_id: cid,
+            },
+        );
+    }
+
+    #[test]
+    fn concurrent_non_isolated_shell_spawns_emit_shared_cwd_warning_and_exec_supports_isolate_worktree(
+    ) {
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-92002-1";
+        let parent_token = state.orchestration.register_test_parent(parent, repo_path);
+
+        let first = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(parent_token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: Some("shell-a".into()),
+                split: Some(false),
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .expect("spawn first shell");
+        let cid1 = first["child_session_id"].as_str().unwrap().to_string();
+
+        // Spawning a second non-isolated shell in the same cwd must emit shared_cwd_warning.
+        let second = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(parent_token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: Some("shell-b".into()),
+                split: Some(false),
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .expect("spawn second shell");
+        let cid2 = second["child_session_id"].as_str().unwrap().to_string();
+        let warn = second["shared_cwd_warning"]
+            .as_str()
+            .expect("second non-isolated shell must emit shared_cwd_warning");
+        assert!(warn.contains(&cid1), "{warn}");
+        assert!(warn.contains("isolate_worktree: true"), "{warn}");
+
+        // Exec with isolate_worktree + worktree_branch spawns a shell in a dedicated worktree.
+        let isolated = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Exec {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(parent_token.clone()),
+                external_caller_id: None,
+                child_session_id: None,
+                cwd: None,
+                command: "echo ISO_EXEC_OK".into(),
+                timeout_ms: Some(10_000),
+                pattern: None,
+                keep_open: Some(true),
+                split: Some(false),
+                title: Some("iso-exec".into()),
+                max_lines: Some(40),
+                isolate_worktree: Some(true),
+                worktree_branch: Some("feat/exec-isolated-lane".into()),
+            },
+        )
+        .expect("isolated exec");
+        let cid3 = isolated["child_session_id"].as_str().unwrap().to_string();
+        let iso_cwd = isolated["cwd"].as_str().unwrap();
+        let canonical_main = std::fs::canonicalize(repo_path).unwrap();
+        assert_ne!(
+            std::fs::canonicalize(iso_cwd).unwrap(),
+            canonical_main,
+            "isolated exec must run in a dedicated worktree, not main checkout: {isolated}"
+        );
+        {
+            let inner = state.orchestration.lock();
+            let rec = inner.sessions.get(&cid3).unwrap();
+            assert_eq!(
+                rec.authorized_worktree_root,
+                std::fs::canonicalize(iso_cwd).unwrap()
+            );
+        }
+
+        for cid in [cid1, cid2, cid3] {
+            let _ = execute(
+                &state,
+                &ui,
+                OrchestrateCall::Close {
+                    repo_path: repo.clone(),
+                    caller_session_id: Some(parent.into()),
+                    caller_token: Some(parent_token.clone()),
+                    external_caller_id: None,
+                    child_session_id: cid,
+                },
+            );
+        }
+    }
+
+    fn wait_for_ledger_events(
+        repo: &str,
+        predicate: impl Fn(&[crate::ledger::LedgerEvent]) -> bool,
+    ) -> Vec<crate::ledger::LedgerEvent> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let events = crate::ledger::tail(repo, 0, 200).unwrap_or_default();
+            if predicate(&events) {
+                return events;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for expected ledger events; observed: {events:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_shell_spawn_records_agent_actor_and_parent_metadata_in_ledger() {
+        let (_dir, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+
+        // 1. Human-opened shell (orchestrated = None) should still record ActorKind::Human.
+        let user_shell = spawn_at_with_isolation(
+            &state,
+            Place::Repo {
+                repo_path: repo.clone(),
+                start_dir: None,
+            },
+            24,
+            80,
+            None,
+            None,
+            None,
+            discard_sink(),
+            ui.session_events(&state),
+            None,
+            None,
+            crate::terminal::session_ledger::SpawnHints::default(),
+            None,
+        )
+        .expect("spawn user shell");
+
+        // 2. Orchestrated child shell should record ActorKind::Agent with parent_session_id.
+        let parent_id = "term-95001-1";
+        let token = mint_session_token().unwrap();
+        state
+            .orchestration
+            .register_session(
+                parent_id,
+                &token,
+                Path::new(&repo),
+                Path::new(&repo),
+                "claude",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                None,
+            )
+            .unwrap();
+
+        let spawned = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent_id.into()),
+                caller_token: Some(token),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: Some("audit-child".into()),
+                split: Some(false),
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .expect("spawn child shell");
+        let child_id = spawned["child_session_id"].as_str().unwrap().to_string();
+
+        let events = wait_for_ledger_events(&repo, |rows| {
+            rows.iter().any(|e| {
+                e.action == "session.spawn" && e.session_id.as_deref() == Some(&user_shell.id)
+            }) && rows
+                .iter()
+                .any(|e| e.action == "session.spawn" && e.session_id.as_deref() == Some(&child_id))
+        });
+
+        let user_row = events
+            .iter()
+            .find(|e| {
+                e.action == "session.spawn" && e.session_id.as_deref() == Some(&user_shell.id)
+            })
+            .expect("user session.spawn row");
+        assert_eq!(user_row.actor_kind, "human");
+        assert!(user_row.detail_json.is_none(), "{user_row:?}");
+
+        let child_row = events
+            .iter()
+            .find(|e| e.action == "session.spawn" && e.session_id.as_deref() == Some(&child_id))
+            .expect("child session.spawn row");
+        assert_eq!(child_row.actor_kind, "agent");
+        let detail: Value =
+            serde_json::from_str(child_row.detail_json.as_deref().expect("child detail_json"))
+                .expect("parse detail_json");
+        assert_eq!(detail["parent_session_id"], parent_id);
+
+        let _ = crate::terminal::kill_session(&state, &user_shell.id, KillOrigin::Unspecified);
+        let _ = crate::terminal::kill_session(&state, &child_id, KillOrigin::Unspecified);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_and_exec_use_orchestrator_origin_and_preserve_human_tracking_and_prompts() {
+        let (_dir, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+
+        let parent_id = "term-95002-1";
+        let token = mint_session_token().unwrap();
+        state
+            .orchestration
+            .register_session(
+                parent_id,
+                &token,
+                Path::new(&repo),
+                Path::new(&repo),
+                "claude",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                None,
+            )
+            .unwrap();
+
+        // Spawn with an initial command must write with InputOrigin::Orchestrator.
+        let spawned = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent_id.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: Some("echo spawn_origin_ok".into()),
+                prompt: None,
+                title: None,
+                split: Some(false),
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .expect("spawn with initial command");
+        let child_id = spawned["child_session_id"].as_str().unwrap().to_string();
+
+        {
+            let mut inner = state.orchestration.lock();
+            let rec = inner.sessions.get_mut(&child_id).expect("child record");
+            assert!(
+                rec.last_human_input_ms.is_none(),
+                "Spawn initial command must not set last_human_input_ms"
+            );
+            assert!(
+                rec.last_agent_input_ms.is_some(),
+                "Spawn initial command must record last_agent_input_ms"
+            );
+            // Reset last_agent_input_ms so the post-Exec assertion proves Exec itself recorded it.
+            rec.last_agent_input_ms = None;
+            // Install a standing permission prompt on the child telemetry.
+            let mut tel = rec
+                .telemetry
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tel.agent_prompt = Some(crate::terminal::AgentPrompt {
+                kind: crate::terminal::AGENT_PROMPT_PERMISSION.to_string(),
+                detail: Some("Allow git status?".to_string()),
+                since_ms: clock_ms(),
+            });
+        }
+
+        // Exec on the child must also use InputOrigin::Orchestrator and must not
+        // update last_human_input_ms or clear the active agent_prompt.
+        let exec_res = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Exec {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent_id.into()),
+                caller_token: Some(token),
+                external_caller_id: None,
+                child_session_id: Some(child_id.clone()),
+                cwd: None,
+                command: "echo exec_origin_ok".into(),
+                timeout_ms: Some(5_000),
+                pattern: None,
+                keep_open: Some(true),
+                split: Some(false),
+                title: None,
+                max_lines: Some(40),
+                isolate_worktree: None,
+                worktree_branch: None,
+            },
+        )
+        .expect("exec on child");
+        assert_eq!(exec_res["matched_reason"], "needs_input", "{exec_res}");
+        assert!(exec_res["agent_prompt"].is_object(), "{exec_res}");
+
+        {
+            let inner = state.orchestration.lock();
+            let rec = inner.sessions.get(&child_id).expect("child record");
+            assert!(
+                rec.last_human_input_ms.is_none(),
+                "Exec must not set last_human_input_ms"
+            );
+            assert!(
+                rec.last_agent_input_ms.is_some(),
+                "Exec must record last_agent_input_ms"
+            );
+            let tel = rec
+                .telemetry
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                tel.agent_prompt.is_some(),
+                "Exec must not clear a standing agent_prompt"
+            );
+        }
+
+        // Genuine human input DOES set last_human_input_ms and clears agent_prompt.
+        crate::terminal::write_input(&state, &child_id, b"1\n").expect("human input");
+        {
+            let inner = state.orchestration.lock();
+            let rec = inner.sessions.get(&child_id).expect("child record");
+            assert!(rec.last_human_input_ms.is_some());
+            let tel = rec
+                .telemetry
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(tel.agent_prompt.is_none());
+        }
+
+        let _ = crate::terminal::kill_session(&state, &child_id, KillOrigin::Unspecified);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orchestrated_spawn_exec_send_and_gate_refusals_record_redacted_session_commands() {
+        let (_dir, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+
+        let parent_id = "term-95003-1";
+        let token = mint_session_token().unwrap();
+        state
+            .orchestration
+            .register_session(
+                parent_id,
+                &token,
+                Path::new(&repo),
+                Path::new(&repo),
+                "claude",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                None,
+            )
+            .unwrap();
+
+        let fake_secret = format!("ghp_{}", "a".repeat(36));
+        let spawn_cmd = format!("echo spawn_audit_ok {fake_secret}");
+        let spawned = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent_id.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: Some(spawn_cmd),
+                prompt: None,
+                title: None,
+                split: Some(false),
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .expect("spawn with initial command");
+        let child_id = spawned["child_session_id"].as_str().unwrap().to_string();
+
+        // Exec (ok)
+        let exec_ok = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Exec {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent_id.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: Some(child_id.clone()),
+                cwd: None,
+                command: "echo exec_audit_ok".into(),
+                timeout_ms: Some(5_000),
+                pattern: None,
+                keep_open: Some(true),
+                split: Some(false),
+                title: None,
+                max_lines: Some(40),
+                isolate_worktree: None,
+                worktree_branch: None,
+            },
+        )
+        .expect("exec ok");
+        assert_eq!(exec_ok["exit_code"], 0, "{exec_ok}");
+
+        // Exec (failed non-zero exit)
+        let exec_fail = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Exec {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent_id.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: Some(child_id.clone()),
+                cwd: None,
+                command: "sh -c 'exit 7'".into(),
+                timeout_ms: Some(5_000),
+                pattern: None,
+                keep_open: Some(true),
+                split: Some(false),
+                title: None,
+                max_lines: Some(40),
+                isolate_worktree: None,
+                worktree_branch: None,
+            },
+        )
+        .expect("exec fail returns json");
+        assert_eq!(exec_fail["exit_code"], 7, "{exec_fail}");
+
+        // Send (ok)
+        execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent_id.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: child_id.clone(),
+                input: "echo send_audit_ok".into(),
+                append_newline: Some(true),
+                submit: None,
+                key: None,
+                if_idle: None,
+                allow_raw_multiline: None,
+            },
+        )
+        .expect("send ok");
+
+        // Gate refusal on Spawn, Exec, and Send via signal_guard whole-machine kill.
+        let blocked_cmd = "kill -- -1".to_string();
+        assert!(execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent_id.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: Some(blocked_cmd.clone()),
+                prompt: None,
+                title: None,
+                split: Some(false),
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .is_err());
+
+        assert!(execute(
+            &state,
+            &ui,
+            OrchestrateCall::Exec {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent_id.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: Some(child_id.clone()),
+                cwd: None,
+                command: blocked_cmd.clone(),
+                timeout_ms: Some(5_000),
+                pattern: None,
+                keep_open: Some(true),
+                split: Some(false),
+                title: None,
+                max_lines: Some(40),
+                isolate_worktree: None,
+                worktree_branch: None,
+            },
+        )
+        .is_err());
+
+        assert!(execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent_id.into()),
+                caller_token: Some(token),
+                external_caller_id: None,
+                child_session_id: child_id.clone(),
+                input: blocked_cmd.clone(),
+                append_newline: Some(true),
+                submit: None,
+                key: None,
+                if_idle: None,
+                allow_raw_multiline: None,
+            },
+        )
+        .is_err());
+
+        let events = wait_for_ledger_events(&repo, |rows| {
+            rows.iter()
+                .filter(|e| e.action == "session.command")
+                .count()
+                >= 7
+        });
+        let cmd_rows: Vec<&crate::ledger::LedgerEvent> = events
+            .iter()
+            .filter(|e| e.action == "session.command")
+            .collect();
+
+        // Every session.command row must have actor_kind = "agent", parent_session_id, call_type, and verdict_json.
+        for row in &cmd_rows {
+            assert_eq!(row.actor_kind, "agent", "{row:?}");
+            assert!(row.verdict_json.is_some(), "missing verdict_json: {row:?}");
+            let detail: Value =
+                serde_json::from_str(row.detail_json.as_deref().expect("detail_json"))
+                    .expect("parse detail_json");
+            assert_eq!(detail["parent_session_id"], parent_id, "{row:?}");
+            assert!(detail["call_type"].is_string(), "{row:?}");
+        }
+
+        // Spawn initial command was redacted before persistence.
+        let spawn_ok_row = cmd_rows
+            .iter()
+            .find(|r| {
+                r.object
+                    .as_deref()
+                    .is_some_and(|o| o.contains("spawn_audit_ok"))
+            })
+            .expect("spawn ok row");
+        assert_eq!(spawn_ok_row.outcome, "ok");
+        assert_eq!(spawn_ok_row.session_id.as_deref(), Some(child_id.as_str()));
+        assert!(
+            !spawn_ok_row
+                .object
+                .as_deref()
+                .unwrap()
+                .contains(&fake_secret),
+            "secret must be redacted in ledger object: {:?}",
+            spawn_ok_row.object
+        );
+
+        // Exec ok & failed rows.
+        let exec_ok_row = cmd_rows
+            .iter()
+            .find(|r| r.object.as_deref() == Some("echo exec_audit_ok"))
+            .expect("exec ok row");
+        assert_eq!(exec_ok_row.outcome, "ok");
+        let exec_ok_detail: Value =
+            serde_json::from_str(exec_ok_row.detail_json.as_deref().unwrap()).unwrap();
+        assert_eq!(exec_ok_detail["call_type"], "exec");
+        assert_eq!(exec_ok_detail["exit_code"], 0);
+
+        let exec_fail_row = cmd_rows
+            .iter()
+            .find(|r| r.object.as_deref() == Some("sh -c 'exit 7'"))
+            .expect("exec fail row");
+        assert_eq!(exec_fail_row.outcome, "failed");
+        let exec_fail_detail: Value =
+            serde_json::from_str(exec_fail_row.detail_json.as_deref().unwrap()).unwrap();
+        assert_eq!(exec_fail_detail["call_type"], "exec");
+        assert_eq!(exec_fail_detail["exit_code"], 7);
+
+        // Send ok row.
+        let send_ok_row = cmd_rows
+            .iter()
+            .find(|r| r.object.as_deref() == Some("echo send_audit_ok"))
+            .expect("send ok row");
+        assert_eq!(send_ok_row.outcome, "ok");
+        let send_detail: Value =
+            serde_json::from_str(send_ok_row.detail_json.as_deref().unwrap()).unwrap();
+        assert_eq!(send_detail["call_type"], "send");
+
+        // Blocked rows for spawn, exec, and send.
+        let blocked_rows: Vec<&&crate::ledger::LedgerEvent> =
+            cmd_rows.iter().filter(|r| r.outcome == "blocked").collect();
+        assert_eq!(blocked_rows.len(), 3, "{blocked_rows:?}");
+        let mut blocked_types: Vec<String> = blocked_rows
+            .iter()
+            .map(|r| {
+                let verdict: Value =
+                    serde_json::from_str(r.verdict_json.as_deref().unwrap()).unwrap();
+                assert_eq!(verdict["decision"], "deny", "{r:?}");
+                let detail: Value =
+                    serde_json::from_str(r.detail_json.as_deref().unwrap()).unwrap();
+                detail["call_type"].as_str().unwrap().to_string()
+            })
+            .collect();
+        blocked_types.sort();
+        assert_eq!(blocked_types, vec!["exec", "send", "spawn"]);
+
+        let _ = crate::terminal::kill_session(&state, &child_id, KillOrigin::Unspecified);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ledger_write_failure_surfaces_in_status_without_blocking_pty_operations() {
+        let (_dir, repo) = init_trusted_repo();
+        // Plant a regular file at `.devcouncil` (mirroring ledger/mod.rs tests) so
+        // ledger opens deterministically fail with `state_path_invalid`.
+        std::fs::write(Path::new(&repo).join(".devcouncil"), b"not a directory")
+            .expect("plant invalid .devcouncil file");
+
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+
+        let parent_id = "term-95004-1";
+        let token = mint_session_token().unwrap();
+        state
+            .orchestration
+            .register_session(
+                parent_id,
+                &token,
+                Path::new(&repo),
+                Path::new(&repo),
+                "claude",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                None,
+            )
+            .unwrap();
+
+        // Spawn + Send must still succeed even though the ledger cannot be opened.
+        let spawned = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent_id.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: None,
+                split: Some(false),
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .expect("spawn must succeed despite ledger failure");
+        let child_id = spawned["child_session_id"].as_str().unwrap().to_string();
+
+        execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent_id.into()),
+                caller_token: Some(token),
+                external_caller_id: None,
+                child_session_id: child_id.clone(),
+                input: String::new(),
+                append_newline: Some(false),
+                submit: None,
+                key: Some("enter".into()),
+                if_idle: None,
+                allow_raw_multiline: None,
+            },
+        )
+        .expect("send must succeed despite ledger failure");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = crate::ledger::status(&repo);
+            if status.dropped >= 2 && !status.recording {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected ledger failures to surface in LedgerStatus: {status:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let _ = crate::terminal::kill_session(&state, &child_id, KillOrigin::Unspecified);
     }
 }

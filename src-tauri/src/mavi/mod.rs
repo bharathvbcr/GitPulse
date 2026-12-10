@@ -2659,4 +2659,31 @@ mod tests {
             "second hunk must be reverted"
         );
     }
+
+    #[test]
+    fn remote_diff_redacts_multiline_pem_private_key_blocks() {
+        for (label, line1, line2) in [
+            ("RSA", "rsa_ssh_diff_body_1", "rsa_ssh_diff_body_2"),
+            ("EC", "ec_ssh_diff_body_1", "ec_ssh_diff_body_2"),
+            (
+                "OPENSSH",
+                "openssh_ssh_diff_body_1",
+                "openssh_ssh_diff_body_2",
+            ),
+        ] {
+            let raw = format!(
+                "@@ -0,0 +1,4 @@\n+-----BEGIN {label} PRIVATE KEY-----\n+{line1}\n+{line2}\n+-----END {label} PRIVATE KEY-----\n+after = true\n"
+            );
+            let patch = super::ssh::redact_remote_diff(raw.as_bytes());
+            assert!(
+                !patch.contains(line1) && !patch.contains(line2),
+                "{label} PEM body leaked in SSH diff: {patch}"
+            );
+            assert!(
+                patch.contains("<private key redacted>"),
+                "expected placeholder in SSH diff for {label} PEM: {patch}"
+            );
+            assert!(patch.contains("+after = true"));
+        }
+    }
 }

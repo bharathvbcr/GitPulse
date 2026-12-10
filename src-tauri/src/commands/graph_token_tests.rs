@@ -389,13 +389,17 @@ fn a_ref_change_that_leaves_the_window_alone_is_answered_without_rows() {
             .clone()
             .expect("a settled load issues a token");
 
-        // (change, a ref name the answer must now carry)
-        let changes: [(&[&str], &str); 3] = [
-            (&["branch", "side", "win~40"], "side"),
-            (&["tag", "v1", "win~5"], "v1"),
-            (&["branch", "-f", "old", "win~260"], "old"),
+        // (change, ref name, whether the ref points inside the 100-commit window)
+        let changes: [(&[&str], &str, bool); 3] = [
+            (&["branch", "side", "win~40"], "side", true),
+            (&["tag", "v1", "win~5"], "v1", true),
+            (&["branch", "-f", "old", "win~260"], "old", false),
         ];
-        for (change, name) in changes {
+        assert!(
+            !full.refs.iter().any(|r| r.name == "old"),
+            "off-page branch `old` must not appear on the initial full page"
+        );
+        for (change, name, on_page) in changes {
             crate::test_support::git_in(repo.path(), change);
             let answer = page(&root, 100, Some(&token)).expect("reload");
             assert!(
@@ -407,9 +411,10 @@ fn a_ref_change_that_leaves_the_window_alone_is_answered_without_rows() {
                 answer.window_unchanged && !answer.unchanged,
                 "{change:?}: said so, and is not the unchanged answer"
             );
-            assert!(
+            assert_eq!(
                 answer.refs.iter().any(|r| r.name == name),
-                "{change:?}: the refreshed decorations name {name}"
+                on_page,
+                "{change:?}: expected {name} presence={on_page} in window-scoped refs"
             );
             assert!(
                 payload_bytes(&answer) * 20 < full_bytes,
@@ -425,6 +430,55 @@ fn a_ref_change_that_leaves_the_window_alone_is_answered_without_rows() {
         // The new token names the new state: the next reload is the cheapest answer.
         let settled = page(&root, 100, Some(&token)).expect("reload");
         assert!(settled.unchanged && settled.rows.is_empty() && settled.refs.is_empty());
+    });
+}
+
+/// Off-page local and remote branches must never be shipped in
+/// `CommitGraphPayload.refs`, on either full loads or `window_unchanged`
+/// fast-path reloads.
+#[test]
+fn off_page_branches_and_remotes_are_excluded_on_full_and_window_unchanged_responses() {
+    crate::engine::ref_cache::eager(|| {
+        let repo = window_repo(200);
+        let root = repo.path().to_string_lossy().into_owned();
+        crate::test_support::git_in(repo.path(), &["branch", "off-local", "win~150"]);
+        crate::test_support::git_in(
+            repo.path(),
+            &["update-ref", "refs/remotes/origin/off-remote", "win~150"],
+        );
+        crate::test_support::git_in(
+            repo.path(),
+            &["update-ref", "refs/remotes/origin/on-remote", "win~10"],
+        );
+
+        let full = page(&root, 50, None).expect("full load");
+        assert!(!full.unchanged && !full.window_unchanged);
+        assert!(full.refs.iter().any(|r| r.name == "win"));
+        assert!(full.refs.iter().any(|r| r.name == "origin/on-remote"));
+        assert!(
+            !full.refs.iter().any(|r| r.name == "off-local"),
+            "off-page local branch leaked into full payload"
+        );
+        assert!(
+            !full.refs.iter().any(|r| r.name == "origin/off-remote"),
+            "off-page remote branch leaked into full payload"
+        );
+
+        let token = full.graph_token.expect("settled token");
+        // Move an on-page tag to trigger the `window_unchanged` fast path.
+        crate::test_support::git_in(repo.path(), &["tag", "v1", "win~5"]);
+        let fast = page(&root, 50, Some(&token)).expect("window_unchanged reload");
+        assert!(fast.window_unchanged && !fast.unchanged && fast.rows.is_empty());
+        assert!(fast.refs.iter().any(|r| r.name == "v1"));
+        assert!(fast.refs.iter().any(|r| r.name == "origin/on-remote"));
+        assert!(
+            !fast.refs.iter().any(|r| r.name == "off-local"),
+            "off-page local branch leaked into window_unchanged payload"
+        );
+        assert!(
+            !fast.refs.iter().any(|r| r.name == "origin/off-remote"),
+            "off-page remote branch leaked into window_unchanged payload"
+        );
     });
 }
 

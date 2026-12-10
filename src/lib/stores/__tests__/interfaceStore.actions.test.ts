@@ -117,4 +117,12 @@ describe("appearance and graph preferences", () => {
     interfaceStore.setTerminalScreenReader(true);
     expect(get(interfaceStore)).toMatchObject({ graphRefScope: "all", terminalScreenReader: true });
   });
+
+  it("persists and trims defaultCloneDir and clears it with empty input", () => {
+    expect(get(interfaceStore).defaultCloneDir).toBe("");
+    interfaceStore.setDefaultCloneDir("  /Users/dev/projects  ");
+    expect(get(interfaceStore).defaultCloneDir).toBe("/Users/dev/projects");
+    interfaceStore.setDefaultCloneDir("   ");
+    expect(get(interfaceStore).defaultCloneDir).toBe("");
+  });
 });

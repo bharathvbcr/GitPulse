@@ -12,11 +12,21 @@
         ]
       },
       {
-        "matcher": "^Bash$",
+        "matcher": "^(Bash|WebFetch|WebSearch|mcp__.*)$",
         "hooks": [
           {
             "type": "command",
             "command": "waylode-hook command-gate",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "^.*$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "waylode-hook spend-gate",
             "timeout": 10
           }
         ]

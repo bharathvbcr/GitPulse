@@ -40,44 +40,53 @@ export function githubContextDegraded(payload: unknown): boolean {
   return false;
 }
 
+function cacheKey(repoPath: string, remoteName?: string | null): string {
+  const remote = remoteName?.trim();
+  return remote ? `${repoPath}\0${remote}` : repoPath;
+}
+
 export function sharedGitHubContext<T>(
   repoPath: string,
   read: () => Promise<T>,
-  options: { force?: boolean; now?: () => number } = {},
+  options: { force?: boolean; remoteName?: string | null; now?: () => number } = {},
 ): Promise<T> {
   const now = options.now ?? Date.now;
-  const held = entries.get(repoPath);
+  const key = cacheKey(repoPath, options.remoteName);
+  const held = entries.get(key);
   if (held && !options.force && (held.keptAt === null || now() - held.keptAt < GITHUB_CONTEXT_FRESH_MS)) {
     return held.promise as Promise<T>;
   }
   const entry: Entry = { keptAt: null, promise: Promise.resolve() };
   entry.promise = read().then(
     (payload) => {
-      if (entries.get(repoPath) === entry) {
-        if (githubContextDegraded(payload)) entries.delete(repoPath);
+      if (entries.get(key) === entry) {
+        if (githubContextDegraded(payload)) entries.delete(key);
         else entry.keptAt = now();
       }
       return payload;
     },
     (error: unknown) => {
-      if (entries.get(repoPath) === entry) entries.delete(repoPath);
+      if (entries.get(key) === entry) entries.delete(key);
       throw error;
     },
   );
-  entries.set(repoPath, entry);
+  entries.set(key, entry);
   return entry.promise as Promise<T>;
 }
 
-/** Forget one repository's answer (across all remotes), or all of them. */
-export function invalidateGitHubContext(repoPath?: string): void {
+/** Forget one repository's answer (optionally scoped to one remote), or all of them. */
+export function invalidateGitHubContext(repoPath?: string, remoteName?: string | null): void {
   if (repoPath === undefined) {
     entries.clear();
     return;
   }
-  entries.delete(repoPath);
-  const prefix = `${repoPath}::`;
-  for (const key of entries.keys()) {
-    if (key.startsWith(prefix)) entries.delete(key);
+  if (remoteName !== undefined) {
+    entries.delete(cacheKey(repoPath, remoteName));
+    return;
+  }
+  const prefix = `${repoPath}\0`;
+  for (const key of [...entries.keys()]) {
+    if (key === repoPath || key.startsWith(prefix)) entries.delete(key);
   }
 }
 
@@ -97,17 +106,16 @@ export function invalidateOnReturn(target: Pick<EventTarget, "addEventListener" 
 
 if (typeof window !== "undefined") invalidateOnReturn(window);
 
-/** The unified remote context for a repository, through the shared read. Read-only. */
+/** The unified remote context for a repository (optionally pinned to a remote), through the shared read. Read-only. */
 export function readRemoteContext<T>(
   repoPath: string,
   options: { force?: boolean; remoteName?: string | null } = {},
 ): Promise<T> {
   const remote = options.remoteName?.trim() || null;
-  const cacheKey = remote ? `${repoPath}::${remote}` : repoPath;
   return sharedGitHubContext(
-    cacheKey,
+    repoPath,
     () => invoke<T>("cmd_remote_context", remote ? { repoPath, remoteName: remote } : { repoPath }),
-    options,
+    { ...options, remoteName: remote },
   );
 }
 

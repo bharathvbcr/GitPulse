@@ -15,6 +15,7 @@ function makeResult(overrides: Partial<TerminalRunResult> = {}): TerminalRunResu
     gated: false,
     policy: null,
     timed_out: false,
+    cancelled: false,
     exit_code: 0,
     stdout_tail: "",
     stderr_tail: "",

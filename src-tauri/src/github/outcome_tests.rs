@@ -343,6 +343,7 @@ fn went_red_reports_only_failures_and_nothing_for_an_unchecked_report() {
         available: checked,
         checked,
         cli_present: true,
+        host: "github.com".into(),
         owner: "acme".into(),
         repo: "went-red-fixture".into(),
         runs,
@@ -378,6 +379,7 @@ fn repo_report(repo: &str, runs: Vec<WorkflowRunInfo>) -> GitHubRunsReport {
         available: true,
         checked: true,
         cli_present: true,
+        host: "github.com".into(),
         owner: "acme".into(),
         repo: repo.into(),
         runs,
@@ -396,11 +398,11 @@ fn repo_report(repo: &str, runs: Vec<WorkflowRunInfo>) -> GitHubRunsReport {
 #[test]
 fn a_red_finish_the_watcher_saw_first_is_still_the_panels_news_exactly_once() {
     let t0 = Instant::now();
-    let key = "acme/panel-after-watcher";
+    let key = repository_key_parts("github.com", "acme", "panel-after-watcher");
     assert!(went_red(&repo_report("panel-after-watcher", vec![moving(1)]), t0).is_empty());
     with_observer(|observer| {
-        observer.observe(key, &[moving(1)], false, later(t0, 1));
-        observer.observe(key, &[ended(1, "failure")], false, later(t0, 2));
+        observer.observe(&key, &[moving(1)], false, later(t0, 1));
+        observer.observe(&key, &[ended(1, "failure")], false, later(t0, 2));
     });
     let red = went_red(
         &repo_report("panel-after-watcher", vec![ended(1, "failure")]),
@@ -684,4 +686,49 @@ fn a_stale_first_look_of_the_panel_is_a_baseline_and_announces_nothing() {
     observer.observe("acme/app", &[ended(1, "failure")], false, later(t0, 5));
     let first = observer.panel_look("acme/app", &[ended(1, "failure")], false, later(t0, 2));
     assert!(first.is_empty(), "{:?}", ids(&first));
+}
+
+#[test]
+fn identical_owner_and_repo_across_forge_hosts_maintain_independent_baselines() {
+    assert_eq!(
+        repository_key("GitHub.com", "acme/app"),
+        "github.com/acme/app"
+    );
+    assert_eq!(
+        repository_key("gitlab.com", "acme/app"),
+        "gitlab.com/acme/app"
+    );
+    assert_eq!(
+        repository_key_parts("gitlab.acme.org", "platform/core", "service"),
+        "gitlab.acme.org/platform/core/service"
+    );
+    assert_eq!(
+        repository_key_parts("", "acme", "app"),
+        "github.com/acme/app"
+    );
+
+    let mut observer = Observer::default();
+    let t0 = Instant::now();
+    let gh_key = repository_key("github.com", "acme/app");
+    let gl_key = repository_key("gitlab.com", "acme/app");
+    let bb_key = repository_key("bitbucket.org", "acme/app");
+
+    // GitHub sees run 1 moving; GitLab first sees run 1 already failed (history).
+    observer.observe(&gh_key, &[moving(1)], false, t0);
+    observer.observe(&gl_key, &[ended(1, "failure")], false, later(t0, 1));
+    assert!(
+        observer.take_pending(10).is_empty(),
+        "GitLab's first observation must not collide with GitHub's baseline"
+    );
+
+    // Bitbucket sees run 1 moving, then passing; GitHub's run 1 fails.
+    observer.observe(&bb_key, &[moving(1)], false, later(t0, 2));
+    observer.observe(&bb_key, &[ended(1, "success")], false, later(t0, 3));
+    observer.observe(&gh_key, &[ended(1, "failure")], false, later(t0, 4));
+    let finished = observer.take_pending(10);
+    assert_eq!(finished.len(), 2);
+    assert_eq!(finished[0].repository, bb_key);
+    assert_eq!(finished[0].run.outcome, RunOutcome::Passed);
+    assert_eq!(finished[1].repository, gh_key);
+    assert_eq!(finished[1].run.outcome, RunOutcome::Failed);
 }

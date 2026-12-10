@@ -1227,7 +1227,14 @@ pub(crate) fn spawn_acp_driver(
                 let _ = msg_tx.send(super::session::Msg::Exit((err.to_string(), false)));
                 return;
             }
-            let sess = match client.new_session(cwd.clone(), Vec::new()).await {
+            // Imported MCP servers are local stdio commands from this machine's
+            // tools.json; a remote (SSH) agent would try to spawn them on the
+            // remote host, so only a local session receives them.
+            let mcp_servers = match transport {
+                AcpTransport::Local => crate::tool_config::imported_acp_mcp_servers(),
+                AcpTransport::Ssh { .. } => Vec::new(),
+            };
+            let sess = match client.new_session(cwd.clone(), mcp_servers).await {
                 Ok(s) => s,
                 Err(err) => {
                     let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));

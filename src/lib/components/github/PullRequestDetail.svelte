@@ -239,7 +239,7 @@
     activeAction = "worktree";
     actionError = null;
     try {
-      const result = await openPullRequestWorktree(repoPath, number);
+      const result = await openPullRequestWorktree(repoPath, number, remoteName);
       (onWorktreeOpened ?? onChanged)(withVerdict(describePrWorktree(result.output), result.policy));
     } catch (error) {
       actionError = describeFailureText({ verb: "open", object: `#${number} in a worktree` }, error);

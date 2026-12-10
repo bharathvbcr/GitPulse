@@ -467,9 +467,33 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 586 recounted after the b2l1 side lane: #1028's cmd_runner_check_target
     // and #1092's read-only cmd_mavi_history (both recorded on that lane), plus
     // cmd_mavi_revert_hunk and #1138's cmd_replace_content (no bump recorded).
+    // b2l2 side lane count bumps, recorded on that lane against 565:
+    // 568 with #1161's competitor worktree hook importer and inline editor
+    // commands: cmd_detect_competitor_hooks, cmd_import_competitor_hooks, and
+    // cmd_save_worktree_hooks.
+    // 570 with #1197's desktop wayloded supervisor commands (cmd_wayloded_supervise,
+    // cmd_wayloded_status).
+    // 571 with #1216's cmd_manvi_cancel_action (OS-level cancellation for Manvi actions).
+    // 572 with #1154's cmd_github_list_repos (GitHub repository picker in the clone modal).
+    // 600 recounted with the scanner after merging the b2l2 side lane on top of
+    // 586: that lane adds 14 net new commands (596 on the lane against 582),
+    // including the 7 recorded above and #1196's MCP registry / workspace
+    // import commands, which recorded no bump.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(586);
+    expect(found.size).toBe(600);
+    expect(found.has("cmd_manvi_cancel_action")).toBe(true);
+    expect(found.has("cmd_github_list_repos")).toBe(true);
+    for (const waylodedCmd of ["cmd_wayloded_supervise", "cmd_wayloded_status"]) {
+      expect(found.has(waylodedCmd)).toBe(true);
+    }
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
+    for (const hookCmd of [
+      "cmd_detect_competitor_hooks",
+      "cmd_import_competitor_hooks",
+      "cmd_save_worktree_hooks",
+    ]) {
+      expect(found.has(hookCmd)).toBe(true);
+    }
     expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
     for (const editCmd of [
       "cmd_browser_apply_edit_batch",

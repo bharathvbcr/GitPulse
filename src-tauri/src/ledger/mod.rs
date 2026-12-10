@@ -1445,6 +1445,12 @@ fn announce(repo_path: &str, cursor: i64) {
 #[cfg(not(feature = "gui"))]
 fn announce(_repo_path: &str, _cursor: i64) {}
 
+/// Announces that an external writer (such as `wayloded`) appended rows to
+/// `repo_path`'s ledger so the open desktop journal refreshes via `syncLedger`.
+pub(crate) fn notify_external_append(repo_path: &str, cursor: i64) {
+    announce(repo_path, cursor);
+}
+
 /// One segment of an event action name: lowercase ASCII letters and digits,
 /// every other character folded to `_`.
 ///
@@ -1711,7 +1717,7 @@ fn dropped_registry() -> &'static DroppedRegistry {
     DROPPED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn record_dropped_append(repo_path: &str) {
+pub(crate) fn record_dropped_append(repo_path: &str) {
     let mut dropped = dropped_registry()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

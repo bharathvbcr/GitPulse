@@ -414,7 +414,7 @@ pub(crate) fn remote_file_diff_with_control_plane(
     }
     if let Some(client) = control_plane.client_supporting(host, "mavi.file_diff") {
         if let Ok(result) = client.mavi_file_diff(dir, path) {
-            let patch = dc_redact::redact_secrets(&result.patch);
+            let patch = redact_remote_diff(result.patch.as_bytes());
             return Ok((patch, result.truncated));
         }
     }
@@ -427,8 +427,15 @@ pub(crate) fn remote_file_diff_with_control_plane(
     if !ok && bytes.is_empty() {
         return Err("Couldn't read that file's diff from the host.".into());
     }
-    let patch = dc_redact::redact_secrets(&String::from_utf8_lossy(&bytes));
+    let patch = redact_remote_diff(&bytes);
     Ok((patch, truncated))
+}
+
+/// Redacts a diff read from an SSH host through [`crate::ledger::redact::text`]
+/// rather than `dc_redact` alone, so a multiline PEM private key block in the
+/// patch is removed whole instead of leaving its body lines behind.
+pub(crate) fn redact_remote_diff(bytes: &[u8]) -> String {
+    crate::ledger::redact::text(&String::from_utf8_lossy(bytes))
 }
 
 /// What [`remote_fingerprint`]'s script printed, as its answer: paths

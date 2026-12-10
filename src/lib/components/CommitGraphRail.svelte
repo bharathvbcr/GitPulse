@@ -16,11 +16,12 @@
   import DiffHistoryGraph from "./DiffHistoryGraph.svelte";
   import { createCommitHover } from "../diff/commitHover";
   import type { CommitBody, CommitNote } from "../diff/compareTypes";
-  import { buildCloseTargets, buildRefsByCommit, countCommitsByAuthor } from "../graph/graphDecorations";
+  import { buildCloseTargets, countCommitsByAuthor } from "../graph/graphDecorations";
   import { invoke } from "../ipc/invoke";
   import { freshnessStore } from "../provenance/store";
   import { filterStore } from "../stores/filterStore";
   import { graphStore } from "../stores/graphStore";
+  import { refsByCommitStore } from "../stores/graphRefsStore";
   import { nextLoadLimit } from "../stores/graphLimits";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { formatError } from "../ui/formatError";
@@ -53,17 +54,16 @@
   } = $props();
 
   // Nothing here costs IPC: the graph store already holds every row it drew.
-  // Field stores keep rows and refsByCommit isolated from unrelated store publishes.
+  // Field stores keep rows (and the shared refsByCommitStore) isolated from
+  // unrelated store publishes.
   const graphRowsStore = graphStore.rows;
-  const graphRefsStore = graphStore.refs;
-  const repoTagsStore = repoStore.tags;
   const rows = $derived($graphRowsStore);
   const loading = $derived($graphStore.isLoading);
   const error = $derived($graphStore.error);
   const hasActiveFilter = $derived(
     $filterStore.searchQuery.trim() !== "" || Boolean($filterStore.selectedBranch),
   );
-  const refsByCommit = $derived(buildRefsByCommit($graphRefsStore, $repoTagsStore));
+  const refsByCommit = $derived($refsByCommitStore);
   const closeTargets = $derived(buildCloseTargets(rows));
   const authorCounts = $derived(countCommitsByAuthor(rows));
   const hasMore = $derived($graphStore.hasMore && nextLoadLimit($graphStore.maxCommits) !== null);

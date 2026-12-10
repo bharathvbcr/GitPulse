@@ -5,8 +5,18 @@
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { guardedDismiss } from "./modalGuard";
   import { repoStore } from "../stores/repoStore";
+  import { interfaceStore } from "../stores/interfaceStore";
+  import type { GitHubRepoItem, GitHubRepoListReport } from "../github/types";
   import { reportPanelError } from "../diagnostics/report";
-  import { Download, FolderOpen, Check } from "@lucide/svelte";
+  import {
+    Download,
+    FolderOpen,
+    Check,
+    Search,
+    Lock,
+    Globe,
+    RefreshCw,
+  } from "@lucide/svelte";
 
   let {
     isOpen = false,
@@ -16,8 +26,10 @@
     onClose?: () => void;
   } = $props();
 
+  let sourceMode = $state<"url" | "github">("url");
   let url = $state("");
   let targetDir = $state("");
+  let saveAsDefault = $state(false);
   let isCloning = $state(false);
   let isStopping = $state(false);
   let activeProgressId = $state<string | null>(null);
@@ -29,6 +41,14 @@
   let recurseSubmodules = $state(false);
   let progress = $state<{ phase: string; percent: number | null } | null>(null);
 
+  let ghLoading = $state(false);
+  let ghLoaded = $state(false);
+  let ghReport = $state<GitHubRepoListReport | null>(null);
+  let ghFilter = $state("");
+  let selectedRepo = $state<string | null>(null);
+  let ghRequestSeq = 0;
+  let wasOpen = false;
+
   const MAX_CLONE_DEPTH = 1_000_000;
   /** Empty is a full clone; anything else must be a whole number in range. */
   let depth = $derived.by((): number | null | "invalid" => {
@@ -38,10 +58,68 @@
     return Number.isInteger(value) && value >= 1 && value <= MAX_CLONE_DEPTH ? value : "invalid";
   });
 
+  let filteredRepos = $derived.by((): GitHubRepoItem[] => {
+    const repos = ghReport?.repos ?? [];
+    const query = ghFilter.trim().toLowerCase();
+    if (!query) return repos;
+    return repos.filter(
+      (repo) =>
+        repo.name_with_owner.toLowerCase().includes(query) ||
+        repo.description.toLowerCase().includes(query),
+    );
+  });
+
   interface CloneProgressEvent {
     id: string;
     phase: string;
     percent: number | null;
+  }
+
+  $effect(() => {
+    if (isOpen && !wasOpen) {
+      targetDir = $interfaceStore.defaultCloneDir;
+      saveAsDefault = false;
+      errorMsg = null;
+      statusMsg = null;
+      ghRequestSeq += 1;
+      ghLoading = false;
+      ghLoaded = false;
+      ghReport = null;
+      ghFilter = "";
+      selectedRepo = null;
+    }
+    wasOpen = isOpen;
+  });
+
+  $effect(() => {
+    if (isOpen && sourceMode === "github" && !ghLoaded && !ghLoading) {
+      void loadGitHubRepos();
+    }
+  });
+
+  async function loadGitHubRepos() {
+    const seq = ++ghRequestSeq;
+    ghLoading = true;
+    ghLoaded = true;
+    try {
+      const report = await invoke<GitHubRepoListReport>("cmd_github_list_repos");
+      if (seq === ghRequestSeq) ghReport = report;
+    } catch (err) {
+      if (seq === ghRequestSeq) {
+        ghReport = {
+          cli_present: true,
+          repos: [],
+          error: reportPanelError("clone", err),
+        };
+      }
+    } finally {
+      if (seq === ghRequestSeq) ghLoading = false;
+    }
+  }
+
+  function selectGitHubRepo(repo: GitHubRepoItem) {
+    selectedRepo = repo.name_with_owner;
+    url = repo.url || repo.ssh_url;
   }
 
   async function pickTargetDir() {
@@ -74,9 +152,10 @@
       unlisten = null;
     }
     try {
+      const destination = targetDir.trim();
       const clonedPath = await invoke<string>("cmd_clone_repo", {
         url: url.trim(),
-        targetDir: targetDir.trim(),
+        targetDir: destination,
         options: {
           branch: branch.trim() || null,
           depth,
@@ -84,6 +163,9 @@
         },
         progressId,
       });
+      if (saveAsDefault && destination) {
+        interfaceStore.setDefaultCloneDir(destination);
+      }
       await repoStore.openRepo(clonedPath);
       onClose?.();
     } catch (err: unknown) {
@@ -139,30 +221,172 @@
     {/if}
 
     <fieldset disabled={isCloning} class="space-y-3 border-0 p-0 m-0 min-w-0">
-      <div>
-        <label for="clone-url" class="block text-textMuted text-meta mb-1.5">Repository URL</label>
-        <input
-          id="clone-url"
-          type="text"
-          bind:value={url}
-          placeholder="https://github.com/owner/name.git or git@github.com:…"
-          class="gp-field w-full font-mono"
-        />
+      <div
+        role="group"
+        aria-label="Repository source"
+        class="grid grid-cols-2 gap-1 p-1 rounded-xl bg-surfaceHover/60 border border-border/35"
+      >
+        <button
+          type="button"
+          disabled={isCloning}
+          aria-pressed={sourceMode === "url"}
+          onclick={() => (sourceMode = "url")}
+          class="px-3 py-1.5 rounded-lg text-xs font-medium transition-colors {sourceMode === 'url'
+            ? 'bg-surface text-textPrimary shadow-xs'
+            : 'text-textMuted hover:text-textPrimary'}"
+        >
+          URL
+        </button>
+        <button
+          type="button"
+          disabled={isCloning}
+          aria-pressed={sourceMode === "github"}
+          onclick={() => (sourceMode = "github")}
+          class="px-3 py-1.5 rounded-lg text-xs font-medium transition-colors {sourceMode === 'github'
+            ? 'bg-surface text-textPrimary shadow-xs'
+            : 'text-textMuted hover:text-textPrimary'}"
+        >
+          GitHub
+        </button>
       </div>
 
+      {#if sourceMode === "url"}
+        <div>
+          <label for="clone-url" class="block text-textMuted text-meta mb-1.5">Repository URL</label>
+          <input
+            id="clone-url"
+            type="text"
+            bind:value={url}
+            disabled={isCloning}
+            placeholder="https://github.com/owner/name.git or git@github.com:…"
+            class="gp-field w-full font-mono"
+          />
+        </div>
+      {:else}
+        <div class="space-y-2">
+          <div class="flex items-center gap-2">
+            <div class="relative flex-1 min-w-0">
+              <Search size={13} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
+              <input
+                id="clone-gh-filter"
+                type="text"
+                aria-label="Filter GitHub repositories"
+                bind:value={ghFilter}
+                disabled={isCloning || ghLoading}
+                placeholder="Filter by name or description…"
+                class="gp-field w-full pl-8!"
+              />
+            </div>
+            <button
+              type="button"
+              onclick={() => void loadGitHubRepos()}
+              disabled={isCloning || ghLoading}
+              title="Refresh GitHub repositories"
+              class="gp-btn px-2.5! shrink-0"
+            >
+              <RefreshCw size={13} class={ghLoading ? "animate-spin" : ""} />
+            </button>
+          </div>
+
+          {#if ghLoading}
+            <div class="p-3 rounded-xl border border-border/35 bg-surfaceHover/30 text-textMuted text-meta">
+              Loading GitHub repositories…
+            </div>
+          {:else if ghReport && !ghReport.cli_present}
+            <div class="p-3 rounded-xl border border-border/65 bg-surfaceHover/30 space-y-1 text-meta">
+              <p class="font-medium text-textPrimary">GitHub CLI not found</p>
+              <p class="text-textMuted">
+                Install <span class="font-mono">gh</span> and run <span class="font-mono">gh auth login</span> to browse repositories here, or switch to the URL tab to clone directly.
+              </p>
+            </div>
+          {:else if ghReport?.error}
+            <div class="p-3 rounded-xl border border-warn/35 bg-warn/10 space-y-1 text-meta">
+              <p class="font-medium text-textPrimary">Couldn't load GitHub repositories</p>
+              <p class="text-textMuted break-words">{ghReport.error}</p>
+              <p class="text-textMuted">
+                Run <span class="font-mono">gh auth login</span> if you are not signed in, or switch to the URL tab.
+              </p>
+            </div>
+          {:else if (ghReport?.repos.length ?? 0) === 0}
+            <div class="p-3 rounded-xl border border-border/35 bg-surfaceHover/30 text-textMuted text-meta">
+              No GitHub repositories found for this account.
+            </div>
+          {:else if filteredRepos.length === 0}
+            <div class="p-3 rounded-xl border border-border/35 bg-surfaceHover/30 text-textMuted text-meta">
+              No matching repositories.
+            </div>
+          {:else}
+            <div
+              role="listbox"
+              aria-label="GitHub repositories"
+              class="max-h-48 overflow-y-auto rounded-xl border border-border/65 p-1 flex flex-col gap-0.5 bg-surface/60"
+            >
+              {#each filteredRepos as repo (repo.name_with_owner)}
+                {@const isSelected = selectedRepo === repo.name_with_owner && url === (repo.url || repo.ssh_url)}
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  disabled={isCloning}
+                  onclick={() => selectGitHubRepo(repo)}
+                  class="w-full text-left px-2.5 py-2 rounded-lg flex flex-col gap-0.5 transition-colors {isSelected
+                    ? 'bg-accent/15 text-textPrimary'
+                    : 'hover:bg-surfaceHover/60 text-textPrimary'}"
+                >
+                  <div class="flex items-center justify-between gap-2 min-w-0">
+                    <span class="font-mono text-xs font-medium truncate">{repo.name_with_owner}</span>
+                    <span class="inline-flex items-center gap-1 text-micro text-textMuted shrink-0">
+                      {#if repo.is_private}
+                        <Lock size={11} />
+                        <span>Private</span>
+                      {:else}
+                        <Globe size={11} />
+                        <span>Public</span>
+                      {/if}
+                    </span>
+                  </div>
+                  {#if repo.description}
+                    <p class="text-micro text-textMuted truncate">{repo.description}</p>
+                  {/if}
+                </button>
+              {/each}
+            </div>
+          {/if}
+
+          {#if selectedRepo && url}
+            <p class="text-micro text-textMuted font-mono truncate" title={url}>
+              Selected: {url}
+            </p>
+          {/if}
+        </div>
+      {/if}
+
       <div>
-        <label for="clone-dest" class="block text-textMuted text-meta mb-1.5">Destination directory</label>
+        <div class="flex items-center justify-between gap-2 mb-1.5">
+          <label for="clone-dest" class="block text-textMuted text-meta">Destination directory</label>
+          <label class="inline-flex items-center gap-1.5 text-meta text-textMuted cursor-pointer">
+            <Checkbox
+              ariaLabel="Save as default"
+              checked={saveAsDefault}
+              disabled={isCloning}
+              onchange={(next) => (saveAsDefault = next)}
+            />
+            <span>Save as default</span>
+          </label>
+        </div>
         <div class="flex items-center gap-2">
           <input
             id="clone-dest"
             type="text"
             bind:value={targetDir}
+            disabled={isCloning}
             placeholder="/path/to/folder"
             class="gp-field flex-1 min-w-0 font-mono"
           />
           <button
             type="button"
             onclick={pickTargetDir}
+            disabled={isCloning}
             title="Choose directory"
             class="gp-btn px-2.5! shrink-0"
           >

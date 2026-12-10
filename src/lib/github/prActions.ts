@@ -66,12 +66,14 @@ function withVerdict(message: string, policy: PolicyVerdict | null | undefined):
 export async function openPullRequestWorktree(
   repoPath: string,
   number: number,
+  remoteName?: string | null,
 ): Promise<Guarded<PrWorktreeOpened>> {
   const result = await invoke<Guarded<PrWorktreeOpened>>("cmd_github_open_pr_worktree", {
     repoPath,
     number,
     cowCaches: true,
     runHooks: false,
+    ...(remoteName ? { remoteName } : {}),
   });
   harnessStore.recordVerdict(result.policy, repoPath);
   return result;

@@ -607,6 +607,12 @@ pub struct LaunchOptions<'a> {
     /// when the launch is to carry it (see [`claude_hook`]). Supported for
     /// Claude Code (`--settings`) and Codex (`-c`).
     pub hook: Option<&'a Path>,
+    /// When true (from a verified enterprise posture floor), fail closed if
+    /// caller `--settings` cannot be merged and pass `--strict` to `waylode-hook`.
+    pub strict_hooks: bool,
+    /// Additional tool name regex patterns from an enterprise posture floor to
+    /// intercept in `PreToolUse`.
+    pub gated_tool_patterns: &'a [String],
 }
 
 /// Every flag an agent launch adds for the user's settings rather than for
@@ -636,7 +642,11 @@ pub(crate) fn launch_flags(
     }
     match (options.hook, provider) {
         (Some(binary), "claude") => {
-            let hooks = claude_hook::settings_hooks(binary)?;
+            let hooks = claude_hook::settings_hooks_with_policy(
+                binary,
+                options.strict_hooks,
+                options.gated_tool_patterns,
+            )?;
             merge_claude_settings(&mut flags, vec![("hooks", hooks)])?;
         }
         (Some(binary), "codex") => {
@@ -655,7 +665,9 @@ fn caller_settings_at(args: &[String]) -> Option<usize> {
         .iter()
         .position(|arg| arg == "--")
         .unwrap_or(args.len());
-    args[..end].iter().position(|arg| arg == "--settings")
+    args[..end]
+        .iter()
+        .position(|arg| arg == "--settings" || arg.starts_with("--settings="))
 }
 
 /// Inserts `(key, value)` into an existing `--settings` JSON flag inside `args`,
@@ -698,14 +710,39 @@ fn merge_settings_value_into_args(
                     .to_owned(),
             );
         };
-        let mut obj = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
-            .map_err(|_| {
-                "cannot apply Contained Claude Code sandbox: caller --settings must be a JSON object rather than a file path or invalid JSON"
-                    .to_owned()
+        if let Ok(mut obj) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
+        {
+            obj.insert(key.to_owned(), value);
+            args[at + 1] = serde_json::Value::Object(obj).to_string();
+            return Ok(());
+        }
+        if is_waylode_merged_settings_file(raw) {
+            let content = std::fs::read_to_string(Path::new(raw)).map_err(|e| {
+                format!(
+                    "cannot apply Contained Claude Code sandbox: failed to read merged --settings file '{raw}': {e}"
+                )
             })?;
-        obj.insert(key.to_owned(), value);
-        args[at + 1] = serde_json::Value::Object(obj).to_string();
-        return Ok(());
+            let mut obj =
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&content)
+                    .map_err(|e| {
+                        format!(
+                            "cannot apply Contained Claude Code sandbox: merged --settings file '{raw}' is not a JSON object: {e}"
+                        )
+                    })?;
+            obj.insert(key.to_owned(), value);
+            std::fs::write(Path::new(raw), serde_json::Value::Object(obj).to_string()).map_err(
+                |e| {
+                    format!(
+                        "cannot apply Contained Claude Code sandbox: failed to update merged --settings file '{raw}': {e}"
+                    )
+                },
+            )?;
+            return Ok(());
+        }
+        return Err(
+            "cannot apply Contained Claude Code sandbox: caller --settings must be a JSON object rather than a file path or invalid JSON"
+                .to_owned(),
+        );
     }
 
     let mut obj = serde_json::Map::new();
@@ -770,11 +807,56 @@ pub(crate) fn build_container_spawn_spec(
         provider: norm_provider,
         egress_proxy_addr: None,
         degraded_reason: None,
+        reject_degraded_isolation: false,
     }
+}
+
+/// Validates a resolved [`crate::isolation::policy::IsolationSpawnSpec`] against
+/// an enterprise floor's `reject_degraded_isolation` setting before process launch.
+fn reject_if_degraded_isolation(
+    spec: &crate::isolation::policy::IsolationSpawnSpec,
+    requested_egress: crate::isolation::policy::EgressMode,
+    provider: Option<&str>,
+) -> Result<(), String> {
+    use crate::isolation::policy::{EgressMode, SandboxOwner};
+
+    // macOS Seatbelt starts its egress proxy during spawn when `starts_egress_proxy()`
+    // is true, so `egress_proxy_addr` is intentionally `None` until spawn binds the port.
+    let seatbelt_will_start_proxy =
+        spec.owner == SandboxOwner::WaylodeSeatbelt && spec.starts_egress_proxy();
+
+    let (degraded_reason, downgraded_allowlist) = if seatbelt_will_start_proxy {
+        (spec.degraded_reason.clone(), false)
+    } else {
+        let effective = spec.effective();
+        let downgraded = requested_egress == EgressMode::Allowlist
+            && effective.egress_mode != EgressMode::Allowlist;
+        (effective.degraded_reason, downgraded)
+    };
+
+    let reason = degraded_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
+
+    if reason.is_some() || downgraded_allowlist {
+        let lane = provider.unwrap_or("shell");
+        let detail = reason.unwrap_or(
+            "EgressMode::Allowlist downgraded to EgressMode::Open because direct connections are not blocked",
+        );
+        return Err(format!(
+            "refusing launch of '{lane}': enterprise policy requires reject_degraded_isolation \
+             but effective isolation is degraded ({detail}). Use a supported posture/provider \
+             such as 'claude' under Contained posture, macOS Seatbelt with egress proxy, or \
+             EgressMode::DenyAll."
+        ));
+    }
+    Ok(())
 }
 
 /// Applies Waylode's configured isolation posture (`Native` / `Contained` / `Container`)
 /// onto already-built launcher arguments without double-sandboxing providers.
+#[cfg(test)]
 pub(crate) fn apply_isolation_posture(
     provider: Option<&str>,
     permission_mode: Option<&str>,
@@ -788,21 +870,61 @@ pub(crate) fn apply_isolation_posture(
     ),
     String,
 > {
+    apply_isolation_posture_with_floor(provider, permission_mode, repo_root, policy, None, args)
+}
+
+/// [`apply_isolation_posture`] with optional enterprise floor enforcement
+/// (`reject_degraded_isolation`).
+pub(crate) fn apply_isolation_posture_with_floor(
+    provider: Option<&str>,
+    permission_mode: Option<&str>,
+    repo_root: &Path,
+    policy: &crate::isolation::policy::IsolationPolicy,
+    floor: Option<&crate::isolation::policy::EnterprisePostureFloor>,
+    args: Option<Vec<String>>,
+) -> Result<
+    (
+        Option<Vec<String>>,
+        Option<crate::isolation::policy::IsolationSpawnSpec>,
+    ),
+    String,
+> {
     use crate::isolation::policy::IsolationPosture;
     use crate::isolation::provider_sandbox::{
         detect_git_common_dir_best_effort, reject_bypass_args, resolve_contained_strategy,
     };
 
+    let reject_degraded = floor.is_some_and(|f| f.reject_degraded_isolation);
+
     match policy.posture {
-        IsolationPosture::Native => Ok((args, None)),
+        // Native posture enforces neither an egress cap nor deny-read paths, so
+        // a floor that mandates either and rejects degraded isolation cannot be
+        // honoured by a Native launch.
+        IsolationPosture::Native => {
+            if reject_degraded
+                && floor.is_some_and(|f| {
+                    !f.allowed_domains_cap.is_empty() || !f.mandatory_deny_read.is_empty()
+                })
+            {
+                return Err(
+                    "refusing Native launch: enterprise policy requires reject_degraded_isolation \
+                     and mandates allowed_domains_cap or mandatory_deny_read, which Native posture \
+                     cannot enforce"
+                        .to_owned(),
+                );
+            }
+            Ok((args, None))
+        }
         IsolationPosture::Container => {
             if let Some(ref raw_args) = args {
                 reject_bypass_args(raw_args)?;
             }
-            Ok((
-                args,
-                Some(build_container_spawn_spec(provider, repo_root, policy)),
-            ))
+            let mut spec = build_container_spawn_spec(provider, repo_root, policy);
+            spec.reject_degraded_isolation = reject_degraded;
+            if reject_degraded {
+                reject_if_degraded_isolation(&spec, policy.egress.mode, provider)?;
+            }
+            Ok((args, Some(spec)))
         }
         IsolationPosture::Contained => {
             if let Some(ref raw_args) = args {
@@ -810,7 +932,7 @@ pub(crate) fn apply_isolation_posture(
             }
             let git_common_dir = detect_git_common_dir_best_effort(repo_root);
             let home_dir = home_dir_best_effort();
-            let strategy = resolve_contained_strategy(
+            let mut strategy = resolve_contained_strategy(
                 provider,
                 permission_mode,
                 repo_root,
@@ -818,6 +940,10 @@ pub(crate) fn apply_isolation_posture(
                 policy,
                 home_dir.as_deref(),
             )?;
+            strategy.spawn_spec.reject_degraded_isolation = reject_degraded;
+            if reject_degraded {
+                reject_if_degraded_isolation(&strategy.spawn_spec, policy.egress.mode, provider)?;
+            }
 
             let mut updated = args.unwrap_or_default();
             let claude_entries = strategy.claude_settings_entries();
@@ -845,43 +971,181 @@ pub(crate) fn apply_isolation_posture(
     }
 }
 
+static MERGED_SETTINGS_FILES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+> = std::sync::OnceLock::new();
+
+/// The merged `--settings` files this process wrote. Only these may later be
+/// rewritten in place by [`merge_settings_value_into_args`], so a file an
+/// attacker pre-created in the shared temp directory under the same name
+/// pattern is never treated as Waylode's own.
+fn merged_settings_registry(
+) -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
+    MERGED_SETTINGS_FILES.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Whether `raw` names a merged settings file this process wrote with
+/// [`write_merged_settings_temp_file`] and that is still a regular file (not a
+/// symlink swapped in since).
+fn is_waylode_merged_settings_file(raw: &str) -> bool {
+    let path = Path::new(raw);
+    let registered = merged_settings_registry()
+        .lock()
+        .is_ok_and(|set| set.contains(path));
+    registered && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn write_merged_settings_temp_file(
+    merged: &serde_json::Value,
+) -> Result<std::path::PathBuf, String> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SETTINGS_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SETTINGS_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "waylode-merged-settings-{}-{nanos}-{seq}.json",
+        std::process::id()
+    ));
+    let body = serde_json::to_string_pretty(merged)
+        .map_err(|e| format!("failed to serialize merged --settings JSON: {e}"))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&path)
+        .map_err(|e| format!("failed to create merged settings temp file: {e}"))?;
+    if let Err(e) = file.write_all(body.as_bytes()).and_then(|()| file.flush()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("failed to write merged settings temp file: {e}"));
+    }
+    if let Ok(mut set) = merged_settings_registry().lock() {
+        set.insert(path.clone());
+    }
+    Ok(path)
+}
+
+fn merge_settings_maps(
+    ours: serde_json::Map<String, serde_json::Value>,
+    mut theirs: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    for (key, value) in ours {
+        if key == "hooks" {
+            let merged = claude_hook::merge_hooks(theirs.get("hooks"), value);
+            theirs.insert(key, merged);
+        } else {
+            theirs.entry(key).or_insert(value);
+        }
+    }
+    serde_json::Value::Object(theirs)
+}
+
 /// Folds the launch's `--settings` object into one the caller already passed.
 ///
 /// `--settings` takes one value, so two occurrences would drop the first —
 /// the notification channel and the command gate along with it. The caller's
-/// keys win; their hooks stay and ours are added after them. A caller value
-/// that is a file path cannot be merged into, so the caller's is kept as it
-/// is and the launch's own settings are dropped, which is logged.
-fn fold_caller_settings(flags: Vec<String>, args: &mut [String], at: usize) -> Vec<String> {
+/// keys win; their hooks stay and ours are added after them. When the caller
+/// passes a readable JSON settings file path, its contents are read and merged
+/// with Waylode's injected hooks into a `0600` temporary settings file. If the
+/// file cannot be read or parsed, `strict_hooks = true` fails closed, while
+/// non-strict local launches keep the caller's flag unchanged and log a warning.
+fn fold_caller_settings(
+    flags: Vec<String>,
+    args: &mut [String],
+    at: usize,
+    strict_hooks: bool,
+) -> Result<Vec<String>, String> {
     let Some(ours_at) = flags.iter().position(|flag| flag == "--settings") else {
-        return flags;
+        return Ok(flags);
     };
     let ours: Option<serde_json::Map<String, serde_json::Value>> = flags
         .get(ours_at + 1)
         .and_then(|raw| serde_json::from_str(raw).ok());
-    let theirs: Option<serde_json::Map<String, serde_json::Value>> = args
-        .get(at + 1)
-        .and_then(|raw| serde_json::from_str(raw).ok());
-    match (ours, theirs) {
-        (Some(ours), Some(mut theirs)) => {
-            for (key, value) in ours {
-                if key == "hooks" {
-                    let merged = claude_hook::merge_hooks(theirs.get("hooks"), value);
-                    theirs.insert(key, merged);
-                } else {
-                    theirs.entry(key).or_insert(value);
-                }
-            }
-            args[at + 1] = serde_json::Value::Object(theirs).to_string();
+    let Some(ours) = ours else {
+        let mut rest = flags;
+        rest.drain(ours_at..(ours_at + 2).min(rest.len()));
+        return Ok(rest);
+    };
+
+    let is_equals_form = args
+        .get(at)
+        .is_some_and(|arg| arg.starts_with("--settings="));
+    let raw_theirs = if is_equals_form {
+        args.get(at)
+            .and_then(|arg| arg.strip_prefix("--settings="))
+            .map(str::to_owned)
+    } else {
+        args.get(at + 1).cloned()
+    };
+
+    let Some(raw_theirs) = raw_theirs.filter(|v| !v.is_empty()) else {
+        if strict_hooks {
+            return Err(
+                "refusing launch: enterprise policy requires strict hooks (require_strict_hooks=true) \
+                 but caller --settings is missing a value"
+                    .to_owned(),
+            );
         }
-        _ => log::warn!(
+        log::warn!(
             target: "workbench",
-            "a launch's own --settings was dropped: the caller passed a --settings that is not a JSON object"
-        ),
+            "a launch's own --settings was dropped: the caller passed --settings without a value"
+        );
+        let mut rest = flags;
+        rest.drain(ours_at..(ours_at + 2).min(rest.len()));
+        return Ok(rest);
+    };
+
+    let write_back = |args: &mut [String], value: String| {
+        if is_equals_form {
+            args[at] = format!("--settings={value}");
+        } else {
+            args[at + 1] = value;
+        }
+    };
+
+    if let Ok(theirs) =
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw_theirs)
+    {
+        write_back(args, merge_settings_maps(ours, theirs).to_string());
+    } else {
+        // Treat non-inline value as a caller settings file path.
+        let file_result = std::fs::read_to_string(&raw_theirs)
+            .map_err(|e| format!("could not read '{raw_theirs}': {e}"))
+            .and_then(|contents| {
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&contents)
+                    .map_err(|e| format!("'{raw_theirs}' is not a valid JSON object: {e}"))
+            });
+        match file_result {
+            Ok(theirs) => {
+                let merged = merge_settings_maps(ours, theirs);
+                let temp_path = write_merged_settings_temp_file(&merged)?;
+                write_back(args, temp_path.to_string_lossy().into_owned());
+            }
+            Err(reason) => {
+                if strict_hooks {
+                    return Err(format!(
+                        "refusing launch: enterprise policy requires strict hooks \
+                         (require_strict_hooks=true) but caller --settings cannot be merged: {reason}"
+                    ));
+                }
+                log::warn!(
+                    target: "workbench",
+                    "a launch's own --settings was dropped: caller --settings could not be read as a JSON object ({reason})"
+                );
+            }
+        }
     }
     let mut rest = flags;
     rest.drain(ours_at..(ours_at + 2).min(rest.len()));
-    rest
+    Ok(rest)
 }
 
 /// A plain agent tab's arguments with the [`launch_flags`] in front.
@@ -901,7 +1165,7 @@ pub(crate) fn with_launch_flags(
     };
     let mut caller = args.clone().unwrap_or_default();
     let flags = match caller_settings_at(&caller) {
-        Some(at) => fold_caller_settings(flags, &mut caller, at),
+        Some(at) => fold_caller_settings(flags, &mut caller, at, options.strict_hooks)?,
         None => flags,
     };
     if flags.is_empty() {
@@ -2191,6 +2455,7 @@ mod tests {
             setting_sources,
             model: None,
             hook: None,
+            ..LaunchOptions::default()
         }
     }
 
@@ -3499,6 +3764,7 @@ mod model_tests {
                     setting_sources: Some("user"),
                     model: Some(&choice),
                     hook: None,
+                    ..LaunchOptions::default()
                 },
                 Some(vec!["--".into(), "Fix the failing test".into()]),
             )
@@ -3541,6 +3807,7 @@ mod model_tests {
                     setting_sources: None,
                     model: Some(&choice),
                     hook: None,
+                    ..LaunchOptions::default()
                 },
             },
         )
@@ -3808,6 +4075,7 @@ mod model_tests {
                     setting_sources: None,
                     model: Some(&choice),
                     hook: None,
+                    ..LaunchOptions::default()
                 },
             )
             .unwrap_or_else(|error| panic!("{launcher}: {}", error.message));
@@ -4513,6 +4781,94 @@ mod hook_launch_tests {
     }
 
     #[test]
+    fn native_launch_is_refused_when_floor_rejects_degraded_and_mandates_caps() {
+        use crate::isolation::policy::{EnterprisePostureFloor, IsolationPolicy, IsolationPosture};
+
+        let dir = tempfile::tempdir().unwrap();
+        let native = IsolationPolicy {
+            posture: IsolationPosture::Native,
+            ..Default::default()
+        };
+        let strict_floor = EnterprisePostureFloor {
+            min_posture: IsolationPosture::Native,
+            mandatory_deny_read: vec!["~/.ssh".into()],
+            reject_degraded_isolation: true,
+            ..Default::default()
+        };
+        let err = super::apply_isolation_posture_with_floor(
+            Some("claude"),
+            Some("edit"),
+            dir.path(),
+            &native,
+            Some(&strict_floor),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("reject_degraded_isolation"), "{err}");
+
+        // Without reject_degraded_isolation, or with no caps to enforce, Native
+        // launches proceed as before.
+        let advisory_floor = EnterprisePostureFloor {
+            reject_degraded_isolation: false,
+            ..strict_floor.clone()
+        };
+        let no_caps_floor = EnterprisePostureFloor {
+            mandatory_deny_read: Vec::new(),
+            ..strict_floor
+        };
+        for floor in [None, Some(&advisory_floor), Some(&no_caps_floor)] {
+            let (args, spec) = super::apply_isolation_posture_with_floor(
+                Some("claude"),
+                Some("edit"),
+                dir.path(),
+                &native,
+                floor,
+                None,
+            )
+            .unwrap();
+            assert!(args.is_none() && spec.is_none());
+        }
+    }
+
+    #[test]
+    fn only_merged_settings_files_this_process_wrote_are_rewritten_in_place() {
+        let merged = serde_json::json!({ "model": "opus" });
+        let ours = super::write_merged_settings_temp_file(&merged).unwrap();
+        let ours_str = ours.to_string_lossy().into_owned();
+        let mut args = vec!["--settings".to_owned(), ours_str.clone()];
+        super::merge_settings_value_into_args(&mut args, "sandbox", serde_json::json!({"x": 1}))
+            .unwrap();
+        assert_eq!(
+            args[1], ours_str,
+            "the argument still names the merged file"
+        );
+        let rewritten: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ours).unwrap()).unwrap();
+        assert_eq!(rewritten["model"], "opus");
+        assert_eq!(rewritten["sandbox"]["x"], 1);
+        let _ = std::fs::remove_file(&ours);
+
+        // A look-alike file this process did not write is never rewritten.
+        let dir = tempfile::tempdir().unwrap();
+        let foreign = dir.path().join("waylode-merged-settings-1-2-3.json");
+        std::fs::write(&foreign, r#"{"model":"opus"}"#).unwrap();
+        let mut args = vec![
+            "--settings".to_owned(),
+            foreign.to_string_lossy().into_owned(),
+        ];
+        assert!(super::merge_settings_value_into_args(
+            &mut args,
+            "sandbox",
+            serde_json::json!({"x": 1})
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read_to_string(&foreign).unwrap(),
+            r#"{"model":"opus"}"#
+        );
+    }
+
+    #[test]
     fn build_container_spawn_spec_forwards_sanitized_policy_limits() {
         let dir = tempfile::tempdir().unwrap();
         let policy = crate::isolation::policy::IsolationPolicy {
@@ -4528,5 +4884,197 @@ mod hook_launch_tests {
         // Must forward sanitized policy limits verbatim so the terminal engine performs
         // committed-pool admission budgeting once at launch time.
         assert_eq!(spec.limits, policy.limits.sanitized());
+    }
+
+    #[test]
+    fn reject_degraded_isolation_blocks_degraded_providers_and_allowlist_downgrades() {
+        use crate::isolation::policy::{
+            EgressMode, EgressPolicy, EnterprisePostureFloor, IsolationPolicy, IsolationPosture,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let allowlist_contained = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            egress: EgressPolicy {
+                mode: EgressMode::Allowlist,
+                allowed_domains: vec!["api.anthropic.com".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let strict_floor = EnterprisePostureFloor {
+            reject_degraded_isolation: true,
+            ..Default::default()
+        };
+
+        // Codex and Antigravity downgrade Allowlist -> Open and must be rejected.
+        for provider in ["codex", "agy"] {
+            let err = super::apply_isolation_posture_with_floor(
+                Some(provider),
+                Some("edit"),
+                dir.path(),
+                &allowlist_contained,
+                Some(&strict_floor),
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("reject_degraded_isolation"),
+                "{provider}: expected reject_degraded_isolation error, got: {err}"
+            );
+        }
+
+        // On Linux, WaylodeBwrap cannot enforce Allowlist and must be rejected.
+        #[cfg(target_os = "linux")]
+        {
+            let err = super::apply_isolation_posture_with_floor(
+                Some("grok"),
+                Some("edit"),
+                dir.path(),
+                &allowlist_contained,
+                Some(&strict_floor),
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("reject_degraded_isolation"),
+                "grok/bwrap: expected reject_degraded_isolation error, got: {err}"
+            );
+        }
+
+        // Container posture under Allowlist degrades egress and must be rejected.
+        let allowlist_container = IsolationPolicy {
+            posture: IsolationPosture::Container,
+            egress: EgressPolicy {
+                mode: EgressMode::Allowlist,
+                allowed_domains: vec!["api.anthropic.com".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = super::apply_isolation_posture_with_floor(
+            Some("claude"),
+            Some("edit"),
+            dir.path(),
+            &allowlist_container,
+            Some(&strict_floor),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("reject_degraded_isolation"),
+            "container allowlist: expected reject_degraded_isolation error, got: {err}"
+        );
+
+        // Container posture under DenyAll is NOT degraded and succeeds with flag propagated.
+        let deny_all_container = IsolationPolicy {
+            posture: IsolationPosture::Container,
+            egress: EgressPolicy {
+                mode: EgressMode::DenyAll,
+                allowed_domains: vec![],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (_args, spec) = super::apply_isolation_posture_with_floor(
+            Some("claude"),
+            Some("edit"),
+            dir.path(),
+            &deny_all_container,
+            Some(&strict_floor),
+            None,
+        )
+        .unwrap();
+        assert!(spec.unwrap().reject_degraded_isolation);
+
+        // Local workspace without reject_degraded_isolation keeps existing non-blocking behavior.
+        let local_floor = EnterprisePostureFloor::default();
+        assert!(super::apply_isolation_posture_with_floor(
+            Some("codex"),
+            Some("edit"),
+            dir.path(),
+            &allowlist_contained,
+            Some(&local_floor),
+            None,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn fold_caller_settings_merges_file_and_fails_closed_under_strict_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let caller_file = dir.path().join("caller-settings.json");
+        std::fs::write(
+            &caller_file,
+            r#"{"theme":"dark","hooks":{"PreToolUse":[{"matcher":"Custom","hooks":[]}]}}"#,
+        )
+        .unwrap();
+
+        let our_settings = serde_json::json!({
+            "hooks": {
+                "PreToolUse": [{"matcher": "^Bash$", "hooks": [{"type": "command", "command": "waylode-hook command-gate --strict"}]}]
+            }
+        })
+        .to_string();
+
+        // 1. Valid file path (`--settings <path>`) merges caller settings + Waylode hooks into a 0600 temp file.
+        let flags = vec!["--settings".to_owned(), our_settings.clone()];
+        let mut caller_args = vec![
+            "--settings".to_owned(),
+            caller_file.to_string_lossy().into_owned(),
+        ];
+        let rest = super::fold_caller_settings(flags, &mut caller_args, 0, true).unwrap();
+        assert!(rest.is_empty());
+        let merged_path = std::path::PathBuf::from(&caller_args[1]);
+        assert_ne!(merged_path, caller_file);
+        let merged_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&merged_path).unwrap()).unwrap();
+        assert_eq!(merged_json["theme"], "dark");
+        let pre = merged_json["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&merged_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_file(&merged_path);
+
+        // 2. `--settings=<path>` form also merges cleanly.
+        let flags = vec!["--settings".to_owned(), our_settings.clone()];
+        let mut eq_args = vec![format!("--settings={}", caller_file.display())];
+        let rest = super::fold_caller_settings(flags, &mut eq_args, 0, true).unwrap();
+        assert!(rest.is_empty());
+        let eq_merged_path =
+            std::path::PathBuf::from(eq_args[0].strip_prefix("--settings=").unwrap());
+        assert!(eq_merged_path.exists());
+        let _ = std::fs::remove_file(&eq_merged_path);
+
+        // 3. Unreadable file fails closed when strict_hooks is true, and falls back when false.
+        let missing = dir.path().join("does-not-exist.json");
+        let flags = vec!["--settings".to_owned(), our_settings.clone()];
+        let mut missing_args = vec![
+            "--settings".to_owned(),
+            missing.to_string_lossy().into_owned(),
+        ];
+        let err = super::fold_caller_settings(flags, &mut missing_args, 0, true).unwrap_err();
+        assert!(err.contains("require_strict_hooks"), "{err}");
+
+        let flags = vec!["--settings".to_owned(), our_settings.clone()];
+        assert!(super::fold_caller_settings(flags, &mut missing_args, 0, false).is_ok());
+
+        // 4. Malformed JSON file fails closed when strict_hooks is true.
+        let bad_file = dir.path().join("bad.json");
+        std::fs::write(&bad_file, "not valid json").unwrap();
+        let flags = vec!["--settings".to_owned(), our_settings];
+        let mut bad_args = vec![
+            "--settings".to_owned(),
+            bad_file.to_string_lossy().into_owned(),
+        ];
+        assert!(super::fold_caller_settings(flags, &mut bad_args, 0, true).is_err());
     }
 }

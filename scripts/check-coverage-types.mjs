@@ -244,7 +244,7 @@ export const CONTRACTS = Object.freeze([
   { label: "repository trust", rustPath: rust("repository_trust.rs"), tsPath: ts("repos", "repositoryTrust.ts"), structs: ["TrustPreview"] },
   { label: "ci-local", rustPath: rust("ci_local.rs"), tsPath: ts("github", "types.ts"), structs: ["CiLocalReport"] },
   { label: "workflows", rustPath: rust("github", "actions.rs"), tsPath: ts("github", "types.ts"), structs: ["WorkflowsReport", "WorkflowsPage"] },
-  { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestDetail", "PullRequestDiff", "PullRequestReviewComment", "PullRequestReviewThread", "PullRequestReviewThreads", "PrReviewInlineComment", "PullRequestFileEntry", "PullRequestFilesPage", "PullRequestFilePatch", "PullRequestsPage", "IssuesPage", "ReleasesPage", "WorkflowRunsPage"] },
+  { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestDetail", "PullRequestDiff", "PullRequestReviewComment", "PullRequestReviewThread", "PullRequestReviewThreads", "PrReviewInlineComment", "PullRequestFileEntry", "PullRequestFilesPage", "PullRequestFilePatch", "PullRequestsPage", "IssuesPage", "ReleasesPage", "WorkflowRunsPage", "GitHubRepoItem", "GitHubRepoListReport"] },
   { label: "remote-context", rustPath: rust("github", "forge", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["RemoteContext"] },
   { label: "forge-core", rustPath: rust("github", "forge", "mod.rs"), tsPath: ts("forge", "client.ts"), structs: ["ForgeCapabilities", "ForgeRepoRef", "NamedForgeRemote", "ForgePipelineRun", "ForgeNoteReceipt"] },
   { label: "forge-accounts", rustPath: rust("github", "forge", "accounts.rs"), tsPath: ts("forge", "client.ts"), structs: ["ForgeAccountView", "ForgeAuthTestResult"] },
@@ -393,6 +393,7 @@ export const CONTRACTS = Object.freeze([
   // dropped field would silently stop saying so.
   { label: "degraded-subsystems", rustPath: rust("supervisor.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["Degraded"] },
   { label: "daemon-status", rustPath: rust("daemon_lock.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["DaemonStatus"] },
+  { label: "wayloded-status", rustPath: rust("desktop", "wayloded.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["WaylodedStatus"] },
   // Agent Inbox & Coordination Bus IPC contracts.
   { label: "agent-bus", rustPath: rust("engine", "agent_bus.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["AgentLaneClaim", "AgentBusMessage", "AgentInboxThread", "PeerCapabilities", "ReconciledPeer", "AgentWorkHandoff", "ClaimTransferResult"] },
   { label: "agent-inbox-ipc", rustPath: rust("commands", "worktrees.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["InboxSnapshot", "InboxMessageReceipt", "AgentPeersSnapshot", "AgentHandoffReceipt"] },

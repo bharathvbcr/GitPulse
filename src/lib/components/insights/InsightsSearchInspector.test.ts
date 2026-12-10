@@ -25,6 +25,8 @@ describe("InsightsSearchInspector", () => {
     expect(body).toContain('data-testid="fts-filter-transcript"');
     expect(body).toContain('data-testid="fts-filter-ledger"');
     expect(body).toContain('data-testid="fts-filter-turn_checkpoint"');
+    expect(body).toContain('data-testid="fts-refresh-btn"');
+    expect(source).toContain("harnessStore.catchUp(repo, { force: true })");
   });
 
   it("renders MCP Call Inspector controls when opened on mcp tab", () => {
@@ -59,5 +61,13 @@ describe("InsightsSearchInspector", () => {
     expect(source).toContain('data-testid="mcp-inspector-by-tool"');
     expect(source).toContain('data-testid="mcp-inspector-error-detail"');
     expect(source).toContain("{entry.error}");
+  });
+
+  it("renders a manual Refresh button on the FTS5 tab that runs forced catch-up", () => {
+    const { body } = render(InsightsSearchInspector, { props: { initialTab: "fts" } });
+    expect(body).toContain('data-testid="fts-refresh-btn"');
+    expect(body).toContain("Refresh");
+    expect(source).toContain("harnessStore.catchUp(repo, { force: true })");
+    expect(source).toContain('ftsRefreshing ? "Refreshing…" : "Refresh"');
   });
 });

@@ -19,7 +19,7 @@ pub mod agent_worktree;
 pub(crate) mod agy_plugin;
 #[doc(hidden)]
 pub(crate) mod ci_watch;
-pub(crate) mod claude_hook;
+pub mod claude_hook;
 pub mod conversation;
 #[doc(hidden)]
 #[cfg(feature = "gui")]

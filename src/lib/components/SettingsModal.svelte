@@ -36,7 +36,9 @@
     Cpu,
     Zap,
     Smartphone,
+    FolderOpen,
   } from "@lucide/svelte";
+  import { invoke } from "../ipc/invoke";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
   const loadTerminalSection = () => import("./settings/TerminalSettingsSection.svelte");
@@ -158,6 +160,7 @@
   import CustomLaunchersEditor from "./settings/CustomLaunchersEditor.svelte";
   import AuditExportCard from "./settings/AuditExportCard.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
+  import ImportedMcpServersCard from "./settings/ImportedMcpServersCard.svelte";
 
   const loadWorkspaceImporter = () => import("./settings/WorkspaceImportModal.svelte");
   let workspaceImporterOpen = $state(false);
@@ -225,6 +228,23 @@
         if (!target.hasAttribute("tabindex")) target.tabIndex = -1;
         revealCard(target);
       }
+    }
+  }
+
+  let defaultCloneDirDraft = $state($interfaceStore.defaultCloneDir);
+  let defaultCloneDirError = $state<string | null>(null);
+
+  $effect(() => {
+    defaultCloneDirDraft = $interfaceStore.defaultCloneDir;
+  });
+
+  async function pickDefaultCloneDir() {
+    defaultCloneDirError = null;
+    try {
+      const folder = await invoke<string | null>("cmd_pick_folder");
+      if (folder) interfaceStore.setDefaultCloneDir(folder);
+    } catch (err) {
+      defaultCloneDirError = formatError(err);
     }
   }
 
@@ -1797,6 +1817,49 @@
                       </div>
                     </div>
                   </section>
+                  <div class="gp-card p-4" data-setting="default-clone-dir" hidden={!shown("default-clone-dir")}>
+                    <div class="flex flex-col gap-2">
+                      <div>
+                        <h3 class="gp-label">Default clone directory</h3>
+                        <p class="text-meta text-textMuted mt-0.5">
+                          Prefills the destination folder when cloning a repository. Cloned repositories are placed inside this folder.
+                        </p>
+                      </div>
+                      <div class="flex items-center gap-2">
+                        <input
+                          type="text"
+                          aria-label="Default clone directory"
+                          bind:value={defaultCloneDirDraft}
+                          onchange={() => interfaceStore.setDefaultCloneDir(defaultCloneDirDraft)}
+                          onblur={() => interfaceStore.setDefaultCloneDir(defaultCloneDirDraft)}
+                          placeholder="/path/to/repositories"
+                          class="gp-field flex-1 min-w-0 font-mono"
+                        />
+                        <button
+                          type="button"
+                          onclick={pickDefaultCloneDir}
+                          title="Choose default clone directory"
+                          class="gp-btn px-2.5! shrink-0"
+                        >
+                          <FolderOpen size={14} />
+                          <span>Choose…</span>
+                        </button>
+                        {#if $interfaceStore.defaultCloneDir}
+                          <button
+                            type="button"
+                            onclick={() => interfaceStore.setDefaultCloneDir("")}
+                            title="Clear default clone directory"
+                            class="gp-btn shrink-0"
+                          >
+                            Clear
+                          </button>
+                        {/if}
+                      </div>
+                      {#if defaultCloneDirError}
+                        <p class="text-micro text-danger">{defaultCloneDirError}</p>
+                      {/if}
+                    </div>
+                  </div>
                   <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>
                     {#if isOpen && activeSection === "git-code"}<HygieneDefaultsPanel />{/if}
                   </div>
@@ -2344,22 +2407,25 @@
                     filtering={!filter.all}
                   />
                   <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "audit-export", "crash-reports"])}>
-                    <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
-                      <div>
-                        <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
-                        <p class="text-micro text-textMuted">
-                          Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Claude Code, or Codex.
-                        </p>
+                    <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex flex-col gap-3">
+                      <div class="flex items-center justify-between gap-3 flex-wrap">
+                        <div>
+                          <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
+                          <p class="text-micro text-textMuted">
+                            Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Conductor, Claude Code, or Codex.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          onclick={() => (workspaceImporterOpen = true)}
+                          data-testid="open-workspace-importer-btn"
+                        >
+                          Import workspace…
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        class="gp-btn"
-                        data-size="sm"
-                        onclick={() => (workspaceImporterOpen = true)}
-                        data-testid="open-workspace-importer-btn"
-                      >
-                        Import from Cursor / VS Code / GitKraken…
-                      </button>
+                      <ImportedMcpServersCard active={isOpen && activeSection === "system-privacy"} />
                     </div>
                     <div data-setting="diagnostics-bundle" hidden={!shown("diagnostics-bundle")}>
                       <DiagnosticsBundleCard />

@@ -544,6 +544,11 @@ export interface InterfacePrefs extends AppearancePrefs {
    */
   offlineMode: boolean;
   /**
+   * Default parent directory prefilled in the Clone modal. Empty string means
+   * no default is saved and the user picks a folder on each clone.
+   */
+  defaultCloneDir: string;
+  /**
    * Whether a terminal bell or OSC notice counts as an agent waiting on the
    * reader, on the board, the task pane, the Agents view and the menu-bar
    * count. Off by default (opt-in): turning this on counts terminal bells from
@@ -880,6 +885,7 @@ const DEFAULTS: InterfacePrefs = {
   autoScanGithubAlerts: false,
   autoScanGithubAlertsRev: AUTO_SCAN_GITHUB_ALERTS_REV,
   offlineMode: false,
+  defaultCloneDir: "",
   bellAsksForReader: false,
   bellAsksForReaderRev: BELL_ASKS_FOR_READER_REV,
   watchScope: "narrow",
@@ -1258,6 +1264,10 @@ function readPrefs(): InterfacePrefs {
       autoScanGithubAlertsRev: AUTO_SCAN_GITHUB_ALERTS_REV,
       // Fail-closed: only an explicit `true` turns offline mode on from storage.
       offlineMode: parsed.offlineMode === true,
+      defaultCloneDir:
+        typeof parsed.defaultCloneDir === "string"
+          ? parsed.defaultCloneDir.trim()
+          : DEFAULTS.defaultCloneDir,
       bellAsksForReader: migrateBellAsksForReader(
         parsed.bellAsksForReader,
         parsed.bellAsksForReaderRev,
@@ -1521,6 +1531,7 @@ function createInterfaceStore() {
     setAutoScanGithubAlerts: (enabled: boolean) =>
       patch({ autoScanGithubAlerts: enabled }),
     setOfflineMode: (enabled: boolean) => patch({ offlineMode: enabled }),
+    setDefaultCloneDir: (dir: string) => patch({ defaultCloneDir: dir.trim() }),
     setGlobalSurface: (globalSurface: GlobalSurface) => patch({ globalSurface }),
     setFleetOpen: (open: boolean) => patch({ globalSurface: open ? "fleet" : "repository" }),
     toggleFleet: () => patch((prefs) => ({ globalSurface: prefs.globalSurface === "fleet" ? "repository" : "fleet" })),

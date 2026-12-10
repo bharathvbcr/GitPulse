@@ -10,6 +10,8 @@
 //! that for the walk and this listing together, so the graph can never draw a
 //! lane this module has no name for.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 
@@ -53,52 +55,217 @@ pub struct RefDecoration {
     pub remote: Option<String>,
 }
 
-/// Ceiling on decorations for refs outside branches, remotes and tags.
-///
-/// Only [`RefScope::All`] can produce them, and only that scope walks them —
-/// but a CI mirror carries six figures of `refs/pull/*`, and shipping one
-/// decoration each over IPC on every graph load would stall the UI on a
-/// payload nobody can read. Branches and remotes stay uncapped on purpose:
-/// those are a person's own work, and there are never a hundred thousand.
+/// Ceiling on decorations for refs outside branches, remotes and tags per page.
 pub const REFS_OTHER_CAP: usize = 200;
+
+/// Hard memory safety ceiling on raw `for-each-ref` parsing so pathological CI
+/// mirrors with hundreds of thousands of refs cannot exhaust memory before
+/// window scoping runs.
+pub const MAX_PARSED_REFS: usize = 50_000;
+
+/// Per-commit cap for non-HEAD local branches on a single loaded commit row.
+pub const WINDOW_LOCAL_PER_COMMIT_CAP: usize = 16;
+/// Per-commit cap for remote-tracking branches on a single loaded commit row.
+pub const WINDOW_REMOTE_PER_COMMIT_CAP: usize = 16;
+/// Per-commit cap for tags on a single loaded commit row.
+pub const WINDOW_TAG_PER_COMMIT_CAP: usize = 16;
+/// Per-commit cap for `RefKind::Other` refs on a single loaded commit row.
+pub const WINDOW_OTHER_PER_COMMIT_CAP: usize = 16;
+
+/// Per-page cap for non-HEAD local branches across the loaded commit window.
+pub const WINDOW_LOCAL_PAGE_CAP: usize = 200;
+/// Per-page cap for remote-tracking branches across the loaded commit window.
+pub const WINDOW_REMOTE_PAGE_CAP: usize = 200;
+/// Per-page cap for tags across the loaded commit window.
+pub const WINDOW_TAG_PAGE_CAP: usize = REFS_TAG_CAP;
+/// Per-page cap for `RefKind::Other` refs across the loaded commit window.
+pub const WINDOW_OTHER_PAGE_CAP: usize = REFS_OTHER_CAP;
 
 /// A decoration listing, and what it had to leave out.
 ///
-/// The counts exist because the caps are old but the reporting was not: a
-/// repository with 250 tags showed 200 chips and said nothing, which is a
-/// truncated answer wearing a complete answer's clothes. Callers turn a
-/// non-zero count into a payload warning.
+/// Raw listings from [`list_ref_decorations`] retain all parsed refs (up to
+/// [`MAX_PARSED_REFS`]) so mainline resolution and cache keys see the complete
+/// ref set. Window-scoped listings produced by [`RefListing::scope_to_window`]
+/// carry only decorations for the loaded commit page and exact per-kind dropped
+/// counts for visible commits that exceeded per-commit or per-page caps.
 #[derive(Debug, Clone, Default)]
 pub struct RefListing {
     pub decorations: Vec<RefDecoration>,
-    /// Tags beyond [`REFS_TAG_CAP`], dropped oldest-first.
+    /// Local branches dropped by per-commit or per-page window caps, oldest-first.
+    pub local_dropped: usize,
+    /// Remote-tracking branches dropped by per-commit or per-page window caps, oldest-first.
+    pub remote_dropped: usize,
+    /// Tags dropped by per-commit or per-page window caps, oldest-first.
     pub tags_dropped: usize,
-    /// Non-named refs beyond [`REFS_OTHER_CAP`], dropped oldest-first.
+    /// Non-named refs dropped by per-commit or per-page window caps, oldest-first.
     pub other_dropped: usize,
+    /// True when raw `for-each-ref` parsing stopped at [`MAX_PARSED_REFS`].
+    pub parse_capped: bool,
+    /// Parallel `creatordate:unix` timestamps for `decorations`, used by
+    /// [`RefListing::scope_to_window`] to retain the newest refs under each cap.
+    pub(crate) creatordates: Vec<i64>,
+}
+
+fn kind_display_rank(kind: RefKind) -> u8 {
+    match kind {
+        RefKind::Head => 0,
+        RefKind::Local => 1,
+        RefKind::Remote => 2,
+        RefKind::Tag => 3,
+        RefKind::Other => 4,
+    }
+}
+
+fn sort_decorations_with_dates(items: &mut [(RefDecoration, i64)]) {
+    items.sort_by(|(a, _), (b, _)| {
+        (!a.is_head)
+            .cmp(&(!b.is_head))
+            .then_with(|| kind_display_rank(a.kind).cmp(&kind_display_rank(b.kind)))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+fn cap_kind_in_window(
+    items: Vec<(RefDecoration, i64)>,
+    per_commit_cap: usize,
+    page_cap: usize,
+) -> (Vec<(RefDecoration, i64)>, usize) {
+    if items.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let mut by_commit: HashMap<String, Vec<(RefDecoration, i64)>> = HashMap::new();
+    for item in items {
+        by_commit
+            .entry(item.0.commit_id.clone())
+            .or_default()
+            .push(item);
+    }
+    let mut dropped = 0usize;
+    let mut survivors: Vec<(RefDecoration, i64)> = Vec::new();
+    for (_, mut group) in by_commit {
+        if group.len() > per_commit_cap {
+            group.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.name.cmp(&a.0.name)));
+            dropped += group.len() - per_commit_cap;
+            group.truncate(per_commit_cap);
+        }
+        survivors.extend(group);
+    }
+    if survivors.len() > page_cap {
+        survivors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.name.cmp(&a.0.name)));
+        dropped += survivors.len() - page_cap;
+        survivors.truncate(page_cap);
+    }
+    (survivors, dropped)
 }
 
 impl RefListing {
+    /// Wraps an externally constructed decoration list with default recency (`0`).
+    pub fn from_decorations(decorations: Vec<RefDecoration>) -> Self {
+        let len = decorations.len();
+        Self {
+            decorations,
+            local_dropped: 0,
+            remote_dropped: 0,
+            tags_dropped: 0,
+            other_dropped: 0,
+            parse_capped: false,
+            creatordates: vec![0; len],
+        }
+    }
+
+    /// Filters this listing to decorations pointing at `commit_ids`, then
+    /// applies fair recency-ordered per-commit and per-page caps across all
+    /// ref kinds. `RefKind::Head` and the checked-out branch (`is_head`) are
+    /// always kept and never count against caps.
+    pub fn scope_to_window(&self, commit_ids: &HashSet<&str>) -> RefListing {
+        if commit_ids.is_empty() {
+            return RefListing::default();
+        }
+        let mut pinned: Vec<(RefDecoration, i64)> = Vec::new();
+        let mut locals: Vec<(RefDecoration, i64)> = Vec::new();
+        let mut remotes: Vec<(RefDecoration, i64)> = Vec::new();
+        let mut tags: Vec<(RefDecoration, i64)> = Vec::new();
+        let mut others: Vec<(RefDecoration, i64)> = Vec::new();
+
+        for (idx, decoration) in self.decorations.iter().enumerate() {
+            if !commit_ids.contains(decoration.commit_id.as_str()) {
+                continue;
+            }
+            let creatordate = self.creatordates.get(idx).copied().unwrap_or(0);
+            let pair = (decoration.clone(), creatordate);
+            if decoration.kind == RefKind::Head || decoration.is_head {
+                pinned.push(pair);
+            } else {
+                match decoration.kind {
+                    RefKind::Local => locals.push(pair),
+                    RefKind::Remote => remotes.push(pair),
+                    RefKind::Tag => tags.push(pair),
+                    RefKind::Other => others.push(pair),
+                    RefKind::Head => pinned.push(pair),
+                }
+            }
+        }
+
+        let (kept_locals, local_dropped) =
+            cap_kind_in_window(locals, WINDOW_LOCAL_PER_COMMIT_CAP, WINDOW_LOCAL_PAGE_CAP);
+        let (kept_remotes, remote_dropped) = cap_kind_in_window(
+            remotes,
+            WINDOW_REMOTE_PER_COMMIT_CAP,
+            WINDOW_REMOTE_PAGE_CAP,
+        );
+        let (kept_tags, tags_dropped) =
+            cap_kind_in_window(tags, WINDOW_TAG_PER_COMMIT_CAP, WINDOW_TAG_PAGE_CAP);
+        let (kept_others, other_dropped) =
+            cap_kind_in_window(others, WINDOW_OTHER_PER_COMMIT_CAP, WINDOW_OTHER_PAGE_CAP);
+
+        let mut combined = pinned;
+        combined.extend(kept_locals);
+        combined.extend(kept_remotes);
+        combined.extend(kept_tags);
+        combined.extend(kept_others);
+        sort_decorations_with_dates(&mut combined);
+
+        let (decorations, creatordates): (Vec<_>, Vec<_>) = combined.into_iter().unzip();
+        RefListing {
+            decorations,
+            local_dropped,
+            remote_dropped,
+            tags_dropped,
+            other_dropped,
+            parse_capped: self.parse_capped,
+            creatordates,
+        }
+    }
+
     /// One sentence naming what the listing left out, or `None` when it is
     /// complete.
     pub fn truncation_warning(&self) -> Option<String> {
         let mut parts = Vec::new();
+        if self.local_dropped > 0 {
+            parts.push(format!("{} older local branch(es)", self.local_dropped));
+        }
+        if self.remote_dropped > 0 {
+            parts.push(format!("{} older remote branch(es)", self.remote_dropped));
+        }
         if self.tags_dropped > 0 {
-            parts.push(format!(
-                "{} older tag(s) beyond the newest {REFS_TAG_CAP}",
-                self.tags_dropped
-            ));
+            parts.push(format!("{} older tag(s)", self.tags_dropped));
         }
         if self.other_dropped > 0 {
             parts.push(format!(
-                "{} ref(s) outside branches, remotes and tags beyond the newest {REFS_OTHER_CAP}",
+                "{} ref(s) outside branches, remotes and tags",
                 self.other_dropped
+            ));
+        }
+        if self.parse_capped {
+            parts.push(format!(
+                "refs beyond the {MAX_PARSED_REFS}-ref scan safety ceiling"
             ));
         }
         if parts.is_empty() {
             return None;
         }
         Some(format!(
-            "Ref labels are capped for this repository: {} are not shown. Rows they point at \
+            "Ref labels are capped for this page: {} are not shown. Rows they point at \
              are still drawn, just unlabelled.",
             parts.join(", and ")
         ))
@@ -114,6 +281,11 @@ pub const HIDDEN_PROBE_CAP: usize = 5_000;
 /// can hold six figures of `refs/pull/*`; naming the namespace does not
 /// require reading every ref in it.
 pub const HIDDEN_REF_SCAN_CAP: usize = 5_000;
+
+fn is_unsupported_exclude_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("unknown option") && lower.contains("exclude")
+}
 
 /// Counts the history a [`RefScope::Named`] walk leaves out, and names the
 /// namespaces holding it.
@@ -139,56 +311,102 @@ pub fn probe_hidden_history(repo_path: &str) -> Result<HiddenHistory, CommandErr
         return Ok(HiddenHistory::default());
     }
 
-    let namespaces = match crate::engine::gix_refs::for_each_ref_names_capped(
-        &repo,
-        "refs/",
-        HIDDEN_REF_SCAN_CAP,
-    )? {
-        crate::engine::gix_refs::GixRead::Ok(names) => {
-            ref_scope::hidden_ref_namespaces(names.iter().map(String::as_str))
-        }
-        crate::engine::gix_refs::GixRead::Fallback(_) => {
-            let count_arg = format!("--count={}", HIDDEN_REF_SCAN_CAP);
-            let listed = crate::engine::ref_cache::git_text(
-                &repo,
-                all_refs,
-                &[
-                    "for-each-ref",
-                    "--format=%(refname)",
-                    count_arg.as_str(),
-                    "refs/",
-                ],
-            )?;
-            ref_scope::hidden_ref_namespaces(listed.lines())
-        }
-    };
+    // Request one name past the cap so hitting the scan ceiling is
+    // detectable. Named refs are excluded on both paths so the cap counts
+    // only refs that could actually hide history.
+    let (mut lines, refs_scan_capped): (Vec<String>, bool) =
+        match crate::engine::gix_refs::for_each_ref_names_capped(&repo, "refs/", usize::MAX)? {
+            crate::engine::gix_refs::GixRead::Ok(names) => {
+                let lines: Vec<String> = names
+                    .into_iter()
+                    .filter(|name| !name.trim().is_empty() && !ref_scope::is_named_ref(name))
+                    .take(HIDDEN_REF_SCAN_CAP + 1)
+                    .collect();
+                let capped = lines.len() > HIDDEN_REF_SCAN_CAP;
+                (lines, capped)
+            }
+            crate::engine::gix_refs::GixRead::Fallback(_) => {
+                let count_arg = format!("--count={}", HIDDEN_REF_SCAN_CAP + 1);
+                let exclude_args: Vec<String> = ref_scope::NAMED_REF_PATTERNS
+                    .iter()
+                    .map(|pattern| format!("--exclude={pattern}"))
+                    .collect();
+                let mut scan_args: Vec<&str> =
+                    vec!["for-each-ref", "--format=%(refname)", count_arg.as_str()];
+                for exclude in &exclude_args {
+                    scan_args.push(exclude.as_str());
+                }
+                scan_args.push("refs/");
+
+                let listed = match crate::engine::ref_cache::git_text(&repo, all_refs, &scan_args) {
+                    Ok(out) => out,
+                    Err(err) if is_unsupported_exclude_error(err.message()) => {
+                        crate::engine::ref_cache::git_text(
+                            &repo,
+                            all_refs,
+                            &[
+                                "for-each-ref",
+                                "--format=%(refname)",
+                                count_arg.as_str(),
+                                "refs/",
+                            ],
+                        )?
+                    }
+                    Err(err) => return Err(err),
+                };
+                let lines: Vec<String> = listed
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let capped = lines.len() > HIDDEN_REF_SCAN_CAP;
+                (lines, capped)
+            }
+        };
+    if refs_scan_capped {
+        lines.truncate(HIDDEN_REF_SCAN_CAP);
+    }
     Ok(HiddenHistory {
         commits,
         capped: commits >= HIDDEN_PROBE_CAP,
-        namespaces,
+        refs_scan_capped,
+        namespaces: ref_scope::hidden_ref_namespaces(lines.iter().map(String::as_str)),
     })
 }
 
 /// Reads the refs `scope` covers, and marks the checked-out one.
+///
+/// Retains all parsed refs in memory up to [`MAX_PARSED_REFS`] without
+/// applying per-kind IPC payload caps; callers scope and cap the returned
+/// listing to the loaded commit window via [`RefListing::scope_to_window`].
 pub fn list_ref_decorations(repo_path: &str, scope: RefScope) -> Result<RefListing, CommandError> {
     let repo = validate_repo(repo_path)?;
 
     // A branch name can contain anything but the ASCII control characters and a
     // few specials, so the fields are NUL-separated and the records
-    // \x01-separated rather than parsed out of whitespace. Tags carry their
-    // creatordate so a CI-tagged monorepo with tens of thousands of them can
-    // be capped to the newest REFS_TAG_CAP instead of shipping every chip on
-    // every graph load.
+    // \x01-separated rather than parsed out of whitespace. Sorting by
+    // `-creatordate` with `--count=MAX_PARSED_REFS + 1` keeps memory bounded on
+    // pathological CI mirrors while retaining the newest refs across all
+    // namespaces. The in-process gix read is name-ordered, so its records are
+    // re-sorted newest-first below before the same parse cap applies.
     let patterns = ref_scope::decoration_patterns(scope);
-    let raw = match crate::engine::gix_refs::for_each_ref_decorations(&repo, patterns)? {
-        crate::engine::gix_refs::GixRead::Ok(text) => text,
+    let (raw, needs_recency_sort) = match crate::engine::gix_refs::for_each_ref_decorations(
+        &repo, patterns,
+    )? {
+        crate::engine::gix_refs::GixRead::Ok(text) => (text, true),
         crate::engine::gix_refs::GixRead::Fallback(_) => {
+            let count_arg = format!("--count={}", MAX_PARSED_REFS + 1);
             let mut for_each_ref: Vec<&str> = vec![
-                "for-each-ref",
-                "--format=%(objectname)%00%(refname)%00%(objecttype)%00%(*objectname)%00%(creatordate:unix)%01",
-            ];
+                    "for-each-ref",
+                    "--sort=-creatordate",
+                    count_arg.as_str(),
+                    "--format=%(objectname)%00%(refname)%00%(objecttype)%00%(*objectname)%00%(creatordate:unix)%01",
+                ];
             for_each_ref.extend_from_slice(patterns);
-            crate::engine::ref_cache::git_text(&repo, patterns, &for_each_ref)?
+            (
+                crate::engine::ref_cache::git_text(&repo, patterns, &for_each_ref)?,
+                false,
+            )
         }
     };
     let remote_names = crate::engine::git_reader::configured_remote_names(&repo);
@@ -205,17 +423,33 @@ pub fn list_ref_decorations(repo_path: &str, scope: RefScope) -> Result<RefListi
             .unwrap_or_else(|| "the current-branch lookup produced no answer".into()));
     }
 
-    let mut decorations = Vec::new();
-    // Tags are held aside so the cap can keep the NEWEST ones; branches and
-    // remotes go straight through uncapped.
-    let mut tags: Vec<(RefDecoration, i64)> = Vec::new();
-    // Refs outside branches, remotes and tags carry their own cap: only the
-    // all-refs scope produces them, and only in bulk.
-    let mut others: Vec<(RefDecoration, i64)> = Vec::new();
-    for record in raw.split('\x01') {
-        let record = record.trim_matches(['\n', '\r']);
-        if record.trim().is_empty() {
-            continue;
+    let mut entries: Vec<(RefDecoration, i64)> = Vec::new();
+    let mut raw_records = 0usize;
+    let mut parse_capped = false;
+    let mut records: Vec<&str> = raw
+        .split('\x01')
+        .map(|record| record.trim_matches(['\n', '\r']))
+        .filter(|record| !record.trim().is_empty())
+        .collect();
+    if needs_recency_sort {
+        // Match `--sort=-creatordate`: newest first, refname ascending (the
+        // gix read's order) as the stable tie-break, so the parse cap below
+        // keeps the same refs on either path.
+        records.sort_by_key(|record| {
+            std::cmp::Reverse(
+                record
+                    .split('\x00')
+                    .nth(4)
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .unwrap_or(0),
+            )
+        });
+    }
+    for record in records {
+        raw_records += 1;
+        if raw_records > MAX_PARSED_REFS {
+            parse_capped = true;
+            break;
         }
         let fields: Vec<&str> = record.split('\x00').collect();
         if fields.len() < 3 {
@@ -269,73 +503,59 @@ pub fn list_ref_decorations(repo_path: &str, scope: RefScope) -> Result<RefListi
                 .flatten()
                 .map(|(owner, _)| owner.to_string()),
         };
-        match decoration.kind {
-            RefKind::Tag => tags.push((decoration, creatordate)),
-            RefKind::Other => others.push((decoration, creatordate)),
-            _ => decorations.push(decoration),
-        }
+        entries.push((decoration, creatordate));
     }
-
-    // Newest first (creatordate desc, name desc as a deterministic tie-break),
-    // keep the newest N, and REMEMBER how many were dropped so the caller can
-    // say so. A cap that reports nothing turns a partial label set into an
-    // apparently complete one.
-    fn cap_newest(items: &mut Vec<(RefDecoration, i64)>, cap: usize) -> usize {
-        if items.len() <= cap {
-            return 0;
-        }
-        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.name.cmp(&a.0.name)));
-        let dropped = items.len() - cap;
-        items.truncate(cap);
-        dropped
-    }
-    let tags_dropped = cap_newest(&mut tags, REFS_TAG_CAP);
-    let other_dropped = cap_newest(&mut others, REFS_OTHER_CAP);
-    decorations.extend(tags.into_iter().map(|(d, _)| d));
-    decorations.extend(others.into_iter().map(|(d, _)| d));
 
     // A detached HEAD points at a commit no branch names; without this the
-    // graph shows no "you are here" at all.
-    if current_branch.is_empty() {
-        let detached_head = match crate::engine::gix_refs::rev_parse_head(&repo) {
+    // graph shows no "you are here" at all. Likewise, if a pathological mirror
+    // hit MAX_PARSED_REFS and cut off an older checked-out branch, resolve HEAD
+    // so the current branch is never lost.
+    let need_head_lookup =
+        current_branch.is_empty() || (parse_capped && !entries.iter().any(|(d, _)| d.is_head));
+    if need_head_lookup {
+        let head_lookup = match crate::engine::gix_refs::rev_parse_head(&repo) {
             Ok(crate::engine::gix_refs::GixRead::Ok(head)) => Ok(head),
             _ => with_spawn_source("graph.refs.detached_head", || {
                 git_text(&repo, &["rev-parse", "HEAD"])
             }),
         };
-        if let Ok(head) = detached_head {
+        if let Ok(head) = head_lookup {
             let head = head.trim().to_string();
             if !head.is_empty() {
-                decorations.push(RefDecoration {
-                    name: "HEAD".to_string(),
-                    kind: RefKind::Head,
-                    commit_id: head,
-                    is_head: true,
-                    remote: None,
-                });
+                let decoration = if current_branch.is_empty() {
+                    RefDecoration {
+                        name: "HEAD".to_string(),
+                        kind: RefKind::Head,
+                        commit_id: head,
+                        is_head: true,
+                        remote: None,
+                    }
+                } else {
+                    RefDecoration {
+                        name: current_branch,
+                        kind: RefKind::Local,
+                        commit_id: head,
+                        is_head: true,
+                        remote: None,
+                    }
+                };
+                entries.push((decoration, i64::MAX));
             }
         }
     }
 
     // HEAD first, then local branches, then remotes, then tags: the order the
     // chips are drawn in, decided once here rather than in the renderer.
-    decorations.sort_by_key(|d| {
-        (
-            !d.is_head,
-            match d.kind {
-                RefKind::Head => 0,
-                RefKind::Local => 1,
-                RefKind::Remote => 2,
-                RefKind::Tag => 3,
-                RefKind::Other => 4,
-            },
-            d.name.clone(),
-        )
-    });
+    sort_decorations_with_dates(&mut entries);
+    let (decorations, creatordates): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
     Ok(RefListing {
         decorations,
-        tags_dropped,
-        other_dropped,
+        local_dropped: 0,
+        remote_dropped: 0,
+        tags_dropped: 0,
+        other_dropped: 0,
+        parse_capped,
+        creatordates,
     })
 }
 
@@ -423,12 +643,23 @@ mod tests {
         assert_eq!(names.len(), 5);
     }
 
-    /// A CI-tagged monorepo can carry tens of thousands of tags; shipping
-    /// every chip on every graph load bloats the IPC payload. The decoration
-    /// listing caps tags at REFS_TAG_CAP and keeps the NEWEST ones.
+    /// A single commit with 250 tags retains all 250 in memory, and scoping to
+    /// the page caps that commit fairly at `WINDOW_TAG_PER_COMMIT_CAP` by
+    /// recency while emitting an accurate truncation warning.
     #[test]
-    fn tag_decorations_cap_to_the_newest_two_hundred() {
+    fn tag_decorations_cap_per_commit_on_window_scope_and_keep_newest() {
         let dir = init_repo();
+        let head = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(dir.path())
+                .output_locked()
+                .expect("rev-parse HEAD")
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
         for i in 0..250u32 {
             // Spread dates so recency ordering is unambiguous: v0.0.249 is
             // the newest, v0.0.0 the oldest.
@@ -458,38 +689,206 @@ mod tests {
             );
         }
         let listing = list_ref_decorations(dir.path().to_str().unwrap(), RefScope::Named).unwrap();
+        // Raw listing retains all 250 tags in memory without global 200-tag cutoff.
+        assert_eq!(listing.tags_dropped, 0);
+        assert_eq!(tag_names(&listing.decorations).len(), 250);
+
+        let window: HashSet<&str> = [head.as_str()].into_iter().collect();
+        let scoped = listing.scope_to_window(&window);
+        let expected_dropped = 250 - WINDOW_TAG_PER_COMMIT_CAP;
         assert_eq!(
-            listing.tags_dropped, 50,
-            "the cap dropped 50 tags and must say so — a truncated label set that reports \
-             nothing is indistinguishable from a complete one"
+            scoped.tags_dropped, expected_dropped,
+            "per-commit cap dropped {expected_dropped} tags and must report it"
         );
-        let note = listing
+        let note = scoped
             .truncation_warning()
-            .expect("a truncated listing must produce a warning");
-        assert!(note.contains("50 older tag(s)"), "{note}");
-        let decorations = listing.decorations;
-        let mut names = tag_names(&decorations);
-        assert_eq!(names.len(), REFS_TAG_CAP, "cap must hold");
+            .expect("a truncated window listing must produce a warning");
+        assert!(
+            note.contains(&format!("{expected_dropped} older tag(s)")),
+            "{note}"
+        );
+        let mut names = tag_names(&scoped.decorations);
+        assert_eq!(
+            names.len(),
+            WINDOW_TAG_PER_COMMIT_CAP,
+            "per-commit cap must hold"
+        );
         names.sort();
-        // The 50 oldest tags must be gone; every kept name is in the newest 200.
-        for i in 0..50u32 {
+        let cutoff = 250 - WINDOW_TAG_PER_COMMIT_CAP as u32;
+        for i in 0..cutoff {
             assert!(
                 !names.contains(&format!("v0.0.{i}")),
                 "oldest tag {i} survived"
             );
         }
-        for i in 50..250u32 {
+        for i in cutoff..250u32 {
             assert!(
                 names.contains(&format!("v0.0.{i}")),
                 "newest tag {i} dropped"
             );
         }
-        // Branches are never subject to the cap.
+        // The checked-out branch is always preserved.
         assert!(
-            decorations
+            scoped
+                .decorations
                 .iter()
-                .any(|d| d.kind == RefKind::Local && d.name == "main"),
-            "branch decoration missing"
+                .any(|d| d.kind == RefKind::Local && d.name == "main" && d.is_head),
+            "checked-out branch decoration missing"
+        );
+    }
+
+    /// A repository with 250 tags across separate commits still labels visible
+    /// commits on an older page instead of dropping tags globally at 200.
+    #[test]
+    fn older_page_commits_keep_their_tags_beyond_two_hundred_total_tags() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut stream = String::new();
+        for n in 1..=250usize {
+            let msg = format!("release {n}");
+            let ts = 1_700_000_000 + n * 60;
+            stream.push_str(&format!(
+                "commit refs/heads/main\nmark :{n}\ncommitter T <t@t> {ts} +0000\ndata {}\n{msg}\n",
+                msg.len()
+            ));
+            if n > 1 {
+                stream.push_str(&format!("from :{}\n", n - 1));
+            }
+            stream.push_str("M 100644 inline f.txt\ndata 2\nx\n\n");
+            stream.push_str(&format!("reset refs/tags/v0.0.{n}\nfrom :{n}\n\n"));
+        }
+        let mut child = Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(dir.path())
+            .output_locked()
+            .unwrap();
+        assert!(child.status.success());
+        crate::test_support::trust_repo(dir.path());
+        crate::engine::git_cli::git_with_stdin(
+            dir.path(),
+            &["fast-import", "--quiet"],
+            stream.as_bytes(),
+        )
+        .expect("fast-import");
+        child = Command::new("git")
+            .args(["symbolic-ref", "HEAD", "refs/heads/main"])
+            .current_dir(dir.path())
+            .output_locked()
+            .unwrap();
+        assert!(child.status.success());
+
+        let listing = list_ref_decorations(dir.path().to_str().unwrap(), RefScope::Named).unwrap();
+        assert_eq!(tag_names(&listing.decorations).len(), 250);
+
+        // Pick the 20 oldest commits (v0.0.1 .. v0.0.20) — all would have been
+        // dropped by the old global 200-tag cutoff.
+        let oldest_ids: Vec<String> = (1..=20)
+            .map(|n| {
+                String::from_utf8(
+                    Command::new("git")
+                        .args(["rev-parse", &format!("refs/tags/v0.0.{n}^{{commit}}")])
+                        .current_dir(dir.path())
+                        .output_locked()
+                        .unwrap()
+                        .stdout,
+                )
+                .unwrap()
+                .trim()
+                .to_string()
+            })
+            .collect();
+        let window: HashSet<&str> = oldest_ids.iter().map(String::as_str).collect();
+        let scoped = listing.scope_to_window(&window);
+        assert_eq!(scoped.tags_dropped, 0);
+        assert_eq!(scoped.truncation_warning(), None);
+        let names = tag_names(&scoped.decorations);
+        assert_eq!(names.len(), 20);
+        for n in 1..=20 {
+            assert!(
+                names.contains(&format!("v0.0.{n}")),
+                "older page tag v0.0.{n} was lost"
+            );
+        }
+        // Off-page branch `main` (pointing at commit 250) must be excluded.
+        assert!(
+            !scoped.decorations.iter().any(|d| d.name == "main"),
+            "off-page branch must not appear in window-scoped refs"
+        );
+    }
+
+    #[test]
+    fn scope_to_window_excludes_off_page_branches_and_preserves_head_under_caps() {
+        let mut decorations = Vec::new();
+        let mut creatordates = Vec::new();
+        // Checked-out branch on c1 with the oldest timestamp — must still survive.
+        decorations.push(RefDecoration {
+            name: "main".to_string(),
+            kind: RefKind::Local,
+            commit_id: "c1".to_string(),
+            is_head: true,
+            remote: None,
+        });
+        creatordates.push(1);
+        // 25 other local branches on c1.
+        for i in 0..25 {
+            decorations.push(RefDecoration {
+                name: format!("feat-{i:02}"),
+                kind: RefKind::Local,
+                commit_id: "c1".to_string(),
+                is_head: false,
+                remote: None,
+            });
+            creatordates.push(100 + i as i64);
+        }
+        // Off-page local and remote branches on c_off.
+        decorations.push(RefDecoration {
+            name: "off-local".to_string(),
+            kind: RefKind::Local,
+            commit_id: "c_off".to_string(),
+            is_head: false,
+            remote: None,
+        });
+        creatordates.push(500);
+        decorations.push(RefDecoration {
+            name: "origin/off-remote".to_string(),
+            kind: RefKind::Remote,
+            commit_id: "c_off".to_string(),
+            is_head: false,
+            remote: Some("origin".to_string()),
+        });
+        creatordates.push(500);
+
+        let listing = RefListing {
+            decorations,
+            creatordates,
+            ..RefListing::default()
+        };
+        let window: HashSet<&str> = ["c1"].into_iter().collect();
+        let scoped = listing.scope_to_window(&window);
+
+        assert!(
+            scoped
+                .decorations
+                .iter()
+                .any(|d| d.name == "main" && d.is_head),
+            "checked-out branch must always be kept"
+        );
+        assert!(
+            !scoped
+                .decorations
+                .iter()
+                .any(|d| d.name == "off-local" || d.name == "origin/off-remote"),
+            "off-page branches and remotes must be excluded"
+        );
+        assert_eq!(scoped.local_dropped, 25 - WINDOW_LOCAL_PER_COMMIT_CAP);
+        assert_eq!(scoped.remote_dropped, 0);
+        assert_eq!(scoped.decorations.len(), 1 + WINDOW_LOCAL_PER_COMMIT_CAP);
+        let warning = scoped.truncation_warning().expect("local overflow warning");
+        assert!(
+            warning.contains(&format!(
+                "{} older local branch(es)",
+                25 - WINDOW_LOCAL_PER_COMMIT_CAP
+            )),
+            "{warning}"
         );
     }
 

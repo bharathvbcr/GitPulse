@@ -210,6 +210,7 @@ pub async fn cmd_push(
             &args,
             super::staging::secret_policy(override_approval),
         )?;
+        crate::workbench::ci_watch::notify_push(&repo_path);
         Ok(Guarded { policy, output })
     })
     .await

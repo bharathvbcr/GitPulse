@@ -412,6 +412,8 @@ pub fn persist_remote_context(
         owner: ctx.owner.clone(),
         repo: ctx.repo.clone(),
         html_url: ctx.html_url.clone(),
+        remote_name: ctx.remote_name.clone().unwrap_or_default(),
+        remotes: Vec::new(),
         pull_requests: ctx.pull_requests.clone(),
         prs_truncated: ctx.prs_truncated,
         prs_total_count: ctx.prs_total_count,
@@ -651,6 +653,8 @@ mod tests {
             owner: "acme".to_string(),
             repo: "waylode".to_string(),
             html_url: "https://github.com/acme/waylode".to_string(),
+            remote_name: String::new(),
+            remotes: Vec::new(),
             pull_requests: vec![PullRequestInfo {
                 number: 42,
                 title: "Add local forge snapshot".to_string(),
@@ -796,6 +800,7 @@ mod tests {
             available: true,
             checked: true,
             cli_present: true,
+            host: "github.com".to_string(),
             owner: "acme".to_string(),
             repo: "waylode".to_string(),
             runs: vec![WorkflowRunInfo {

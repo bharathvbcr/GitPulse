@@ -473,6 +473,10 @@ export interface WorktreeRemoval {
   cleanup_error?: string | null;
   /** As on {@link MergeTeardownResult.sweep_problems}. */
   sweep_problems?: string[];
+  /** A `pre_remove` hook failed during a forced removal; the worktree was still removed. */
+  hook_error?: string | null;
+  /** Set when `pre_remove` hooks exist but were not approved, so none ran. */
+  hook_notice?: string | null;
 }
 
 /**
@@ -506,20 +510,53 @@ export type HeldReason = "checkout_dirty" | "checkout_unreadable" | "checkout_lo
 /** `engine::worktree_hooks::WorktreeHooksConfig`. */
 export interface WorktreeHooksConfig {
   post_create: string[];
+  pre_remove: string[];
   pre_merge: string[];
   post_merge: string[];
+  /** Commands for the worktree run action (dev server); launched by `cmd_run_worktree_action`. */
+  run: string[];
+}
+
+/** `engine::cow_clone::worktree_include::WorktreeIncludeFile`. */
+export interface WorktreeIncludeFile {
+  exists: boolean;
+  content: string;
+}
+
+/** `commands::worktrees::WorktreeRunLaunched`. */
+export interface WorktreeRunLaunched {
+  session_id: string;
+  port: number;
+  worktree_path: string;
+  commands: string[];
+  file: string;
 }
 
 /**
- * The repository's `.gitpulse/hooks` file as the approval dialog shows it.
- * Mirrors `engine::worktree_hooks::WorktreeHooksPreview`. `approved` is true
- * only for this exact text; any edit asks again.
+ * The repository's `.waylode/hooks` (or legacy `.gitpulse/hooks`) file as the
+ * approval dialog shows it. Mirrors `engine::worktree_hooks::WorktreeHooksPreview`.
+ * `approved` is true only for this exact text; any edit asks again.
  */
 export interface WorktreeHooksPreview {
   file: string;
   content: string;
   config: WorktreeHooksConfig;
   approved: boolean;
+}
+
+/**
+ * A detected Conductor or Cursor worktree hooks file and its converted
+ * `.waylode/hooks.json` preview. Mirrors
+ * `engine::worktree_hooks_import::CompetitorHooksCandidate`.
+ */
+export interface CompetitorHooksCandidate {
+  source: "conductor" | "cursor" | string;
+  source_file: string;
+  source_content: string;
+  converted_content: string;
+  config: WorktreeHooksConfig;
+  warnings: string[];
+  target_exists: boolean;
 }
 
 /** What seeding a worktree's DevMap store did (mirrors the Rust `DevmapOutcome`). */
@@ -595,9 +632,13 @@ export function worktreeSetupNotices(
   if (done.cache_error) notices.push(`The worktree was created, but its build caches were not copied: ${done.cache_error}`);
   if (when === "create" && done.clone_budget) notices.push(done.clone_budget);
   if (done.hook_error) {
-    notices.push(when === "create"
-      ? `The worktree was created, but its post-create hook did not finish, so it may not be set up: ${done.hook_error}`
-      : `The merge and teardown finished, but the post-merge hook did not: ${done.hook_error}`);
+    notices.push(
+      when === "create"
+        ? `The worktree was created, but its post-create hook did not finish, so it may not be set up: ${done.hook_error}`
+        : when === "remove"
+          ? `The worktree was removed, but its pre-remove hook did not finish: ${done.hook_error}`
+          : `The merge and teardown finished, but the post-merge hook did not: ${done.hook_error}`,
+    );
   }
   if (done.hook_notice) notices.push(done.hook_notice);
   if (when === "merge" && done.checkout_note) notices.push(done.checkout_note);

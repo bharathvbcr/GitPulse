@@ -447,6 +447,10 @@ pub struct CloneOptions {
     /// files stay as pointer files. For a clone whose content is untrusted and
     /// only read, such as a mod.
     pub skip_lfs_smudge: bool,
+    /// Do not materialize symbolic links during checkout (`-c core.symlinks=false`):
+    /// symlink entries are written as plain text files instead. For a clone whose
+    /// content is untrusted, such as a mod.
+    pub disable_symlinks: bool,
 }
 
 /// Deepest history a shallow clone may ask for; deeper is a full clone.
@@ -476,7 +480,11 @@ impl CloneOptions {
 
     /// `clone` and its options, up to and including the `--` before the URL.
     fn argv(&self) -> Vec<String> {
-        let mut argv = vec!["clone".to_string(), "--progress".to_string()];
+        let mut argv = Vec::new();
+        if self.disable_symlinks {
+            argv.extend(["-c".to_string(), "core.symlinks=false".to_string()]);
+        }
+        argv.extend(["clone".to_string(), "--progress".to_string()]);
         if let Some(branch) = &self.branch {
             argv.extend(["--branch".to_string(), branch.clone()]);
         }
@@ -12842,6 +12850,46 @@ mod tests {
         assert_eq!(options.child_env(), vec![("GIT_LFS_SKIP_SMUDGE", "1")]);
         // The option is not part of git's argv: it travels as environment.
         assert_eq!(options.argv(), CloneOptions::default().argv());
+    }
+
+    #[test]
+    fn a_clone_disables_symlinks_only_when_asked() {
+        assert!(!CloneOptions::default()
+            .argv()
+            .iter()
+            .any(|arg| arg == "core.symlinks=false"));
+        let options = CloneOptions {
+            disable_symlinks: true,
+            ..CloneOptions::default()
+        };
+        assert_eq!(
+            options.argv(),
+            ["-c", "core.symlinks=false", "clone", "--progress", "--"]
+        );
+
+        #[cfg(unix)]
+        {
+            let src = init_repo_with_commit();
+            std::os::unix::fs::symlink("/etc/hosts", src.path().join("link.txt")).unwrap();
+            git_in(src.path(), &["add", "link.txt"]);
+            git_in(src.path(), &["commit", "-m", "add symlink"]);
+
+            let parent = tempfile::TempDir::new().unwrap();
+            let url = format!("file://{}", src.path().display());
+            let cloned = GitWriter::clone_repo_with(
+                &url,
+                parent.path().join("no-symlinks").to_str().unwrap(),
+                &options,
+                &mut |_| {},
+            )
+            .unwrap();
+            let link_meta = std::fs::symlink_metadata(Path::new(&cloned).join("link.txt")).unwrap();
+            assert!(
+                !link_meta.file_type().is_symlink(),
+                "disable_symlinks must prevent git from materializing symlinks"
+            );
+            assert!(link_meta.file_type().is_file());
+        }
     }
 
     #[test]

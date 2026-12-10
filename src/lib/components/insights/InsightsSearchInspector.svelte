@@ -40,6 +40,7 @@
     transcriptPlainText,
     type SavedTranscript,
   } from "../../terminal/savedTranscript";
+  import { harnessStore } from "../../stores/harnessStore";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { formatError } from "../../ui/formatError";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
@@ -54,6 +55,7 @@
   let scope = $state<SearchScope>("current");
   let sourceFilter = $state<SourceKindFilter>("all");
   let ftsLoading = $state(false);
+  let ftsRefreshing = $state(false);
   let ftsError = $state<string | null>(null);
   let hits = $state<ScopedTranscriptFtsHit[]>([]);
   let backfillPending = $state(false);
@@ -139,7 +141,11 @@
     event.preventDefault();
     const trimmed = query.trim();
     if (!trimmed) return;
+    await runFtsSearch(trimmed);
+  }
 
+  /** Runs the scoped search for `trimmed`; shared by Search and Refresh. */
+  async function runFtsSearch(trimmed: string) {
     const targets: RepoSearchTarget[] =
       scope === "all"
         ? openRepoTargets
@@ -166,6 +172,36 @@
       ftsError = formatError(err);
     } finally {
       ftsLoading = false;
+    }
+  }
+
+  /**
+   * Forces a transcript catch-up for the current repository, then re-runs the
+   * active search so freshly ingested agent activity shows up without a reload.
+   */
+  async function refreshFtsIndex() {
+    const repo = $currentRepoPath;
+    if (!repo || ftsRefreshing) return;
+    ftsRefreshing = true;
+    ftsError = null;
+    try {
+      const summary = await harnessStore.catchUp(repo, { force: true });
+      if ($currentRepoPath !== repo) return;
+      const errorText = summary?.error || (summary === null ? $harnessStore.catchUp?.error : "");
+      const trimmed = query.trim();
+      if (trimmed) {
+        await runFtsSearch(trimmed);
+      }
+      // Report a catch-up that ran but failed after the search, which resets
+      // `ftsError` itself.
+      if (errorText) {
+        ftsError = errorText;
+      }
+    } catch (err) {
+      if ($currentRepoPath !== repo) return;
+      ftsError = formatError(err);
+    } finally {
+      ftsRefreshing = false;
     }
   }
 
@@ -340,11 +376,23 @@
         class="gp-btn"
         data-variant="primary"
         data-size="sm"
-        disabled={ftsLoading || !canSearch}
+        disabled={ftsLoading || ftsRefreshing || !canSearch}
         data-testid="fts-search-btn"
       >
         <Search size={11} />
         <span>{ftsLoading ? "Searching…" : "Search"}</span>
+      </button>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        disabled={ftsRefreshing || ftsLoading || !$currentRepoPath}
+        onclick={() => void refreshFtsIndex()}
+        title="Run transcript catch-up and refresh provenance search index"
+        data-testid="fts-refresh-btn"
+      >
+        <RefreshCw size={11} class={ftsRefreshing ? "animate-spin" : ""} />
+        <span>{ftsRefreshing ? "Refreshing…" : "Refresh"}</span>
       </button>
     </form>
 

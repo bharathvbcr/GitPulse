@@ -70,6 +70,38 @@ describe("shared GitHub context read", () => {
     expect(reads).toBe(4);
   });
 
+  it("keys cache entries by both repoPath and remoteName so switching remotes never returns stale data", async () => {
+    let reads = 0;
+    const readUpstream = async () => ((reads += 1), { ...clean, owner: "org", repo: "app" });
+    const readOrigin = async () => ((reads += 1), { ...clean, owner: "me", repo: "app" });
+
+    const up1 = await sharedGitHubContext("/r", readUpstream, { remoteName: "upstream" });
+    const or1 = await sharedGitHubContext("/r", readOrigin, { remoteName: "origin" });
+    expect(reads).toBe(2);
+    expect(up1.owner).toBe("org");
+    expect(or1.owner).toBe("me");
+
+    // Re-reading each remote hits its own cached entry.
+    const up2 = await sharedGitHubContext("/r", readUpstream, { remoteName: "upstream" });
+    const or2 = await sharedGitHubContext("/r", readOrigin, { remoteName: "origin" });
+    expect(reads).toBe(2);
+    expect(up2).toBe(up1);
+    expect(or2).toBe(or1);
+
+    // Invalidating one remote leaves the other cached.
+    invalidateGitHubContext("/r", "origin");
+    await sharedGitHubContext("/r", readUpstream, { remoteName: "upstream" });
+    expect(reads).toBe(2);
+    await sharedGitHubContext("/r", readOrigin, { remoteName: "origin" });
+    expect(reads).toBe(3);
+
+    // Invalidating the repo clears every remote entry for that repo.
+    invalidateGitHubContext("/r");
+    await sharedGitHubContext("/r", readUpstream, { remoteName: "upstream" });
+    await sharedGitHubContext("/r", readOrigin, { remoteName: "origin" });
+    expect(reads).toBe(5);
+  });
+
   it("a failed read rejects every joiner and is not kept", async () => {
     let reads = 0;
     const read = async () => {

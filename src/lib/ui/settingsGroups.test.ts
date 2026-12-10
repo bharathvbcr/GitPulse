@@ -113,6 +113,11 @@ describe("tooltips", () => {
         visibleGroups("terminal", () => true),
       ),
     ).toBe("Terminal\nTerminal dock & default new tab\nTerminal font size & scrollback\nTerminal input & rendering");
+    expect(
+      visibleGroups("git-code", () => true)
+        .find((group) => group.label === "Hygiene")
+        ?.settings.map((entry) => entry.id),
+    ).toEqual(["default-clone-dir", "hygiene-defaults", "global-cleaner"]);
     // A label the pill shortens still shows the setting's full name on hover.
     const [hide] = visibleGroups("workspace", (id) => id === "features-hide");
     expect(groupTooltip(hide)).toBe("Hide interface elements");

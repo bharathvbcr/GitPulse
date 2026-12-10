@@ -1627,7 +1627,9 @@ fn run_captured_reports_a_finished_run_with_tails() {
             assert!(run.stdout_tail.contains("git version"));
             assert!(!run.truncated);
         }
-        RunOutcome::TimedOut(_) => panic!("git --version must not time out"),
+        RunOutcome::TimedOut(_, _) | RunOutcome::Cancelled(_) => {
+            panic!("git --version must not time out or cancel")
+        }
     }
 }
 
@@ -1648,9 +1650,101 @@ fn run_captured_reports_timeout_as_an_outcome() {
     )
     .unwrap();
     assert!(
-        matches!(outcome, RunOutcome::TimedOut(d) if d.as_secs() == 1),
+        matches!(outcome, RunOutcome::TimedOut(d, _) if d.as_secs() == 1),
         "expected TimedOut(1s), got {outcome:?}"
     );
+}
+
+/// Timeout must preserve whatever stdout and stderr the child wrote before
+/// its deadline expired, rather than discarding both streams.
+#[cfg(unix)]
+#[test]
+fn run_captured_retains_stdout_and_stderr_tails_on_timeout() {
+    let outcome = run_captured(
+        "sh",
+        &[
+            "-c",
+            "printf 'partial-stdout-line\\n'; printf 'partial-stderr-line\\n' >&2; sleep 5",
+        ],
+        None,
+        Duration::from_secs(1),
+        &[],
+        MAX_OUTPUT_BYTES,
+    )
+    .unwrap();
+    match outcome {
+        RunOutcome::TimedOut(d, run) => {
+            assert_eq!(d.as_secs(), 1);
+            assert!(!run.success);
+            assert!(
+                run.stdout_tail.contains("partial-stdout-line"),
+                "expected stdout tail on timeout, got {:?}",
+                run.stdout_tail
+            );
+            assert!(
+                run.stderr_tail.contains("partial-stderr-line"),
+                "expected stderr tail on timeout, got {:?}",
+                run.stderr_tail
+            );
+        }
+        other => panic!("expected TimedOut with captured tails, got {other:?}"),
+    }
+}
+
+/// Cancelling via ProcessObserver terminates the child early and preserves
+/// whatever stdout and stderr tails were produced before termination.
+#[cfg(unix)]
+#[test]
+fn run_captured_observed_terminates_child_and_retains_tails_on_cancel() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct FlagObserver(Arc<AtomicBool>);
+    impl ProcessObserver for FlagObserver {
+        fn cancelled(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_thread = Arc::clone(&cancel);
+    let handle = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(250));
+        cancel_thread.store(true, Ordering::SeqCst);
+    });
+    let mut observer = FlagObserver(cancel);
+    let started = Instant::now();
+    let outcome = run_captured_observed(
+        "sh",
+        &[
+            "-c",
+            "printf 'before-cancel-out\\n'; printf 'before-cancel-err\\n' >&2; sleep 10",
+        ],
+        None,
+        Duration::from_secs(10),
+        &[],
+        MAX_OUTPUT_BYTES,
+        &mut observer,
+    )
+    .unwrap();
+    handle.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "cancellation must terminate the child well before its 10s deadline"
+    );
+    match outcome {
+        RunOutcome::Cancelled(run) => {
+            assert!(!run.success);
+            assert!(
+                run.stdout_tail.contains("before-cancel-out"),
+                "expected stdout tail on cancel, got {:?}",
+                run.stdout_tail
+            );
+            assert!(
+                run.stderr_tail.contains("before-cancel-err"),
+                "expected stderr tail on cancel, got {:?}",
+                run.stderr_tail
+            );
+        }
+        other => panic!("expected Cancelled with captured tails, got {other:?}"),
+    }
 }
 
 /// A child refused a concurrency slot never started, so it did not run out of
@@ -1707,7 +1801,7 @@ fn run_captured_reports_a_timeout_for_a_program_path_with_odd_characters() {
         MAX_OUTPUT_BYTES,
     );
     assert!(
-        matches!(outcome, Ok(RunOutcome::TimedOut(d)) if d.as_secs() == 1),
+        matches!(outcome, Ok(RunOutcome::TimedOut(d, _)) if d.as_secs() == 1),
         "expected TimedOut(1s), got {outcome:?}"
     );
 }
@@ -1734,7 +1828,7 @@ fn run_captured_keeps_a_real_timeout_when_the_program_path_spells_the_slot_phras
         MAX_OUTPUT_BYTES,
     );
     assert!(
-        matches!(outcome, Ok(RunOutcome::TimedOut(d)) if d.as_secs() == 1),
+        matches!(outcome, Ok(RunOutcome::TimedOut(d, _)) if d.as_secs() == 1),
         "expected TimedOut(1s), got {outcome:?}"
     );
 }

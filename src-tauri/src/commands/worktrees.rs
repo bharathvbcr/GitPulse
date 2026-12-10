@@ -273,6 +273,146 @@ pub async fn cmd_approve_worktree_hooks(
     .await
 }
 
+/// Detects Conductor (`conductor.json`, `.conductor/settings.toml`,
+/// `.conductor/settings.local.toml`) and Cursor (`.cursor/worktrees.json`)
+/// worktree hook files and returns conversion previews for `.waylode/hooks.json`.
+/// Reads only; never executes competitor files.
+#[tauri::command(async)]
+pub async fn cmd_detect_competitor_hooks(
+    repo_path: String,
+) -> Result<Vec<crate::engine::worktree_hooks_import::CompetitorHooksCandidate>, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::detect_competitor_hooks(&repo)
+    })
+    .await
+}
+
+/// One-time import of a detected Conductor or Cursor hook file into
+/// `.waylode/hooks.json`. Refuses to overwrite an existing `.waylode/hooks.json`
+/// unless `overwrite` is explicitly true, and records byte-for-byte approval
+/// when `approve` is true.
+#[tauri::command(async)]
+pub async fn cmd_import_competitor_hooks(
+    repo_path: String,
+    source_file: String,
+    overwrite: bool,
+    approve: bool,
+) -> Result<crate::engine::worktree_hooks::WorktreeHooksPreview, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::import_competitor_hooks(&repo, &source_file, overwrite, approve)
+    })
+    .await
+}
+
+/// Saves edited worktree lifecycle hooks to `.waylode/hooks.json` from the
+/// inline WorktreesPanel editor and optionally approves the exact written file.
+#[tauri::command(async)]
+pub async fn cmd_save_worktree_hooks(
+    repo_path: String,
+    config: crate::engine::worktree_hooks::WorktreeHooksConfig,
+    approve: bool,
+) -> Result<crate::engine::worktree_hooks::WorktreeHooksPreview, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::save_worktree_hooks(&repo, &config, approve)
+    })
+    .await
+}
+
+/// Reads `.worktreeinclude` from the repository root (regular file, bounded).
+#[tauri::command(async)]
+pub async fn cmd_read_worktree_include(
+    repo_path: String,
+) -> Result<crate::engine::cow_clone::worktree_include::WorktreeIncludeFile, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::cow_clone::worktree_include::read_worktree_include(&repo)
+    })
+    .await
+}
+
+/// Atomically writes `.worktreeinclude` at the repository root after verifying
+/// repository trust and size/regular-file guardrails.
+#[tauri::command(async)]
+pub async fn cmd_save_worktree_include(
+    repo_path: String,
+    content: String,
+) -> Result<crate::engine::cow_clone::worktree_include::WorktreeIncludeFile, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        crate::engine::cow_clone::worktree_include::save_worktree_include(&repo, &content)
+    })
+    .await
+}
+
+/// Result of launching a worktree's approved `run` action in a dedicated PTY session.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct WorktreeRunLaunched {
+    pub session_id: String,
+    pub port: u16,
+    pub worktree_path: String,
+    pub commands: Vec<String>,
+    pub file: String,
+}
+
+/// Validates repository trust, exact-content approval, and the harness command
+/// gate for `.gitpulse/hooks` `run` commands, allocates a free local port
+/// (`WAYLODE_PORT` / `GITPULSE_PORT`), and spawns an attachable PTY session
+/// bound to `worktree_path`.
+#[tauri::command(async)]
+pub async fn cmd_run_worktree_action(
+    app: AppHandle,
+    state: State<'_, crate::terminal::TerminalSessions>,
+    repo_path: String,
+    worktree_path: String,
+    rows: Option<u16>,
+    cols: Option<u16>,
+) -> Result<WorktreeRunLaunched, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        let wt = crate::engine::git_cli::validate_repo(&worktree_path)?;
+        let wt_text = wt.to_str().ok_or("Worktree path is not UTF-8")?.to_string();
+        let branch = crate::engine::worktree::list_worktrees_scanned(
+            &repo_path,
+            crate::engine::worktree::ScanDepth::Listing,
+        )
+        .ok()
+        .and_then(|list| {
+            list.into_iter()
+                .find(|entry| std::path::Path::new(&entry.path) == wt.as_path())
+                .and_then(|entry| entry.branch)
+        });
+        let plan = crate::engine::prepare_worktree_run_action(&repo, &wt, branch.as_deref())?;
+        let spawned = crate::terminal::spawn_session_recorded(
+            &app,
+            &state,
+            &wt_text,
+            None,
+            rows.unwrap_or(24),
+            cols.unwrap_or(80),
+            Some(plan.program),
+            Some(plan.args),
+            Some(plan.env),
+            crate::terminal::OutputSink::from_fn(|_, _| Ok(())),
+            crate::terminal::session_ledger::SpawnHints::default(),
+        )?;
+        // Detach the discard sink immediately so the adopting frontend tab can
+        // attach cleanly via `cmd_terminal_attach`.
+        let _ = crate::terminal::detach_session(&state, &spawned.id);
+        Ok(WorktreeRunLaunched {
+            session_id: spawned.id,
+            port: plan.port,
+            worktree_path: wt_text,
+            commands: plan.commands,
+            file: plan.file,
+        })
+    })
+    .await
+}
+
 /// Removes a linked worktree, gated like every other destructive write.
 #[tauri::command(async)]
 pub async fn cmd_remove_worktree(

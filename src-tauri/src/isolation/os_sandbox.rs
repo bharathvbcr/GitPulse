@@ -680,6 +680,7 @@ mod tests {
             provider: Some("grok".into()),
             egress_proxy_addr: None,
             degraded_reason: None,
+            reject_degraded_isolation: false,
         }
     }
 
@@ -731,6 +732,7 @@ mod tests {
                 provider: Some("claude".into()),
                 egress_proxy_addr: None,
                 degraded_reason: None,
+                reject_degraded_isolation: false,
             };
             let err = wrap_command("/bin/sh", &[], &spec).unwrap_err();
             assert!(err.contains("never nest"));

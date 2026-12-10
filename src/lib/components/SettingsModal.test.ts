@@ -1089,3 +1089,15 @@ describe("SettingsModal canonical Terminal section", () => {
     expect(scrollbackHits.settings).not.toContain("terminal-scrollback");
   });
 });
+
+describe("SettingsModal default clone directory", () => {
+  it("exposes default-clone-dir in the Git & Code panel with folder picker and clear support", () => {
+    const body = open();
+    const gitCode = panel(body, "git-code");
+    expect(gitCode).toContain('data-setting="default-clone-dir"');
+    expect(gitCode).toContain('aria-label="Default clone directory"');
+    expect(source).toContain('invoke<string | null>("cmd_pick_folder")');
+    expect(source).toContain("interfaceStore.setDefaultCloneDir");
+    expect(matchSettings("default clone directory").settings).toContain("default-clone-dir");
+  });
+});

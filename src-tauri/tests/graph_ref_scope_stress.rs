@@ -295,6 +295,7 @@ fn the_report_names_the_largest_namespaces_first() {
     let hidden = HiddenHistory {
         commits: 41,
         capped: false,
+        refs_scan_capped: false,
         namespaces: hidden_ref_namespaces(names.iter().map(String::as_str)),
     };
     let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
@@ -311,6 +312,7 @@ fn a_single_segment_ref_is_not_described_as_a_directory() {
     let hidden = HiddenHistory {
         commits: 2,
         capped: false,
+        refs_scan_capped: false,
         namespaces: hidden_ref_namespaces(["refs/stash"]),
     };
     let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
@@ -352,18 +354,20 @@ fn a_ref_mirror_cannot_produce_an_unbounded_decoration_list() {
     assert!(child.wait().expect("update-ref").success());
 
     let listing = list_ref_decorations(&repo, RefScope::All).expect("all-scope decorations");
+    let window: HashSet<&str> = [base.as_str()].into_iter().collect();
+    let scoped = listing.scope_to_window(&window);
     assert!(
-        listing.decorations.len() <= 1_000,
-        "an all-scope listing returned {} decorations; a CI mirror would ship six figures \
-         of them over IPC on every graph load",
-        listing.decorations.len()
+        scoped.decorations.len() <= 1_000,
+        "a window-scoped all-scope listing returned {} decorations; a CI mirror would ship six \
+         figures of them over IPC on every graph load",
+        scoped.decorations.len()
     );
     assert_eq!(
-        listing.other_dropped,
-        5_000 - waylode_lib::graph::REFS_OTHER_CAP,
-        "the cap dropped refs and must report how many"
+        scoped.other_dropped,
+        5_000 - waylode_lib::graph::WINDOW_OTHER_PER_COMMIT_CAP,
+        "the per-commit cap dropped refs and must report how many"
     );
-    let note = listing
+    let note = scoped
         .truncation_warning()
         .expect("a capped listing must say it was capped");
     assert!(
@@ -383,6 +387,7 @@ fn a_probe_that_hits_its_ceiling_reports_a_floor() {
     let hidden = HiddenHistory {
         commits: 5_000,
         capped: true,
+        refs_scan_capped: false,
         namespaces: hidden_ref_namespaces(["refs/cmux/a"]),
     };
     let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
@@ -616,14 +621,92 @@ fn a_thousand_checkpoints_do_not_reach_the_named_graph() {
     assert!(warning.contains("2000 commit(s)"), "{warning}");
     assert!(warning.contains("refs/cmux (1000 refs)"), "{warning}");
 
-    // The escape hatch still resolves, and its label set is capped rather
-    // than shipping a thousand chips.
+    // The escape hatch still resolves, and its window-scoped label set is capped
+    // rather than shipping a thousand chips.
     let listing = list_ref_decorations(&repo, RefScope::All).expect("all-scope decorations");
+    let all_rows = GitReader::read_commit_history_paged(&repo, 0, 5_000, None, None, RefScope::All)
+        .expect("all history");
+    let window: HashSet<&str> = all_rows.iter().map(|c| c.id.as_str()).collect();
+    let scoped = listing.scope_to_window(&window);
     assert!(
-        listing.decorations.len() <= 1_000,
+        scoped.decorations.len() <= 1_000,
         "{}",
-        listing.decorations.len()
+        scoped.decorations.len()
     );
-    assert!(listing.other_dropped > 0);
-    assert!(listing.truncation_warning().is_some());
+    assert!(scoped.other_dropped > 0);
+    assert!(scoped.truncation_warning().is_some());
+}
+
+/// With >5,000 named branches, `probe_hidden_history` still finds hidden
+/// namespaces via `--exclude` without hitting `HIDDEN_REF_SCAN_CAP`. And when
+/// hidden refs themselves exceed `HIDDEN_REF_SCAN_CAP`, `refs_scan_capped` is
+/// set and `hidden_ref_warning` reports lower bounds instead of exact counts.
+#[test]
+fn probe_hidden_history_excludes_named_refs_and_marks_capped_hidden_scans() {
+    let (dir, repo) = seed();
+    let base = git(dir.path(), &["rev-parse", "HEAD"]);
+    let hidden_oid = ref_at_own_commit(dir.path(), &base, "refs/stash", "hidden stash");
+
+    // Add 5,100 named branches (which sort lexicographically before refs/stash).
+    let mut batch = String::new();
+    for i in 0..5_100 {
+        batch.push_str(&format!("create refs/heads/branch-{i:04} {base}\n"));
+    }
+    let mut child = Command::new("git")
+        .args(["update-ref", "--stdin"])
+        .current_dir(dir.path())
+        .stdin(std::process::Stdio::piped())
+        .spawn_locked()
+        .expect("update-ref --stdin");
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(batch.as_bytes())
+            .expect("write batch");
+    }
+    assert!(child.wait().expect("update-ref").success());
+
+    let hidden = probe_hidden_history(&repo).expect("hidden probe with 5,100 branches");
+    assert_eq!(hidden.commits, 1);
+    assert!(
+        !hidden.refs_scan_capped,
+        "named branches must be excluded from the hidden-ref scan"
+    );
+    assert_eq!(hidden.namespaces.get("refs/stash"), Some(&1));
+
+    // Now add 5,100 hidden refs so the hidden-ref scan itself hits HIDDEN_REF_SCAN_CAP.
+    let mut hidden_batch = String::new();
+    for i in 0..5_100 {
+        hidden_batch.push_str(&format!("create refs/pull/{i:04}/head {hidden_oid}\n"));
+    }
+    let mut child = Command::new("git")
+        .args(["update-ref", "--stdin"])
+        .current_dir(dir.path())
+        .stdin(std::process::Stdio::piped())
+        .spawn_locked()
+        .expect("update-ref --stdin");
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(hidden_batch.as_bytes())
+            .expect("write hidden batch");
+    }
+    assert!(child.wait().expect("update-ref").success());
+
+    let capped = probe_hidden_history(&repo).expect("hidden probe with 5,100 hidden refs");
+    assert_eq!(capped.commits, 1);
+    assert!(
+        capped.refs_scan_capped,
+        "5,101 hidden refs exceed HIDDEN_REF_SCAN_CAP and must set refs_scan_capped"
+    );
+    let warning = hidden_ref_warning(&capped).expect("capped hidden warning");
+    assert!(warning.contains("refs/pull (5000+ refs)"), "{warning}");
+    assert!(warning.contains("ref scan capped"), "{warning}");
+    assert!(!warning.contains("could not be attributed"), "{warning}");
 }

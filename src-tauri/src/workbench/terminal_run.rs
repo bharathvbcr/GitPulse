@@ -321,6 +321,9 @@ pub(super) fn spawn<R: tauri::Runtime>(
     if source.state != "prepared" || source.revision != launch.expected_revision {
         return Err(WorkbenchError::new("launch_consumed", "This attempt was already claimed or ended. Inspect its run state; starting again requires a new attempt."));
     }
+    if let Some(reason) = crate::insights::spend::hook_refusal(&source.cwd, &source.id) {
+        return Err(WorkbenchError::new("spend_breaker_tripped", reason));
+    }
     let program = terminal_command::program(&source.provider)?;
     // Read once, so the flags the build is checked for are the flags it gets.
     let defaults = crate::tool_config::agent_defaults();
@@ -334,13 +337,27 @@ pub(super) fn spawn<R: tauri::Runtime>(
             .map_err(|message| WorkbenchError::new("protocol_error", message))?,
         None => defaults.model_for(&source.provider).cloned(),
     };
+    let enforced_isolation = crate::isolation::effective::effective_isolation_policy_with_floor()
+        .map_err(|message| WorkbenchError::new("isolation_error", message))?;
+    let strict_hooks = enforced_isolation
+        .floor
+        .as_ref()
+        .is_some_and(|f| f.require_strict_hooks);
+    let gated_tool_patterns: &[String] = enforced_isolation
+        .floor
+        .as_ref()
+        .map(|f| f.gated_tool_patterns.as_slice())
+        .unwrap_or(&[]);
     // Decided once, here, so the build is checked for the flags it is given.
-    let hook = claude_hook::for_launch(&source.provider);
+    let hook = claude_hook::for_launch_strict(&source.provider, strict_hooks)
+        .map_err(|message| WorkbenchError::new("isolation_error", message))?;
     let options = terminal_command::LaunchOptions {
         notify: crate::tool_config::session_alerts().configure_agents,
         setting_sources: sources.as_deref(),
         model: recorded.as_ref(),
         hook: hook.binary(),
+        strict_hooks,
+        gated_tool_patterns,
     };
     terminal_command::check(
         &program,
@@ -352,8 +369,16 @@ pub(super) fn spawn<R: tauri::Runtime>(
     .inspect_err(|e| log::warn!(target: "workbench", "launch {}: refused by the CLI check after {}ms: {}", source.id, began.elapsed().as_millis(), e.code))?;
     log::info!(target: "workbench", "launch {}: checked after {}ms", source.id, began.elapsed().as_millis());
     let id = source.id.clone();
-    let outcome = start(
-        app, terminals, state, launch, source, program, options, output,
+    let outcome = start_with_isolation(
+        app,
+        terminals,
+        state,
+        launch,
+        source,
+        program,
+        options,
+        output,
+        &enforced_isolation,
     );
     match &outcome {
         Ok(_) => {
@@ -366,6 +391,7 @@ pub(super) fn spawn<R: tauri::Runtime>(
     outcome
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn start<R: tauri::Runtime>(
     app: &AppHandle<R>,
@@ -376,6 +402,33 @@ fn start<R: tauri::Runtime>(
     program: String,
     options: terminal_command::LaunchOptions<'_>,
     output: terminal::OutputSink,
+) -> Result<TerminalSpawned, WorkbenchError> {
+    let enforced_isolation = crate::isolation::effective::effective_isolation_policy_with_floor()
+        .map_err(|message| WorkbenchError::new("isolation_error", message))?;
+    start_with_isolation(
+        app,
+        terminals,
+        state,
+        launch,
+        source,
+        program,
+        options,
+        output,
+        &enforced_isolation,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_with_isolation<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    terminals: &TerminalSessions,
+    state: &WorkbenchState,
+    launch: Launch,
+    source: Source,
+    program: String,
+    options: terminal_command::LaunchOptions<'_>,
+    output: terminal::OutputSink,
+    enforced_isolation: &crate::isolation::effective::EnforcedIsolationPolicy,
 ) -> Result<TerminalSpawned, WorkbenchError> {
     let brief_markdown = prepare_brief_markdown(state, &source.task_id, &source.brief.markdown);
     let brief = terminal_command::BriefFile::create(&brief_markdown)?;
@@ -391,13 +444,12 @@ fn start<R: tauri::Runtime>(
             launch: options,
         },
     )?;
-    let isolation_policy = crate::isolation::effective::effective_isolation_policy()
-        .map_err(|message| WorkbenchError::new("isolation_error", message))?;
-    let (args, isolation) = terminal_command::apply_isolation_posture(
+    let (args, isolation) = terminal_command::apply_isolation_posture_with_floor(
         Some(&source.provider),
         Some(&source.permission_mode),
         std::path::Path::new(&source.cwd),
-        &isolation_policy,
+        &enforced_isolation.policy,
+        enforced_isolation.floor.as_ref(),
         Some(args),
     )
     .map_err(|message| WorkbenchError::new("isolation_error", message))?;
@@ -1438,5 +1490,64 @@ mod tests {
             "section length {} exceeded bound",
             section.len()
         );
+    }
+
+    #[test]
+    fn spawn_fails_with_spend_breaker_tripped_when_daily_cap_exceeded() {
+        let serial = crate::harness::sidecar::test_serial();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let _cfg = crate::test_support::env::bind_env(&serial).set(
+            "WAYLODE_TOOL_CONFIG",
+            cfg_dir.path().join("tool-config.json"),
+        );
+        crate::insights::spend::save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &crate::insights::spend::SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(0.5),
+                session_cap_usd: None,
+                active_waivers: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let state = fixture(root.path());
+        let repo_str = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        crate::ledger::append(crate::ledger::Draft {
+            repo_path: repo_str,
+            action: "session.usage".into(),
+            actor_kind: Some(crate::ledger::ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("prior-term".into()),
+            outcome: Some(crate::ledger::Outcome::Ok),
+            detail_json: Some(
+                json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input": 200_000, "output": 50_000, "cache_read": 0, "cache_creation": 0 }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let app = tauri::test::mock_builder().build(crate::context()).unwrap();
+        let terminals = TerminalSessions::default();
+        let _cleanup = Cleanup(terminals.clone());
+        let err = spawn(
+            app.handle(),
+            &terminals,
+            &state,
+            launch(),
+            crate::terminal::OutputSink::events(app.handle()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "spend_breaker_tripped");
     }
 }

@@ -138,7 +138,7 @@ describe("RemotePanel's issue, outgoing and release additions", () => {
 
   it("mounts the three cards where the design puts them", () => {
     expect(source).toContain("<OutgoingCommitReview />");
-    expect(source).toContain("<IssueTaskActions issues={ctx.issues} onReported={() => void loadAll()}>");
+    expect(source).toContain("<IssueTaskActions issues={ctx.issues} remoteName={selectedRemote} onReported={() => void loadAll()}>");
     expect(source).toContain("runs={runs}");
   });
 });

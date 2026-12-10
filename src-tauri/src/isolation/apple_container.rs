@@ -308,6 +308,7 @@ mod tests {
             command: vec![],
             extra_ro_mounts: vec![],
             use_linux_named_caches: false,
+            reject_degraded_isolation: false,
         };
 
         let env_path = {

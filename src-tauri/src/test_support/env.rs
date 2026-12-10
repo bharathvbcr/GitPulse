@@ -432,11 +432,17 @@ pub(crate) mod hermetic {
         "GIT_PREFIX",
         "GIT_NAMESPACE",
         "GITPULSE_TOOL_CONFIG",
+        "WAYLODE_TRANSCRIPT_ROOT",
         "GITPULSE_TRANSCRIPT_ROOT",
         "GITPULSE_CLAUDE_CONFIG_DIRS",
         "GITPULSE_CODEX_TRANSCRIPT_ROOT",
         "CODEX_HOME",
+        "WAYLODE_ANTIGRAVITY_TRANSCRIPT_ROOT",
+        "GITPULSE_ANTIGRAVITY_TRANSCRIPT_ROOT",
         "ANTIGRAVITY_HOME",
+        "WAYLODE_CURSOR_TRANSCRIPT_ROOT",
+        "GITPULSE_CURSOR_TRANSCRIPT_ROOT",
+        "CURSOR_HOME",
         "GITPULSE_BACKUPS_DIR",
         // Claude Code exports it into every session; steward's hygiene sweep
         // (`default_session_tmp_roots`) adds it as a root to clean, so an

@@ -15,8 +15,8 @@
 //! cannot tear each other down.
 
 use super::{
-    bounded_error, gh_repo_flags, gh_unavailable_reason, pick_named_github_remote, probe_gh_cli,
-    GitHubRepoRef,
+    bounded_error, gh_repo_flags, gh_unavailable_reason, list_named_github_remotes, probe_gh_cli,
+    read_gh_resolved_bases, select_named_github_remote, GitHubRepoRef,
 };
 use crate::engine::git_cli::{git_text, git_text_network, validate_repo};
 use crate::engine::git_writer::validate_ref_name;
@@ -214,6 +214,19 @@ pub fn open_pull_request_worktree(
     run_hooks: bool,
     gate: Gate<'_>,
 ) -> Result<PrWorktreeOpened, PrWorktreeError> {
+    open_pull_request_worktree_for_remote(repo_path, number, cow_caches, run_hooks, None, gate)
+}
+
+/// Opens pull request `number` in a new worktree of `repo_path`, targeting
+/// `remote_name` when specified or the resolved default GitHub remote.
+pub fn open_pull_request_worktree_for_remote(
+    repo_path: &str,
+    number: u64,
+    cow_caches: bool,
+    run_hooks: bool,
+    remote_name: Option<&str>,
+    gate: Gate<'_>,
+) -> Result<PrWorktreeOpened, PrWorktreeError> {
     if number == 0 {
         return Err(refused(
             PrWorktreeRefusalCode::InvalidNumber,
@@ -244,12 +257,26 @@ pub fn open_pull_request_worktree(
     let repo = validate_repo(repo_path).map_err(PrWorktreeError::Command)?;
     let repo_key = utf8_path(&repo, "repository path")?;
     let remote_text = judged_git(&repo, &repo_key, &["remote", "-v"], gate).map_err(step_error)?;
-    let named = pick_named_github_remote(&remote_text).ok_or_else(|| {
-        refused(
-            PrWorktreeRefusalCode::FetchFailed,
-            "No GitHub remote configured",
-        )
-    })?;
+    let remotes = list_named_github_remotes(&remote_text);
+    let named = if let Some(requested) = remote_name.map(str::trim).filter(|s| !s.is_empty()) {
+        remotes
+            .into_iter()
+            .find(|r| r.name == requested)
+            .ok_or_else(|| {
+                refused(
+                    PrWorktreeRefusalCode::FetchFailed,
+                    format!("Remote '{requested}' is not a configured GitHub remote"),
+                )
+            })?
+    } else {
+        let gh_resolved_bases = read_gh_resolved_bases(&repo);
+        select_named_github_remote(&remotes, &gh_resolved_bases).ok_or_else(|| {
+            refused(
+                PrWorktreeRefusalCode::FetchFailed,
+                "No GitHub remote configured",
+            )
+        })?
+    };
     fetchable_remote_name(&named.name)?;
 
     let branch = format!("pr/{number}");

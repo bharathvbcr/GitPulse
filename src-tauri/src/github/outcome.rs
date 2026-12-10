@@ -374,9 +374,32 @@ pub fn with_observer<T>(body: impl FnOnce(&mut Observer) -> T) -> T {
     body(&mut guard)
 }
 
-/// The key a repository's baseline is held under.
-pub fn repository_key(owner: &str, repo: &str) -> String {
-    format!("{owner}/{repo}")
+/// The key a repository's baseline is held under: `{host}/{full_path}` with a
+/// lowercased host so identical `owner/repo` slugs on different forge hosts
+/// (e.g. `github.com/acme/app` vs `gitlab.com/acme/app`) never collide.
+pub fn repository_key(host: &str, full_path: &str) -> String {
+    let host = host.trim().to_ascii_lowercase();
+    let host = if host.is_empty() {
+        "github.com"
+    } else {
+        host.as_str()
+    };
+    let path = full_path.trim().trim_matches('/');
+    format!("{host}/{path}")
+}
+
+/// Builds a host-qualified repository key from `(host, owner, repo)` parts,
+/// preserving nested GitLab subgroup paths in `owner`.
+pub fn repository_key_parts(host: &str, owner: &str, repo: &str) -> String {
+    let owner = owner.trim().trim_matches('/');
+    let repo = repo.trim().trim_matches('/');
+    if owner.is_empty() {
+        repository_key(host, repo)
+    } else if repo.is_empty() {
+        repository_key(host, owner)
+    } else {
+        repository_key(host, &format!("{owner}/{repo}"))
+    }
 }
 
 /// The panel's look at a successful report: fold it into the process-wide
@@ -391,7 +414,7 @@ pub fn went_red(report: &GitHubRunsReport, requested_at: Instant) -> Vec<Workflo
     if !report.checked {
         return Vec::new();
     }
-    let key = repository_key(&report.owner, &report.repo);
+    let key = repository_key_parts(&report.host, &report.owner, &report.repo);
     with_observer(|observer| {
         observer.panel_look(&key, &report.runs, report.truncated, requested_at)
     })
@@ -404,7 +427,7 @@ pub fn observe_report(report: &GitHubRunsReport, requested_at: Instant) {
     if !report.checked {
         return;
     }
-    let key = repository_key(&report.owner, &report.repo);
+    let key = repository_key_parts(&report.host, &report.owner, &report.repo);
     with_observer(|observer| {
         observer.observe(&key, &report.runs, report.truncated, requested_at);
     });

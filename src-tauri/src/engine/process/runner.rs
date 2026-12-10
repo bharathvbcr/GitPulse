@@ -283,13 +283,15 @@ pub struct CapturedRun {
     pub truncation_reason: Option<String>,
 }
 
-/// Outcome of [`run_captured`]. A timeout is an outcome, not an error: the
-/// terminal surfaces "killed at N s" next to normal exits, and collapsing it
-/// into a spawn-style error string would make the two indistinguishable.
+/// Outcome of [`run_captured`] and [`run_captured_observed`]. A timeout or
+/// cancellation is an outcome, not an error: the terminal surfaces "killed at
+/// N s" or "stopped" next to normal exits while keeping whatever stdout/stderr
+/// tails were drained before termination.
 #[derive(Debug)]
 pub enum RunOutcome {
     Finished(CapturedRun),
-    TimedOut(Duration),
+    TimedOut(Duration, CapturedRun),
+    Cancelled(CapturedRun),
 }
 
 /// Like [`capture_command`], but truncation keeps capped tails instead of
@@ -315,6 +317,31 @@ pub fn run_captured(
         extra_env,
         tail_cap,
         Ownership::Owned,
+        &mut (),
+    )
+}
+
+/// [`run_captured`] with an active [`ProcessObserver`] so callers can cancel
+/// the running child process group and still receive whatever stdout/stderr
+/// tails were captured before termination.
+pub(crate) fn run_captured_observed(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    extra_env: &[(&str, &str)],
+    tail_cap: usize,
+    observer: &mut dyn ProcessObserver,
+) -> Result<RunOutcome, CommandError> {
+    run_captured_as(
+        program,
+        args,
+        cwd,
+        timeout,
+        extra_env,
+        tail_cap,
+        Ownership::Owned,
+        observer,
     )
 }
 
@@ -343,9 +370,11 @@ pub fn run_person_launch(
         extra_env,
         tail_cap,
         Ownership::PersonLaunched(reason),
+        &mut (),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_captured_as(
     program: &str,
     args: &[&str],
@@ -354,6 +383,7 @@ fn run_captured_as(
     extra_env: &[(&str, &str)],
     tail_cap: usize,
     ownership: Ownership,
+    observer: &mut dyn ProcessObserver,
 ) -> Result<RunOutcome, CommandError> {
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
@@ -367,17 +397,25 @@ fn run_captured_as(
     );
     let mut options = RunOptions::new(timeout);
     options.ownership = ownership;
-    // Spawn/wait failures stay errors. The timeout is detected from the error
-    // the bounded runner formats for exactly that case (see TIMEOUT_MARKER);
-    // the regression test below pins this contract so a rewording cannot
-    // silently turn timeouts into spawn errors again. This is `run_bounded`
-    // with the ownership carried.
-    match run_observed_with(&mut cmd, program, options, None, MAX_OUTPUT_BYTES, &mut ()) {
+    options.keep_deadline_prefix = true;
+    // Spawn/wait failures stay errors. Keeping the deadline prefix lets timed-out
+    // and cancelled runs return whatever stdout/stderr tails were drained before
+    // the child process group was terminated.
+    let empty_captured = || CapturedRun {
+        stdout_tail: String::new(),
+        stderr_tail: String::new(),
+        success: false,
+        status_code: -1,
+        truncated: false,
+        truncation_reason: None,
+    };
+    match run_observed_with(&mut cmd, program, options, None, MAX_OUTPUT_BYTES, observer) {
         Ok(out) => {
             // The drain's own reason wins: it describes the whole stream. The
             // display cap only says this VIEW is a tail, which is a weaker and
             // separate claim.
             let cut_for_display = out.stdout.len() > tail_cap || out.stderr.len() > tail_cap;
+            let is_deadline = matches!(out.incomplete, Some(Incomplete::Deadline { .. }));
             let truncation_reason =
                 out.incomplete
                     .as_ref()
@@ -385,16 +423,26 @@ fn run_captured_as(
                     .or_else(|| {
                         cut_for_display.then(|| format!("only the last {tail_cap} bytes are shown"))
                     });
-            Ok(RunOutcome::Finished(CapturedRun {
+            let captured = CapturedRun {
                 stdout_tail: byte_tail(&out.stdout, tail_cap),
                 stderr_tail: byte_tail(&out.stderr, tail_cap),
                 success: out.success,
                 status_code: out.status_code,
                 truncated: truncation_reason.is_some(),
                 truncation_reason,
-            }))
+            };
+            if out.cancelled {
+                Ok(RunOutcome::Cancelled(captured))
+            } else if is_deadline {
+                Ok(RunOutcome::TimedOut(timeout, captured))
+            } else {
+                Ok(RunOutcome::Finished(captured))
+            }
         }
-        Err(e) if is_own_run_timeout(program, e.message()) => Ok(RunOutcome::TimedOut(timeout)),
+        Err(e) if is_cancellation(&e) => Ok(RunOutcome::Cancelled(empty_captured())),
+        Err(e) if is_own_run_timeout(program, e.message()) => {
+            Ok(RunOutcome::TimedOut(timeout, empty_captured()))
+        }
         Err(e) => Err(e),
     }
 }
@@ -1862,14 +1910,14 @@ fn run_admitted_inner(
     // breaks because the child was killed must not discard the prefix.
     let mut unread: Option<String> = None;
     match stdout.stop.take() {
-        Some(Stop::Broken(e)) if deadline_message.is_none() => {
+        Some(Stop::Broken(e)) if deadline_message.is_none() && !cancelled => {
             return Err(format!("Failed to read {label} output: {e}").into());
         }
         Some(Stop::Broken(e) | Stop::Undelivered(e)) => {
             stderr
                 .bytes
                 .extend_from_slice(format!("\n[stdout incomplete: {e}]").as_bytes());
-            if deadline_message.is_none() {
+            if deadline_message.is_none() && !cancelled {
                 unread = Some(e);
             }
         }

@@ -41,7 +41,8 @@
       const C = "/fixture/gamma";
       const D = "/fixture/delta";
       const E = "/fixture/epsilon";
-      const BRANCH = { [A]: "feat/search", [B]: "main", [C]: "main", [D]: "main", [E]: "main" };
+      const F = "/fixture/fork";
+      const BRANCH = { [A]: "feat/search", [B]: "main", [C]: "main", [D]: "main", [E]: "main", [F]: "main" };
       // What the Outgoing commits card reads: A is two commits ahead of its upstream,
       // B and C are level with theirs, D tracks nothing (so its count is unknown).
       const TRACKING = {
@@ -50,6 +51,7 @@
         [C]: { upstream: "origin/main", ahead_count: 0, behind_count: 0 },
         [D]: { upstream: null, ahead_count: 0, behind_count: 0 },
         [E]: { upstream: "origin/main", ahead_count: 3, behind_count: 0 },
+        [F]: { upstream: "upstream/main", ahead_count: 0, behind_count: 0 },
       };
       const branches = (path) => {
         const current = BRANCH[path];
@@ -129,6 +131,28 @@
       };
       // Never fetched before the failing read, and ahead of its upstream: the local check must show without gh.
       contexts[E] = { ...structuredClone(contexts[D]), owner: "acme", repo: "epsilon", html_url: "https://github.com/acme/epsilon", pull_requests: [] };
+      // Fork repository with two trusted GitHub remotes: upstream (github.com) and origin (GHES).
+      let forkDefaultRemote = "upstream";
+      const forkRemotes = [
+        { remote_name: "upstream", repo: { kind: "git_hub", host: "github.com", owner: "acme-org", name: "platform", full_path: "acme-org/platform" } },
+        { remote_name: "origin", repo: { kind: "git_hub", host: "github.acme.internal", owner: "ada", name: "platform", full_path: "ada/platform" } },
+      ];
+      const forkContextFor = (remoteName) => {
+        const active = remoteName || forkDefaultRemote;
+        const chosen = forkRemotes.find((r) => r.remote_name === active) ?? forkRemotes[0];
+        return {
+          available: true, cli_present: true, forge: structuredClone(chosen.repo), remote_name: chosen.remote_name,
+          available_remotes: structuredClone(forkRemotes), default_remote: forkDefaultRemote,
+          host: chosen.repo.host, owner: chosen.repo.owner, repo: chosen.repo.name, html_url: `https://${chosen.repo.host}/${chosen.repo.full_path}`,
+          pull_requests: chosen.remote_name === "upstream"
+            ? [pr(101, { title: "Upstream PR 101", url: "https://github.com/acme-org/platform/pull/101" })]
+            : [pr(202, { title: "Enterprise Fork PR 202", url: "https://github.acme.internal/ada/platform/pull/202" })],
+          prs_truncated: false, issues: [], issues_truncated: false, issues_error: null,
+          workflow_runs: [], runs_error: null, runs_truncated: false,
+          releases: [], releases_truncated: false, releases_error: null, warnings: [], error: null,
+        };
+      };
+      contexts[F] = forkContextFor("upstream");
       const workflowsFor = (path) => path === A
         ? { available: true, cli_present: true, truncated: true, error: null,
             workflows: Array.from({ length: 12 }, (_, i) => ({ id: i + 1, name: `Workflow ${i + 1}`, path: `.github/workflows/w${i + 1}.yml`, state: "active" })) }
@@ -194,6 +218,7 @@
           if (contextMode === "error") {
             return { ...structuredClone(contexts[a.repoPath]), available: false, pull_requests: [], issues: [], workflow_runs: [], releases: [], error: "gh: API rate limit exceeded" };
           }
+          if (a.repoPath === F) return forkContextFor(a.remoteName);
           return structuredClone(contexts[a.repoPath]);
         },
         cmd_github_pr_view: (a) => ({
@@ -265,6 +290,10 @@
         cmd_github_trigger_workflow: () => ({ policy: VERDICT, output: actionOutput }),
         cmd_github_rerun_run: () => ({ policy: null, output: "rerun queued by gh" }),
         cmd_github_cancel_run: () => ({ policy: null, output: "" }),
+        cmd_github_set_default_remote: (a) => {
+          if (a.repoPath === F) forkDefaultRemote = a.remoteName;
+          return { policy: VERDICT, output: a.remoteName };
+        },
         cmd_github_checkout_pr: () => ({ policy: VERDICT, output: "Switched to branch 'topic-4'" }),
         cmd_github_open_pr_worktree: (a) => ({
           policy: VERDICT,
@@ -914,6 +943,34 @@
           await input($('input[aria-label="Release tag"]', releases()), "v3.0.2");
           check("a typed release message survives a tag edit, even one starting with Release", () =>
             $('input[aria-label="Release message"]', releases())?.value === "Release notes: login hotfix");
+
+          // ---- Multi-remote switcher, default remote and Set as default ---------------------
+          check("a single-remote repository keeps the clean single-slug header without a switcher", () =>
+            !$('[data-testid="remote-forge-switcher"]'));
+          await repoStore.openRepo(F);
+          await until(() => !!$('[data-testid="remote-forge-switcher"]') && text().includes("Upstream PR 101"));
+          await settle();
+          const remoteSelect = () => $('[data-testid="remote-forge-switcher"] select');
+          check("a fork repository opens on upstream and marks it as the default remote", () =>
+            remoteSelect()?.value === "upstream" &&
+            [...remoteSelect().options].some((o) => o.value === "upstream" && o.textContent.includes("default")) &&
+            [...remoteSelect().options].some((o) => o.value === "origin" && o.textContent.includes("github.acme.internal")));
+          check("the default remote offers no Set as default", () => !$('[data-testid="remote-set-default-btn"]'));
+          remoteSelect().value = "origin";
+          remoteSelect().dispatchEvent(new Event("change", { bubbles: true }));
+          await until(() => text().includes("Enterprise Fork PR 202"));
+          await settle();
+          check("selecting origin reloads the panel for origin", () =>
+            lastArgs("cmd_remote_context")?.remoteName === "origin" && remoteSelect()?.value === "origin");
+          check("a non-default selected remote offers Set as default", () =>
+            !!$('[data-testid="remote-set-default-btn"]'));
+          $('[data-testid="remote-set-default-btn"]').click();
+          await until(() => count("cmd_github_set_default_remote") >= 1 && text().includes("Set origin as the default remote"));
+          await settle();
+          check("Set as default calls cmd_github_set_default_remote and the default moves", () =>
+            lastArgs("cmd_github_set_default_remote")?.repoPath === F &&
+            lastArgs("cmd_github_set_default_remote")?.remoteName === "origin" &&
+            !$('[data-testid="remote-set-default-btn"]'));
 
           check("no window.open anywhere", () => windowOpens.length === 0);
           check("every IPC call had a fixture", () => unexpected.length === 0);

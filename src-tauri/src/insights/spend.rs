@@ -594,6 +594,10 @@ pub fn validate_breaker_config(cfg: &SpendBreakerConfig) -> Result<(), String> {
     Ok(())
 }
 
+pub fn load_breaker_config() -> SpendBreakerConfig {
+    load_breaker_config_in_dir(effective_config_dir().as_deref())
+}
+
 pub fn load_breaker_config_in_dir(config_dir: Option<&Path>) -> SpendBreakerConfig {
     let Some(dir) = config_dir else {
         return SpendBreakerConfig::default();
@@ -1145,15 +1149,21 @@ fn parse_usage_detail(detail_json: Option<&str>) -> Option<ParsedUsageDetail> {
 }
 
 /// Evaluates solo daily/session runaway circuit breakers (100% local & free in Primary).
+///
+/// Session-cap trips apply only to the matching `active_session_id` so that a
+/// historical tripped session from earlier in the month never locks out new
+/// sessions in the same repository.
 pub fn evaluate_breakers(
     breakers: &SpendBreakerConfig,
     today_cost_usd: f64,
     sessions: &[SessionSpendRow],
+    active_session_id: Option<&str>,
 ) -> SpendBreakerStatus {
     evaluate_breakers_at(
         breakers,
         today_cost_usd,
         sessions,
+        active_session_id,
         crate::ledger::ids::now_millis(),
     )
 }
@@ -1163,22 +1173,48 @@ pub fn evaluate_breakers_at(
     breakers: &SpendBreakerConfig,
     today_cost_usd: f64,
     sessions: &[SessionSpendRow],
+    active_session_id: Option<&str>,
     now_ms: u64,
 ) -> SpendBreakerStatus {
+    evaluate_breakers_detailed_at(
+        breakers,
+        today_cost_usd,
+        sessions,
+        active_session_id,
+        now_ms,
+    )
+    .0
+}
+
+/// Like [`evaluate_breakers_at`], but also returns every session whose spend is
+/// over its (waiver-adjusted) per-session cap, regardless of which session is
+/// active. Used to mark rows in the spend summary for display only; gating
+/// decisions read `SpendBreakerStatus::tripped_sessions`, which is scoped to
+/// the active session.
+fn evaluate_breakers_detailed_at(
+    breakers: &SpendBreakerConfig,
+    today_cost_usd: f64,
+    sessions: &[SessionSpendRow],
+    active_session_id: Option<&str>,
+    now_ms: u64,
+) -> (SpendBreakerStatus, Vec<String>) {
     let active_waivers = prune_expired_waivers(&breakers.active_waivers, now_ms);
     if !breakers.enabled {
-        return SpendBreakerStatus {
-            armed: false,
-            tripped: false,
-            daily_tripped: false,
-            tripped_sessions: Vec::new(),
-            reason: None,
-            waived: false,
-            daily_waived: false,
-            waived_sessions: Vec::new(),
-            active_waivers,
-            effective_daily_cap_usd: breakers.daily_cap_usd,
-        };
+        return (
+            SpendBreakerStatus {
+                armed: false,
+                tripped: false,
+                daily_tripped: false,
+                tripped_sessions: Vec::new(),
+                reason: None,
+                waived: false,
+                daily_waived: false,
+                waived_sessions: Vec::new(),
+                active_waivers,
+                effective_daily_cap_usd: breakers.daily_cap_usd,
+            },
+            Vec::new(),
+        );
     }
 
     let mut daily_snoozed = false;
@@ -1233,7 +1269,7 @@ pub fn evaluate_breakers_at(
     }
     let waived_sessions: Vec<String> = waived_session_set.into_iter().collect();
 
-    let tripped_sessions: Vec<String> = breakers
+    let over_cap_sessions: Vec<String> = breakers
         .session_cap_usd
         .map(|cap| {
             sessions
@@ -1250,6 +1286,18 @@ pub fn evaluate_breakers_at(
                 .collect()
         })
         .unwrap_or_default();
+    // Session-cap trips only gate the active session: a historical session that
+    // tripped earlier in the period must never lock out unrelated new sessions,
+    // and a missing/blank active session id never matches any session.
+    let active_sid = active_session_id.map(str::trim).filter(|s| !s.is_empty());
+    let tripped_sessions: Vec<String> = match active_sid {
+        Some(target_sid) => over_cap_sessions
+            .iter()
+            .filter(|sid| sid.as_str() == target_sid)
+            .cloned()
+            .collect(),
+        None => Vec::new(),
+    };
 
     let tripped = daily_tripped || !tripped_sessions.is_empty();
     let waived = !active_waivers.is_empty();
@@ -1261,8 +1309,8 @@ pub fn evaluate_breakers_at(
         ))
     } else if !tripped_sessions.is_empty() {
         Some(format!(
-            "{} session(s) reached the ${:.2} per-session runaway cap.",
-            tripped_sessions.len(),
+            "Session {} reached the ${:.2} per-session runaway cap.",
+            tripped_sessions[0],
             breakers.session_cap_usd.unwrap_or(0.0)
         ))
     } else if waived {
@@ -1275,18 +1323,21 @@ pub fn evaluate_breakers_at(
         None
     };
 
-    SpendBreakerStatus {
-        armed: true,
-        tripped,
-        daily_tripped,
-        tripped_sessions,
-        reason,
-        waived,
-        daily_waived,
-        waived_sessions,
-        active_waivers,
-        effective_daily_cap_usd,
-    }
+    (
+        SpendBreakerStatus {
+            armed: true,
+            tripped,
+            daily_tripped,
+            tripped_sessions,
+            reason,
+            waived,
+            daily_waived,
+            waived_sessions,
+            active_waivers,
+            effective_daily_cap_usd,
+        },
+        over_cap_sessions,
+    )
 }
 
 fn read_recent_audit_events(repo_str: &str) -> Vec<SpendBreakerAuditEvent> {
@@ -1330,6 +1381,16 @@ pub fn spend_summary_in_dir(
     today_override: Option<&str>,
     period_override: Option<&str>,
 ) -> Result<SpendSummary, CommandError> {
+    spend_summary_in_dir_for_session(repo_path, config_dir, today_override, period_override, None)
+}
+
+fn spend_summary_in_dir_for_session(
+    repo_path: &str,
+    config_dir: Option<&Path>,
+    today_override: Option<&str>,
+    period_override: Option<&str>,
+    active_session_id: Option<&str>,
+) -> Result<SpendSummary, CommandError> {
     let resolved = crate::engine::git_cli::validate_repo(repo_path)?;
     let repo_str = resolved.to_string_lossy().into_owned();
     let (default_today, default_period) = utc_today_and_period();
@@ -1370,7 +1431,7 @@ pub fn spend_summary_in_dir(
     struct LedgerUsageRow {
         id: i64,
         ts_utc: String,
-        session_id: String,
+        session_id: Option<String>,
         agent_kind: String,
         is_today: bool,
         detail: ParsedUsageDetail,
@@ -1392,16 +1453,20 @@ pub fn spend_summary_in_dir(
                 return;
             };
             let agent_kind = sanitize_agent_kind(ev.actor_id.as_deref().unwrap_or(&ev.actor_kind));
-            let sid = ev
+            // Blank/missing session ids still count toward daily and monthly
+            // totals but are never bucketed into a synthetic "unknown"
+            // session, which would otherwise trip the per-session cap for
+            // unrelated sessions.
+            let sid: Option<String> = ev
                 .session_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("unknown")
-                .to_string();
+                .map(str::to_string);
+            let dedup_sid = sid.clone().unwrap_or_default();
             if detail.cost_nano_usd.is_some() {
                 for mid in &detail.message_ids {
-                    authoritative_keys.insert((sid.clone(), mid.clone()));
+                    authoritative_keys.insert((dedup_sid.clone(), mid.clone()));
                 }
             }
             let is_today = ev.ts_utc.starts_with(today_prefix);
@@ -1421,24 +1486,25 @@ pub fn spend_summary_in_dir(
     // transcript rows superseded by an authoritative row.
     let mut seen_authoritative: HashSet<(String, String)> = HashSet::new();
     for row in rows {
+        let dedup_sid = row.session_id.clone().unwrap_or_default();
         if row.detail.cost_nano_usd.is_some() {
             if !row.detail.message_ids.is_empty()
                 && row
                     .detail
                     .message_ids
                     .iter()
-                    .all(|mid| seen_authoritative.contains(&(row.session_id.clone(), mid.clone())))
+                    .all(|mid| seen_authoritative.contains(&(dedup_sid.clone(), mid.clone())))
             {
                 continue;
             }
             for mid in &row.detail.message_ids {
-                seen_authoritative.insert((row.session_id.clone(), mid.clone()));
+                seen_authoritative.insert((dedup_sid.clone(), mid.clone()));
             }
         } else if row
             .detail
             .message_ids
             .iter()
-            .any(|mid| authoritative_keys.contains(&(row.session_id.clone(), mid.clone())))
+            .any(|mid| authoritative_keys.contains(&(dedup_sid.clone(), mid.clone())))
         {
             // Already accounted for by an authoritative Mavi/provider cost row for this session & message.
             continue;
@@ -1465,7 +1531,10 @@ pub fn spend_summary_in_dir(
         total_cache_read = total_cache_read.saturating_add(usage.cache_read);
         total_cache_creation = total_cache_creation.saturating_add(usage.cache_creation);
 
-        let entry = by_session.entry(row.session_id).or_default();
+        let Some(session_id) = row.session_id else {
+            continue;
+        };
+        let entry = by_session.entry(session_id).or_default();
         if entry.agent_kind.is_empty() {
             entry.agent_kind = row.agent_kind;
         }
@@ -1531,12 +1600,15 @@ pub fn spend_summary_in_dir(
     });
 
     let today_cost_usd = nano_to_usd(today_nano);
-    let breaker_status = evaluate_breakers(&breakers, today_cost_usd, &sessions);
+    let (breaker_status, over_cap_sessions) = evaluate_breakers_detailed_at(
+        &breakers,
+        today_cost_usd,
+        &sessions,
+        active_session_id,
+        crate::ledger::ids::now_millis(),
+    );
     for row in &mut sessions {
-        row.tripped = breaker_status
-            .tripped_sessions
-            .iter()
-            .any(|sid| sid == &row.session_id);
+        row.tripped = over_cap_sessions.iter().any(|sid| sid == &row.session_id);
     }
     let recent_audit_events = read_recent_audit_events(&repo_str);
 
@@ -1764,19 +1836,26 @@ fn resolve_git_root_from_path(raw: &str) -> Option<String> {
     None
 }
 
-/// Fail-closed PreToolUse circuit-breaker gate.
-pub fn hook_refusal_in_dir(
-    cwd: &str,
+fn hook_refusal_for_repo_root(
+    repo_root: &str,
     session_id: &str,
+    breakers: &SpendBreakerConfig,
     config_dir: Option<&Path>,
 ) -> Option<String> {
-    let repo_root = resolve_git_root_from_path(cwd)?;
-    let breakers = load_breaker_config_in_dir(config_dir);
-    if !breakers.enabled {
-        return None;
-    }
-    let Ok(summary) = spend_summary_in_dir(&repo_root, config_dir, None, None) else {
-        return None;
+    let summary = match spend_summary_in_dir_for_session(
+        repo_root,
+        config_dir,
+        None,
+        None,
+        Some(session_id),
+    ) {
+        Ok(summary) => summary,
+        Err(err) => {
+            return Some(format!(
+                "spend_breaker_tripped: Could not verify local AI spend ledger ({}). Raise or disable the solo spend circuit breaker in Settings to resume.",
+                err.message()
+            ));
+        }
     };
     if summary.breaker_status.daily_tripped {
         let detail = summary
@@ -1803,6 +1882,25 @@ pub fn hook_refusal_in_dir(
     None
 }
 
+/// Fail-closed PreToolUse circuit-breaker gate.
+pub fn hook_refusal_in_dir(
+    cwd: &str,
+    session_id: &str,
+    config_dir: Option<&Path>,
+) -> Option<String> {
+    let breakers = load_breaker_config_in_dir(config_dir);
+    if !breakers.enabled {
+        return None;
+    }
+    let Some(repo_root) = resolve_git_root_from_path(cwd) else {
+        return Some(
+            "spend_breaker_tripped: Could not resolve git repository root to verify AI spend limits. Raise or disable the solo spend circuit breaker in Settings to resume."
+                .to_string(),
+        );
+    };
+    hook_refusal_for_repo_root(&repo_root, session_id, &breakers, config_dir)
+}
+
 /// Checks `cwd` first, then falls back to `file_path`.
 pub fn hook_refusal_for_target_in_dir(
     cwd: &str,
@@ -1810,20 +1908,48 @@ pub fn hook_refusal_for_target_in_dir(
     session_id: &str,
     config_dir: Option<&Path>,
 ) -> Option<String> {
-    hook_refusal_in_dir(cwd, session_id, config_dir).or_else(|| {
+    let breakers = load_breaker_config_in_dir(config_dir);
+    if !breakers.enabled {
+        return None;
+    }
+    let cwd_root = resolve_git_root_from_path(cwd);
+    let file_root = {
         let raw = file_path.trim();
         if raw.is_empty() {
-            return None;
-        }
-        let target = Path::new(raw);
-        let candidate = if target.is_absolute() || cwd.trim().is_empty() {
-            target.to_path_buf()
+            None
         } else {
-            Path::new(cwd.trim()).join(target)
-        };
-        let candidate_str = candidate.to_string_lossy();
-        hook_refusal_in_dir(&candidate_str, session_id, config_dir)
-    })
+            let target = Path::new(raw);
+            let candidate = if target.is_absolute() || cwd.trim().is_empty() {
+                target.to_path_buf()
+            } else {
+                Path::new(cwd.trim()).join(target)
+            };
+            resolve_git_root_from_path(&candidate.to_string_lossy())
+        }
+    };
+    match (cwd_root, file_root) {
+        (Some(c_root), Some(f_root)) => {
+            if let Some(refusal) =
+                hook_refusal_for_repo_root(&c_root, session_id, &breakers, config_dir)
+            {
+                return Some(refusal);
+            }
+            if f_root != c_root {
+                return hook_refusal_for_repo_root(&f_root, session_id, &breakers, config_dir);
+            }
+            None
+        }
+        (Some(c_root), None) => {
+            hook_refusal_for_repo_root(&c_root, session_id, &breakers, config_dir)
+        }
+        (None, Some(f_root)) => {
+            hook_refusal_for_repo_root(&f_root, session_id, &breakers, config_dir)
+        }
+        (None, None) => Some(
+            "spend_breaker_tripped: Could not resolve git repository root to verify AI spend limits. Raise or disable the solo spend circuit breaker in Settings to resume."
+                .to_string(),
+        ),
+    }
 }
 
 /// Production hook entry point reading `effective_config_dir()`.
@@ -2207,10 +2333,17 @@ mod tests {
         assert!(summary.breaker_status.armed);
         assert!(summary.breaker_status.tripped);
         assert!(summary.breaker_status.daily_tripped);
-        assert_eq!(
-            summary.breaker_status.tripped_sessions,
-            vec!["sess-runaway"]
+        assert!(
+            summary.breaker_status.tripped_sessions.is_empty(),
+            "repository-wide summary without active session_id must not report a month-wide session trip"
         );
+        let session_status = evaluate_breakers(
+            &summary.breakers,
+            summary.today_cost_usd,
+            &summary.sessions,
+            Some("sess-runaway"),
+        );
+        assert_eq!(session_status.tripped_sessions, vec!["sess-runaway"]);
 
         let refusal = hook_refusal_in_dir(&repo_str, "sess-runaway", Some(dir.path()))
             .expect("tripped spend breaker must refuse PreToolUse hook");
@@ -2240,6 +2373,163 @@ mod tests {
             file_refusal.contains("spend_breaker_tripped"),
             "{file_refusal}"
         );
+    }
+
+    #[test]
+    fn hook_refusal_fails_closed_on_missing_git_root_and_ledger_read_error() {
+        let cfg_dir = tempfile::tempdir().unwrap();
+        save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(25.0),
+                session_cap_usd: Some(5.0),
+                active_waivers: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        // Missing git root while armed must fail closed.
+        let non_git = tempfile::tempdir().unwrap();
+        let non_git_str = non_git.path().to_string_lossy().into_owned();
+        let root_refusal = hook_refusal_in_dir(&non_git_str, "sess-1", Some(cfg_dir.path()))
+            .expect("armed breaker must fail closed when git root cannot be resolved");
+        assert!(
+            root_refusal.contains("spend_breaker_tripped"),
+            "{root_refusal}"
+        );
+
+        // Corrupt ledger while armed must fail closed rather than returning None.
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let ledger_dir = repo.path().join(".devcouncil");
+        std::fs::create_dir_all(&ledger_dir).unwrap();
+        std::fs::write(ledger_dir.join("ledger.sqlite"), b"not-a-valid-sqlite-db").unwrap();
+
+        let ledger_refusal = hook_refusal_in_dir(&repo_str, "sess-1", Some(cfg_dir.path()))
+            .expect("armed breaker must fail closed on ledger read failure");
+        assert!(
+            ledger_refusal.contains("spend_breaker_tripped"),
+            "{ledger_refusal}"
+        );
+
+        // Disabling the breaker allows both paths cleanly.
+        save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &SpendBreakerConfig {
+                enabled: false,
+                daily_cap_usd: Some(25.0),
+                session_cap_usd: Some(5.0),
+                active_waivers: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(hook_refusal_in_dir(&non_git_str, "sess-1", Some(cfg_dir.path())).is_none());
+        assert!(hook_refusal_in_dir(&repo_str, "sess-1", Some(cfg_dir.path())).is_none());
+    }
+
+    #[test]
+    fn session_cap_is_scoped_to_active_session_and_never_collapses_empty_ids_into_unknown() {
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // High daily cap ($100), tight session cap ($0.50).
+        save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(100.0),
+                session_cap_usd: Some(0.5),
+                active_waivers: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let (today, period) = utc_today_and_period();
+        // Old session that tripped the $0.50 session cap ($1.35).
+        append(Draft {
+            repo_path: repo_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("sess-old-tripped".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input": 200_000, "output": 50_000, "cache_read": 0, "cache_creation": 0 }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Two events with empty/missing session_id that together exceed $0.50:
+        // must NOT be collapsed into an "unknown" session bucket.
+        for sid in [None, Some("   ".to_string())] {
+            append(Draft {
+                repo_path: repo_str.clone(),
+                action: "session.usage".into(),
+                actor_kind: Some(ActorKind::Agent),
+                actor_id: Some("claude".into()),
+                session_id: sid,
+                outcome: Some(Outcome::Ok),
+                detail_json: Some(
+                    serde_json::json!({
+                        "model": "claude-sonnet-4-6",
+                        "usage": { "input": 100_000, "output": 20_000, "cache_read": 0, "cache_creation": 0 }
+                    })
+                    .to_string(),
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        let summary =
+            spend_summary_in_dir(&repo_str, Some(cfg_dir.path()), Some(&today), Some(&period))
+                .unwrap();
+        assert!(
+            !summary.sessions.iter().any(|s| s.session_id == "unknown"),
+            "empty session_id events must never collapse into 'unknown': {:?}",
+            summary.sessions
+        );
+        assert!(
+            !summary.breaker_status.tripped,
+            "old tripped session must not keep month-wide breaker tripped when daily cap is not met"
+        );
+
+        // The tripped session itself IS blocked.
+        let old_refusal = hook_refusal_in_dir(&repo_str, "sess-old-tripped", Some(cfg_dir.path()))
+            .expect("matching tripped session must be refused");
+        assert!(
+            old_refusal.contains("spend_breaker_tripped"),
+            "{old_refusal}"
+        );
+
+        // A freshly launched session is NOT blocked by the old session.
+        assert!(
+            hook_refusal_in_dir(&repo_str, "sess-fresh-today", Some(cfg_dir.path())).is_none(),
+            "old tripped session must not block a newly launched session"
+        );
+        // Empty session_id is also not falsely blocked by "unknown".
+        assert!(hook_refusal_in_dir(&repo_str, "", Some(cfg_dir.path())).is_none());
     }
 
     #[test]
@@ -2982,7 +3272,7 @@ mod tests {
             session_cap_usd: None,
             active_waivers: vec![expired_waiver],
         };
-        let status = evaluate_breakers_at(&cfg_with_expired, 2.0, &[], now_ms);
+        let status = evaluate_breakers_at(&cfg_with_expired, 2.0, &[], None, now_ms);
         assert!(status.daily_tripped);
         assert!(!status.waived);
         assert!(status.active_waivers.is_empty());
@@ -3008,12 +3298,12 @@ mod tests {
                 created_at_utc: None,
             }],
         };
-        let under = evaluate_breakers_at(&cfg, 30.0, &[], now_ms);
+        let under = evaluate_breakers_at(&cfg, 30.0, &[], None, now_ms);
         assert!(!under.daily_tripped);
         assert!(under.waived);
         assert_eq!(under.effective_daily_cap_usd, Some(35.0));
 
-        let over = evaluate_breakers_at(&cfg, 36.0, &[], now_ms);
+        let over = evaluate_breakers_at(&cfg, 36.0, &[], None, now_ms);
         assert!(over.daily_tripped);
         assert!(over.tripped);
         assert_eq!(over.effective_daily_cap_usd, Some(35.0));

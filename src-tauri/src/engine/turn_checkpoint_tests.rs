@@ -923,6 +923,83 @@ fn diff_output_is_bounded_and_redacted() {
     assert!(!diff.patch.contains(&secret()));
 }
 
+#[test]
+fn diff_redacts_multiline_pem_private_key_blocks() {
+    let cases = [
+        ("RSA", "rsa_cp_body_line_1", "rsa_cp_body_line_2"),
+        ("EC", "ec_cp_body_line_1", "ec_cp_body_line_2"),
+        (
+            "OPENSSH",
+            "openssh_cp_body_line_1",
+            "openssh_cp_body_line_2",
+        ),
+    ];
+    for (idx, (label, line1, line2)) in cases.iter().enumerate() {
+        let dir = init();
+        let rig = rig(41_000_000 + (idx as u64) * 1_000);
+        let pem = format!(
+            "-----BEGIN {label} PRIVATE KEY-----\n{line1}\n{line2}\n-----END {label} PRIVATE KEY-----\n"
+        );
+        std::fs::write(
+            dir.path().join("tracked.txt"),
+            format!("before\n{pem}after\n"),
+        )
+        .unwrap();
+        let taken = take(&dir, &rig.cfg);
+        let diff = diff_turn_checkpoint(&path_of(&dir), &taken.id.unwrap(), None).unwrap();
+        assert!(diff.redacted, "expected redacted=true for {label} PEM");
+        assert!(
+            !diff.patch.contains(line1) && !diff.patch.contains(line2),
+            "{label} PEM body leaked in checkpoint diff: {}",
+            diff.patch
+        );
+        assert!(
+            diff.patch.contains("<private key redacted>"),
+            "expected placeholder in checkpoint diff for {label} PEM: {}",
+            diff.patch
+        );
+    }
+}
+
+#[test]
+fn diff_output_scrubs_multiline_pem_private_key_blocks() {
+    let dir = init();
+    let rig = rig(40_000_000);
+    let pem_head = concat!("-----BEGIN EC PRIVATE", " KEY-----");
+    let pem_end = concat!("-----END EC PRIVATE", " KEY-----");
+    let body1 = "MHcCAQEEIExampleEcPrivateKeyBodyLineOne1234567890";
+    let body2 = "oAoGCCqGSM49AwEHoUQDQgAEExampleEcKeyBodyLineTwo==";
+    std::fs::write(
+        dir.path().join("tracked.txt"),
+        format!("{pem_head}\n{body1}\n{body2}\n{pem_end}\nafter-key-marker\n"),
+    )
+    .unwrap();
+    let taken = take(&dir, &rig.cfg);
+    let diff = diff_turn_checkpoint(&path_of(&dir), &taken.id.unwrap(), None).unwrap();
+    assert!(diff.redacted);
+    assert!(
+        !diff.patch.contains(body1),
+        "PEM body1 leaked: {}",
+        diff.patch
+    );
+    assert!(
+        !diff.patch.contains(body2),
+        "PEM body2 leaked: {}",
+        diff.patch
+    );
+    assert!(
+        !diff.patch.contains(pem_end),
+        "PEM footer leaked: {}",
+        diff.patch
+    );
+    assert!(
+        diff.patch.contains("+after-key-marker"),
+        "line after PEM block should survive: {}",
+        diff.patch
+    );
+    assert!(!dc_redact::contains_secret(&diff.patch));
+}
+
 // ── adversarial worktrees ────────────────────────────────────────────────────
 
 #[cfg(unix)]
@@ -1656,4 +1733,49 @@ fn restore_turn_checkpoint_files_restores_only_selected_paths_and_validates_boun
         "b-good-keep\n"
     );
     assert!(!root.join("src/added_later.txt").exists());
+}
+
+#[test]
+fn turn_end_triggers_catch_up_only_for_trusted_repos() {
+    let dir = init();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root_str = root.to_string_lossy().into_owned();
+    crate::test_support::trust_repo(&root);
+
+    let mut triggered = Vec::new();
+    // TurnStart never triggers catch-up.
+    assert!(!maybe_trigger_turn_end_catch_up_with(
+        TurnEvent::TurnStart,
+        &root_str,
+        |path| {
+            triggered.push(path.to_string());
+            true
+        }
+    ));
+    assert!(triggered.is_empty());
+
+    // TurnEnd triggers catch-up for a trusted repo.
+    assert!(maybe_trigger_turn_end_catch_up_with(
+        TurnEvent::TurnEnd,
+        &root_str,
+        |path| {
+            triggered.push(path.to_string());
+            true
+        }
+    ));
+    assert_eq!(triggered, vec![root_str.clone()]);
+
+    // Untrusted repo never triggers catch-up even on TurnEnd.
+    crate::test_support::name_a_program(&root);
+    let _ = crate::repository_trust::revoke(&root_str);
+    triggered.clear();
+    assert!(!maybe_trigger_turn_end_catch_up_with(
+        TurnEvent::TurnEnd,
+        &root_str,
+        |path| {
+            triggered.push(path.to_string());
+            true
+        }
+    ));
+    assert!(triggered.is_empty());
 }

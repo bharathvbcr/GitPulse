@@ -342,7 +342,7 @@ pub(crate) fn build_session_digest(
     }
 
     let raw = sections.join("\n\n");
-    let redacted = dc_redact::redact_secrets(&raw);
+    let redacted = crate::ledger::redact::text(&raw);
     if redacted.len() <= MAX_DIGEST_BYTES {
         return Ok(SessionDigest {
             text: redacted,
@@ -384,6 +384,11 @@ fn read_capped(mut reader: impl Read, cap: usize) -> (Vec<u8>, bool) {
         }
     }
     (out, truncated)
+}
+
+fn format_claude_stderr_detail(stderr_bytes: &[u8]) -> String {
+    let stderr_text = crate::ledger::redact::text(&String::from_utf8_lossy(stderr_bytes));
+    single_line_preview(stderr_text.trim(), 300)
 }
 
 fn run_claude_summary(
@@ -466,8 +471,7 @@ fn run_claude_summary(
     })?;
 
     if !status.success() {
-        let stderr_text = dc_redact::redact_secrets(&String::from_utf8_lossy(&stderr_bytes));
-        let detail = single_line_preview(stderr_text.trim(), 300);
+        let detail = format_claude_stderr_detail(&stderr_bytes);
         return Err(CommandError::plain(if detail.is_empty() {
             format!("Claude failed to summarize this session ({status}).")
         } else {
@@ -660,6 +664,75 @@ mod tests {
         let transcript = format!("User: Please rotate {token}");
         let digest = build_session_digest(None, None, &[], &[], Some(&transcript)).unwrap();
         assert!(!digest.text.contains(&token));
+    }
+
+    #[test]
+    fn redacts_multiline_pem_blocks_from_digest_and_stderr_preview() {
+        for (label, line1, line2) in [
+            ("RSA", "rsa_summary_body_1", "rsa_summary_body_2"),
+            ("EC", "ec_summary_body_1", "ec_summary_body_2"),
+            (
+                "OPENSSH",
+                "openssh_summary_body_1",
+                "openssh_summary_body_2",
+            ),
+        ] {
+            let pem = format!(
+                "-----BEGIN {label} PRIVATE KEY-----\n{line1}\n{line2}\n-----END {label} PRIVATE KEY-----"
+            );
+            let transcript = format!("User: inspect key\n{pem}\nDone");
+            let digest = build_session_digest(None, None, &[], &[], Some(&transcript)).unwrap();
+            assert!(
+                !digest.text.contains(line1) && !digest.text.contains(line2),
+                "{label} PEM body leaked into session digest: {}",
+                digest.text
+            );
+            assert!(
+                digest.text.contains("<private key redacted>"),
+                "expected placeholder in session digest for {label} PEM: {}",
+                digest.text
+            );
+
+            let stderr_raw = format!("error reading key:\n{pem}\nexit 1");
+            let detail = format_claude_stderr_detail(stderr_raw.as_bytes());
+            assert!(
+                !detail.contains(line1) && !detail.contains(line2),
+                "{label} PEM body leaked into stderr preview: {detail}"
+            );
+            assert!(
+                detail.contains("<private key redacted>"),
+                "expected placeholder in stderr preview for {label} PEM: {detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_multiline_pem_private_keys_from_digest() {
+        let pem_head = concat!("-----BEGIN RSA PRIVATE", " KEY-----");
+        let pem_end = concat!("-----END RSA PRIVATE", " KEY-----");
+        let body1 = "MIIEowIBAAKCAQEAMaviDigestPemBodyLineOne12345678";
+        let body2 = "MaviDigestPemBodyLineTwo9876543210ABCDEF==";
+        let transcript = format!(
+            "User: Pasted deploy key:\n{pem_head}\n{body1}\n{body2}\n{pem_end}\nAssistant: Rotating now."
+        );
+        let digest = build_session_digest(None, None, &[], &[], Some(&transcript)).unwrap();
+        assert!(
+            !digest.text.contains(body1),
+            "PEM body1 leaked: {}",
+            digest.text
+        );
+        assert!(
+            !digest.text.contains(body2),
+            "PEM body2 leaked: {}",
+            digest.text
+        );
+        assert!(
+            !digest.text.contains(pem_end),
+            "PEM footer leaked: {}",
+            digest.text
+        );
+        assert!(digest.text.contains("Assistant: Rotating now."));
+        assert!(!dc_redact::contains_secret(&digest.text));
     }
 
     #[test]

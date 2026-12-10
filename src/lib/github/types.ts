@@ -72,6 +72,7 @@ export interface GitHubRunsReport {
   available: boolean;
   checked: boolean;
   cli_present: boolean;
+  host?: string;
   owner: string;
   repo: string;
   runs: WorkflowRunInfo[];
@@ -154,6 +155,23 @@ export interface WorkflowRunsPage {
   has_more: boolean;
   next_cursor?: string | null;
   warning?: string | null;
+}
+
+/** One repository returned by `gh repo list` for the clone picker. */
+export interface GitHubRepoItem {
+  name_with_owner: string;
+  description: string;
+  url: string;
+  ssh_url: string;
+  is_private: boolean;
+  updated_at: string;
+}
+
+/** Wire shape of `cmd_github_list_repos`. */
+export interface GitHubRepoListReport {
+  cli_present: boolean;
+  repos: GitHubRepoItem[];
+  error: string | null;
 }
 
 /** One executed (or skipped) step of a local CI run. */
@@ -474,6 +492,15 @@ export type PrPendingReviewAction =
       review_id: string;
       pending_count: number;
     };
+/** One discovered trusted GitHub fetch remote. Mirrors `GitHubRemoteOption` in src-tauri/src/github/mod.rs. */
+export interface GitHubRemoteOption {
+  name: string;
+  host: string;
+  owner: string;
+  repo: string;
+  html_url: string;
+  is_default: boolean;
+}
 
 /**
  * The full GitHub context payload. Kept for backward compatibility and
@@ -483,6 +510,10 @@ export interface GitHubContext extends GitHubContextBase {
   cli_present: boolean;
   host: string;
   html_url: string;
+  /** Git remote name that produced this context (e.g. `upstream`, `origin`). */
+  remote_name?: string;
+  /** All trusted GitHub fetch remotes discovered for this repository. */
+  remotes?: GitHubRemoteOption[];
   pull_requests: PullRequestInfo[];
   /** True when more open PRs exist than the display cap kept. */
   prs_truncated?: boolean;
@@ -509,6 +540,8 @@ export interface RemoteContext extends GitHubContextBase {
   forge: ForgeRepoRef | null;
   remote_name: string | null;
   available_remotes: NamedForgeRemote[];
+  /** The remote chosen when none is requested (`gh-resolved = base`, then `upstream`, `origin`, first listed). */
+  default_remote?: string | null;
   capabilities: ForgeCapabilities;
   host: string;
   html_url: string;

@@ -13,7 +13,7 @@ pub mod acp;
 mod adv_w3l2_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod adv_w4b_tests;
-mod agent_connect;
+pub mod agent_connect;
 pub mod agent_env;
 mod agent_mailbox;
 pub mod ai;
@@ -1179,6 +1179,7 @@ pub fn run() {
             cmd_submodule_change,
             cmd_discard_changes,
             cmd_remote_context,
+            cmd_github_list_repos,
             cmd_github_runs,
             cmd_github_prs_page,
             cmd_github_issues_page,
@@ -1212,6 +1213,7 @@ pub fn run() {
             cmd_github_trigger_workflow,
             cmd_github_rerun_run,
             cmd_github_cancel_run,
+            cmd_github_set_default_remote,
             cmd_ci_local,
             cmd_watch_repo,
             cmd_unwatch_repo,
@@ -1230,6 +1232,12 @@ pub fn run() {
             cmd_add_worktree,
             cmd_preview_worktree_hooks,
             cmd_approve_worktree_hooks,
+            cmd_detect_competitor_hooks,
+            cmd_import_competitor_hooks,
+            cmd_save_worktree_hooks,
+            cmd_read_worktree_include,
+            cmd_save_worktree_include,
+            cmd_run_worktree_action,
             cmd_remove_worktree,
             cmd_lock_worktree,
             cmd_unlock_worktree,
@@ -1325,6 +1333,7 @@ pub fn run() {
             cmd_terminal_console_context,
             cmd_terminal_policy_preview,
             cmd_manvi_run_action,
+            cmd_manvi_cancel_action,
             cmd_take_pending_open,
             cmd_set_recent_menu,
             desktop::cmd_set_menu_state,
@@ -1478,6 +1487,8 @@ pub fn run() {
             cmd_config_import,
             supervisor::cmd_degraded_subsystems,
             daemon_lock::cmd_daemon_status,
+            desktop::wayloded::cmd_wayloded_supervise,
+            desktop::wayloded::cmd_wayloded_status,
             // Multi-forge account & keychain management
             cmd_forge_accounts_list,
             cmd_forge_account_save,
@@ -1524,6 +1535,8 @@ pub fn run() {
             // Wave-3 endpoints (12)
             tool_config::cmd_custom_launchers_list,
             tool_config::cmd_custom_launchers_save,
+            tool_config::cmd_imported_mcp_servers_list,
+            tool_config::cmd_imported_mcp_servers_save,
             engine::best_of_n::cmd_best_of_n_list,
             engine::best_of_n::cmd_best_of_n_start,
             engine::best_of_n::cmd_best_of_n_record_run,
@@ -1535,6 +1548,7 @@ pub fn run() {
             mcp::inspector::cmd_mcp_inspector_recent,
             mcp::inspector::cmd_mcp_inspector_stats,
             workspace::importers::cmd_workspace_import_preview,
+            workspace::importers::cmd_workspace_import_apply,
             desktop::diagnostics::cmd_export_diagnostics_bundle,
             cmd_isolation_probe_backends,
             cmd_isolation_audit_devcontainer,

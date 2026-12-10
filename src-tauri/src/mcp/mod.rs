@@ -1474,6 +1474,14 @@ tool_args! {
             1,
             crate::terminal::orchestrate::MAX_READ_LINES as u64,
         ),
+        isolate_worktree: Option<bool> = Spec::flag(
+            "When spawning a fresh shell session, provision an isolated git worktree lane so concurrent sessions do not collide in the same checkout (default false)",
+        ),
+        worktree_branch: Option<String> = Spec::bytes(
+            "Optional branch name for isolate_worktree when spawning a fresh shell session (implies isolate_worktree: true)",
+            1,
+            120,
+        ),
         caller_session_id: Option<String> = Spec::bytes(
             "Optional parent session id override; defaults to GITPULSE_TERMINAL_SESSION or standalone caller when omitted",
             1,
@@ -7836,6 +7844,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 split: a.split,
                 title: a.title,
                 max_lines: a.max_lines,
+                isolate_worktree: a.isolate_worktree,
+                worktree_branch: a.worktree_branch,
             })
         }
         "waylode_terminal_open_file" => {
@@ -21746,6 +21756,22 @@ done
         assert!(!content.contains(&gpst), "{content}");
         assert!(!content.contains("propsecret77"), "{content}");
         assert!(content.contains("const AUTH"), "{content}");
+    }
+
+    #[test]
+    fn terminal_exec_args_parse_isolate_worktree_and_worktree_branch() {
+        let parsed: TerminalExecArgs = parse(
+            "waylode_terminal_exec",
+            &json!({
+                "repo_path": "/tmp/example-repo",
+                "command": "cargo check",
+                "isolate_worktree": true,
+                "worktree_branch": "feat/exec-lane"
+            }),
+        )
+        .expect("TerminalExecArgs must accept isolate_worktree and worktree_branch");
+        assert_eq!(parsed.isolate_worktree, Some(true));
+        assert_eq!(parsed.worktree_branch.as_deref(), Some("feat/exec-lane"));
     }
 }
 

@@ -365,3 +365,98 @@ fn replay_bundle_is_deterministic_and_scrubs_secrets_with_dc_redact() {
     );
     assert!(!dc_redact::contains_secret(&serialized));
 }
+
+#[test]
+fn replay_bundle_scrubs_multiline_pem_blocks_and_counts_hits() {
+    let make_pem = |label: &str, l1: &str, l2: &str| {
+        format!(
+            "-----BEGIN {label} PRIVATE KEY-----\n{l1}\n{l2}\n-----END {label} PRIVATE KEY-----"
+        )
+    };
+    let rsa = make_pem("RSA", "rsa_bundle_body_1", "rsa_bundle_body_2");
+    let ec = make_pem("EC", "ec_bundle_body_1", "ec_bundle_body_2");
+    let openssh = make_pem("OPENSSH", "openssh_bundle_body_1", "openssh_bundle_body_2");
+
+    let bundle = export_replay_bundle(ReplayBundleRequest {
+        campaign_id: "camp-pem".into(),
+        node_id: "node-pem".into(),
+        task_id: "task-pem".into(),
+        prompt_spec: format!("Deploy key:\n{rsa}"),
+        base_commit_sha: "deadbeef".into(),
+        diff_patch: format!("+{}\n", ec.lines().collect::<Vec<_>>().join("\n+")),
+        verification_stdout: "ok".into(),
+        verification_stderr: format!("stderr:\n{openssh}"),
+        policy_verdicts: vec![PolicyVerdictEntry {
+            gate: "secrets".into(),
+            status: "blocked".into(),
+            reason: format!("short field:\n{rsa}"),
+        }],
+        tool_trace: vec![],
+        created_at_utc: "2026-11-28T02:00:00.000Z".into(),
+    });
+
+    assert!(
+        bundle.redaction_hits >= 4,
+        "expected >= 4 PEM redaction hits, got {}",
+        bundle.redaction_hits
+    );
+    let serialized = serde_json::to_string(&bundle).unwrap();
+    for secret_line in [
+        "rsa_bundle_body_1",
+        "rsa_bundle_body_2",
+        "ec_bundle_body_1",
+        "ec_bundle_body_2",
+        "openssh_bundle_body_1",
+        "openssh_bundle_body_2",
+    ] {
+        assert!(
+            !serialized.contains(secret_line),
+            "PEM body line leaked into replay bundle: {secret_line}"
+        );
+    }
+    assert!(serialized.contains("<private key redacted>"));
+}
+
+#[test]
+fn replay_bundle_scrubs_multiline_pem_blocks_deterministically() {
+    let pem_head = concat!("-----BEGIN OPENSSH PRIVATE", " KEY-----");
+    let pem_end = concat!("-----END OPENSSH PRIVATE", " KEY-----");
+    let body1 = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB";
+    let body2 = "AAAAMwAAAAtzc2gtZWQyNTUxOQAAACBTestKeyBodyMaterial==";
+
+    let req = ReplayBundleRequest {
+        campaign_id: "camp-pem".into(),
+        node_id: "author-pem".into(),
+        task_id: "task-pem".into(),
+        prompt_spec: "Rotate SSH key safely".into(),
+        base_commit_sha: "def456abc123".into(),
+        diff_patch: format!(
+            "@@ -1,3 +1,3 @@\n+{pem_head}\n+{body1}\n+{body2}\n+{pem_end}\n normal line\n"
+        ),
+        verification_stdout: "ok".into(),
+        verification_stderr: format!("error with key:\n{pem_head}\n{body1}\n{pem_end}\n"),
+        policy_verdicts: vec![],
+        tool_trace: vec![],
+        created_at_utc: "2026-11-28T01:05:00.000Z".into(),
+    };
+
+    let b1 = export_replay_bundle(req.clone());
+    let b2 = export_replay_bundle(req);
+
+    assert_eq!(b1, b2);
+    assert_eq!(b1.deterministic_digest, b2.deterministic_digest);
+    // Hit counting now goes through `ledger::redact::text_report` (#1031), which
+    // counts per stage, so assert a floor rather than an exact dc_redact count.
+    assert!(
+        b1.redaction_hits >= 2,
+        "expected >= 2 PEM redaction hits, got {}",
+        b1.redaction_hits
+    );
+
+    let serialized = serde_json::to_string(&b1).unwrap();
+    assert!(!serialized.contains(body1), "PEM body line 1 leaked!");
+    assert!(!serialized.contains(body2), "PEM body line 2 leaked!");
+    assert!(!serialized.contains(pem_end), "PEM footer leaked!");
+    assert!(b1.diff_patch.contains(" normal line"));
+    assert!(!dc_redact::contains_secret(&serialized));
+}

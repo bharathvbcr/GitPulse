@@ -39,7 +39,9 @@
 //! good. A worktree with no such row had no watermark at all and re-read the
 //! whole corpus on every call.
 
+mod antigravity;
 mod codex;
+mod cursor;
 mod flight;
 mod lines;
 mod pass;
@@ -210,6 +212,29 @@ pub const CATCH_UP_DEADLINE: std::time::Duration = std::time::Duration::from_sec
 /// transcripts in. There is nothing to read, which is not a failure to read:
 /// callers that count failures leave it out, and callers that show errors keep it.
 pub(crate) const NO_TRANSCRIPT_ROOT: &str = "no home directory, so transcripts cannot be located";
+
+/// Returns the deduplicated absolute transcript root directories configured
+/// across all registered [`source::TranscriptSource`] adapters.
+///
+/// Used by the embedded transcript watcher to register filesystem watches
+/// without duplicating root-discovery logic.
+pub(crate) fn configured_transcript_roots() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    for src in source::sources() {
+        for root in src.roots().list {
+            if !root.path.is_absolute() {
+                continue;
+            }
+            let key = std::fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
+            if !seen.contains(&key) {
+                seen.push(key);
+                out.push(root.path);
+            }
+        }
+    }
+    out
+}
 
 /// Every place each transcript source looks, by name, one entry per root (a
 /// source with none is listed once, with `None`), for the hermetic canary that
@@ -2245,11 +2270,26 @@ pub fn catch_up_coalesced(repo_path: &str) -> CatchUp {
     catch_up_through(flight::gate(), repo_path)
 }
 
-/// [`catch_up_coalesced`] through `gate`, so a test can run passes back to back
-/// without waiting out the process-wide gate's intervals.
-fn catch_up_through(gate: &flight::Gate, repo_path: &str) -> CatchUp {
-    let repo = repo_path.to_string();
-    gate.run(repo_path, CATCH_UP_DEADLINE, move |budget, progress| {
+/// Like [`catch_up_coalesced`], but clears any cached idle result for
+/// `repo_path` first so newly appended transcript lines are ingested
+/// immediately while still coalescing with any in-flight pass and respecting
+/// [`CATCH_UP_DEADLINE`] and background process classification.
+pub fn catch_up_coalesced_fresh(repo_path: &str) -> CatchUp {
+    let gate = flight::gate();
+    gate.invalidate(repo_path);
+    catch_up_through(gate, repo_path)
+}
+
+/// Schedules a bounded, coalesced catch-up pass asynchronously on a background
+/// worker without waiting for completion. Returns `true` when a new pass was
+/// started, or `false` when one is already in flight or inside the gate
+/// interval.
+pub fn trigger_catch_up_coalesced(repo_path: &str) -> bool {
+    trigger_catch_up_through(flight::gate(), repo_path)
+}
+
+fn catch_up_work(repo: String) -> impl FnOnce(&Budget, &Progress) -> CatchUp + Send + 'static {
+    move |budget, progress| {
         progress.enter(Phase::Resolving);
         match ledger::bindings::repository_address(&repo) {
             Ok(address) => catch_up_with(&address.anchor, &address.worktree, budget, progress),
@@ -2258,7 +2298,25 @@ fn catch_up_through(gate: &flight::Gate, repo_path: &str) -> CatchUp {
                 ..CatchUp::default()
             },
         }
-    })
+    }
+}
+
+/// [`catch_up_coalesced`] through `gate`, so a test can run passes back to back
+/// without waiting out the process-wide gate's intervals.
+fn catch_up_through(gate: &flight::Gate, repo_path: &str) -> CatchUp {
+    gate.run(
+        repo_path,
+        CATCH_UP_DEADLINE,
+        catch_up_work(repo_path.to_string()),
+    )
+}
+
+fn trigger_catch_up_through(gate: &flight::Gate, repo_path: &str) -> bool {
+    gate.trigger(
+        repo_path,
+        CATCH_UP_DEADLINE,
+        catch_up_work(repo_path.to_string()),
+    )
 }
 
 struct SerializeState {

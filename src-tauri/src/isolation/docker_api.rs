@@ -299,6 +299,11 @@ impl ContainerBackend for OciCliBackend {
 
     fn start_lane(&self, cfg: &ContainerLaunchConfig) -> Result<String, String> {
         if let Some(note) = Self::egress_degraded_reason(cfg) {
+            if cfg.reject_degraded_isolation {
+                return Err(format!(
+                    "refusing container start: enterprise policy requires reject_degraded_isolation and container egress is degraded ({note}); switch to EgressMode::DenyAll (--network=none) or a Contained provider with enforced allowlist (e.g. claude)"
+                ));
+            }
             log::warn!(target: "isolation", "{note}");
         }
         let (args, _env_file) = self.prepare_run_invocation(cfg)?;
@@ -425,6 +430,7 @@ mod tests {
                 command: vec!["/bin/bash".into()],
                 extra_ro_mounts: Vec::new(),
                 use_linux_named_caches: true,
+                reject_degraded_isolation: false,
             };
 
             let args = backend.build_run_args(&cfg).unwrap();
@@ -466,6 +472,7 @@ mod tests {
             command: vec![],
             extra_ro_mounts: vec![],
             use_linux_named_caches: false,
+            reject_degraded_isolation: false,
         };
 
         // 1. Dry-run build_run_args never emits unauthenticated HTTP_PROXY/HTTPS_PROXY/ALL_PROXY.
@@ -520,6 +527,7 @@ mod tests {
             command: vec![],
             extra_ro_mounts: vec![],
             use_linux_named_caches: false,
+            reject_degraded_isolation: false,
         };
         assert!(backend.build_run_args(&cfg).is_err());
 
@@ -527,5 +535,36 @@ mod tests {
         cfg.workspace_host_path = PathBuf::from("/tmp/host-repo/.git");
         let err = backend.build_run_args(&cfg).unwrap_err();
         assert!(err.contains("git-common-dir") || err.contains("git admin"));
+    }
+
+    #[test]
+    fn start_lane_rejects_degraded_allowlist_egress_when_reject_degraded_isolation_is_true() {
+        let backend = OciCliBackend::new(ContainerRuntimeKind::Docker);
+        let cfg = ContainerLaunchConfig {
+            lane_id: "strict-lane".into(),
+            boot_id: "boot-1".into(),
+            repo_hash: "abcdef".into(),
+            image: "ubuntu:24.04".into(),
+            workspace_host_path: PathBuf::from("/tmp/isolated-lane"),
+            git_common_dir: None,
+            limits: ResourceLimits::default(),
+            egress: EgressPolicy {
+                mode: EgressMode::Allowlist,
+                allowed_domains: vec!["api.anthropic.com".into()],
+                ..Default::default()
+            },
+            egress_proxy_addr: Some("127.0.0.1:49999".into()),
+            env: HashMap::new(),
+            command: vec![],
+            extra_ro_mounts: vec![],
+            use_linux_named_caches: false,
+            reject_degraded_isolation: true,
+        };
+        assert!(OciCliBackend::egress_degraded_reason(&cfg).is_some());
+        let err = backend.start_lane(&cfg).unwrap_err();
+        assert!(
+            err.contains("reject_degraded_isolation"),
+            "expected fail-closed error mentioning reject_degraded_isolation, got: {err}"
+        );
     }
 }
