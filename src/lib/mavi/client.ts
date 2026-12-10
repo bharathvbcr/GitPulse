@@ -44,6 +44,10 @@ export const MAVI_SSH_MODES: readonly MaviModeId[] = ["inspect", "ask", "edit"];
 export const MAVI_SSH_MODE_NOTE =
   "Waylode's command gate does not run on this host, so a remote thread offers Plan only, Ask first and Edit files.";
 
+/** Shown when the active isolation posture (Contained or Container) prohibits Bypass mode. */
+export const MAVI_ISOLATION_BYPASS_NOTE =
+  "Bypass is disabled while runtime isolation is Contained or Container.";
+
 /** The modes a thread may choose from: all of them on this Mac, three over ssh. */
 export function maviModesFor(remote: boolean): readonly (typeof MAVI_MODES)[number][] {
   return remote ? MAVI_MODES.filter((m) => MAVI_SSH_MODES.includes(m.id)) : MAVI_MODES;

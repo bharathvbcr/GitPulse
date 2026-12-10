@@ -65,6 +65,8 @@
   import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { hostPlatform } from "../../stores/platformStore";
+  import { isolationStore, loadIsolationState } from "../../stores/isolationStore";
+  import { isBypassProhibitedByPosture } from "../../isolation/coverage";
   import Checkbox from "../Checkbox.svelte";
   import LauncherIcon from "../LauncherIcon.svelte";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
@@ -138,6 +140,17 @@
   let probing = $state(false);
   let mode = $state<MaviModeId>(seededMode());
   let acknowledged = $state(false);
+  let isolationPosture = $derived($isolationStore.policy.posture);
+  let bypassDisabled = $derived(isBypassProhibitedByPosture(isolationPosture));
+  let localContainerBlocked = $derived(
+    agent === "claude" && where === "local" && isolationPosture === "container",
+  );
+  $effect(() => {
+    if (bypassDisabled && mode === "bypass") {
+      mode = "ask";
+      acknowledged = false;
+    }
+  });
   // A remote thread offers only the remote modes (spec 004 T-06): moving to
   // ssh with an unattended mode chosen falls back to Ask first, and drops a
   // bypass acknowledgement given for this Mac.
@@ -327,6 +340,9 @@
 
   onMount(() => {
     void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
+    if (!$isolationStore.loaded && !$isolationStore.loading) {
+      void loadIsolationState().catch(() => {});
+    }
     if (message) fit();
     if (typeof document !== "undefined" && !document.querySelector("[data-dialog-scrim]")) {
       promptEl?.focus();
@@ -347,7 +363,8 @@
     (message.trim().length > 0 || attachments.length > 0) &&
       (agent === "agy"
         ? !!$currentRepoPath
-        : (mode !== "bypass" || acknowledged) &&
+        : !localContainerBlocked &&
+          (mode !== "bypass" || (!bypassDisabled && acknowledged)) &&
           (where === "local" ? !!$currentRepoPath : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
   );
 
@@ -1067,6 +1084,7 @@
             place="below"
             requireBypassAck={false}
             remote={where === "ssh"}
+            {bypassDisabled}
             testId="mavi-start-mode-pill"
             onSelect={(next) => {
               openPopover = null;
@@ -1139,6 +1157,12 @@
 
   {#if error}
     <p class="gp-notice gp-notice-error text-meta w-full mx-0" role="alert">{error}</p>
+  {/if}
+
+  {#if localContainerBlocked}
+    <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status" data-testid="mavi-container-posture-notice">
+      Isolation posture is set to Container. Local Mavi threads cannot launch inside a container yet — open a containerized terminal lane for this repository instead.
+    </p>
   {/if}
 
   {#if where === "ssh" && agent === "claude"}
@@ -1217,7 +1241,7 @@
     </div>
   {/if}
 
-  {#if mode === "bypass" && agent === "claude"}
+  {#if mode === "bypass" && agent === "claude" && !bypassDisabled}
     <div class="gp-notice w-full mx-0" data-tone="danger">
       <Checkbox
         label="I understand the agent will run any command and edit any file without asking."

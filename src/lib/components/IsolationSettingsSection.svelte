@@ -17,6 +17,7 @@
     EgressMode,
     IsolationPosture,
   } from "../isolation/types";
+  import { isolationSurfaceCoverage } from "../isolation/coverage";
 
   let {
     active = true,
@@ -31,6 +32,9 @@
   let showAuditLog = $state(false);
 
   const view = $derived($isolationStore);
+  const surfaceCoverage = $derived(
+    isolationSurfaceCoverage(view.policy.posture, view.trustLevel),
+  );
 
   const POSTURE_OPTIONS: readonly {
     value: IsolationPosture;
@@ -213,6 +217,33 @@
       {/each}
     </div>
   {/if}
+
+  <div
+    class="rounded border border-border/60 bg-surface/50 px-2.5 py-2 flex flex-col gap-1.5"
+    data-testid="isolation-surface-coverage"
+  >
+    <span class="text-micro font-medium text-textMain">Enforcement coverage</span>
+    {#each surfaceCoverage as surface (surface.id)}
+      <div
+        class="flex flex-col gap-0.5 text-micro"
+        data-testid={`isolation-surface-${surface.id}`}
+      >
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-medium text-textMain">{surface.label}</span>
+          <span
+            class={surface.tone === "blocked"
+              ? "font-medium text-warn"
+              : surface.tone === "enforced"
+                ? "font-medium text-accent"
+                : "text-textMuted"}
+          >
+            {surface.status}
+          </span>
+        </div>
+        <p class="text-meta text-textMuted leading-snug">{surface.detail}</p>
+      </div>
+    {/each}
+  </div>
 
   {#if view.policy.posture !== "native"}
     <div class="flex flex-col gap-2 pt-2">

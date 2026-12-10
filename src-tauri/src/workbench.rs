@@ -20,6 +20,10 @@ pub(crate) mod agy_plugin;
 #[doc(hidden)]
 pub(crate) mod ci_watch;
 pub(crate) mod claude_hook;
+pub use claude_hook::{
+    claude_version_supports_on_failure_block, remote_pre_tool_use_hooks,
+    MIN_ON_FAILURE_BLOCK_CLAUDE_VERSION,
+};
 pub mod conversation;
 #[doc(hidden)]
 #[cfg(feature = "gui")]
