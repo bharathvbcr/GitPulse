@@ -220,4 +220,20 @@ describe("CodeStackViewer cascade contracts", () => {
     expect(source).toContain("On no stack (");
     expect(source).toMatch(/only while it sits on its parent's current tip/);
   });
+
+  it("wires Submit Stack force-with-lease checkbox (default false) with target capture and confirmation", () => {
+    expect(source).toContain("let forcePushWithLease = $state(false);");
+    expect(source).toContain('label="Force-push rewritten branches (--force-with-lease)"');
+    const submitFn = source.slice(
+      source.indexOf("async function executeSubmitStack"),
+      source.indexOf("async function loadStack"),
+    );
+    const captureIdx = submitFn.indexOf("repoStore.captureTarget()");
+    const confirmIdx = submitFn.indexOf("askConfirm(");
+    const pushIdx = submitFn.indexOf("repoStore.push(undefined, item.branch, forcePushWithLease, target)");
+    expect(captureIdx).toBeGreaterThan(-1);
+    expect(confirmIdx).toBeGreaterThan(captureIdx);
+    expect(pushIdx).toBeGreaterThan(confirmIdx);
+    expect(submitFn).toContain("destructive: true");
+  });
 });

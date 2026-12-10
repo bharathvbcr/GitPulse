@@ -126,6 +126,7 @@
   let stackPrTitles = $state<Record<string, string>>({});
   let stackPrDraft = $state(false);
   let pushBeforeCreate = $state(true);
+  let forcePushWithLease = $state(false);
 
   const hasSubmittableStack = $derived(
     stackNodes.some((node) => node.parent_branch_name !== null),
@@ -138,6 +139,7 @@
     submitLoading = true;
     submitError = null;
     submitNotice = null;
+    forcePushWithLease = false;
     try {
       let existingPrs: GitHubContext["pull_requests"] = [];
       try {
@@ -171,6 +173,16 @@
     if (!repoPath || !plan || submitSyncing) return;
     // Pushes go to the repository this started on, even if the tab changes mid-run.
     const target = repoStore.captureTarget() ?? undefined;
+    if (pushBeforeCreate && forcePushWithLease && plan.items.some((item) => item.needsPush)) {
+      const ok = await askConfirm({
+        title: "Force push stack branches",
+        message:
+          "Force-push rewritten stack branches using --force-with-lease --force-if-includes?\n\nThis overwrites remote history only if no unseen commits were pushed to those branches.",
+        confirmLabel: "Force Push with Lease",
+        destructive: true,
+      });
+      if (!ok) return;
+    }
     submitSyncing = true;
     submitError = null;
     submitNotice = null;
@@ -184,7 +196,7 @@
           submitProgress = `Pushing ${item.branch}…`;
           // Through the store, which files the policy verdict and the action
           // with the harness and offers a push past a secret-scan refusal.
-          const pushed = await repoStore.push(undefined, item.branch, false, target);
+          const pushed = await repoStore.push(undefined, item.branch, forcePushWithLease, target);
           if (!pushed.ok) throw pushed.cause ?? new Error(pushed.error ?? `Failed to push ${item.branch}.`);
           pushedCount += 1;
         }
@@ -743,6 +755,13 @@
             checked={pushBeforeCreate}
             onchange={(next) => (pushBeforeCreate = next)}
             label="Push unpushed branches first"
+          />
+          <Checkbox
+            checked={forcePushWithLease}
+            onchange={(next) => (forcePushWithLease = next)}
+            disabled={!pushBeforeCreate}
+            testId="stack-submit-force-push-checkbox"
+            label="Force-push rewritten branches (--force-with-lease)"
           />
           <Checkbox
             checked={stackPrDraft}

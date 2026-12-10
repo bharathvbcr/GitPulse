@@ -763,6 +763,20 @@
     await repoStore.selectRangeDiff(from, localNameFor(branch));
   }
 
+  async function runForcePush(branch: BranchInfo) {
+    closeMenu();
+    const target = repoStore.captureTarget();
+    const ok = await askConfirm({
+      title: "Force push with lease",
+      message: `Force-push ${branch.name} using --force-with-lease --force-if-includes?\n\nThis overwrites remote history only if no unseen commits were pushed to the remote.`,
+      confirmLabel: "Force Push with Lease",
+      destructive: true,
+    });
+    if (!ok) return;
+    const outcome = await repoStore.push(undefined, branch.name, true, target);
+    reportFailure(outcome, "Couldn't force-push the branch");
+  }
+
   // Which items the open menu renders. A background refresh can flip
   // is_current/is_remote while the menu is up; the item list then changes
   // height under the old clamp, so the measure effect must re-run on this
@@ -1594,6 +1608,9 @@
         </button>
         <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void repoStore.push(undefined, name); }}>
           <Upload size={12} /> Push
+        </button>
+        <button role="menuitem" class="gp-menu-item text-warn" onclick={() => void runForcePush(b)}>
+          <Upload size={12} /> Force Push with Lease…
         </button>
         <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void repoStore.pull(undefined, name); }}>
           <Download size={12} /> Pull
