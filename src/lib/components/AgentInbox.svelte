@@ -74,6 +74,7 @@
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { hostPlatform } from "../stores/platformStore";
   import EmptyState from "./EmptyState.svelte";
+  import Skeleton from "./Skeleton.svelte";
   import Checkbox from "./Checkbox.svelte";
   import { isMacOS } from "../platform";
   import { invoke } from "../ipc/invoke";
@@ -182,6 +183,7 @@
       withdrawReason = "";
       replyText = "";
       busy = false;
+      loadingInbox = false;
       if (activeRepo) {
         void refreshInbox();
       }
@@ -214,6 +216,7 @@
   let searchQuery = $state<string>("");
   let replyText = $state<string>("");
   let busy = $state<boolean>(false);
+  let loadingInbox = $state<boolean>(false);
   let error = $state<string>("");
   let notice = $state<string>("");
 
@@ -298,6 +301,7 @@
     const epoch = ++refreshEpoch;
     inFlightRefreshRepo = requestedRepo;
     busy = true;
+    loadingInbox = true;
     error = "";
     try {
       const res = await invoke<InboxSnapshot>("cmd_inbox_read", {
@@ -330,6 +334,7 @@
       if (epoch === refreshEpoch) {
         inFlightRefreshRepo = null;
         busy = false;
+        loadingInbox = false;
       }
     }
   }
@@ -1633,7 +1638,11 @@
           />
         </div>
       {/if}
-      {#if filteredThreads.length === 0}
+      {#if loadingInbox && threads.length === 0}
+        <div class="threads-loading" data-testid="loading-threads">
+          <Skeleton variant="card" count={3} />
+        </div>
+      {:else if filteredThreads.length === 0}
         <div data-testid="empty-threads">
           <EmptyState
             compact
@@ -2301,6 +2310,10 @@
     width: 320px;
     flex-shrink: 0;
     overflow-y: auto;
+  }
+
+  .threads-loading {
+    padding: 12px;
   }
 
   .threads-list {

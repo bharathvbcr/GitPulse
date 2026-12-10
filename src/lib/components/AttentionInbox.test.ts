@@ -53,4 +53,18 @@ describe("AttentionInbox", () => {
     expect(body).toMatch(/id="wl-[a-z0-9]+-badge"/);
     expect(body).toMatch(/<span[^>]*aria-hidden="true"[^>]*>[\s\S]*?<svg[^>]*aria-label="Waylode"/);
   });
+
+  it("tracks local loading state, disables Refresh while loading, and renders Skeleton, .gp-notice, and EmptyState", () => {
+    expect(source).toContain("loading = $state(false)");
+    expect(source).toContain("loading = true;");
+    expect(source).toContain("disabled={busy || loading}>Refresh</button>");
+    expect(source).toContain('class="gp-notice" data-tone="danger" role="alert"');
+    expect(source).toContain('class="gp-notice" data-tone="warn" role="status"');
+    expect(source).toContain("{#if result === null && loading}");
+    expect(source).toContain("<Skeleton");
+    expect(source).toContain("<EmptyState");
+    expect(source).not.toContain('<p class="empty">None</p>');
+    expect(source).not.toContain('<div role="alert">{error}</div>');
+    expect(source).not.toContain('<p role="status">{notice}</p>');
+  });
 });

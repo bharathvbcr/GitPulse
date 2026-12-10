@@ -3,25 +3,32 @@
   import NativeNotificationSettings from "./NativeNotificationSettings.svelte";
   import SendToAgent from "./SendToAgent.svelte";
   import Logo from "./Logo.svelte";
+  import EmptyState from "./EmptyState.svelte";
+  import Skeleton from "./Skeleton.svelte";
   import { createListenerTracker } from "../dom/listenerTracker";
   import { createLiveLoader, liveOnScreen } from "../workbench/liveLoader";
   import { formatRelativeTime } from "../format";
   import { buriedUnread, notificationPile, pileToggleLabel } from "../ui/notificationPile";
-  import { X } from "@lucide/svelte";
+  import { Inbox, X } from "@lucide/svelte";
   import { automaticUpdates, explainError, sameAutomaticUpdate, getAttention, listAttention, type Attention, type AttentionFilter, type AttentionRow, type AutomaticUpdate, type Page, type Scope } from "../workbench/client";
   import { createAttentionDismiss, withAttentionUpdate, type DismissAction } from "../workbench/attentionDismiss";
 
   let { scope, active = true, onopen, onchange }: { scope: Scope; active?: boolean; onopen: (taskID: string) => Promise<void>; onchange?: () => void } = $props();
   let filter = $state<AttentionFilter>("active"), result = $state<Page<AttentionRow> | null>(null);
-  let busy = $state(false), error = $state(""), notice = $state("");
+  let busy = $state(false), loading = $state(false), error = $state(""), notice = $state("");
   let visible = $state(liveOnScreen());
   let expanded = $state(false);
   let pileKey = "";
   const loader = createLiveLoader<string>({
     canRun: () => active && visible,
     read: async (cursor, isCurrent) => {
-      const next = await listAttention(scope, filter, cursor);
-      if (isCurrent()) { result = next; error = ""; }
+      loading = true;
+      try {
+        const next = await listAttention(scope, filter, cursor);
+        if (isCurrent()) { result = next; error = ""; }
+      } finally {
+        if (!loader.isDisposed() && (isCurrent() || !(active && visible))) loading = false;
+      }
     },
     onError: (cause) => { error = explainError(cause); },
   });
@@ -53,6 +60,7 @@
     // in place (`connect`), instead of emptying the list under the reader.
     scope; filter; active;
     loader.reset(); result = null;
+    if (!active) { loading = false; return; }
     untrack(() => { void load(); });
   });
   const items = $derived(result?.items ?? []);
@@ -104,16 +112,27 @@
     </div>
     <div class="controls">
       <select class="gp-select" aria-label="Inbox filter" bind:value={filter}><option value="active">Active</option><option value="unread">Unread</option><option value="all">All</option></select>
-      <button type="button" class="gp-btn" onclick={() => load()} disabled={busy}>Refresh</button>
+      <button type="button" class="gp-btn" onclick={() => load()} disabled={busy || loading}>Refresh</button>
     </div>
   </header>
   <details>
     <summary>Notifications</summary>
     <NativeNotificationSettings {scope} />
   </details>
-  {#if error}<div role="alert">{error}</div>{/if}
-  {#if notice}<p role="status">{notice}</p>{/if}
-  {#if result?.items.length === 0}<p class="empty">None</p>{/if}
+  {#if error}<div class="gp-notice" data-tone="danger" role="alert">{error}</div>{/if}
+  {#if notice}<div class="gp-notice" data-tone="warn" role="status">{notice}</div>{/if}
+  {#if result === null && loading}
+    <div class="loading-state" data-testid="attention-inbox-loading">
+      <Skeleton variant="text" count={3} />
+    </div>
+  {:else if result?.items.length === 0}
+    <EmptyState
+      compact
+      icon={Inbox}
+      title="No notifications"
+      hint={filter === "unread" ? "All unread notifications have been read." : "Nothing needs attention right now."}
+    />
+  {/if}
   {#if items.length > 0}
     <div class="pile" class:open={pile.peeks === 0} data-testid="notification-pile">
       <!-- Lips come first in the document so the cards, positioned later, paint over them without a z-index. -->
@@ -150,14 +169,13 @@
     </div>
   {/if}
   {#if label}<button type="button" class="gp-btn" aria-expanded={expanded} onclick={() => { expanded = !expanded; }}>{label}</button>{/if}
-  {#if result?.has_more}<button type="button" class="gp-btn" onclick={() => load(result?.next_cursor ?? undefined)} disabled={busy}>Older</button>{/if}
+  {#if result?.has_more}<button type="button" class="gp-btn" onclick={() => load(result?.next_cursor ?? undefined)} disabled={busy || loading}>Older</button>{/if}
 </section>
 
 <style>
   .inbox{max-height:40vh;overflow:auto;flex-shrink:0;margin:8px 14px;padding:12px;border:1px solid rgb(var(--c-border));border-radius:var(--gp-r-lg);font-size:var(--text-xs);color:rgb(var(--c-text))}
   header,.controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header{justify-content:space-between}
   .inbox-title{display:inline-flex;align-items:center;gap:8px}.inbox-logo{display:inline-flex;flex-shrink:0}
-  p{margin:6px 0;color:rgb(var(--c-text-muted))}
   /* Lips tuck under the card by its padding only, so the title never sits on another card. */
   .pile{position:relative;display:flex;flex-direction:column;gap:8px;margin-top:8px}
   .pile.open{max-height:280px;overflow:auto}
@@ -174,6 +192,6 @@
   .summary span{color:rgb(var(--c-text-muted))}
   details{margin:8px 0}
   summary{cursor:pointer;color:rgb(var(--c-text-muted))}
-  [role=alert]{color:rgb(var(--c-danger))}
-  .empty{padding:8px 0}
+  .inbox :global(.gp-notice){margin:6px 0}
+  .loading-state{padding:8px 0}
 </style>
