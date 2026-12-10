@@ -54,6 +54,7 @@
   } from "../../mavi/attachments";
   import type { MaviAttachmentDraft } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
+  import { findReviewTarget, PENDING_REQUEST_SELECTOR } from "../../mavi/approvalGuards";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
   import { maviPrefs } from "../../mavi/prefs.svelte";
@@ -489,7 +490,7 @@
         }
         onScreen = new Set(seen);
       });
-      for (const el of paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")) observer.observe(el);
+      for (const el of paneEl.querySelectorAll<HTMLElement>(PENDING_REQUEST_SELECTOR)) observer.observe(el);
     });
     return () => {
       cancelled = true;
@@ -529,9 +530,11 @@
   /** Brings the first request off screen into view. Focus lands on the card, which answers nothing by itself. */
   function reviewApproval() {
     if (!paneEl) return;
+    const openIds = new Set(approvals.map((a) => a.approval?.requestId ?? "").filter(Boolean));
+    const cards = [...paneEl.querySelectorAll<HTMLElement>(PENDING_REQUEST_SELECTOR)];
     const target =
-      [...paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")].find((el) => !onScreen.has(el.dataset.request ?? "")) ??
-      paneEl.querySelector<HTMLElement>(".mavi-approval");
+      findReviewTarget(cards, openIds, onScreen) ??
+      paneEl.querySelector<HTMLElement>(".mavi-approval, .mavi-question[data-request]");
     target?.scrollIntoView({ block: "center", behavior: "smooth" });
     target?.focus({ preventScroll: true });
   }

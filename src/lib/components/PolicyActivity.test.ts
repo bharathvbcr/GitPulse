@@ -161,6 +161,18 @@ describe("PolicyActivity grant ledger", () => {
     expect(source).toContain("void refreshGrants(repo, grantsRepo !== repo);");
     expect(source).toContain("grantsRepo = repo;");
   });
+
+  it("refuses blank capability grant reasons instead of fabricating a fallback", () => {
+    expect(source).not.toContain("Scoped operator grant");
+    const submitFn = source.slice(
+      source.indexOf("async function submitCapabilityGrant"),
+      source.indexOf("async function handleRevokeCapabilityGrant"),
+    );
+    expect(submitFn).toContain("const reason = grantReason.trim();");
+    expect(submitFn).toContain("if (!reason)");
+    expect(submitFn).toContain("grantError =");
+    expect(submitFn.indexOf("if (!reason)")).toBeLessThan(submitFn.indexOf("createCapabilityGrant("));
+  });
 });
 
 describe("PolicyActivity journal", () => {

@@ -10,9 +10,10 @@
    * The card can take focus (the composer's "Review" moves it here) so a
    * screen reader starts at the request, but focus alone answers nothing.
    */
-  import { onDestroy, tick } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import { ShieldQuestion, Check, X, Copy, LoaderCircle } from "@lucide/svelte";
   import type { ToolItem } from "../../mavi/types";
+  import { canHandleApprovalKeymap, isAllowDisarmed } from "../../mavi/approvalGuards";
   import { hunksFromInput } from "../../mavi/changes";
   import { describeTool, isEditTool } from "../../mavi/rows";
   import { createCopyFlash } from "../../desktop/clipboard";
@@ -42,10 +43,17 @@
   let note = $state("");
   let error = $state<string | null>(null);
   let copied = $state(false);
+  let cardEl: HTMLElement | undefined = $state();
   let denyNoteEl: HTMLTextAreaElement | undefined = $state();
+  let mountedAt = Date.now();
   const commandCopy = createCopyFlash((value) => (copied = value), 1600);
 
+  onMount(() => {
+    mountedAt = Date.now();
+  });
   onDestroy(commandCopy.dispose);
+
+  let allowDisarmed = $derived(isAllowDisarmed(tool));
 
   let hunks = $derived(isEditTool(tool.name) ? hunksFromInput(tool) : []);
   let subject = $derived(describeTool(tool, root));
@@ -56,6 +64,7 @@
 
   async function answer(decision: "allow" | "deny") {
     if (busy) return;
+    if (decision === "allow" && allowDisarmed) return;
     busy = true;
     pendingDecision = decision;
     error = null;
@@ -76,15 +85,20 @@
 
   function handleKeydown(event: KeyboardEvent) {
     if (event.defaultPrevented || event.isComposing || busy) return;
-    if (event.key === "Escape" && denying) {
+    if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
-      denying = false;
+      if (denying) {
+        denying = false;
+      } else {
+        void answer("deny");
+      }
       return;
     }
     const mod = event.metaKey || event.ctrlKey;
     if (!mod || event.altKey || event.shiftKey) return;
     if (event.key === "Enter") {
+      if (!denying && allowDisarmed) return;
       event.preventDefault();
       event.stopPropagation();
       void answer(denying ? "deny" : "allow");
@@ -105,8 +119,12 @@
   /** The keymap's `mavi.approve` / `mavi.deny` actions, answered as the buttons would. */
   function onKeymapAction(rawEvent: Event) {
     if (busy || rawEvent.defaultPrevented) return;
+    if (!canHandleApprovalKeymap(cardEl, mountedAt, Date.now(), typeof window !== "undefined" ? window : undefined)) {
+      return;
+    }
     const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
     if (action === "mavi.approve") {
+      if (!denying && allowDisarmed) return;
       rawEvent.preventDefault();
       void answer(denying ? "deny" : "allow");
     } else if (action === "mavi.deny") {
@@ -134,6 +152,7 @@
      card takes focus only programmatically (tabindex -1, the composer's Review). -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
+  bind:this={cardEl}
   class="mavi-approval gp-card overflow-hidden"
   aria-label="Permission request: {tool.name}"
   data-request={tool.approval?.requestId}
@@ -218,7 +237,17 @@
         </button>
         <button class="gp-btn" data-variant="ghost" disabled={busy} onclick={() => (denying = false)}>Back</button>
       {:else}
-        <button class="gp-btn" data-variant="primary" disabled={busy} onclick={() => answer("allow")} title="Allow ({shortcutTextLabel('⌘↵', $hostPlatform.os)})">
+        <button class="gp-btn" data-variant="primary" disabled={busy} onclick={() => { denying = true; void tick().then(() => denyNoteEl?.focus()); }} title="Deny ({shortcutTextLabel('⌘⌫', $hostPlatform.os)})">
+          <X size={12} aria-hidden="true" />
+          Deny
+          <span class="gp-keycap ml-0.5 text-micro">{shortcutTextLabel("⌘⌫", $hostPlatform.os)}</span>
+        </button>
+        <button
+          class="gp-btn"
+          disabled={busy || allowDisarmed}
+          onclick={() => answer("allow")}
+          title={allowDisarmed ? "Allow disabled: input too large to display safely" : `Allow (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`}
+        >
           {#if busy && pendingDecision === "allow"}
             <LoaderCircle size={12} class="animate-spin" aria-hidden="true" />
           {:else}
@@ -226,10 +255,6 @@
           {/if}
           Allow
           <span class="gp-keycap ml-0.5 text-micro">{shortcutTextLabel("⌘↵", $hostPlatform.os)}</span>
-        </button>
-        <button class="gp-btn" disabled={busy} onclick={() => { denying = true; void tick().then(() => denyNoteEl?.focus()); }} title="Deny ({shortcutTextLabel('⌘⌫', $hostPlatform.os)})">
-          Deny
-          <span class="gp-keycap ml-0.5 text-micro">{shortcutTextLabel("⌘⌫", $hostPlatform.os)}</span>
         </button>
       {/if}
       {#if error}<span class="text-meta text-danger" role="alert">{error}</span>{/if}
