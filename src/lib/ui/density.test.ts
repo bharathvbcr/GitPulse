@@ -1,6 +1,13 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { DENSITY_SURFACES, rowHeight, type DensitySurface } from "./density";
+import {
+  DENSITY_SURFACES,
+  densityFactor,
+  rowHeight,
+  rowHeightFor,
+  type DensitySurface,
+} from "./density";
+import type { Density } from "./appearance/density";
 import { branchRowHeight } from "../sidebar/metrics";
 
 const read = (path: string) =>
@@ -43,6 +50,35 @@ describe("rowHeight", () => {
   });
 });
 
+describe("rowHeightFor", () => {
+  it.each(DENSITY_SURFACES)("gives %s distinct compact < comfortable < spacious heights", (surface) => {
+    const compact = rowHeightFor(surface, "compact");
+    const comfortable = rowHeightFor(surface, "comfortable");
+    const spacious = rowHeightFor(surface, "spacious");
+    expect(compact).toBeLessThan(comfortable);
+    expect(comfortable).toBeLessThan(spacious);
+  });
+
+  it("falls back to comfortable for unrecognized density values", () => {
+    const bogus = "gigantic" as unknown as Density;
+    for (const surface of DENSITY_SURFACES) {
+      expect(rowHeightFor(surface, bogus)).toBe(rowHeightFor(surface, "comfortable"));
+    }
+  });
+});
+
+describe("densityFactor", () => {
+  it("matches the CSS --gp-density tokens for compact, comfortable, and spacious", () => {
+    expect(densityFactor("compact")).toBe(0.85);
+    expect(densityFactor("comfortable")).toBe(1);
+    expect(densityFactor("spacious")).toBe(1.15);
+  });
+
+  it("falls back to 1 for unrecognized density values", () => {
+    expect(densityFactor("bogus" as unknown as Density)).toBe(1);
+  });
+});
+
 describe("the density setting reaches every fixed-row surface", () => {
   const PANES: Array<[string, string]> = [
     ["DiffViewer.svelte", "diff"],
@@ -52,11 +88,12 @@ describe("the density setting reaches every fixed-row surface", () => {
     ["CoverageViewer.svelte", "coverageFile"],
   ];
 
-  it.each(PANES)("%s sizes its rows from the shared owner", (file, surface) => {
+  it.each(PANES)("%s sizes its rows from the shared 3-step owner with cssFallbackScale", (file, surface) => {
     const source = read(file);
-    expect(source).toContain("rowHeight(");
+    expect(source).toContain("rowHeightFor(");
     expect(source).toContain(`"${surface}"`);
-    expect(source).toContain("$densityStore");
+    expect(source).toContain("$interfaceStore.density");
+    expect(source).toContain("cssFallbackScale(");
   });
 
   it.each(PANES)("%s no longer hard-codes a row height", (file) => {

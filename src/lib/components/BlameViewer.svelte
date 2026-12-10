@@ -1,8 +1,9 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import type { BlameLine } from "../files/types";
-  import { densityStore } from "../stores/densityStore";
-  import { rowHeight } from "../ui/density";
+  import { interfaceStore } from "../stores/interfaceStore";
+  import { rowHeightFor } from "../ui/density";
+  import { cssFallbackScale, pageZoom } from "../ui/uiScale";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { invoke } from "../ipc/invoke";
   import { Bug, CornerLeftUp, FileCode, Search, Undo2, X } from "@lucide/svelte";
@@ -353,7 +354,15 @@
     return blameLines.filter((line) => selectionMatches(line, active, timeline));
   });
 
-  const ROW = $derived(rowHeight("blame", $densityStore));
+  const ROW = $derived(
+    Math.max(
+      1,
+      Math.round(
+        rowHeightFor("blame", $interfaceStore.density) *
+          cssFallbackScale($interfaceStore.uiFontScale, $pageZoom),
+      ),
+    ),
+  );
 
   let blameRootEl: HTMLDivElement | undefined = $state();
   let blameSearchOpen = $state(false);

@@ -92,6 +92,8 @@
   } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { densityFactor } from "../ui/density";
+  import { cssFallbackScale, pageZoom } from "../ui/uiScale";
   import { toastStore } from "../stores/toastStore";
   import { fleetStore } from "../fleet/fleetStore";
   import { buildFleetRows } from "../fleet/row";
@@ -396,7 +398,16 @@
   const cellPad = $derived($interfaceStore.fleetCompact ? "px-3 py-1" : "px-3 py-2");
   const FLEET_ROW_SPACIOUS = 44;
   const FLEET_ROW_COMPACT = 36;
-  const fleetRowHeight = $derived($interfaceStore.fleetCompact ? FLEET_ROW_COMPACT : FLEET_ROW_SPACIOUS);
+  const fleetRowHeight = $derived(
+    Math.max(
+      1,
+      Math.round(
+        ($interfaceStore.fleetCompact ? FLEET_ROW_COMPACT : FLEET_ROW_SPACIOUS) *
+          densityFactor($interfaceStore.density) *
+          cssFallbackScale($interfaceStore.uiFontScale, $pageZoom),
+      ),
+    ),
+  );
 
   let columnMenuOpen = $state(false);
 
@@ -1083,6 +1094,7 @@
         </thead>
         {#snippet repoRow(row: FleetRow, index: number)}
             <tr
+              style:height={`${fleetRowHeight}px`}
               class="hover:bg-surfaceHover/60 focus-within:bg-surfaceHover/60 {row.presence ===
               'recent'
                 ? 'opacity-60'

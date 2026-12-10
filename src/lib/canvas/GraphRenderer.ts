@@ -507,6 +507,11 @@ export class GraphRenderer {
     this.avatarStyle = density === "compact" ? AVATAR_STYLES.compact : AVATAR_STYLES.spacious;
   }
 
+  public setRowHeight(rowHeight: number): void {
+    if (!Number.isFinite(rowHeight) || rowHeight <= 0) return;
+    this.config = { ...this.config, rowHeight };
+  }
+
   /** The avatar metrics matching the current density (exposed for hit-testing parity). */
   public getAvatarStyle(): AvatarStyle {
     return { ...this.avatarStyle };

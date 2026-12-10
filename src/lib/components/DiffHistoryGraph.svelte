@@ -41,6 +41,8 @@
   import { timestampFormat } from "../ui/timestampFormat";
   import { themeStore } from "../stores/themeStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { densityFactor } from "../ui/density";
+  import { cssFallbackScale, pageZoom } from "../ui/uiScale";
   import { authorCountFor, type RefItem } from "../graph/graphDecorations";
   import type { CommitHoverInfo } from "../diff/commitHover";
   import { freshnessBadge } from "../provenance/badge";
@@ -123,7 +125,16 @@
     onPickWorkingTree: () => void;
   } = $props();
 
-  const ROW = HISTORY_ROW_HEIGHT;
+  const ROW = $derived(
+    Math.max(
+      1,
+      Math.round(
+        HISTORY_ROW_HEIGHT *
+          densityFactor($interfaceStore.density) *
+          cssFallbackScale($interfaceStore.uiFontScale, $pageZoom),
+      ),
+    ),
+  );
   const OVERSCAN = 8;
 
   const renderer = new GraphRenderer(RAIL_GRAPH_CONFIG);
@@ -391,7 +402,7 @@
       widthCss: gutter.width,
       heightCss: viewportHeight,
       dpr: window.devicePixelRatio || 1,
-      densitySignature: "rail",
+      densitySignature: `rail:${ROW}`,
       theme: currentTheme(),
       scrollTop: clampScrollTop(scrollTop, rows.length, ROW, viewportHeight),
       startIndex: win.start,
@@ -411,6 +422,8 @@
   // Anything the frame reads repaints it.
   $effect(() => {
     rows;
+    ROW;
+    renderer.setRowHeight(ROW);
     gutter.width;
     viewportHeight;
     selectedCommitId;

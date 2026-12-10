@@ -104,6 +104,8 @@
   } from "@lucide/svelte";
   import ScrollCue from "./ScrollCue.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { densityFactor } from "../ui/density";
+  import { cssFallbackScale, pageZoom } from "../ui/uiScale";
   import { prefersReducedMotion } from "../motion/easing";
   import { onDestroy, tick, untrack } from "svelte";
   import { motionExitMs, motionMs } from "../motion/tokens";
@@ -230,7 +232,17 @@
   // however many files changed. CHANGE_ROW_HEIGHT includes the 2px gap the rows
   // used to get from space-y-0.5; windowing positions rows by this number, so a
   // row must not wrap or grow past it.
-  const CHANGE_ROW_HEIGHT = 30;
+  const BASE_CHANGE_ROW_HEIGHT = 30;
+  const CHANGE_ROW_HEIGHT = $derived(
+    Math.max(
+      1,
+      Math.round(
+        BASE_CHANGE_ROW_HEIGHT *
+          densityFactor($interfaceStore.density) *
+          cssFallbackScale($interfaceStore.uiFontScale, $pageZoom),
+      ),
+    ),
+  );
   const MAX_LIST_ROWS = 14;
   const listHeight = (count: number) => Math.min(count, MAX_LIST_ROWS) * CHANGE_ROW_HEIGHT;
 

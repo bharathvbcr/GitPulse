@@ -3,8 +3,9 @@
   import { hostPlatform } from "../../stores/platformStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
-  import { densityStore } from "../../stores/densityStore";
-  import { CODE_ZOOM_MAX, CODE_ZOOM_MIN, rowHeight, scaledRowHeight } from "../../ui/density";
+  import { interfaceStore } from "../../stores/interfaceStore";
+  import { CODE_ZOOM_MAX, CODE_ZOOM_MIN, rowHeightFor, scaledRowHeight } from "../../ui/density";
+  import { cssFallbackScale, pageZoom } from "../../ui/uiScale";
   import { invoke } from "../../ipc/invoke";
   import {
     detectLanguageFromPath,
@@ -120,7 +121,15 @@
     agentSend?: { repoPath: string; checkout: string };
   } = $props();
 
-  let ROW_HEIGHT = $derived(rowHeight("code", $densityStore));
+  let ROW_HEIGHT = $derived(
+    Math.max(
+      1,
+      Math.round(
+        rowHeightFor("code", $interfaceStore.density) *
+          cssFallbackScale($interfaceStore.uiFontScale, $pageZoom),
+      ),
+    ),
+  );
   let actionBar: HTMLDivElement | undefined = $state();
   let statusBar: HTMLDivElement | undefined = $state();
   const OVERSCAN = 20;

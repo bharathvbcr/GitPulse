@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { VisualCommitRow } from "../canvas/GraphRenderer";
+  import type { Density } from "../ui/appearance/density";
   import { getBranchColor } from "../canvas/Palette";
   import {
     formatTimestamp,
@@ -42,7 +43,7 @@
   let {
     row,
     isSelected = false,
-    density = "spacious",
+    density = "comfortable",
     timestampStyle = "relative",
     refs = [],
     onSelect,
@@ -53,7 +54,7 @@
   }: {
     row: VisualCommitRow;
     isSelected?: boolean;
-    density?: "spacious" | "compact";
+    density?: Density;
     /**
      * Relative ("3d ago") or absolute ("2026-09-06"). A prop rather than a
      * store read: this component renders once per visible row, and it already
@@ -111,6 +112,7 @@
   });
 
   const isCompact = $derived(density === "compact");
+  const isSpacious = $derived(density === "spacious");
   const isAbsoluteTime = $derived(timestampStyle === "absolute");
 
   type ChipTone = "neutral" | "accent" | "ok" | "warn" | "danger" | "info" | "unknown";
@@ -260,7 +262,7 @@
   aria-pressed={isSelected}
   aria-haspopup="menu"
   aria-expanded={isMenuOpen}
-  class="{isCompact ? 'h-[26px] px-2.5 gap-2 text-meta' : 'h-9 px-3 gap-3 text-xs'} flex items-center cursor-pointer select-none transition-colors rounded-lg group {isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : 'hover:bg-surfaceHover text-textPrimary'}"
+  class="{isCompact ? 'h-[26px] px-2.5 gap-2 text-meta' : isSpacious ? 'h-[42px] px-3.5 gap-3 text-xs' : 'h-9 px-3 gap-3 text-xs'} flex items-center cursor-pointer select-none transition-colors rounded-lg group {isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : 'hover:bg-surfaceHover text-textPrimary'}"
 >
   <!-- Short SHA with interactive Copy Button -->
   <button

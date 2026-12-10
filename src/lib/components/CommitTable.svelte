@@ -6,8 +6,8 @@
   import { suspectsQuery, suspectMarks } from "../codeintel/suspectsQuery";
   import { filterStore } from "../stores/filterStore";
   import { themeStore } from "../stores/themeStore";
-  import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import type { Density } from "../ui/appearance/density";
   import { avatarUrlFor, githubAvatarsVersion, requestAuthorAvatars } from "../authors/githubAvatars";
   import { avatarImage, onAvatarImagesLoaded } from "../authors/avatarImages";
   import {
@@ -16,7 +16,6 @@
     GraphRenderer,
     primedRowRange,
     themeFromCss,
-    type DensityMode,
     type GraphHitKind,
     type GraphTheme,
     type VisualCommitRow,
@@ -191,11 +190,11 @@
    * column centre X.
    */
   let showAvatars = $derived($interfaceStore.showGraphAvatars);
-  let densityMode = $derived<DensityMode>($densityStore);
+  let density = $derived<Density>($interfaceStore.density);
   let avatarSlot = $derived.by(() => {
     if (!showAvatars) return { gap: 0, radius: 0, width: 0 };
-    const style = AVATAR_STYLES[densityMode];
-    const gap = densityMode === "spacious" ? 12 : 9;
+    const style = AVATAR_STYLES[density === "compact" ? "compact" : "spacious"];
+    const gap = density === "compact" ? 9 : 12;
     return { gap, radius: style.radius, width: gap + style.radius * 2 };
   });
 
@@ -474,7 +473,7 @@
       widthCss: graphContentWidth,
       heightCss: containerHeight,
       dpr: window.devicePixelRatio || 1,
-      densitySignature: $densityStore,
+      densitySignature: $interfaceStore.density,
       theme: currentTheme(),
       scrollTop,
       startIndex,
@@ -737,7 +736,6 @@
     // the diff resolves (or never, when it fails). Both are dependencies.
     $graphStore.selectedCommit;
     $graphStore.headId;
-    $densityStore;
     $interfaceStore.density;
     $interfaceStore.showGraphAvatars;
     $interfaceStore.graphWidthMode;
@@ -1025,7 +1023,7 @@
         {#each visibleRows as row (row.id)}
           <CommitRow
             {row}
-            density={$densityStore}
+            density={$interfaceStore.density}
             timestampStyle={$interfaceStore.timestampStyle}
             refs={refsByCommit.get(row.id) ?? []}
             isSelected={currentId === row.id}
