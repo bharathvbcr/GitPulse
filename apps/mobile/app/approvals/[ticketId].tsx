@@ -1,8 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import type { NativeApprovalSheetOutcome } from "@waylode/crypto";
+import { FreshnessBanner } from "@/components/FreshnessBanner";
 import { useControlPlane } from "@/state/ControlPlaneContext";
+import { getApprovalActionGate, getTicketExpiryState } from "@/state/freshness";
+import { useNowTick } from "@/state/useNowTick";
 import { colors, radii, spacing } from "@/theme/tokens";
 
 /**
@@ -22,24 +25,51 @@ export default function ApprovalTicketScreen() {
   const [outcome, setOutcome] = useState<NativeApprovalSheetOutcome | null>(null);
   const [busy, setBusy] = useState(false);
 
+  useEffect(() => {
+    setOutcome(null);
+  }, [ticketId]);
+
   const ticket = state.openTickets.find((t) => t.ticket_id === ticketId);
+  const nowMs = useNowTick(Boolean(ticket), 1000);
 
   if (!ticket) {
     return (
-      <View style={styles.emptyWrap}>
-        <Text style={styles.emptyTitle}>Ticket No Longer Pending</Text>
-        <Text style={styles.emptyBody}>
-          This approval request was already resolved locally on desktop, cancelled (user returned
-          or pressed Esc/Ctrl-C), or expired.
-        </Text>
-        <Pressable style={styles.backBtn} onPress={() => router.back()}>
-          <Text style={styles.btnText}>Return to Inbox</Text>
-        </Pressable>
+      <View style={styles.screen}>
+        <FreshnessBanner padded />
+        <View style={styles.emptyWrap}>
+          <Text style={styles.emptyTitle}>Ticket No Longer Pending</Text>
+          <Text style={styles.emptyBody}>
+            This approval request was already resolved locally on desktop, cancelled (user returned
+            or pressed Esc/Ctrl-C), or expired.
+          </Text>
+          <Pressable style={styles.backBtn} onPress={() => router.back()}>
+            <Text style={styles.btnText}>Return to Inbox</Text>
+          </Pressable>
+        </View>
       </View>
     );
   }
 
+  const expiry = getTicketExpiryState(ticket.expires_at, nowMs);
+  const gate = getApprovalActionGate({
+    connectionState: state.connectionState,
+    resyncing: state.resyncing,
+    expiresAtSec: ticket.expires_at,
+    nowMs,
+    busy,
+  });
+
   const handleOpenNativeSheet = async () => {
+    const liveGate = getApprovalActionGate({
+      connectionState: state.connectionState,
+      resyncing: state.resyncing,
+      expiresAtSec: ticket.expires_at,
+      nowMs: Date.now(),
+      busy,
+    });
+    if (!liveGate.allowed) {
+      return;
+    }
     setBusy(true);
     try {
       const result = await launchNativeApprovalSheet(ticket);
@@ -49,11 +79,11 @@ export default function ApprovalTicketScreen() {
     }
   };
 
-  const expiresInSec = Math.max(0, ticket.expires_at - Math.floor(Date.now() / 1000));
-
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
-      <View style={styles.card}>
+      <FreshnessBanner />
+
+      <View style={[styles.card, state.connectionState !== "connected" && styles.cachedCard]}>
         <Text style={styles.kicker}>
           {ticket.harness.toUpperCase()} • {ticket.channel}
         </Text>
@@ -68,7 +98,9 @@ export default function ApprovalTicketScreen() {
           <Text style={styles.metaRow}>
             input_sha256: {ticket.input_sha256.slice(0, 20)}…
           </Text>
-          <Text style={styles.metaRow}>Expires in: {expiresInSec}s</Text>
+          <Text style={[styles.metaRow, expiry.expired && styles.expiredRow]}>
+            {expiry.expired ? "Status: Expired (0s)" : `Expires in: ${expiry.remainingSec}s`}
+          </Text>
         </View>
 
         <View style={styles.securityNotice}>
@@ -82,14 +114,12 @@ export default function ApprovalTicketScreen() {
         </View>
 
         <Pressable
-          style={[styles.launchBtn, busy && styles.disabled]}
-          disabled={busy}
+          style={[styles.launchBtn, !gate.allowed && styles.disabled]}
+          disabled={!gate.allowed}
           onPress={handleOpenNativeSheet}
         >
           <Text style={styles.btnText}>
-            {busy
-              ? "Waiting for Biometric Signature..."
-              : "Inspect Full Payload & Decide (Native Sheet)"}
+            {gate.reason ?? "Inspect Full Payload & Decide (Native Sheet)"}
           </Text>
         </Pressable>
 
@@ -121,6 +151,7 @@ export default function ApprovalTicketScreen() {
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.bg },
   content: { padding: spacing.lg },
+  cachedCard: { opacity: 0.78 },
   emptyWrap: {
     flex: 1,
     backgroundColor: colors.bg,
@@ -153,6 +184,7 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   metaRow: { color: colors.textMuted, fontFamily: "Courier", fontSize: 12 },
+  expiredRow: { color: colors.danger, fontWeight: "700" },
   securityNotice: {
     marginTop: spacing.md,
     backgroundColor: colors.infoBg,
