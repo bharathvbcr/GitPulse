@@ -416,4 +416,12 @@ describe("FileViewer", () => {
     const persist = source.slice(source.indexOf("function persistTabs"), source.indexOf("function previewFile"));
     expect(persist).toContain("if (isExplorerBrowseFolder(repo)) return;");
   });
+
+  it("keeps MediaViewer/CodeViewer mounted when Blame or inline Diff lens is toggled and renders split S·M breadcrumb badge", () => {
+    expect(source).toContain('data-testid="file-inline-diff-lens"');
+    expect(source).toContain('data-testid="file-open-history-diff"');
+    expect(source).toContain("blameLens={$explorerLens.lens === \"blame\" && !isBrowseFolder}");
+    expect(source).toContain("diffLens={inlineDiffLens && !isBrowseFolder}");
+    expect(source).toContain('data-status-badge="partial"');
+  });
 });

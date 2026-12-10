@@ -36,6 +36,9 @@
     revealTarget = null,
     onSendSelectionToAgent,
     agentSend,
+    blameLens = false,
+    diffLens = false,
+    onRefreshFile,
   }: {
     filePath: string;
     blob: {
@@ -60,6 +63,9 @@
     revealTarget?: { line: number | null; column?: number | null; seq: number } | null;
     onSendSelectionToAgent?: (reference: string, checkout?: string) => unknown;
     agentSend?: { repoPath: string; checkout: string };
+    blameLens?: boolean;
+    diffLens?: boolean;
+    onRefreshFile?: () => Promise<void> | void;
   } = $props();
 
   const effectiveRepoPath = $derived(repoPath ?? $repoStore.currentPath);
@@ -330,5 +336,8 @@
     {revealTarget}
     {onSendSelectionToAgent}
     {agentSend}
+    {blameLens}
+    {diffLens}
+    {onRefreshFile}
   />
 {/if}

@@ -188,6 +188,89 @@ fn discard_is_never_shed_under_memory_pressure() {
     );
 }
 
+#[test]
+fn revert_selective_patch_reverts_only_selected_hunk_in_worktree() {
+    use crate::diff::patch_builder::{DiffLineType, FilePatch, UnifiedDiffHunk, UnifiedDiffLine};
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    let original = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n";
+    std::fs::write(dir.path().join("README.md"), original).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed", args);
+    };
+    git(&["add", "README.md"]);
+    git(&["commit", "-m", "multiline"]);
+
+    // Edit line 2 (hunk 1) and line 7 (hunk 2)
+    let edited = "line1\nline2_edited\nline3\nline4\nline5\nline6\nline7_edited\nline8\n";
+    std::fs::write(dir.path().join("README.md"), edited).unwrap();
+
+    // Build a patch selecting ONLY hunk 1 to revert
+    let file_patch = FilePatch {
+        old_path: "README.md".into(),
+        new_path: "README.md".into(),
+        hunks: vec![UnifiedDiffHunk {
+            old_start: 1,
+            old_lines: 3,
+            new_start: 1,
+            new_lines: 3,
+            header: "@@ -1,3 +1,3 @@".into(),
+            lines: vec![
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Context,
+                    old_line_no: Some(1),
+                    new_line_no: Some(1),
+                    content: "line1".into(),
+                    is_selected: false,
+                    no_newline: false,
+                },
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Deletion,
+                    old_line_no: Some(2),
+                    new_line_no: None,
+                    content: "line2".into(),
+                    is_selected: true,
+                    no_newline: false,
+                },
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Addition,
+                    old_line_no: None,
+                    new_line_no: Some(2),
+                    content: "line2_edited".into(),
+                    is_selected: true,
+                    no_newline: false,
+                },
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Context,
+                    old_line_no: Some(3),
+                    new_line_no: Some(3),
+                    content: "line3".into(),
+                    is_selected: false,
+                    no_newline: false,
+                },
+            ],
+        }],
+    };
+
+    let result = tauri::async_runtime::block_on(cmd_revert_selective_patch(root, file_patch));
+    assert!(
+        result.is_ok(),
+        "revert_selective_patch failed: {:?}",
+        result.err()
+    );
+
+    let after = std::fs::read_to_string(dir.path().join("README.md")).unwrap();
+    assert_eq!(
+        after, "line1\nline2\nline3\nline4\nline5\nline6\nline7_edited\nline8\n",
+        "hunk 1 should be reverted while hunk 2 remains edited"
+    );
+}
+
 /// The frontend retries a read the gate deferred, on its kind. This is the real
 /// command, under real injected pressure, so it also proves the producer's text
 /// reaches the seam unwrapped for the read the app makes most.

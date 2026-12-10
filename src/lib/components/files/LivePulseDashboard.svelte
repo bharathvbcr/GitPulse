@@ -114,8 +114,14 @@
   );
   let dash = $derived(summarizeStatuses(statuses));
 
-  let stagedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "staged"));
-  let unstagedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "unstaged"));
+  let stagedFiles = $derived(statuses.filter((s) => {
+    const kind = classifyFileChange(s);
+    return kind === "staged" || kind === "partial";
+  }));
+  let unstagedFiles = $derived(statuses.filter((s) => {
+    const kind = classifyFileChange(s);
+    return kind === "unstaged" || kind === "partial";
+  }));
   let untrackedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "untracked"));
   let conflictedFiles = $derived(statuses.filter((s) => classifyFileChange(s) === "conflict"));
 

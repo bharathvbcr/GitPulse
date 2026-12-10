@@ -232,4 +232,25 @@ describe("CodeViewer", () => {
     expect(source).toContain('e.key === "F12"');
     expect(source).toContain("pendingGdPrefix");
   });
+
+  it("renders inline diff gutter markers, hunk peek popover with stage/unstage/revert, highlighted edit overlay, and inline blame lens", () => {
+    expect(source).toContain('invoke<DiffPayload>("cmd_get_file_diff"');
+    expect(source).toContain("parseUnifiedDiff");
+    expect(source).toContain("buildInlineDiffModel");
+    expect(source).toContain("buildFilePatchFromLines");
+    expect(source).toContain("repoStore.stageSelectivePatch");
+    expect(source).toContain("repoStore.revertSelectivePatch");
+    expect(source).toContain('data-testid="diff-gutter-marker"');
+    expect(source).toContain('data-testid="hunk-peek-popover"');
+    expect(source).toContain('data-testid="hunk-peek-stage"');
+    expect(source).toContain('data-testid="hunk-peek-unstage"');
+    expect(source).toContain('data-testid="hunk-peek-revert"');
+    expect(source).toContain('data-testid="code-editor-overlay"');
+    expect(source).toContain("text-transparent caret-textPrimary");
+    // symbolIntel is no longer cleared when entering edit mode
+    expect(source).not.toContain("if (!repo || !path || isEditing)");
+    // Inline blame lens fetches cmd_get_file_blame on demand
+    expect(source).toContain('invoke<BlameLine[]>("cmd_get_file_blame"');
+    expect(source).toContain('data-testid="code-inline-blame-cell"');
+  });
 });

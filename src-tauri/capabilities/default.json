@@ -347,6 +347,7 @@
     "allow-cmd-inspect-trusted-folder",
     "allow-cmd-grant-trusted-folder",
     "allow-cmd-list-trusted-folders",
+    "allow-cmd-revert-selective-patch",
     "allow-cmd-revoke-trusted-folder",
     "allow-cmd-adopt-ledger",
     "allow-cmd-save-conflict",

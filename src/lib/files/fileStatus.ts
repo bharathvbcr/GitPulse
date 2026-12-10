@@ -10,7 +10,14 @@ import type { FileStatusScope } from "./fileQuery";
 import type { StatusLike } from "../repos/statusPoll";
 export type { StatusLike };
 
-export type FileChangeKind = "clean" | "staged" | "unstaged" | "untracked" | "conflict";
+export type FileChangeKind = "clean" | "staged" | "unstaged" | "partial" | "untracked" | "conflict";
+
+export type DirtyAncestorTone = "danger" | "warn" | "ok" | "info";
+
+export interface DirtyAncestorSummary {
+  count: number;
+  tone: DirtyAncestorTone;
+}
 
 export interface StatusDashboard {
   staged: number;
@@ -62,6 +69,7 @@ export function classifyFileChange(status: StatusLike | null | undefined): FileC
   if (!status) return "clean";
   if (status.is_conflicted) return "conflict";
   if (isUntrackedStatusCode(status.status_code)) return "untracked";
+  if (status.is_staged && hasUnstagedChanges(status)) return "partial";
   if (status.is_staged) return "staged";
   return "unstaged";
 }
@@ -72,7 +80,7 @@ export function statusMatchesScope(status: StatusLike | undefined, scope: FileSt
   const kind = classifyFileChange(status);
   switch (scope) {
     case "staged":
-      return kind === "staged";
+      return kind === "staged" || kind === "partial";
     case "unstaged":
       return kind !== "conflict" && kind !== "untracked" && hasUnstagedChanges(status);
     case "untracked":
@@ -130,20 +138,67 @@ export function statusPathKey(statuses: readonly Pick<StatusLike, "path">[]): st
   return paths.join("\n");
 }
 
+const SEVERITY_RANK: Record<DirtyAncestorTone, number> = {
+  info: 1,
+  ok: 2,
+  warn: 3,
+  danger: 4,
+};
+
+function toneForChangeKind(kind: FileChangeKind): DirtyAncestorTone {
+  switch (kind) {
+    case "conflict":
+      return "danger";
+    case "unstaged":
+    case "partial":
+      return "warn";
+    case "staged":
+      return "ok";
+    case "untracked":
+    default:
+      return "info";
+  }
+}
+
 /**
- * How many dirty descendants each directory holds. Walking the ancestors is
- * the same pass the membership set needed, so counting is free and lets a
- * collapsed directory say how much it is hiding instead of only that it hides
- * something.
+ * How many dirty descendants each directory holds, plus the highest severity
+ * tone among them (`conflict` > `unstaged`/`partial` > `staged` > `untracked`)
+ * when full status objects are supplied. Walking the ancestors is the same pass
+ * the membership set needed, so counting is free and lets a collapsed directory
+ * surface both volume and urgency.
  */
-export function dirtyAncestorCounts(statusPaths: readonly string[]): Map<string, number> {
-  const counts = new Map<string, number>();
-  for (const path of statusPaths) {
-    for (const ancestor of ancestorsOf(path)) {
-      counts.set(ancestor, (counts.get(ancestor) ?? 0) + 1);
+export function dirtyAncestorCounts(statusPaths: readonly string[]): Map<string, number>;
+export function dirtyAncestorCounts(statuses: readonly StatusLike[]): Map<string, DirtyAncestorSummary>;
+export function dirtyAncestorCounts(
+  items: readonly (string | StatusLike)[],
+): Map<string, number> | Map<string, DirtyAncestorSummary> {
+  if (items.length === 0) return new Map();
+  if (typeof items[0] === "string") {
+    const counts = new Map<string, number>();
+    for (const path of items as readonly string[]) {
+      for (const ancestor of ancestorsOf(path)) {
+        counts.set(ancestor, (counts.get(ancestor) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }
+  const summaries = new Map<string, DirtyAncestorSummary>();
+  for (const status of items as readonly StatusLike[]) {
+    const tone = toneForChangeKind(classifyFileChange(status));
+    const rank = SEVERITY_RANK[tone];
+    for (const ancestor of ancestorsOf(status.path)) {
+      const prev = summaries.get(ancestor);
+      if (!prev) {
+        summaries.set(ancestor, { count: 1, tone });
+      } else {
+        prev.count += 1;
+        if (rank > SEVERITY_RANK[prev.tone]) {
+          prev.tone = tone;
+        }
+      }
     }
   }
-  return counts;
+  return summaries;
 }
 
 export function mergeListedAndStatusPaths(
@@ -175,6 +230,8 @@ export function statusBadgeClass(kind: FileChangeKind): string {
       return "bg-danger/15 text-danger";
     case "staged":
       return "bg-ok/15 text-ok";
+    case "partial":
+      return "bg-warn/15 text-warn";
     case "untracked":
       return "bg-info/15 text-info";
     case "unstaged":
@@ -194,6 +251,8 @@ export function statusBadgeLabel(kind: FileChangeKind, full = false): string {
         return "Conflict";
       case "staged":
         return "Staged";
+      case "partial":
+        return "Staged · Modified";
       case "untracked":
         return "Untracked";
       case "unstaged":
@@ -207,6 +266,8 @@ export function statusBadgeLabel(kind: FileChangeKind, full = false): string {
       return "!C";
     case "staged":
       return "S";
+    case "partial":
+      return "S·M";
     case "untracked":
       return "U";
     case "unstaged":

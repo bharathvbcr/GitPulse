@@ -2204,6 +2204,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ]
     }
 
+    /// Git's argv for applying a selective reverse patch to the working tree
+    /// (`git apply --unidiff-zero --recount -`).
+    pub fn apply_patch_to_worktree_argv() -> Vec<&'static str> {
+        vec!["git", "apply", "--unidiff-zero", "--recount", "-"]
+    }
+
     /// Git's argv for creating a tag (annotated when `message` is given),
     /// validated like [`Self::create_branch_argv`].
     pub fn create_tag_argv(
@@ -2705,6 +2711,22 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let argv = Self::apply_patch_to_index_argv();
+        git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
+        Ok(())
+    }
+
+    /// Applies a validated selective patch to the working tree (used to revert
+    /// individual unstaged hunks without discarding the entire file).
+    pub fn apply_patch_to_worktree(
+        repo_path: &str,
+        patch_content: &str,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::apply_patch_to_worktree_argv();
         git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
         Ok(())
     }

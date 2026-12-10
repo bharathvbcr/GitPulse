@@ -43,6 +43,9 @@ describe("classifyFileChange", () => {
     expect(classifyFileChange(status({ path: "m.ts", is_staged: true, status_code: "M " }))).toBe(
       "staged",
     );
+    expect(classifyFileChange(status({ path: "p.ts", is_staged: true, status_code: "MM" }))).toBe(
+      "partial",
+    );
     expect(classifyFileChange(status({ path: "u.ts", status_code: " M" }))).toBe("unstaged");
     expect(classifyFileChange(null)).toBe("clean");
   });
@@ -123,24 +126,44 @@ describe("dirtyAncestorCounts", () => {
     expect(counts.get("docs")).toBe(1);
     expect(dirtyAncestorCounts(["README.md"]).size).toBe(0);
   });
+
+  it("computes highest severity tone (conflict > unstaged/partial > staged > untracked) when given statuses", () => {
+    const dirs = dirtyAncestorCounts([
+      status({ path: "src/a/untracked.ts", status_code: "??" }),
+      status({ path: "src/b/staged.ts", is_staged: true, status_code: "M " }),
+      status({ path: "src/c/mod.ts", status_code: " M" }),
+      status({ path: "src/d/conflict.ts", is_conflicted: true, status_code: "UU" }),
+      status({ path: "docs/staged.md", is_staged: true, status_code: "A " }),
+      status({ path: "docs/untracked.md", status_code: "??" }),
+    ]);
+    expect(dirs.get("src")).toEqual({ count: 4, tone: "danger" });
+    expect(dirs.get("src/a")).toEqual({ count: 1, tone: "info" });
+    expect(dirs.get("src/b")).toEqual({ count: 1, tone: "ok" });
+    expect(dirs.get("src/c")).toEqual({ count: 1, tone: "warn" });
+    expect(dirs.get("src/d")).toEqual({ count: 1, tone: "danger" });
+    expect(dirs.get("docs")).toEqual({ count: 2, tone: "ok" });
+  });
 });
 
 describe("statusBadgeClass and statusBadgeLabel", () => {
   it("returns distinct styling and labels for each file change kind", () => {
     expect(statusBadgeClass("conflict")).toBe("bg-danger/15 text-danger");
     expect(statusBadgeClass("staged")).toBe("bg-ok/15 text-ok");
+    expect(statusBadgeClass("partial")).toBe("bg-warn/15 text-warn");
     expect(statusBadgeClass("untracked")).toBe("bg-info/15 text-info");
     expect(statusBadgeClass("unstaged")).toBe("bg-warn/15 text-warn");
     expect(statusBadgeClass("clean")).toBe("");
 
     expect(statusBadgeLabel("conflict")).toBe("!C");
     expect(statusBadgeLabel("staged")).toBe("S");
+    expect(statusBadgeLabel("partial")).toBe("S·M");
     expect(statusBadgeLabel("untracked")).toBe("U");
     expect(statusBadgeLabel("unstaged")).toBe("M");
     expect(statusBadgeLabel("clean")).toBe("");
 
     expect(statusBadgeLabel("conflict", true)).toBe("Conflict");
     expect(statusBadgeLabel("staged", true)).toBe("Staged");
+    expect(statusBadgeLabel("partial", true)).toBe("Staged · Modified");
     expect(statusBadgeLabel("untracked", true)).toBe("Untracked");
     expect(statusBadgeLabel("unstaged", true)).toBe("Modified");
   });
