@@ -193,7 +193,8 @@
         },
         "enforce_allowlist": {
           "type": "boolean",
-          "required": false
+          "required": false,
+          "nullable": true
         },
         "root": {
           "type": "string",
@@ -581,6 +582,22 @@
       "type": "object",
       "required": false,
       "fields": {
+        "allow_neighbors": {
+          "type": "boolean",
+          "required": true
+        },
+        "allow_same_dir": {
+          "type": "boolean",
+          "required": true
+        },
+        "hard_rules": {
+          "type": "boolean",
+          "required": true
+        },
+        "hard_rules_origin": {
+          "type": "string",
+          "required": false
+        },
         "managed_providers": {
           "type": "array",
           "required": false,
@@ -1485,6 +1502,10 @@
           "type": "boolean",
           "required": true
         },
+        "hard_rules": {
+          "type": "boolean",
+          "required": true
+        },
         "idle_exit_ms": {
           "type": "integer",
           "required": true
@@ -1555,6 +1576,10 @@
           }
         },
         "owner_id": {
+          "type": "string",
+          "required": true
+        },
+        "posture": {
           "type": "string",
           "required": true
         },
