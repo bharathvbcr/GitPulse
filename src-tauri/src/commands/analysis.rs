@@ -60,8 +60,11 @@ pub async fn cmd_get_pulse_snapshots(
 }
 
 #[tauri::command(async)]
-pub async fn cmd_scan_coverage(repo_path: String) -> Result<CoverageReport, IpcError> {
-    off_thread(move || CoverageScanner::scan(&repo_path)).await
+pub async fn cmd_scan_coverage(
+    repo_path: String,
+    diff_base: Option<String>,
+) -> Result<CoverageReport, IpcError> {
+    off_thread(move || CoverageScanner::scan_with_base(&repo_path, diff_base.as_deref())).await
 }
 
 #[tauri::command(async)]

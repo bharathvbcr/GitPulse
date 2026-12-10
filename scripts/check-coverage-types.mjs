@@ -79,6 +79,9 @@ export const CHECKED_STRUCTS = Object.freeze([
   "FileCoverage",
   "CoverageLanguageSplit",
   "CoverageScanLimit",
+  "DiffLineRange",
+  "DiffFileCoverage",
+  "DiffCoverageReport",
   "CoverageReport",
 ]);
 
