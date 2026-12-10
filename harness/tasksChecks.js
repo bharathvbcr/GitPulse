@@ -979,7 +979,7 @@ if (params.has("check")) {
       const header = root.querySelector('[data-testid="task-board"] .board-main > header[data-page-header]');
       const actionsRow = header?.querySelector(":scope > .gp-header-actions");
       const toolbar = header?.querySelector(":scope > [data-page-header-toolbar]");
-      const named = (row, label) => Boolean(row && button(label, row));
+      const named = (row, label) => Boolean(row && (button(label, row) || [...row.querySelectorAll("button")].some(el => (el.getAttribute("aria-label") ?? "").startsWith(`${label} `))));
       check("the title row holds search, Inbox, Archive, Refresh and New task",
         Boolean(actionsRow?.querySelector("#task-search")) && ["Inbox", "Archive", "Refresh", "New task"].every(label => named(actionsRow, label)));
       check("the toolbar row is inside the header and holds the layout, view and Manvi tools",
@@ -2430,7 +2430,7 @@ if (params.has("check")) {
     const archive = () => root.querySelector('[data-testid="task-archive"]');
     const archiveRows = () => [...root.querySelectorAll('[data-testid="task-archive-row"]')];
     const archiveSummaryText = () => root.querySelector('[data-testid="task-archive-summary"]')?.textContent.replace(/\s+/g, " ").trim();
-    const archiveToggle = () => [...root.querySelectorAll("header button")].find(el => el.getAttribute("aria-label") === "Archive");
+    const archiveToggle = () => [...root.querySelectorAll("header button")].find(el => /^Archive(?:\s+\d+)?$/.test(el.getAttribute("aria-label") ?? ""));
     // Counted from the fixture rather than written as a literal: earlier
     // checks move tasks between columns and delete some, so a hard-coded
     // total would measure this block's position in the script, not the archive.
@@ -4003,7 +4003,7 @@ if (params.has("check")) {
       const drawn = root.textContent;
       const banned = ["GLOBAL BOARD", "WORKSPACE BOARD", "REPOSITORY BOARD", "Drop a Git repository", "Drop a task here", "Activity inbox", "Add repositories to start creating linked tasks"];
       check(`the board chrome carries none of the generic marketing labels (${banned.filter(label => drawn.includes(label)).join(", ")})`, banned.every(label => !drawn.includes(label)));
-      check("the header offers New task and an Inbox", Boolean(button("New task")) && Boolean(root.querySelector('[aria-label="Inbox"]')));
+      check("the header offers New task and an Inbox", Boolean(button("New task")) && Boolean(root.querySelector('button[aria-label^="Inbox"]')));
       const urgent = card("task-2")?.querySelector('[aria-label$=" priority"]');
       check("a card names its priority for a screen reader, not by colour alone", /^High priority$/.test(urgent?.getAttribute("aria-label") ?? ""));
 
@@ -4019,7 +4019,7 @@ if (params.has("check")) {
           notice(50, "run_quarantined", "Coding agent was quarantined"),
         ];
         // (This is the notification inbox, not a board column.)
-        const toggle = root.querySelector('.gp-icon-btn[aria-label="Inbox"]');
+        const toggle = root.querySelector('.gp-icon-btn[aria-label^="Inbox"]');
         const inbox = () => root.querySelector('section.inbox[aria-label="Inbox"]');
         if (!inbox()) toggle.click();
         // Three notices are a pile: the front card and a button that spreads them.

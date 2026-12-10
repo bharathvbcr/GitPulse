@@ -45,6 +45,7 @@
 
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
+  import { formatLabelInName } from "../ui/accessibleName";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { invoke } from "../ipc/invoke";
@@ -1408,7 +1409,7 @@
         class="gp-btn"
         data-size="sm"
         title="Copy the prompt for an agent session you already have open"
-        aria-label={agentCopied ? "Health agent prompt copied" : "Copy health agent prompt"}
+        aria-label={formatLabelInName(agentCopied ? "Copied" : "Copy prompt", "for health agent")}
         disabled={!agentPrompt}
         onclick={() => void copyHealthAgentPrompt()}
       >
