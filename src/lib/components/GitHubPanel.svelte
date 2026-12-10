@@ -27,7 +27,7 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { filterStore } from "../stores/filterStore";
   import { invoke } from "../ipc/invoke";
-  import { readGitHubContext } from "../ipc/githubContext";
+  import { onGitHubContextInvalidated, readGitHubContext } from "../ipc/githubContext";
   import {
     FolderGit2,
     GitPullRequest,
@@ -320,6 +320,22 @@
     const repo = $currentRepoPath;
     if (!repo || $interfaceStore.globalSurface !== "repository") return;
     return createAdaptiveTimer(() => void refreshQuietly(repo), BACKGROUND_REFRESH_MS);
+  });
+  // Refresh the visible repository immediately when a local git sync invalidates
+  // its cached context, and wake live run polling after a local push so newly
+  // triggered CI runs appear without waiting for the 60s background timer.
+  // Ignores notifications for other repositories so bulk fetch never causes a storm.
+  $effect(() => {
+    const repo = $currentRepoPath;
+    if (!repo || $interfaceStore.globalSurface !== "repository") return;
+    return onGitHubContextInvalidated((event) => {
+      if (event.repoPath !== repo) return;
+      void refreshQuietly(repo).then(() => {
+        if (event.reason === "push" && $currentRepoPath === repo) {
+          livePoll?.reset();
+        }
+      });
+    });
   });
   const fetchedAgo = $derived(
     fetchedAt === null ? "" : relativeAge(new Date(fetchedAt).toISOString(), clockTick),

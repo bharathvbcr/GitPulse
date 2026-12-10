@@ -17,6 +17,7 @@ use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::OnceLock;
 use std::time::Duration;
 use url::Url;
 use zeroize::Zeroizing;
@@ -410,9 +411,34 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
             };
         }
     };
+    load_forge_context_with_provider(provider.as_ref(), repo)
+}
+
+/// Fans out pull request, issue, and pipeline listings concurrently so a slow
+/// endpoint does not serialize the other two, while keeping per-section error
+/// isolation and deterministic warning order.
+fn load_forge_context_with_provider(
+    provider: &dyn ForgeProvider,
+    repo: &ForgeRepoRef,
+) -> GitHubContext {
+    let (prs_res, issues_res, pipelines_res) = std::thread::scope(|scope| {
+        let prs = scope.spawn(|| provider.list_pull_requests(repo));
+        let issues = scope.spawn(|| provider.list_issues(repo));
+        let pipelines = scope.spawn(|| provider.list_pipelines(repo));
+        (
+            prs.join()
+                .unwrap_or_else(|_| Err(CommandError::from("Forge pull requests worker panicked"))),
+            issues
+                .join()
+                .unwrap_or_else(|_| Err(CommandError::from("Forge issues worker panicked"))),
+            pipelines
+                .join()
+                .unwrap_or_else(|_| Err(CommandError::from("Forge pipelines worker panicked"))),
+        )
+    });
 
     let mut warnings = Vec::new();
-    let (pull_requests, prs_error) = match provider.list_pull_requests(repo) {
+    let (pull_requests, prs_error) = match prs_res {
         Ok(prs) => (prs.into_iter().map(PullRequestInfo::from).collect(), None),
         Err(err) => {
             let msg = err.into_message();
@@ -420,7 +446,7 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
             (Vec::new(), Some(msg))
         }
     };
-    let (issues, issues_error) = match provider.list_issues(repo) {
+    let (issues, issues_error) = match issues_res {
         Ok(list) => (list.into_iter().map(IssueInfo::from).collect(), None),
         Err(err) => {
             let msg = err.into_message();
@@ -428,7 +454,7 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
             (Vec::new(), Some(msg))
         }
     };
-    let (workflow_runs, runs_error) = match provider.list_pipelines(repo) {
+    let (workflow_runs, runs_error) = match pipelines_res {
         Ok(runs) => (runs.into_iter().map(WorkflowRunInfo::from).collect(), None),
         Err(err) => {
             let msg = err.into_message();
@@ -664,12 +690,18 @@ pub(crate) fn forge_http_request(
     }
 }
 
-/// The forge HTTP client: no redirects, no proxy, bounded timeouts, and the relay's rustls
-/// config. A TLS config reqwest cannot use is an error here, not a silent fallback.
-fn forge_http_client() -> Result<reqwest::Client, CommandError> {
+static FORGE_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+/// Process-wide pooled forge HTTP client: no redirects, no proxy, strict HTTPS,
+/// bounded timeouts, and the relay's rustls config. A TLS config reqwest cannot
+/// use is an error here, not a silent fallback (and is never cached).
+fn forge_http_client() -> Result<&'static reqwest::Client, CommandError> {
+    if let Some(client) = FORGE_HTTP_CLIENT.get() {
+        return Ok(client);
+    }
     let tls = crate::remote::tunnel::relay_tls_client_config()
         .map_err(|e| CommandError::from(format!("Cannot set up TLS for forge requests: {e}")))?;
-    reqwest::Client::builder()
+    let built = reqwest::Client::builder()
         .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -678,7 +710,8 @@ fn forge_http_client() -> Result<reqwest::Client, CommandError> {
         .connect_timeout(FORGE_CONNECT_TIMEOUT)
         .user_agent(concat!("Waylode/", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|_| CommandError::from("Failed to build forge HTTP client"))
+        .map_err(|_| CommandError::from("Failed to build forge HTTP client"))?;
+    Ok(FORGE_HTTP_CLIENT.get_or_init(|| built))
 }
 
 #[cfg(test)]
@@ -690,7 +723,103 @@ mod tests {
     /// refused at build time, which this catches.
     #[test]
     fn the_forge_client_builds_on_the_relays_rustls_config() {
-        forge_http_client().unwrap_or_else(|e| panic!("forge client must build: {e:?}"));
+        let first =
+            forge_http_client().unwrap_or_else(|e| panic!("forge client must build: {e:?}"));
+        let second =
+            forge_http_client().unwrap_or_else(|e| panic!("forge client must reuse: {e:?}"));
+        assert!(
+            std::ptr::eq(first, second),
+            "forge_http_client must reuse a single pooled reqwest::Client instance"
+        );
+    }
+
+    #[test]
+    fn load_non_github_forge_context_runs_concurrently_with_independent_error_isolation() {
+        struct ConcurrentStubProvider {
+            barrier: std::sync::Barrier,
+        }
+
+        impl ForgeProvider for ConcurrentStubProvider {
+            fn kind(&self) -> ForgeKind {
+                ForgeKind::GitLab
+            }
+
+            fn list_pull_requests(
+                &self,
+                _repo: &ForgeRepoRef,
+            ) -> Result<Vec<ForgePullRequest>, CommandError> {
+                self.barrier.wait();
+                Ok(vec![ForgePullRequest {
+                    number: 7,
+                    title: "Add pooling".to_string(),
+                    state: "opened".to_string(),
+                    head_ref: "feat/pool".to_string(),
+                    base_ref: "main".to_string(),
+                    url: "https://gitlab.com/acme/web/-/merge_requests/7".to_string(),
+                    is_draft: false,
+                    ci_status: "success".to_string(),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                    updated_at: "2026-01-01T00:00:00Z".to_string(),
+                    author: "alice".to_string(),
+                }])
+            }
+
+            fn list_issues(&self, _repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError> {
+                self.barrier.wait();
+                Err(CommandError::from("issues endpoint 503"))
+            }
+
+            fn list_pipelines(
+                &self,
+                _repo: &ForgeRepoRef,
+            ) -> Result<Vec<ForgePipelineRun>, CommandError> {
+                self.barrier.wait();
+                Ok(vec![ForgePipelineRun {
+                    id: 99,
+                    name: "build".to_string(),
+                    status: "completed".to_string(),
+                    conclusion: "success".to_string(),
+                    branch: "main".to_string(),
+                    sha: "abcdef123456".to_string(),
+                    url: "https://gitlab.com/acme/web/-/pipelines/99".to_string(),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                    updated_at: "2026-01-01T00:00:00Z".to_string(),
+                }])
+            }
+
+            fn post_note(
+                &self,
+                _repo: &ForgeRepoRef,
+                _pr_number: u64,
+                _body: &str,
+            ) -> Result<ForgeNoteReceipt, CommandError> {
+                Err(CommandError::from("unused"))
+            }
+        }
+
+        let repo = ForgeRepoRef {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.com".to_string(),
+            owner: "acme".to_string(),
+            name: "web".to_string(),
+            full_path: "acme/web".to_string(),
+        };
+        let provider = ConcurrentStubProvider {
+            barrier: std::sync::Barrier::new(3),
+        };
+        let ctx = load_forge_context_with_provider(&provider, &repo);
+        assert!(ctx.available, "partial failure must keep context available");
+        assert!(ctx.error.is_none());
+        assert_eq!(ctx.pull_requests.len(), 1);
+        assert!(ctx.prs_error.is_none());
+        assert!(ctx.issues.is_empty());
+        assert_eq!(ctx.issues_error.as_deref(), Some("issues endpoint 503"));
+        assert_eq!(ctx.workflow_runs.len(), 1);
+        assert!(ctx.runs_error.is_none());
+        assert_eq!(
+            ctx.warnings,
+            vec!["GitLab issues: issues endpoint 503".to_string()]
+        );
     }
 
     /// A forge URL that is not https is refused before any connection: a token header can

@@ -68,10 +68,47 @@ export function sharedGitHubContext<T>(
   return entry.promise as Promise<T>;
 }
 
+export type GitHubContextInvalidationReason = "push" | "fetch" | "pull" | "manual";
+
+export interface GitHubContextInvalidationEvent {
+  repoPath: string;
+  reason?: GitHubContextInvalidationReason;
+}
+
+type InvalidationListener = (event: GitHubContextInvalidationEvent) => void;
+
+const invalidationListeners = new Set<InvalidationListener>();
+
+/**
+ * Subscribe to per-repository invalidations (such as a local git push/fetch/pull).
+ * Global clears (`invalidateGitHubContext()` with no path, e.g. window focus)
+ * drop cached entries without firing per-repo sync notifications.
+ */
+export function onGitHubContextInvalidated(listener: InvalidationListener): () => void {
+  invalidationListeners.add(listener);
+  return () => {
+    invalidationListeners.delete(listener);
+  };
+}
+
 /** Forget one repository's answer, or all of them (a refresh the person asked for). */
-export function invalidateGitHubContext(repoPath?: string): void {
-  if (repoPath === undefined) entries.clear();
-  else entries.delete(repoPath);
+export function invalidateGitHubContext(
+  repoPath?: string,
+  options?: { reason?: GitHubContextInvalidationReason },
+): void {
+  if (repoPath === undefined) {
+    entries.clear();
+    return;
+  }
+  entries.delete(repoPath);
+  const event: GitHubContextInvalidationEvent = { repoPath, reason: options?.reason };
+  for (const listener of Array.from(invalidationListeners)) {
+    try {
+      listener(event);
+    } catch {
+      // A failing subscriber must not block cache invalidation or other listeners.
+    }
+  }
 }
 
 /**
