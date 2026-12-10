@@ -970,35 +970,137 @@ jobs:
             throw new Error(`Staged installer set mismatch.\nExpected: ${expected.join(", ")}\nActual:   ${actual.join(", ")}`);
           }
 
+          const API_TIMEOUT_MS = 60_000;
+          const UPLOAD_TIMEOUT_MS = 120_000;
+          const MAX_WIPE_PASSES = 5;
+          const MAX_UPLOAD_ATTEMPTS = 3;
+
+          function runGh(args, timeoutMs) {
+            return spawnSync("gh", args, {
+              encoding: "utf8",
+              timeout: timeoutMs,
+              maxBuffer: 4 * 1024 * 1024,
+              env: { ...process.env, GH_PROMPT_DISABLED: "1" },
+            });
+          }
+
+          function stripContinueHeaders(stdout) {
+            return (stdout ?? "").replace(/^(?:HTTP\/[\d.]+ 100\b[^\n]*\r?\n\r?\n)+/, "");
+          }
+
+          function formatGhFailure(res, status) {
+            const parts = [];
+            if (status > 0) parts.push(`HTTP ${status}`);
+            if (res.error) parts.push(`error=${res.error.code ?? res.error.message}`);
+            if (res.signal) parts.push(`signal=${res.signal}`);
+            if (res.status !== null && res.status !== 0) parts.push(`exit=${res.status}`);
+            const stderr = (res.stderr ?? "").trim().slice(0, 500);
+            if (stderr) parts.push(`stderr=${stderr}`);
+            return parts.length > 0 ? parts.join(", ") : "incomplete response";
+          }
+
+          function ghApi(method, endpoint, { allowMissing = false } = {}) {
+            const res = runGh(["api", "--include", "--method", method, endpoint], API_TIMEOUT_MS);
+            const raw = stripContinueHeaders(res.stdout);
+            const statusLine = /^HTTP\/[\d.]+ (\d{3})\b/.exec(raw);
+            const status = statusLine ? Number(statusLine[1]) : 0;
+            if (res.error || res.signal) {
+              throw new Error(`GitHub ${method} ${endpoint} failed (${formatGhFailure(res, status)})`);
+            }
+            if (!statusLine) {
+              throw new Error(`GitHub ${method} ${endpoint} failed (${formatGhFailure(res, 0)})`);
+            }
+            if (status === 204) {
+              if (res.status !== 0) {
+                throw new Error(`GitHub ${method} ${endpoint} failed (${formatGhFailure(res, status)})`);
+              }
+              return null;
+            }
+            if (status === 404 && allowMissing) {
+              return null;
+            }
+            const match = /^HTTP\/[\d.]+ (\d{3})[^\n]*\r?\n(?:[\s\S]*?\r?\n)?\r?\n([\s\S]*)$/.exec(raw);
+            if (!match || res.status !== 0 || status < 200 || status >= 300) {
+              throw new Error(`GitHub ${method} ${endpoint} failed (${formatGhFailure(res, status)})`);
+            }
+            try {
+              return JSON.parse(match[2]);
+            } catch (err) {
+              throw new Error(`GitHub ${method} ${endpoint} returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }
+
           const uploadPrefix = `https://uploads.github.com/repos/${repo}/releases/${releaseId}/assets`;
-          const release = JSON.parse(spawnSync("gh", ["api", `repos/${repo}/releases/${releaseId}`], { encoding: "utf8" }).stdout);
-          if (release.draft !== true || release.upload_url !== `${uploadPrefix}{?name,label}`) {
-            throw new Error(`Refusing upload: draft=${String(release.draft)} upload_url=${String(release.upload_url)}`);
+          function fetchDraft() {
+            const release = ghApi("GET", `repos/${repo}/releases/${releaseId}`);
+            if (!release || typeof release !== "object" || Array.isArray(release)) {
+              throw new Error("Draft release response is not a JSON object");
+            }
+            if (release.draft !== true || release.upload_url !== `${uploadPrefix}{?name,label}`) {
+              throw new Error(`Refusing upload: draft=${String(release.draft)} upload_url=${String(release.upload_url)}`);
+            }
+            return release;
+          }
+
+          function deleteAsset(id) {
+            if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) {
+              throw new Error(`Release asset ID is missing or invalid: ${String(id)}`);
+            }
+            ghApi("DELETE", `repos/${repo}/releases/assets/${id}`, { allowMissing: true });
+          }
+
+          let release = fetchDraft();
+          for (let pass = 0; pass < MAX_WIPE_PASSES; pass += 1) {
+            if (!Array.isArray(release.assets)) {
+              throw new Error("Draft release is missing asset metadata");
+            }
+            if (release.assets.length === 0) break;
+            for (const asset of release.assets) {
+              if (!asset || typeof asset !== "object") {
+                throw new Error("Draft release contains a malformed asset entry");
+              }
+              deleteAsset(asset.id);
+            }
+            release = fetchDraft();
+          }
+          if (!Array.isArray(release.assets) || release.assets.length > 0) {
+            throw new Error(`Draft still has ${Array.isArray(release.assets) ? release.assets.length : "unknown"} asset(s) after ${MAX_WIPE_PASSES} cleanup passes`);
           }
 
           for (const name of actual) {
             const filePath = path.join(assetsDir, name);
             let uploaded = false;
-            for (let attempt = 1; attempt <= 3; attempt += 1) {
-              const res = spawnSync("gh", [
+            for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt += 1) {
+              const res = runGh([
                 "api", "--include", "--method", "POST",
                 `${uploadPrefix}?name=${encodeURIComponent(name)}`,
                 "-H", "Content-Type: application/octet-stream",
                 "--input", filePath,
-              ], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
-              const status = Number(/^HTTP\/[\d.]+ (\d{3})\b/.exec(res.stdout ?? "")?.[1] ?? 0);
-              if (res.status === 0 && status >= 200 && status < 300) {
+              ], UPLOAD_TIMEOUT_MS);
+              const raw = stripContinueHeaders(res.stdout);
+              const statusMatch = /^HTTP\/[\d.]+ (\d{3})\b/.exec(raw);
+              const status = statusMatch ? Number(statusMatch[1]) : 0;
+              if (!res.error && !res.signal && res.status === 0 && status >= 200 && status < 300) {
                 console.log(`Uploaded ${name} (HTTP ${status})`);
                 uploaded = true;
                 break;
               }
-              if (attempt === 3 || (status >= 400 && status < 500 && status !== 429)) {
-                throw new Error(`Upload failed for ${name} (attempt ${attempt}, status=${status}): ${res.stderr}`);
+              const timedOut = res.error?.code === "ETIMEDOUT" || Boolean(res.signal);
+              const spawnFailed = Boolean(res.error) && res.error.code !== "ETIMEDOUT";
+              const permanent4xx = status >= 400 && status < 500 && status !== 408 && status !== 429;
+              const transient = !spawnFailed && !permanent4xx && (
+                timedOut || status === 0 || status === 408 || status === 429 || (status >= 500 && status < 600) || (status >= 200 && status < 300 && res.status !== 0)
+              );
+              if (attempt === MAX_UPLOAD_ATTEMPTS || !transient) {
+                throw new Error(`Upload failed for ${name} (attempt ${attempt}/${MAX_UPLOAD_ATTEMPTS}, ${formatGhFailure(res, status)})`);
               }
-              const current = JSON.parse(spawnSync("gh", ["api", `repos/${repo}/releases/${releaseId}`], { encoding: "utf8" }).stdout);
-              for (const asset of current.assets ?? []) {
-                if (asset.name === name && typeof asset.id === "number") {
-                  spawnSync("gh", ["api", "--method", "DELETE", `repos/${repo}/releases/assets/${asset.id}`], { encoding: "utf8" });
+              const current = fetchDraft();
+              if (!Array.isArray(current.assets)) {
+                throw new Error("Draft release is missing asset metadata during retry cleanup");
+              }
+              for (const asset of current.assets) {
+                if (asset && typeof asset === "object" && asset.name === name) {
+                  deleteAsset(asset.id);
                 }
               }
             }

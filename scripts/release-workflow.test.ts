@@ -1,12 +1,11 @@
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { expectedAssetNames, supplementNames } from "./check-release-assets.mjs";
+import { expectedAssetNames, expectedInstallerNames, supplementNames } from "./check-release-assets.mjs";
 import { BUNDLE_CHECK_BUDGET_MS, COMMAND_TIMEOUT_MS, DOWNLOAD_TIMEOUT_MS, formatChecksumsManifest, runReleaseStage, type Runner } from "./release-state.mjs";
 
 const stateScript = readFileSync(new URL("./release-state.mjs", import.meta.url), "utf8");
@@ -285,6 +284,233 @@ it("keeps compile jobs contents:read without tauri-action upload tokens and uplo
   expect(publish).toContain("node scripts/release-state.mjs check");
   expect(publish).not.toMatch(/^\s+tagName:/m);
   expect(publish).not.toMatch(/^\s+releaseCommitish:/m);
+
+  // Every gh subprocess in publish goes through one checked helper with
+  // GH_PROMPT_DISABLED and an explicit bounded timeout, wipes prior draft
+  // assets before uploading, and checks error/signal/status before JSON.parse.
+  expect(publish.match(/spawnSync\("gh"/g)).toHaveLength(1);
+  expect(publish).toContain('GH_PROMPT_DISABLED: "1"');
+  expect(publish).toContain("timeout: timeoutMs");
+  expect(publish).toContain("const API_TIMEOUT_MS = 60_000;");
+  expect(publish).toContain("const UPLOAD_TIMEOUT_MS = 120_000;");
+  expect(publish).toContain("const MAX_WIPE_PASSES = 5;");
+  expect(publish).toContain("const MAX_UPLOAD_ATTEMPTS = 3;");
+  expect(publish).toContain("if (res.error || res.signal)");
+  expect(publish).toContain("if (status === 404 && allowMissing)");
+  expect(publish).not.toContain("JSON.parse(spawnSync(");
+  const wipeIdx = publish.indexOf("for (let pass = 0; pass < MAX_WIPE_PASSES; pass += 1)");
+  const uploadLoopIdx = publish.indexOf("for (const name of actual)");
+  expect(wipeIdx).toBeGreaterThan(-1);
+  expect(uploadLoopIdx).toBeGreaterThan(wipeIdx);
+});
+
+/** Extracts the inline Node upload script from the `publish` job in release.yml. */
+function extractPublishUploadScript(): string {
+  const publish = job("publish");
+  const match = /node --input-type=module - <<'NODE'\n([\s\S]*?)\n {10}NODE/.exec(publish);
+  if (!match) throw new Error("Could not extract publish inline upload script from release.yml");
+  return match[1].replace(/^ {10}/gm, "");
+}
+
+it.skipIf(process.platform === "win32")("hardens publish reruns: wipes prior assets, retries transient failures with checked cleanup, and fails fast on permanent 4xx", () => {
+  const script = extractPublishUploadScript();
+  const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+  const tag = "v1.2.3-beta.1";
+  const installers = expectedInstallerNames("1.2.3-beta.1");
+  const uploadPrefix = "https://uploads.github.com/repos/owner/repo/releases/42/assets";
+
+  function runScenario(mockHandlerSource: string) {
+    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-publish-test-"));
+    try {
+      const assetsDir = path.join(root, "assets");
+      const binDir = path.join(root, "bin");
+      const stateFile = path.join(root, "state.json");
+      mkdirSync(assetsDir);
+      mkdirSync(binDir);
+      for (const name of installers) {
+        writeFileSync(path.join(assetsDir, name), `installer:${name}`);
+      }
+      writeFileSync(stateFile, JSON.stringify({ calls: [] }));
+      const ghBin = path.join(binDir, "gh");
+      writeFileSync(ghBin, `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from "node:fs";
+const stateFile = process.env.MOCK_STATE_FILE;
+const state = JSON.parse(readFileSync(stateFile, "utf8"));
+const args = process.argv.slice(2);
+state.calls.push({ args, promptDisabled: process.env.GH_PROMPT_DISABLED ?? null });
+function save() { writeFileSync(stateFile, JSON.stringify(state)); }
+${mockHandlerSource}
+`);
+      chmodSync(ghBin, 0o755);
+      const result = spawnSync(process.execPath, ["--input-type=module", "-"], {
+        cwd: repoRoot,
+        input: script,
+        encoding: "utf8",
+        timeout: 15_000,
+        env: {
+          ...process.env,
+          PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+          GH_REPO: "owner/repo",
+          RELEASE_ID: "42",
+          RELEASE_TAG: tag,
+          ASSETS_DIR: assetsDir,
+          MOCK_STATE_FILE: stateFile,
+        },
+      });
+      const state = JSON.parse(readFileSync(stateFile, "utf8")) as {
+        calls: Array<{ args: string[]; promptDisabled: string | null }>;
+      };
+      return { result, state };
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  // Scenario 1: Rerun after partial upload (pre-existing uploaded + starter
+  // assets across 2 wipe passes) + transient 408, 429, 503, incomplete
+  // response, and signal termination with checked DELETE (204 & 404).
+  const rerun = runScenario(`
+    const methodIdx = args.indexOf("--method");
+    const method = methodIdx >= 0 ? args[methodIdx + 1] : "GET";
+    const endpoint = args[methodIdx + 2] ?? "";
+    const draft = (assets) => JSON.stringify({
+      id: 42,
+      draft: true,
+      upload_url: "${uploadPrefix}{?name,label}",
+      assets,
+    });
+    if (method === "GET") {
+      state.getCount = (state.getCount ?? 0) + 1;
+      save();
+      let assets = [];
+      if (state.getCount === 1) {
+        assets = [
+          { id: 101, name: "${installers[0]}", state: "uploaded" },
+          { id: 102, name: "${installers[1]}", state: "starter" },
+        ];
+      } else if (state.getCount === 2) {
+        assets = [{ id: 103, name: "${installers[2]}", state: "starter" }];
+      } else if (state.pendingPartial) {
+        assets = [state.pendingPartial];
+      }
+      process.stdout.write("HTTP/2.0 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n" + draft(assets));
+      process.exit(0);
+    }
+    if (method === "DELETE") {
+      state.deletedIds = state.deletedIds ?? [];
+      const id = Number(endpoint.split("/").pop());
+      state.deletedIds.push(id);
+      if (state.pendingPartial && state.pendingPartial.id === id) state.pendingPartial = null;
+      save();
+      if (id === 103) {
+        // 404 on DELETE is accepted (already deleted).
+        process.stdout.write("HTTP/2.0 404 Not Found\\r\\nContent-Type: application/json\\r\\n\\r\\n{\\"message\\":\\"Not Found\\"}");
+        process.exit(1);
+      }
+      process.stdout.write("HTTP/2.0 204 No Content\\r\\n\\r\\n");
+      process.exit(0);
+    }
+    if (method === "POST") {
+      const name = decodeURIComponent(endpoint.split("?name=")[1] ?? "");
+      state.attempts = state.attempts ?? {};
+      state.attempts[name] = (state.attempts[name] ?? 0) + 1;
+      const attempt = state.attempts[name];
+      if (name === "${installers[0]}" && attempt === 1) {
+        state.pendingPartial = { id: 201, name, state: "starter" };
+        save();
+        process.stdout.write("HTTP/2.0 503 Service Unavailable\\r\\n\\r\\n");
+        process.exit(1);
+      }
+      if (name === "${installers[1]}" && attempt === 1) {
+        state.pendingPartial = { id: 202, name, state: "starter" };
+        save();
+        process.stdout.write("HTTP/2.0 429 Too Many Requests\\r\\n\\r\\n");
+        process.exit(1);
+      }
+      if (name === "${installers[2]}" && attempt === 1) {
+        state.pendingPartial = { id: 203, name, state: "starter" };
+        save();
+        process.stdout.write("HTTP/2.0 408 Request Timeout\\r\\n\\r\\n");
+        process.exit(1);
+      }
+      if (name === "${installers[3]}" && attempt === 1) {
+        state.pendingPartial = { id: 204, name, state: "starter" };
+        save();
+        // Incomplete response (connection dropped before headers).
+        process.exit(1);
+      }
+      if (name === "${installers[4]}" && attempt === 1) {
+        state.pendingPartial = { id: 205, name, state: "starter" };
+        save();
+        // Killed by signal (mirrors timeout SIGTERM).
+        process.kill(process.pid, "SIGTERM");
+      }
+      save();
+      process.stdout.write("HTTP/2.0 201 Created\\r\\nContent-Type: application/json\\r\\n\\r\\n{\\"id\\":999}");
+      process.exit(0);
+    }
+    process.exit(2);
+  `);
+  expect(rerun.result.status, rerun.result.stdout + rerun.result.stderr).toBe(0);
+  expect(rerun.state.calls.every((c) => c.promptDisabled === "1")).toBe(true);
+  const deleteCalls = rerun.state.calls.filter((c) => c.args.includes("DELETE"));
+  expect(deleteCalls.map((c) => c.args[c.args.length - 1])).toEqual([
+    "repos/owner/repo/releases/assets/101",
+    "repos/owner/repo/releases/assets/102",
+    "repos/owner/repo/releases/assets/103",
+    "repos/owner/repo/releases/assets/201",
+    "repos/owner/repo/releases/assets/202",
+    "repos/owner/repo/releases/assets/203",
+    "repos/owner/repo/releases/assets/204",
+    "repos/owner/repo/releases/assets/205",
+  ]);
+
+  // Scenario 2: Permanent 4xx (HTTP 422) fails immediately on attempt 1.
+  const permanent422 = runScenario(`
+    const methodIdx = args.indexOf("--method");
+    const method = methodIdx >= 0 ? args[methodIdx + 1] : "GET";
+    save();
+    if (method === "GET") {
+      process.stdout.write("HTTP/2.0 200 OK\\r\\n\\r\\n" + JSON.stringify({
+        id: 42, draft: true, upload_url: "${uploadPrefix}{?name,label}", assets: [],
+      }));
+      process.exit(0);
+    }
+    if (method === "POST") {
+      process.stdout.write("HTTP/2.0 422 Unprocessable Entity\\r\\n\\r\\n{\\"message\\":\\"Validation Failed\\"}");
+      process.stderr.write("already_exists");
+      process.exit(1);
+    }
+    process.exit(2);
+  `);
+  expect(permanent422.result.status).not.toBe(0);
+  expect(permanent422.result.stderr).toContain("attempt 1/3");
+  expect(permanent422.result.stderr).toContain("HTTP 422");
+  expect(permanent422.state.calls.filter((c) => c.args.includes("POST"))).toHaveLength(1);
+  expect(permanent422.state.calls.filter((c) => c.args.includes("DELETE"))).toHaveLength(0);
+
+  // Scenario 3: Failed DELETE (HTTP 500) during cleanup aborts loudly.
+  const failedDelete = runScenario(`
+    const methodIdx = args.indexOf("--method");
+    const method = methodIdx >= 0 ? args[methodIdx + 1] : "GET";
+    save();
+    if (method === "GET") {
+      process.stdout.write("HTTP/2.0 200 OK\\r\\n\\r\\n" + JSON.stringify({
+        id: 42, draft: true, upload_url: "${uploadPrefix}{?name,label}",
+        assets: [{ id: 301, name: "${installers[0]}", state: "starter" }],
+      }));
+      process.exit(0);
+    }
+    if (method === "DELETE") {
+      process.stdout.write("HTTP/2.0 500 Internal Server Error\\r\\n\\r\\n");
+      process.exit(1);
+    }
+    process.exit(2);
+  `);
+  expect(failedDelete.result.status).not.toBe(0);
+  expect(failedDelete.result.stderr).toContain("GitHub DELETE repos/owner/repo/releases/assets/301 failed");
+  expect(failedDelete.result.stderr).toContain("HTTP 500");
+  expect(failedDelete.state.calls.filter((c) => c.args.includes("POST"))).toHaveLength(0);
 });
 
 it("runs the macOS universal build through the package tauri script so PATH shims are reached", () => {
