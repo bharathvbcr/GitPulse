@@ -37,6 +37,7 @@
   let {
     mode,
     disabled = false,
+    disabledReason = null,
     busy = false,
     place = "below",
     requireBypassAck = false,
@@ -46,6 +47,7 @@
   }: {
     mode: MaviModeId;
     disabled?: boolean;
+    disabledReason?: string | null;
     busy?: boolean;
     place?: "above" | "below";
     requireBypassAck?: boolean;
@@ -159,7 +161,7 @@
     disabled={disabled || isBusy}
     aria-expanded={open}
     aria-haspopup="dialog"
-    title={modeInfo.hint}
+    title={disabled && disabledReason ? disabledReason : modeInfo.hint}
     data-testid={testId}
     onclick={toggle}
   >

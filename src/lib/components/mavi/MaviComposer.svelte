@@ -29,9 +29,11 @@
     filterRepoFiles,
     filterSlashCommands,
     type AgentModelOption,
+    type ComposerAgentKind,
     type SlashCommandItem,
     type TriggerKind,
   } from "../../mavi/composerTriggers";
+  import { listCustomLaunchers, type CustomLauncherProfile } from "../../settings/platformOps";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
   import MaviTriggerMenu from "./MaviTriggerMenu.svelte";
@@ -52,6 +54,9 @@
     onDropFiles,
     mode = "ask",
     remote = false,
+    supportsAttachments = true,
+    supportsLiveModeSwitch = true,
+    backendLabel = "Claude Code",
     onChangeMode,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
@@ -85,19 +90,25 @@
     mode?: MaviModeId;
     /** The thread runs over ssh, so the mode pill offers only the remote modes. */
     remote?: boolean;
+    /** Whether the active backend accepts file/image attachments. */
+    supportsAttachments?: boolean;
+    /** Whether the active backend supports changing permission mode while running. */
+    supportsLiveModeSwitch?: boolean;
+    /** Human-readable label of the active backend for capability helper text. */
+    backendLabel?: string;
     onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
     placeholder?: string;
     sendKey?: "enter" | "mod_enter";
     textSize?: "sm" | "md" | "lg";
     repoPath?: string | null;
     touchedFiles?: readonly string[];
-    pendingHandoff?: { agent: "claude" | "agy"; model: string | null } | null;
+    pendingHandoff?: { agent: ComposerAgentKind; model: string | null; launcherId?: string | null; label?: string } | null;
     onSend: (text: string, attachments?: readonly MaviAttachmentDraft[]) => Promise<void>;
     onStop: () => Promise<void>;
     onUnqueue: (index: number) => void;
     onReviewApproval: () => void;
     onSlashAction?: (actionId: string) => void;
-    onPickAgentModel?: (agent: "claude" | "agy", model: string | null) => void;
+    onPickAgentModel?: (agent: ComposerAgentKind, model: string | null, launcherId?: string | null, label?: string) => void;
     onConfirmHandoff?: () => void;
     onDismissHandoff?: () => void;
   } = $props();
@@ -118,6 +129,7 @@
   let localDragOver = $state(false);
 
   let repoFiles = $state<readonly string[]>([]);
+  let acpProfiles = $state<CustomLauncherProfile[]>([]);
   let filesLoading = $state(false);
   let loadedRepoPath = "";
   let modelsRequested = false;
@@ -141,20 +153,20 @@
   );
 
   let claudeCatalogState = $derived($agentModelCatalogs.claude);
-  let agyCatalogState = $derived($agentModelCatalogs.agy);
+  let codexCatalogState = $derived($agentModelCatalogs.codex);
   let modelsLoading = $derived(
-    claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
+    claudeCatalogState?.status === "loading" || codexCatalogState?.status === "loading",
   );
   let agentModelOptions = $derived.by(() => {
     const claudeModels =
       claudeCatalogState?.status === "ready"
         ? claudeCatalogState.catalog.models
         : claudeCatalogState?.previous?.models;
-    const agyModels =
-      agyCatalogState?.status === "ready"
-        ? agyCatalogState.catalog.models
-        : agyCatalogState?.previous?.models;
-    return buildAgentModelOptions({ claude: claudeModels, agy: agyModels });
+    const codexModels =
+      codexCatalogState?.status === "ready"
+        ? codexCatalogState.catalog.models
+        : codexCatalogState?.previous?.models;
+    return buildAgentModelOptions({ claude: claudeModels, codex: codexModels, acpProfiles });
   });
 
   let slashCommands = $derived(
@@ -218,7 +230,14 @@
     if (activeTrigger?.kind === "&" && !modelsRequested) {
       modelsRequested = true;
       void loadAgentModels("claude");
-      void loadAgentModels("agy");
+      void loadAgentModels("codex");
+      void listCustomLaunchers()
+        .then((list) => {
+          acpProfiles = list.filter((p) => p.mode === "acp");
+        })
+        .catch(() => {
+          acpProfiles = [];
+        });
     }
   });
 
@@ -281,7 +300,7 @@
   function handleSelectAgentModel(opt: AgentModelOption) {
     if (onPickAgentModel) {
       void applyReplacement("");
-      onPickAgentModel(opt.agent, opt.model);
+      onPickAgentModel(opt.agent, opt.model, opt.launcherId ?? null, opt.label);
     } else {
       const mention = `&${opt.agent}${opt.model ? `:${opt.model}` : ""} `;
       void applyReplacement(mention);
@@ -322,7 +341,7 @@
   }
 
   async function triggerAttach() {
-    if (disabled) return;
+    if (disabled || !supportsAttachments) return;
     if (isTauri() && onPickFiles) {
       await onPickFiles();
     } else {
@@ -343,7 +362,7 @@
   }
 
   function hasAcceptedDrag(event: DragEvent): boolean {
-    if (disabled) return false;
+    if (disabled || !supportsAttachments) return false;
     if (terminalDropZones.currentInAppDrag()) return true;
     const types = event.dataTransfer?.types;
     if (!types) return false;
@@ -389,7 +408,7 @@
     event.preventDefault();
     dragDepth = 0;
     localDragOver = false;
-    if (disabled) return;
+    if (disabled || !supportsAttachments) return;
     if (paths.length > 0) {
       terminalDropZones.endInAppDrag();
       void onDropPaths?.(paths);
@@ -399,7 +418,7 @@
   }
 
   function handlePaste(event: ClipboardEvent) {
-    if (disabled) return;
+    if (disabled || !supportsAttachments) return;
     const images = extractClipboardImageFiles(event.clipboardData);
     if (images.length === 0) return;
     event.preventDefault();
@@ -556,7 +575,13 @@
     {#if pendingHandoff}
       <div class="mavi-handoff gp-notice flex items-center gap-2" data-tone="info">
         <span class="text-xs text-textPrimary min-w-0 flex-1 truncate">
-          {pendingHandoff.agent === "agy" ? "Hand off to Antigravity" : "New Claude Code thread"}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
+          {pendingHandoff.agent === "agy"
+            ? "Hand off to Antigravity"
+            : pendingHandoff.agent === "codex"
+              ? "New Codex thread"
+              : pendingHandoff.agent === "acp"
+                ? `New ${pendingHandoff.label ?? pendingHandoff.launcherId ?? "ACP"} thread`
+                : "New Claude Code thread"}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
         </span>
         <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onConfirmHandoff?.()}>Open</button>
         <button
@@ -647,7 +672,10 @@
               place="above"
               requireBypassAck={true}
               {remote}
-              {disabled}
+              disabled={disabled || !supportsLiveModeSwitch}
+              disabledReason={!supportsLiveModeSwitch
+                ? `Live mode switching is not supported on ${backendLabel}. End and resume the thread to change permission mode.`
+                : null}
               busy={changingMode}
               testId="mavi-composer-mode-pill"
               onSelect={handleChangeMode}
@@ -658,9 +686,9 @@
               type="button"
               class="gp-icon-btn"
               data-size="sm"
-              {disabled}
+              disabled={disabled || !supportsAttachments}
               aria-label="Attach files"
-              title="Attach files (/attach)"
+              title={!supportsAttachments ? `${backendLabel} does not support attachments` : "Attach files (/attach)"}
               onmousedown={(e) => e.preventDefault()}
               onclick={() => void triggerAttach()}
             >
@@ -720,6 +748,15 @@
             <ArrowUp size={12} aria-hidden="true" /> {working ? "Queue" : "Send"}
           </button>
         </div>
+        {#if !supportsAttachments || !supportsLiveModeSwitch}
+          <p class="text-micro text-textMuted pt-1.5" data-testid="mavi-composer-capability-note">
+            {backendLabel} does not support {!supportsAttachments && !supportsLiveModeSwitch
+              ? "attachments or live mode switching"
+              : !supportsAttachments
+                ? "attachments"
+                : "live mode switching"}.
+          </p>
+        {/if}
         {#if error}
           <p class="text-meta text-danger pt-1.5" role="alert">{error}</p>
         {/if}

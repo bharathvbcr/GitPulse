@@ -72,6 +72,38 @@ pub enum MaviBackend {
     Acp,
 }
 
+/// Static capabilities supported by a Mavi backend runtime.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaviBackendCapabilities {
+    pub supports_ssh: bool,
+    pub supports_attachments: bool,
+    pub supports_live_mode_switch: bool,
+}
+
+impl Default for MaviBackendCapabilities {
+    fn default() -> Self {
+        MaviBackend::Claude.capabilities()
+    }
+}
+
+impl MaviBackend {
+    /// Returns the static capability flags supported by this backend.
+    pub const fn capabilities(self) -> MaviBackendCapabilities {
+        match self {
+            MaviBackend::Claude => MaviBackendCapabilities {
+                supports_ssh: true,
+                supports_attachments: true,
+                supports_live_mode_switch: true,
+            },
+            MaviBackend::Codex | MaviBackend::Acp => MaviBackendCapabilities {
+                supports_ssh: false,
+                supports_attachments: false,
+                supports_live_mode_switch: false,
+            },
+        }
+    }
+}
+
 /// Where the agent runs.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "kind")]
@@ -100,6 +132,7 @@ pub struct MaviSummary {
     pub id: String,
     #[serde(default)]
     pub backend: MaviBackend,
+    pub capabilities: MaviBackendCapabilities,
     pub target: MaviTarget,
     pub mode: String,
     pub model: Option<String>,
@@ -714,6 +747,7 @@ impl Session {
         MaviSummary {
             id: self.id.clone(),
             backend: self.backend,
+            capabilities: self.backend.capabilities(),
             target: self.target.clone(),
             mode: core.mode.clone(),
             model: self.model.clone(),
