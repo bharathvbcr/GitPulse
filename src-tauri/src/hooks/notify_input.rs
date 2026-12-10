@@ -221,16 +221,115 @@ pub fn read_notify_input(
     read_notify_input_within(reader, limit, NOTIFY_READ_BUDGET)
 }
 
+#[cfg(unix)]
+fn read_notify_input_from_fd(
+    fd: std::os::fd::RawFd,
+    limit: u64,
+    budget: Duration,
+) -> Result<HookInput, String> {
+    let reader = match super::PollFdReader::new(fd, budget) {
+        Ok(reader) => reader,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(
+                "hook stdin deadline exceeded or reader could not run; no report".to_string(),
+            );
+        }
+        Err(e) => return Err(format!("could not read hook stdin: {e}")),
+    };
+    let mut bytes = Vec::new();
+    match reader.take(limit.saturating_add(1)).read_to_end(&mut bytes) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(
+                "hook stdin deadline exceeded or reader could not run; no report".to_string(),
+            );
+        }
+        Err(e) => return Err(format!("could not read hook stdin: {e}")),
+    }
+    if bytes.len() as u64 > limit {
+        log::warn!(
+            target: "hook",
+            "notify stdin is past {limit} bytes; reporting without its fields"
+        );
+        return Ok(HookInput::default());
+    }
+    kept_fields(&bytes)
+}
+
+#[cfg(unix)]
+fn read_stop_notify_input_from_fd(
+    fd: std::os::fd::RawFd,
+    limit: u64,
+    budget: Duration,
+) -> Result<HookInput, String> {
+    let reader = match super::PollFdReader::new(fd, budget) {
+        Ok(reader) => reader,
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(
+                "hook stdin deadline exceeded or reader could not run; no report".to_string(),
+            );
+        }
+        Err(e) => return Err(format!("could not read hook stdin: {e}")),
+    };
+    let mut bytes = Vec::new();
+    let mut limited = reader.take(limit.saturating_add(1));
+    match limited.read_to_end(&mut bytes) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(
+                "hook stdin deadline exceeded or reader could not run; no report".to_string(),
+            );
+        }
+        Err(e) => return Err(format!("could not read hook stdin: {e}")),
+    }
+    if bytes.len() as u64 <= limit {
+        return kept_fields(&bytes);
+    }
+    log::warn!(
+        target: "hook",
+        "stop-or-notify stdin is past {limit} bytes; streaming kept fields"
+    );
+    let rest = limited.into_inner();
+    let extra = MAX_STOP_STREAM_BYTES.saturating_sub(bytes.len() as u64);
+    let chained = Cursor::new(bytes).chain(rest.take(extra));
+    let buffered = BufReader::with_capacity(64 * 1024, chained);
+    let mut de = serde_json::Deserializer::from_reader(buffered);
+    let mut kept = serde_json::Map::new();
+    match de
+        .deserialize_map(KeptInto(&mut kept))
+        .and_then(|()| de.end())
+    {
+        Ok(()) => Ok(HookInput::from_value(&Value::Object(kept))),
+        Err(err) if err.io_error_kind() == Some(std::io::ErrorKind::TimedOut) => {
+            Err("hook stdin deadline exceeded or reader could not run; no report".to_string())
+        }
+        Err(err) if err.is_eof() && !kept.is_empty() => {
+            log::warn!(
+                target: "hook",
+                "stop-or-notify stdin hit stream cap ({MAX_STOP_STREAM_BYTES} bytes); retaining parsed fields"
+            );
+            Ok(HookInput::from_value(&Value::Object(kept)))
+        }
+        Err(err) if err.is_eof() => Ok(HookInput::default()),
+        Err(err) => Err(format!("hook stdin is not valid JSON: {err}")),
+    }
+}
+
 /// Reads the fields `notify` uses from `reader`, within `budget`, reading at
 /// most `limit` bytes.
 ///
 /// `Ok` with an empty input when the payload is longer than `limit`. `Err` for
 /// one that is not a JSON object, cannot be read, or did not arrive in time.
-pub fn read_notify_input_within(
-    reader: impl Read + Send + 'static,
+pub fn read_notify_input_within<R: Read + Send + 'static>(
+    reader: R,
     limit: u64,
     budget: Duration,
 ) -> Result<HookInput, String> {
+    #[cfg(unix)]
+    if std::any::TypeId::of::<R>() == std::any::TypeId::of::<std::io::Stdin>() {
+        drop(reader);
+        return read_notify_input_from_fd(libc::STDIN_FILENO, limit, budget);
+    }
     within_budget(budget, move || {
         let mut bytes = Vec::new();
         reader
@@ -255,11 +354,16 @@ pub fn read_notify_input_within(
 /// exceeds `limit`, streams the remainder (capped at [`MAX_STOP_STREAM_BYTES`])
 /// with `BufReader` + `Skipped` so `terminationReason`, `error`, and session
 /// identity are retained without buffering huge unused fields.
-pub fn read_stop_notify_input_within(
-    reader: impl Read + Send + 'static,
+pub fn read_stop_notify_input_within<R: Read + Send + 'static>(
+    reader: R,
     limit: u64,
     budget: Duration,
 ) -> Result<HookInput, String> {
+    #[cfg(unix)]
+    if std::any::TypeId::of::<R>() == std::any::TypeId::of::<std::io::Stdin>() {
+        drop(reader);
+        return read_stop_notify_input_from_fd(libc::STDIN_FILENO, limit, budget);
+    }
     within_budget(budget, move || {
         let mut bytes = Vec::new();
         let mut limited = reader.take(limit.saturating_add(1));

@@ -136,18 +136,37 @@ fn strip_host_agy_flag(raw_args: &[String]) -> (bool, Vec<String>) {
 /// Runs one hook invocation and returns its exit code, which
 /// [`hooks::diagnostic`] fixes at 0 for every outcome it reports.
 fn decide() -> i32 {
-    waylode_lib::logging::init();
-    waylode_lib::logging::install_panic_hook();
-    // A host that decides a hook has taken too long kills it, and the git or
-    // harness subprocess a check was in the middle of would otherwise carry
-    // on unattached. The cost is one pipe and one thread, well under the
-    // startup this file is written to protect. Not logged at startup like the
-    // servers do: stderr is the host's debug channel and a line on every
-    // matching tool call would drown the ones that matter.
-    let _ = waylode_lib::procguard::install_signal_handlers();
-
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let (flag_is_agy, args) = strip_host_agy_flag(&raw_args);
+
+    if let Some(subcommand) = args.first() {
+        // Asked who we are rather than to judge anything. No host sends this — it
+        // is what `npm run mcp:doctor` uses to tell an absent or stale hook binary
+        // from a current one, which no hook invocation can reveal because silence
+        // is a legitimate answer to every one of them. Handled before logging,
+        // signal setup, or subcommand dispatch so it touches no log file, pipe, or
+        // stdin.
+        if IDENTITY_FLAGS.contains(&subcommand.as_str()) {
+            emit(hooks::identity());
+            return 0;
+        }
+
+        // Likewise `--help` / `-h`: the list of subcommands, built in `hooks::usage`,
+        // on stdout and exit 0, with no log, pipe, or stdin initialization.
+        if HELP_FLAGS.contains(&subcommand.as_str()) {
+            emit(hooks::usage());
+            return 0;
+        }
+    }
+
+    waylode_lib::logging::init_for_headless_tick();
+    waylode_lib::logging::install_panic_hook();
+    // A host that decides a hook has taken too long kills it, and any git or
+    // harness subprocess a check was in the middle of would otherwise carry on
+    // unattached. Lazy arming defers creating the watcher thread and wake pipe
+    // until `procguard::spawn()` actually starts a child process, so fast-path
+    // invocations that spawn nothing pay zero signal-thread overhead.
+    waylode_lib::procguard::enable_lazy_signal_handlers();
 
     let antigravity_env = flag_is_agy || hooks::is_antigravity_env();
 
@@ -164,25 +183,6 @@ fn decide() -> i32 {
         emit_stderr(format!("{reason}\n"));
         return 2;
     };
-
-    // Asked who we are rather than to judge anything. No host sends this — it
-    // is what `npm run mcp:doctor` uses to tell an absent or stale hook binary
-    // from a current one, which no hook invocation can reveal because silence
-    // is a legitimate answer to every one of them. Handled before the
-    // subcommand check so it is never reported as an unknown subcommand, and
-    // it reads no stdin: there is none to read.
-    if IDENTITY_FLAGS.contains(&subcommand.as_str()) {
-        emit(hooks::identity());
-        return 0;
-    }
-
-    // Likewise `--help` / `-h`: the list of subcommands, built in `hooks::usage`,
-    // on stdout and exit 0, with no stdin read and no "unknown subcommand"
-    // warning. Only a person asks; no host sends it.
-    if HELP_FLAGS.contains(&subcommand.as_str()) {
-        emit(hooks::usage());
-        return 0;
-    }
 
     if subcommand == "term" {
         return run_term_cli(&args[1..]);
@@ -289,6 +289,14 @@ fn decide() -> i32 {
     }
 }
 
+#[cfg(not(unix))]
+static STDOUT_OUTPUT: std::sync::OnceLock<Result<waylode_lib::output::BoundedOutput, io::Error>> =
+    std::sync::OnceLock::new();
+
+#[cfg(not(unix))]
+static STDERR_OUTPUT: std::sync::OnceLock<Result<waylode_lib::output::BoundedOutput, io::Error>> =
+    std::sync::OnceLock::new();
+
 /// The one place this binary writes to stdout.
 ///
 /// Bounded and deadlined for the same reason every other stdout in this
@@ -298,13 +306,25 @@ fn decide() -> i32 {
 /// deliver it on, and exiting non-zero would block the user's tool call over a
 /// message we could not send.
 fn emit(payload: String) {
-    let result = waylode_lib::output::BoundedOutput::new(
-        io::stdout(),
-        "waylode-hook-stdout",
+    #[cfg(unix)]
+    let result = waylode_lib::output::write_fd_bounded(
+        libc::STDOUT_FILENO,
+        payload.as_bytes(),
         hooks::MAX_INPUT_BYTES,
         std::time::Duration::from_secs(1),
-    )
-    .and_then(|output| output.write(payload.as_bytes()));
+    );
+    #[cfg(not(unix))]
+    let result = match STDOUT_OUTPUT.get_or_init(|| {
+        waylode_lib::output::BoundedOutput::new(
+            io::stdout(),
+            "waylode-hook-stdout",
+            hooks::MAX_INPUT_BYTES,
+            std::time::Duration::from_secs(1),
+        )
+    }) {
+        Ok(output) => output.write(payload.as_bytes()),
+        Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+    };
     if let Err(error) = result {
         log::warn!(target: "hook", "could not deliver hook stdout: {error}; no retry");
     }
@@ -317,13 +337,25 @@ fn emit(payload: String) {
 /// has already happened and it is the host that decides what an unread
 /// reminder is worth.
 fn emit_stderr(payload: String) {
-    let result = waylode_lib::output::BoundedOutput::new(
-        io::stderr(),
-        "waylode-hook-stderr",
+    #[cfg(unix)]
+    let result = waylode_lib::output::write_fd_bounded(
+        libc::STDERR_FILENO,
+        payload.as_bytes(),
         hooks::MAX_INPUT_BYTES,
         std::time::Duration::from_secs(1),
-    )
-    .and_then(|output| output.write(payload.as_bytes()));
+    );
+    #[cfg(not(unix))]
+    let result = match STDERR_OUTPUT.get_or_init(|| {
+        waylode_lib::output::BoundedOutput::new(
+            io::stderr(),
+            "waylode-hook-stderr",
+            hooks::MAX_INPUT_BYTES,
+            std::time::Duration::from_secs(1),
+        )
+    }) {
+        Ok(output) => output.write(payload.as_bytes()),
+        Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+    };
     if let Err(error) = result {
         log::warn!(target: "hook", "could not deliver the wake message: {error}; no retry");
     }

@@ -1110,6 +1110,9 @@ pub fn spawn(
     if shutting_down() {
         return Err(refused(label));
     }
+    if LAZY_SIGNAL_HANDLERS.load(Ordering::Acquire) && !sys::signal_handlers_installed() {
+        let _ = install_signal_handlers();
+    }
     // Held until after the spawn: admission pins the directory the child will
     // run in, and releasing that pin before `spawn` would hand the resolution
     // back to the path it was checked against.
@@ -2209,6 +2212,27 @@ pub fn exit(normal: i32) -> ! {
     std::process::exit(128 + signo);
 }
 
+/// When true, [`spawn`] arms [`install_signal_handlers`] once before creating
+/// the first child process instead of at process startup.
+static LAZY_SIGNAL_HANDLERS: AtomicBool = AtomicBool::new(false);
+
+/// Defers [`install_signal_handlers`] until the first [`spawn`] in this
+/// process.
+///
+/// Short-lived executables such as `waylode-hook` handle most invocations
+/// without spawning any child process; deferring signal setup avoids creating
+/// the `procguard-shutdown` thread and wake pipe on those fast paths while
+/// still arming termination reaping before any child can outlive the process.
+pub fn enable_lazy_signal_handlers() {
+    LAZY_SIGNAL_HANDLERS.store(true, Ordering::Release);
+}
+
+/// Reports whether [`install_signal_handlers`] has armed the process-wide
+/// shutdown watcher and signal handlers.
+pub fn signal_handlers_installed() -> bool {
+    sys::signal_handlers_installed()
+}
+
 /// Turns termination signals into a [`reap_all`] followed by an exit.
 ///
 /// Idempotent: a second call reports the first call's result rather than
@@ -2323,6 +2347,10 @@ mod sys {
     /// The signal that started the shutdown, 0 while none has. Read by
     /// [`super::exit`] so a normal return cannot overtake the watcher.
     static CAUGHT: AtomicI32 = AtomicI32::new(0);
+
+    pub(super) fn signal_handlers_installed() -> bool {
+        INSTALLED.load(Ordering::Acquire)
+    }
 
     pub(super) fn caught_signal() -> Option<i32> {
         match CAUGHT.load(Ordering::SeqCst) {
@@ -3212,6 +3240,10 @@ mod sys {
     /// overtake the watcher.
     static CAUGHT: AtomicI32 = AtomicI32::new(0);
     static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn signal_handlers_installed() -> bool {
+        INSTALLED.load(Ordering::Acquire)
+    }
 
     /// What the control routine tells the shutdown thread.
     enum Wake {
