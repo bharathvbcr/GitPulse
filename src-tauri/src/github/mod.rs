@@ -9,11 +9,14 @@ pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
+pub mod pagination;
 pub mod pr_worktree;
+pub mod search;
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub(crate) mod upstream;
 use outcome::RunOutcome;
+pub use pagination::{load_github_section_page, search_github_section, validate_page_cursor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -132,6 +135,37 @@ pub struct ReleaseInfo {
     pub url: String,
 }
 
+/// Generic paginated result returned by internal GitHub list/search loaders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubPage<T> {
+    pub items: Vec<T>,
+    pub total_count: Option<u64>,
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
+}
+
+/// Wire payload returned by `cmd_github_load_page`, `cmd_github_search`,
+/// `cmd_forge_load_page`, and `cmd_forge_search`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitHubSectionPage {
+    pub section: String,
+    #[serde(default)]
+    pub pull_requests: Vec<PullRequestInfo>,
+    #[serde(default)]
+    pub issues: Vec<IssueInfo>,
+    #[serde(default)]
+    pub workflow_runs: Vec<WorkflowRunInfo>,
+    #[serde(default)]
+    pub releases: Vec<ReleaseInfo>,
+    #[serde(default)]
+    pub workflows: Vec<actions::WorkflowInfo>,
+    #[serde(default)]
+    pub total_count: Option<u64>,
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitHubContext {
     pub available: bool,
@@ -144,6 +178,12 @@ pub struct GitHubContext {
     /// True when more open pull requests exist than the display cap kept.
     #[serde(default)]
     pub prs_truncated: bool,
+    /// Exact remote open pull-request total when reported by the forge API.
+    #[serde(default)]
+    pub prs_total: Option<u64>,
+    /// Opaque pagination cursor for fetching the next page of open pull requests.
+    #[serde(default)]
+    pub prs_cursor: Option<String>,
     /// Set when the `gh pr list` listing could not run or be parsed, while the
     /// rest of the context is still usable. An empty `pull_requests` with this
     /// set is "could not check", not "no open pull requests".
@@ -151,6 +191,12 @@ pub struct GitHubContext {
     pub prs_error: Option<String>,
     pub issues: Vec<IssueInfo>,
     pub issues_truncated: bool,
+    /// Exact remote open issue total when reported by the forge API.
+    #[serde(default)]
+    pub issues_total: Option<u64>,
+    /// Opaque pagination cursor for fetching the next page of open issues.
+    #[serde(default)]
+    pub issues_cursor: Option<String>,
     pub issues_error: Option<String>,
     pub workflow_runs: Vec<WorkflowRunInfo>,
     /// Set when the `gh` workflow-run listing could not run or be parsed,
@@ -160,10 +206,22 @@ pub struct GitHubContext {
     /// True when more workflow runs exist than the display cap kept.
     #[serde(default)]
     pub runs_truncated: bool,
+    /// Exact remote workflow-run total when reported by the forge API.
+    #[serde(default)]
+    pub runs_total: Option<u64>,
+    /// Opaque pagination cursor for fetching the next page of workflow runs.
+    #[serde(default)]
+    pub runs_cursor: Option<String>,
     #[serde(default)]
     pub releases: Vec<ReleaseInfo>,
     #[serde(default)]
     pub releases_truncated: bool,
+    /// Exact remote release total when reported by the forge API.
+    #[serde(default)]
+    pub releases_total: Option<u64>,
+    /// Opaque pagination cursor for fetching the next page of releases.
+    #[serde(default)]
+    pub releases_cursor: Option<String>,
     #[serde(default)]
     pub releases_error: Option<String>,
     pub error: Option<String>,
@@ -200,6 +258,10 @@ pub struct GitHubRunsReport {
     pub repo: String,
     pub runs: Vec<WorkflowRunInfo>,
     pub truncated: bool,
+    #[serde(default)]
+    pub total_count: Option<u64>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
     pub error: Option<String>,
     /// Runs that finished red (`outcome: failed`) that the panel's own previous
     /// listing of this repository showed in flight, decided by
@@ -222,6 +284,8 @@ impl GitHubRunsReport {
             repo: remote.map(|r| r.name.clone()).unwrap_or_default(),
             runs: Vec::new(),
             truncated: false,
+            total_count: None,
+            next_cursor: None,
             error: Some(error),
             went_red: Vec::new(),
         }
@@ -277,15 +341,17 @@ fn request_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
     if let Some(reason) = gh_unavailable_reason(&gh) {
         return GitHubRunsReport::unavailable(cli_present, Some(&remote), reason);
     }
-    match list_workflow_runs(&remote) {
-        Ok((runs, truncated)) => GitHubRunsReport {
+    match pagination::list_workflow_runs_page(&remote, None) {
+        Ok(page) => GitHubRunsReport {
             available: true,
             checked: true,
             cli_present: true,
             owner: remote.owner.clone(),
             repo: remote.name.clone(),
-            runs,
-            truncated,
+            runs: page.items,
+            truncated: page.has_more,
+            total_count: page.total_count,
+            next_cursor: page.next_cursor,
             error: None,
             went_red: Vec::new(),
         },
@@ -349,6 +415,10 @@ pub struct DependabotReport {
     pub slug: String,
     pub alerts: Vec<DependabotAlertInfo>,
     pub truncated: bool,
+    #[serde(default)]
+    pub total_count: Option<u64>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
     /// Severity tiers whose alerts are missing from `alerts` because that
     /// tier's request failed or the fetch deadline cut it off. Non-empty means
     /// the list is a lower bound (`truncated` is set too): an absent critical
@@ -398,6 +468,10 @@ pub struct CodeScanningReport {
     pub slug: String,
     pub alerts: Vec<CodeScanningAlertInfo>,
     pub truncated: bool,
+    #[serde(default)]
+    pub total_count: Option<u64>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
     /// Same contract as [`DependabotReport::partial_tiers`].
     #[serde(default)]
     pub partial_tiers: Vec<String>,
@@ -909,6 +983,7 @@ struct GhIssue {
     author: Option<GhAuthor>,
 }
 
+#[allow(dead_code)]
 fn list_issues(remote: &GitHubRepoRef) -> Result<(Vec<IssueInfo>, bool), CommandError> {
     const DISPLAY_LIMIT: usize = 50;
     let fetch_limit = (DISPLAY_LIMIT + 1).to_string();
@@ -1129,6 +1204,7 @@ fn validate_outbox_idempotency_key(key: &str) -> Result<(), String> {
 /// result is flagged instead of silently looking complete.
 const PR_DISPLAY_LIMIT: usize = 50;
 
+#[allow(dead_code)]
 fn list_pull_requests(
     remote: &GitHubRepoRef,
 ) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
@@ -1185,6 +1261,7 @@ struct GhWorkflowRun {
 /// capping is reported, matching every other section's convention.
 const RUN_DISPLAY_LIMIT: usize = 20;
 
+#[allow(dead_code)]
 fn list_workflow_runs(
     remote: &GitHubRepoRef,
 ) -> Result<(Vec<WorkflowRunInfo>, bool), CommandError> {
@@ -1312,6 +1389,7 @@ fn release_list_leading_args(fetch_limit: &str) -> Vec<String> {
     .collect()
 }
 
+#[allow(dead_code)]
 fn list_releases(remote: &GitHubRepoRef) -> Result<(Vec<ReleaseInfo>, bool), CommandError> {
     let fetch_limit = (RELEASE_DISPLAY_LIMIT + 1).to_string();
     let leading = release_list_leading_args(&fetch_limit);
@@ -1405,6 +1483,8 @@ struct AlertOutcome<T> {
     slug: String,
     alerts: Vec<T>,
     truncated: bool,
+    total_count: Option<u64>,
+    next_cursor: Option<String>,
     partial_tiers: Vec<String>,
     error: Option<String>,
     unavailable_reason: Option<GithubUnavailableReason>,
@@ -1421,6 +1501,8 @@ impl<T> AlertOutcome<T> {
             slug: String::new(),
             alerts: Vec::new(),
             truncated: false,
+            total_count: None,
+            next_cursor: None,
             partial_tiers: Vec::new(),
             error: Some(error),
             unavailable_reason: Some(GithubUnavailableReason::Transport),
@@ -1439,6 +1521,8 @@ macro_rules! report_from_outcome {
                     slug: o.slug,
                     alerts: o.alerts,
                     truncated: o.truncated,
+                    total_count: o.total_count,
+                    next_cursor: o.next_cursor,
                     partial_tiers: o.partial_tiers,
                     error: o.error,
                     unavailable_reason: o.unavailable_reason,
@@ -1493,6 +1577,8 @@ fn load_alert_outcome<T>(
             slug: remote.slug(),
             alerts: listed.alerts,
             truncated: listed.truncated,
+            total_count: listed.total_count,
+            next_cursor: listed.next_cursor,
             partial_tiers: listed.partial_tiers,
             error: None,
             unavailable_reason: None,
@@ -1519,6 +1605,8 @@ fn unavailable_alert_outcome<T>(
         slug,
         alerts: Vec::new(),
         truncated: false,
+        total_count: None,
+        next_cursor: None,
         partial_tiers: Vec::new(),
         error,
         unavailable_reason,
@@ -1530,16 +1618,26 @@ fn unavailable_alert_outcome<T>(
 struct AlertList<T> {
     alerts: Vec<T>,
     truncated: bool,
+    total_count: Option<u64>,
+    next_cursor: Option<String>,
     partial_tiers: Vec<String>,
 }
 
 impl<T> AlertList<T> {
     /// A list missing a tier is a lower bound whatever the cap said, so the
     /// consumer's "at least N" wording follows from `truncated`.
-    fn new(alerts: Vec<T>, truncated: bool, partial_tiers: Vec<String>) -> Self {
+    fn with_pagination(
+        alerts: Vec<T>,
+        truncated: bool,
+        partial_tiers: Vec<String>,
+        total_count: Option<u64>,
+        next_cursor: Option<String>,
+    ) -> Self {
         Self {
-            truncated: truncated || !partial_tiers.is_empty(),
+            truncated: truncated || !partial_tiers.is_empty() || next_cursor.is_some(),
             alerts,
+            total_count,
+            next_cursor,
             partial_tiers,
         }
     }
@@ -1555,7 +1653,13 @@ fn list_dependabot_alerts(
     let fetched =
         fetch_alerts_worst_first(remote, &endpoint, &["critical", "high", "medium", "low"])?;
     let (alerts, truncated) = parse_dependabot_alerts(&fetched.text, ALERT_DISPLAY_LIMIT)?;
-    Ok(AlertList::new(alerts, truncated, fetched.partial_tiers))
+    Ok(AlertList::with_pagination(
+        alerts,
+        truncated,
+        fetched.partial_tiers,
+        fetched.total_count,
+        fetched.next_cursor,
+    ))
 }
 
 /// Largest page the alerts REST endpoints serve.
@@ -1576,6 +1680,10 @@ struct AlertFetch {
     text: String,
     /// Tiers whose request failed or was cut off by [`ALERT_FETCH_DEADLINE`].
     partial_tiers: Vec<String>,
+    /// Exact total when all open alerts fit inside the first REST page.
+    total_count: Option<u64>,
+    /// Next REST page cursor extracted from the `Link: <...>; rel="next"` header.
+    next_cursor: Option<String>,
 }
 
 /// One page of alerts: the `query` suffix (`""` or `&severity=high`), the page
@@ -1602,23 +1710,47 @@ fn fetch_alerts_worst_first(
     endpoint: &str,
     tiers: &[&str],
 ) -> Result<AlertFetch, CommandError> {
+    let first_page_next: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let page =
         |query: &str, per_page: usize, timeout: Duration| -> Result<Vec<Value>, CommandError> {
-            let out = capture_gh_api(
-                remote,
-                &format!("{endpoint}&per_page={per_page}{query}"),
-                timeout,
-            )?;
-            if !out.success {
-                return Err(gh_api_error_message(&out).into());
-            }
-            match serde_json::from_str::<Value>(out.stdout_text().trim()) {
+            let full_endpoint = format!("{endpoint}&per_page={per_page}{query}");
+            let body_text = if query.is_empty() {
+                let out = pagination::capture_gh_api_with_headers(remote, &full_endpoint, timeout)?;
+                if !out.success {
+                    return Err(gh_api_error_message(&out).into());
+                }
+                let raw = out.stdout_text();
+                let (next_link, body) = pagination::parse_gh_api_headers_and_body(&raw);
+                if let Some(link) = next_link {
+                    if let Some(next_page) = pagination::extract_next_page_from_link(&link) {
+                        if let Ok(mut guard) = first_page_next.lock() {
+                            *guard = Some(next_page);
+                        }
+                    }
+                }
+                body.to_string()
+            } else {
+                let out = capture_gh_api(remote, &full_endpoint, timeout)?;
+                if !out.success {
+                    return Err(gh_api_error_message(&out).into());
+                }
+                out.stdout_text().trim().to_string()
+            };
+            match serde_json::from_str::<Value>(&body_text) {
                 Ok(Value::Array(rows)) => Ok(rows),
                 Ok(_) => Err("alerts payload must be an array".into()),
                 Err(error) => Err(format!("could not parse gh alerts output: {error}").into()),
             }
         };
-    collect_alerts_worst_first(&page, tiers, Instant::now() + ALERT_FETCH_DEADLINE)
+    let mut fetched =
+        collect_alerts_worst_first(&page, tiers, Instant::now() + ALERT_FETCH_DEADLINE)?;
+    if let Ok(mut guard) = first_page_next.lock() {
+        fetched.next_cursor = guard.take();
+    }
+    if fetched.next_cursor.is_some() {
+        fetched.total_count = None;
+    }
+    Ok(fetched)
 }
 
 /// [`fetch_alerts_worst_first`] over an injected page fetcher and deadline.
@@ -1632,8 +1764,10 @@ fn collect_alerts_worst_first(
     let first = page("", ALERT_PAGE_MAX, remaining())?;
     if first.len() < ALERT_PAGE_MAX {
         return Ok(AlertFetch {
+            total_count: Some(first.len() as u64),
             text: json(&first)?,
             partial_tiers: Vec::new(),
+            next_cursor: None,
         });
     }
     // An alert can answer to two tiers (its CodeQL and its security severity);
@@ -1695,6 +1829,8 @@ fn collect_alerts_worst_first(
     Ok(AlertFetch {
         text: json(&worst)?,
         partial_tiers,
+        total_count: None,
+        next_cursor: None,
     })
 }
 
@@ -2072,7 +2208,13 @@ fn list_code_scanning_alerts(
         ],
     )?;
     let (alerts, truncated) = parse_code_scanning_alerts(&fetched.text, ALERT_DISPLAY_LIMIT)?;
-    Ok(AlertList::new(alerts, truncated, fetched.partial_tiers))
+    Ok(AlertList::with_pagination(
+        alerts,
+        truncated,
+        fetched.partial_tiers,
+        fetched.total_count,
+        fetched.next_cursor,
+    ))
 }
 
 fn parse_code_scanning_alerts(
@@ -3181,15 +3323,23 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total: None,
+                prs_cursor: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
+                issues_total: None,
+                issues_cursor: None,
                 runs_error: None,
                 issues_error: None,
                 workflow_runs: Vec::new(),
                 runs_truncated: false,
+                runs_total: None,
+                runs_cursor: None,
                 releases: Vec::new(),
                 releases_truncated: false,
+                releases_total: None,
+                releases_cursor: None,
                 releases_error: None,
                 error: Some("No GitHub remote configured".into()),
                 warnings: Vec::new(),
@@ -3205,15 +3355,23 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total: None,
+                prs_cursor: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
+                issues_total: None,
+                issues_cursor: None,
                 runs_error: None,
                 issues_error: None,
                 workflow_runs: Vec::new(),
                 runs_truncated: false,
+                runs_total: None,
+                runs_cursor: None,
                 releases: Vec::new(),
                 releases_truncated: false,
+                releases_total: None,
+                releases_cursor: None,
                 releases_error: None,
                 error: Some(e.into_message()),
                 warnings: Vec::new(),
@@ -3231,45 +3389,42 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             html_url: remote.html_url(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_total: None,
+            prs_cursor: None,
             prs_error: None,
             issues: Vec::new(),
             issues_truncated: false,
+            issues_total: None,
+            issues_cursor: None,
             runs_error: None,
             issues_error: None,
             workflow_runs: Vec::new(),
             runs_truncated: false,
+            runs_total: None,
+            runs_cursor: None,
             releases: Vec::new(),
             releases_truncated: false,
+            releases_total: None,
+            releases_cursor: None,
             releases_error: None,
             error: Some(reason),
             warnings: Vec::new(),
         };
     }
 
-    let (
-        (issues, issues_truncated, issues_error),
-        (releases, releases_truncated, releases_error),
-        pr_outcome,
-        run_outcome,
-    ) = std::thread::scope(|s| {
-        let issues_handle = s.spawn(|| match list_issues(&remote) {
-            Ok((issues, truncated)) => (issues, truncated, None),
-            Err(error) => (Vec::new(), false, Some(error)),
-        });
-        let releases_handle = s.spawn(|| match list_releases(&remote) {
-            Ok((releases, truncated)) => (releases, truncated, None),
-            Err(error) => (Vec::new(), false, Some(error)),
-        });
-        let pr_handle = s.spawn(|| list_pull_requests(&remote));
-        let runs_handle = s.spawn(|| list_workflow_runs(&remote));
+    let (issues_outcome, releases_outcome, pr_outcome, run_outcome) = std::thread::scope(|s| {
+        let issues_handle = s.spawn(|| pagination::list_issues_page(&remote, None));
+        let releases_handle = s.spawn(|| pagination::list_releases_page(&remote, None));
+        let pr_handle = s.spawn(|| pagination::list_pull_requests_page(&remote, None));
+        let runs_handle = s.spawn(|| pagination::list_workflow_runs_page(&remote, None));
 
         (
             issues_handle
                 .join()
-                .unwrap_or_else(|_| (Vec::new(), false, Some("thread panic".into()))),
+                .unwrap_or_else(|_| Err("thread panic".into())),
             releases_handle
                 .join()
-                .unwrap_or_else(|_| (Vec::new(), false, Some("thread panic".into()))),
+                .unwrap_or_else(|_| Err("thread panic".into())),
             pr_handle
                 .join()
                 .unwrap_or_else(|_| Err("thread panic".into())),
@@ -3279,19 +3434,21 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
         )
     });
 
-    assemble_github_context(
+    assemble_github_context_pages(
         remote,
-        (issues, issues_truncated, issues_error),
-        (releases, releases_truncated, releases_error),
+        issues_outcome,
+        releases_outcome,
         pr_outcome,
         run_outcome,
     )
 }
 
+#[allow(dead_code)]
 type ListingOutcome<T> = Result<(Vec<T>, bool), CommandError>;
 
 /// Folds the four section listings into one context. Pure, so the degradation
 /// rules are testable without spawning `gh`.
+#[allow(dead_code)]
 fn assemble_github_context(
     remote: GitHubRepoRef,
     (issues, issues_truncated, issues_error): (Vec<IssueInfo>, bool, Option<CommandError>),
@@ -3299,17 +3456,97 @@ fn assemble_github_context(
     pr_outcome: ListingOutcome<PullRequestInfo>,
     run_outcome: ListingOutcome<WorkflowRunInfo>,
 ) -> GitHubContext {
+    let issues_outcome = match issues_error {
+        Some(err) => Err(err),
+        None => Ok(GitHubPage {
+            items: issues,
+            total_count: None,
+            has_more: issues_truncated,
+            next_cursor: None,
+        }),
+    };
+    let releases_outcome = match releases_error {
+        Some(err) => Err(err),
+        None => Ok(GitHubPage {
+            items: releases,
+            total_count: None,
+            has_more: releases_truncated,
+            next_cursor: None,
+        }),
+    };
+    let pr_page_outcome = pr_outcome.map(|(items, has_more)| GitHubPage {
+        items,
+        total_count: None,
+        has_more,
+        next_cursor: None,
+    });
+    let run_page_outcome = run_outcome.map(|(items, has_more)| GitHubPage {
+        items,
+        total_count: None,
+        has_more,
+        next_cursor: None,
+    });
+    assemble_github_context_pages(
+        remote,
+        issues_outcome,
+        releases_outcome,
+        pr_page_outcome,
+        run_page_outcome,
+    )
+}
+
+fn assemble_github_context_pages(
+    remote: GitHubRepoRef,
+    issues_outcome: Result<GitHubPage<IssueInfo>, CommandError>,
+    releases_outcome: Result<GitHubPage<ReleaseInfo>, CommandError>,
+    pr_outcome: Result<GitHubPage<PullRequestInfo>, CommandError>,
+    run_outcome: Result<GitHubPage<WorkflowRunInfo>, CommandError>,
+) -> GitHubContext {
     let html_url = remote.html_url();
     // Degrade each section independently: a fetch/parse failure keeps the
     // repository facts and carries its reason in both the structured field
     // and `warnings`, never masquerading as an empty-but-complete list.
-    let (pull_requests, prs_truncated, pr_error) = match pr_outcome {
-        Ok((prs, truncated)) => (prs, truncated, None),
-        Err(e) => (Vec::new(), false, Some(e)),
+    let (pull_requests, prs_truncated, prs_total, prs_cursor, pr_error) = match pr_outcome {
+        Ok(page) => (
+            page.items,
+            page.has_more,
+            page.total_count,
+            page.next_cursor,
+            None,
+        ),
+        Err(e) => (Vec::new(), false, None, None, Some(e)),
     };
-    let (workflow_runs, runs_truncated, runs_error) = match run_outcome {
-        Ok((runs, truncated)) => (runs, truncated, None),
-        Err(e) => (Vec::new(), false, Some(e)),
+    let (issues, issues_truncated, issues_total, issues_cursor, issues_error) = match issues_outcome
+    {
+        Ok(page) => (
+            page.items,
+            page.has_more,
+            page.total_count,
+            page.next_cursor,
+            None,
+        ),
+        Err(e) => (Vec::new(), false, None, None, Some(e)),
+    };
+    let (releases, releases_truncated, releases_total, releases_cursor, releases_error) =
+        match releases_outcome {
+            Ok(page) => (
+                page.items,
+                page.has_more,
+                page.total_count,
+                page.next_cursor,
+                None,
+            ),
+            Err(e) => (Vec::new(), false, None, None, Some(e)),
+        };
+    let (workflow_runs, runs_truncated, runs_total, runs_cursor, runs_error) = match run_outcome {
+        Ok(page) => (
+            page.items,
+            page.has_more,
+            page.total_count,
+            page.next_cursor,
+            None,
+        ),
+        Err(e) => (Vec::new(), false, None, None, Some(e)),
     };
 
     // When every listing failed together — the classic expired-token or
@@ -3371,15 +3608,23 @@ fn assemble_github_context(
         html_url,
         pull_requests,
         prs_truncated,
+        prs_total,
+        prs_cursor,
         prs_error: pr_error.map(CommandError::into_message),
         issues,
         issues_truncated,
+        issues_total,
+        issues_cursor,
         issues_error: issues_error.map(CommandError::into_message),
         workflow_runs,
         runs_error: runs_error.map(CommandError::into_message),
         runs_truncated,
+        runs_total,
+        runs_cursor,
         releases,
         releases_truncated,
+        releases_total,
+        releases_cursor,
         releases_error: releases_error.map(CommandError::into_message),
         error: error.map(CommandError::into_message),
         warnings,

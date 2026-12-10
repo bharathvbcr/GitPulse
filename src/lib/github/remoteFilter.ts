@@ -14,6 +14,7 @@
 import type { IssueInfo, ReleaseInfo } from "../ops/model";
 import type { PullRequestInfo, WorkflowRunInfo } from "./types";
 import { isAwaitingFirstReview } from "./prVelocity";
+import { parseLocalQuery } from "./pagination";
 
 /** Which subset of the open pull requests is on screen. */
 export type PrFacet = "all" | "awaitingReview" | "failing" | "drafts";
@@ -70,21 +71,30 @@ export function prFacetCounts(
   return counts;
 }
 
-/** Text a pull request query is matched against: number, title and both refs. */
+/** Text a pull request query is matched against: number, title, head owner, and both refs. */
 export function prSearchText(pr: PullRequestInfo): string {
-  return `#${pr.number} ${pr.title} ${pr.head_ref} ${pr.base_ref}`.toLowerCase();
+  return `#${pr.number} ${pr.title} ${pr.head_ref} ${pr.base_ref} ${pr.head_owner ?? ""}`.toLowerCase();
 }
 
-/** Open pull requests narrowed by facet and query, in payload order. */
+/** Open pull requests narrowed by facet and query (supporting structured qualifiers), in payload order. */
 export function filterPullRequests(
   pullRequests: readonly PullRequestInfo[],
   facet: PrFacet,
   query: string,
 ): PullRequestInfo[] {
-  const needle = query.trim().toLowerCase();
-  return pullRequests.filter(
-    (pr) => prInFacet(pr, facet) && (needle === "" || prSearchText(pr).includes(needle)),
-  );
+  const parsed = parseLocalQuery(query);
+  return pullRequests.filter((pr) => {
+    if (!prInFacet(pr, facet)) return false;
+    if (parsed.draft !== null && pr.is_draft !== parsed.draft) return false;
+    if (parsed.base && !pr.base_ref.toLowerCase().includes(parsed.base)) return false;
+    if (parsed.head && !pr.head_ref.toLowerCase().includes(parsed.head)) return false;
+    if (parsed.author) {
+      const owner = (pr.head_owner ?? "").toLowerCase();
+      if (!owner.includes(parsed.author)) return false;
+    }
+    if (parsed.text !== "" && !prSearchText(pr).includes(parsed.text)) return false;
+    return true;
+  });
 }
 
 /** Text an issue query is matched against: number, title, author and labels. */
@@ -92,11 +102,21 @@ export function issueSearchText(issue: IssueInfo): string {
   return `#${issue.number} ${issue.title} ${issue.author} ${issue.labels.join(" ")}`.toLowerCase();
 }
 
-/** Open issues narrowed by query, in payload order. */
+/** Open issues narrowed by query (supporting author: and label: qualifiers), in payload order. */
 export function filterIssues(issues: readonly IssueInfo[], query: string): IssueInfo[] {
-  const needle = query.trim().toLowerCase();
-  if (needle === "") return [...issues];
-  return issues.filter((issue) => issueSearchText(issue).includes(needle));
+  const parsed = parseLocalQuery(query);
+  if (!parsed.hasQualifiers && parsed.text === "") return [...issues];
+  return issues.filter((issue) => {
+    if (parsed.author && !issue.author.toLowerCase().includes(parsed.author)) return false;
+    if (parsed.labels.length > 0) {
+      const issueLabels = issue.labels.map((l) => l.toLowerCase());
+      for (const wanted of parsed.labels) {
+        if (!issueLabels.some((l) => l.includes(wanted))) return false;
+      }
+    }
+    if (parsed.text !== "" && !issueSearchText(issue).includes(parsed.text)) return false;
+    return true;
+  });
 }
 
 export function filterReleases(releases: readonly ReleaseInfo[], latestOnly: boolean): ReleaseInfo[] {

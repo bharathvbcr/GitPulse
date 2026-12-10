@@ -127,6 +127,16 @@ describe("filterPullRequests", () => {
   it("treats a whitespace query as no query", () => {
     expect(filterPullRequests(rows, "all", "  ")).toHaveLength(2);
   });
+
+  it("supports GitKraken-style structured qualifiers on PRs", () => {
+    const detailed = [
+      pr(10, { head_owner: "alice", is_draft: true, base_ref: "main", head_ref: "feat/cursor" }),
+      pr(11, { head_owner: "bob", is_draft: false, base_ref: "release", head_ref: "fix/cap" }),
+    ];
+    expect(filterPullRequests(detailed, "all", "author:alice draft:true").map((p) => p.number)).toEqual([10]);
+    expect(filterPullRequests(detailed, "all", "base:release head:fix/cap").map((p) => p.number)).toEqual([11]);
+    expect(filterPullRequests(detailed, "all", "is:draft").map((p) => p.number)).toEqual([10]);
+  });
 });
 
 describe("filterIssues", () => {
@@ -144,6 +154,11 @@ describe("filterIssues", () => {
 
   it("returns everything for an empty query", () => {
     expect(filterIssues(rows, "")).toHaveLength(2);
+  });
+
+  it("supports author: and label: qualifiers on issues", () => {
+    expect(filterIssues(rows, "author:grace").map((i) => i.number)).toEqual([2]);
+    expect(filterIssues(rows, "label:bug crash").map((i) => i.number)).toEqual([1]);
   });
 });
 

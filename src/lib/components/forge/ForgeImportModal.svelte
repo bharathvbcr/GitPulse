@@ -1,6 +1,6 @@
 <script lang="ts">
   import { fade, scale } from "svelte/transition";
-  import { Check, ExternalLink, GitPullRequest, Import, LoaderCircle, MessageSquarePlus, RefreshCw, X } from "@lucide/svelte";
+  import { Check, ExternalLink, GitPullRequest, Import, LoaderCircle, MessageSquarePlus, RefreshCw, Search, X } from "@lucide/svelte";
   import {
     discoverForgeRemote,
     forgeKindLabel,
@@ -9,13 +9,22 @@
     importLinearIssues,
     importTasksToWorkbench,
     loadForgeContext,
+    loadForgePage,
     postForgeNote,
+    searchForge,
     type ForgeKind,
     type ForgeNoteReceipt,
     type ForgeRepoRef,
     type WorkbenchImportedTask,
   } from "../../forge/client";
   import type { GitHubContext } from "../../github/types";
+  import {
+    canLoadMore,
+    displayTotal,
+    mergeUniqueByKey,
+    SERVER_SEARCH_DEBOUNCE_MS,
+  } from "../../github/pagination";
+  import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
@@ -51,9 +60,111 @@
   let manualHost = $state("gitlab.com");
   let manualFullPath = $state("");
   let forgeContext = $state<GitHubContext | null>(null);
+  let forgeSearchQuery = $state("");
+  let forgeSearchResults = $state<GitHubContext["pull_requests"] | null>(null);
+  let forgeSearchTotal = $state<number | null>(null);
+  let forgeSearchCursor = $state<string | null>(null);
+  let forgeSearchHasMore = $state(false);
+  let forgeSearching = $state(false);
+  let forgeLoadingMore = $state(false);
+  let forgeSearchGuard: AsyncGuard | null = null;
   let selectedPrNumber = $state<number | null>(null);
   let noteBody = $state("");
   let lastReceipt = $state<ForgeNoteReceipt | null>(null);
+
+  const forgePrsTotal = $derived(
+    displayTotal(forgeContext?.pull_requests.length ?? 0, forgeContext?.prs_total),
+  );
+  const forgeIssuesTotal = $derived(
+    displayTotal(forgeContext?.issues.length ?? 0, forgeContext?.issues_total),
+  );
+  const forgeRunsTotal = $derived(
+    displayTotal(forgeContext?.workflow_runs.length ?? 0, forgeContext?.runs_total),
+  );
+  const displayedForgePrs = $derived(
+    forgeSearchResults !== null ? forgeSearchResults : (forgeContext?.pull_requests ?? []),
+  );
+
+  $effect(() => {
+    const query = forgeSearchQuery.trim();
+    const ref = currentForgeRef();
+    if (!forgeContext || !ref || ref.kind === "git_hub" || !query) {
+      forgeSearchGuard?.cancel();
+      forgeSearchResults = null;
+      forgeSearchTotal = null;
+      forgeSearchCursor = null;
+      forgeSearchHasMore = false;
+      forgeSearching = false;
+      return;
+    }
+    const timer = setTimeout(() => {
+      forgeSearchGuard?.cancel();
+      const guard = createAsyncGuard();
+      forgeSearchGuard = guard;
+      forgeSearching = true;
+      error = null;
+      void searchForge(ref, "pull_requests", query, null).then(
+        (page) => {
+          if (!guard.isCurrent()) return;
+          forgeSearchResults = page.pull_requests;
+          forgeSearchTotal = page.total_count ?? page.pull_requests.length;
+          forgeSearchHasMore = page.has_more;
+          forgeSearchCursor = page.next_cursor ?? null;
+          forgeSearching = false;
+        },
+        (err) => {
+          if (!guard.isCurrent()) return;
+          error = formatError(err);
+          forgeSearching = false;
+        },
+      );
+    }, SERVER_SEARCH_DEBOUNCE_MS);
+    return () => {
+      clearTimeout(timer);
+      forgeSearchGuard?.cancel();
+    };
+  });
+
+  async function handleLoadMoreForgePrs() {
+    const ref = currentForgeRef();
+    if (!ref || !forgeContext || forgeLoadingMore) return;
+    if (forgeSearchResults !== null) {
+      if (!forgeSearchCursor) return;
+      forgeLoadingMore = true;
+      error = null;
+      try {
+        const page = await searchForge(ref, "pull_requests", forgeSearchQuery.trim(), forgeSearchCursor);
+        forgeSearchResults = mergeUniqueByKey(forgeSearchResults, page.pull_requests, (pr) => pr.number);
+        forgeSearchTotal = page.total_count ?? forgeSearchTotal;
+        forgeSearchHasMore = page.has_more;
+        forgeSearchCursor = page.next_cursor ?? null;
+      } catch (err) {
+        error = formatError(err);
+      } finally {
+        forgeLoadingMore = false;
+      }
+      return;
+    }
+    const cursor = forgeContext.prs_cursor;
+    if (!cursor) return;
+    forgeLoadingMore = true;
+    error = null;
+    try {
+      const page = await loadForgePage(ref, "pull_requests", cursor);
+      const merged = mergeUniqueByKey(forgeContext.pull_requests, page.pull_requests, (pr) => pr.number);
+      forgeContext = {
+        ...forgeContext,
+        pull_requests: merged,
+        prs_truncated: page.has_more,
+        prs_total: page.total_count ?? forgeContext.prs_total,
+        prs_cursor: page.next_cursor ?? null,
+      };
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      forgeLoadingMore = false;
+    }
+  }
 
   // Trackers state
   let trackerKind = $state<"linear" | "jira">("linear");
@@ -313,13 +424,32 @@
 
           {#if forgeContext}
             <div class="flex flex-col gap-3" data-testid="forge-context-view">
-              <div class="text-meta text-textMuted">
-                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.pull_requests.length} open · {forgeContext.issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <div class="text-meta text-textMuted">
+                  {forgeContext.owner}/{forgeContext.repo} · {forgePrsTotal} open · {forgeIssuesTotal} issue(s) · {forgeRunsTotal} pipeline(s)
+                </div>
+                <label class="relative w-56">
+                  <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
+                  <input
+                    type="search"
+                    class="gp-field w-full pl-7!"
+                    data-size="sm"
+                    placeholder="Search remote MRs (author:, label:)"
+                    aria-label="Search remote merge or pull requests"
+                    bind:value={forgeSearchQuery}
+                  />
+                </label>
               </div>
+              {#if forgeSearching}
+                <div class="text-meta text-textMuted flex items-center gap-1.5">
+                  <LoaderCircle size={12} class="animate-spin text-accent" />
+                  <span>Searching remote forge…</span>
+                </div>
+              {/if}
 
-              {#if forgeContext.pull_requests.length > 0}
+              {#if displayedForgePrs.length > 0}
                 <ul class="flex flex-col gap-1.5">
-                  {#each forgeContext.pull_requests as pr (pr.number)}
+                  {#each displayedForgePrs as pr (pr.number)}
                     <li class="gp-card p-2.5 flex items-center justify-between gap-2 bg-background/40">
                       <button
                         type="button"
@@ -341,6 +471,27 @@
                     </li>
                   {/each}
                 </ul>
+              {/if}
+              {#if forgeSearchResults !== null ? (forgeSearchHasMore && Boolean(forgeSearchCursor)) : canLoadMore(forgeContext.prs_truncated, forgeContext.prs_cursor)}
+                <div class="flex items-center justify-between gap-2 text-meta text-textMuted">
+                  <span>
+                    {#if forgeSearchResults !== null}
+                      Showing {forgeSearchResults.length} of {forgeSearchTotal ?? forgeSearchResults.length} remote matches.
+                    {:else}
+                      Showing {forgeContext.pull_requests.length} of {forgePrsTotal}.
+                    {/if}
+                  </span>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={forgeLoadingMore}
+                    onclick={() => void handleLoadMoreForgePrs()}
+                    data-testid="forge-load-more-btn"
+                  >
+                    {forgeLoadingMore ? "Loading…" : "Load more"}
+                  </button>
+                </div>
               {/if}
 
               <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handlePostNote}>

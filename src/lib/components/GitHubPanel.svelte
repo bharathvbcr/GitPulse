@@ -64,7 +64,16 @@
     WorkflowInfo,
     WorkflowRunInfo,
     CiLocalReport,
+    GitHubSectionPage,
   } from "../github/types";
+  import {
+    canLoadMore,
+    displayTotal,
+    mergeUniqueByKey,
+    SERVER_SEARCH_DEBOUNCE_MS,
+    shouldContinueShowAll,
+    shouldUseServerSearch,
+  } from "../github/pagination";
   import {
     canCancelRun,
     canRerunRun,
@@ -241,8 +250,46 @@
   let ciReportOpen = $state(true);
 
   const prCounts = $derived(prFacetCounts(ctx?.pull_requests ?? []));
-  const visiblePrs = $derived(filterPullRequests(ctx?.pull_requests ?? [], prFacet, prQuery));
-  const visibleIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
+  const prsTotal = $derived(displayTotal(ctx?.pull_requests.length ?? 0, ctx?.prs_total));
+  const issuesTotal = $derived(displayTotal(ctx?.issues.length ?? 0, ctx?.issues_total));
+  const releasesTotal = $derived(displayTotal(ctx?.releases.length ?? 0, ctx?.releases_total));
+  const workflowsTotal = $derived(
+    displayTotal(workflows?.workflows.length ?? 0, workflows?.total_count),
+  );
+
+  // --- Cursor pagination & server-side search ---
+  let loadingMoreSection = $state<string | null>(null);
+  let paginationError = $state<string | null>(null);
+
+  let prServerResults = $state<GitHubContext["pull_requests"] | null>(null);
+  let prServerTotal = $state<number | null>(null);
+  let prServerHasMore = $state(false);
+  let prServerCursor = $state<string | null>(null);
+  let prSearching = $state(false);
+  let prSearchError = $state<string | null>(null);
+  let prSearchGuard: AsyncGuard | null = null;
+
+  let issueServerResults = $state<GitHubContext["issues"] | null>(null);
+  let issueServerTotal = $state<number | null>(null);
+  let issueServerHasMore = $state(false);
+  let issueServerCursor = $state<string | null>(null);
+  let issueSearching = $state(false);
+  let issueSearchError = $state<string | null>(null);
+  let issueSearchGuard: AsyncGuard | null = null;
+
+  const prSearchActive = $derived(prServerResults !== null);
+  const issueSearchActive = $derived(issueServerResults !== null);
+
+  const visiblePrs = $derived(
+    prSearchActive
+      ? filterPullRequests(prServerResults ?? [], prFacet, "")
+      : filterPullRequests(ctx?.pull_requests ?? [], prFacet, prQuery),
+  );
+  const visibleIssues = $derived(
+    issueSearchActive
+      ? (issueServerResults ?? [])
+      : filterIssues(ctx?.issues ?? [], issueQuery),
+  );
   /**
    * The canonical run list for everything on screen.
    *
@@ -254,6 +301,12 @@
   const runs = $derived(runsFromPoll ? (liveRuns?.runs ?? []) : (ctx?.workflow_runs ?? []));
   const runsTruncated = $derived(
     runsFromPoll ? (liveRuns?.truncated ?? false) : (ctx?.runs_truncated ?? false),
+  );
+  const runsTotal = $derived(
+    displayTotal(runs.length, runsFromPoll ? liveRuns?.total_count : ctx?.runs_total),
+  );
+  const runsCursor = $derived(
+    runsFromPoll ? (liveRuns?.next_cursor ?? null) : (ctx?.runs_cursor ?? null),
   );
   /**
    * Whether the source the rows on screen actually came from ran.
@@ -295,10 +348,14 @@
   const compactRunRows = $derived(useCompactRows(previewedRuns.length));
   /** True when a filter is on and has hidden every row that was fetched. */
   const prsNarrowedToNothing = $derived(
-    (ctx?.pull_requests.length ?? 0) > 0 && visiblePrs.length === 0,
+    !prSearching &&
+      ((prSearchActive && visiblePrs.length === 0) ||
+        (!prSearchActive && (ctx?.pull_requests.length ?? 0) > 0 && visiblePrs.length === 0)),
   );
   const issuesNarrowedToNothing = $derived(
-    (ctx?.issues.length ?? 0) > 0 && visibleIssues.length === 0,
+    !issueSearching &&
+      ((issueSearchActive && visibleIssues.length === 0) ||
+        (!issueSearchActive && (ctx?.issues.length ?? 0) > 0 && visibleIssues.length === 0)),
   );
   const releasesNarrowedToNothing = $derived(
     (ctx?.releases.length ?? 0) > 0 && visibleReleases.length === 0,
@@ -427,6 +484,319 @@
   function clearPrFilter() {
     prFacet = "all";
     prQuery = "";
+    prSearchGuard?.cancel();
+    prServerResults = null;
+    prServerTotal = null;
+    prServerHasMore = false;
+    prServerCursor = null;
+    prSearchError = null;
+    prSearching = false;
+  }
+
+  function clearIssueFilter() {
+    issueQuery = "";
+    issueSearchGuard?.cancel();
+    issueServerResults = null;
+    issueServerTotal = null;
+    issueServerHasMore = false;
+    issueServerCursor = null;
+    issueSearchError = null;
+    issueSearching = false;
+  }
+
+  // 300ms debounced server-side PR search when truncated or structured qualifiers are entered.
+  $effect(() => {
+    const repo = $currentRepoPath;
+    const query = prQuery;
+    const truncated = ctx?.prs_truncated ?? false;
+    const available = ctx?.available ?? false;
+
+    if (!repo || !available || !shouldUseServerSearch(query, truncated)) {
+      prSearchGuard?.cancel();
+      prServerResults = null;
+      prServerTotal = null;
+      prServerHasMore = false;
+      prServerCursor = null;
+      prSearchError = null;
+      prSearching = false;
+      return;
+    }
+
+    const trimmed = query.trim();
+    const timer = setTimeout(() => {
+      prSearchGuard?.cancel();
+      const guard = createAsyncGuard();
+      prSearchGuard = guard;
+      prSearching = true;
+      prSearchError = null;
+      void invoke<GitHubSectionPage>("cmd_github_search", {
+        repoPath: repo,
+        section: "pull_requests",
+        query: trimmed,
+        cursor: null,
+      }).then(
+        (page) => {
+          if (!guard.isCurrent() || $currentRepoPath !== repo) return;
+          prServerResults = page.pull_requests;
+          prServerTotal = page.total_count ?? page.pull_requests.length;
+          prServerHasMore = page.has_more;
+          prServerCursor = page.next_cursor ?? null;
+          prSearching = false;
+        },
+        (err) => {
+          if (!guard.isCurrent() || $currentRepoPath !== repo) return;
+          prSearchError = formatError(err);
+          prSearching = false;
+        },
+      );
+    }, SERVER_SEARCH_DEBOUNCE_MS);
+
+    return () => {
+      clearTimeout(timer);
+      prSearchGuard?.cancel();
+    };
+  });
+
+  // 300ms debounced server-side Issue search when truncated or structured qualifiers are entered.
+  $effect(() => {
+    const repo = $currentRepoPath;
+    const query = issueQuery;
+    const truncated = ctx?.issues_truncated ?? false;
+    const available = ctx?.available ?? false;
+
+    if (!repo || !available || !shouldUseServerSearch(query, truncated)) {
+      issueSearchGuard?.cancel();
+      issueServerResults = null;
+      issueServerTotal = null;
+      issueServerHasMore = false;
+      issueServerCursor = null;
+      issueSearchError = null;
+      issueSearching = false;
+      return;
+    }
+
+    const trimmed = query.trim();
+    const timer = setTimeout(() => {
+      issueSearchGuard?.cancel();
+      const guard = createAsyncGuard();
+      issueSearchGuard = guard;
+      issueSearching = true;
+      issueSearchError = null;
+      void invoke<GitHubSectionPage>("cmd_github_search", {
+        repoPath: repo,
+        section: "issues",
+        query: trimmed,
+        cursor: null,
+      }).then(
+        (page) => {
+          if (!guard.isCurrent() || $currentRepoPath !== repo) return;
+          issueServerResults = page.issues;
+          issueServerTotal = page.total_count ?? page.issues.length;
+          issueServerHasMore = page.has_more;
+          issueServerCursor = page.next_cursor ?? null;
+          issueSearching = false;
+        },
+        (err) => {
+          if (!guard.isCurrent() || $currentRepoPath !== repo) return;
+          issueSearchError = formatError(err);
+          issueSearching = false;
+        },
+      );
+    }, SERVER_SEARCH_DEBOUNCE_MS);
+
+    return () => {
+      clearTimeout(timer);
+      issueSearchGuard?.cancel();
+    };
+  });
+
+  async function loadMoreSearch(section: "pull_requests" | "issues") {
+    const repo = $currentRepoPath;
+    if (!repo || loadingMoreSection) return;
+    const cursor = section === "pull_requests" ? prServerCursor : issueServerCursor;
+    const query = (section === "pull_requests" ? prQuery : issueQuery).trim();
+    if (!cursor || !query) return;
+    loadingMoreSection = `search:${section}`;
+    paginationError = null;
+    try {
+      const page = await invoke<GitHubSectionPage>("cmd_github_search", {
+        repoPath: repo,
+        section,
+        query,
+        cursor,
+      });
+      if ($currentRepoPath !== repo) return;
+      if (section === "pull_requests") {
+        prServerResults = mergeUniqueByKey(
+          prServerResults ?? [],
+          page.pull_requests,
+          (pr) => pr.number,
+        );
+        prServerTotal = page.total_count ?? prServerTotal;
+        prServerHasMore = page.has_more;
+        prServerCursor = page.next_cursor ?? null;
+      } else {
+        issueServerResults = mergeUniqueByKey(
+          issueServerResults ?? [],
+          page.issues,
+          (issue) => issue.number,
+        );
+        issueServerTotal = page.total_count ?? issueServerTotal;
+        issueServerHasMore = page.has_more;
+        issueServerCursor = page.next_cursor ?? null;
+      }
+    } catch (err) {
+      paginationError = formatError(err);
+    } finally {
+      loadingMoreSection = null;
+    }
+  }
+
+  function applySectionPage(
+    repo: string,
+    section: "pull_requests" | "issues" | "workflow_runs" | "releases" | "workflows",
+    page: GitHubSectionPage,
+  ): { loadedCount: number; hasMore: boolean; nextCursor: string | null } {
+    if (section === "workflows") {
+      if (!workflows) return { loadedCount: 0, hasMore: false, nextCursor: null };
+      const merged = mergeUniqueByKey(workflows.workflows, page.workflows, (wf) => wf.id);
+      const next: WorkflowsReport = {
+        ...workflows,
+        workflows: merged,
+        truncated: page.has_more,
+        total_count: page.total_count ?? workflows.total_count,
+        next_cursor: page.next_cursor ?? null,
+      };
+      workflows = next;
+      workflowsCache.set(repo, next);
+      return { loadedCount: merged.length, hasMore: page.has_more, nextCursor: page.next_cursor ?? null };
+    }
+    if (section === "workflow_runs" && runsFromPoll && liveRuns) {
+      const merged = mergeUniqueByKey(liveRuns.runs, page.workflow_runs, (run) => run.id);
+      liveRuns = {
+        ...liveRuns,
+        runs: merged,
+        truncated: page.has_more,
+        total_count: page.total_count ?? liveRuns.total_count,
+        next_cursor: page.next_cursor ?? null,
+      };
+      return { loadedCount: merged.length, hasMore: page.has_more, nextCursor: page.next_cursor ?? null };
+    }
+    if (!ctx) return { loadedCount: 0, hasMore: false, nextCursor: null };
+    let nextCtx: GitHubContext = ctx;
+    let loadedCount = 0;
+    if (section === "pull_requests") {
+      const merged = mergeUniqueByKey(ctx.pull_requests, page.pull_requests, (pr) => pr.number);
+      loadedCount = merged.length;
+      nextCtx = {
+        ...ctx,
+        pull_requests: merged,
+        prs_truncated: page.has_more,
+        prs_total: page.total_count ?? ctx.prs_total,
+        prs_cursor: page.next_cursor ?? null,
+      };
+    } else if (section === "issues") {
+      const merged = mergeUniqueByKey(ctx.issues, page.issues, (issue) => issue.number);
+      loadedCount = merged.length;
+      nextCtx = {
+        ...ctx,
+        issues: merged,
+        issues_truncated: page.has_more,
+        issues_total: page.total_count ?? ctx.issues_total,
+        issues_cursor: page.next_cursor ?? null,
+      };
+    } else if (section === "workflow_runs") {
+      const merged = mergeUniqueByKey(ctx.workflow_runs, page.workflow_runs, (run) => run.id);
+      loadedCount = merged.length;
+      nextCtx = {
+        ...ctx,
+        workflow_runs: merged,
+        runs_truncated: page.has_more,
+        runs_total: page.total_count ?? ctx.runs_total,
+        runs_cursor: page.next_cursor ?? null,
+      };
+    } else if (section === "releases") {
+      const merged = mergeUniqueByKey(
+        ctx.releases,
+        page.releases,
+        (rel) => rel.tag_name || rel.name,
+      );
+      loadedCount = merged.length;
+      nextCtx = {
+        ...ctx,
+        releases: merged,
+        releases_truncated: page.has_more,
+        releases_total: page.total_count ?? ctx.releases_total,
+        releases_cursor: page.next_cursor ?? null,
+      };
+    }
+    ctx = nextCtx;
+    ctxCache.set(repo, nextCtx);
+    return { loadedCount, hasMore: page.has_more, nextCursor: page.next_cursor ?? null };
+  }
+
+  function currentCursorFor(
+    section: "pull_requests" | "issues" | "workflow_runs" | "releases" | "workflows",
+  ): string | null {
+    if (section === "workflows") return workflows?.next_cursor ?? null;
+    if (section === "workflow_runs") return runsCursor;
+    if (section === "pull_requests") return ctx?.prs_cursor ?? null;
+    if (section === "issues") return ctx?.issues_cursor ?? null;
+    return ctx?.releases_cursor ?? null;
+  }
+
+  async function loadMoreSection(
+    section: "pull_requests" | "issues" | "workflow_runs" | "releases" | "workflows",
+  ) {
+    const repo = $currentRepoPath;
+    const cursor = currentCursorFor(section);
+    if (!repo || !cursor || loadingMoreSection) return;
+    loadingMoreSection = section;
+    paginationError = null;
+    try {
+      const page = await invoke<GitHubSectionPage>("cmd_github_load_page", {
+        repoPath: repo,
+        section,
+        cursor,
+      });
+      if ($currentRepoPath !== repo) return;
+      applySectionPage(repo, section, page);
+    } catch (err) {
+      paginationError = formatError(err);
+    } finally {
+      loadingMoreSection = null;
+    }
+  }
+
+  async function showAllSection(
+    section: "pull_requests" | "issues" | "workflow_runs" | "releases" | "workflows",
+  ) {
+    const repo = $currentRepoPath;
+    let cursor = currentCursorFor(section);
+    if (!repo || !cursor || loadingMoreSection) return;
+    loadingMoreSection = `${section}:all`;
+    paginationError = null;
+    let pagesFetched = 0;
+    try {
+      while (cursor) {
+        const page = await invoke<GitHubSectionPage>("cmd_github_load_page", {
+          repoPath: repo,
+          section,
+          cursor,
+        });
+        if ($currentRepoPath !== repo) return;
+        const next = applySectionPage(repo, section, page);
+        pagesFetched += 1;
+        if (!shouldContinueShowAll(next.loadedCount, pagesFetched, next.hasMore, next.nextCursor)) {
+          break;
+        }
+        cursor = next.nextCursor;
+      }
+    } catch (err) {
+      paginationError = formatError(err);
+    } finally {
+      loadingMoreSection = null;
+    }
   }
 
   function emptyContext(error: string): GitHubContext {
@@ -1171,11 +1541,19 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open pull requests</h3>
+              {#if prsTotal > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="prs-total-badge">{prsTotal}</span>
+              {/if}
+            </div>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
-                <span class="text-meta text-textMuted font-mono">
-                  {visiblePrs.length} of {ctx.pull_requests.length}
+                <span class="text-meta text-textMuted font-mono" data-testid="prs-filter-count">
+                  {visiblePrs.length} of {prSearchActive && prServerTotal !== null ? prServerTotal : prsTotal}
+                  {#if prSearchActive}
+                    · remote search
+                  {/if}
                 </span>
               {/if}
               <button
@@ -1243,7 +1621,7 @@
                         out:sendSelection={{ key: "pr-facet" }}
                       ></span>
                     {/if}
-                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{prCounts[candidate]}</span></span>
+                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{candidate === "all" ? prsTotal : prCounts[candidate]}</span></span>
                   </button>
                 {/each}
               </div>
@@ -1252,17 +1630,30 @@
                 <input
                   class="gp-field w-full pl-7!"
                   type="search"
-                  placeholder="Filter by number, title or branch"
+                  placeholder="Filter or search (e.g. author:alice label:bug)"
                   aria-label="Filter pull requests"
                   bind:value={prQuery}
                 />
               </label>
+              {#if prSearching}
+                <LoaderCircle size={13} class="animate-spin text-accent shrink-0" />
+              {/if}
               {#if prFilterOn}
                 <button type="button" class="gp-btn" data-size="sm" onclick={clearPrFilter}>
                   Clear
                 </button>
               {/if}
             </div>
+            {#if prSearchError}
+              <div class="gp-notice mb-2! text-meta" data-tone="warn" role="status">
+                Remote search failed: {prSearchError}
+              </div>
+            {/if}
+            {#if paginationError}
+              <div class="gp-notice mb-2! text-meta" data-tone="warn" role="status">
+                Couldn't load next page: {paginationError}
+              </div>
+            {/if}
 
             {#if prsNarrowedToNothing}
               <!-- A filter matching nothing is not a repository with no open
@@ -1361,28 +1752,96 @@
                 {/each}
               </div>
             {/if}
-            {#if ctx.prs_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
+            {#if prSearchActive}
+              {#if prServerHasMore && prServerCursor}
+                <div class="mt-2 flex items-center justify-between gap-2 flex-wrap text-meta text-textMuted">
+                  <span>Showing {prServerResults?.length ?? 0} of {prServerTotal ?? prServerResults?.length ?? 0} remote matches.</span>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={loadingMoreSection !== null}
+                    onclick={() => void loadMoreSearch("pull_requests")}
+                  >
+                    {loadingMoreSection === "search:pull_requests" ? "Loading…" : "Load more matches"}
+                  </button>
+                </div>
+              {/if}
+            {:else if ctx.prs_truncated}
+              <div class="mt-2 flex items-center justify-between gap-2 flex-wrap text-meta text-textMuted" data-testid="prs-pagination-bar">
+                <span>
+                  Showing {ctx.pull_requests.length} of {prsTotal} pull requests.
+                </span>
+                {#if canLoadMore(ctx.prs_truncated, ctx.prs_cursor)}
+                  <div class="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={loadingMoreSection !== null}
+                      onclick={() => void loadMoreSection("pull_requests")}
+                      data-testid="prs-load-more-btn"
+                    >
+                      {loadingMoreSection === "pull_requests" ? "Loading…" : "Load more"}
+                    </button>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={loadingMoreSection !== null}
+                      onclick={() => void showAllSection("pull_requests")}
+                      data-testid="prs-show-all-btn"
+                    >
+                      {loadingMoreSection === "pull_requests:all" ? "Loading…" : "Show all"}
+                    </button>
+                  </div>
+                {/if}
+              </div>
             {/if}
           {/if}
         </section>
 
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open issues</h3>
-            {#if ctx.issues.length > 3}
-              <label class="relative w-48">
-                <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
-                <input
-                  class="gp-field w-full pl-7!" data-size="sm"
-                  type="search"
-                  placeholder="Filter issues"
-                  aria-label="Filter issues"
-                  bind:value={issueQuery}
-                />
-              </label>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open issues</h3>
+              {#if issuesTotal > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="issues-total-badge">{issuesTotal}</span>
+              {/if}
+            </div>
+            {#if ctx.issues.length > 3 || ctx.issues_truncated}
+              <div class="flex items-center gap-2">
+                {#if issueSearchActive && issueServerTotal !== null}
+                  <span class="text-meta text-textMuted font-mono">
+                    {visibleIssues.length} of {issueServerTotal} · remote search
+                  </span>
+                {/if}
+                <label class="relative w-56">
+                  <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
+                  <input
+                    class="gp-field w-full pl-7!" data-size="sm"
+                    type="search"
+                    placeholder="Filter or search (e.g. label:bug)"
+                    aria-label="Filter issues"
+                    bind:value={issueQuery}
+                  />
+                </label>
+                {#if issueSearching}
+                  <LoaderCircle size={13} class="animate-spin text-accent shrink-0" />
+                {/if}
+                {#if issueQuery.trim()}
+                  <button type="button" class="gp-btn" data-size="sm" onclick={clearIssueFilter}>
+                    Clear
+                  </button>
+                {/if}
+              </div>
             {/if}
           </div>
+          {#if issueSearchError}
+            <div class="gp-notice mb-2! text-meta" data-tone="warn" role="status">
+              Remote issue search failed: {issueSearchError}
+            </div>
+          {/if}
           <IssueTaskActions issues={ctx.issues} onReported={() => void loadAll()}>
             {#snippet children(rowAction)}
           {#if c.issues_error}
@@ -1436,8 +1895,48 @@
               {/each}
             </div>
           {/if}
-          {#if c.issues_truncated}
-            <div class="mt-2 text-warn text-meta">Showing {c.issues.length} issues; more open issues exist. This is not complete coverage.</div>
+          {#if issueSearchActive}
+            {#if issueServerHasMore && issueServerCursor}
+              <div class="mt-2 flex items-center justify-between gap-2 flex-wrap text-meta text-textMuted">
+                <span>Showing {issueServerResults?.length ?? 0} of {issueServerTotal ?? issueServerResults?.length ?? 0} remote matches.</span>
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  disabled={loadingMoreSection !== null}
+                  onclick={() => void loadMoreSearch("issues")}
+                >
+                  {loadingMoreSection === "search:issues" ? "Loading…" : "Load more matches"}
+                </button>
+              </div>
+            {/if}
+          {:else if c.issues_truncated}
+            <div class="mt-2 flex items-center justify-between gap-2 flex-wrap text-meta text-textMuted" data-testid="issues-pagination-bar">
+              <span>Showing {c.issues.length} of {issuesTotal} open issues.</span>
+              {#if canLoadMore(c.issues_truncated, c.issues_cursor)}
+                <div class="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={loadingMoreSection !== null}
+                    onclick={() => void loadMoreSection("issues")}
+                    data-testid="issues-load-more-btn"
+                  >
+                    {loadingMoreSection === "issues" ? "Loading…" : "Load more"}
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={loadingMoreSection !== null}
+                    onclick={() => void showAllSection("issues")}
+                  >
+                    {loadingMoreSection === "issues:all" ? "Loading…" : "Show all"}
+                  </button>
+                </div>
+              {/if}
+            </div>
           {/if}
             {/snippet}
           </IssueTaskActions>
@@ -1448,7 +1947,12 @@
            shipped. Workflows and their runs used to sit a grid row apart. -->
       <div class="space-y-5 min-w-0">
         <section>
-          <h3 class="gp-label mb-2">Workflows</h3>
+          <div class="flex items-center gap-2 mb-2">
+            <h3 class="gp-label">Workflows</h3>
+            {#if workflowsTotal > 0}
+              <span class="gp-chip" data-kind="count" data-tone="neutral">{workflowsTotal}</span>
+            {/if}
+          </div>
           {#if workflows?.error}
             <div class="gp-notice" data-tone="unknown" role="status">
               Workflow listing unavailable: {workflows.error}
@@ -1514,7 +2018,20 @@
               bind:expanded={workflowsExpanded}
             />
             {#if workflows.truncated}
-              <div class="mt-2 text-warn text-meta">Showing {workflows.workflows.length} workflows; more exist.</div>
+              <div class="mt-2 flex items-center justify-between gap-2 flex-wrap text-meta text-textMuted">
+                <span>Showing {workflows.workflows.length} of {workflowsTotal} workflows.</span>
+                {#if canLoadMore(workflows.truncated, workflows.next_cursor)}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={loadingMoreSection !== null}
+                    onclick={() => void loadMoreSection("workflows")}
+                  >
+                    {loadingMoreSection === "workflows" ? "Loading…" : "Load more"}
+                  </button>
+                {/if}
+              </div>
             {/if}
           {/if}
         </section>
@@ -1536,7 +2053,12 @@
 
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
-            <h3 class="gp-label">Workflow runs</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Workflow runs</h3>
+              {#if runsTotal > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral">{runsTotal}</span>
+              {/if}
+            </div>
             {#if $repoStore.currentBranch && runs.length > 0}
               <button
                 type="button"
@@ -1682,7 +2204,20 @@
             />
           {/if}
           {#if runsTruncated}
-            <div class="mt-2 text-warn text-meta">Showing the {runs.length} most recent runs; older runs exist.</div>
+            <div class="mt-2 flex items-center justify-between gap-2 flex-wrap text-meta text-textMuted">
+              <span>Showing {runs.length} of {runsTotal} runs.</span>
+              {#if canLoadMore(runsTruncated, runsCursor)}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  disabled={loadingMoreSection !== null}
+                  onclick={() => void loadMoreSection("workflow_runs")}
+                >
+                  {loadingMoreSection === "workflow_runs" ? "Loading…" : "Load more"}
+                </button>
+              {/if}
+            </div>
           {/if}
         </section>
 
@@ -1690,8 +2225,8 @@
           <div class="flex items-center justify-between gap-2 mb-2">
             <div class="flex items-center gap-2">
               <h3 class="gp-label">Releases</h3>
-              {#if (ctx.releases?.length ?? 0) > 0}
-                <span class="gp-chip" data-kind="count" data-tone="neutral">{ctx.releases.length}</span>
+              {#if releasesTotal > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral">{releasesTotal}</span>
               {/if}
             </div>
             {#if (ctx.releases?.length ?? 0) > 0}
@@ -1765,7 +2300,20 @@
               {/each}
             </div>
             {#if ctx.releases_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.releases.length} releases; more releases exist.</div>
+              <div class="mt-2 flex items-center justify-between gap-2 flex-wrap text-meta text-textMuted">
+                <span>Showing {ctx.releases.length} of {releasesTotal} releases.</span>
+                {#if canLoadMore(ctx.releases_truncated, ctx.releases_cursor)}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={loadingMoreSection !== null}
+                    onclick={() => void loadMoreSection("releases")}
+                  >
+                    {loadingMoreSection === "releases" ? "Loading…" : "Load more"}
+                  </button>
+                {/if}
+              </div>
             {/if}
           {/if}
           <ReleasePublish
