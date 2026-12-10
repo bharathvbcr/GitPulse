@@ -84,4 +84,21 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
   });
+
+  it("uses neutral review comment placeholder and wires batched GitHub review submission on Files and Overview tabs", () => {
+    const patchViewSource = readFileSync(new URL("../UnifiedPatchView.svelte", import.meta.url), "utf8");
+    expect(patchViewSource).toContain('commentPlaceholder = "Write a review comment…"');
+    expect(patchViewSource).not.toContain("Write review note for the agent…");
+
+    const prSource = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(prSource).toContain('data-testid="pr-files-review-bar"');
+    expect(prSource).toContain('data-testid="pr-files-review-verdict"');
+    expect(prSource).toContain('data-testid="pr-files-review-summary"');
+    expect(prSource).toContain('data-testid="pr-files-submit-review"');
+    expect(prSource).toContain('data-testid="pr-overview-anchored-comments"');
+    expect(prSource).toContain("commit_id: detail?.head_oid");
+    expect(prSource).toContain("comments: inlineComments");
+    expect(prSource).toContain("(!reviewBody.trim() && prComments.length === 0)");
+    expect(prSource).toContain("onAccepted?.();");
+  });
 });

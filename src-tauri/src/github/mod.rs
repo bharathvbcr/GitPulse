@@ -16,7 +16,10 @@ pub(crate) mod upstream;
 use outcome::RunOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1936,9 +1939,27 @@ fn gh_api_error_message(output: &CapturedOutput) -> String {
     if let Ok(value) = parsed {
         if let Some(message) = value.get("message").and_then(Value::as_str) {
             if !message.is_empty() {
+                let mut detail = message.to_string();
+                if let Some(errors) = value.get("errors").and_then(Value::as_array) {
+                    let details: Vec<&str> = errors
+                        .iter()
+                        .filter_map(|item| {
+                            item.as_str()
+                                .or_else(|| item.get("message").and_then(Value::as_str))
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(3)
+                        .collect();
+                    if !details.is_empty() {
+                        detail.push_str(": ");
+                        detail.push_str(&details.join("; "));
+                    }
+                }
+                let detail = bounded_error(detail);
                 text = Some(match http {
-                    Some(code) => format!("{message} (HTTP {code})"),
-                    None => message.to_string(),
+                    Some(code) => format!("{detail} (HTTP {code})"),
+                    None => detail,
                 });
             }
         }
@@ -3017,6 +3038,29 @@ pub enum PrMergeMethod {
 
 /// An outward-facing pull-request action. Every variant publishes something
 /// on GitHub, so the frontend confirms each one before sending it.
+/// Which side of the diff an inline review comment anchors to in the GitHub
+/// Pull Request Reviews REST API (`LEFT` for deleted/old lines, `RIGHT` for
+/// added or context lines).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum PrReviewCommentSide {
+    Left,
+    Right,
+}
+
+/// One inline diff comment bundled into a [`PrAction::Review`] submission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrReviewComment {
+    pub path: String,
+    pub line: u64,
+    pub side: PrReviewCommentSide,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_side: Option<PrReviewCommentSide>,
+    pub body: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PrAction {
@@ -3032,6 +3076,13 @@ pub enum PrAction {
         number: u64,
         verdict: PrReviewVerdict,
         body: String,
+        /// Head commit SHA pinned when submitting inline diff comments so
+        /// comments never land on an unseen commit.
+        #[serde(default)]
+        commit_id: Option<String>,
+        /// Optional inline diff comments batched into the review submission.
+        #[serde(default)]
+        comments: Vec<PrReviewComment>,
     },
     /// Merges only if the head is still `head_oid` (`--match-head-commit`).
     Merge {
@@ -3040,6 +3091,299 @@ pub enum PrAction {
         delete_branch: bool,
         head_oid: String,
     },
+}
+
+/// Upper bound on inline comments in one batched pull request review payload.
+const MAX_PR_REVIEW_COMMENTS: usize = 200;
+
+/// Maximum byte length of a repository-relative diff file path in an inline
+/// review comment.
+const MAX_PR_REVIEW_PATH_BYTES: usize = 4096;
+
+/// Private temporary file holding a serialized GitHub pull request review JSON
+/// payload. Created with `0600` permissions on Unix and removed on drop so it
+/// is cleaned up on success, error, gate refusal, or timeout alike.
+struct ReviewPayloadFile {
+    path: PathBuf,
+}
+
+static REVIEW_PAYLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
+
+impl ReviewPayloadFile {
+    fn create(dir: &Path, payload: &str) -> Result<Self, CommandError> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = dir.join(format!(
+            "waylode-pr-review-{}-{nanos:x}-{}.json",
+            std::process::id(),
+            REVIEW_PAYLOAD_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&path)
+            .map_err(|e| CommandError::plain(format!("could not stage the review payload: {e}")))?;
+        // From here the guard owns the path, so a failed write removes it too.
+        let guard = Self { path };
+        file.write_all(payload.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| CommandError::plain(format!("could not stage the review payload: {e}")))?;
+        Ok(guard)
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ReviewPayloadFile {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!(target: "github", "could not remove the staged review payload: {error}");
+            }
+        }
+    }
+}
+
+/// A validated pull request action ready for the command policy gate and
+/// execution. Holds any staged private payload file so it stays alive across
+/// gating and execution and is always removed on drop.
+pub struct PreparedPrAction {
+    argv: Vec<String>,
+    _payload_file: Option<ReviewPayloadFile>,
+}
+
+impl PreparedPrAction {
+    /// The exact argv both the command gate judges and [`run_pr_action`] runs.
+    pub fn argv(&self) -> &[String] {
+        &self.argv
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct GitHubPrReviewApiPayload<'a> {
+    commit_id: &'a str,
+    event: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    body: Option<&'a str>,
+    comments: Vec<GitHubPrReviewApiComment<'a>>,
+}
+
+#[derive(Debug, Serialize)]
+struct GitHubPrReviewApiComment<'a> {
+    path: &'a str,
+    line: u64,
+    side: PrReviewCommentSide,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_line: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_side: Option<PrReviewCommentSide>,
+    body: &'a str,
+}
+
+fn validate_review_comment_path(path: &str) -> Result<&str, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Inline review comment path must not be empty".into());
+    }
+    if trimmed.len() > MAX_PR_REVIEW_PATH_BYTES {
+        return Err("Inline review comment path exceeds the 4 KiB limit".into());
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') || trimmed.contains('\\') {
+        return Err(format!(
+            "Inline review comment path '{trimmed}' must be a relative POSIX path"
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || BIDI_OVERRIDE_CHARS.contains(&c))
+    {
+        return Err(
+            "Inline review comment path must not contain control or bidirectional override characters"
+                .into(),
+        );
+    }
+    if Path::new(trimmed).components().any(|component| {
+        matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return Err(format!(
+            "Inline review comment path '{trimmed}' must not traverse outside the repository"
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Validates and serializes a GitHub Pull Request Reviews REST API payload
+/// for a review that carries one or more inline diff comments.
+pub(crate) fn build_pr_review_api_payload(
+    number: u64,
+    verdict: PrReviewVerdict,
+    body: &str,
+    commit_id: Option<&str>,
+    comments: &[PrReviewComment],
+) -> Result<String, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    if comments.is_empty() {
+        return Err("Inline review payload requires at least one comment".into());
+    }
+    if comments.len() > MAX_PR_REVIEW_COMMENTS {
+        return Err(format!(
+            "At most {MAX_PR_REVIEW_COMMENTS} inline review comments may be submitted at once"
+        )
+        .into());
+    }
+    validate_gh_body("Review", body)?;
+    let commit_id = commit_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("Inline review comments need the head commit the pull request was reviewed at")?;
+    if !matches!(commit_id.len(), 40 | 64) || !commit_id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Inline review comments need a valid pull request head commit SHA".into());
+    }
+
+    let mut api_comments = Vec::with_capacity(comments.len());
+    for comment in comments {
+        let path = validate_review_comment_path(&comment.path)?;
+        if comment.line == 0 {
+            return Err(
+                format!("Inline review comment on '{path}' needs a positive line number").into(),
+            );
+        }
+        let (start_line, start_side) = match (comment.start_line, comment.start_side) {
+            (None, None) => (None, None),
+            (None, Some(_)) => {
+                return Err(format!(
+                    "Inline review comment on '{path}' specifies start_side without start_line"
+                )
+                .into());
+            }
+            (Some(start), side) => {
+                if start == 0 || start >= comment.line {
+                    return Err(format!(
+                        "Inline review comment on '{path}' must have 1 <= start_line < line"
+                    )
+                    .into());
+                }
+                (Some(start), Some(side.unwrap_or(comment.side)))
+            }
+        };
+        if comment.body.trim().is_empty() {
+            return Err(format!(
+                "Inline review comment on '{path}:{}' must not be empty",
+                comment.line
+            )
+            .into());
+        }
+        validate_gh_body("Inline review comment", &comment.body)?;
+        api_comments.push(GitHubPrReviewApiComment {
+            path,
+            line: comment.line,
+            side: comment.side,
+            start_line,
+            start_side,
+            body: comment.body.trim(),
+        });
+    }
+
+    let event = match verdict {
+        PrReviewVerdict::Approve => "APPROVE",
+        PrReviewVerdict::RequestChanges => "REQUEST_CHANGES",
+        PrReviewVerdict::Comment => "COMMENT",
+    };
+    let payload = GitHubPrReviewApiPayload {
+        commit_id,
+        event,
+        body: (!body.trim().is_empty()).then_some(body),
+        comments: api_comments,
+    };
+    serde_json::to_string(&payload)
+        .map_err(|e| CommandError::plain(format!("could not serialize the review payload: {e}")))
+}
+
+/// Builds the exact `gh api` argv for submitting a pull request review from a
+/// staged JSON payload file, pinned to the remote's host via [`api_host_flags`].
+pub(crate) fn pr_review_api_argv(
+    remote: &GitHubRepoRef,
+    number: u64,
+    payload_path: &Path,
+) -> Vec<String> {
+    let mut args = vec![
+        "gh".to_string(),
+        "api".to_string(),
+        format!(
+            "repos/{}/{}/pulls/{number}/reviews",
+            remote.owner, remote.name
+        ),
+        "--method".to_string(),
+        "POST".to_string(),
+        "--input".to_string(),
+        payload_path.to_string_lossy().into_owned(),
+    ];
+    args.extend(api_host_flags(remote));
+    args
+}
+
+/// Prepares a [`PrAction`] for command gating and execution.
+///
+/// Summary-only reviews keep the `gh pr review` argv from [`pr_action_argv`];
+/// reviews carrying inline comments validate and stage a `0600` JSON payload
+/// file for `gh api repos/{owner}/{repo}/pulls/{number}/reviews --method POST --input <file>`.
+pub fn prepare_pr_action(
+    remote: &GitHubRepoRef,
+    action: &PrAction,
+    head_branch: Option<&str>,
+) -> Result<PreparedPrAction, CommandError> {
+    prepare_pr_action_in(remote, action, head_branch, &std::env::temp_dir())
+}
+
+fn prepare_pr_action_in(
+    remote: &GitHubRepoRef,
+    action: &PrAction,
+    head_branch: Option<&str>,
+    temp_dir: &Path,
+) -> Result<PreparedPrAction, CommandError> {
+    if let PrAction::Review {
+        number,
+        verdict,
+        body,
+        commit_id,
+        comments,
+    } = action
+    {
+        if !comments.is_empty() {
+            let payload_json = build_pr_review_api_payload(
+                *number,
+                *verdict,
+                body,
+                commit_id.as_deref(),
+                comments,
+            )?;
+            let payload_file = ReviewPayloadFile::create(temp_dir, &payload_json)?;
+            let argv = pr_review_api_argv(remote, *number, payload_file.path());
+            return Ok(PreparedPrAction {
+                argv,
+                _payload_file: Some(payload_file),
+            });
+        }
+    }
+    let argv = pr_action_argv(remote, action, head_branch)?;
+    Ok(PreparedPrAction {
+        argv,
+        _payload_file: None,
+    })
 }
 
 /// The exact argv a [`PrAction`] runs, program name included — the single
@@ -3091,7 +3435,14 @@ pub fn pr_action_argv(
             number,
             verdict,
             body,
+            comments,
+            ..
         } => {
+            if !comments.is_empty() {
+                return Err(
+                    "Reviews with inline comments must be prepared with prepare_pr_action".into(),
+                );
+            }
             if *number == 0 {
                 return Err("Invalid pull request number".into());
             }
@@ -3148,19 +3499,50 @@ pub fn pr_action_argv(
     Ok(args)
 }
 
-/// Runs an argv [`pr_action_argv`] built — the same value the gate judged,
-/// never a rebuild of it.
+fn is_pr_review_api_argv(argv: &[String]) -> bool {
+    argv.first().map(String::as_str) == Some("gh")
+        && argv.get(1).map(String::as_str) == Some("api")
+        && argv.get(2).is_some_and(|endpoint| {
+            endpoint.starts_with("repos/")
+                && endpoint.contains("/pulls/")
+                && endpoint.ends_with("/reviews")
+        })
+        && argv.get(3).map(String::as_str) == Some("--method")
+        && argv.get(4).map(String::as_str) == Some("POST")
+        && argv.get(5).map(String::as_str) == Some("--input")
+        && argv.get(6).is_some()
+}
+
+/// Runs an argv [`prepare_pr_action`] or [`pr_action_argv`] built — the same
+/// value the gate judged, never a rebuild of it.
 pub fn run_pr_action(repo_path: &str, argv: &[String]) -> Result<String, CommandError> {
     let repo = validate_repo(repo_path)?;
-    if argv.first().map(String::as_str) != Some("gh")
-        || argv.get(1).map(String::as_str) != Some("pr")
-    {
+    let is_pr_cmd = argv.first().map(String::as_str) == Some("gh")
+        && argv.get(1).map(String::as_str) == Some("pr");
+    let is_review_api = is_pr_review_api_argv(argv);
+    if !is_pr_cmd && !is_review_api {
         return Err("Not a pull-request command".into());
     }
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
         return Err(reason.into());
     }
     let refs: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+    if is_review_api {
+        let output = capture_command("gh", &refs, Some(&repo), Duration::from_secs(120), &[])?;
+        if !output.success {
+            return Err(CommandError::plain(gh_api_error_message(&output)));
+        }
+        let html_url = serde_json::from_str::<Value>(output.stdout_text().trim())
+            .ok()
+            .and_then(|v| {
+                v.get("html_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            });
+        return Ok(html_url.unwrap_or_default());
+    }
     let stdout = run_command_in("gh", &refs, Duration::from_secs(120), Some(&repo))
         .map_err(|e| e.wrap(|e| bounded_error(e.to_string())))?;
     Ok(String::from_utf8_lossy(&stdout).trim().to_string())
@@ -4184,6 +4566,8 @@ mod tests {
             number: 12,
             verdict: PrReviewVerdict::Approve,
             body: String::new(),
+            commit_id: None,
+            comments: Vec::new(),
         };
         assert_eq!(
             pr_action_argv(&acme(), &review, None).unwrap(),
@@ -4201,6 +4585,8 @@ mod tests {
             number: 12,
             verdict: PrReviewVerdict::RequestChanges,
             body: "-- not a flag".into(),
+            commit_id: None,
+            comments: Vec::new(),
         };
         assert_eq!(
             pr_action_argv(&acme(), &changes, None).unwrap(),
@@ -4261,6 +4647,8 @@ mod tests {
             number: 3,
             verdict: PrReviewVerdict::Comment,
             body: " ".into(),
+            commit_id: None,
+            comments: Vec::new(),
         };
         assert!(pr_action_argv(&acme(), &comment, None)
             .unwrap_err()
@@ -4269,6 +4657,8 @@ mod tests {
             number: 0,
             verdict: PrReviewVerdict::Approve,
             body: String::new(),
+            commit_id: None,
+            comments: Vec::new(),
         };
         assert!(pr_action_argv(&acme(), &zero, None).is_err());
         for head_oid in ["", "HEAD", &"g".repeat(40), &"a".repeat(39)] {
@@ -4313,9 +4703,267 @@ mod tests {
             review,
             PrAction::Review {
                 verdict: PrReviewVerdict::RequestChanges,
+                commit_id: None,
+                ref comments,
                 ..
-            }
+            } if comments.is_empty()
         ));
+        let inline_review: PrAction = serde_json::from_str(
+            r#"{"kind":"review","number":4,"verdict":"comment","body":"","commit_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","comments":[{"path":"src/auth.ts","line":12,"side":"RIGHT","start_line":10,"start_side":"RIGHT","body":"Check error path"}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            inline_review,
+            PrAction::Review {
+                verdict: PrReviewVerdict::Comment,
+                commit_id: Some(_),
+                ref comments,
+                ..
+            } if comments.len() == 1
+                && comments[0].side == PrReviewCommentSide::Right
+                && comments[0].start_line == Some(10)
+                && comments[0].start_side == Some(PrReviewCommentSide::Right)
+        ));
+    }
+
+    #[test]
+    fn pr_review_api_payload_serializes_single_and_multiline_comments() {
+        let oid = "b".repeat(40);
+        let comments = vec![
+            PrReviewComment {
+                path: "src/auth.ts".into(),
+                line: 14,
+                side: PrReviewCommentSide::Right,
+                start_line: None,
+                start_side: None,
+                body: "Use typed AuthError".into(),
+            },
+            PrReviewComment {
+                path: "src/legacy.ts".into(),
+                line: 22,
+                side: PrReviewCommentSide::Left,
+                start_line: Some(19),
+                start_side: Some(PrReviewCommentSide::Left),
+                body: "Keep fallback until v2".into(),
+            },
+        ];
+        // Empty summary body is allowed for request_changes when inline comments exist.
+        let json = build_pr_review_api_payload(
+            42,
+            PrReviewVerdict::RequestChanges,
+            "   ",
+            Some(&oid),
+            &comments,
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["commit_id"], oid);
+        assert_eq!(value["event"], "REQUEST_CHANGES");
+        assert!(value.get("body").is_none());
+        let rows = value["comments"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["path"], "src/auth.ts");
+        assert_eq!(rows[0]["line"], 14);
+        assert_eq!(rows[0]["side"], "RIGHT");
+        assert!(rows[0].get("start_line").is_none());
+        assert!(rows[0].get("start_side").is_none());
+        assert_eq!(rows[1]["path"], "src/legacy.ts");
+        assert_eq!(rows[1]["line"], 22);
+        assert_eq!(rows[1]["side"], "LEFT");
+        assert_eq!(rows[1]["start_line"], 19);
+        assert_eq!(rows[1]["start_side"], "LEFT");
+    }
+
+    #[test]
+    fn pr_review_api_payload_rejects_invalid_inputs() {
+        let oid = "c".repeat(40);
+        let valid = PrReviewComment {
+            path: "src/a.ts".into(),
+            line: 5,
+            side: PrReviewCommentSide::Right,
+            start_line: None,
+            start_side: None,
+            body: "Note".into(),
+        };
+        assert!(build_pr_review_api_payload(
+            0,
+            PrReviewVerdict::Comment,
+            "",
+            Some(&oid),
+            &[valid.clone()]
+        )
+        .is_err());
+        assert!(build_pr_review_api_payload(
+            1,
+            PrReviewVerdict::Comment,
+            "",
+            None,
+            &[valid.clone()]
+        )
+        .is_err());
+        assert!(build_pr_review_api_payload(
+            1,
+            PrReviewVerdict::Comment,
+            "",
+            Some("short"),
+            &[valid.clone()]
+        )
+        .is_err());
+        assert!(
+            build_pr_review_api_payload(1, PrReviewVerdict::Comment, "", Some(&oid), &[]).is_err()
+        );
+
+        for bad_path in [
+            "",
+            "  ",
+            "/abs/path.ts",
+            "../escape.ts",
+            "a\\b.ts",
+            "a\u{202E}b.ts",
+            "a\0b.ts",
+        ] {
+            let mut c = valid.clone();
+            c.path = bad_path.into();
+            assert!(
+                build_pr_review_api_payload(1, PrReviewVerdict::Comment, "", Some(&oid), &[c])
+                    .is_err(),
+                "expected path {bad_path:?} to be rejected"
+            );
+        }
+
+        let mut zero_line = valid.clone();
+        zero_line.line = 0;
+        assert!(build_pr_review_api_payload(
+            1,
+            PrReviewVerdict::Comment,
+            "",
+            Some(&oid),
+            &[zero_line]
+        )
+        .is_err());
+
+        let mut bad_range = valid.clone();
+        bad_range.start_line = Some(5);
+        assert!(build_pr_review_api_payload(
+            1,
+            PrReviewVerdict::Comment,
+            "",
+            Some(&oid),
+            &[bad_range]
+        )
+        .is_err());
+
+        let mut orphan_start_side = valid.clone();
+        orphan_start_side.start_side = Some(PrReviewCommentSide::Right);
+        assert!(build_pr_review_api_payload(
+            1,
+            PrReviewVerdict::Comment,
+            "",
+            Some(&oid),
+            &[orphan_start_side]
+        )
+        .is_err());
+
+        let mut empty_body = valid.clone();
+        empty_body.body = "   ".into();
+        assert!(build_pr_review_api_payload(
+            1,
+            PrReviewVerdict::Comment,
+            "",
+            Some(&oid),
+            &[empty_body]
+        )
+        .is_err());
+
+        let mut huge_body = valid;
+        huge_body.body = "x".repeat(64 * 1024 + 1);
+        assert!(build_pr_review_api_payload(
+            1,
+            PrReviewVerdict::Comment,
+            "",
+            Some(&oid),
+            &[huge_body]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn prepare_pr_action_stages_private_payload_file_and_cleans_up_on_drop() {
+        let temp_dir = std::env::temp_dir();
+        let oid = "d".repeat(40);
+        let action = PrAction::Review {
+            number: 19,
+            verdict: PrReviewVerdict::Approve,
+            body: "Looks good".into(),
+            commit_id: Some(oid.clone()),
+            comments: vec![PrReviewComment {
+                path: "src/lib.rs".into(),
+                line: 42,
+                side: PrReviewCommentSide::Right,
+                start_line: None,
+                start_side: None,
+                body: "Nice cleanup".into(),
+            }],
+        };
+
+        let ghe = GitHubRepoRef {
+            host: "git.corp.example".into(),
+            owner: "acme".into(),
+            name: "gitpulse".into(),
+        };
+
+        let staged_path: PathBuf;
+        {
+            let prepared = prepare_pr_action_in(&ghe, &action, None, &temp_dir).unwrap();
+            let argv = prepared.argv();
+            assert_eq!(argv[0], "gh");
+            assert_eq!(argv[1], "api");
+            assert_eq!(argv[2], "repos/acme/gitpulse/pulls/19/reviews");
+            assert_eq!(argv[3], "--method");
+            assert_eq!(argv[4], "POST");
+            assert_eq!(argv[5], "--input");
+            staged_path = PathBuf::from(&argv[6]);
+            assert_eq!(&argv[7..], ["--hostname", "git.corp.example"]);
+            assert!(staged_path.exists());
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&staged_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+
+            let contents = std::fs::read_to_string(&staged_path).unwrap();
+            let parsed: Value = serde_json::from_str(&contents).unwrap();
+            assert_eq!(parsed["commit_id"], oid);
+            assert_eq!(parsed["event"], "APPROVE");
+            assert_eq!(parsed["body"], "Looks good");
+        }
+        assert!(
+            !staged_path.exists(),
+            "staged review payload file must be removed on drop"
+        );
+    }
+
+    #[test]
+    fn gh_api_error_message_includes_422_review_validation_details() {
+        let output = CapturedOutput {
+            stdout: br#"{"message":"Unprocessable Entity","errors":["Pull request review thread line must be part of the diff"]}"#.to_vec(),
+            stderr: b"gh: Unprocessable Entity (HTTP 422)\n".to_vec(),
+            success: false,
+            status_code: 1,
+        };
+        let msg = gh_api_error_message(&output);
+        assert!(msg.contains("Unprocessable Entity"), "{msg}");
+        assert!(
+            msg.contains("Pull request review thread line must be part of the diff"),
+            "{msg}"
+        );
+        assert!(msg.contains("HTTP 422"), "{msg}");
     }
 
     #[test]

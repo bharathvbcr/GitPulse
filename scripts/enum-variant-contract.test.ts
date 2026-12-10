@@ -369,6 +369,7 @@ const NO_TS_MIRROR = new Map<string, string>([
 /** serde's rename_all, for the rules this repo uses. */
 function serializedName(variant: string, rule: string | undefined): string {
   if (rule === "lowercase") return variant.toLowerCase();
+  if (rule === "UPPERCASE") return variant.toUpperCase();
   if (rule === "snake_case") return variant.replace(/(?<!^)(?=[A-Z])/g, "_").toLowerCase();
   // MergeMode spells its variants as git spells the flags (`ff-only`, `no-ff`).
   if (rule === "kebab-case") return variant.replace(/(?<!^)(?=[A-Z])/g, "-").toLowerCase();
