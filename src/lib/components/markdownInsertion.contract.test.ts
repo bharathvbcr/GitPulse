@@ -27,14 +27,23 @@ function svelteFiles(dir: string): string[] {
 const OWNER = "lib/components/MarkdownContent.svelte";
 
 describe("rendered Markdown reaches the document through MarkdownContent only", () => {
-  const renderers = svelteFiles(SRC)
-    .map((path) => ({ path: relative(SRC, path).split(sep).join("/"), text: readFileSync(path, "utf8") }))
-    .filter((file) => file.text.includes("renderMarkDevMarkdown"));
+  const allSvelte = svelteFiles(SRC).map((path) => ({
+    path: relative(SRC, path).split(sep).join("/"),
+    text: readFileSync(path, "utf8"),
+  }));
+
+  const renderers = allSvelte.filter(
+    (file) => file.text.includes("renderMarkDevMarkdown") || file.text.includes("renderStreamingMarkdownPreview"),
+  );
 
   it("finds the renderers it guards", () => {
     // A sweep that matched nothing would pass vacuously.
     expect(renderers.map((file) => file.path).sort()).toEqual(
-      expect.arrayContaining(["lib/components/MarkdownBody.svelte", "lib/components/files/MarkDevViewer.svelte"]),
+      expect.arrayContaining([
+        "lib/components/MarkdownBody.svelte",
+        "lib/components/MarkdownSurface.svelte",
+        "lib/components/files/MarkDevViewer.svelte",
+      ]),
     );
   });
 

@@ -10,9 +10,12 @@
 
   let {
     source = "",
+    fallbackHtml = "",
     class: className = "text-meta text-textMuted select-text",
   }: {
     source?: string | null;
+    /** Optional sanitized preview HTML kept mounted while canonical MarkDev IPC resolves. */
+    fallbackHtml?: string;
     class?: string;
   } = $props();
 
@@ -45,6 +48,8 @@
   <div class="text-micro text-danger" role="status">Couldn't render this as Markdown. {error}</div>
 {:else if bodyHtml}
   <MarkdownContent html={bodyHtml} class="gp-markdown-compact {className}" />
+{:else if fallbackHtml && source}
+  <MarkdownContent html={fallbackHtml} class="gp-markdown-compact {className}" />
 {:else if source}
   <div class="text-meta text-textMuted whitespace-pre-wrap">{source}</div>
 {/if}

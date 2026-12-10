@@ -249,6 +249,7 @@
   import type { CommitFileChange } from "../stores/graphStore";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import DiffFileRail from "./DiffFileRail.svelte";
+  import MarkdownSurface from "./MarkdownSurface.svelte";
   import {
     buildFileRail,
     railPosition,
@@ -3188,7 +3189,7 @@
             <div class="font-mono text-micro text-accent">
               {comment.filePath}:{comment.startLine}{comment.endLine > comment.startLine ? `-${comment.endLine}` : ""}
             </div>
-            <p class="mt-0.5 text-meta text-textPrimary whitespace-pre-wrap break-words">{comment.note}</p>
+            <MarkdownSurface source={comment.note} preset="review-comment" class="mt-0.5" />
           </div>
           <button
             type="button"

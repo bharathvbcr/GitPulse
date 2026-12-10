@@ -6,9 +6,10 @@
    * pill brings them back. A smooth jump to the latest line is not mistaken
    * for the reader scrolling up while it is under way.
    *
-   * Assistant prose streams as plain text and is rendered as Markdown once
-   * its block is complete: rendering crosses IPC, and doing it per delta
-   * would re-parse the whole message on every token.
+   * Assistant prose streams through `MarkdownSurface` (`preset="mavi-stream"`)
+   * using a zero-IPC client-side previewer on every frame, then promotes
+   * seamlessly to canonical Rust MarkDev HTML (`preset="mavi-message"`) once
+   * the turn finishes.
    */
   import { onDestroy, tick, untrack } from "svelte";
   import {
@@ -23,7 +24,7 @@
     LoaderCircle,
     TriangleAlert,
   } from "@lucide/svelte";
-  import MarkdownBody from "../MarkdownBody.svelte";
+  import MarkdownSurface from "../MarkdownSurface.svelte";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
   import MaviToolGroup from "./MaviToolGroup.svelte";
   import MaviApproval from "./MaviApproval.svelte";
@@ -381,11 +382,12 @@
           {/if}
         {:else if row.item.kind === "assistant"}
           <div class="mavi-row {textClass} text-textPrimary">
-            {#if row.item.final && !row.item.streaming}
-              <MarkdownBody source={row.item.text} class="{textClass} text-textPrimary select-text" />
-            {:else}
-              <div class="whitespace-pre-wrap select-text">{row.item.text}<span class="mavi-caret animate-pulse" aria-hidden="true"></span></div>
-            {/if}
+            <MarkdownSurface
+              source={row.item.text}
+              preset={row.item.final && !row.item.streaming ? "mavi-message" : "mavi-stream"}
+              streaming={!row.item.final || row.item.streaming}
+              class={textClass}
+            />
           </div>
         {:else if row.item.kind === "thinking" && showThinking}
           {#if row.item.streaming}
@@ -407,8 +409,8 @@
                 <span class="truncate">{firstThoughtLine(row.item.text)}</span>
               </button>
               {#if thoughtOpen}
-                <div class="mavi-thinking-body text-meta text-textMuted whitespace-pre-wrap select-text mt-1">
-                  {row.item.text}
+                <div class="mavi-thinking-body mt-1">
+                  <MarkdownSurface source={row.item.text} preset="mavi-thinking" />
                 </div>
               {/if}
             </div>
@@ -556,14 +558,6 @@
     border-radius: var(--gp-r-md);
     background: rgb(var(--c-accent) / 0.08);
     border: 1px solid rgb(var(--c-accent) / 0.35);
-  }
-  .mavi-caret {
-    display: inline-block;
-    width: 0.45em;
-    height: 1em;
-    margin-left: 1px;
-    vertical-align: text-bottom;
-    background: rgb(var(--c-accent) / 0.65);
   }
   .mavi-latest {
     position: absolute;

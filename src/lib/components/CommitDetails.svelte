@@ -37,6 +37,7 @@
   import Skeleton from "./Skeleton.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
   import MarkdownBody from "./MarkdownBody.svelte";
+  import MarkdownSurface from "./MarkdownSurface.svelte";
   import { formatPathParts } from "../files/formatPath";
   import { formatDate, shortHash, signatureLabel } from "../format";
   import { summarizeCommitFiles } from "../diff/commitFilesNotice";
@@ -591,9 +592,7 @@
 
           {#if explanation && explanationFor === currentCommitId}
             <div class="mt-2 rounded-xl bg-surface p-3 space-y-1.5">
-              <div class="text-meta text-textPrimary whitespace-pre-wrap">
-                {explanation.text}
-              </div>
+              <MarkdownSurface source={explanation.text} preset="ai-analysis" label="Commit explanation" />
               <div class="text-micro text-textMuted">
                 <span class="font-mono">{explanation.model}</span> · {explanation.context_source}
               </div>

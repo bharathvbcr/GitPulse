@@ -58,6 +58,7 @@
     type AutoScanBackoff,
   } from "../runtime/autoScan";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
+  import MarkdownSurface from "./MarkdownSurface.svelte";
   import {
     ShieldAlert,
     RefreshCw,
@@ -1663,7 +1664,7 @@
                   {/each}
                 </div>
               {:else}
-                <div class="whitespace-pre-wrap leading-relaxed text-textSecondary">{plan.text}</div>
+                <MarkdownSurface source={plan.text} preset="ai-analysis" label="Remediation plan" />
               {/if}
 
               <div class="pt-2 flex items-center justify-between gap-2 text-textMuted text-meta">
