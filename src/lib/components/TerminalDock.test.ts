@@ -188,7 +188,7 @@ describe("TerminalDock modes", () => {
   });
 
   it("floats over the view in overlay mode, held for its exit and then hidden", () => {
-    expect(source).toContain("{overlay ? 'absolute inset-x-0 bottom-0' : 'shrink-0'}");
+    expect(source).toContain("overlay ? (isRight ? 'absolute inset-y-0 right-0' : 'absolute inset-x-0 bottom-0') : 'shrink-0'");
     expect(source).toContain('const phase = $derived(leaving ? "slide-out" : "slide-in");');
     expect(source).toContain("class:hidden={!open && !leaving}");
     // The dock's exit is the `fast` duration, not the 70 ms backdrop-safe exit cap.
@@ -199,6 +199,18 @@ describe("TerminalDock modes", () => {
     expect(source).not.toMatch(/data-terminal-dock[\s\S]{0,40}overflow-hidden/);
     // Never unmounted: hiding is display:none, so the PTY survives the exit.
     expect(source).toContain("{#if mounted}");
+  });
+
+  it("supports right-docked width resizing, vertical separator, and m41 horizontal motion", () => {
+    expect(source).toContain("renderedTerminalDockCssWidth(expanded, dragWidth, $interfaceStore.terminalDockWidth)");
+    expect(source).toContain("`width: ${cssWidth}`");
+    expect(source).toContain('aria-orientation="vertical"');
+    expect(source).toContain("cursor-col-resize");
+    expect(source).toContain("startPaneWidthDrag(event, startWidth, TERMINAL_DOCK_WIDTH_BOUNDS, {");
+    expect(source).toContain("nudgedPaneWidth(event.key, currentWidth, TERMINAL_DOCK_RESIZE_STEP)");
+    expect(source).toContain("interfaceStore.setTerminalDockWidth(next)");
+    expect(source).toContain("matrix.m41");
+    expect(source).toContain('data-dock-edge={isRight ? "right" : "bottom"}');
   });
 
   it("resumes an interrupted slide from where the sheet is, read before the DOM changes", () => {

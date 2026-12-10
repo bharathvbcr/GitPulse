@@ -2751,6 +2751,24 @@ html.macos[data-motion="reduced"] :is(.gp-btn, .gp-btn-primary, .gp-btn-danger, 
   }
 }
 
+@keyframes gp-dock-slide-in-right {
+  from {
+    transform: translate3d(var(--gp-dock-from, 100%), 0, 0);
+  }
+  to {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes gp-dock-slide-out-right {
+  from {
+    transform: translate3d(var(--gp-dock-from, 0px), 0, 0);
+  }
+  to {
+    transform: translate3d(100%, 0, 0);
+  }
+}
+
 @media (prefers-reduced-motion: no-preference) {
   html:not([data-motion="reduced"]) .gp-dock-motion[data-phase="slide-in"] {
     animation: gp-dock-slide-in var(--gp-dur-slow) var(--gp-ease-spatial) backwards;
@@ -2758,6 +2776,14 @@ html.macos[data-motion="reduced"] :is(.gp-btn, .gp-btn-primary, .gp-btn-danger, 
 
   html:not([data-motion="reduced"]) .gp-dock-motion[data-phase="slide-out"] {
     animation: gp-dock-slide-out var(--gp-dock-exit-ms, var(--gp-dur-instant)) var(--gp-ease-exit) both;
+  }
+
+  html:not([data-motion="reduced"]) .gp-dock-motion[data-dock-edge="right"][data-phase="slide-in"] {
+    animation: gp-dock-slide-in-right var(--gp-dur-slow) var(--gp-ease-spatial) backwards;
+  }
+
+  html:not([data-motion="reduced"]) .gp-dock-motion[data-dock-edge="right"][data-phase="slide-out"] {
+    animation: gp-dock-slide-out-right var(--gp-dock-exit-ms, var(--gp-dur-instant)) var(--gp-ease-exit) both;
   }
 }
 
