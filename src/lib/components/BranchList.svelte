@@ -1,6 +1,7 @@
 <script lang="ts">
   import { harnessStore } from "../stores/harnessStore";
   import { onMount, tick, untrack } from "svelte";
+  import { invoke } from "../ipc/invoke";
   import { currentRepoPath, repoStore, type BranchInfo, type TagInfo } from "../stores/repoStore";
   import { askConfirm, askText } from "../stores/modalStore";
   import { toastStore } from "../stores/toastStore";
@@ -11,6 +12,7 @@
   import { describeError } from "../ui/copy/describeFailure";
   import { copyText as copyToClipboard } from "../desktop/clipboard";
   import { mergeRef, type MergeMode, type MergeRequest } from "../branches/mergeSelection";
+  import { resolveBranchCompareTargets } from "../branches/branchCompare";
   import LazyMount from "./LazyMount.svelte";
   import { loadMergeBranchDialog } from "./lazyLoaders";
   import { focusAdjacentToMenuOpener } from "../ui/focusTrap";
@@ -21,7 +23,6 @@
     groupBranches,
     highlightMatches,
     isStaleBranch,
-    localNameFor,
     checkoutNameFor,
   } from "../branches/groupBranches";
   import {
@@ -759,8 +760,19 @@
 
   async function runCompare(branch: BranchInfo) {
     closeMenu();
-    const from = $repoStore.currentBranch || $repoStore.defaultBranch || "main";
-    await repoStore.selectRangeDiff(from, localNameFor(branch));
+    const resolved = await resolveBranchCompareTargets({
+      target: liveBranch(branch),
+      branches: $repoStore.branches,
+      currentBranch: $repoStore.currentBranch,
+      defaultBranch: $repoStore.defaultBranch,
+      repoPath: $repoStore.currentPath,
+      getHeadId: (repoPath) => invoke<string>("cmd_get_head_id", { repoPath }),
+    });
+    if (!resolved.ok) {
+      toastStore.warning(resolved.reason);
+      return;
+    }
+    await repoStore.selectCompareDiff(resolved.from, resolved.to);
   }
 
   // Which items the open menu renders. A background refresh can flip
