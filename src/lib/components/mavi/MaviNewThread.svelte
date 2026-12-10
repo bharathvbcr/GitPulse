@@ -6,11 +6,13 @@
    * card toolbar hold agent/model, target, and permission mode choices.
    */
   import { onMount, tick, untrack } from "svelte";
+  import { get } from "svelte/store";
   import {
     AtSign,
     Check,
     ChevronDown,
     CircleCheck,
+    GitBranch,
     Laptop,
     LoaderCircle,
     Paperclip,
@@ -20,6 +22,7 @@
     Slash,
     TriangleAlert,
   } from "@lucide/svelte";
+  import { invoke } from "../../ipc/invoke";
   import { MAVI_SSH_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
   import { maviStore } from "../../mavi/store.svelte";
   import { maviPrefs } from "../../mavi/prefs.svelte";
@@ -54,8 +57,17 @@
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
   import { listRepoFiles } from "../../files/repoListing";
   import { planWorktree, slugFromMessage } from "../../mavi/worktreeStart";
+  import {
+    buildAddWorktreeRequest,
+    checkoutOccupancy,
+    filterSelectableWorktrees,
+    isCheckoutOccupiedByMavi,
+    resolveMutationTarget,
+    runningTerminalAgentsIn,
+    type LocalCheckoutMode,
+  } from "../../mavi/targetSelection";
   import { reportFailure } from "../../stores/mutationOutcome";
-  import { worktreeSetupNotices } from "../../branches/types";
+  import { worktreeSetupNotices, type BranchInfo, type WorktreeInfo } from "../../branches/types";
   import { toastStore } from "../../stores/toastStore";
   import { runningAgents, terminalSessions } from "../../terminal/sessionRegistry";
   import { displayName, isCaseInsensitiveFs, sameRepo } from "../../repos/paths";
@@ -77,6 +89,9 @@
     onOpenCustomize,
     prefill = "",
     preferWorktree = false,
+    initialRepoPath,
+    initialBaseBranch,
+    initialBranchName,
     initialAgent,
     initialModel,
     initialAttachments,
@@ -88,6 +103,9 @@
     /** The start of the first message, from a request elsewhere in the app. */
     prefill?: string;
     preferWorktree?: boolean;
+    initialRepoPath?: string;
+    initialBaseBranch?: string;
+    initialBranchName?: string;
     initialAgent?: "claude" | "agy";
     initialModel?: string;
     initialAttachments?: readonly MaviAttachmentDraft[];
@@ -95,6 +113,9 @@
   } = $props();
 
   const uid = $props.id();
+  const openTabs = repoStore.openTabs;
+  const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
+  const composeStamp = Date.now();
 
   const QUICK_PROMPTS = [
     "Explain how this repository is structured",
@@ -198,8 +219,33 @@
   let repoFilesLoading = $state(false);
   let loadedRepoFor = "";
 
+  // Target repository and checkout state
+  let repoChosen = false;
+  let selectedRepoPath = $state<string | null>(
+    untrack(() => initialRepoPath?.trim() || $currentRepoPath),
+  );
+  $effect(() => {
+    if (!repoChosen && !initialRepoPath) {
+      selectedRepoPath = $currentRepoPath;
+    }
+  });
+  let effectiveRepoPath = $derived(selectedRepoPath ?? $currentRepoPath);
+  let repoChoices = $derived.by(() => {
+    const choices: { path: string; label: string }[] = [];
+    for (const tab of $openTabs) {
+      choices.push({ path: tab.path, label: tab.label || displayName(tab.path) });
+    }
+    if (
+      effectiveRepoPath &&
+      !choices.some((item) => sameRepo(item.path, effectiveRepoPath!, pathOpts))
+    ) {
+      choices.unshift({ path: effectiveRepoPath, label: displayName(effectiveRepoPath) });
+    }
+    return choices;
+  });
+
   function ensureRepoFiles() {
-    const repo = $currentRepoPath;
+    const repo = effectiveRepoPath;
     if (!repo || (loadedRepoFor === repo && repoFiles.length > 0)) return;
     if (repoFilesLoading && loadedRepoFor === repo) return;
     loadedRepoFor = repo;
@@ -215,6 +261,15 @@
         if (loadedRepoFor === repo) repoFilesLoading = false;
       });
   }
+
+  $effect(() => {
+    const repo = effectiveRepoPath;
+    if (loadedRepoFor && repo !== loadedRepoFor) {
+      repoFiles = [];
+      loadedRepoFor = "";
+      repoFilesLoading = false;
+    }
+  });
 
   let requestedCatalogs = false;
   function ensureAgentCatalogs() {
@@ -290,27 +345,164 @@
     allAgentModels.filter((opt) => opt.agent === agent && !opt.isAgentDefault),
   );
 
+  let liveAgents = $derived(runningAgents($terminalSessions));
+
   /** A live thread already works in this repository: the host allows one per worktree. */
   let busyHere = $derived(
-    !!$currentRepoPath &&
-      maviStore.records.some((r) => {
-        if (r.target.kind !== "local") return false;
-        const phase = maviStore.summaryOf(r)?.phase;
-        return !!phase && phase !== "ended" && r.target.root.replace(/[\\/]+$/, "") === $currentRepoPath!.replace(/[\\/]+$/, "");
-      }),
+    isCheckoutOccupiedByMavi(effectiveRepoPath, maviStore.records, (r) => maviStore.summaryOf(r), pathOpts),
   );
   /** Agent terminals already working in this checkout (their edits are not this thread's). */
-  let terminalAgentsHere = $derived(
-    $currentRepoPath
-      ? runningAgents($terminalSessions).filter((record) =>
-          sameRepo(record.checkout ?? record.repoPath, $currentRepoPath!, { caseInsensitive: isCaseInsensitiveFs() }),
-        ).length
-      : 0,
+  let terminalAgentsHere = $derived(runningTerminalAgentsIn(effectiveRepoPath, liveAgents, pathOpts));
+
+  let checkoutMode = $state<LocalCheckoutMode>(
+    untrack(() =>
+      preferWorktree || Boolean(initialBranchName?.trim()) || Boolean(initialBaseBranch?.trim())
+        ? "new"
+        : "current",
+    ),
   );
-  let newWorktree = $state(untrack(() => preferWorktree));
+  let selectedWorktreePath = $state<string | null>(null);
+  let baseBranch = $state(untrack(() => initialBaseBranch?.trim() ?? ""));
+  let branchEdited = $state(untrack(() => Boolean(initialBranchName?.trim())));
+  let customBranch = $state(untrack(() => initialBranchName?.trim() ?? ""));
+
+  let seededPlan = $derived(
+    effectiveRepoPath
+      ? planWorktree(
+          effectiveRepoPath,
+          slugFromMessage(message || fallbackTitleForAttachments(attachments), composeStamp),
+        )
+      : null,
+  );
   $effect(() => {
-    if (busyHere) newWorktree = true;
+    if (!branchEdited) {
+      customBranch = seededPlan?.branch ?? "";
+    }
   });
+
+  // Lazy-loaded worktrees (depth: "listing") and branches for the target repository
+  let worktrees = $state<WorktreeInfo[]>([]);
+  let worktreesLoading = $state(false);
+  let worktreesError = $state<string | null>(null);
+  let worktreesLoadedFor = $state<string | null>(null);
+  let worktreesTicket = 0;
+
+  let branches = $state<BranchInfo[]>([]);
+  let branchesLoading = $state(false);
+  let branchesError = $state<string | null>(null);
+  let branchesLoadedFor = $state<string | null>(null);
+  let branchesTicket = 0;
+
+  async function ensureWorktrees(repo: string, force = false) {
+    if (!force && worktreesLoadedFor === repo) return;
+    const ticket = ++worktreesTicket;
+    worktreesLoading = true;
+    worktreesError = null;
+    try {
+      const list = await invoke<WorktreeInfo[]>("cmd_list_worktrees", { repoPath: repo, depth: "listing" });
+      if (ticket !== worktreesTicket) return;
+      worktrees = list;
+      worktreesLoadedFor = repo;
+    } catch (e) {
+      if (ticket !== worktreesTicket) return;
+      worktrees = [];
+      worktreesError = e instanceof Error ? e.message : String(e);
+    } finally {
+      if (ticket === worktreesTicket) worktreesLoading = false;
+    }
+  }
+
+  async function ensureBranches(repo: string, force = false) {
+    if (!force && branchesLoadedFor === repo) return;
+    const ticket = ++branchesTicket;
+    branchesLoading = true;
+    branchesError = null;
+    try {
+      const list = await invoke<BranchInfo[]>("cmd_list_branches", { repoPath: repo });
+      if (ticket !== branchesTicket) return;
+      branches = list;
+      branchesLoadedFor = repo;
+    } catch (e) {
+      if (ticket !== branchesTicket) return;
+      branches = [];
+      branchesError = e instanceof Error ? e.message : String(e);
+    } finally {
+      if (ticket === branchesTicket) branchesLoading = false;
+    }
+  }
+
+  $effect(() => {
+    if (openPopover !== "target" || where !== "local" || !effectiveRepoPath) return;
+    const repo = effectiveRepoPath;
+    if (checkoutMode === "existing") {
+      untrack(() => void ensureWorktrees(repo));
+    } else if (checkoutMode === "new") {
+      untrack(() => void ensureBranches(repo));
+    }
+  });
+
+  function selectTargetRepo(nextPath: string) {
+    repoChosen = true;
+    if (effectiveRepoPath && sameRepo(nextPath, effectiveRepoPath, pathOpts)) return;
+    selectedRepoPath = nextPath;
+    selectedWorktreePath = null;
+    baseBranch = "";
+    worktreesTicket += 1;
+    worktrees = [];
+    worktreesError = null;
+    worktreesLoadedFor = null;
+    worktreesLoading = false;
+    branchesTicket += 1;
+    branches = [];
+    branchesError = null;
+    branchesLoadedFor = null;
+    branchesLoading = false;
+    repoFiles = [];
+    loadedRepoFor = "";
+    repoFilesLoading = false;
+    if (activeTrigger?.kind === "@") ensureRepoFiles();
+  }
+
+  let selectableWorktrees = $derived(filterSelectableWorktrees(worktrees, effectiveRepoPath, pathOpts));
+  function worktreeStatus(path: string) {
+    return checkoutOccupancy(path, maviStore.records, (r) => maviStore.summaryOf(r), liveAgents, pathOpts);
+  }
+  let selectedWorktreeInfo = $derived(
+    selectedWorktreePath
+      ? selectableWorktrees.find((wt) => sameRepo(wt.path, selectedWorktreePath!, pathOpts)) ?? null
+      : null,
+  );
+  let localBranches = $derived(branches.filter((b) => !b.is_remote));
+  let remoteBranches = $derived(branches.filter((b) => b.is_remote));
+  let hasInitialBaseInList = $derived(
+    !baseBranch || branches.some((b) => b.name === baseBranch),
+  );
+
+  $effect(() => {
+    if (busyHere && checkoutMode === "current") {
+      checkoutMode = "new";
+    }
+  });
+  $effect(() => {
+    if (
+      checkoutMode === "existing" &&
+      selectedWorktreePath &&
+      worktreeStatus(selectedWorktreePath).occupied
+    ) {
+      selectedWorktreePath = null;
+    }
+  });
+
+  let activeCheckoutPath = $derived(
+    checkoutMode === "existing" ? selectedWorktreePath : effectiveRepoPath,
+  );
+  let localReady = $derived(
+    checkoutMode === "existing"
+      ? Boolean(selectedWorktreePath && !worktreeStatus(selectedWorktreePath).occupied)
+      : checkoutMode === "current"
+        ? Boolean(effectiveRepoPath && !busyHere)
+        : Boolean(effectiveRepoPath),
+  );
 
   let starting = $state(false);
   let error = $state<string | null>(null);
@@ -346,9 +538,9 @@
   let ready = $derived(
     (message.trim().length > 0 || attachments.length > 0) &&
       (agent === "agy"
-        ? !!$currentRepoPath
+        ? localReady
         : (mode !== "bypass" || acknowledged) &&
-          (where === "local" ? !!$currentRepoPath : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
+          (where === "local" ? localReady : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
   );
 
   $effect(() => {
@@ -394,10 +586,10 @@
     if (cmd.id === "worktree") {
       await applyReplacement("");
       if (busyHere) {
-        newWorktree = true;
+        checkoutMode = "new";
         toastStore.info("Another Mavi thread is working in this repository, so a new worktree is required.");
       } else {
-        newWorktree = !newWorktree;
+        checkoutMode = checkoutMode === "new" ? "current" : "new";
       }
       return;
     }
@@ -515,7 +707,7 @@
     try {
       const inspected = await maviClient.inspectAttachments(toInspect);
       mergeIncomingAttachments(
-        inspected.map((info) => attachmentDraftFromInfo(info, $currentRepoPath)),
+        inspected.map((info) => attachmentDraftFromInfo(info, activeCheckoutPath ?? effectiveRepoPath)),
         skipped,
       );
     } catch (e) {
@@ -535,9 +727,11 @@
   async function pickFiles() {
     if (isTauri()) {
       try {
-        const picked = await maviClient.pickFiles($currentRepoPath);
+        const picked = await maviClient.pickFiles(activeCheckoutPath ?? effectiveRepoPath);
         if (picked.length === 0) return;
-        mergeIncomingAttachments(picked.map((info) => attachmentDraftFromInfo(info, $currentRepoPath)));
+        mergeIncomingAttachments(
+          picked.map((info) => attachmentDraftFromInfo(info, activeCheckoutPath ?? effectiveRepoPath)),
+        );
       } catch (e) {
         toastStore.warning(`Couldn't pick files: ${e instanceof Error ? e.message : String(e)}`);
       }
@@ -619,6 +813,26 @@
     void attachFiles(images);
   }
 
+  async function resolveLocalCheckout(): Promise<string | null> {
+    const baseRepo = effectiveRepoPath;
+    if (!baseRepo) return null;
+    if (checkoutMode === "new") {
+      return await createWorktree(baseRepo);
+    }
+    if (checkoutMode === "existing") {
+      if (!selectedWorktreePath || worktreeStatus(selectedWorktreePath).occupied) {
+        error = "Select an idle worktree before starting.";
+        return null;
+      }
+      return selectedWorktreePath;
+    }
+    if (busyHere) {
+      error = "Another Mavi thread is already working in this checkout.";
+      return null;
+    }
+    return baseRepo;
+  }
+
   async function start() {
     if (!ready || starting) return;
     starting = true;
@@ -626,14 +840,12 @@
     try {
       const finalMessage = message.trim();
       if (agent === "agy") {
-        let repoPath = $currentRepoPath;
+        const repoPath = await resolveLocalCheckout();
         if (!repoPath) return;
         if (agyModelDiffersFromDefault && applyAgyModelAsDefault) {
           await persistAgyModelDefault(model);
         }
-        if (newWorktree) {
-          repoPath = await createWorktree(repoPath);
-          if (!repoPath) return;
+        if (checkoutMode === "new") {
           await repoStore.trustRepo(repoPath);
           await repoStore.openRepo(repoPath, { activate: true });
         }
@@ -648,9 +860,9 @@
         return;
       }
 
-      let repoPath = $currentRepoPath;
-      if (where === "local" && newWorktree && repoPath) {
-        repoPath = await createWorktree(repoPath);
+      let repoPath: string | null = null;
+      if (where === "local") {
+        repoPath = await resolveLocalCheckout();
         if (!repoPath) return;
       }
       const key = await maviStore.create({
@@ -674,24 +886,23 @@
 
   /** Creates the sibling worktree; its path, or null after saying why not. */
   async function createWorktree(repo: string): Promise<string | null> {
-    const plan = planWorktree(repo, slugFromMessage(message || fallbackTitleForAttachments(attachments)));
+    const plan = planWorktree(
+      repo,
+      slugFromMessage(message || fallbackTitleForAttachments(attachments), composeStamp),
+      customBranch.trim() || undefined,
+    );
     if (!plan) {
       error = "Couldn't work out where to put a sibling worktree for this repository.";
       return null;
     }
+    let target = resolveMutationTarget(repo, $openTabs, repoStore.captureTarget(), pathOpts);
+    if (!target) {
+      await repoStore.openRepo(repo, { activate: false });
+      target = resolveMutationTarget(repo, get(repoStore.openTabs), repoStore.captureTarget(), pathOpts);
+    }
     const outcome = await repoStore.addWorktree(
-      {
-        targetPath: plan.path,
-        newBranch: plan.branch,
-        startPoint: null,
-        detach: false,
-        cowCaches: true,
-        runHooks: false,
-        zeroCopyDevmap: false,
-        seedDevmap: true,
-        sparsePaths: null,
-      },
-      repoStore.captureTarget() ?? undefined,
+      buildAddWorktreeRequest(plan, baseBranch),
+      target ?? undefined,
       true,
     );
     if (!outcome.ok) {
@@ -794,7 +1005,7 @@
 
     {#if attachments.length > 0}
       <div class="pb-2.5">
-        <MaviAttachmentBar {attachments} root={$currentRepoPath} onRemove={removeAttachment} />
+        <MaviAttachmentBar {attachments} root={activeCheckoutPath ?? effectiveRepoPath} onRemove={removeAttachment} />
       </div>
     {/if}
 
@@ -988,10 +1199,16 @@
             {:else}
               <Laptop size={12} class="text-textMuted" aria-hidden="true" />
               <span class="text-textPrimary truncate max-w-36">
-                {$currentRepoPath ? displayName($currentRepoPath) : "No repository"}
+                {effectiveRepoPath ? displayName(effectiveRepoPath) : "No repository"}
               </span>
-              {#if newWorktree && $currentRepoPath}
-                <span class="text-accent">· worktree</span>
+              {#if checkoutMode === "new" && effectiveRepoPath}
+                <span class="text-accent truncate max-w-28" title={customBranch.trim() || "New worktree"}>
+                  · {customBranch.trim() || "new worktree"}
+                </span>
+              {:else if checkoutMode === "existing" && effectiveRepoPath}
+                <span class="text-accent truncate max-w-28">
+                  · {selectedWorktreeInfo?.branch || selectedWorktreeInfo?.name || "pick worktree"}
+                </span>
               {/if}
             {/if}
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
@@ -1004,7 +1221,7 @@
               in:popupEnter
               out:popoverExit
               data-mavi-start-pop={`${uid}-target`}
-              class="mavi-start-popover fixed gp-menu w-80"
+              class="mavi-start-popover fixed gp-menu w-96"
               style:z-index={LAYERS.MENU}
               role="dialog"
               aria-label="Where the agent runs"
@@ -1019,7 +1236,7 @@
                     onclick={() => (where = "local")}
                   >
                     <Laptop size={12} aria-hidden="true" />
-                    <span>This repository</span>
+                    <span>Local</span>
                   </button>
                   <button
                     type="button"
@@ -1036,19 +1253,222 @@
                 </div>
 
                 {#if where === "local"}
-                  {#if $currentRepoPath}
-                    <div class="rounded-lg bg-background/50 px-2.5 py-2 flex flex-col gap-1">
-                      <span class="text-xs font-medium text-textPrimary truncate">{displayName($currentRepoPath)}</span>
-                      <span class="text-micro text-textMuted font-mono truncate" title={$currentRepoPath}>{$currentRepoPath}</span>
+                  {#if repoChoices.length > 0 && effectiveRepoPath}
+                    <label class="grid gap-1 min-w-0">
+                      <span class="gp-label">Repository</span>
+                      <select
+                        class="gp-select w-full text-xs"
+                        aria-label="Target repository"
+                        data-testid="mavi-target-repo-select"
+                        value={effectiveRepoPath}
+                        onchange={(e) => selectTargetRepo((e.currentTarget as HTMLSelectElement).value)}
+                      >
+                        {#each repoChoices as choice (choice.path)}
+                          <option value={choice.path}>{choice.label}</option>
+                        {/each}
+                      </select>
+                      <span class="text-micro text-textMuted font-mono truncate" title={effectiveRepoPath}>
+                        {effectiveRepoPath}
+                      </span>
+                    </label>
+
+                    <div class="grid gap-1.5">
+                      <span class="gp-label">Checkout</span>
+                      <div
+                        class="gp-segmented w-full"
+                        data-size="sm"
+                        role="group"
+                        aria-label="Local checkout mode"
+                        data-testid="mavi-target-checkout-mode"
+                      >
+                        <button
+                          type="button"
+                          class="gp-seg-btn flex-1"
+                          data-active={checkoutMode === "current"}
+                          aria-pressed={checkoutMode === "current"}
+                          disabled={busyHere}
+                          title={busyHere ? "Occupied by another live Mavi thread" : "Run directly in this checkout"}
+                          data-testid="mavi-checkout-mode-current"
+                          onclick={() => (checkoutMode = "current")}
+                        >
+                          Current checkout
+                        </button>
+                        <button
+                          type="button"
+                          class="gp-seg-btn flex-1"
+                          data-active={checkoutMode === "existing"}
+                          aria-pressed={checkoutMode === "existing"}
+                          data-testid="mavi-checkout-mode-existing"
+                          onclick={() => (checkoutMode = "existing")}
+                        >
+                          Existing worktree
+                        </button>
+                        <button
+                          type="button"
+                          class="gp-seg-btn flex-1"
+                          data-active={checkoutMode === "new"}
+                          aria-pressed={checkoutMode === "new"}
+                          data-testid="mavi-checkout-mode-new"
+                          onclick={() => (checkoutMode = "new")}
+                        >
+                          New worktree
+                        </button>
+                      </div>
                     </div>
-                    <Checkbox
-                      label="Run in a new worktree"
-                      description={busyHere
-                        ? "Another Mavi thread is working in this repository; a thread needs a worktree of its own."
-                        : "A sibling worktree on a new mavi/ branch, so this thread's changes stay apart."}
-                      checked={newWorktree}
-                      onchange={(next) => (newWorktree = next)}
-                    />
+
+                    {#if checkoutMode === "current"}
+                      <p class="text-micro text-textMuted leading-snug">
+                        Runs directly in <span class="font-mono text-textPrimary">{displayName(effectiveRepoPath)}</span>.
+                      </p>
+                    {:else if checkoutMode === "existing"}
+                      <div class="flex flex-col gap-1.5" data-testid="mavi-existing-worktrees">
+                        <div class="flex items-center justify-between gap-2">
+                          <span class="gp-label">Linked worktrees</span>
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-variant="ghost"
+                            data-size="sm"
+                            disabled={worktreesLoading}
+                            onclick={() => effectiveRepoPath && void ensureWorktrees(effectiveRepoPath, true)}
+                          >
+                            <RefreshCw size={11} class={worktreesLoading ? "animate-spin" : ""} aria-hidden="true" />
+                            <span>Refresh</span>
+                          </button>
+                        </div>
+                        {#if worktreesLoading && selectableWorktrees.length === 0}
+                          <div class="flex items-center gap-1.5 px-2 py-1.5 text-micro text-textMuted">
+                            <LoaderCircle size={11} class="animate-spin shrink-0" aria-hidden="true" />
+                            <span>Loading worktrees…</span>
+                          </div>
+                        {:else if worktreesError}
+                          <p class="px-2 py-1 text-micro text-warn leading-snug">{worktreesError}</p>
+                        {:else if selectableWorktrees.length === 0}
+                          <p class="px-2 py-1 text-micro text-textMuted leading-snug">
+                            No other linked worktrees found for this repository.
+                          </p>
+                        {:else}
+                          <div class="flex flex-col gap-0.5 max-h-40 overflow-y-auto">
+                            {#each selectableWorktrees as wt (wt.path)}
+                              {@const status = worktreeStatus(wt.path)}
+                              {@const isSelected = Boolean(selectedWorktreePath && sameRepo(selectedWorktreePath, wt.path, pathOpts))}
+                              <button
+                                type="button"
+                                class="gp-menu-item justify-between gap-2 text-left"
+                                class:bg-surfaceHover={isSelected}
+                                disabled={status.occupied}
+                                data-testid="mavi-worktree-option"
+                                data-busy={status.occupied ? "true" : "false"}
+                                title={status.maviBusy
+                                  ? "Occupied by a live Mavi thread"
+                                  : status.terminalAgents > 0
+                                    ? "Occupied by a running terminal agent"
+                                    : wt.path}
+                                onclick={() => {
+                                  selectedWorktreePath = wt.path;
+                                  openPopover = null;
+                                }}
+                              >
+                                <span class="min-w-0 flex-1 flex flex-col">
+                                  <span class="text-xs font-mono text-textPrimary truncate flex items-center gap-1">
+                                    <GitBranch size={11} class="text-textMuted shrink-0" aria-hidden="true" />
+                                    <span class="truncate">{wt.branch || wt.name}</span>
+                                  </span>
+                                  <span class="text-micro font-mono text-textMuted truncate">{wt.path}</span>
+                                </span>
+                                {#if status.occupied}
+                                  <span class="gp-chip shrink-0" data-tone="warn">
+                                    {status.maviBusy ? "Busy · Mavi" : "Busy · Agent"}
+                                  </span>
+                                {:else if isSelected}
+                                  <Check size={12} class="text-accent shrink-0" aria-hidden="true" />
+                                {/if}
+                              </button>
+                            {/each}
+                          </div>
+                        {/if}
+                      </div>
+                    {:else}
+                      <div class="flex flex-col gap-2" data-testid="mavi-new-worktree-controls">
+                        {#if busyHere}
+                          <p class="text-micro text-warn leading-snug">
+                            Current checkout is busy with another live Mavi thread; starting in a new worktree keeps them apart.
+                          </p>
+                        {/if}
+                        <label class="grid gap-1 min-w-0">
+                          <span class="flex items-center justify-between gap-2">
+                            <span class="gp-label">Base branch</span>
+                            {#if branchesLoading}
+                              <LoaderCircle size={11} class="animate-spin text-textMuted" aria-hidden="true" />
+                            {/if}
+                          </span>
+                          <select
+                            class="gp-select w-full text-xs font-mono"
+                            aria-label="Base branch"
+                            data-testid="mavi-target-base-branch"
+                            bind:value={baseBranch}
+                          >
+                            <option value="">Current HEAD</option>
+                            {#if !hasInitialBaseInList && baseBranch}
+                              <option value={baseBranch}>{baseBranch}</option>
+                            {/if}
+                            {#if localBranches.length > 0}
+                              <optgroup label="Local branches">
+                                {#each localBranches as branch (branch.name)}
+                                  <option value={branch.name}>
+                                    {branch.name}{branch.is_current ? " (current)" : ""}
+                                  </option>
+                                {/each}
+                              </optgroup>
+                            {/if}
+                            {#if remoteBranches.length > 0}
+                              <optgroup label="Remote branches">
+                                {#each remoteBranches as branch (branch.name)}
+                                  <option value={branch.name}>{branch.name}</option>
+                                {/each}
+                              </optgroup>
+                            {/if}
+                          </select>
+                          {#if branchesError}
+                            <span class="text-micro text-warn leading-snug">{branchesError}</span>
+                          {/if}
+                        </label>
+
+                        <label class="grid gap-1 min-w-0">
+                          <span class="gp-label">New branch name</span>
+                          <div class="flex items-center gap-1.5">
+                            <input
+                              class="gp-field font-mono flex-1 min-w-0"
+                              data-size="sm"
+                              aria-label="New branch name"
+                              data-testid="mavi-target-branch-name"
+                              value={customBranch}
+                              placeholder={seededPlan?.branch ?? "mavi/thread"}
+                              spellcheck="false"
+                              oninput={(e) => {
+                                branchEdited = true;
+                                customBranch = (e.currentTarget as HTMLInputElement).value;
+                              }}
+                            />
+                            {#if branchEdited}
+                              <button
+                                type="button"
+                                class="gp-icon-btn shrink-0"
+                                data-size="sm"
+                                title="Reset to suggested branch name"
+                                aria-label="Reset to suggested branch name"
+                                onclick={() => {
+                                  branchEdited = false;
+                                  customBranch = seededPlan?.branch ?? "";
+                                }}
+                              >
+                                <RotateCcw size={11} aria-hidden="true" />
+                              </button>
+                            {/if}
+                          </div>
+                        </label>
+                      </div>
+                    {/if}
                   {:else}
                     <p class="text-meta text-textMuted">Open a repository first.</p>
                   {/if}
@@ -1227,7 +1647,7 @@
     </div>
   {/if}
 
-  {#if terminalAgentsHere > 0 && !newWorktree && (where === "local" || agent === "agy")}
+  {#if terminalAgentsHere > 0 && checkoutMode === "current" && (where === "local" || agent === "agy")}
     <div class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
       {terminalAgentsHere === 1 ? "An agent terminal is" : `${terminalAgentsHere} agent terminals are`} running in this checkout.
       Its edits would show in this thread as other changes; a new worktree keeps them apart.

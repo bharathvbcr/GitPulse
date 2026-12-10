@@ -57,6 +57,8 @@ describe("worktree listing depth", () => {
     expect(Object.fromEntries(byFile)).toEqual({
       // The keyboard step through the dirty-worktree review queue: dirty counts only.
       "App.svelte": ["dirty"],
+      // Existing worktree selector in Mavi's target popover: paths and branches only.
+      "lib/components/mavi/MaviNewThread.svelte": ["listing"],
       // Renders diff stats, divergence and dev-server routes per row.
       "lib/components/WorktreesPanel.svelte": ["full"],
       // Dirty counts only.

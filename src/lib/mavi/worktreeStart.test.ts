@@ -12,6 +12,29 @@ describe("Mavi worktree plans", () => {
     expect(planWorktree("/app", "x")).toBeNull();
   });
 
+  it("preserves a custom branch name while sanitizing the sibling directory slug", () => {
+    expect(planWorktree("/Users/me/code/app", "fallback-1234", "feat/retry-backoff")).toEqual({
+      path: "/Users/me/code/app.wt-feat-retry-backoff",
+      branch: "feat/retry-backoff",
+      slug: "feat-retry-backoff",
+    });
+    expect(planWorktree("/Users/me/code/app", "fallback-1234", "  mavi/custom-fix  ")).toEqual({
+      path: "/Users/me/code/app.wt-custom-fix",
+      branch: "mavi/custom-fix",
+      slug: "custom-fix",
+    });
+    expect(planWorktree("/Users/me/code/app", "fallback-1234", "   ")).toEqual({
+      path: "/Users/me/code/app.wt-fallback-1234",
+      branch: "mavi/fallback-1234",
+      slug: "fallback-1234",
+    });
+    expect(planWorktree("/Users/me/code/app", "fallback-1234", "///")).toEqual({
+      path: "/Users/me/code/app.wt-fallback-1234",
+      branch: "///",
+      slug: "fallback-1234",
+    });
+  });
+
   it("derives a short slug from the message", () => {
     const slug = slugFromMessage("Make the retry back off, please!", 1_700_000_000_000);
     expect(slug).toMatch(/^make-the-retry-back-[a-z0-9]{4}$/);

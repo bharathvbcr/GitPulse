@@ -29,8 +29,14 @@ export function slugFromMessage(opening: string, now: number = Date.now()): stri
 }
 
 /** The sibling worktree path and branch for `repo`, or null when it has no parent directory. */
-export function planWorktree(repo: string, slug: string): WorktreePlan | null {
-  const clean = sanitizeWorktreeSlug(slug);
+export function planWorktree(
+  repo: string,
+  slug: string,
+  customBranch?: string | null,
+): WorktreePlan | null {
+  const trimmedBranch = customBranch?.trim() ?? "";
+  const slugSource = trimmedBranch ? trimmedBranch.replace(/^mavi\//i, "") : slug;
+  const clean = sanitizeWorktreeSlug(slugSource) ?? sanitizeWorktreeSlug(slug);
   if (!clean) return null;
   const trimmed = repo.replace(/[\\/]+$/, "");
   const sep = trimmed.includes("\\") ? "\\" : "/";
@@ -38,7 +44,7 @@ export function planWorktree(repo: string, slug: string): WorktreePlan | null {
   if (at <= 0) return null;
   return {
     path: `${trimmed.slice(0, at)}${sep}${trimmed.slice(at + 1)}.wt-${clean}`,
-    branch: `mavi/${clean}`,
+    branch: trimmedBranch || `mavi/${clean}`,
     slug: clean,
   };
 }
