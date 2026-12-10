@@ -950,13 +950,21 @@ fn prepare_os_sandbox_pty_command(
     spec: &crate::isolation::policy::IsolationSpawnSpec,
     proxy_url_override: Option<&str>,
 ) -> Result<CommandBuilder, String> {
-    let mut inner_args = Vec::new();
-    if is_default_shell {
-        if let Some(flag) = login_flag(resolved_program) {
-            inner_args.push(flag.to_owned());
-        }
-    }
-    inner_args.extend(args.unwrap_or_default().iter().cloned());
+    let pty_env = PtyEnv::from_process();
+    let mut inner_cmd =
+        build_pty_command(resolved_program, is_default_shell, args, env, cwd, &pty_env).cmd;
+    shell_integration::apply_to_default_shell(
+        &mut inner_cmd,
+        resolved_program,
+        is_default_shell,
+        args.is_some_and(|a| !a.is_empty()),
+    );
+    let inner_args: Vec<String> = inner_cmd
+        .get_argv()
+        .iter()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
 
     let wrapped = crate::isolation::os_sandbox::wrap_command(resolved_program, &inner_args, spec)?;
     let mut cmd = build_pty_command(
@@ -965,9 +973,23 @@ fn prepare_os_sandbox_pty_command(
         Some(&wrapped.args),
         env,
         cwd,
-        &PtyEnv::from_process(),
+        &pty_env,
     )
     .cmd;
+    for key in [
+        "WAYLODE_BASH_INTEGRATION_PATH",
+        "GITPULSE_BASH_INTEGRATION_PATH",
+        "ZDOTDIR",
+        "WAYLODE_USER_ZDOTDIR",
+        "GITPULSE_USER_ZDOTDIR",
+        "WAYLODE_ZSH_SHIM_DIR",
+        "GITPULSE_ZSH_SHIM_DIR",
+        "XDG_DATA_DIRS",
+    ] {
+        if let Some(val) = inner_cmd.get_env(key) {
+            cmd.env(key, val);
+        }
+    }
 
     for key in crate::isolation::os_sandbox::SANDBOX_STRIPPED_ENV_VARS
         .iter()
@@ -5375,7 +5397,11 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     } else {
         inner_pty.cmd
     };
-    if container_lane.is_none() {
+    if container_lane.is_none()
+        && !isolation
+            .as_ref()
+            .is_some_and(|spec| spec.owner.is_waylode_os_sandbox())
+    {
         shell_integration::apply_to_default_shell(
             &mut cmd,
             &resolved,
