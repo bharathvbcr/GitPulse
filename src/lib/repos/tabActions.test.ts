@@ -86,6 +86,9 @@ function buildHarness(paths: readonly { path: string; group?: string | null }[],
     },
     hydration: {
       resolvePath: vi.fn(async (p) => ({ path: p, name: p, is_bare: false, common_dir: null })),
+      resolvePaths: vi.fn(async (paths: readonly string[]) =>
+        paths.map((p) => ({ ok: true as const, repo: { path: p, name: p, is_bare: false, common_dir: null } })),
+      ),
       resolvedFields: vi.fn((_id, r) => ({
         path: r.path,
         name: r.name,

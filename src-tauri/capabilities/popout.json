@@ -283,6 +283,7 @@
     "allow-cmd-resolve-git-root",
     "allow-cmd-resolve-path-target",
     "allow-cmd-resolve-repo",
+    "allow-cmd-resolve-repos-batch",
     "allow-cmd-restack",
     "allow-cmd-restore-turn-checkpoint",
     "allow-cmd-reveal-repository",

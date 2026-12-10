@@ -1,4 +1,5 @@
 import { get } from "svelte/store";
+import { DEFAULT_FAN_OUT, mapItems } from "../async/pool";
 import type { createCommitDraftStore } from "../stores/commitDraftStore";
 import type { InvokeFn } from "../stores/graphStore";
 import { harnessStore } from "../stores/harnessStore";
@@ -113,7 +114,7 @@ export interface TabActionsDeps {
   >;
   hydration: Pick<
     ReturnType<typeof createHydrationController>,
-    "resolvePath" | "resolvedFields" | "snapshotIsFresh" | "hydrate"
+    "resolvePath" | "resolvePaths" | "resolvedFields" | "snapshotIsFresh" | "hydrate"
   > & Partial<Pick<ReturnType<typeof createHydrationController>, "cancelStatus">>;
   statusPoller: Pick<
     ReturnType<typeof createStatusPoller>,
@@ -344,18 +345,16 @@ export function createTabActions(deps: TabActionsDeps) {
     return true;
   }
 
-  async function openRepo(
+  function registerOpenRepo(
     rawPath: string,
+    resolved: ResolvedRepo | null,
+    deferredTrustMessage: string | null,
     extras: {
-      allowBroken?: boolean;
-      onReady?: (canonicalPath: string) => void;
       activate?: boolean;
       pinned?: boolean;
       group?: string | null;
       color?: TabColor | null;
       keepEpoch?: boolean;
-      skipHydrate?: boolean;
-      deferTrust?: boolean;
       restore?: {
         viewTab?: ViewTab;
         viewSections?: Record<string, string>;
@@ -364,36 +363,9 @@ export function createTabActions(deps: TabActionsDeps) {
         selectedBranch?: string | null;
         terminalOpen?: boolean;
       };
-    } = {},
-  ): Promise<boolean> {
-    const requestId =
-      extras.activate === false ? deps.getOpenEpoch() : deps.bumpOpenEpoch();
-    deps.setWorkspaceError(null);
-    let resolved: ResolvedRepo | null = null;
-    let deferredTrustMessage: string | null = null;
-    try {
-      resolved = await hydration.resolvePath(rawPath);
-    } catch (err: unknown) {
-      const message = describeError(err, "repo");
-      const refused = repositoryTrustRefused(err);
-      if (refused && !extras.deferTrust) {
-        try {
-          const trustedPath = await requestTrustFn(rawPath, "Trust and Open", invokeFn);
-          if (!trustedPath) return false;
-          resolved = await hydration.resolvePath(trustedPath);
-        } catch (trustError: unknown) {
-          deps.setWorkspaceError(describeError(trustError, "repo"));
-          deps.publish();
-          return false;
-        }
-      } else if (refused) {
-        deferredTrustMessage = message;
-      } else if (!extras.allowBroken) {
-        deps.setWorkspaceError(describeError(err, "repo"));
-        deps.publish();
-        return false;
-      }
-    }
+    },
+    requestId: number,
+  ): { id: string; path: string; session: RepoSession; shouldPresent: boolean } | null {
     const path = resolved?.path ?? rawPath;
     const activate = extras.activate === false ? false : requestId === deps.getOpenEpoch();
     let workspace = deps.getInternal().workspace;
@@ -448,7 +420,7 @@ export function createTabActions(deps: TabActionsDeps) {
     if (!opened.ok) {
       deps.setWorkspaceError(openRefusalMessage(opened.reason));
       deps.publish();
-      return false;
+      return null;
     }
     if (!extras.keepEpoch && opened.created) deps.commitEdit();
     deps.replaceWorkspace({
@@ -521,18 +493,80 @@ export function createTabActions(deps: TabActionsDeps) {
       graph.showRepo(session.path);
     }
     deps.publish();
+    return { id: opened.id, path, session, shouldPresent };
+  }
+
+  async function openRepo(
+    rawPath: string,
+    extras: {
+      allowBroken?: boolean;
+      onReady?: (canonicalPath: string) => void;
+      activate?: boolean;
+      pinned?: boolean;
+      group?: string | null;
+      color?: TabColor | null;
+      keepEpoch?: boolean;
+      skipHydrate?: boolean;
+      deferTrust?: boolean;
+      restore?: {
+        viewTab?: ViewTab;
+        viewSections?: Record<string, string>;
+        historyList?: HistoryList;
+        searchQuery?: string;
+        selectedBranch?: string | null;
+        terminalOpen?: boolean;
+      };
+    } = {},
+  ): Promise<boolean> {
+    const requestId =
+      extras.activate === false ? deps.getOpenEpoch() : deps.bumpOpenEpoch();
+    deps.setWorkspaceError(null);
+    let resolved: ResolvedRepo | null = null;
+    let deferredTrustMessage: string | null = null;
+    try {
+      resolved = await hydration.resolvePath(rawPath);
+    } catch (err: unknown) {
+      const message = describeError(err, "repo");
+      const refused = repositoryTrustRefused(err);
+      if (refused && !extras.deferTrust) {
+        try {
+          const trustedPath = await requestTrustFn(rawPath, "Trust and Open", invokeFn);
+          if (!trustedPath) return false;
+          resolved = await hydration.resolvePath(trustedPath);
+        } catch (trustError: unknown) {
+          deps.setWorkspaceError(describeError(trustError, "repo"));
+          deps.publish();
+          return false;
+        }
+      } else if (refused) {
+        deferredTrustMessage = message;
+      } else if (!extras.allowBroken) {
+        deps.setWorkspaceError(describeError(err, "repo"));
+        deps.publish();
+        return false;
+      }
+    }
+    const registered = registerOpenRepo(
+      rawPath,
+      resolved,
+      deferredTrustMessage,
+      extras,
+      requestId,
+    );
+    if (!registered) return false;
+    const { id: openedId, path, session, shouldPresent } = registered;
     if (!resolved) return true;
     if (extras.skipHydrate && !shouldPresent) return true;
-    await watchCoordinator.acquireWatch(opened.id, path, shouldPresent);
+    await watchCoordinator.acquireWatch(openedId, path, shouldPresent);
     if (shouldPresent && !extras.keepEpoch) {
       await watchCoordinator.noteTabActivated(path);
     }
-    await hydration.hydrate(opened.id, path, session.generation);
-    const latest = deps.getInternal().sessions[opened.id];
+    await hydration.hydrate(openedId, path, session.generation);
+    const latest = deps.getInternal().sessions[openedId];
     if (
       shouldPresent &&
       latest &&
-      deps.getInternal().workspace.activeId === opened.id
+      deps.getInternal().workspace.activeId === openedId
     ) {
       deps.revealGraph(latest);
     }
@@ -547,7 +581,7 @@ export function createTabActions(deps: TabActionsDeps) {
       latest.selectedFilePath === session.selectedFilePath &&
       latest.selectedCommitId === session.selectedCommitId &&
       latest.selectedDiffPending === session.selectedDiffPending &&
-      deps.getInternal().workspace.activeId === opened.id
+      deps.getInternal().workspace.activeId === openedId
     ) {
       extras.onReady?.(path);
     }
@@ -992,27 +1026,42 @@ export function createTabActions(deps: TabActionsDeps) {
           await activateTab(id, { force: true });
         };
 
+        const outcomes = await hydration.resolvePaths(ordered.map((tab) => tab.path));
         const releasePublish = deps.holdPublish();
         try {
-          for (const tab of ordered) {
-            await openRepo(tab.path, {
-              allowBroken: true,
-              deferTrust: true,
-              keepEpoch: true,
-              activate: false,
-              skipHydrate: true,
-              pinned: tab.pinned,
-              group: tab.group ?? null,
-              ...(tab.color ? { color: tab.color } : {}),
-              restore: {
-                viewTab: tab.viewTab,
-                viewSections: tab.viewSections,
-                historyList: sanitizeHistoryList(tab.historyList),
-                searchQuery: tab.searchQuery,
-                selectedBranch: tab.selectedBranch,
-                terminalOpen: tab.terminalOpen,
+          const requestId = deps.getOpenEpoch();
+          for (let i = 0; i < ordered.length; i += 1) {
+            const tab = ordered[i];
+            const outcome = outcomes[i];
+            deps.setWorkspaceError(null);
+            let resolved: ResolvedRepo | null = null;
+            let deferredTrustMessage: string | null = null;
+            if (outcome?.ok) {
+              resolved = outcome.repo;
+            } else if (outcome && repositoryTrustRefused(outcome.error)) {
+              deferredTrustMessage = describeError(outcome.error, "repo");
+            }
+            registerOpenRepo(
+              tab.path,
+              resolved,
+              deferredTrustMessage,
+              {
+                keepEpoch: true,
+                activate: false,
+                pinned: tab.pinned,
+                group: tab.group ?? null,
+                ...(tab.color ? { color: tab.color } : {}),
+                restore: {
+                  viewTab: tab.viewTab,
+                  viewSections: tab.viewSections,
+                  historyList: sanitizeHistoryList(tab.historyList),
+                  searchQuery: tab.searchQuery,
+                  selectedBranch: tab.selectedBranch,
+                  terminalOpen: tab.terminalOpen,
+                },
               },
-            });
+              requestId,
+            );
           }
         } finally {
           releasePublish();
@@ -1083,7 +1132,7 @@ export function createTabActions(deps: TabActionsDeps) {
         } finally {
           releaseParking();
         }
-        for (const id of toRead) {
+        await mapItems(toRead, DEFAULT_FAN_OUT, async (id) => {
           const session = deps.getInternal().sessions[id];
           if (
             !session ||
@@ -1091,7 +1140,7 @@ export function createTabActions(deps: TabActionsDeps) {
             session.error ||
             session.trustRequired
           ) {
-            continue;
+            return;
           }
           await watchCoordinator.acquireWatch(id, session.path, false);
           if (watchCoordinator.hasWatch(id)) {
@@ -1099,7 +1148,7 @@ export function createTabActions(deps: TabActionsDeps) {
           } else {
             deps.applyToSession(id, session.generation, { isLoading: false });
           }
-        }
+        });
         statusPoller.ensure();
       } finally {
         resumePersist();

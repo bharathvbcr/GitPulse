@@ -4745,13 +4745,15 @@ describe("repoStore tab grouping", () => {
       }),
     });
     const gate = deferred<void>();
-    let resolves = 0;
+    let batchStarted = false;
     const invoke = makeInvoke({
-      cmd_resolve_repo: async (_cmd, args) => {
-        resolves += 1;
-        if (resolves === 3) await gate.promise;
-        const path = String(args?.repoPath ?? "");
-        return { path, name: path.split("/").pop(), is_bare: false } as never;
+      cmd_resolve_repos_batch: async (_cmd, args) => {
+        batchStarted = true;
+        await gate.promise;
+        const paths = (args?.repoPaths as string[]) ?? [];
+        return paths.map((path) => ({
+          Ok: { path, name: path.split("/").pop(), is_bare: false },
+        })) as never;
       },
     });
     const store = createRepoStore({
@@ -4762,7 +4764,7 @@ describe("repoStore tab grouping", () => {
       filter: makeFilter(),
     });
     const restoring = store.restoreWorkspace();
-    await vi.waitFor(() => expect(resolves).toBe(3));
+    await vi.waitFor(() => expect(batchStarted).toBe(true));
     store.flushPersistedWorkspace();
     const during = JSON.parse(storage.getItem(STORAGE_KEY_WORKSPACE) ?? "{}") as {
       tabs?: Array<{ path: string; group?: string; color?: string }>;
@@ -4809,10 +4811,16 @@ describe("repoStore tab grouping", () => {
       }),
     });
     const calls: string[] = [];
-    const invoke: InvokeFn = async (command) => {
+    const invoke: InvokeFn = async (command, args) => {
       calls.push(command);
-      if (command === "cmd_resolve_repo") {
-        throw new IpcError("repository_trust_required", "REPOSITORY_TRUST_REQUIRED: explicit approval required");
+      if (command === "cmd_resolve_repos_batch") {
+        const paths = (args?.repoPaths as string[]) ?? [];
+        return paths.map(() => ({
+          Err: {
+            kind: "repository_trust_required",
+            message: "REPOSITORY_TRUST_REQUIRED: explicit approval required",
+          },
+        })) as never;
       }
       throw new Error(`unexpected ${command}`);
     };
@@ -4826,7 +4834,7 @@ describe("repoStore tab grouping", () => {
     await store.restoreWorkspace();
     expect(get(promptState)).toBeNull();
     const gitCalls = calls.filter((command) => command !== "cmd_set_recent_menu");
-    expect(gitCalls).toEqual(["cmd_resolve_repo", "cmd_resolve_repo"]);
+    expect(gitCalls).toEqual(["cmd_resolve_repos_batch"]);
     expect(get(store).openTabs.map((tab) => [tab.path, tab.group])).toEqual([
       ["/r/one", "devtools"],
       ["/r/two", "web"],
