@@ -65,8 +65,64 @@ pub fn run_relay_mode(
         }
     };
 
+    // Hard Free/Local Invariant: refuse Free tier or disabled opt-in BEFORE
+    // touching the OS Keychain, acquiring any lock, or opening any socket.
+    if !cfg.tier.allows_remote_control() || !cfg.remote_control_enabled {
+        if let Err(refusal) = evaluate_relay_gate(&cfg, None, now_unix_secs()) {
+            log::error!(target: "wayloded", "{refusal}");
+            return refusal.exit_code();
+        }
+    }
+
+    // Production trust anchor ONLY — never falls back to an in-memory anchor!
+    let platform_trust = PlatformTrustAnchor::new(&cfg.keychain_access_group);
+    run_relay_config_with_trust_anchor(config_dir, &cfg, once, pinned_org_key, &platform_trust)
+}
+
+/// Evaluates the relay gate (loading the pinned Enterprise org key from
+/// `trust` when no CLI key was supplied and `cfg.tier == Tier::Enterprise`)
+/// and starts the relay lifecycle against `trust`.
+pub fn run_relay_config_with_trust_anchor(
+    config_dir: &Path,
+    cfg: &RemoteControlConfig,
+    once: bool,
+    pinned_org_key: Option<&ed25519_dalek::VerifyingKey>,
+    trust: &dyn TrustAnchorProvider,
+) -> i32 {
+    let keychain_org_key = if pinned_org_key.is_none() && cfg.tier == config::Tier::Enterprise {
+        match trust.pinned_org_key_ed25519() {
+            Ok(raw) => match ed25519_dalek::VerifyingKey::from_bytes(&raw) {
+                Ok(vk) if !vk.is_weak() => Some(vk),
+                Ok(_) => {
+                    log::error!(
+                        target: "wayloded",
+                        "refusing --relay startup: pinned Keychain org verifying key is weak"
+                    );
+                    return EXIT_CODE_FREE_OR_DISABLED;
+                }
+                Err(err) => {
+                    log::error!(
+                        target: "wayloded",
+                        "refusing --relay startup: invalid pinned Keychain org verifying key: {err}"
+                    );
+                    return EXIT_CODE_FREE_OR_DISABLED;
+                }
+            },
+            Err(err) => {
+                log::debug!(
+                    target: "wayloded",
+                    "no Keychain pinned org key loaded for enterprise tier: {err}"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let effective_org_key = pinned_org_key.or(keychain_org_key.as_ref());
     let effective: EffectiveRelayConfig =
-        match evaluate_relay_gate(&cfg, pinned_org_key, now_unix_secs()) {
+        match evaluate_relay_gate(cfg, effective_org_key, now_unix_secs()) {
             Ok(effective) => effective,
             Err(refusal) => {
                 log::error!(target: "wayloded", "{refusal}");
@@ -74,9 +130,7 @@ pub fn run_relay_mode(
             }
         };
 
-    // Production trust anchor ONLY — never falls back to an in-memory anchor!
-    let platform_trust = PlatformTrustAnchor::new(&effective.keychain_access_group);
-    run_relay_with_trust_anchor(config_dir, once, &effective, &platform_trust)
+    run_relay_with_trust_anchor(config_dir, once, &effective, trust)
 }
 
 /// Core relay lifecycle parameterized over [`TrustAnchorProvider`].

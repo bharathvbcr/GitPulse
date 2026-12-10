@@ -543,6 +543,7 @@ pub fn verify_approval_decision(
         &decision.nonce,
         decision.issued_at,
         decision.expires_at,
+        decision.step_up_confirmed,
     )?;
 
     p256_vk
@@ -568,6 +569,35 @@ pub fn sign_approval_decision_software(
     issued_at: i64,
     expires_at: i64,
 ) -> Result<SignedApprovalDecision> {
+    sign_approval_decision_software_with_step_up(
+        p256_secret_scalar,
+        device_id,
+        host_id,
+        ticket_id,
+        input_sha256,
+        decision,
+        nonce,
+        issued_at,
+        expires_at,
+        false,
+    )
+}
+
+/// Software P-256 signing helper with explicit `step_up_confirmed` flag bound
+/// inside the canonical P-256 signature payload.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_approval_decision_software_with_step_up(
+    p256_secret_scalar: &[u8; 32],
+    device_id: &str,
+    host_id: &str,
+    ticket_id: &str,
+    input_sha256: &str,
+    decision: ApprovalDecisionKind,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+    step_up_confirmed: bool,
+) -> Result<SignedApprovalDecision> {
     use p256::ecdsa::signature::Signer as P256Signer;
     use p256::ecdsa::SigningKey as P256SigningKey;
 
@@ -580,6 +610,7 @@ pub fn sign_approval_decision_software(
         nonce,
         issued_at,
         expires_at,
+        step_up_confirmed,
     )?;
     let sk = P256SigningKey::from_bytes(p256_secret_scalar.into())
         .map_err(|_| ProtocolError::InvalidInput("invalid P-256 secret scalar".to_string()))?;
@@ -593,6 +624,7 @@ pub fn sign_approval_decision_software(
         issued_at,
         expires_at,
         device_id: device_id.to_string(),
+        step_up_confirmed,
         sig_p256_der_b64: STANDARD.encode(sig.as_bytes()),
     })
 }
