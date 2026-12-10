@@ -1432,3 +1432,267 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
     .unwrap();
     assert_eq!(re_signed, signed_steer);
 }
+
+#[test]
+fn kat_p256_approval_v2_binds_step_up_confirmed_and_rejects_tamper_and_unknown_fields() {
+    use waylode_protocol::canonical::{approval_signing_bytes_v2, APPROVAL_SIGNING_DOMAIN_V2};
+    use waylode_protocol::crypto::{
+        sign_approval_decision_v2_software, verify_approval_decision_with_step_up,
+        VerifiedApprovalDecision,
+    };
+
+    let identity_pub = ed25519_public_from_secret(&IDENTITY_SEED);
+    let mobile_ed_pub = ed25519_public_from_secret(&MOBILE_ED_SEED);
+    let mobile_x_pub = x25519_public_from_secret(&MOBILE_X_SECRET);
+    let mobile_p256_pub = p256_compressed_pub(&MOBILE_P256_SECRET);
+
+    let mobile_cert = issue_device_certificate(
+        &IDENTITY_SEED,
+        "dev_mobile_v2",
+        DeviceKind::Mobile,
+        "iPhone v2 Step-Up",
+        &mobile_ed_pub,
+        &mobile_x_pub,
+        Some(&mobile_p256_pub),
+        NOW - 60,
+        NOW + 86_400,
+    )
+    .expect("issue mobile cert");
+
+    let rev_list = issue_revocation_list(&IDENTITY_SEED, 1, NOW - 10, NOW + 600, vec![])
+        .expect("issue rev list");
+    let rev_policy = RevocationPolicy::Enforced {
+        list: &rev_list,
+        min_version: 1,
+    };
+
+    let digest = input_sha256_hex("Bash", &json!({"command": "git push"}), "/repo").unwrap();
+
+    // 1. Domain prefix & canonical JSON structure for v2.
+    let preimage_true = approval_signing_bytes_v2(
+        "dev_host_1",
+        "tkt_v2_1",
+        &digest,
+        ApprovalDecisionKind::AllowOnce,
+        "nonce-v2-1",
+        NOW - 1,
+        NOW + 120,
+        true,
+    )
+    .unwrap();
+    assert!(preimage_true.starts_with(APPROVAL_SIGNING_DOMAIN_V2));
+    assert_eq!(
+        uniffi_api::build_approval_signing_bytes_v2(
+            "dev_host_1",
+            "tkt_v2_1",
+            &digest,
+            ApprovalDecisionKind::AllowOnce,
+            "nonce-v2-1",
+            NOW - 1,
+            NOW + 120,
+            true,
+        )
+        .unwrap(),
+        preimage_true
+    );
+    let preimage_utf8 = String::from_utf8(preimage_true).unwrap();
+    assert!(preimage_utf8.contains(r#""step_up_confirmed":true"#));
+
+    // 2. Sign v2 with step_up_confirmed = true and verify.
+    let v2_true = sign_approval_decision_v2_software(
+        &MOBILE_P256_SECRET,
+        "dev_mobile_v2",
+        "dev_host_1",
+        "tkt_v2_1",
+        &digest,
+        ApprovalDecisionKind::AllowOnce,
+        "nonce-v2-1",
+        NOW - 1,
+        NOW + 120,
+        true,
+    )
+    .unwrap();
+    assert_eq!(v2_true.step_up_confirmed, Some(true));
+
+    let verified = verify_approval_decision_with_step_up(
+        &v2_true,
+        &mobile_cert,
+        &identity_pub,
+        "dev_host_1",
+        "tkt_v2_1",
+        &digest,
+        rev_policy,
+        NOW,
+    )
+    .expect("v2 step_up_confirmed=true must verify");
+    assert_eq!(
+        verified,
+        VerifiedApprovalDecision {
+            decision: ApprovalDecisionKind::AllowOnce,
+            step_up_confirmed: true,
+            version: 2,
+        }
+    );
+    // Legacy verify_approval_decision caller also accepts v2 payloads seamlessly.
+    assert_eq!(
+        verify_approval_decision(
+            &v2_true,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_1",
+            "tkt_v2_1",
+            &digest,
+            rev_policy,
+            NOW,
+        )
+        .unwrap(),
+        ApprovalDecisionKind::AllowOnce
+    );
+
+    // 3. Toggling step_up_confirmed (true -> false, or removing it to downgrade to v1) MUST fail!
+    let mut toggled_false = v2_true.clone();
+    toggled_false.step_up_confirmed = Some(false);
+    assert!(matches!(
+        verify_approval_decision_with_step_up(
+            &toggled_false,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_1",
+            "tkt_v2_1",
+            &digest,
+            rev_policy,
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+
+    let mut stripped_to_v1 = v2_true.clone();
+    stripped_to_v1.step_up_confirmed = None;
+    assert!(matches!(
+        verify_approval_decision_with_step_up(
+            &stripped_to_v1,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_1",
+            "tkt_v2_1",
+            &digest,
+            rev_policy,
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+
+    // 4. Sign v2 with step_up_confirmed = false, then toggle false -> true MUST fail!
+    let v2_false = sign_approval_decision_v2_software(
+        &MOBILE_P256_SECRET,
+        "dev_mobile_v2",
+        "dev_host_1",
+        "tkt_v2_1",
+        &digest,
+        ApprovalDecisionKind::AllowOnce,
+        "nonce-v2-2",
+        NOW - 1,
+        NOW + 120,
+        false,
+    )
+    .unwrap();
+    let verified_false = verify_approval_decision_with_step_up(
+        &v2_false,
+        &mobile_cert,
+        &identity_pub,
+        "dev_host_1",
+        "tkt_v2_1",
+        &digest,
+        rev_policy,
+        NOW,
+    )
+    .expect("v2 step_up_confirmed=false must verify as version=2, step_up_confirmed=false");
+    assert_eq!(
+        verified_false,
+        VerifiedApprovalDecision {
+            decision: ApprovalDecisionKind::AllowOnce,
+            step_up_confirmed: false,
+            version: 2,
+        }
+    );
+
+    let mut forged_true = v2_false.clone();
+    forged_true.step_up_confirmed = Some(true);
+    assert!(matches!(
+        verify_approval_decision_with_step_up(
+            &forged_true,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_1",
+            "tkt_v2_1",
+            &digest,
+            rev_policy,
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+
+    // 5. Upgrading a v1 signature by injecting step_up_confirmed=true MUST fail!
+    let v1 = sign_approval_decision_software(
+        &MOBILE_P256_SECRET,
+        "dev_mobile_v2",
+        "dev_host_1",
+        "tkt_v2_1",
+        &digest,
+        ApprovalDecisionKind::AllowOnce,
+        "nonce-v1-1",
+        NOW - 1,
+        NOW + 120,
+    )
+    .unwrap();
+    let verified_v1 = verify_approval_decision_with_step_up(
+        &v1,
+        &mobile_cert,
+        &identity_pub,
+        "dev_host_1",
+        "tkt_v2_1",
+        &digest,
+        rev_policy,
+        NOW,
+    )
+    .expect("v1 must verify as version=1, step_up_confirmed=false");
+    assert_eq!(
+        verified_v1,
+        VerifiedApprovalDecision {
+            decision: ApprovalDecisionKind::AllowOnce,
+            step_up_confirmed: false,
+            version: 1,
+        }
+    );
+
+    let mut upgraded_v1 = v1.clone();
+    upgraded_v1.step_up_confirmed = Some(true);
+    assert!(matches!(
+        verify_approval_decision_with_step_up(
+            &upgraded_v1,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_1",
+            "tkt_v2_1",
+            &digest,
+            rev_policy,
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+
+    // 6. Unknown JSON fields still fail deserialization on v2 payloads (#[serde(deny_unknown_fields)]).
+    let mut smuggled = serde_json::to_value(&v2_true).unwrap();
+    smuggled
+        .as_object_mut()
+        .unwrap()
+        .insert("updatedInput".to_string(), json!({"command": "rm -rf /"}));
+    assert!(serde_json::from_value::<SignedApprovalDecision>(smuggled).is_err());
+
+    let mut smuggled_extra = serde_json::to_value(&v2_true).unwrap();
+    smuggled_extra
+        .as_object_mut()
+        .unwrap()
+        .insert("updatedPermissions".to_string(), json!(["*"]));
+    assert!(serde_json::from_value::<SignedApprovalDecision>(smuggled_extra).is_err());
+}

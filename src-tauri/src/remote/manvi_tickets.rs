@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 use waylode_protocol::canonical::hex_encode;
-use waylode_protocol::crypto::verify_approval_decision;
+use waylode_protocol::crypto::verify_approval_decision_with_step_up;
 use waylode_protocol::wire::{ApprovalDecisionKind, DeviceCertificate, SignedApprovalDecision};
 
 /// Maximum TTL for a remotely issued Manvi single-use grant (5 minutes).
@@ -99,7 +99,9 @@ pub struct ManviMobileDecision {
     /// Must always be `false`; mobile is forbidden from caching Manvi grants.
     #[serde(default)]
     pub cache_requested: bool,
-    /// True when the mobile device performed biometric step-up verification.
+    /// Deprecated unsigned outer flag kept for wire compatibility only;
+    /// NEVER trusted by the host. Step-up authorization is verified strictly
+    /// from the P-256 signed v2 `SignedApprovalDecision::step_up_confirmed` claim.
     #[serde(default)]
     pub step_up_confirmed: bool,
 }
@@ -394,23 +396,6 @@ impl ManviTicketBridge {
             );
             return Err(ManviTicketError::CachedGrantForbidden);
         }
-        if self.policy == RemoteApprovalPolicy::StepUp
-            && decision.signed.decision == ApprovalDecisionKind::AllowOnce
-            && !decision.step_up_confirmed
-        {
-            self.record_audit(
-                now_secs,
-                "decision_refused",
-                &decision.signed.ticket_id,
-                None,
-                Some(&decision.signed.device_id),
-                "",
-                &decision.signed.input_sha256,
-                "step_up_required",
-            );
-            return Err(ManviTicketError::StepUpRequired);
-        }
-
         // Peek open ticket to get expected hash & expiry before verifying signature.
         let expected_action_sha256 = {
             let guard = self
@@ -433,7 +418,7 @@ impl ManviTicketBridge {
         let rev_policy = revocations
             .enforced_policy(now_secs)
             .map_err(|e| ManviTicketError::ProtocolVerificationFailed(e.to_string()))?;
-        let verified_kind = verify_approval_decision(
+        let verified = verify_approval_decision_with_step_up(
             &decision.signed,
             device_cert,
             revocations.identity_pub_ed25519(),
@@ -444,6 +429,28 @@ impl ManviTicketBridge {
             now_secs,
         )
         .map_err(|e| ManviTicketError::ProtocolVerificationFailed(e.to_string()))?;
+
+        // Under Enterprise `RemoteApprovalPolicy::StepUp`, `AllowOnce` requires a
+        // cryptographically verified v2 signature with `step_up_confirmed == true`.
+        // The unsigned outer `decision.step_up_confirmed` field is intentionally ignored.
+        if self.policy == RemoteApprovalPolicy::StepUp
+            && verified.decision == ApprovalDecisionKind::AllowOnce
+            && !(verified.version == 2 && verified.step_up_confirmed)
+        {
+            self.record_audit(
+                now_secs,
+                "decision_refused",
+                &decision.signed.ticket_id,
+                None,
+                Some(&decision.signed.device_id),
+                "",
+                &decision.signed.input_sha256,
+                "step_up_required",
+            );
+            return Err(ManviTicketError::StepUpRequired);
+        }
+
+        let verified_kind = verified.decision;
 
         // Commit nonce to prevent replays.
         {

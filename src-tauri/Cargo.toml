@@ -283,6 +283,12 @@ windows-sys = { version = "0.61.2", features = [
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 tauri-plugin-single-instance = { version = "2", optional = true }
 
+# Native Freedesktop Secret Service D-Bus client for Linux remote-control trust anchors
+# (zero external CLI spawning, zero GTK/WebKit/libdbus-1 C dependency).
+# Already resolved in Cargo.lock at 5.19.0, so this adds no new packages.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", features = ["blocking-api"] }
+
 # Native activity notifications. Keep platform bindings macOS-only and enable
 # only the APIs needed for delivery, settings, actions and delegate activation.
 # Request construction needs UNNotificationTrigger even for immediate delivery.

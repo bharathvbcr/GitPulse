@@ -20,8 +20,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 /// Domain prefix prepended to canonical JSON before P-256 signing/verification of
-/// every `SignedApprovalDecision`.
+/// every v1 `SignedApprovalDecision`.
 pub const APPROVAL_SIGNING_DOMAIN: &[u8] = b"gitpulse-approval/v1\n";
+
+/// Domain prefix prepended to canonical JSON before P-256 signing/verification of
+/// every v2 `SignedApprovalDecision` carrying a signed `step_up_confirmed` claim.
+pub const APPROVAL_SIGNING_DOMAIN_V2: &[u8] = b"gitpulse-approval/v2\n";
 
 /// Domain prefix prepended to canonical JSON before P-256 signing/verification of
 /// every `SignedSteeringConfirm` (Opus review #23).
@@ -361,6 +365,63 @@ pub fn approval_signing_bytes(
     let canonical = canonical_json_bytes(&Value::Object(map))?;
     let mut out = Vec::with_capacity(APPROVAL_SIGNING_DOMAIN.len() + canonical.len());
     out.extend_from_slice(APPROVAL_SIGNING_DOMAIN);
+    out.extend_from_slice(&canonical);
+    Ok(out)
+}
+
+/// Builds the exact domain-separated v2 bytes signed by the mobile hardware P-256 key
+/// for a [`crate::wire::SignedApprovalDecision`] with a cryptographically bound
+/// `step_up_confirmed` claim:
+///
+/// ```text
+/// gitpulse-approval/v2\n{"decision":...,"expires_at":...,"host_id":...,"input_sha256":...,"issued_at":...,"nonce":...,"step_up_confirmed":...,"ticket_id":...}
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn approval_signing_bytes_v2(
+    host_id: &str,
+    ticket_id: &str,
+    input_sha256_hex_str: &str,
+    decision: ApprovalDecisionKind,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+    step_up_confirmed: bool,
+) -> Result<Vec<u8>> {
+    validate_non_empty_id(host_id, "host_id", 128)?;
+    validate_non_empty_id(ticket_id, "ticket_id", 128)?;
+    validate_sha256_hex(input_sha256_hex_str)?;
+    validate_non_empty_id(nonce, "nonce", 128)?;
+    if expires_at <= issued_at {
+        return Err(ProtocolError::InvalidInput(
+            "expires_at must be strictly greater than issued_at".to_string(),
+        ));
+    }
+
+    let mut map = serde_json::Map::with_capacity(8);
+    map.insert(
+        "decision".to_string(),
+        Value::String(decision.as_wire_str().to_string()),
+    );
+    map.insert("expires_at".to_string(), Value::from(expires_at));
+    map.insert("host_id".to_string(), Value::String(host_id.to_string()));
+    map.insert(
+        "input_sha256".to_string(),
+        Value::String(input_sha256_hex_str.to_string()),
+    );
+    map.insert("issued_at".to_string(), Value::from(issued_at));
+    map.insert("nonce".to_string(), Value::String(nonce.to_string()));
+    map.insert(
+        "step_up_confirmed".to_string(),
+        Value::Bool(step_up_confirmed),
+    );
+    map.insert(
+        "ticket_id".to_string(),
+        Value::String(ticket_id.to_string()),
+    );
+
+    let canonical = canonical_json_bytes(&Value::Object(map))?;
+    let mut out = Vec::with_capacity(APPROVAL_SIGNING_DOMAIN_V2.len() + canonical.len());
+    out.extend_from_slice(APPROVAL_SIGNING_DOMAIN_V2);
     out.extend_from_slice(&canonical);
     Ok(out)
 }

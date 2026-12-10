@@ -306,6 +306,13 @@ pub struct SignedApprovalDecision {
     pub device_id: String,
     /// Standard base64-encoded ASN.1 DER ECDSA-P256-SHA256 signature from hardware key.
     pub sig_p256_der_b64: String,
+    /// Optional v2 biometric step-up claim covered by the `gitpulse-approval/v2\n` P-256 signature.
+    ///
+    /// - `None` (omitted on the wire): v1 payload signed over `gitpulse-approval/v1\n`.
+    /// - `Some(bool)`: v2 payload signed over `gitpulse-approval/v2\n` with
+    ///   `step_up_confirmed` included in the canonical JSON payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up_confirmed: Option<bool>,
 }
 
 /// Terminal disposition of an [`ApprovalTicket`].
