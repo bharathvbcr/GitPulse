@@ -81,6 +81,14 @@ describe("turnCheckpoints IPC wrappers", () => {
       ],
     ]);
   });
+
+  it("forwards positive offset to cmd_list_turn_checkpoints when loading older pages", async () => {
+    invoke.mockClear();
+    await listTurnCheckpoints("/tmp/repo", 50, 50);
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_list_turn_checkpoints", { repoPath: "/tmp/repo", limit: 50, offset: 50 }],
+    ]);
+  });
 });
 
 describe("turnCheckpoints helpers", () => {

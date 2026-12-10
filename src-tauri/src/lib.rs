@@ -759,6 +759,7 @@ pub fn run() {
             cmd_get_stack_hierarchy,
             cmd_list_tags,
             cmd_get_reflog,
+            cmd_get_reflog_page,
             cmd_list_turn_checkpoints,
             cmd_diff_turn_checkpoint,
             cmd_restore_turn_checkpoint,

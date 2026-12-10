@@ -327,6 +327,14 @@ pub struct ReflogEntry {
     pub timestamp: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReflogPage {
+    pub entries: Vec<ReflogEntry>,
+    pub total: usize,
+    pub has_more: bool,
+    pub next_offset: usize,
+}
+
 /// Splits `HEAD@{1785000000}`, a reflog selector rendered with `--date=unix`,
 /// into the ref and the Unix second the ref moved at. `None` for any other
 /// spelling, which a caller then keeps as git printed it.
@@ -334,6 +342,41 @@ fn split_dated_selector(selector: &str) -> Option<(&str, i64)> {
     let (name, rest) = selector.split_once("@{")?;
     let seconds = rest.strip_suffix('}')?.parse::<i64>().ok()?;
     Some((name, seconds))
+}
+
+fn parse_reflog_lines(stdout: &str, offset: usize) -> Vec<ReflogEntry> {
+    let mut entries = Vec::new();
+    for (idx, line) in stdout.lines().enumerate() {
+        let parts: Vec<&str> = line.split('\x00').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let position = offset.saturating_add(idx);
+        // The selector the pane hands back to git as a revision stays
+        // positional; the time is read out of the dated spelling.
+        let (selector, timestamp) = match split_dated_selector(parts[1]) {
+            Some((name, seconds)) => (format!("{name}@{{{position}}}"), seconds),
+            None => (parts[1].to_string(), 0),
+        };
+        let full_msg = parts[2];
+        let (action, message) = if let Some(colon_idx) = full_msg.find(':') {
+            (
+                full_msg[..colon_idx].trim().to_string(),
+                full_msg[colon_idx + 1..].trim().to_string(),
+            )
+        } else {
+            ("action".to_string(), full_msg.to_string())
+        };
+        entries.push(ReflogEntry {
+            index: position,
+            commit_id: parts[0].to_string(),
+            selector,
+            action,
+            message,
+            timestamp,
+        });
+    }
+    entries
 }
 
 /// One commit named in a [`ResetPreview`].
@@ -2186,6 +2229,51 @@ impl GitReader {
         Self::get_reflog_within(repo_path, "HEAD", max_entries, None)
     }
 
+    /// Reads one offset-paginated slice of `HEAD`'s reflog along with the true
+    /// total entry count from `git rev-list --walk-reflogs --count HEAD`.
+    pub fn get_reflog_page(
+        repo_path: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<ReflogPage, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        let capped_limit = limit.clamp(1, 1_000);
+        let count_stdout = git_text(&repo, &["rev-list", "--walk-reflogs", "--count", "HEAD"])?;
+        let total = count_stdout
+            .trim()
+            .parse::<usize>()
+            .map_err(|e| CommandError::from(format!("Failed to parse reflog count: {e}")))?;
+        if total == 0 || offset >= total {
+            return Ok(ReflogPage {
+                entries: Vec::new(),
+                total,
+                has_more: false,
+                next_offset: offset.min(total),
+            });
+        }
+        let skip_arg = format!("--skip={offset}");
+        let limit_arg = format!("-n{capped_limit}");
+        let args = [
+            "reflog",
+            "show",
+            skip_arg.as_str(),
+            limit_arg.as_str(),
+            "--date=unix",
+            "--format=%H%x00%gd%x00%gs",
+            "HEAD",
+        ];
+        let stdout = git_text(&repo, &args)?;
+        let entries = parse_reflog_lines(&stdout, offset);
+        let next_offset = offset.saturating_add(entries.len());
+        let has_more = !entries.is_empty() && next_offset < total;
+        Ok(ReflogPage {
+            entries,
+            total,
+            has_more,
+            next_offset,
+        })
+    }
+
     /// The newest `max_entries` of `ref_name`'s reflog (`HEAD`, or a full ref
     /// such as `refs/heads/main`), newest first, with the Git child held to
     /// `timeout` when one is given, so a caller on a deadline is not left behind
@@ -2232,37 +2320,7 @@ impl GitReader {
             }
             Err(error) => return Err(error),
         };
-        let mut entries = Vec::new();
-        for (idx, line) in stdout.lines().enumerate() {
-            let parts: Vec<&str> = line.split('\x00').collect();
-            if parts.len() < 3 {
-                continue;
-            }
-            // The selector the pane hands back to git as a revision stays
-            // positional; the time is read out of the dated spelling.
-            let (selector, timestamp) = match split_dated_selector(parts[1]) {
-                Some((name, seconds)) => (format!("{name}@{{{idx}}}"), seconds),
-                None => (parts[1].to_string(), 0),
-            };
-            let full_msg = parts[2];
-            let (action, message) = if let Some(colon_idx) = full_msg.find(':') {
-                (
-                    full_msg[..colon_idx].trim().to_string(),
-                    full_msg[colon_idx + 1..].trim().to_string(),
-                )
-            } else {
-                ("action".to_string(), full_msg.to_string())
-            };
-            entries.push(ReflogEntry {
-                index: idx,
-                commit_id: parts[0].to_string(),
-                selector,
-                action,
-                message,
-                timestamp,
-            });
-        }
-        Ok(entries)
+        Ok(parse_reflog_lines(&stdout, 0))
     }
 
     /// The branch HEAD is on, validated as a ref name; `None` when detached.
@@ -20398,5 +20456,53 @@ mod relocated_cli_cycle_tests {
     ] {
         assert!(!head_is_unborn(dir.path(), err), "{err}");
     }
+    }
+
+    #[test]
+    fn get_reflog_page_returns_disjoint_offset_slices_with_adjusted_selectors_and_total() {
+        let repo = repo_with_commit();
+        let p = repo.path();
+        for i in 1..=4 {
+            std::fs::write(p.join("f.txt"), format!("v{i}\n")).unwrap();
+            git_in(p, &["add", "f.txt"]);
+            git_in(p, &["commit", "-q", "-m", &format!("commit {i}")]);
+        }
+        let repo_str = p.to_str().unwrap();
+        let full = GitReader::get_reflog(repo_str, 50).expect("full reflog");
+        assert!(full.len() >= 5);
+
+        let page1 = GitReader::get_reflog_page(repo_str, 2, 0).expect("page 1");
+        assert_eq!(page1.total, full.len());
+        assert_eq!(page1.entries.len(), 2);
+        assert!(page1.has_more);
+        assert_eq!(page1.next_offset, 2);
+        assert_eq!(page1.entries[0].selector, "HEAD@{0}");
+        assert_eq!(page1.entries[1].selector, "HEAD@{1}");
+        assert_eq!(page1.entries[0].commit_id, full[0].commit_id);
+        assert_eq!(page1.entries[1].commit_id, full[1].commit_id);
+
+        let page2 = GitReader::get_reflog_page(repo_str, 2, page1.next_offset).expect("page 2");
+        assert_eq!(page2.total, full.len());
+        assert_eq!(page2.entries.len(), 2);
+        assert_eq!(page2.next_offset, 4);
+        assert_eq!(page2.entries[0].index, 2);
+        assert_eq!(page2.entries[0].selector, "HEAD@{2}");
+        assert_eq!(page2.entries[1].index, 3);
+        assert_eq!(page2.entries[1].selector, "HEAD@{3}");
+        assert_eq!(page2.entries[0].commit_id, full[2].commit_id);
+        assert_eq!(page2.entries[1].commit_id, full[3].commit_id);
+
+        let rest = GitReader::get_reflog_page(repo_str, 20, page2.next_offset).expect("rest");
+        assert_eq!(rest.total, full.len());
+        assert!(!rest.has_more);
+        assert_eq!(rest.next_offset, full.len());
+        assert_eq!(rest.entries.len(), full.len() - 4);
+        assert_eq!(rest.entries[0].selector, "HEAD@{4}");
+
+        let past_end = GitReader::get_reflog_page(repo_str, 5, full.len() + 10).expect("past end");
+        assert_eq!(past_end.total, full.len());
+        assert!(past_end.entries.is_empty());
+        assert!(!past_end.has_more);
+        assert_eq!(past_end.next_offset, full.len());
     }
 }

@@ -3564,8 +3564,8 @@
         "type": "string"
       },
       "limit": {
-        "description": "Maximum number of checkpoints listed (default 20, max 50)",
-        "maximum": 50,
+        "description": "Maximum number of checkpoints listed (default 20, max 200)",
+        "maximum": 200,
         "minimum": 1,
         "type": "integer"
       },

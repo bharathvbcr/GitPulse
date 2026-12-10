@@ -99,7 +99,10 @@ export function ungrantedCommands(capabilitiesPath, registered, invoked) {
  * quietly grow. Stale entries (handler removed from the registry) also fail,
  * keeping the list honest.
  */
-export const ORPHAN_ALLOWLIST = Object.freeze({});
+export const ORPHAN_ALLOWLIST = Object.freeze({
+  cmd_get_reflog:
+    "Kept registered for backward compatibility with src-tauri/tests/ipc_bridge_integration.rs; ReflogViewer now uses paginated cmd_get_reflog_page.",
+});
 
 // "coverage" is deliberately absent: src/lib/coverage holds production invoke
 // sites, while vitest's coverage/ output lives at the repo root, which is

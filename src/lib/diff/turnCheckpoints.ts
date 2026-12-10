@@ -43,6 +43,8 @@ export interface TurnCheckpointList {
   entries: TurnCheckpointSummary[];
   total: number;
   truncated: boolean;
+  has_more: boolean;
+  next_offset: number;
 }
 
 export interface TurnCheckpointDiff {
@@ -70,8 +72,13 @@ export interface TurnCheckpointRestore {
 export async function listTurnCheckpoints(
   repoPath: string,
   limit = 50,
+  offset?: number,
 ): Promise<TurnCheckpointList> {
-  return invoke<TurnCheckpointList>("cmd_list_turn_checkpoints", { repoPath, limit });
+  const args: { repoPath: string; limit: number; offset?: number } = { repoPath, limit };
+  if (offset !== undefined && offset > 0) {
+    args.offset = offset;
+  }
+  return invoke<TurnCheckpointList>("cmd_list_turn_checkpoints", args);
 }
 
 export async function diffTurnCheckpoint(

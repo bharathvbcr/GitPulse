@@ -194,6 +194,7 @@
     "allow-cmd-get-pulse-snapshots",
     "allow-cmd-get-range-diff",
     "allow-cmd-get-reflog",
+    "allow-cmd-get-reflog-page",
     "allow-cmd-get-stack-hierarchy",
     "allow-cmd-get-status",
     "allow-cmd-get-status-state",

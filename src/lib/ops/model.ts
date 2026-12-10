@@ -225,6 +225,8 @@ export interface OpSnapshotList {
   entries: OpSnapshotSummary[];
   total: number;
   truncated: boolean;
+  has_more: boolean;
+  next_offset: number;
 }
 
 export interface OpUndoExpectation {

@@ -5314,6 +5314,8 @@ pub struct OpSnapshotList {
     pub entries: Vec<OpSnapshotSummary>,
     pub total: usize,
     pub truncated: bool,
+    pub has_more: bool,
+    pub next_offset: usize,
 }
 
 /// Caller's reviewed expectation for a single ref during CAS undo.
@@ -6484,6 +6486,17 @@ impl GitWriter {
         repo_path: &str,
         limit: usize,
     ) -> Result<OpSnapshotList, CommandError> {
+        Self::list_op_snapshots_page(repo_path, limit, 0)
+    }
+
+    /// Lists one offset-paginated page of recorded snapshots under
+    /// `refs/gitpulse/ops/*` newest first, skipping `offset` refs before
+    /// reading payloads.
+    pub fn list_op_snapshots_page(
+        repo_path: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<OpSnapshotList, CommandError> {
         let repo = validate_repo(repo_path)?;
         let live_refs = read_heads_and_tags(&repo)?;
         let live_map: HashMap<String, String> =
@@ -6491,9 +6504,15 @@ impl GitWriter {
         let mut tips = list_op_ref_tips(&repo)?;
         tips.reverse();
 
+        let total = tips.len();
         let cap = limit.clamp(1, OP_MAX_LIST_LIMIT);
         let mut parsed = Vec::new();
-        for (seq, op_ref, snapshot_oid) in tips {
+        let mut consumed = 0usize;
+        for (seq, op_ref, snapshot_oid) in tips.into_iter().skip(offset) {
+            if parsed.len() >= cap {
+                break;
+            }
+            consumed += 1;
             let Ok(payload) = read_op_payload(&repo, seq, &op_ref, &snapshot_oid) else {
                 continue;
             };
@@ -6521,13 +6540,14 @@ impl GitWriter {
                 refs,
             });
         }
-        let total = parsed.len();
-        let truncated = total > cap;
-        parsed.truncate(cap);
+        let next_offset = offset.min(total).saturating_add(consumed);
+        let has_more = next_offset < total;
         Ok(OpSnapshotList {
             entries: parsed,
             total,
-            truncated,
+            truncated: has_more,
+            has_more,
+            next_offset,
         })
     }
 
@@ -12430,6 +12450,35 @@ mod bound_to_checked_state {
             vec![2, 1],
             "the new ref exists; the locked one stayed"
         );
+        assert_eq!(listed.total, 2);
+        assert!(!listed.has_more);
+        assert_eq!(listed.next_offset, 2);
+
+        let page1 = GitWriter::list_op_snapshots_page(&repo, 1, 0).expect("page 1");
+        assert_eq!(page1.total, 2);
+        assert!(page1.has_more);
+        assert!(page1.truncated);
+        assert_eq!(page1.next_offset, 1);
+        assert_eq!(
+            page1.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![2]
+        );
+
+        let page2 = GitWriter::list_op_snapshots_page(&repo, 1, page1.next_offset).expect("page 2");
+        assert_eq!(page2.total, 2);
+        assert!(!page2.has_more);
+        assert!(!page2.truncated);
+        assert_eq!(page2.next_offset, 2);
+        assert_eq!(
+            page2.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1]
+        );
+
+        let past_end = GitWriter::list_op_snapshots_page(&repo, 5, 99).expect("past end");
+        assert_eq!(past_end.total, 2);
+        assert!(past_end.entries.is_empty());
+        assert!(!past_end.has_more);
+        assert_eq!(past_end.next_offset, 2);
 
         let page = crate::ledger::query_readonly_page(
             &repo,

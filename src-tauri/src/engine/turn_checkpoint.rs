@@ -107,7 +107,7 @@ pub const SCAN_BUDGET: Duration = Duration::from_secs(20);
 /// Longest label kept, in characters.
 pub const MAX_LABEL_CHARS: usize = 200;
 /// Most checkpoints one list call returns.
-pub const MAX_LIST_LIMIT: usize = 50;
+pub const MAX_LIST_LIMIT: usize = 200;
 /// Bytes of patch one diff call returns.
 pub const MAX_DIFF_BYTES: usize = 256 * 1024;
 /// Bytes of `--numstat` read per listed checkpoint.
@@ -1243,8 +1243,10 @@ pub struct TurnCheckpointList {
     pub entries: Vec<TurnCheckpointSummary>,
     /// All checkpoints this worktree key holds.
     pub total: usize,
-    /// True when `entries` is shorter than `total`.
+    /// True when more older checkpoints exist past this page.
     pub truncated: bool,
+    pub has_more: bool,
+    pub next_offset: usize,
 }
 
 struct Parsed {
@@ -1333,6 +1335,15 @@ fn numstat(repo: &Path, base: &str, to: &str) -> Result<(usize, u64, u64, bool),
 
 /// Lists up to `limit` of this worktree's checkpoints, newest first.
 pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckpointList, String> {
+    list_turn_checkpoints_page(repo_path, limit, 0)
+}
+
+/// Lists one offset-paginated page of this worktree's checkpoints, newest first.
+pub fn list_turn_checkpoints_page(
+    repo_path: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<TurnCheckpointList, String> {
     let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
     let line = resolve_line(&repo)?;
     let prefix = format!("{TURN_REF_PREFIX}{}/", line.key);
@@ -1340,7 +1351,7 @@ pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckp
     let total = tips.len();
     let limit = limit.clamp(1, MAX_LIST_LIMIT);
     // Newest first; one more than `limit` so the last listed has a baseline.
-    let window: Vec<&Tip> = tips.iter().rev().take(limit + 1).collect();
+    let window: Vec<&Tip> = tips.iter().rev().skip(offset).take(limit + 1).collect();
     let mut entries = Vec::new();
     for (position, tip) in window.iter().take(limit).enumerate() {
         let contents = run_ok(&repo, &["cat-file", "commit", &tip.oid])?;
@@ -1375,9 +1386,13 @@ pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckp
             omissions: parsed.omissions,
         });
     }
+    let next_offset = offset.min(total).saturating_add(entries.len());
+    let has_more = next_offset < total;
     Ok(TurnCheckpointList {
         key: line.key,
-        truncated: entries.len() < total,
+        truncated: has_more,
+        has_more,
+        next_offset,
         entries,
         total,
     })
