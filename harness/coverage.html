@@ -61,6 +61,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
       // always did.
       const ipcLog = [], aiCalls = [];
       const knobs = { customReport: null, runHandler: null, aiHandler: null, detailHandler: null, contentHandler: null, scanDelay: 0 };
+      let gitStatuses = [];
       const runResult = argv => {
         const base = { command: argv.join(" "), gated: true, policy: null, timed_out: false, truncated: false, truncation_reason: null, duration_ms: 1200, stdout_tail: "", stderr_tail: "" };
         if (argv[0] === "go") return { ...base, exit_code: 1, stdout_tail: GO_LINK_FAILURE };
@@ -112,7 +113,14 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           }
           case "cmd_terminal_write": writes.push(args); return null;
           case "cmd_terminal_ack": case "cmd_terminal_resize": case "cmd_terminal_kill": case "cmd_terminal_detach": case "cmd_terminal_set_title": return null;
-          case "cmd_list_branches": case "cmd_get_status": case "cmd_list_remotes": case "cmd_list_submodules": return [];
+          case "cmd_get_file_diff": {
+            return {
+              text: `diff --git a/${args.filePath} b/${args.filePath}\n--- a/${args.filePath}\n+++ b/${args.filePath}\n@@ -1,4 +1,4 @@\n export const line1 = 1;\n-export const old2 = 2;\n+export const line2 = 2;\n+export const line3 = 3;\n export const line4 = 4;\n`,
+              truncated: false,
+            };
+          }
+          case "cmd_get_status": return gitStatuses;
+          case "cmd_list_branches": case "cmd_list_remotes": case "cmd_list_submodules": return [];
           case "cmd_stash_list": return { entries: [], truncated: false };
           case "cmd_list_tags": return { tags: [], truncated: false };
           case "cmd_branch_stats": return {};
@@ -301,6 +309,36 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
             (document.querySelector("[data-coverage-family-strip]")?.textContent ?? "").includes("no report"));
           mode = "measured"; button("Measured coverage").click(); button("Rescan coverage artifacts").click();
           await until(() => !document.querySelector("[data-coverage-family-strip]"));
+
+          // ---- Git diff coverage: Changed in Git filter, gutter markers, and Changed files scope ----
+          gitStatuses = [
+            { path: "src/example.ts", status_code: "M", is_staged: false, is_conflicted: false, additions: 2, deletions: 1 },
+            { path: "src/brandNew.ts", status_code: "??", is_staged: false, is_conflicted: false, additions: 10, deletions: 0 },
+          ];
+          await repoStore.refresh("/fixture/Other", "status");
+          await until(() => Boolean(document.querySelector('[data-coverage-unmeasured="true"]')));
+          await choose("Filter coverage gaps", "changed");
+          check("Changed in Git filter lists modified measured file and synthesized unmeasured file",
+            document.querySelectorAll('[data-coverage-git-status]').length === 2
+              && Boolean(document.querySelector('[data-coverage-git-status="M"]'))
+              && Boolean(document.querySelector('[data-coverage-git-status="?"]'))
+              && Boolean(document.querySelector('[data-coverage-unmeasured="true"]')));
+          button("src/example.ts, 70.0%, 3 missed lines").click();
+          await until(() => Boolean(document.querySelector('[data-coverage-line="2"][data-diff-changed="true"]')));
+          check("modified file marks diff-hunk lines in the coverage gutter alongside hit counts",
+            Boolean(document.querySelector('[data-coverage-line="2"][data-diff-changed="true"]'))
+              && Boolean(document.querySelector('[data-coverage-line="3"][data-diff-changed="true"]'))
+              && !document.querySelector('[data-coverage-line="4"][data-diff-changed="true"]'));
+          await choose("Coverage agent scope", "changed");
+          check("Changed files agent scope lists modified file with uncovered changed lines and unmeasured file",
+            prompt().includes("CHANGED WORKING-TREE FILES (showing 2 of 2)")
+              && prompt().includes("- [M] src/example.ts (TypeScript): 70.0% (7/10 lines); uncovered changed lines: 2–3")
+              && prompt().includes("- [?] src/brandNew.ts (TypeScript): Unmeasured (no line records)"));
+          await choose("Coverage agent scope", "repository");
+          button("Clear filters").click(); await tick();
+          gitStatuses = [];
+          await repoStore.refresh("/fixture/Other", "status");
+          await until(() => !document.querySelector('[data-coverage-unmeasured="true"]'));
 
           // ---- A real repository's failure paths (ojas, 2026-10-01) ----
           const region = () => document.querySelector('[role="region"][aria-label="Test coverage"]');

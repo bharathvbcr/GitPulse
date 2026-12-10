@@ -87,6 +87,7 @@ const fixtures={
  cmd_get_language_stats:()=>({stats:[],truncated:false}),
  cmd_last_fetch_at:()=>null,cmd_note_tab_activated:()=>null,
  cmd_get_file_content:()=>"fixture content",
+ cmd_get_file_coverage:a=>({path:a.filePath,language:"TypeScript",color_hex:"#3178c6",lines:[],totals:{lines_found:0,lines_hit:0,percentage:0},truncated:false,lines_truncated:false}),
  cmd_codeintel_impact_at_rung:()=>({source_freshness:{fresh:null,reason:"this query did not verify whole-tree freshness; ask status for a live check"},available:false,reason:"Not indexed in fixture",items:[],shown:0,total:0,truncated:false}),
  cmd_codeintel_impact_layered_many:()=>[],cmd_codeintel_cancel:()=>null,
  cmd_devmap_preview_many:()=>[],

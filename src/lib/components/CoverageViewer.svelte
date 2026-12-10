@@ -57,6 +57,8 @@
     coverageFailureHint,
     formatCoverageReport,
     formatFailedCoverageDiagnostics,
+    type CoverageAgentChangedScope,
+    type CoverageAgentScope,
     type FailedCoverageScript,
   } from "../coverage/report";
   import {
@@ -95,7 +97,22 @@
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import CoverageAgentPrompt from "./CoverageAgentPrompt.svelte";
-  import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus, type CoverageFilter, type CoverageSort } from "../coverage/explorer";
+  import {
+    filterCoverageFiles,
+    missedLineBlocks,
+    moveMissedBlock,
+    coverageScanReasons,
+    coverageScanStatus,
+    mergeCoverageWithGitStatus,
+    extractChangedNewLines,
+    missedChangedBlocks,
+    normalizeRepoPathKey,
+    type CoverageFileRow,
+    type CoverageFilter,
+    type CoverageSort,
+    type GitStatusBadge,
+  } from "../coverage/explorer";
+  import type { DiffPayload } from "../repos/diffSelection";
   import { isImeComposition } from "../keyboard/imeGuard";
 
   let report: CoverageReport | null = $state(null);
@@ -105,6 +122,7 @@
   // Raw: the whole file's lines, replaced wholesale on each load.
   let sourceLines: string[] = $state.raw([]);
   let hitMap: Map<number, number> = $state(new Map());
+  let changedLineSet: Set<number> = $state(new Set());
   let fileError = $state<string | null>(null);
   let contentError = $state<string | null>(null);
   let isLoadingFile = $state(false);
@@ -124,7 +142,7 @@
   let fileScrollTop = $state(0);
   let sourceScrollTop = $state(0);
   let activeMissed = $state<number | null>(null);
-  let selectedScope = $state(false);
+  let agentScope = $state<CoverageAgentScope>("repository");
   let coverageRoot = $state<HTMLDivElement>();
   let languageStrip = $state<HTMLDivElement>();
   /** The report files list in the aside opens on LIST_PREVIEW_ROWS and resets per repository. */
@@ -136,13 +154,71 @@
     void artifactsRepo;
     artifactsExpanded = false;
   });
-  const visibleFiles = $derived.by(() => filterCoverageFiles(report?.files ?? [], fileQuery, languageFilter, coverageFilter, fileSort));
-  const filterLanguages = $derived.by(() => [...new Set(report?.files.map(file => file.language) ?? [])].sort());
-  const selectedFile = $derived.by(() => report?.files.find(file => file.path.toLowerCase() === selectedPath?.toLowerCase()));
+  const repoStatuses = $derived($repoStore.statuses);
+  const mergedFiles = $derived.by<CoverageFileRow[]>(() =>
+    mergeCoverageWithGitStatus(report?.files ?? [], repoStatuses),
+  );
+  const changedCoverageFiles = $derived.by(() =>
+    mergedFiles.filter((file): file is CoverageFileRow & { gitStatus: GitStatusBadge } => Boolean(file.gitStatus)),
+  );
+  const unmeasuredGitCount = $derived.by(() =>
+    mergedFiles.reduce((count, file) => (file.unmeasured ? count + 1 : count), 0),
+  );
+  const visibleFiles = $derived.by(() =>
+    filterCoverageFiles(mergedFiles, fileQuery, languageFilter, coverageFilter, fileSort),
+  );
+  const filterLanguages = $derived.by(() => [...new Set(mergedFiles.map(file => file.language))].sort());
+  const selectedFile = $derived.by(() =>
+    selectedPath
+      ? mergedFiles.find(file => normalizeRepoPathKey(file.path) === normalizeRepoPathKey(selectedPath!))
+      : undefined,
+  );
+  const selectedGitStatus = $derived<GitStatusBadge | null>(selectedFile?.gitStatus ?? null);
+  const selectedIsUnmeasured = $derived(Boolean(selectedFile?.unmeasured));
+  const selectedStatusSignature = $derived.by(() => {
+    if (!selectedPath) return "";
+    const key = normalizeRepoPathKey(selectedPath);
+    return repoStatuses
+      .filter((s) => normalizeRepoPathKey(s.path) === key)
+      .map((s) => `${s.status_code}:${s.is_staged ? "1" : "0"}:${s.additions}:${s.deletions}`)
+      .join("|");
+  });
   const missedBlocks = $derived(isLoadingFile || !fileLoaded || fileError ? [] : missedLineBlocks(hitMap, sourceLines.length));
+  const selectedMissedChangedBlocks = $derived(
+    isLoadingFile || !fileLoaded || fileError || changedLineSet.size === 0
+      ? []
+      : missedChangedBlocks(hitMap, changedLineSet, sourceLines.length),
+  );
+  const changedAgentScope = $derived.by<CoverageAgentChangedScope | undefined>(() => {
+    if (changedCoverageFiles.length === 0) return undefined;
+    const selectedKey = selectedPath ? normalizeRepoPathKey(selectedPath) : null;
+    return {
+      files: changedCoverageFiles.map((file) => ({
+        path: file.path,
+        language: file.language,
+        gitStatus: file.gitStatus,
+        lines_found: file.lines_found,
+        lines_hit: file.lines_hit,
+        percentage: file.percentage,
+        unmeasured: file.unmeasured,
+        missedChangedBlocks:
+          selectedKey && normalizeRepoPathKey(file.path) === selectedKey
+            ? selectedMissedChangedBlocks
+            : undefined,
+      })),
+    };
+  });
   const activeBlockIndex = $derived(missedBlocks.findIndex(block => block.start === activeMissed));
   const activeBlock = $derived(missedBlocks[activeBlockIndex]);
   const selectedVisible = $derived(visibleFiles.some(file => file.path === selectedFile?.path));
+
+  function gitBadgeTone(badge: GitStatusBadge): "warn" | "ok" | "neutral" {
+    return badge === "A" ? "ok" : badge === "M" ? "warn" : "neutral";
+  }
+
+  function gitBadgeTitle(badge: GitStatusBadge): string {
+    return badge === "A" ? "Added in Git" : badge === "M" ? "Modified in Git" : "Untracked in Git";
+  }
 
   $effect(() => {
     void visibleFiles;
@@ -151,7 +227,7 @@
     });
   });
   $effect(() => {
-    if (!selectedFile) untrack(() => { selectedScope = false; });
+    if (!selectedFile && agentScope === "selected") untrack(() => { agentScope = "repository"; });
   });
 
   function clearFileFilters() {
@@ -206,9 +282,11 @@
     // recorded form must not be reset to files[0].
     const wanted = selectedPath;
     const retained =
-      wanted !== null && next.files.some((f) => f.path.toLowerCase() === wanted.toLowerCase());
+      wanted !== null &&
+      (next.files.some((f) => normalizeRepoPathKey(f.path) === normalizeRepoPathKey(wanted)) ||
+        mergedFiles.some((f) => normalizeRepoPathKey(f.path) === normalizeRepoPathKey(wanted)));
     if (!retained) {
-      const first = next.files[0]?.path ?? null;
+      const first = next.files[0]?.path ?? mergedFiles[0]?.path ?? null;
       selectedPath = first;
       // The auto-pick is a real selection: echo it into the per-repo session
       // store so persistence and the other views agree on what is showing.
@@ -426,7 +504,9 @@
    * carries the per-family guidance, so the strip and the file sidebar do not
    * repeat it.
    */
-  let noCoverageFiles = $derived(((report as CoverageReport | null)?.files.length ?? -1) === 0);
+  let noCoverageFiles = $derived(
+    ((report as CoverageReport | null)?.files.length ?? -1) === 0 && mergedFiles.length === 0,
+  );
   let stripFamilies = $derived(noCoverageFiles ? [] : unfoundViews);
   /** The family whose pipeline is running, so only its button says "Running…". */
   let activeFamily = $state<string | null>(null);
@@ -1280,7 +1360,7 @@
     return untrack(() => {
       clearFileFilters();
       fileSort = "missed";
-      selectedScope = false;
+      agentScope = "repository";
       lastScanAt = null;
       if (!repo) {
         scanInflight?.cancel();
@@ -1301,6 +1381,7 @@
       contentError = null;
       sourceLines = [];
       hitMap = new Map();
+      changedLineSet = new Set();
       fileLoaded = false;
       linesTruncated = false;
       scanTruncated = false;
@@ -1337,13 +1418,21 @@
   });
 
   // Keep a pending detail load alive across unrelated store publications.
-  // Only its repository, selected path or measurement version owns cleanup.
-  const coverageDetailKey = $derived(`${$currentRepoPath ?? "\u0000"}\u0000${selectedPath ?? "\u0000"}\u0000${reportVersion}`);
+  // Only its repository, selected path, measurement version, or the selected
+  // file's Git status signature owns cleanup.
+  const coverageDetailKey = $derived(
+    `${$currentRepoPath ?? "\u0000"}\u0000${selectedPath ?? "\u0000"}\u0000${reportVersion}\u0000${selectedStatusSignature}`,
+  );
   $effect(() => {
     void coverageDetailKey;
     return untrack(() => {
       const repo = $currentRepoPath;
       const path = selectedPath;
+      const gitStatus = selectedGitStatus;
+      const isUnmeasured = selectedIsUnmeasured;
+      const matchingStatuses = path
+        ? repoStatuses.filter((s) => normalizeRepoPathKey(s.path) === normalizeRepoPathKey(path))
+        : [];
       if (!repo || !path) {
         // The load this replaces was cancelled, and a cancelled load never
         // reaches its own `finally`. Without this the pane said "Loading …"
@@ -1351,6 +1440,7 @@
         isLoadingFile = false;
         sourceLines = [];
         hitMap = new Map();
+        changedLineSet = new Set();
         contentError = null;
         fileLoaded = false;
         linesTruncated = false;
@@ -1361,6 +1451,7 @@
       isLoadingFile = true;
       sourceLines = [];
       hitMap = new Map();
+      changedLineSet = new Set();
       sourceScrollTop = 0;
       activeMissed = null;
       fileError = null;
@@ -1368,10 +1459,58 @@
       fileLoaded = false;
       linesTruncated = false;
       scanTruncated = false;
+      const fetchWorkingTreeChangedLines = async (): Promise<Set<number>> => {
+        if (!gitStatus || gitStatus === "?") return new Set();
+        const hasStaged = matchingStatuses.some((s) => s.is_staged);
+        const hasUnstaged = matchingStatuses.some((s) => !s.is_staged);
+        const requests: Promise<DiffPayload | null>[] = [];
+        if (hasUnstaged || !hasStaged) {
+          requests.push(
+            invoke<DiffPayload>("cmd_get_file_diff", {
+              repoPath: repo,
+              filePath: path,
+              isStaged: false,
+              ignoreWhitespace: false,
+            }).catch(() => null),
+          );
+        }
+        if (hasStaged) {
+          requests.push(
+            invoke<DiffPayload>("cmd_get_file_diff", {
+              repoPath: repo,
+              filePath: path,
+              isStaged: true,
+              ignoreWhitespace: false,
+            }).catch(() => null),
+          );
+        }
+        const payloads = await Promise.all(requests);
+        const merged = new Set<number>();
+        for (const payload of payloads) {
+          if (!payload?.text) continue;
+          for (const lineNo of extractChangedNewLines(payload.text)) {
+            merged.add(lineNo);
+          }
+        }
+        return merged;
+      };
       void (async () => {
         try {
-          const [detail, contentOutcome] = await Promise.all([
-            fetchFileCoverage(repo, path),
+          const [detail, contentOutcome, diffChangedLines] = await Promise.all([
+            fetchFileCoverage(repo, path).catch((err: unknown) => {
+              if (isUnmeasured) {
+                return {
+                  path,
+                  language: selectedFile?.language ?? "",
+                  color_hex: selectedFile?.color_hex ?? "#888888",
+                  lines: [],
+                  totals: { lines_found: 0, lines_hit: 0, percentage: 0 },
+                  truncated: false,
+                  lines_truncated: false,
+                };
+              }
+              throw err;
+            }),
             invoke<string>("cmd_get_file_content", {
               repoPath: repo,
               filePath: path,
@@ -1389,6 +1528,7 @@
                 return { ok: false as const, reason: reportPanelError("coverage", err) };
               }
             ),
+            fetchWorkingTreeChangedLines(),
           ]);
           if (cancelled) return;
           hitMap = buildHitMap(detail.lines);
@@ -1408,11 +1548,19 @@
             contentError = contentOutcome.reason;
           }
           sourceLines = lines;
+          if (gitStatus === "?" && lines.length > 0) {
+            const allAdded = new Set<number>();
+            for (let i = 1; i <= lines.length; i += 1) allAdded.add(i);
+            changedLineSet = allAdded;
+          } else {
+            changedLineSet = diffChangedLines;
+          }
         } catch (err: unknown) {
           if (!cancelled) {
             fileError = reportPanelError("coverage", err);
             sourceLines = [];
             hitMap = new Map();
+            changedLineSet = new Set();
             contentError = null;
             fileLoaded = false;
             linesTruncated = false;
@@ -1836,7 +1984,7 @@
        measurement down the page. -->
   {#key $repoStore.currentPath}
     <CoverageAgentPrompt repoPath={$repoStore.currentPath} {report} exclusions={coverageExclusions} scanFailed={scanError !== null}
-      onRescan={rescan} scanning={isScanning} bind:selectedScope
+      onRescan={rescan} scanning={isScanning} bind:scope={agentScope} changedScope={changedAgentScope}
       focus={selectedFile ? { file: selectedFile, blocks: missedBlocks, detailAvailable: !isLoadingFile && fileLoaded && !fileError, partial: linesTruncated || scanTruncated || report?.truncated === true } : undefined} />
   {/key}
 
@@ -1844,7 +1992,7 @@
     <div class="gp-float-card w-72 max-w-[40%] min-w-40 shrink-0 flex flex-col p-1.5 min-h-0" data-coverage-file-card>
       {#if isScanning && !report}
         <div class="flex-1 flex items-center justify-center text-textMuted font-sans">Scanning coverage…</div>
-      {:else if report && report.files.length > 0}
+      {:else if report && mergedFiles.length > 0}
         <!-- The app's own field and select chrome (`gp-field` / `gp-select`),
              which ~20 other panels already wear. These four controls were the
              only square-cornered system widgets in the window, which is most
@@ -1856,14 +2004,14 @@
               <option value="">All languages</option>{#each filterLanguages as language}<option value={language}>{language}</option>{/each}
             </select>
             <select aria-label="Filter coverage gaps" bind:value={coverageFilter} class="gp-select flex-1 min-w-0">
-              <option value="all">All files</option><option value="missed">With missed lines</option><option value="below80">Below 80%</option>
+              <option value="all">All files</option><option value="changed">Changed in Git</option><option value="missed">With missed lines</option><option value="below80">Below 80%</option>
             </select>
           </div>
           <select aria-label="Sort coverage files" bind:value={fileSort} class="gp-select w-full">
             <option value="missed">Sort: most missed lines</option><option value="coverage">Sort: lowest coverage</option><option value="path">Sort: file path</option>
           </select>
           <div class="flex flex-wrap items-center justify-between gap-1 px-1 text-micro text-textMuted">
-            <span role="status">Showing {visibleFiles.length} of {report.files.length} scanned files{report.truncated ? " · partial scan" : ""}</span>
+            <span role="status">Showing {visibleFiles.length} of {report.files.length} scanned files{unmeasuredGitCount > 0 ? ` · ${unmeasuredGitCount} unmeasured` : ""}{report.truncated ? " · partial scan" : ""}</span>
             {#if fileQuery || languageFilter || coverageFilter !== "all"}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Clear filters</button>{/if}
           </div>
         </div>
@@ -1890,7 +2038,26 @@
                       >{label.dir}</span
                     >{/if}</span
                 >
-                <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
+                {#if file.gitStatus}
+                  <span
+                    class="gp-chip shrink-0 font-mono"
+                    data-kind="count"
+                    data-tone={gitBadgeTone(file.gitStatus)}
+                    data-coverage-git-status={file.gitStatus}
+                    title={gitBadgeTitle(file.gitStatus)}
+                  >{file.gitStatus}</span>
+                {/if}
+                {#if file.unmeasured}
+                  <span
+                    class="gp-chip shrink-0 font-sans"
+                    data-kind="label"
+                    data-tone="neutral"
+                    data-coverage-unmeasured="true"
+                    title="Not present in any coverage artifact"
+                  >Unmeasured</span>
+                {:else}
+                  <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
+                {/if}
               </button>
             {/if}
           {/snippet}
@@ -1976,8 +2143,11 @@
             <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-ok/50"></span> hit</span>
             <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-danger/50"></span> missed</span>
             <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-unknown/30"></span> uninstrumented</span>
+            {#if changedLineSet.size > 0}
+              <span class="flex items-center gap-1"><span class="w-1 h-2.5 rounded-sm bg-accent"></span> changed</span>
+            {/if}
           </div>
-          {#if selectedFile}<button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => (selectedScope = true)}>Improve this file’s coverage</button>{/if}
+          {#if selectedFile}<button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => (agentScope = "selected")}>Improve this file’s coverage</button>{/if}
         </div>
       {/if}
       {#if scanTruncated && !noCoverageFiles}
@@ -2103,9 +2273,12 @@
         <VirtualList items={sourceLines} contentWidth bind:scrollTop={sourceScrollTop} rowHeight={rowHeight("coverageSource", $densityStore)} overscan={15} class="flex-1 min-h-0">
           {#snippet row(line, index)}
             {#if line !== undefined}
-              {@const hits = hitMap.get(index + 1)}
-              <div data-coverage-line={index + 1} data-missed-active={activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end ? "true" : undefined} class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(hits)}" class:ring-1={activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end} class:ring-inset={!!activeBlock} class:ring-accent={!!activeBlock} style:height={`${rowHeight("coverageSource", $densityStore)}px`}>
-                <span class="w-10 px-2 text-right text-faint text-micro select-none shrink-0">{index + 1}</span>
+              {@const lineNo = index + 1}
+              {@const hits = hitMap.get(lineNo)}
+              {@const isDiffChanged = changedLineSet.has(lineNo)}
+              <div data-coverage-line={lineNo} data-diff-changed={isDiffChanged ? "true" : undefined} data-missed-active={activeBlock && lineNo >= activeBlock.start && lineNo <= activeBlock.end ? "true" : undefined} class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(hits)}" class:ring-1={activeBlock && lineNo >= activeBlock.start && lineNo <= activeBlock.end} class:ring-inset={!!activeBlock} class:ring-accent={!!activeBlock} style:height={`${rowHeight("coverageSource", $densityStore)}px`}>
+                <span class="w-1 self-stretch shrink-0 {isDiffChanged ? 'bg-accent' : 'bg-transparent'}" title={isDiffChanged ? "Changed in working tree" : undefined} aria-hidden="true"></span>
+                <span class="w-10 px-2 text-right text-faint text-micro select-none shrink-0">{lineNo}</span>
                 <span class={hitBadgeClass(hits)}>{hits === undefined ? "·" : hits}</span>
                 <span class="px-3 whitespace-pre overflow-hidden text-textPrimary">{line}</span>
               </div>

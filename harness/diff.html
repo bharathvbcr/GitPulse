@@ -61,6 +61,7 @@ const fixtures={
  cmd_get_language_stats:()=>({stats:[],truncated:false}),
  cmd_last_fetch_at:()=>null,cmd_note_tab_activated:()=>null,
  cmd_get_file_content:()=>"fixture content",
+ cmd_get_file_coverage:a=>coverageAnswer(a),
  // CodeintelResponse::unavailable still carries a freshness object; without one
  // parseCodeintelResponse throws and DiffViewer reports "impact request failed"
  // instead of the reason below.
@@ -96,6 +97,7 @@ const twoHunks=()=>[
  ""
 ].join("\n");
 let answer={text:twoHunks(),truncated:false}, delayMs=0;
+let coverageAnswer=a=>({path:a.filePath,language:"TypeScript",color_hex:"#3178c6",lines:[],totals:{lines_found:0,lines_hit:0,percentage:0},truncated:false,lines_truncated:false});
 const stagingCalls=[];
 fixtures.cmd_get_file_diff=async a=>{calls.push(a);if(delayMs)await new Promise(r=>setTimeout(r,delayMs));return answer;};
 fixtures.cmd_stage_selective_patch=a=>{stagingCalls.push({kind:"stage",...a});return {policy:null,output:""};};
@@ -650,6 +652,28 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
  const before=calls.length;
  preview.querySelector('input[aria-label="Ignore whitespace-only changes"]').click();await until(()=>calls.length>before,"whitespace refetch");
  check("ticking it reads the diff again ignoring whitespace",()=>calls.at(-1).ignoreWhitespace===true);
+ // --- working-tree coverage in DiffViewer ----------------------------------
+ coverageAnswer=a=>({path:a.filePath,language:"TypeScript",color_hex:"#3178c6",lines:[{line_no:1,hits:4},{line_no:2,hits:3},{line_no:41,hits:0}],totals:{lines_found:3,lines_hit:2,percentage:66.7},truncated:false,lines_truncated:false});
+ await open({text:twoHunks(),truncated:false});
+ await until(()=>Boolean(preview.querySelector('[data-testid="diff-coverage-summary"]'))&&preview.querySelector('[data-testid="diff-coverage-summary"]').textContent.includes("50.0%"),"diff coverage summary");
+ check("working-tree diff header shows changed-line coverage summary",()=>preview.querySelector('[data-testid="diff-coverage-summary"]').textContent.includes("50.0% (1/2)"));
+ check("working-tree unified diff gutter renders per-line coverage hit counts",()=>{
+  const hits=[...preview.querySelectorAll('[data-diff-coverage-hit]')].map(el=>el.getAttribute('data-diff-coverage-hit'));
+  return hits.includes("3")&&hits.includes("0");
+ });
+ button("Split").click();await tick();await wait(100);
+ check("working-tree split diff gutter renders per-line coverage hit counts",()=>{
+  const hits=[...preview.querySelectorAll('[data-diff-coverage-hit]')].map(el=>el.getAttribute('data-diff-coverage-hit'));
+  return hits.includes("3")&&hits.includes("0");
+ });
+ button("Unified").click();await tick();await wait(100);
+ coverageAnswer=a=>({path:a.filePath,language:"TypeScript",color_hex:"#3178c6",lines:[],totals:{lines_found:0,lines_hit:0,percentage:0},truncated:false,lines_truncated:false});
+ await open({text:twoHunks(),truncated:false});
+ await until(()=>preview.querySelector('[data-testid="diff-coverage-summary"]')?.textContent.trim()==="Unmeasured","unmeasured diff coverage");
+ check("working-tree diff with no coverage records shows Unmeasured in header",()=>preview.querySelector('[data-testid="diff-coverage-summary"]')?.textContent.trim()==="Unmeasured"&&preview.querySelectorAll('[data-diff-coverage-hit]').length===0);
+ coverageAnswer=a=>({path:a.filePath,language:"TypeScript",color_hex:"#3178c6",lines:[{line_no:1,hits:4},{line_no:2,hits:3}],totals:{lines_found:2,lines_hit:2,percentage:100},truncated:false,lines_truncated:false});
+ await repoStore.selectCommitDiff("deadbeef00000000000000000000000000000000");await wait(120);
+ check("switching to a historical commit hides working-tree coverage badges cleanly",()=>!preview.querySelector('[data-testid="diff-coverage-summary"]')&&preview.querySelectorAll('[data-diff-coverage-hit]').length===0);
  check("No unexpected commands",()=>unexpected.length===0);
  check("No runtime errors",()=>crashes.length===0);
 }catch(error){stopped(error);}

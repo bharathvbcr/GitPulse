@@ -56,6 +56,7 @@ const fixtures={
  cmd_get_language_stats:()=>({stats:[],truncated:false}),
  cmd_last_fetch_at:()=>null,cmd_note_tab_activated:()=>null,
  cmd_get_file_content:()=>"fixture content",
+ cmd_get_file_coverage:a=>({path:a.filePath,language:"TypeScript",color_hex:"#3178c6",lines:[],totals:{lines_found:0,lines_hit:0,percentage:0},truncated:false,lines_truncated:false}),
  // CodeintelResponse::unavailable still carries a freshness object; without one
  // parseCodeintelResponse throws and DiffViewer reports "impact request failed"
  // instead of the reason below.

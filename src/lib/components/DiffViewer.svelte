@@ -399,6 +399,9 @@
   import { isMacOS } from "../platform";
   import { reportFailure } from "../stores/mutationOutcome";
   import { observeResize } from "../dom/observeResize";
+  import { buildHitMap, fetchFileCoverage, hitBadgeClass } from "../coverage/fileCoverage";
+  import { summarizeDiffLineCoverage } from "../coverage/gitDiffCoverage";
+  import { formatCoveragePercent } from "../coverage/format";
 
   // Fixed row geometry keeps the virtualized window math trivial and lets a
   // half-million-line agent diff render exactly like a twenty-line one.
@@ -1102,6 +1105,61 @@
       $repoStore.statuses.some((s) => s.path === $repoStore.selectedFilePath)
   );
   let isStaged = $derived($repoStore.selectedIsStaged);
+
+  let coverageHits = $state<Map<number, number>>(new Map());
+  let coverageLoaded = $state(false);
+  let coverageHasRecords = $state(false);
+  let coverageGuard: AsyncGuard | null = null;
+
+  // Coverage describes the working tree, never historical commits or compare ranges.
+  // Depends only on primitives so unrelated status polls never refetch coverage.
+  $effect(() => {
+    const repoPath = $currentRepoPath;
+    const filePath = currentFilePath;
+    const commitId = currentCommitId;
+    const base = compareBase;
+    const workingTree = isWorkingTreeFile;
+    coverageGuard?.cancel();
+    coverageGuard = null;
+    if (!repoPath || !filePath || commitId !== null || base !== null || !workingTree) {
+      coverageHits = new Map();
+      coverageLoaded = false;
+      coverageHasRecords = false;
+      return;
+    }
+    const guard = createAsyncGuard();
+    coverageGuard = guard;
+    coverageHits = new Map();
+    coverageLoaded = false;
+    coverageHasRecords = false;
+    void fetchFileCoverage(repoPath, filePath)
+      .then((res) => {
+        if (!guard.isLive()) return;
+        coverageHits = buildHitMap(res.lines);
+        coverageHasRecords = res.totals.lines_found > 0 || res.lines.length > 0;
+        coverageLoaded = true;
+      })
+      .catch(() => {
+        if (!guard.isLive()) return;
+        coverageHits = new Map();
+        coverageHasRecords = false;
+        coverageLoaded = false;
+      });
+  });
+
+  $effect(() => () => coverageGuard?.cancel());
+
+  const showWorkingTreeCoverage = $derived(
+    isWorkingTreeFile && currentCommitId === null && compareBase === null && coverageLoaded && coverageHasRecords,
+  );
+  const diffCoverageSummary = $derived(
+    isWorkingTreeFile && currentCommitId === null && compareBase === null && coverageLoaded
+      ? summarizeDiffLineCoverage(lines, coverageHits, coverageHasRecords)
+      : null,
+  );
+  function diffCoverageTone(pct: number): "ok" | "warn" | "danger" {
+    return pct >= 80 ? "ok" : pct >= 50 ? "warn" : "danger";
+  }
 
   const viewedScopeKey = $derived(
     `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${isStaged ? "1" : "0"}`,
@@ -2430,6 +2488,39 @@
         {isStaged ? "Staged" : "Unstaged"}
       </span>
     {/if}
+    {#if diffCoverageSummary}
+      {#if diffCoverageSummary.kind === "unmeasured"}
+        <span
+          class="gp-chip shrink-0"
+          data-kind="label"
+          data-tone="neutral"
+          data-testid="diff-coverage-summary"
+          title="No coverage records found for this file"
+        >
+          Unmeasured
+        </span>
+      {:else if diffCoverageSummary.kind === "measured"}
+        <span
+          class="gp-chip shrink-0 font-mono tabular-nums"
+          data-kind="label"
+          data-tone={diffCoverageTone(diffCoverageSummary.percentage)}
+          data-testid="diff-coverage-summary"
+          title={`${diffCoverageSummary.covered}/${diffCoverageSummary.measured} changed executable lines covered (${formatCoveragePercent(diffCoverageSummary.percentage)})`}
+        >
+          Cov {formatCoveragePercent(diffCoverageSummary.percentage)} ({diffCoverageSummary.covered}/{diffCoverageSummary.measured})
+        </span>
+      {:else}
+        <span
+          class="gp-chip shrink-0"
+          data-kind="label"
+          data-tone="neutral"
+          data-testid="diff-coverage-summary"
+          title="Coverage exists for this file, but no added lines have executable hit records"
+        >
+          Cov —
+        </span>
+      {/if}
+    {/if}
     {#if !impactAvailable}
       <span class="gp-chip shrink-0" data-kind="label" data-tone="unknown" title={impactUnavailableTitle}>
         Impact unavailable
@@ -3362,6 +3453,14 @@
           class="shrink-0 text-right text-micro tabular-nums text-faint"
           style="width: {gutterDigits}ch">{line.newNo ?? ""}</span
         >
+        {#if showWorkingTreeCoverage}
+          {@const hits = line.newNo !== undefined ? coverageHits.get(line.newNo) : undefined}
+          <span
+            class={hitBadgeClass(hits)}
+            data-diff-coverage-hit={hits !== undefined ? hits : undefined}
+            title={hits !== undefined ? (hits > 0 ? `${hits} test hit${hits === 1 ? "" : "s"}` : "0 test hits (uncovered)") : undefined}
+          >{line.newNo !== undefined ? (hits === undefined ? "·" : hits) : ""}</span>
+        {/if}
         <span
           class="w-2 shrink-0 text-center font-semibold {line.type === 'add'
             ? 'text-ok'
@@ -3532,6 +3631,14 @@
         style="width: {gutterDigits}ch"
         >{(side === "old" ? line?.oldNo : line?.newNo) ?? ""}</span
       >
+      {#if showWorkingTreeCoverage && side === "new"}
+        {@const hits = line?.newNo !== undefined ? coverageHits.get(line.newNo) : undefined}
+        <span
+          class={hitBadgeClass(hits)}
+          data-diff-coverage-hit={hits !== undefined ? hits : undefined}
+          title={hits !== undefined ? (hits > 0 ? `${hits} test hit${hits === 1 ? "" : "s"}` : "0 test hits (uncovered)") : undefined}
+        >{line?.newNo !== undefined ? (hits === undefined ? "·" : hits) : ""}</span>
+      {/if}
       <span
         class="w-2 shrink-0 text-center font-semibold {line?.type === 'add'
           ? 'text-ok'
