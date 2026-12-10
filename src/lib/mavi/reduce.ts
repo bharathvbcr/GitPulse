@@ -44,6 +44,7 @@ export function emptyThread(): ThreadState {
     cwd: null,
     agentVersion: null,
     activity: null,
+    rateLimit: null,
     costUsd: 0,
     backgroundTasks: [],
     lineAt: null,
@@ -485,6 +486,7 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
   s.summary = null;
   s.activeItems.clear();
   state.activity = null;
+  if (end.ok) state.rateLimit = null;
   push(state, end);
 }
 
@@ -566,6 +568,7 @@ function parseUserAttachments(raw: unknown): MaviAttachmentInfo[] {
 function onMavi(state: ThreadState, line: Json): void {
   switch (line.type) {
     case "mavi_user": {
+      state.rateLimit = null;
       const sent = num(line.turn);
       const turn = sent === null ? state.turn + 1 : sent + scratchOf(state).turnBase;
       state.turn = Math.max(state.turn, turn);
@@ -639,6 +642,7 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_exit": {
       state.ended = str(line.exit) ?? "ended";
       state.activity = null;
+      state.rateLimit = null;
       // A background task is a child of the agent's process group, which the
       // exit took down with it: none of them is still running.
       state.backgroundTasks = [];
@@ -693,6 +697,42 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_redacted":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "A line held a credential and was withheld." });
       break;
+    case "mavi_rate_limit_resumed":
+      state.rateLimit = null;
+      push(state, {
+        kind: "notice",
+        id: `n${uid(state)}`,
+        turn: state.turn,
+        tone: "info",
+        text: line.manual === true ? "Resuming now." : "Usage limit cleared. Auto-resuming session.",
+      });
+      break;
+    case "mavi_rate_limit_cancelled":
+      state.rateLimit = null;
+      push(state, {
+        kind: "notice",
+        id: `n${uid(state)}`,
+        turn: state.turn,
+        tone: "info",
+        text: "Auto-resume cancelled. Send a message when you are ready to continue.",
+      });
+      break;
+    case "mavi_rate_limit_exhausted": {
+      state.rateLimit = null;
+      const attempts = num(line.attempts);
+      const maxAttempts = num(line.max_attempts);
+      const detail = str(line.message);
+      const countText =
+        attempts !== null && maxAttempts !== null ? ` after ${attempts} of ${maxAttempts} automatic retries` : "";
+      push(state, {
+        kind: "notice",
+        id: `n${uid(state)}`,
+        turn: state.turn,
+        tone: "error",
+        text: `Auto-resume stopped${countText}.${detail ? ` ${detail}` : ""}`,
+      });
+      break;
+    }
     default:
       break;
   }
@@ -739,10 +779,58 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
     case "system":
       return onSystem(state, json, s);
     case "rate_limit_event": {
-      const status = str(obj(json.rate_limit_info)?.status);
-      if (status && status !== "allowed" && status !== "allowed_warning") {
-        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: "The agent hit a usage limit." });
+      const info = obj(json.rate_limit_info);
+      const status = str(info?.status) ?? str(json.status);
+      if (status && (status === "allowed" || status === "allowed_warning")) {
+        return;
       }
+      const parseReset = (v: unknown): number | null => {
+        if (typeof v === "number" && Number.isFinite(v)) {
+          if (v >= 1_000_000_000_000) return Math.round(v);
+          if (v >= 1_000_000_000) return Math.round(v * 1000);
+          return null;
+        }
+        if (typeof v === "string" && v.trim()) {
+          const asNum = Number(v.trim());
+          if (Number.isFinite(asNum)) return parseReset(asNum);
+          const parsed = Date.parse(v.trim());
+          if (Number.isFinite(parsed)) return parsed;
+        }
+        return null;
+      };
+      const resetAtMs =
+        parseReset(info?.reset_at_ms) ??
+        parseReset(info?.resetsAt) ??
+        parseReset(info?.resets_at) ??
+        parseReset(info?.reset_at) ??
+        parseReset(info?.resetAt) ??
+        parseReset(json.reset_at_ms) ??
+        parseReset(json.resetsAt) ??
+        parseReset(json.resets_at);
+      const retryAfterMs =
+        num(info?.retry_after_ms) ??
+        num(info?.retryAfterMs) ??
+        (num(info?.retry_after_seconds) !== null ? num(info?.retry_after_seconds)! * 1000 : null) ??
+        (num(info?.retry_after) !== null ? num(info?.retry_after)! * 1000 : null) ??
+        num(json.retry_after_ms);
+      const message = str(info?.message) ?? str(json.message);
+      const backend = str(json.backend);
+      state.rateLimit = {
+        status,
+        resetAtMs,
+        retryAfterMs,
+        message,
+        backend,
+        observedAtMs: state.lineAt,
+      };
+      const providerLabel = backend === "codex" ? "Codex" : "Claude Code";
+      push(state, {
+        kind: "notice",
+        id: `n${uid(state)}`,
+        turn: state.turn,
+        tone: "info",
+        text: `${providerLabel} reached its usage limit. Auto-resume is scheduled.`,
+      });
       return;
     }
     default:

@@ -66,6 +66,7 @@
   import MaviModePicker from "./MaviModePicker.svelte";
   import MaviShareContext from "./MaviShareContext.svelte";
   import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
+  import MaviRateLimitBar from "./MaviRateLimitBar.svelte";
   import Checkbox from "../Checkbox.svelte";
 
   let {
@@ -450,6 +451,8 @@
   let moved = $derived(!!record?.movedToTerminalAt);
   let movable = $derived(record ? canContinueInTerminal(record) : { ok: false as const, reason: "" });
   let working = $derived(summary?.phase === "working" || summary?.phase === "approval");
+  let rateLimited = $derived(summary?.phase === "rate_limited");
+  let rateLimit = $derived(rateLimited ? (summary?.rate_limit ?? null) : null);
   let running = $derived(!!summary && summary.phase !== "ended");
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
@@ -774,11 +777,20 @@
       {/if}
       <MaviChildTabs threadKey={record.key} onAsk={(text) => maviStore.send(record.key, text)} />
       {#if running}
+        {#if rateLimit}
+          <MaviRateLimitBar
+            {rateLimit}
+            onResumeNow={() => maviStore.resumeRateLimit(record.key)}
+            onCancel={() => maviStore.cancelRateLimit(record.key)}
+            onToggleAutoResume={(enabled) => maviStore.setAutoResume(record.key, enabled)}
+          />
+        {/if}
         <MaviSharedContextBar threadKey={record.key} />
         {#key record.key}
           <MaviComposer
             bind:this={composerRef}
             {working}
+            {rateLimited}
             queue={maviStore.queues[record.key] ?? []}
             queuedAttachments={maviStore.queuedAttachments[record.key] ?? []}
             pendingApprovals={offScreenApprovals}

@@ -13,6 +13,7 @@
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
   import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
+  import { formatRateLimitCountdown } from "../../mavi/rateLimit";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
 
@@ -23,8 +24,23 @@
   }: { onNew: () => void; onOpen: (key: string) => void; onOpenSplit?: (key: string) => void } = $props();
 
   // Relative ages only need re-rendering while the rail is on screen.
+  // When any thread is rate-limited with an active countdown, tick every second.
   let now = $state(Date.now());
   $effect(() => createAdaptiveTimer(() => (now = Date.now()), 30_000));
+  let hasRateLimited = $derived(
+    maviStore.records.some((r) => {
+      const s = maviStore.summaryOf(r);
+      return s?.phase === "rate_limited" && Boolean(s.rate_limit?.auto_resume && s.rate_limit?.resume_at_ms);
+    }),
+  );
+  $effect(() => {
+    if (!hasRateLimited) return;
+    now = Date.now();
+    const id = setInterval(() => {
+      now = Date.now();
+    }, 1000);
+    return () => clearInterval(id);
+  });
 
   let query = $state("");
 
@@ -206,6 +222,9 @@
         {#each group.records as record (record.key)}
           {@const status = maviStore.status(record)}
           {@const tone = statusTone(status)}
+          {@const summary = maviStore.summaryOf(record)}
+          {@const rlResumeAt =
+            status === "rate_limited" && summary?.rate_limit?.auto_resume ? summary.rate_limit.resume_at_ms : null}
           <li
             class="mavi-thread"
             class:mavi-thread-open={maviStore.openKey === record.key}
@@ -246,11 +265,26 @@
                 }}
                 ondblclick={() => void startRename(record)}
               >
-                <span class="mavi-dot mt-1.5" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>
+                <span
+                  class="mavi-dot mt-1.5"
+                  class:animate-pulse={tone === "accent" || status === "rate_limited"}
+                  data-tone={tone}
+                  aria-hidden="true"
+                ></span>
                 <span class="min-w-0 flex-1">
                   <span class="block truncate text-xs text-textPrimary">{record.title}</span>
-                  <span class="block text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
-                    {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                  <span
+                    class="block text-micro"
+                    class:tabular-nums={rlResumeAt !== null}
+                    class:text-warn={tone === "warn"}
+                    class:text-danger={tone === "danger"}
+                    class:text-textMuted={tone !== "warn" && tone !== "danger"}
+                  >
+                    {#if rlResumeAt !== null}
+                      {STATUS_LABEL[status]} · {formatRateLimitCountdown(rlResumeAt - now)}
+                    {:else}
+                      {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                    {/if}
                   </span>
                 </span>
               </button>

@@ -38,6 +38,9 @@ describe("maviClient", () => {
     await maviClient.setMode("s", "edit");
     await maviClient.setMode("s", "bypass", true);
     await maviClient.interrupt("s");
+    await maviClient.resumeRateLimit("s");
+    await maviClient.cancelRateLimit("s");
+    await maviClient.setAutoResume("s", false);
     await maviClient.stop("s");
     await maviClient.list();
     await maviClient.events("s", 4);
@@ -58,6 +61,9 @@ describe("maviClient", () => {
       ["cmd_mavi_set_mode", { id: "s", mode: "edit", acknowledged: false }],
       ["cmd_mavi_set_mode", { id: "s", mode: "bypass", acknowledged: true }],
       ["cmd_mavi_interrupt", { id: "s" }],
+      ["cmd_mavi_rate_limit_resume", { id: "s" }],
+      ["cmd_mavi_rate_limit_cancel", { id: "s" }],
+      ["cmd_mavi_rate_limit_set_auto_resume", { id: "s", enabled: false }],
       ["cmd_mavi_stop", { id: "s" }],
       ["cmd_mavi_list", undefined],
       ["cmd_mavi_events", { id: "s", after: 4 }],

@@ -39,6 +39,7 @@
   let {
     disabled = false,
     working,
+    rateLimited = false,
     queue,
     queuedAttachments = [],
     pendingApprovals,
@@ -70,6 +71,7 @@
   }: {
     disabled?: boolean;
     working: boolean;
+    rateLimited?: boolean;
     queue: readonly string[];
     queuedAttachments?: readonly (readonly MaviAttachmentDraft[])[];
     /** Open requests not on screen now; the bar points at them. */
@@ -122,9 +124,20 @@
   let loadedRepoPath = "";
   let modelsRequested = false;
 
+  let queueing = $derived(working || rateLimited);
+  let effectivePlaceholder = $derived(
+    rateLimited && placeholder === "Ask for a change… / commands · @ files · & agents"
+      ? "Queue a follow-up message while paused… / commands · @ files · & agents"
+      : placeholder,
+  );
   let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
   let modChord = $derived(shortcutTextLabel("⌘↵", $hostPlatform.os));
   let hintText = $derived.by(() => {
+    if (rateLimited) {
+      return sendKey === "mod_enter"
+        ? `${modChord} queues while paused · Enter new line`
+        : "Enter queues while paused · Shift+Enter new line";
+    }
     if (sendKey === "mod_enter") {
       return working ? `${modChord} queues · Enter new line · Esc stops` : `${modChord} sends · Enter new line`;
     }
@@ -132,6 +145,7 @@
   });
   let sendTitle = $derived.by(() => {
     const keyLabel = sendKey === "mod_enter" ? modChord : "Enter";
+    if (rateLimited) return `Queue for when the session resumes (${keyLabel})`;
     return working ? `Queue for when this turn ends (${keyLabel})` : `Send (${keyLabel})`;
   });
 
@@ -524,7 +538,7 @@
       <div class="mavi-queue gp-card">
         <div class="flex items-center justify-between text-micro text-textMuted mb-1.5">
           <span class="font-medium">Queued ({queue.length})</span>
-          <span>Sends when this turn ends</span>
+          <span>{rateLimited ? "Sends after the session resumes" : "Sends when this turn ends"}</span>
         </div>
         <ul class="mavi-queue-list" aria-label="Queued messages">
           {#each queue as item, i (i)}
@@ -623,7 +637,7 @@
           bind:value={text}
           rows="1"
           class="mavi-input {textClass} text-textPrimary"
-          {placeholder}
+          placeholder={effectivePlaceholder}
           aria-label="Message to the agent"
           {disabled}
           onkeydown={onKeydown}
@@ -717,7 +731,7 @@
             onclick={send}
             title={sendTitle}
           >
-            <ArrowUp size={12} aria-hidden="true" /> {working ? "Queue" : "Send"}
+            <ArrowUp size={12} aria-hidden="true" /> {queueing ? "Queue" : "Send"}
           </button>
         </div>
         {#if error}

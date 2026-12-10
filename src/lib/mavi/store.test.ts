@@ -67,6 +67,22 @@ vi.mock("./client", () => ({
       return summary(id, { mode, phase: "idle" });
     }),
     interrupt: vi.fn(async () => {}),
+    resumeRateLimit: vi.fn(async (id: string) => summary(id, { phase: "working", rate_limit: null })),
+    cancelRateLimit: vi.fn(async (id: string) => summary(id, { phase: "idle", rate_limit: null })),
+    setAutoResume: vi.fn(async (id: string, enabled: boolean) =>
+      summary(id, {
+        phase: "rate_limited",
+        rate_limit: {
+          reset_at_ms: null,
+          resume_at_ms: enabled ? 50_000 : null,
+          attempt: 0,
+          max_attempts: 3,
+          auto_resume: enabled,
+          message: null,
+          status: "rejected",
+        },
+      }),
+    ),
     stop: vi.fn(async () => {}),
   },
 }));
@@ -874,6 +890,50 @@ describe("maviStore panes and shared context", () => {
       ],
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+  });
+
+  it("queues messages while rate_limited, holds them on cancel, and flushes after resume", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    host.status!(
+      summary("s1", {
+        phase: "rate_limited",
+        rate_limit: {
+          reset_at_ms: 90_000,
+          resume_at_ms: 91_000,
+          attempt: 0,
+          max_attempts: 3,
+          auto_resume: true,
+          message: "Usage limit reached",
+          status: "rejected",
+        },
+      }),
+    );
+
+    await store.send(key, "follow-up while paused");
+    expect(store.queues[key]).toEqual(["follow-up while paused"]);
+    expect(host.sent).toHaveLength(1);
+
+    // Toggling auto-resume updates summary without flushing the queue.
+    await store.setAutoResume(key, false);
+    expect(store.summaries["s1"]?.rate_limit?.auto_resume).toBe(false);
+    expect(store.queues[key]).toEqual(["follow-up while paused"]);
+    expect(host.sent).toHaveLength(1);
+
+    // Cancelling transitions to idle but suppresses automatic flush of paused queue.
+    await store.cancelRateLimit(key);
+    expect(store.summaries["s1"]?.phase).toBe("idle");
+    await Promise.resolve();
+    expect(store.queues[key]).toEqual(["follow-up while paused"]);
+    expect(host.sent).toHaveLength(1);
+
+    // Re-entering rate_limited and clicking Resume now transitions to working, then idle flushes.
+    host.status!(summary("s1", { phase: "rate_limited" }));
+    await store.resumeRateLimit(key);
+    expect(store.summaries["s1"]?.phase).toBe("working");
+    host.status!(summary("s1", { phase: "idle", last_activity_ms: 99 }));
+    await vi.waitFor(() => expect(host.sent.at(-1)).toEqual({ id: "s1", text: "follow-up while paused" }));
+    expect(store.queues[key]).toEqual([]);
   });
 });
 

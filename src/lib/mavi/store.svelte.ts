@@ -239,6 +239,7 @@ class MaviStore {
   #lru: string[] = [];
   #loading = new Set<string>();
   #flushing = new Set<string>();
+  #suppressFlushOnce = new Set<string>();
   #loads = new Map<string, Promise<void>>();
   #init: Promise<void> | null = null;
 
@@ -470,8 +471,15 @@ class MaviStore {
       }
       // Status lines arrive often; storage is written only when a record moved.
       if (changed) this.#persist();
-      if (summary.phase === "idle" || summary.phase === "ready") void this.#flushQueue(record.key);
-      if (summary.phase === "ended") this.#returnQueue(record.key);
+      if (summary.phase === "idle" || summary.phase === "ready") {
+        if (!this.#suppressFlushOnce.delete(record.key)) {
+          void this.#flushQueue(record.key);
+        }
+      }
+      if (summary.phase === "ended") {
+        this.#suppressFlushOnce.delete(record.key);
+        this.#returnQueue(record.key);
+      }
     }
   }
 
@@ -904,7 +912,7 @@ class MaviStore {
     if (!record?.sessionId) throw new Error("Resume this thread before sending.");
     const items = [...(attachments ?? [])];
     const summary = this.summaries[record.sessionId];
-    if (summary && (summary.phase === "working" || summary.phase === "approval")) {
+    if (summary && (summary.phase === "working" || summary.phase === "approval" || summary.phase === "rate_limited")) {
       this.queues[key] = [...(this.queues[key] ?? []), text];
       this.queuedAttachments[key] = [...(this.queuedAttachments[key] ?? []), items];
       this.#saveUnsent();
@@ -1000,6 +1008,7 @@ class MaviStore {
     const queue = this.queues[key];
     const record = this.record(key);
     if (!queue?.length || !record?.sessionId) return;
+    if (this.summaries[record.sessionId]?.phase === "rate_limited") return;
     const queuedAtts = this.queuedAttachments[key] ?? [];
     this.#flushing.add(key);
     try {
@@ -1063,6 +1072,36 @@ class MaviStore {
   async interrupt(key: string): Promise<void> {
     const record = this.record(key);
     if (record?.sessionId) await maviClient.interrupt(record.sessionId);
+  }
+
+  async resumeRateLimit(key: string): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    this.#suppressFlushOnce.delete(key);
+    const updated = await maviClient.resumeRateLimit(record.sessionId);
+    this.#onSummary(updated);
+  }
+
+  async cancelRateLimit(key: string): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    // Cancelling auto-resume transitions the session to idle; do not auto-flush
+    // messages that were queued while paused.
+    this.#suppressFlushOnce.add(key);
+    try {
+      const updated = await maviClient.cancelRateLimit(record.sessionId);
+      this.#onSummary(updated);
+    } catch (error) {
+      this.#suppressFlushOnce.delete(key);
+      throw error;
+    }
+  }
+
+  async setAutoResume(key: string, enabled: boolean): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    const updated = await maviClient.setAutoResume(record.sessionId, enabled);
+    this.#onSummary(updated);
   }
 
   async stop(key: string): Promise<void> {
@@ -1155,6 +1194,7 @@ class MaviStore {
     delete this.summaryErrors[key];
     this.#buffer.delete(key);
     this.#removeLru(key);
+    this.#suppressFlushOnce.delete(key);
     if (record?.sessionId) {
       this.#pendingEntries.delete(record.sessionId);
       delete this.summaries[record.sessionId];
