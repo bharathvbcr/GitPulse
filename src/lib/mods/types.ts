@@ -1,3 +1,5 @@
+import type { SlotTone, UIExtensionSlotId } from "../ui/slotRegistry";
+
 export interface ModPaletteCommand {
   readonly id: string;
   readonly label: string;
@@ -6,12 +8,27 @@ export interface ModPaletteCommand {
   readonly shortcut?: string | null;
 }
 
+/** Wire format of a validated Rust `ModSlotNode` (`snake_case` `action_id` on button nodes). */
+export type ModSlotNodeManifest =
+  | { readonly kind: "text"; readonly text: string; readonly title?: string | null; readonly tone?: SlotTone | null }
+  | { readonly kind: "badge"; readonly text: string; readonly title?: string | null; readonly tone?: SlotTone | null }
+  | {
+      readonly kind: "button";
+      readonly label: string;
+      readonly title?: string | null;
+      readonly action_id: string;
+      readonly tone?: SlotTone | null;
+    }
+  | { readonly kind: "divider" }
+  | { readonly kind: "progress"; readonly label: string; readonly value: number; readonly max?: number | null }
+  | { readonly kind: "spacer" };
+
 export interface ModSlotContributionManifest {
   readonly id: string;
-  readonly slot: string;
+  readonly slot: UIExtensionSlotId | string;
   readonly priority?: number | null;
   readonly requires_feature?: string | null;
-  readonly node: Record<string, unknown>;
+  readonly node: ModSlotNodeManifest;
 }
 
 export interface ModManifest {

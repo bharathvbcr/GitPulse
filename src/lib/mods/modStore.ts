@@ -3,7 +3,7 @@ import { invoke } from "../ipc/invoke";
 import { featureStore } from "../features/featureStore";
 import { slotRegistry, isSlotId, type SlotContribution, type SlotContributionNode } from "../ui/slotRegistry";
 import { formatError } from "../ui/formatError";
-import type { ModsSnapshot, ModsState } from "./types";
+import type { ModSlotNodeManifest, ModsSnapshot, ModsState } from "./types";
 import type { ModPaletteCommandInput } from "../palette/actionRegistry";
 
 const MOD_STYLE_ELEMENT_ID = "waylode-mod-styles";
@@ -72,20 +72,73 @@ function applyInjectedCss(snapshot: ModsSnapshot) {
   styleEl.textContent = chunks.join("\n");
 }
 
-function projectSlots(snapshot: ModsSnapshot): SlotContribution[] {
+/** Converts a validated Rust manifest slot node into the UI registry shape without unsafe casts. */
+function toSlotContributionNode(node: ModSlotNodeManifest | null | undefined): SlotContributionNode | null {
+  if (!node || typeof node !== "object") return null;
+  switch (node.kind) {
+    case "text":
+      return {
+        kind: "text",
+        text: node.text,
+        title: node.title ?? undefined,
+        tone: node.tone ?? undefined,
+      };
+    case "badge":
+      return {
+        kind: "badge",
+        text: node.text,
+        title: node.title ?? undefined,
+        tone: node.tone ?? undefined,
+      };
+    case "button": {
+      const legacyActionId = "actionId" in node && typeof (node as { actionId?: unknown }).actionId === "string"
+        ? (node as { actionId: string }).actionId
+        : "";
+      const actionId =
+        typeof node.action_id === "string" && node.action_id.trim() !== ""
+          ? node.action_id
+          : legacyActionId;
+      if (actionId.trim() === "") return null;
+      return {
+        kind: "button",
+        label: node.label,
+        title: node.title ?? undefined,
+        actionId,
+        tone: node.tone ?? undefined,
+      };
+    }
+    case "divider":
+      return { kind: "divider" };
+    case "progress":
+      return {
+        kind: "progress",
+        label: node.label,
+        value: node.value,
+        max: node.max ?? undefined,
+      };
+    case "spacer":
+      return { kind: "spacer" };
+    default:
+      return null;
+  }
+}
+
+export function projectSlots(snapshot: ModsSnapshot): SlotContribution[] {
   if (snapshot.safeMode) return [];
   const out: SlotContribution[] = [];
   for (const mod of snapshot.mods) {
     if (!mod.active) continue;
     for (const entry of mod.manifest.slots) {
       if (!isSlotId(entry.slot)) continue;
+      const node = toSlotContributionNode(entry.node);
+      if (!node) continue;
       out.push({
         id: `${mod.manifest.id}:${entry.id}`,
         modId: mod.manifest.id,
         slot: entry.slot,
         priority: entry.priority ?? undefined,
         requiresFeature: entry.requires_feature ?? undefined,
-        node: entry.node as unknown as SlotContributionNode,
+        node,
       });
     }
   }
