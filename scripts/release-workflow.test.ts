@@ -56,6 +56,22 @@ function grantsAt(text: string, indent: number): string[] | null {
 /** The write grants of a job block; empty when the job is read-only or has no permissions of its own. */
 const writeGrants = (block: string) => grantsAt(block, 4) ?? [];
 
+/** All explicit `scope: access` entries in a job's `permissions:` block. */
+function jobPermissions(block: string): string[] {
+  const lines = block.split("\n");
+  const at = lines.findIndex((line) => line.startsWith("    permissions:"));
+  if (at < 0) return [];
+  const entries: string[] = [];
+  for (const line of lines.slice(at + 1)) {
+    const body = line.trim();
+    if (body === "" || body.startsWith("#")) continue;
+    if (line.length - line.trimStart().length <= 4) break;
+    const match = /^([a-z-]+): *([^\s#]+)/.exec(body);
+    if (match) entries.push(`${match[1]}: ${match[2]}`);
+  }
+  return entries;
+}
+
 /**
  * Workflow-level grants that are not read-only. A job with no permissions block
  * of its own inherits these, so one writable scope here reaches every such job.
@@ -192,11 +208,25 @@ describe("release workflow contracts", () => {
       expect(writeGrants(block), `${name} can write but does not wait for the tests`).toEqual([]);
       expect(holdsToken(block), `${name} holds a token but does not wait for the tests`).toBe(false);
     }
-    for (const name of ["prepare", "publish", "attest", "verify"]) {
+    for (const name of ["prepare", "publish"]) {
       expect(writeGrants(job(name)), name).toEqual(["contents: write"]);
       expect(needs(name), name).toContain("preflight");
       expect(needs(name), name).toContain("tests");
     }
+    // Only attest holds id-token: write and attestations: write alongside contents: write.
+    expect(writeGrants(job("attest")), "attest").toEqual(["contents: write", "id-token: write", "attestations: write"]);
+    expect(needs("attest"), "attest").toContain("preflight");
+    expect(needs("attest"), "attest").toContain("tests");
+    for (const name of jobNames) {
+      if (name === "attest") continue;
+      expect(writeGrants(job(name)), name).not.toContain("id-token: write");
+      expect(writeGrants(job(name)), name).not.toContain("attestations: write");
+    }
+    // verify holds contents: write and attestations: read (no other write scopes).
+    expect(writeGrants(job("verify")), "verify").toEqual(["contents: write"]);
+    expect(jobPermissions(job("verify")), "verify").toEqual(["contents: write", "attestations: read"]);
+    expect(needs("verify"), "verify").toContain("preflight");
+    expect(needs("verify"), "verify").toContain("tests");
     // The tests run on the commit preflight identified (checked out by tag, then
     // compared), and a failure is named in the verdict, which is written whatever
     // happened.
@@ -324,6 +354,7 @@ it("pins third-party actions to the commit their tag resolved to", () => {
     "tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1",
     "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2",
     "anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
+    "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2",
   ]) {
     expect(workflow).toContain(`uses: ${pin}`);
   }
@@ -377,7 +408,7 @@ it("opens the bundled installers in verify, with the tools the runner image alre
   // in the same step; and ten minutes was sized before seven downloads.
   const step = verify.slice(verify.lastIndexOf("      - name:", finalize), finalize);
   expect(step).toContain("RELEASE_DOWNLOAD_DIR: ${{ runner.temp }}/bundles");
-  expect(verify).toContain("timeout-minutes: 25");
+  expect(verify).toContain("timeout-minutes: 35");
   expect(verify).not.toContain("timeout-minutes: 10");
   // 7-Zip opens MSI and NSIS; it ships on the image (p7zip-full pulls in
   // 7zip), so nothing is installed and a missing tool fails by name.
@@ -426,6 +457,7 @@ function boundedCallsInFinalize(): number {
   const run: Runner = (program, args, input) => {
     calls += 1;
     if (program === "git") return {status: 0, failed: false, stdout: args[0] === "rev-parse" ? commit : `${commit}\trefs/tags/v1.2.3\n`};
+    if (program === "gh" && args[0] === "attestation" && args[1] === "verify") return {status: 0, failed: false, stdout: "Verification succeeded!"};
     if (args[3] === "PATCH") release = {...release, ...JSON.parse(input ?? "{}")};
     return {status: 0, failed: false, stdout: `HTTP/2.0 200 Status\nContent-Type: application/json\r\n\r\n${JSON.stringify(release)}`};
   };
@@ -491,10 +523,20 @@ it("attaches checksums and SBOMs after every installer is published and before f
   );
   expect(attest).toContain("upload-release-assets: false");
   expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
-  expect(attest).toContain("run: node scripts/release-state.mjs attest");
+  expect(attest).toContain("RELEASE_CHECKSUMS_OUT: ${{ runner.temp }}/Waylode_SHA256SUMS.txt");
+  const attestRunAt = attest.indexOf("run: node scripts/release-state.mjs attest");
+  const attestChecksumsAt = attest.indexOf("subject-checksums: ${{ runner.temp }}/Waylode_SHA256SUMS.txt");
+  const attestManifestAt = attest.indexOf("subject-path: ${{ runner.temp }}/Waylode_SHA256SUMS.txt");
+  expect(attestRunAt).toBeGreaterThan(-1);
+  expect(attestChecksumsAt).toBeGreaterThan(attestRunAt);
+  expect(attestManifestAt).toBeGreaterThan(attestRunAt);
+  const attestSteps = attest.match(/uses: actions\/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4\.2\.2/g) ?? [];
+  expect(attestSteps).toHaveLength(2);
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
   expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]");
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
+  expect(verify).toContain("attestations: read");
+  expect(verify).toContain("GitHub build provenance attestations were verified");
 });
 
 it("gives the tests job headroom for the serial Rust suite and installs pinned devmap and manvi", () => {

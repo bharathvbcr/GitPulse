@@ -63,6 +63,7 @@ function fixture(change: {
   corruptUpload?: boolean;
   flakyUploads?: number;
   uploadStatus?: number;
+  failAttestation?: string | boolean;
 } = {}) {
   let release = change.release === undefined ? draft() : change.release;
   const calls: string[][] = [];
@@ -75,6 +76,13 @@ function fixture(change: {
   const run: Runner = (program, args, input) => {
     calls.push([program, ...args]);
     if (program === "git") return {status: 0, failed: false, stdout: args[0] === "rev-parse" ? change.local ?? commit : change.remote ?? `${commit}\trefs/tags/${tag}\n`};
+    if (program === "gh" && args[0] === "attestation" && args[1] === "verify") {
+      const target = String(args[2] ?? "");
+      if (change.failAttestation === true || (typeof change.failAttestation === "string" && target.endsWith(change.failAttestation))) {
+        return {status: 1, failed: false, stdout: "", stderr: "no attestations found"};
+      }
+      return {status: 0, failed: false, stdout: "Verification succeeded!"};
+    }
     const endpoint = args[4];
     if (change.fail && endpoint.includes(change.fail)) return {status: null, failed: true, stdout: ""};
     const respond = (value: unknown, status = 200) => ({status: status >= 400 ? 1 : 0, failed: false, stdout: `HTTP/2.0 ${status} Status\nContent-Type: application/json\r\n\r\n${JSON.stringify(value)}`});
@@ -564,7 +572,7 @@ describe("remote release lifecycle", () => {
   });
   it("downloads and opens every bundled installer plus SHA256SUMS.txt before the notes are written, and reports what was not opened", () => {
     const order: string[] = [];
-    const {run} = fixture();
+    const {run, calls} = fixture();
     const spy: Runner = (program, args, input) => { if (args[3] === "PATCH") order.push("patch"); return run(program, args, input); };
     const deps = bundleDeps({order});
     const result = runReleaseStage({...finalize, ...deps}, spy);
@@ -573,6 +581,29 @@ describe("remote release lifecycle", () => {
     expect(deps.inspected[0].binaries).toEqual(binaries);
     expect(result.bundles).toBe("opened 7 of 12 installers; AppImage, dmg and rpm are not opened");
     expect(existsSync(deps.downloadDir) && readdirSync(deps.downloadDir)).toEqual([]);
+    const attested = calls
+      .filter(call => call[0] === "gh" && call[1] === "attestation" && call[2] === "verify")
+      .map(call => ({
+        file: path.basename(call[3]),
+        repo: call[call.indexOf("--repo") + 1],
+        signer: call[call.indexOf("--signer-workflow") + 1],
+      }));
+    expect(attested.map(entry => entry.file).sort()).toEqual([...bundleSpecs("1.2.3").map(spec => spec.asset), checksumsAssetName].sort());
+    for (const entry of attested) {
+      expect(entry.repo).toBe("owner/repo");
+      expect(entry.signer).toBe("owner/repo/.github/workflows/release.yml");
+    }
+  });
+  it.each([
+    ["Waylode_1.2.3_SHA256SUMS.txt", checksumsAssetName],
+    ["a downloaded installer", "Waylode_1.2.3_amd64.deb"],
+  ])("refuses to inspect bundles or write notes when gh attestation verify fails for %s", (_label, failingAsset) => {
+    const {run, patches} = fixture({failAttestation: failingAsset});
+    const deps = bundleDeps();
+    expect(() => runReleaseStage({...finalize, ...deps}, run)).toThrow(new RegExp(`Provenance attestation verification failed for ${failingAsset.replace(/\./g, "\\.")}: no attestations found`));
+    expect(deps.inspected).toHaveLength(0);
+    expect(patches).toHaveLength(0);
+    expect(readdirSync(deps.downloadDir)).toEqual([]);
   });
   it("refuses stale or tampered SHA256SUMS.txt metadata before downloading any installer, and refuses corrupted SHA256SUMS.txt bytes on download", () => {
     // 1. Metadata mismatch (stale SHA256SUMS.txt on draft) fails fast with 0 downloads and 0 patches.
@@ -1039,8 +1070,22 @@ describe("attest stage", () => {
   });
 
   it("fails when GitHub's digest of an upload differs from the local SHA-256", () => {
+    const outDir = mkdtempSync(path.join(tmpdir(), "waylode-checksums-fail-"));
+    scratch.push(outDir);
+    const checksumsOut = path.join(outDir, "Waylode_SHA256SUMS.txt");
     const {run} = fixture({release: installersOnly(), corruptUpload: true});
-    expect(() => runReleaseStage(attest, run)).toThrow(/does not match its local SHA-256/);
+    expect(() => runReleaseStage({...attest, checksumsOut}, run)).toThrow(/does not match its local SHA-256/);
+    expect(existsSync(checksumsOut)).toBe(false);
+  });
+
+  it("writes the confirmed canonical SHA256SUMS.txt to checksumsOut only after all digests match", () => {
+    const outDir = mkdtempSync(path.join(tmpdir(), "waylode-checksums-out-"));
+    scratch.push(outDir);
+    const checksumsOut = path.join(outDir, "nested", "Waylode_SHA256SUMS.txt");
+    const {run, uploadedBytes} = fixture({release: installersOnly()});
+    expect(runReleaseStage({...attest, checksumsOut}, run).release_id).toBe("42");
+    expect(existsSync(checksumsOut)).toBe(true);
+    expect(readFileSync(checksumsOut, "utf8")).toBe(uploadedBytes.get(names.checksums)?.toString("utf8"));
   });
 
   it("refuses an upload URL that names another release", () => {

@@ -13,7 +13,7 @@ import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-/** @typedef {(program: string, args: string[], input?: string) => {status: number | null, stdout: string, failed: boolean}} Runner */
+/** @typedef {(program: string, args: string[], input?: string) => {status: number | null, stdout: string, stderr?: string, failed: boolean}} Runner */
 /** Every `gh` and `git` call a stage makes through `runCommand` is killed after this long. */
 export const COMMAND_TIMEOUT_MS = 60_000;
 
@@ -23,7 +23,7 @@ export function runCommand(program, args, input) {
     input, encoding: "utf8", timeout: COMMAND_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024,
     env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" },
   });
-  return { status: result.status, stdout: result.stdout ?? "", failed: !!result.error || !!result.signal };
+  return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "", failed: !!result.error || !!result.signal };
 }
 
 /** One installer download may take this long and be this large; both bound the verify job. */
@@ -107,15 +107,16 @@ export function isPermanentDownloadFailure(detail, errorCode) {
  * One deadline for the whole bundle check (seven downloads plus every 7z
  * call). Each call gets min(its own cap, what is left), so the check refuses by
  * name instead of the job being killed. release.yml's verify job has
- * `timeout-minutes: 25` (1500 s), and around this check the job spends, at
+ * `timeout-minutes: 35` (2100 s), and around this check the job spends, at
  * worst:
  *   3 min  checkout, setup-node and the tool check;
- *   10 min the ten bounded `gh`/`git` calls finalize makes outside the check,
- *          each capped at COMMAND_TIMEOUT_MS (60 s) by `runCommand`: three tag
- *          checks (each a `git rev-parse` and a `git ls-remote`) and four
- *          GitHub API calls (the draft read, the read before the PATCH, the
- *          PATCH and the confirming read).
- * 10 min + 3 min + 10 min = 23 min, which leaves 2 min of margin inside 25.
+ *   18 min the eighteen bounded `gh`/`git` calls finalize makes outside the
+ *          check, each capped at COMMAND_TIMEOUT_MS (60 s) by `runCommand`:
+ *          three tag checks (each a `git rev-parse` and a `git ls-remote`),
+ *          four GitHub API calls (the draft read, the read before the PATCH,
+ *          the PATCH and the confirming read), and eight `gh attestation verify`
+ *          calls (seven downloaded installers plus `SHA256SUMS.txt`).
+ * 10 min + 3 min + 18 min = 31 min, which leaves 4 min of margin inside 35.
  * Hashing and gunzip are CPU work of a few seconds and are not drawn from it.
  * release-workflow.test.ts counts those calls by running finalize against a
  * fake runner and re-derives this sum from the workflow file, so adding a
@@ -354,12 +355,12 @@ function record(value) {
  * neither the network nor 7-Zip.
  *
  * @param {{stage: string, repo: string, tag: string, commit: string, releaseId?: string, notes?: string, sboms?: {spdx: string, cargo: string},
- *   downloadDir?: string, binaries?: string[], fetchAsset?: AssetFetcher, inspect?: typeof inspectBundleContents,
+ *   checksumsOut?: string, downloadDir?: string, binaries?: string[], fetchAsset?: AssetFetcher, inspect?: typeof inspectBundleContents,
  *   now?: () => number, bundleBudgetMs?: number}} options
  * @param {Runner} [run]
  */
 export function runReleaseStage(options, run = runCommand) {
-  const { stage, repo, tag, commit, releaseId, notes, sboms, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
+  const { stage, repo, tag, commit, releaseId, notes, sboms, checksumsOut, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
   if (!["prepare", "check", "attest", "finalize", "ready"].includes(stage)) throw new Error("Expected prepare, check, attest, finalize, or ready");
   if (!/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(repo)) throw new Error("Invalid repository");
   const parsed = parseTag(tag);
@@ -752,6 +753,26 @@ export function runReleaseStage(options, run = runCommand) {
           throw new Error(`Downloaded bundle ${name} does not match ${sumsAsset.name}`);
         }
       }
+      // Verify GitHub Artifact Attestations for SHA256SUMS.txt and every
+      // downloaded bundle against this repo and its release workflow before
+      // opening archives or applying changelog notes.
+      const signerWorkflow = `${repo}/.github/workflows/release.yml`;
+      /** @param {string} name @param {string} filePath */
+      const verifyProvenance = (name, filePath) => {
+        const result = run("gh", [
+          "attestation", "verify", filePath,
+          "--repo", repo,
+          "--signer-workflow", signerWorkflow,
+        ]);
+        if (result.failed || result.status !== 0) {
+          const detail = (result.stderr || result.stdout || "").trim().slice(0, 200);
+          throw new Error(`Provenance attestation verification failed for ${name}${detail ? `: ${detail}` : ""}`);
+        }
+      };
+      verifyProvenance(sumsAsset.name, sumsDest);
+      for (const [name, file] of Object.entries(files)) {
+        verifyProvenance(name, file);
+      }
       const result = inspect({version: releaseVersion, binaries: binaries ?? [], files, workDir: work, budget});
       if (!result.ok) throw new Error(`Bundle contents are wrong: ${result.violations.join("; ")} (${result.coverage})`);
       for (const [name, file] of Object.entries(files)) {
@@ -929,6 +950,13 @@ export function runReleaseStage(options, run = runCommand) {
       if (uploaded.get(name) !== `sha256:${hash}`) throw new Error(`Uploaded ${name} does not match its local SHA-256`);
     }
     checkTag();
+    // Export the confirmed canonical manifest only after every GitHub asset
+    // digest matches and the tag identity still holds, so the follow-up
+    // actions/attest-build-provenance steps attest the exact stored bytes.
+    if (typeof checksumsOut === "string" && checksumsOut.trim() !== "") {
+      mkdirSync(path.dirname(checksumsOut), { recursive: true });
+      writeFileSync(checksumsOut, sums, { encoding: "utf8", mode: 0o600 });
+    }
   }
   /** @type {string | undefined} */
   let coverage;
@@ -1008,7 +1036,7 @@ export function resolveReleaseContext(env = process.env, run = runCommand) {
 export function main(argv = process.argv.slice(2)) {
   if (wantsHelp(argv)) {
     console.log(formatUsage({name: "release-state", summary: "Verify remote release provenance and manage its draft lifecycle.",
-      flags: [{flag: "prepare|check|attest|finalize|ready", description: "stage to run; uses GH_REPO, RELEASE_TAG, RELEASE_COMMIT and RELEASE_ID. attest also reads the SBOM files named by RELEASE_SBOM_SPDX and RELEASE_SBOM_CARGO. finalize also downloads the bundled installers into RELEASE_DOWNLOAD_DIR and opens them (needs gh and 7z). ready checks CI without mutating the draft or requiring the tag to already point here"}],
+      flags: [{flag: "prepare|check|attest|finalize|ready", description: "stage to run; uses GH_REPO, RELEASE_TAG, RELEASE_COMMIT and RELEASE_ID. attest also reads the SBOM files named by RELEASE_SBOM_SPDX and RELEASE_SBOM_CARGO and optionally writes the confirmed SHA256SUMS manifest to RELEASE_CHECKSUMS_OUT. finalize also downloads the bundled installers into RELEASE_DOWNLOAD_DIR, verifies their build provenance attestations, and opens them (needs gh and 7z). ready checks CI without mutating the draft or requiring the tag to already point here"}],
       exits: "0 stage verified; 1 release refused or verification unavailable"}));
     return 0;
   }
@@ -1033,7 +1061,7 @@ export function main(argv = process.argv.slice(2)) {
       sboms = {spdx: readFileSync(spdx, "utf8"), cargo: readFileSync(cargo, "utf8")};
     }
     const result = runReleaseStage({stage: argv[0], repo, tag,
-      commit, releaseId: process.env.RELEASE_ID, notes, sboms, binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR});
+      commit, releaseId: process.env.RELEASE_ID, notes, sboms, checksumsOut: process.env.RELEASE_CHECKSUMS_OUT, binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR});
     if (process.env.GITHUB_OUTPUT && result.release_id) appendFileSync(process.env.GITHUB_OUTPUT, `release_id=${result.release_id}\n`);
     console.log(JSON.stringify(result));
     return 0;

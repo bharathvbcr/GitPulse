@@ -245,8 +245,22 @@ before `verify`. It adds three assets, which the exact-asset manifest
   and SBOM. Installer lines are GitHub's own `digest` for the stored bytes; SBOM
   lines are hashed locally and must equal GitHub's digest after upload, or the
   stage fails. A rerun replaces only these three files.
+- **GitHub Artifact Attestations (SLSA build provenance)**: after `attest`
+  confirms every asset digest on the draft, it exports the canonical
+  `Waylode_<v>_SHA256SUMS.txt` manifest and invokes SHA-pinned
+  `actions/attest-build-provenance` to issue signed build provenance for every
+  installer and SBOM (via `subject-checksums`) and for
+  `Waylode_<v>_SHA256SUMS.txt` itself (via `subject-path`). The `verify` job
+  then verifies provenance with `gh attestation verify` against this repository
+  and `.github/workflows/release.yml` before applying changelog notes.
 
-Check a download with `sha256sum -c --ignore-missing Waylode_<v>_SHA256SUMS.txt`.
+Check a download's digest with `sha256sum -c --ignore-missing Waylode_<v>_SHA256SUMS.txt`, and verify its cryptographic build provenance with:
+
+```sh
+gh attestation verify <installer-or-Waylode_<v>_SHA256SUMS.txt> \
+  --repo bharathvbcr/GitPulse \
+  --signer-workflow bharathvbcr/GitPulse/.github/workflows/release.yml
+```
 
 ### ARM release targets — decided yes
 

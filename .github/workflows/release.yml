@@ -1017,6 +1017,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       GH_REPO: ${{ github.repository }}
       RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
@@ -1080,7 +1082,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_SBOM_SPDX: ${{ runner.temp }}/sbom.spdx.json
           RELEASE_SBOM_CARGO: ${{ runner.temp }}/sbom.cargo.cdx.json
+          RELEASE_CHECKSUMS_OUT: ${{ runner.temp }}/Waylode_SHA256SUMS.txt
         run: node scripts/release-state.mjs attest
+
+      - name: Attest Installers And SBOMs
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/Waylode_SHA256SUMS.txt
+
+      - name: Attest Checksums Manifest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/Waylode_SHA256SUMS.txt
 
   verify:
     name: Verify Release Completeness
@@ -1090,14 +1103,14 @@ jobs:
     # release that looks finished while silently missing a platform.
     if: always()
     runs-on: ubuntu-latest
-    # Seven bundles are downloaded and opened before the notes are written.
-    # That check has one 10-minute budget (BUNDLE_CHECK_BUDGET_MS in
-    # scripts/release-state.mjs) and refuses by name when it runs out; with
-    # 3 minutes of setup and
-    # 10 minutes for the 10 bounded gh/git calls finalize makes around it, it
-    # fits here with 2 minutes to spare (release-workflow.test.ts counts the
+    # Seven bundles and SHA256SUMS.txt are downloaded, provenance-verified, and
+    # the seven bundles are opened before the notes are written. That check has
+    # one 10-minute budget (BUNDLE_CHECK_BUDGET_MS in scripts/release-state.mjs)
+    # and refuses by name when it runs out; with 3 minutes of setup and
+    # 18 minutes for the 18 bounded gh/git calls finalize makes around it, it
+    # fits here with 4 minutes to spare (release-workflow.test.ts counts the
     # calls). Ten minutes was sized for the metadata check.
-    timeout-minutes: 25
+    timeout-minutes: 35
     permissions:
       # `contents: write` is the *minimum* that works here, not a convenience:
       # the REST releases API only lists draft releases for callers with push
@@ -1105,7 +1118,10 @@ jobs:
       # exists to inspect and the check fails for the wrong reason. After the
       # inventory holds, this job also writes the changelog onto the draft
       # through a bounded API request and verifies its exact round trip.
+      # `attestations: read` allows `gh attestation verify` to read repository
+      # build provenance records for the draft assets.
       contents: write
+      attestations: read
     steps:
       - name: Report Build Matrix Outcome
         run: |
@@ -1190,7 +1206,7 @@ jobs:
           {
             echo "### Release $RELEASE_TAG — draft verified"
             echo
-            echo "$installers, both SBOMs and the canonical SHA-256 manifest have uploaded with matching SHA-256 metadata; SHA256SUMS.txt was downloaded and verified against every asset digest, and the tag, commit, draft ID, and changelog notes agree."
+            echo "$installers, both SBOMs and the canonical SHA-256 manifest have uploaded with matching SHA-256 metadata; SHA256SUMS.txt was downloaded and verified against every asset digest, GitHub build provenance attestations were verified for SHA256SUMS.txt and all seven downloaded installers, and the tag, commit, draft ID, and changelog notes agree."
             echo "Seven installers were downloaded, matched to GitHub's SHA-256 and SHA256SUMS.txt, and opened: the macOS app archive, both debs, both MSIs and both NSIS installers each hold every [[bin]] in src-tauri/Cargo.toml for their architecture and carry no source maps. $unopened"
             echo "The release remains a **draft** for manual publication."
           } >> "$GITHUB_STEP_SUMMARY"
