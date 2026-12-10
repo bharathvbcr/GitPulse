@@ -3,12 +3,17 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  chunkHasServerHint,
   createPortRadarGate,
   HINT_WINDOW_MS,
   PROBE_BASE_MS,
   PROBE_MAX_MS,
+  UNINTEGRATED_MAX_MS,
   UNINTEGRATED_MS,
 } from "./portRadarGate";
+import { SERVER_URL_SCAN_MAX_BYTES } from "./commandBlocks";
+
+const enc = new TextEncoder();
 
 /** Ticks the gate every 3 s for `seconds` and returns the times it probed. */
 function run(gate: ReturnType<typeof createPortRadarGate>, from: number, seconds: number): number[] {
@@ -93,6 +98,72 @@ describe("the port radar gate", () => {
     gate.mark("prompt_start", 1);
     expect(run(gate, 3_000, 120)).toEqual([]);
   });
+
+  it("silent unintegrated sessions double their polling interval up to UNINTEGRATED_MAX_MS and reset on new output", () => {
+    const gate = createPortRadarGate();
+    const silentProbes = run(gate, 0, 600);
+    const silentGaps = silentProbes.slice(1).map((t, i) => t - silentProbes[i]);
+    // 30s -> 60s -> 120s -> 120s ...
+    expect(silentGaps[0]).toBe(UNINTEGRATED_MS);
+    expect(silentGaps[1]).toBe(UNINTEGRATED_MS * 2);
+    expect(silentGaps[silentGaps.length - 1]).toBe(UNINTEGRATED_MAX_MS);
+
+    // New PTY output arrives while the gate is backed off to 120s:
+    // the next probe is brought forward to UNINTEGRATED_MS and stays at UNINTEGRATED_MS while output continues.
+    const lastSilent = silentProbes[silentProbes.length - 1];
+    const wakeAt = lastSilent + 10_000;
+    gate.output(wakeAt);
+    const afterWake = run(gate, lastSilent + 12_000, 120);
+    expect(afterWake[0] - wakeAt).toBeLessThanOrEqual(UNINTEGRATED_MS + 3_000);
+
+    // Continuous output keeps the unintegrated cadence at UNINTEGRATED_MS rather than backing off.
+    const activeGate = createPortRadarGate();
+    const activeProbes: number[] = [];
+    for (let t = 0; t < 300_000; t += 3_000) {
+      activeGate.output(t);
+      if (activeGate.due(t)) {
+        activeGate.probed(t);
+        activeProbes.push(t);
+      }
+    }
+    const activeGaps = activeProbes.slice(1).map((t, i) => t - activeProbes[i]);
+    expect(activeGaps.every((g) => g === UNINTEGRATED_MS)).toBe(true);
+  });
+
+  it("non-loopback URLs do not pass chunkHasServerHint and do not open a 60-second fast window", () => {
+    const gate = createPortRadarGate();
+    gate.mark("prompt_start", 0);
+
+    for (const url of [
+      "See https://docs.rs/tokio/latest/tokio/",
+      "Fetched https://api.github.com:443/repos/bharathvbcr/GitPulse",
+      "Connected wss://relay.example.com/ws",
+      "Opened file:///Users/dev/project/src/main.rs",
+      "git://github.com/org/repo.git",
+      "plain agent log output without URLs",
+    ]) {
+      const bytes = enc.encode(url);
+      expect(chunkHasServerHint(bytes), `expected no server hint for: ${url}`).toBe(false);
+      if (chunkHasServerHint(bytes)) gate.hint(10_000);
+    }
+    expect(run(gate, 10_000, 120)).toEqual([]);
+
+    for (const banner of [
+      "\x1b[32m  ➜  Local:   \x1b[36mhttp://localhost:\x1b[1m5173\x1b[22m/\x1b[0m\r\n",
+      "Running on http://127.0.0.1:8080/app",
+      "Server ready at http://0.0.0.0:3000",
+      "Bound http://[::1]:4000",
+      "Ready on localhost:5173",
+      "Server listening on :8080",
+      "HTTP://LOCALHOST/health",
+    ]) {
+      expect(chunkHasServerHint(enc.encode(banner)), `expected server hint for: ${banner}`).toBe(true);
+    }
+
+    // Empty and oversized chunks are skipped.
+    expect(chunkHasServerHint(new Uint8Array(0))).toBe(false);
+    expect(chunkHasServerHint(enc.encode("http://localhost:5173/ " + "x".repeat(SERVER_URL_SCAN_MAX_BYTES)))).toBe(false);
+  });
 });
 
 describe("the radar in TerminalSession.svelte", () => {
@@ -100,10 +171,13 @@ describe("the radar in TerminalSession.svelte", () => {
     join(dirname(fileURLToPath(import.meta.url)), "../components/TerminalSession.svelte"),
     "utf8",
   );
-  it("asks the gate before every probe and feeds it the shell's marks and server-looking output", () => {
+  it("asks the gate before every probe and feeds it the shell's marks, server-looking output, and live output activity", () => {
     expect(source).toMatch(/if \(!portGate\.due\(Date\.now\(\)\)\) return;\s*inFlight = true;/);
     expect(source).toContain("portGate.mark(mark.kind, Date.now())");
     expect(source).toContain("portGate.hint(Date.now())");
+    expect(source).toContain("portGate.output(Date.now())");
+    expect(source).toContain("chunkHasServerHint(bytes)");
+    expect(source).not.toContain("chunkMayHoldUrlScheme(bytes)");
     expect(source).toContain("portGate.reset()");
   });
 });
