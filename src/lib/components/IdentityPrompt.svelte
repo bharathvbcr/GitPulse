@@ -92,6 +92,6 @@
   {:else if problem && (name || email)}<p class="text-micro text-warn">{problem}</p>{/if}
   <div class="flex justify-end gap-2">
     <button type="button" class="gp-btn" disabled={saving} onclick={onDismiss}>Not now</button>
-    <button type="submit" class="gp-btn-primary" disabled={saving || !!problem}>{saving ? "Saving…" : "Save and commit"}</button>
+    <button type="submit" class="gp-btn" data-variant="primary" disabled={saving || !!problem}>{saving ? "Saving…" : "Save and commit"}</button>
   </div>
 </form>

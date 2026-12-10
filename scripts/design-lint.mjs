@@ -64,10 +64,11 @@
  *      `text-transform: uppercase` and `letter-spacing`. Misses `font-weight`
  *      set from a script expression.
  *   3  palette: `{text,bg,border[-side],ring,from,via,to,fill,stroke,divide,...}-
- *      <palette>-<shade>` tokens, and any `dark:` token that is a color
- *      utility (text-/bg-/border-/ring-... but not sizes, alignment, widths or
- *      arbitrary values). Applies to `.ts` strings and to `@apply` too. Misses `text-white`,
- *      `bg-black` (not palette names) and colors built by string concatenation.
+ *      <palette>-<shade>` tokens, raw `{text,bg}-{white,black}` utilities
+ *      (except `bg-black` on a `gp-scrim` modal backdrop), and any `dark:` token
+ *      that is a color utility (text-/bg-/border-/ring-... but not sizes,
+ *      alignment, widths or arbitrary values). Applies to `.ts` strings and to
+ *      `@apply` too. Misses colors built by string concatenation.
  *   4  literals: `#hex` and `rgb(12 34 56)`/`hsl(...)` literals in `.svelte`
  *      markup attributes, mustaches and `<style>` declaration values, and in the
  *      declaration values of a stylesheet (token definitions and masks excepted, see
@@ -1119,6 +1120,7 @@ function eachToken(m, fn) {
 
 const PALETTE = "slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose";
 const PALETTE_UTIL = new RegExp(`^(?:text|bg|border(?:-[xytblrse])?|ring|ring-offset|outline|from|via|to|fill|stroke|divide|shadow|decoration|accent|caret|placeholder)-(?:${PALETTE})-(?:50|[1-9]00|950)$`);
+const RAW_BW_UTIL = /^(?:text|bg)-(?:white|black)$/;
 const COLOR_PREFIX = /^(text|bg|border|ring|outline|from|via|to|fill|stroke|divide|decoration|placeholder|caret|accent)-(.+)$/;
 /** @type {Record<string, RegExp>} */
 const NON_COLOR_REST = {
@@ -1209,7 +1211,7 @@ const HEX_CSS = new RegExp(`(?<![\\w&#/.-])(?<!url\\()#${HEX}(?![\\w-])`, "g");
 const HEX_WHOLE = new RegExp(`^\\s*#${HEX}\\s*$`);
 const HEX_QUOTED = new RegExp(`(?<=["'])#${HEX}(?=["'])`, "g");
 const HEX_ARBITRARY = new RegExp(`(?<=\\[)#${HEX}(?=[\\]/_])`, "g");
-const COLOR_FN = /(?<![\w-])(?:rgb|rgba|hsl|hsla)\(\s*\d/g;
+const COLOR_FN = /(?<![a-zA-Z0-9-])(?:rgb|rgba|hsl|hsla)\(\s*\d/g;
 
 /** @param {CssRule} r the utility a rule defines (`@utility gp-x`), or the empty string */
 function utilityName(r) {
@@ -1482,9 +1484,12 @@ export const RULES = [
     ts: true,
     css: true,
     run(m, report) {
-      eachToken(m, (t) => {
+      eachToken(m, (t, cs) => {
         if (PALETTE_UTIL.test(t.util)) report(t.start, `${t.raw}: Tailwind palette color, use a role token (text-ok/warn/danger/info/unknown, text-accent, text-textMuted)`);
         else if (t.variants.includes("dark") && isColorUtil(t.util)) report(t.start, `${t.raw}: dark: color pair, role tokens already follow the theme`);
+        else if (RAW_BW_UTIL.test(t.util) && !(t.util === "bg-black" && cs.tokens.some((x) => x.util === "gp-scrim"))) {
+          report(t.start, `${t.raw}: hardcoded black/white utility, use a semantic token (text-textPrimary, text-onAccent/onDanger/onWarn, bg-background/surface)`);
+        }
       });
     },
   },

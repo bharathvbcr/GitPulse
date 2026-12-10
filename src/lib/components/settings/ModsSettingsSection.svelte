@@ -120,7 +120,8 @@
       />
       <button
         type="button"
-        class="gp-btn-primary"
+        class="gp-btn"
+        data-variant="primary"
         data-size="sm"
         disabled={busy || !installSource.trim()}
         onclick={() => void install()}

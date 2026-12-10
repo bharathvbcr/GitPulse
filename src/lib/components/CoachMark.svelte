@@ -78,7 +78,7 @@
           <button
             type="button"
             onclick={dismiss}
-            class="gp-btn-primary px-2.5! text-micro! font-semibold!" data-size="sm"
+            class="gp-btn text-micro!" data-variant="primary" data-size="sm"
           >
             Got it
           </button>

@@ -1417,7 +1417,7 @@
         <span class="whitespace-nowrap font-medium text-meta">{info.label}</span>
         <span class="text-micro tabular-nums font-mono opacity-70">({info.tabCount})</span>
         {#if info.isDirty}
-          <span class="w-1.5 h-1.5 rounded-full bg-warn shadow-[0_0_6px_rgb(251_191_36/0.8)] shrink-0" title="{info.label} has uncommitted changes"></span>
+          <span class="w-1.5 h-1.5 rounded-full bg-warn shadow-[0_0_6px_rgb(var(--c-warn)/0.8)] shrink-0" title="{info.label} has uncommitted changes"></span>
         {/if}
         {#if info.conflictedCount > 0}
           <span class="text-warn text-micro font-mono shrink-0" title="{info.conflictedCount} conflicted files in {info.label}">{info.conflictedCount}</span>
@@ -1578,7 +1578,7 @@
       <button type="button" class="shrink-0 grid place-items-center w-5 h-5 rounded-full hover:bg-warn/15 focus-visible:ring-1 focus-visible:ring-accent"
         title="Preview uncommitted changes in {tab.label}" aria-label="Preview uncommitted changes in {tab.label}"
         onclick={() => void repoStore.previewUncommitted(tab.path)}>
-        <span class="w-1.5 h-1.5 rounded-full bg-warn shadow-[0_0_6px_rgb(251_191_36/0.8)]"></span>
+        <span class="w-1.5 h-1.5 rounded-full bg-warn shadow-[0_0_6px_rgb(var(--c-warn)/0.8)]"></span>
       </button>
     {/if}
     <button
@@ -1725,7 +1725,7 @@
           tabindex="-1"
           title="Preview uncommitted changes in {member.name}" aria-label="Preview uncommitted changes in {member.name}"
           onclick={() => void repoStore.previewUncommitted(current.path)}>
-          <span class="w-1.5 h-1.5 rounded-full bg-warn shadow-[0_0_6px_rgb(251_191_36/0.8)]"></span>
+          <span class="w-1.5 h-1.5 rounded-full bg-warn shadow-[0_0_6px_rgb(var(--c-warn)/0.8)]"></span>
         </button>
       {/if}
       <button
