@@ -11,6 +11,13 @@ export type MaviTarget =
 /** Backend agent runtime powering a Mavi thread (`MaviBackend` in session.rs). */
 export type MaviBackend = "claude" | "codex" | "acp";
 
+/** Static capability flags for a Mavi backend (`MaviBackendCapabilities` in session.rs). */
+export interface MaviBackendCapabilities {
+  readonly supports_ssh: boolean;
+  readonly supports_attachments: boolean;
+  readonly supports_live_mode_switch: boolean;
+}
+
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
 
@@ -18,6 +25,7 @@ export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
 export interface MaviSummary {
   readonly id: string;
   readonly backend: MaviBackend;
+  readonly capabilities: MaviBackendCapabilities;
   readonly target: MaviTarget;
   readonly mode: string;
   readonly model: string | null;

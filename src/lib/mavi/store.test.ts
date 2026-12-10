@@ -42,14 +42,29 @@ vi.mock("./client", () => ({
   },
   maviClient: {
     list: vi.fn(async () => host.live),
-    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => {
-      host.started.push(request);
-      host.nextId += 1;
-      const id = `s${host.nextId}`;
-      host.modes.set(id, request.mode);
-      const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
-      return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
-    }),
+    start: vi.fn(
+      async (request: {
+        repoPath?: string;
+        host?: string;
+        dir?: string;
+        mode: string;
+        resume?: string;
+        backend?: string;
+        launcherId?: string;
+      }) => {
+        host.started.push(request);
+        host.nextId += 1;
+        const id = `s${host.nextId}`;
+        host.modes.set(id, request.mode);
+        const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
+        const backend = request.backend ?? "claude";
+        const capabilities =
+          backend === "claude"
+            ? { supports_ssh: true, supports_attachments: true, supports_live_mode_switch: true }
+            : { supports_ssh: false, supports_attachments: false, supports_live_mode_switch: false };
+        return summary(id, { backend, capabilities, target, mode: request.mode, conversation_id: request.resume ?? null });
+      },
+    ),
     events: vi.fn(async (id: string) => ({
       entries: host.replays.get(id)?.entries ?? [],
       summary: summary(id, { mode: host.modes.get(id) ?? "ask" }),
@@ -84,6 +99,11 @@ function summary(id: string, extra: Record<string, unknown> = {}): MaviSummary {
   return {
     id,
     backend: "claude",
+    capabilities: {
+      supports_ssh: true,
+      supports_attachments: true,
+      supports_live_mode_switch: true,
+    },
     target: { kind: "local", root: "/repo" },
     mode: "ask",
     model: null,
@@ -874,5 +894,38 @@ describe("maviStore panes and shared context", () => {
       ],
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+  });
+
+  it("threads backend and launcherId through create and resume, showing a non-replay notice for Codex/ACP", async () => {
+    const store = await freshStore();
+    const key = await store.create({
+      target: local,
+      backend: "acp",
+      launcherId: "gemini-acp",
+      mode: "edit",
+      firstMessage: "Inspect the parser",
+    });
+
+    expect(host.started[0]).toMatchObject({
+      repoPath: "/repo",
+      backend: "acp",
+      launcherId: "gemini-acp",
+      mode: "edit",
+    });
+    expect(store.record(key)?.backend).toBe("acp");
+    expect(store.record(key)?.launcherId).toBe("gemini-acp");
+
+    host.status!(summary("s1", { backend: "acp", conversation_id: "acp:sess-99", phase: "ended" }));
+    expect(store.record(key)?.conversationId).toBe("acp:sess-99");
+
+    await store.resume(key);
+    expect(host.started[1]).toMatchObject({
+      repoPath: "/repo",
+      backend: "acp",
+      launcherId: "gemini-acp",
+      resume: "acp:sess-99",
+    });
+    const notices = store.timelines[key]!.items.filter((i) => i.kind === "notice");
+    expect(notices.some((n) => n.kind === "notice" && n.text.includes("does not replay prior turns locally"))).toBe(true);
   });
 });

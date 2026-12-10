@@ -232,37 +232,43 @@ describe("filterRepoFiles", () => {
 });
 
 describe("buildAgentModelOptions & filterAgentModels", () => {
-  it("builds default entries for both agents, deduplicates Claude aliases, and appends Antigravity models", () => {
+  it("builds default entries for Claude, Codex, and active ACP profiles, deduplicating models", () => {
     const options = buildAgentModelOptions({
       claude: [
         { id: "opus", label: "Claude Opus" },
         { id: "claude-sonnet-4-5", label: "Sonnet 4.5" },
       ],
-      agy: [
-        { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },
-        { id: "gemini-2.5-pro", label: "Duplicate" },
-        { id: "claude-sonnet-4-thinking", label: null },
+      codex: [
+        { id: "o4-mini", label: "o4-mini" },
+        { id: "o4-mini", label: "Duplicate" },
+        { id: "gpt-5-codex", label: null },
+      ],
+      acpProfiles: [
+        { id: "gemini-acp", label: "Gemini ACP", binary: "gemini", mode: "acp" },
+        { id: "shell-only", label: "Shell Profile", binary: "zsh", mode: "terminal" },
+        { id: "gemini-acp", label: "Duplicate ACP", binary: "gemini", mode: "acp" },
       ],
     });
 
     const defaults = options.filter((o) => o.isAgentDefault);
-    expect(defaults.map((d) => ({ agent: d.agent, label: d.label, model: d.model }))).toEqual([
-      { agent: "claude", label: "Claude Code", model: null },
-      { agent: "agy", label: "Antigravity", model: null },
+    expect(defaults.map((d) => ({ agent: d.agent, label: d.label, model: d.model, launcherId: d.launcherId ?? null }))).toEqual([
+      { agent: "claude", label: "Claude Code", model: null, launcherId: null },
+      { agent: "codex", label: "Codex", model: null, launcherId: null },
+      { agent: "acp", label: "Gemini ACP", model: null, launcherId: "gemini-acp" },
     ]);
 
     const claudeIds = options.filter((o) => o.agent === "claude" && !o.isAgentDefault).map((o) => o.model);
     expect(claudeIds).toEqual(["fable", "opus", "sonnet", "haiku", "claude-sonnet-4-5"]);
     expect(options.find((o) => o.id === "claude:opus")?.label).toBe("Claude Opus");
 
-    const agyModels = options.filter((o) => o.agent === "agy" && !o.isAgentDefault);
-    expect(agyModels.map((o) => o.model)).toEqual(["gemini-2.5-pro", "claude-sonnet-4-thinking"]);
-    expect(agyModels[1]?.label).toBe("claude-sonnet-4-thinking");
+    const codexModels = options.filter((o) => o.agent === "codex" && !o.isAgentDefault);
+    expect(codexModels.map((o) => o.model)).toEqual(["o4-mini", "gpt-5-codex"]);
+    expect(codexModels[1]?.label).toBe("gpt-5-codex");
   });
 
-  it("still provides Claude fallback aliases and Antigravity default when catalogs are empty", () => {
+  it("still provides Claude fallback aliases and Codex default when catalogs are empty", () => {
     const options = buildAgentModelOptions({});
-    expect(options.some((o) => o.agent === "agy" && o.isAgentDefault)).toBe(true);
+    expect(options.some((o) => o.agent === "codex" && o.isAgentDefault)).toBe(true);
     expect(options.filter((o) => o.agent === "claude" && !o.isAgentDefault).map((o) => o.model)).toEqual([
       "fable",
       "opus",
@@ -273,12 +279,14 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
 
   it("filters across agent, agentLabel, model, label, and detail with default limit 14", () => {
     const options = buildAgentModelOptions({
-      agy: Array.from({ length: 16 }, (_, i) => ({ id: `agy-model-${i}`, label: `Model ${i}` })),
+      codex: Array.from({ length: 16 }, (_, i) => ({ id: `codex-model-${i}`, label: `Model ${i}` })),
+      acpProfiles: [{ id: "opencode", label: "OpenCode", binary: "opencode", mode: "acp" }],
     });
 
     expect(filterAgentModels(options, "")).toHaveLength(14);
-    expect(filterAgentModels(options, "antigravity").every((o) => o.agent === "agy")).toBe(true);
+    expect(filterAgentModels(options, "codex").every((o) => o.agent === "codex")).toBe(true);
+    expect(filterAgentModels(options, "opencode").map((o) => o.id)).toEqual(["acp:opencode"]);
     expect(filterAgentModels(options, "opus").map((o) => o.id)).toEqual(["claude:opus"]);
-    expect(filterAgentModels(options, "agy-model-12").map((o) => o.model)).toEqual(["agy-model-12"]);
+    expect(filterAgentModels(options, "codex-model-12").map((o) => o.model)).toEqual(["codex-model-12"]);
   });
 });

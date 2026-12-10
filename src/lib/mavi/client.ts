@@ -7,6 +7,8 @@ import { invoke } from "../ipc/invoke";
 import type {
   MaviAttachmentInfo,
   MaviAttachmentInput,
+  MaviBackend,
+  MaviBackendCapabilities,
   MaviConversationCheck,
   MaviEntry,
   MaviEventPayload,
@@ -49,6 +51,22 @@ export function maviModesFor(remote: boolean): readonly (typeof MAVI_MODES)[numb
   return remote ? MAVI_MODES.filter((m) => MAVI_SSH_MODES.includes(m.id)) : MAVI_MODES;
 }
 
+/** Static capability flags for a backend, mirroring `MaviBackend::capabilities` in session.rs. */
+export function maviCapabilitiesFor(backend: MaviBackend): MaviBackendCapabilities {
+  if (backend === "claude") {
+    return {
+      supports_ssh: true,
+      supports_attachments: true,
+      supports_live_mode_switch: true,
+    };
+  }
+  return {
+    supports_ssh: false,
+    supports_attachments: false,
+    supports_live_mode_switch: false,
+  };
+}
+
 export interface StartRequest {
   repoPath?: string;
   host?: string;
@@ -59,6 +77,10 @@ export interface StartRequest {
   resume?: string;
   /** The page's `ThreadRecord.key`: names the thread that owns terminal tabs its agent starts. */
   threadKey?: string;
+  /** Backend runtime to spawn; defaults to Claude Code when omitted. */
+  backend?: MaviBackend;
+  /** Custom launcher profile id from tools.json when `backend === "acp"`. */
+  launcherId?: string;
 }
 
 export type Probe = MaviProbe;

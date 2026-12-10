@@ -78,6 +78,35 @@ describe("thread records in storage", () => {
     writeThreadRecords(null, [record("a")]);
     writeThreadRecords({ getItem: () => null, setItem: () => { throw new Error("full"); } }, [record("a")]);
   });
+
+  it("persists backend, launcherId, and non-UUID Codex/ACP conversation identifiers across reloads", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("codex-thread", {
+        backend: "codex",
+        conversationId: "thr_codex_987654",
+        lastActivityAt: 20,
+      }),
+      record("acp-thread", {
+        backend: "acp",
+        launcherId: "gemini-acp",
+        conversationId: "acp:session-42",
+        lastActivityAt: 10,
+      }),
+      record("bad-acp-id", {
+        backend: "acp",
+        launcherId: "gemini-acp",
+        conversationId: "bad id with spaces!",
+        lastActivityAt: 5,
+      }),
+    ]);
+    const loaded = readThreadRecords(storage);
+    expect(loaded.map((r) => ({ key: r.key, backend: r.backend, launcherId: r.launcherId, conversationId: r.conversationId }))).toEqual([
+      { key: "codex-thread", backend: "codex", launcherId: undefined, conversationId: "thr_codex_987654" },
+      { key: "acp-thread", backend: "acp", launcherId: "gemini-acp", conversationId: "acp:session-42" },
+      { key: "bad-acp-id", backend: "acp", launcherId: "gemini-acp", conversationId: null },
+    ]);
+  });
 });
 
 describe("labels", () => {

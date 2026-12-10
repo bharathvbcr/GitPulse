@@ -44,7 +44,8 @@
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
-  import { maviClient, type MaviModeId } from "../../mavi/client";
+  import { maviCapabilitiesFor, maviClient, type MaviModeId } from "../../mavi/client";
+  import type { ComposerAgentKind } from "../../mavi/composerTriggers";
   import {
     MAX_MAVI_ATTACHMENTS,
     attachmentDraftFromInfo,
@@ -116,7 +117,12 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
-  let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
+  let pendingHandoff = $state<{
+    agent: ComposerAgentKind;
+    model: string | null;
+    launcherId?: string | null;
+    label?: string;
+  } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
@@ -144,7 +150,8 @@
   // thread from the rail, or a hand-off to another agent.
   let prefill = $state("");
   let preferWorktree = $state(false);
-  let initialAgent = $state<"claude" | "agy" | undefined>(undefined);
+  let initialAgent = $state<ComposerAgentKind | undefined>(undefined);
+  let initialLauncherId = $state<string | null>(null);
   let initialModel = $state<string | undefined>(undefined);
   let handoffAttachments = $state<readonly MaviAttachmentDraft[] | undefined>(undefined);
   let composeId = $state(0);
@@ -155,6 +162,7 @@
     prefill = request.message;
     preferWorktree = request.newWorktree;
     initialAgent = undefined;
+    initialLauncherId = null;
     initialModel = undefined;
     handoffAttachments = undefined;
     pendingHandoff = null;
@@ -166,6 +174,7 @@
     prefill = "";
     preferWorktree = false;
     initialAgent = undefined;
+    initialLauncherId = null;
     initialModel = undefined;
     handoffAttachments = undefined;
     pendingHandoff = null;
@@ -281,8 +290,13 @@
     }
   }
 
-  function handlePickAgentModel(nextAgent: "claude" | "agy", nextModel: string | null) {
-    pendingHandoff = { agent: nextAgent, model: nextModel };
+  function handlePickAgentModel(
+    nextAgent: ComposerAgentKind,
+    nextModel: string | null,
+    nextLauncherId: string | null = null,
+    nextLabel?: string,
+  ) {
+    pendingHandoff = { agent: nextAgent, model: nextModel, launcherId: nextLauncherId, label: nextLabel };
   }
 
   function confirmHandoff() {
@@ -293,6 +307,7 @@
     prefill = draft;
     preferWorktree = false;
     initialAgent = chosen.agent;
+    initialLauncherId = chosen.launcherId ?? null;
     initialModel = chosen.model ?? "";
     handoffAttachments = record ? maviStore.draftAttachments[record.key] : undefined;
     pendingHandoff = null;
@@ -383,6 +398,10 @@
       return true;
     }
     if (record && running) {
+      if (!capabilities.supports_attachments) {
+        toastStore.info(`${backendLabel} does not support file attachments.`);
+        return true;
+      }
       void attachPathsToThread(record.key, paths);
       return true;
     }
@@ -436,7 +455,11 @@
       if (showNew) {
         void newThreadRef?.attachFiles(files);
       } else if (record && running) {
-        void attachBrowserFilesToThread(record.key, files);
+        if (!capabilities.supports_attachments) {
+          toastStore.info(`${backendLabel} does not support file attachments.`);
+        } else {
+          void attachBrowserFilesToThread(record.key, files);
+        }
       } else {
         toastStore.info("Resume this thread to attach files");
       }
@@ -445,6 +468,11 @@
 
   let record = $derived(threadKey ? maviStore.record(threadKey) : undefined);
   let summary = $derived(record ? maviStore.summaryOf(record) : null);
+  let backend = $derived(summary?.backend ?? record?.backend ?? "claude");
+  let capabilities = $derived(summary?.capabilities ?? maviCapabilitiesFor(backend));
+  let backendLabel = $derived(
+    backend === "codex" ? "Codex" : backend === "acp" ? (record?.launcherId ?? "ACP") : "Claude Code",
+  );
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
   let moved = $derived(!!record?.movedToTerminalAt);
@@ -715,7 +743,7 @@
               </div>
               <h1 class="text-base font-semibold text-textPrimary">Work with an agent in a conversation</h1>
               <p class="text-xs text-textMuted mt-1.5 leading-relaxed">
-                Start with Claude Code or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
+                Start with Claude Code, Codex, or custom ACP agents as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
               </p>
             </div>
           {:else}
@@ -727,6 +755,7 @@
               {prefill}
               {preferWorktree}
               {initialAgent}
+              {initialLauncherId}
               {initialModel}
               initialAttachments={handoffAttachments}
               dropActive={osDropActive || inAppDropActive}
@@ -792,6 +821,9 @@
             onDropFiles={(files) => attachBrowserFilesToThread(record.key, files)}
             mode={record.mode as MaviModeId}
             remote={record.target.kind === "ssh"}
+            supportsAttachments={capabilities.supports_attachments}
+            supportsLiveModeSwitch={capabilities.supports_live_mode_switch}
+            {backendLabel}
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
