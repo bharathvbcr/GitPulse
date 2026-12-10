@@ -317,6 +317,7 @@ mod tests {
                 vec![Unavailable::ConeIncomplete {
                     depth: 3,
                     reached: 7,
+                    reason: None,
                 }],
             ),
             "head",
@@ -336,6 +337,31 @@ mod tests {
             response.walk_incomplete
         );
         assert_eq!(scope.refusals.len(), 1);
+    }
+
+    #[test]
+    fn specific_cone_reason_surfaces_in_suspects_walk_incomplete_and_refusals() {
+        let (response, scope) = to_response(
+            report(
+                vec![suspect()],
+                vec![Unavailable::ConeIncomplete {
+                    depth: 1,
+                    reached: 4,
+                    reason: Some("walk stopped at depth cap 1".into()),
+                }],
+            ),
+            "head",
+            "base",
+        );
+        assert!(response.available);
+        let note = response
+            .walk_incomplete
+            .as_deref()
+            .expect("expected walk_incomplete note");
+        assert!(note.contains("walk stopped at depth cap 1"));
+        assert!(!note.contains("stopped at depth 1 having reached"));
+        assert_eq!(scope.refusals.len(), 1);
+        assert!(scope.refusals[0].contains("walk stopped at depth cap 1"));
     }
 
     /// A refusal that leaves nothing to report wins over any partial one, so
