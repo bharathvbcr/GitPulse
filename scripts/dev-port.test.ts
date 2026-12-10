@@ -281,7 +281,7 @@ describe("tauri config helpers", () => {
 
   it("keeps generated dev CSP in lockstep with tauri.conf.json at the preferred port", () => {
     const conf = JSON.parse(
-      readFileSync(path.join(repoRoot, "src-tauri/tauri.conf.json"), "utf8"),
+      readFileSync(path.join(repoRoot, "src-tauri/waylode-desktop/tauri.conf.json"), "utf8"),
     ) as { app: { security: { devCsp: Record<string, string> } } };
     expect(devCspForPort(PREFERRED_DEV_PORT)).toEqual(conf.app.security.devCsp);
   });
@@ -295,7 +295,7 @@ describe("tauri config helpers", () => {
    */
   it("admits remote https pictures and nothing else remote", () => {
     const conf = JSON.parse(
-      readFileSync(path.join(repoRoot, "src-tauri/tauri.conf.json"), "utf8"),
+      readFileSync(path.join(repoRoot, "src-tauri/waylode-desktop/tauri.conf.json"), "utf8"),
     ) as { app: { security: { csp: Record<string, string>; devCsp: Record<string, string> } } };
     const policies: Record<string, string>[] = [conf.app.security.csp, conf.app.security.devCsp, devCspForPort(5181)];
     for (const csp of policies) {
@@ -673,7 +673,7 @@ describe("live ports", () => {
 
 describe("PREFERRED_DEV_PORT", () => {
   it("stays aligned with src-tauri/tauri.conf.json build.devUrl", () => {
-    const confPath = path.join(repoRoot, "src-tauri", "tauri.conf.json");
+    const confPath = path.join(repoRoot, "src-tauri", "waylode-desktop", "tauri.conf.json");
     const conf = JSON.parse(readFileSync(confPath, "utf8")) as {
       build?: { devUrl?: string };
     };

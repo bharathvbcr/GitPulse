@@ -14,7 +14,7 @@ mod hermetic_env;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
-use waylode_lib::procguard::LockedSpawn;
+use waylode_core::procguard::LockedSpawn;
 
 fn mcp_bin() -> &'static str {
     env!("CARGO_BIN_EXE_waylode-mcp")
@@ -275,9 +275,9 @@ fn run_one_shot_with(
         .env("GITPULSE_LOG_DIR", log_dir.path())
         // Not the terminal this test runs in: a terminal tool acts for the
         // GitPulse terminal named here, and the tests must not depend on one.
-        .env_remove(waylode_lib::terminal::TERMINAL_SESSION_ENV)
-        .env_remove(waylode_lib::alerts::bridge::SESSION_ENV)
-        .env_remove(waylode_lib::terminal::orchestrate::SESSION_TOKEN_ENV)
+        .env_remove(waylode_core::terminal::TERMINAL_SESSION_ENV)
+        .env_remove(waylode_core::alerts::bridge::SESSION_ENV)
+        .env_remove(waylode_core::terminal::orchestrate::SESSION_TOKEN_ENV)
         .spawn_locked()
         .unwrap_or_else(|e| panic!("spawn {}: {e}", mcp_bin()));
     let drain = |mut pipe: Box<dyn std::io::Read + Send>| {
@@ -356,8 +356,8 @@ fn a_timed_out_call_leaves_no_git_child_behind() {
     // Persist the grant so the out-of-process `gitpulse-mcp` shares the
     // hermetic trust decision.
     let repo_str = repo.path().to_str().expect("utf-8 path");
-    let preview = waylode_lib::repository_trust::inspect(repo_str).expect("inspect repo");
-    waylode_lib::repository_trust::grant(repo_str, &preview.identity, true).expect("trust");
+    let preview = waylode_core::repository_trust::inspect(repo_str).expect("inspect repo");
+    waylode_core::repository_trust::grant(repo_str, &preview.identity, true).expect("trust");
     let stub = tempfile::tempdir().expect("stub dir");
     let pids = stub.path().join("pids");
     let script = stub.path().join("git");
@@ -759,7 +759,7 @@ impl Session {
             let tools_json = home.join("tools.json");
             std::fs::write(&tools_json, r#"{"version":1,"mcp":{"awake":true}}"#)
                 .expect("write tools.json");
-            command.env(waylode_lib::tool_config::TOOL_CONFIG_ENV, tools_json);
+            command.env(waylode_core::tool_config::TOOL_CONFIG_ENV, tools_json);
         })
     }
 

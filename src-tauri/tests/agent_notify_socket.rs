@@ -245,7 +245,7 @@ fn every_event_the_shipped_manifest_routes_survives_the_process_boundary() {
     // Read from the manifest a host will actually install, not from a list
     // here: the failure this catches is a matcher added to the plugin that the
     // binary refuses, which looks exactly like notifications not working.
-    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let manifest = std::path::Path::new(env!("WAYLODE_TAURI_ROOT"))
         .parent()
         .unwrap()
         .join("plugins/waylode/hooks/hooks.json");

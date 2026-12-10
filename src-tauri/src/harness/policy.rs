@@ -978,7 +978,7 @@ mod contract_tests {
 
     fn load() -> CasesFile {
         let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
+            env!("WAYLODE_TAURI_ROOT"),
             "/../contracts/verdict.cases.json"
         );
         let raw = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("reading {path}: {e}"));

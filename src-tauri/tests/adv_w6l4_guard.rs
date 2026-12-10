@@ -141,7 +141,7 @@ mod guard {
         /// verdicts live in `str_tail_slices.rs`'s `VENDORED_ALLOWED`).
         #[test]
         fn BREAK_vendored_crates_linked_into_the_binary_are_not_scanned() {
-            let vendored = Path::new(env!("CARGO_MANIFEST_DIR")).join("vendored");
+            let vendored = Path::new(env!("WAYLODE_TAURI_ROOT")).join("vendored");
             let (found, walked) = scan_tree(&vendored);
             assert!(walked > 50, "walked {walked} vendored files");
             assert!(!found.is_empty(), "the vendored scan reaches its sites");

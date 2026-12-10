@@ -555,7 +555,7 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   // a fresh random build id (scripts/app-version.mjs), so two frontend builds would put a
   // different frontend in each half of the app. The frontend is built once and shared.
   expect(workflow).not.toContain("args: '--target universal-apple-darwin'");
-  const conf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+  const conf = JSON.parse(readFileSync(new URL("../src-tauri/waylode-desktop/tauri.conf.json", import.meta.url), "utf8"));
   // What the compile jobs turn off. If the hook is renamed or moved, this is the reminder.
   expect(conf.build.beforeBuildCommand).toBe("bun run build");
 

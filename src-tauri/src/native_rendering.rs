@@ -699,7 +699,7 @@ mod tests {
 
     #[test]
     fn the_threshold_is_the_one_window_vibrancy_gates_on() {
-        let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"))
+        let source = std::fs::read_to_string(concat!(env!("WAYLODE_TAURI_ROOT"), "/Cargo.lock"))
             .expect("Cargo.lock");
         // Pin the library version the threshold was read from. A bump has to
         // re-read `MIN_APPKIT_VERSION_LIQUID_GLASS` before this number is

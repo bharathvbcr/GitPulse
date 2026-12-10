@@ -21,19 +21,21 @@ import { describe, expect, it } from "vitest";
  * function of cargo's target ordering.
  */
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const CARGO = readFileSync(path.join(REPO, "src-tauri", "Cargo.toml"), "utf8");
-const TAURI_CONF = JSON.parse(readFileSync(path.join(REPO, "src-tauri", "tauri.conf.json"), "utf8"));
+const DESKTOP_CARGO = readFileSync(path.join(REPO, "src-tauri", "waylode-desktop", "Cargo.toml"), "utf8");
+const CORE_CARGO = readFileSync(path.join(REPO, "src-tauri", "waylode-core", "Cargo.toml"), "utf8");
+const CARGO = `${DESKTOP_CARGO}\n${CORE_CARGO}`;
+const TAURI_CONF = JSON.parse(readFileSync(path.join(REPO, "src-tauri", "waylode-desktop", "tauri.conf.json"), "utf8"));
 
-/** Every `[[bin]]` block's name and path. */
+/** Every `[[bin]]` block's name and normalized path across workspace members. */
 function declaredBinaries(): { name: string; path: string }[] {
   return [...CARGO.matchAll(/\[\[bin\]\]\s*\nname\s*=\s*"([^"]+)"\s*\npath\s*=\s*"([^"]+)"/g)].map(
-    (m) => ({ name: m[1], path: m[2] }),
+    (m) => ({ name: m[1], path: m[2].replace(/^\.\.\//, "") }),
   );
 }
 
-/** The binary Cargo selects for a bare `cargo run`. */
+/** The binary Cargo selects for a bare `cargo run` in waylode-desktop. */
 function packageDefaultRun(): string | undefined {
-  const packageSection = CARGO.match(/\[package\]([\s\S]*?)(?=\n\[|$)/)?.[1];
+  const packageSection = DESKTOP_CARGO.match(/\[package\]([\s\S]*?)(?=\n\[|$)/)?.[1];
   return packageSection?.match(/^\s*default-run\s*=\s*"([^"]+)"\s*$/m)?.[1];
 }
 

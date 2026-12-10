@@ -163,7 +163,7 @@ impl OutputSlot {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gui"))]
 mod tests {
     use super::*;
 

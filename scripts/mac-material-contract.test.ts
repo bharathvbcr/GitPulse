@@ -31,9 +31,9 @@ import { describe, expect, it } from "vitest";
 const componentsDir = fileURLToPath(new URL("../src/lib/components/", import.meta.url));
 const css = readFileSync(new URL("../src/app.css", import.meta.url), "utf8");
 const cargoToml = readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8");
-const baseConf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+const baseConf = JSON.parse(readFileSync(new URL("../src-tauri/waylode-desktop/tauri.conf.json", import.meta.url), "utf8"));
 const macConf = JSON.parse(
-  readFileSync(new URL("../src-tauri/tauri.macos.conf.json", import.meta.url), "utf8"),
+  readFileSync(new URL("../src-tauri/waylode-desktop/tauri.macos.conf.json", import.meta.url), "utf8"),
 );
 
 function svelteFiles(dir: string): string[] {
@@ -313,7 +313,7 @@ describe("macOS material", () => {
    */
   const WINDOWS_ONLY_WINDOW_KEYS = ["additionalBrowserArgs"];
   const winConf = JSON.parse(
-    readFileSync(new URL("../src-tauri/tauri.windows.conf.json", import.meta.url), "utf8"),
+    readFileSync(new URL("../src-tauri/waylode-desktop/tauri.windows.conf.json", import.meta.url), "utf8"),
   );
 
   it("keeps WebView2-only window keys out of the base and macOS configs", () => {

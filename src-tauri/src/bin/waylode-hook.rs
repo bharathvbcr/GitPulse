@@ -2,7 +2,7 @@
 //!
 //! One binary, dispatched by its first argument, reading the host's hook JSON
 //! on stdin and writing hook JSON on stdout. Every decision lives in
-//! `waylode_lib::hooks` so the contract is unit-tested rather than only
+//! `waylode_core::hooks` so the contract is unit-tested rather than only
 //! exercised by spawning this process.
 //!
 //! Two rules shape this file:
@@ -38,13 +38,13 @@
 
 use std::io;
 
-use waylode_lib::hooks::{self, HELP_FLAGS, IDENTITY_FLAGS, SUBCOMMANDS};
+use waylode_core::hooks::{self, HELP_FLAGS, IDENTITY_FLAGS, SUBCOMMANDS};
 
 fn main() {
     // A hook runs git for the user's own agent, so it spends the per-user
     // spawn budget the app and the agent servers spend. First, before any
     // spawn builds the gate; this only records the choice and blocks on nothing.
-    waylode_lib::engine::process::run_process_with_shared_spawn_budget();
+    waylode_core::engine::process::run_process_with_shared_spawn_budget();
     // A build leased through this binary (`cargo` or `go` through the app's
     // `lease-bin` links, or `gitpulse-hook lease -- <program>`) may wait for a
     // slot for hours and then becomes the build. It must start no hook
@@ -63,20 +63,20 @@ fn main() {
     // budget on the whole process, and a hook killed after its decision was
     // printed loses the decision. A slot a call still holds is left to the
     // sweep and the next process.
-    waylode_lib::harness::sidecar::shutdown_for_hook_exit();
+    waylode_core::harness::sidecar::shutdown_for_hook_exit();
     // The decision is already on stdout. Anything a check abandoned at its
     // deadline is still running: a `git status` or the harness sidecar, in its
     // own process group, able to hold `.git/index.lock` after the hook is gone.
     // `process::exit` runs no destructor, so they are taken down here, as the
     // servers do. Free when nothing is registered; otherwise one `CHILD_GRACE`.
-    let sweep = waylode_lib::procguard::reap_all(waylode_lib::procguard::CHILD_GRACE);
+    let sweep = waylode_core::procguard::reap_all(waylode_core::procguard::CHILD_GRACE);
     if !sweep.is_complete() {
         log::warn!(target: "hook", "{}", sweep.describe());
     }
     // Not a bare return: a hook that finished while a caught signal was still
     // being swept would exit out from under it, leaving the git or harness
     // subprocess the sweep was killing.
-    waylode_lib::procguard::exit(code);
+    waylode_core::procguard::exit(code);
 }
 
 /// Runs the hook and returns its exit code, which is 0 when a judging hook
@@ -127,15 +127,15 @@ fn strip_host_agy_flag(raw_args: &[String]) -> (bool, Vec<String>) {
 /// Runs one hook invocation and returns its exit code, which
 /// [`hooks::diagnostic`] fixes at 0 for every outcome it reports.
 fn decide() -> i32 {
-    waylode_lib::logging::init();
-    waylode_lib::logging::install_panic_hook();
+    waylode_core::logging::init();
+    waylode_core::logging::install_panic_hook();
     // A host that decides a hook has taken too long kills it, and the git or
     // harness subprocess a check was in the middle of would otherwise carry
     // on unattached. The cost is one pipe and one thread, well under the
     // startup this file is written to protect. Not logged at startup like the
     // servers do: stderr is the host's debug channel and a line on every
     // matching tool call would drown the ones that matter.
-    let _ = waylode_lib::procguard::install_signal_handlers();
+    let _ = waylode_core::procguard::install_signal_handlers();
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let (flag_is_agy, args) = strip_host_agy_flag(&raw_args);
@@ -289,7 +289,7 @@ fn decide() -> i32 {
 /// deliver it on, and exiting non-zero would block the user's tool call over a
 /// message we could not send.
 fn emit(payload: String) {
-    let result = waylode_lib::output::BoundedOutput::new(
+    let result = waylode_core::output::BoundedOutput::new(
         io::stdout(),
         "waylode-hook-stdout",
         hooks::MAX_INPUT_BYTES,
@@ -308,7 +308,7 @@ fn emit(payload: String) {
 /// has already happened and it is the host that decides what an unread
 /// reminder is worth.
 fn emit_stderr(payload: String) {
-    let result = waylode_lib::output::BoundedOutput::new(
+    let result = waylode_core::output::BoundedOutput::new(
         io::stderr(),
         "waylode-hook-stderr",
         hooks::MAX_INPUT_BYTES,
@@ -400,7 +400,7 @@ Close options:
 /// `GITPULSE_ORCHESTRATE_CALLER`) when the host set one (an invalid value is an
 /// error), otherwise `ext-<ppid>`.
 fn external_hook_caller_id(env_caller: Option<&str>) -> Result<String, String> {
-    waylode_lib::terminal::orchestrate::standalone_caller_id_from(env_caller, || {
+    waylode_core::terminal::orchestrate::standalone_caller_id_from(env_caller, || {
         #[cfg(unix)]
         {
             format!("ext-{}", std::os::unix::process::parent_id())
@@ -418,7 +418,7 @@ fn external_hook_caller_id(env_caller: Option<&str>) -> Result<String, String> {
 #[allow(clippy::large_enum_variant)]
 enum TermCliOutcome {
     Help(String),
-    Call(waylode_lib::terminal::orchestrate::OrchestrateCall),
+    Call(waylode_core::terminal::orchestrate::OrchestrateCall),
 }
 
 /// Repository root, caller session id, caller token, and the standalone caller name.
@@ -484,7 +484,7 @@ fn parse_term_cli_with(
     env_session_token: Option<&str>,
     env_caller: Option<&str>,
 ) -> Result<TermCliOutcome, String> {
-    use waylode_lib::terminal::orchestrate::OrchestrateCall;
+    use waylode_core::terminal::orchestrate::OrchestrateCall;
 
     let Some(verb) = args.first().map(String::as_str) else {
         return Ok(TermCliOutcome::Help(TERM_USAGE.to_owned()));
@@ -529,11 +529,11 @@ fn parse_term_cli_with(
             (None, None) => Ok((repo, None, None, Some(external_hook_caller_id(env_caller)?))),
             (Some(_), None) => Err(format!(
                 "missing caller session capability token: {} is not set",
-                waylode_lib::terminal::orchestrate::SESSION_TOKEN_ENV
+                waylode_core::terminal::orchestrate::SESSION_TOKEN_ENV
             )),
             (None, Some(_)) => Err(format!(
                 "missing caller terminal session id: {} is not set (pass --caller-session inside tests)",
-                waylode_lib::alerts::bridge::SESSION_ENV
+                waylode_core::alerts::bridge::SESSION_ENV
             )),
         }
     };
@@ -657,7 +657,7 @@ fn parse_term_cli_with(
                 rows,
                 cols,
                 agent: has_agent.then_some(
-                    waylode_lib::terminal::orchestrate::AgentLaunchOptions {
+                    waylode_core::terminal::orchestrate::AgentLaunchOptions {
                         model,
                         mode,
                         settings,
@@ -1179,8 +1179,8 @@ fn parse_term_cli_with(
     Ok(TermCliOutcome::Call(call))
 }
 
-fn call_repo_path(call: &waylode_lib::terminal::orchestrate::OrchestrateCall) -> &str {
-    use waylode_lib::terminal::orchestrate::OrchestrateCall;
+fn call_repo_path(call: &waylode_core::terminal::orchestrate::OrchestrateCall) -> &str {
+    use waylode_core::terminal::orchestrate::OrchestrateCall;
     match call {
         OrchestrateCall::Spawn { repo_path, .. }
         | OrchestrateCall::Exec { repo_path, .. }
@@ -1195,16 +1195,16 @@ fn call_repo_path(call: &waylode_lib::terminal::orchestrate::OrchestrateCall) ->
 }
 
 fn dispatch_term_call(
-    call: waylode_lib::terminal::orchestrate::OrchestrateCall,
+    call: waylode_core::terminal::orchestrate::OrchestrateCall,
 ) -> Result<serde_json::Value, String> {
-    waylode_lib::repository_trust::require(std::path::Path::new(call_repo_path(&call)))
+    waylode_core::repository_trust::require(std::path::Path::new(call_repo_path(&call)))
         .map_err(|e| e.into_message())?;
     #[cfg(target_os = "macos")]
     {
         static NEXT_TERM_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let profile = waylode_lib::tool_config::default_config_dir()
+        let profile = waylode_core::tool_config::default_config_dir()
             .ok_or_else(|| "GitPulse's profile directory is unknown (no HOME)".to_string())?;
-        let owner = waylode_lib::desktop::instance::reach_owner(
+        let owner = waylode_core::desktop::instance::reach_owner(
             &profile,
             std::time::Duration::from_secs(2),
         )
@@ -1228,27 +1228,27 @@ fn dispatch_term_call(
 fn run_term_cli(args: &[String]) -> i32 {
     let default_repo = std::env::current_dir()
         .ok()
-        .and_then(|cwd| waylode_lib::engine::git_cli::find_git_root(&cwd))
+        .and_then(|cwd| waylode_core::engine::git_cli::find_git_root(&cwd))
         .map(|p| p.to_string_lossy().into_owned());
-    let env_sid = waylode_lib::env_compat::var_compat(
-        waylode_lib::terminal::TERMINAL_SESSION_ENV,
-        waylode_lib::terminal::LEGACY_TERMINAL_SESSION_ENV,
+    let env_sid = waylode_core::env_compat::var_compat(
+        waylode_core::terminal::TERMINAL_SESSION_ENV,
+        waylode_core::terminal::LEGACY_TERMINAL_SESSION_ENV,
     )
     .map(|s| s.trim().to_owned())
     .filter(|s| !s.is_empty())
     .or_else(|| {
-        waylode_lib::env_compat::var_compat(
-            waylode_lib::alerts::bridge::SESSION_ENV,
-            waylode_lib::alerts::bridge::LEGACY_SESSION_ENV,
+        waylode_core::env_compat::var_compat(
+            waylode_core::alerts::bridge::SESSION_ENV,
+            waylode_core::alerts::bridge::LEGACY_SESSION_ENV,
         )
     });
-    let env_tok = waylode_lib::env_compat::var_compat(
-        waylode_lib::terminal::orchestrate::SESSION_TOKEN_ENV,
-        waylode_lib::terminal::orchestrate::LEGACY_SESSION_TOKEN_ENV,
+    let env_tok = waylode_core::env_compat::var_compat(
+        waylode_core::terminal::orchestrate::SESSION_TOKEN_ENV,
+        waylode_core::terminal::orchestrate::LEGACY_SESSION_TOKEN_ENV,
     );
-    let env_caller = waylode_lib::env_compat::var_compat(
-        waylode_lib::terminal::orchestrate::ORCHESTRATE_CALLER_ENV,
-        waylode_lib::terminal::orchestrate::LEGACY_ORCHESTRATE_CALLER_ENV,
+    let env_caller = waylode_core::env_compat::var_compat(
+        waylode_core::terminal::orchestrate::ORCHESTRATE_CALLER_ENV,
+        waylode_core::terminal::orchestrate::LEGACY_ORCHESTRATE_CALLER_ENV,
     );
 
     match parse_term_cli_with(
@@ -1290,7 +1290,7 @@ fn run_term_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use waylode_lib::terminal::orchestrate::OrchestrateCall;
+    use waylode_core::terminal::orchestrate::OrchestrateCall;
 
     fn vec_args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()

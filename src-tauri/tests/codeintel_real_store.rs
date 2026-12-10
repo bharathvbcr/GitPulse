@@ -15,7 +15,7 @@ use waylode_lib::codeintel;
 /// this one, found by walking up from this crate so a worktree under
 /// `.claude/worktrees/` finds it as well as a plain checkout does.
 fn real_repo() -> Option<String> {
-    let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let crate_dir = std::path::Path::new(env!("WAYLODE_TAURI_ROOT"));
     waylode_lib::tool_install::find_sibling(
         waylode_lib::tool_install::ExternalTool::Devmap,
         crate_dir,

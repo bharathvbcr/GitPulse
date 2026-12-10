@@ -14,7 +14,7 @@ import { describe, expect, it } from "vitest";
  * `cdylib` stays: windows-test-manifest-contract.test.ts pins it.
  */
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const cargo = readFileSync(path.join(REPO, "src-tauri", "Cargo.toml"), "utf8");
+const cargo = readFileSync(path.join(REPO, "src-tauri", "waylode-desktop", "Cargo.toml"), "utf8");
 
 function libCrateTypes(): string[] {
   const lib = cargo.match(/\[lib\]([\s\S]*?)(?=\n\[|$)/)?.[1] ?? "";

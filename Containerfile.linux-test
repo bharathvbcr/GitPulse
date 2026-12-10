@@ -10,16 +10,18 @@
 # Built and driven by `scripts/linux-podman.mjs` against a named Cargo target
 # volume so macOS host `target/` and `node_modules/` are never mutated.
 
-FROM ubuntu:22.04
+# Multi-stage layout:
+#   - `headless`: GTK/WebKit-free Ubuntu 22.04 image for `waylode-core` builds
+#     and tests (`podman build --target headless -f Containerfile.linux-test`).
+#   - `desktop` (default final stage): adds GTK 3, WebKitGTK 4.1, Xvfb, Weston,
+#     software GL, `tauri-driver`, `devmap`, and `manvi`.
+
+FROM ubuntu:22.04 AS headless
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG NODE_VERSION=22.14.0
 ARG BUN_VERSION=1.4.2
 ARG NEXTEST_VERSION=0.9.150
-ARG TAURI_DRIVER_VERSION=2.0.5
-ARG GO_VERSION=1.27.4
-ARG DEVMAP_REV=50c59247868fa3ffa0a9958ffefe97ce8e29e918
-ARG MANVI_REV=1b32e25ad3fdc3a9ceb7100a345b0fa885d6526f
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -32,24 +34,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xz-utils \
     build-essential \
     pkg-config \
-    libwebkit2gtk-4.1-dev \
-    webkit2gtk-driver \
-    libgtk-3-dev \
-    libxdo-dev \
     libssl-dev \
-    libayatana-appindicator3-dev \
-    librsvg2-dev \
-    xvfb \
-    xauth \
-    dbus-x11 \
-    weston \
-    libgl1-mesa-dri \
-    libegl1-mesa \
-    libgles2-mesa \
-    libgbm1 \
-    fonts-dejavu-core \
-    fonts-liberation \
-    fonts-noto-color-emoji \
+    lsof \
+    sqlite3 \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Git >= 2.36 (currently 2.56.x) from the official Launchpad git-core PPA
@@ -132,6 +119,44 @@ RUN set -eux; \
     rm -f /tmp/nextest.tar.gz; \
     cargo nextest --version
 
+RUN git config --system --add safe.directory /workspace
+
+# Runtime cache/target dirs backed by named Podman volumes.
+ENV CARGO_HOME=/cargo-home \
+    CARGO_TARGET_DIR=/cargo-target \
+    BUN_INSTALL_CACHE_DIR=/bun-cache
+
+WORKDIR /workspace
+
+FROM headless AS desktop
+
+ARG TAURI_DRIVER_VERSION=2.0.5
+ARG GO_VERSION=1.27.4
+ARG DEVMAP_REV=50c59247868fa3ffa0a9958ffefe97ce8e29e918
+ARG MANVI_REV=1b32e25ad3fdc3a9ceb7100a345b0fa885d6526f
+
+ENV CARGO_HOME=/opt/rust/cargo
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libwebkit2gtk-4.1-dev \
+    webkit2gtk-driver \
+    libgtk-3-dev \
+    libxdo-dev \
+    libayatana-appindicator3-dev \
+    librsvg2-dev \
+    xvfb \
+    xauth \
+    dbus-x11 \
+    weston \
+    libgl1-mesa-dri \
+    libegl1-mesa \
+    libgles2-mesa \
+    libgbm1 \
+    fonts-dejavu-core \
+    fonts-liberation \
+    fonts-noto-color-emoji \
+    && rm -rf /var/lib/apt/lists/*
+
 # Build pinned tauri-driver into /usr/local/bin.
 RUN set -eux; \
     cargo install --locked -j 4 --root /usr/local tauri-driver --version "${TAURI_DRIVER_VERSION}"; \
@@ -174,14 +199,8 @@ RUN set -eux; \
     command -v manvi; \
     manvi --version
 
-# Runtime utilities pre-installed on GitHub Actions Ubuntu runners that Rust
-# hygiene/SQLite tests invoke (`lsof` for `open_files_under`, `sqlite3` CLI).
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    lsof \
-    sqlite3 \
-    && rm -rf /var/lib/apt/lists/* \
-    && command -v lsof \
-    && command -v sqlite3
+# Runtime utilities pre-installed in the headless stage (`lsof`, `sqlite3`).
+RUN command -v lsof && command -v sqlite3
 
 # Helper wrapper that launches a command under either X11 (Xvfb + D-Bus) or
 # headless Wayland (Weston headless backend + D-Bus) and cleans up the server.

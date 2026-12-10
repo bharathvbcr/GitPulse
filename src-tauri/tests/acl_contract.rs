@@ -51,7 +51,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(env!("WAYLODE_TAURI_ROOT"))
         .parent()
         .expect("src-tauri has a parent")
         .to_path_buf()
@@ -469,7 +469,7 @@ fn a_scope_only_permission_grants_no_command() {
 // ---------------------------------------------------------------------------
 
 fn registered_commands() -> Vec<String> {
-    let lib = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
+    let lib = fs::read_to_string(Path::new(env!("WAYLODE_TAURI_ROOT")).join("src/lib.rs"))
         .expect("src/lib.rs");
     app_commands::handler_commands(&lib)
 }
@@ -480,7 +480,7 @@ fn permission_for(command: &str) -> String {
 
 /// App command permissions one capability file grants, as command names.
 fn app_commands_granted_by(file: &str) -> BTreeSet<String> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = Path::new(env!("WAYLODE_TAURI_ROOT"))
         .join("capabilities")
         .join(file);
     let json = read_json(&path);
@@ -662,7 +662,7 @@ fn the_status_popover_is_granted_only_the_commands_it_calls() {
 fn no_capability_grants_a_command_that_is_not_registered_twice_or_unscoped() {
     for file in ["default.json", "status-popover.json"] {
         let json = read_json(
-            &Path::new(env!("CARGO_MANIFEST_DIR"))
+            &Path::new(env!("WAYLODE_TAURI_ROOT"))
                 .join("capabilities")
                 .join(file),
         );

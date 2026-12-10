@@ -286,7 +286,7 @@ describe("a beta ships no rpm", () => {
   });
 
   it("prints a runner's bundle args at tauri.conf.json's version from the CLI", async () => {
-    const config = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8")) as { version: string };
+    const config = JSON.parse(readFileSync(new URL("../src-tauri/waylode-desktop/tauri.conf.json", import.meta.url), "utf8")) as { version: string };
     for (const platform of ["ubuntu-22.04-arm", "windows-11-arm"]) {
       const printed = await execFileAsync(process.execPath, [scriptPath, "--bundle-args", platform]);
       expect(printed.stdout).toBe(`${bundleArgs(platform, config.version).join(" ")}\n`);
@@ -352,7 +352,7 @@ describe("local bundle names", () => {
   });
 
   it("checks against tauri.conf.json's version from the CLI", async () => {
-    const config = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8")) as { version: string };
+    const config = JSON.parse(readFileSync(new URL("../src-tauri/waylode-desktop/tauri.conf.json", import.meta.url), "utf8")) as { version: string };
     const paths = PLATFORM_INSTALLERS["windows-11-arm"](config.version).map((name) => `C:\\b\\${name}`);
     const ok = await execFileAsync(process.execPath, [scriptPath, "--bundles", JSON.stringify(paths), "--platform", "windows-11-arm"]);
     expect(ok.stdout).toContain("OK: windows-11-arm bundled exactly");
@@ -1251,7 +1251,7 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
     writeFileSync(
       path.join(appDir, "Contents", "Info.plist"),
       infoPlist(
-        (JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8")) as { version: string }).version,
+        (JSON.parse(readFileSync(new URL("../src-tauri/waylode-desktop/tauri.conf.json", import.meta.url), "utf8")) as { version: string }).version,
         "dev.vbcr.waylode",
       ),
     );

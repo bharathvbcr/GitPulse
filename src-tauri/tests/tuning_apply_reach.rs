@@ -48,7 +48,7 @@ fn rel(path: &Path, root: &Path) -> String {
 
 #[test]
 fn only_the_storage_panel_command_reaches_the_tuning_apply() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root = Path::new(env!("WAYLODE_TAURI_ROOT")).join("src");
     let mut all = Vec::new();
     files(&root, ".rs", &mut all);
     assert!(all.len() > 100, "found only {} source files", all.len());
@@ -122,7 +122,7 @@ fn only_the_storage_panel_command_reaches_the_tuning_apply() {
 /// name none of its entry points, by any spelling.
 #[test]
 fn mcp_hooks_ingest_and_timers_never_name_the_apply() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root = Path::new(env!("WAYLODE_TAURI_ROOT")).join("src");
     let mut all = Vec::new();
     files(&root, ".rs", &mut all);
     let forbidden_dirs = [
@@ -169,7 +169,7 @@ fn mcp_hooks_ingest_and_timers_never_name_the_apply() {
 /// does so from its confirm step.
 #[test]
 fn only_the_tuning_flow_invokes_the_apply_in_the_webview() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("src");
+    let root = Path::new(env!("WAYLODE_TAURI_ROOT")).join("..").join("src");
     let mut all = Vec::new();
     files(&root, ".ts", &mut all);
     files(&root, ".svelte", &mut all);

@@ -121,7 +121,7 @@ pub fn terminals() -> waylode_lib::terminal::TerminalSessions {
 /// up on its own, fails here instead of escaping the guards below.
 pub fn shipped_binaries() -> std::collections::BTreeSet<String> {
     let manifest =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
+        std::fs::read_to_string(Path::new(env!("WAYLODE_TAURI_ROOT")).join("Cargo.toml")).unwrap();
     let mut declared = std::collections::BTreeSet::new();
     let mut in_bin = false;
     for line in manifest.lines().map(str::trim) {
@@ -138,7 +138,7 @@ pub fn shipped_binaries() -> std::collections::BTreeSet<String> {
         }
     }
     let mut on_disk = std::collections::BTreeSet::from(["src/main.rs".to_string()]);
-    for entry in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin")).unwrap() {
+    for entry in std::fs::read_dir(Path::new(env!("WAYLODE_TAURI_ROOT")).join("src/bin")).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|ext| ext == "rs") {
             let name = path.file_name().unwrap().to_string_lossy();

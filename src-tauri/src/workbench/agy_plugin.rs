@@ -1304,7 +1304,7 @@ mod tests {
 
     #[test]
     fn bundled_skills_constant_matches_every_skill_directory_on_disk() {
-        let skills_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugins/waylode/skills");
+        let skills_dir = Path::new(env!("WAYLODE_TAURI_ROOT")).join("../plugins/waylode/skills");
         let mut on_disk: Vec<String> = std::fs::read_dir(&skills_dir)
             .expect("read plugins/waylode/skills")
             .filter_map(|e| e.ok())

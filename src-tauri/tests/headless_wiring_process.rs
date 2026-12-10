@@ -24,7 +24,7 @@ mod hermetic_env;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use waylode_lib::procguard::LockedSpawn;
+use waylode_core::procguard::LockedSpawn;
 
 /// The same exit the worktree launcher falls back on: Waylode did nothing.
 const EXIT_UNAVAILABLE: i32 = 75;

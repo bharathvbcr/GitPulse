@@ -52,6 +52,7 @@ export const REQUIRED_WORKFLOW_JOBS = Object.freeze({
     "Frontend (ubuntu-latest)",
     "Frontend (macos-latest)",
     "Frontend (windows-latest)",
+    "Rust Headless Core (Linux, GTK-free)",
     "Rust Lint (ubuntu-latest)",
     "Rust Lint (macos-latest)",
     "Rust Lint (windows-latest)",

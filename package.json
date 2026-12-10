@@ -46,7 +46,7 @@
     "check:schema-parity": "node scripts/check-schema-parity.mjs",
     "check:brand-assets": "node scripts/generate-brand-assets.mjs --check",
     "check:fixture-authors": "bash .githooks/lib/fixture-commits.sh",
-    "mcp:install": "cargo install --path src-tauri --bin waylode-mcp --bin waylode-hook --locked --force && node scripts/record-install.mjs",
+    "mcp:install": "cargo install --path src-tauri/waylode-core --bin waylode-mcp --bin waylode-hook --locked --force && node scripts/record-install.mjs",
     "mcp:doctor": "node scripts/check-mcp-install.mjs",
     "gusset:check": "node scripts/gusset-check.mjs",
     "check:ptyd-release": "node scripts/check-ptyd-release.mjs",
@@ -70,7 +70,7 @@
     "test:native:all": "node scripts/browser-regressions.mjs --native --all",
     "test:e2e:driver": "node scripts/e2e-driver-smoke.mjs",
     "test:linux:podman": "node scripts/linux-podman.mjs",
-    "check:headless": "cargo check --manifest-path src-tauri/Cargo.toml --locked --no-default-features --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd",
+    "check:headless": "cargo check --manifest-path src-tauri/Cargo.toml --locked -p waylode-core --all-targets",
     "check:headless-tests": "node scripts/check-headless-tests.mjs",
     "check:windows:cross": "node scripts/check-windows-cross.mjs"
   },

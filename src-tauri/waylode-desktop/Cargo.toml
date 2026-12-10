@@ -1,0 +1,765 @@
+[package]
+name = "waylode-desktop"
+version.workspace = true
+description = "High-performance native Git desktop client, code intelligence engine, and task workspace"
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["git", "git-client", "tauri", "devtools", "local-first"]
+categories = ["development-tools", "gui"]
+default-run = "waylode"
+
+[lib]
+name = "waylode_lib"
+crate-type = ["cdylib", "rlib"]
+path = "../src/lib.rs"
+
+[features]
+default = ["gui"]
+gui = []
+
+[[bin]]
+name = "waylode"
+path = "../src/main.rs"
+
+[dependencies]
+waylode-core = { path = "../waylode-core" }
+tauri = { path = "../framework/tauri", features = ["macos-private-api", "tray-icon"] }
+tauri-plugin-opener = "2.7.2"
+tauri-plugin-autostart = "2.7.0"
+rfd = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "process", "macros", "signal"] }
+rayon = "1.12"
+log = "0.4"
+notify = "8.2"
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+url = "2"
+http = "1"
+base64 = "0.23"
+sha2 = "0.10"
+regex = "1.13"
+waylode-protocol = { path = "../crates/waylode-protocol" }
+dc-store = { path = "../vendored/dc-store" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+libc = "0.2"
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Console",
+  "Win32_System_JobObjects",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
+] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+tauri-plugin-single-instance = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.4", default-features = false, features = ["std", "exception"] }
+block2 = { version = "0.6.2", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSBundle",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSObject",
+    "NSSet",
+    "NSString",
+    "NSValue",
+] }
+objc2-user-notifications = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "UNError",
+    "UNNotification",
+    "UNNotificationAction",
+    "UNNotificationCategory",
+    "UNNotificationContent",
+    "UNNotificationRequest",
+    "UNNotificationResponse",
+    "UNNotificationSettings",
+    "UNNotificationSound",
+    "UNNotificationTrigger",
+    "UNUserNotificationCenter",
+] }
+wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
+
+[build-dependencies]
+tauri-build = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31", features = [] }
+
+[dev-dependencies]
+tempfile = "3.27"
+proptest = { version = "1.11", default-features = false, features = ["std"] }
+tauri = { path = "../framework/tauri", features = ["test"] }
+tao = { version = "0.38.0", default-features = false, features = ["rwh_06"] }
+wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gtk = "0.19"
+async-channel = "2.5"
+
+[[example]]
+name = "webview_regressions"
+path = "../examples/webview_regressions.rs"
+
+[[example]]
+name = "e2e_seed_trust"
+path = "../examples/e2e_seed_trust.rs"
+
+[[test]]
+name = "native_menu_main_thread"
+path = "../tests/native_menu_main_thread.rs"
+harness = false
+
+[[test]]
+name = "native_status_material"
+path = "../tests/native_status_material.rs"
+harness = false
+
+[[test]]
+name = "browser_pane_isolation"
+path = "../tests/browser_pane_isolation.rs"
+harness = false
+
+[[test]]
+name = "gtk_runtime"
+path = "../tests/gtk_runtime.rs"
+harness = false
+
+[[test]]
+name = "windows_runtime"
+path = "../tests/windows_runtime.rs"
+harness = false
+
+[[test]]
+name = "native_event_unwind"
+path = "../tests/native_event_unwind.rs"
+harness = false
+
+[[test]]
+name = "native_quit_guard"
+path = "../tests/native_quit_guard.rs"
+harness = false
+
+[[test]]
+name = "adv_m3_pty_stress"
+path = "../tests/adv_m3_pty_stress.rs"
+
+[[test]]
+name = "desktop_integration"
+path = "../tests/desktop_integration.rs"
+
+[[test]]
+name = "desktop_menu_integration"
+path = "../tests/desktop_menu_integration.rs"
+
+[[test]]
+name = "graph_ref_scope"
+path = "../tests/graph_ref_scope.rs"
+
+[[test]]
+name = "hook_gate_app"
+path = "../tests/hook_gate_app.rs"
+
+[[test]]
+name = "hook_gate_bench"
+path = "../tests/hook_gate_bench.rs"
+
+[[test]]
+name = "host_load_sampler_scope"
+path = "../tests/host_load_sampler_scope.rs"
+
+[[test]]
+name = "ipc_bridge_integration"
+path = "../tests/ipc_bridge_integration.rs"
+
+[[test]]
+name = "real_repo_smoke"
+path = "../tests/real_repo_smoke.rs"
+
+[[test]]
+name = "repository_trust"
+path = "../tests/repository_trust.rs"
+
+[[test]]
+name = "session_brief_bench"
+path = "../tests/session_brief_bench.rs"
+
+[[test]]
+name = "shell_gate_stress"
+path = "../tests/shell_gate_stress.rs"
+
+[[test]]
+name = "terminal_hardening"
+path = "../tests/terminal_hardening.rs"
+
+[[test]]
+name = "terminal_host"
+path = "../tests/terminal_host.rs"
+
+[[test]]
+name = "terminal_incident"
+path = "../tests/terminal_incident.rs"
+
+[[test]]
+name = "terminal_ipc_latency"
+path = "../tests/terminal_ipc_latency.rs"
+
+[[test]]
+name = "terminal_output_emits"
+path = "../tests/terminal_output_emits.rs"
+
+[[test]]
+name = "terminal_pty_stress"
+path = "../tests/terminal_pty_stress.rs"
+
+[[test]]
+name = "terminal_session_lifecycle"
+path = "../tests/terminal_session_lifecycle.rs"
+
+[[test]]
+name = "terminal_session_survival"
+path = "../tests/terminal_session_survival.rs"
+
+
+[[test]]
+name = "a2a_claude_agy_e2e"
+path = "../tests/a2a_claude_agy_e2e.rs"
+
+[[test]]
+name = "a2a_msg_id_attack"
+path = "../tests/a2a_msg_id_attack.rs"
+
+[[test]]
+name = "a2a_stress"
+path = "../tests/a2a_stress.rs"
+
+[[test]]
+name = "acl_contract"
+path = "../tests/acl_contract.rs"
+
+[[test]]
+name = "adv_l4_listings"
+path = "../tests/adv_l4_listings.rs"
+
+[[test]]
+name = "adv_m1_collaboration_stress"
+path = "../tests/adv_m1_collaboration_stress.rs"
+
+[[test]]
+name = "adv_m1_iter2_challenger_stress"
+path = "../tests/adv_m1_iter2_challenger_stress.rs"
+
+[[test]]
+name = "adv_m4_iter2_challenger_stress"
+path = "../tests/adv_m4_iter2_challenger_stress.rs"
+
+[[test]]
+name = "adv_notify_process"
+path = "../tests/adv_notify_process.rs"
+
+[[test]]
+name = "adv_w3c_process"
+path = "../tests/adv_w3c_process.rs"
+
+[[test]]
+name = "adv_w4a_signal_guard"
+path = "../tests/adv_w4a_signal_guard.rs"
+
+[[test]]
+name = "adv_w5b_mac_diff"
+path = "../tests/adv_w5b_mac_diff.rs"
+
+[[test]]
+name = "adv_w5b_signal_guard"
+path = "../tests/adv_w5b_signal_guard.rs"
+
+[[test]]
+name = "adv_w6l4_ascii_oracle"
+path = "../tests/adv_w6l4_ascii_oracle.rs"
+
+[[test]]
+name = "adv_w6l4_commit_graph"
+path = "../tests/adv_w6l4_commit_graph.rs"
+
+[[test]]
+name = "adv_w6l4_guard"
+path = "../tests/adv_w6l4_guard.rs"
+
+[[test]]
+name = "adversarial_m1_challenger_test"
+path = "../tests/adversarial_m1_challenger_test.rs"
+
+[[test]]
+name = "adversarial_nested_gitdir"
+path = "../tests/adversarial_nested_gitdir.rs"
+
+[[test]]
+name = "adversarial_probe_fs"
+path = "../tests/adversarial_probe_fs.rs"
+
+[[test]]
+name = "adversarial_repos"
+path = "../tests/adversarial_repos.rs"
+
+[[test]]
+name = "adversarial_write_primitives"
+path = "../tests/adversarial_write_primitives.rs"
+
+[[test]]
+name = "agent_collaboration_integration"
+path = "../tests/agent_collaboration_integration.rs"
+
+[[test]]
+name = "agent_notify_socket"
+path = "../tests/agent_notify_socket.rs"
+
+[[test]]
+name = "ai_transport_integration"
+path = "../tests/ai_transport_integration.rs"
+
+[[test]]
+name = "branch_stats_stress"
+path = "../tests/branch_stats_stress.rs"
+
+[[test]]
+name = "build_leases"
+path = "../tests/build_leases.rs"
+
+[[test]]
+name = "catch_up_integration"
+path = "../tests/catch_up_integration.rs"
+
+[[test]]
+name = "claims_store_loss"
+path = "../tests/claims_store_loss.rs"
+
+[[test]]
+name = "claims_store_stress"
+path = "../tests/claims_store_stress.rs"
+
+[[test]]
+name = "cli_io_process"
+path = "../tests/cli_io_process.rs"
+
+[[test]]
+name = "codeintel_real_store"
+path = "../tests/codeintel_real_store.rs"
+
+[[test]]
+name = "command_rendering_integration"
+path = "../tests/command_rendering_integration.rs"
+
+[[test]]
+name = "commit_graph_detect"
+path = "../tests/commit_graph_detect.rs"
+
+[[test]]
+name = "conflict_eol_integration"
+path = "../tests/conflict_eol_integration.rs"
+
+[[test]]
+name = "conflict_hardening"
+path = "../tests/conflict_hardening.rs"
+
+[[test]]
+name = "conflict_save_integration"
+path = "../tests/conflict_save_integration.rs"
+
+[[test]]
+name = "coverage_adversarial"
+path = "../tests/coverage_adversarial.rs"
+
+[[test]]
+name = "coverage_jvm_modules"
+path = "../tests/coverage_jvm_modules.rs"
+
+[[test]]
+name = "coverage_stress"
+path = "../tests/coverage_stress.rs"
+
+[[test]]
+name = "deadbranch"
+path = "../tests/deadbranch.rs"
+
+[[test]]
+name = "default_branch_and_tags"
+path = "../tests/default_branch_and_tags.rs"
+
+[[test]]
+name = "deps_live_scan"
+path = "../tests/deps_live_scan.rs"
+
+[[test]]
+name = "dev_tool_call_gate"
+path = "../tests/dev_tool_call_gate.rs"
+
+[[test]]
+name = "devcouncil_auto_init"
+path = "../tests/devcouncil_auto_init.rs"
+
+[[test]]
+name = "devmap_embedding"
+path = "../tests/devmap_embedding.rs"
+
+[[test]]
+name = "devmap_serve"
+path = "../tests/devmap_serve.rs"
+
+[[test]]
+name = "fork_lane"
+path = "../tests/fork_lane.rs"
+
+[[test]]
+name = "git_config_posture"
+path = "../tests/git_config_posture.rs"
+
+[[test]]
+name = "git_engine_test"
+path = "../tests/git_engine_test.rs"
+
+[[test]]
+name = "git_environment_pins"
+path = "../tests/git_environment_pins.rs"
+
+[[test]]
+name = "git_ops"
+path = "../tests/git_ops.rs"
+
+[[test]]
+name = "git_text_alloc"
+path = "../tests/git_text_alloc.rs"
+
+[[test]]
+name = "git_unusual_repos"
+path = "../tests/git_unusual_repos.rs"
+
+[[test]]
+name = "github_integration"
+path = "../tests/github_integration.rs"
+
+[[test]]
+name = "gitpulsed_single_owner"
+path = "../tests/gitpulsed_single_owner.rs"
+
+[[test]]
+name = "gix_status_parity"
+path = "../tests/gix_status_parity.rs"
+
+[[test]]
+name = "governor_sites"
+path = "../tests/governor_sites.rs"
+
+[[test]]
+name = "graph_ref_scope_stress"
+path = "../tests/graph_ref_scope_stress.rs"
+
+[[test]]
+name = "gtk_dispatch"
+path = "../tests/gtk_dispatch.rs"
+
+[[test]]
+name = "harness_integration"
+path = "../tests/harness_integration.rs"
+
+[[test]]
+name = "hermetic_contract"
+path = "../tests/hermetic_contract.rs"
+
+[[test]]
+name = "hook_deadline_reap"
+path = "../tests/hook_deadline_reap.rs"
+
+[[test]]
+name = "hook_load_gate"
+path = "../tests/hook_load_gate.rs"
+
+[[test]]
+name = "hook_protocol_stress"
+path = "../tests/hook_protocol_stress.rs"
+
+[[test]]
+name = "hook_scope_fence"
+path = "../tests/hook_scope_fence.rs"
+
+[[test]]
+name = "hook_scratch_exit"
+path = "../tests/hook_scratch_exit.rs"
+
+[[test]]
+name = "host_load_soak"
+path = "../tests/host_load_soak.rs"
+
+[[test]]
+name = "hygiene_regression"
+path = "../tests/hygiene_regression.rs"
+
+[[test]]
+name = "insights_worktree_scale"
+path = "../tests/insights_worktree_scale.rs"
+
+[[test]]
+name = "installation_health_stress"
+path = "../tests/installation_health_stress.rs"
+
+[[test]]
+name = "lane_solver_fuzz"
+path = "../tests/lane_solver_fuzz.rs"
+
+[[test]]
+name = "lane_solver_stress"
+path = "../tests/lane_solver_stress.rs"
+
+[[test]]
+name = "lane_stability"
+path = "../tests/lane_stability.rs"
+
+[[test]]
+name = "language_classification_integration"
+path = "../tests/language_classification_integration.rs"
+
+[[test]]
+name = "language_stack"
+path = "../tests/language_stack.rs"
+
+[[test]]
+name = "ledger_binding_descriptors"
+path = "../tests/ledger_binding_descriptors.rs"
+
+[[test]]
+name = "local_ai_live"
+path = "../tests/local_ai_live.rs"
+
+[[test]]
+name = "lock_order"
+path = "../tests/lock_order.rs"
+
+[[test]]
+name = "logging_process"
+path = "../tests/logging_process.rs"
+
+[[test]]
+name = "mcp_background_wait"
+path = "../tests/mcp_background_wait.rs"
+
+[[test]]
+name = "mcp_sessions"
+path = "../tests/mcp_sessions.rs"
+
+[[test]]
+name = "mcp_transport_stress"
+path = "../tests/mcp_transport_stress.rs"
+
+[[test]]
+name = "native_watcher_faults"
+path = "../tests/native_watcher_faults.rs"
+
+[[test]]
+name = "nextest_list_filter"
+path = "../tests/nextest_list_filter.rs"
+
+[[test]]
+name = "notify_stdin_process"
+path = "../tests/notify_stdin_process.rs"
+
+[[test]]
+name = "ops_integration"
+path = "../tests/ops_integration.rs"
+
+[[test]]
+name = "payload_budget_stress"
+path = "../tests/payload_budget_stress.rs"
+
+[[test]]
+name = "process_admission"
+path = "../tests/process_admission.rs"
+
+[[test]]
+name = "process_admission_stress"
+path = "../tests/process_admission_stress.rs"
+
+[[test]]
+name = "process_spawn_timing"
+path = "../tests/process_spawn_timing.rs"
+
+[[test]]
+name = "procguard_jobs"
+path = "../tests/procguard_jobs.rs"
+
+[[test]]
+name = "procguard_signals"
+path = "../tests/procguard_signals.rs"
+
+[[test]]
+name = "pulse_real_repo_smoke"
+path = "../tests/pulse_real_repo_smoke.rs"
+
+[[test]]
+name = "remote_relay_e2e"
+path = "../tests/remote_relay_e2e.rs"
+
+[[test]]
+name = "repo_operation_integration"
+path = "../tests/repo_operation_integration.rs"
+
+[[test]]
+name = "repo_operation_stress"
+path = "../tests/repo_operation_stress.rs"
+
+[[test]]
+name = "repo_surfaces_integration"
+path = "../tests/repo_surfaces_integration.rs"
+
+[[test]]
+name = "repo_surfaces_stress"
+path = "../tests/repo_surfaces_stress.rs"
+
+[[test]]
+name = "repo_tuning_detect"
+path = "../tests/repo_tuning_detect.rs"
+
+[[test]]
+name = "resource_hardening_stress"
+path = "../tests/resource_hardening_stress.rs"
+
+[[test]]
+name = "sandbox_security"
+path = "../tests/sandbox_security.rs"
+
+[[test]]
+name = "secrets_stress"
+path = "../tests/secrets_stress.rs"
+
+[[test]]
+name = "session_ledger_s2"
+path = "../tests/session_ledger_s2.rs"
+
+[[test]]
+name = "signal_guard_hook"
+path = "../tests/signal_guard_hook.rs"
+
+[[test]]
+name = "signal_guard_live"
+path = "../tests/signal_guard_live.rs"
+
+[[test]]
+name = "signal_teardown"
+path = "../tests/signal_teardown.rs"
+
+[[test]]
+name = "spawn_budget_isolation"
+path = "../tests/spawn_budget_isolation.rs"
+
+[[test]]
+name = "spawn_seam"
+path = "../tests/spawn_seam.rs"
+
+[[test]]
+name = "spike_devmap_link"
+path = "../tests/spike_devmap_link.rs"
+
+[[test]]
+name = "status_numstat_regressions"
+path = "../tests/status_numstat_regressions.rs"
+
+[[test]]
+name = "storage_stress"
+path = "../tests/storage_stress.rs"
+
+[[test]]
+name = "str_tail_slices"
+path = "../tests/str_tail_slices.rs"
+
+[[test]]
+name = "stress_test"
+path = "../tests/stress_test.rs"
+
+[[test]]
+name = "supervised_threads"
+path = "../tests/supervised_threads.rs"
+
+[[test]]
+name = "symlink_diagnostics"
+path = "../tests/symlink_diagnostics.rs"
+
+[[test]]
+name = "terminal_integration"
+path = "../tests/terminal_integration.rs"
+
+[[test]]
+name = "test_log_isolation"
+path = "../tests/test_log_isolation.rs"
+
+[[test]]
+name = "tuning_adv"
+path = "../tests/tuning_adv.rs"
+
+[[test]]
+name = "tuning_apply_reach"
+path = "../tests/tuning_apply_reach.rs"
+
+[[test]]
+name = "tuning_apply_run"
+path = "../tests/tuning_apply_run.rs"
+
+[[test]]
+name = "updates_integration"
+path = "../tests/updates_integration.rs"
+
+[[test]]
+name = "worktree_concurrency"
+path = "../tests/worktree_concurrency.rs"
+
+[[test]]
+name = "worktree_hook_process"
+path = "../tests/worktree_hook_process.rs"
+
+[[test]]
+name = "write_hardening"
+path = "../tests/write_hardening.rs"
+
+[[bench]]
+name = "terminal_pty"
+path = "../benches/terminal_pty.rs"
+harness = false
+test = false
+
+[[bench]]
+name = "idle_wakeups"
+path = "../benches/idle_wakeups.rs"
+harness = false
+test = false
+
+[[bench]]
+name = "graph_spawns"
+path = "../benches/graph_spawns.rs"
+harness = false
+test = false
+
+[[bench]]
+name = "churn_spawns"
+path = "../benches/churn_spawns.rs"
+harness = false
+test = false
+
+[[bench]]
+name = "graph_window"
+path = "../benches/graph_window.rs"
+harness = false
+test = false
+
+[[bench]]
+name = "graph_hit_path"
+path = "../benches/graph_hit_path.rs"
+harness = false
+test = false

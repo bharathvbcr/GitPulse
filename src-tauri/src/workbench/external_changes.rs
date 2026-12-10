@@ -179,9 +179,18 @@ impl Presence {
     }
 }
 
+struct DesktopExternalChangesHost;
+
+impl crate::host::ExternalChangesHost for DesktopExternalChangesHost {
+    fn wake(&self) {
+        wake();
+    }
+}
+
 /// Start the watcher. A thread that fails to start costs live updates only:
 /// focus and reload still refresh, so this logs rather than failing setup.
 pub(crate) fn install(app: &tauri::AppHandle) {
+    crate::host::install_external_changes_host(std::sync::Arc::new(DesktopExternalChangesHost));
     let host = app.state::<WorkbenchState>().inner().clone();
     let app = app.clone();
     if let Err(error) = crate::supervisor::spawn_service("workbench-external-changes", move || {

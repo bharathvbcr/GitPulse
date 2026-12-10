@@ -1,6 +1,6 @@
 //! GitPulse MCP Server.
 //!
-//! JSON-RPC over stdio. Protocol and tools live in `waylode_lib::mcp` so the
+//! JSON-RPC over stdio. Protocol and tools live in `waylode_core::mcp` so the
 //! desktop app and this binary cannot advertise different catalogs; this file
 //! is only the transport, and it exists to make four failure modes survivable.
 //!
@@ -17,7 +17,7 @@
 //! * `let _ = writeln!(..)` discarded the broken-pipe error, so a server whose
 //!   client had gone away kept executing requests and spawning git for nobody.
 //!
-//! So: frames are read bounded ([`waylode_lib::ndjson`]), a bad frame is
+//! So: frames are read bounded ([`waylode_core::ndjson`]), a bad frame is
 //! answered and skipped rather than fatal, each request runs on its own thread
 //! under a deadline and a panic guard, and a failed write ends the session.
 //!
@@ -47,9 +47,9 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use waylode_lib::mcp::resources;
-use waylode_lib::mcp::{self, Accepted, Era, JsonRpcRequest, JsonRpcResponse, Ready};
-use waylode_lib::ndjson;
+use waylode_core::mcp::resources;
+use waylode_core::mcp::{self, Accepted, Era, JsonRpcRequest, JsonRpcResponse, Ready};
+use waylode_core::ndjson;
 
 /// Largest single JSON-RPC message accepted: [`mcp::MAX_FRAME_BYTES`], the
 /// figure every result budget in the library is derived from. A legitimate
@@ -276,7 +276,7 @@ const MAX_ENV_WINDOW: Duration = Duration::from_secs(10 * 60);
 /// A positive millisecond count from the environment, at most
 /// [`MAX_ENV_WINDOW`]; zero and anything unparseable are unset.
 fn millis_from_env(primary: &str, legacy: &str) -> Option<Duration> {
-    waylode_lib::env_compat::var_compat(primary, legacy)
+    waylode_core::env_compat::var_compat(primary, legacy)
         .and_then(|raw| raw.parse::<u64>().ok())
         .filter(|ms| *ms > 0)
         .map(|ms| Duration::from_millis(ms).min(MAX_ENV_WINDOW))
@@ -284,7 +284,7 @@ fn millis_from_env(primary: &str, legacy: &str) -> Option<Duration> {
 
 /// The largest response line written, [`MAX_RESPONSE_ENV`] included.
 fn response_cap() -> usize {
-    waylode_lib::env_compat::var_compat(MAX_RESPONSE_ENV, LEGACY_MAX_RESPONSE_ENV)
+    waylode_core::env_compat::var_compat(MAX_RESPONSE_ENV, LEGACY_MAX_RESPONSE_ENV)
         .and_then(|raw| raw.parse::<usize>().ok())
         .filter(|bytes| *bytes > 0)
         .map_or(MAX_FRAME_BYTES, |bytes| bytes.min(MAX_FRAME_BYTES))
@@ -293,7 +293,7 @@ fn response_cap() -> usize {
 /// The single writer. Every response goes through here so concurrent workers
 /// cannot interleave bytes into the same line.
 struct Wire {
-    out: Result<waylode_lib::output::BoundedOutput, io::Error>,
+    out: Result<waylode_core::output::BoundedOutput, io::Error>,
     /// Largest line (newline included) this wire writes. A response past it is
     /// replaced by an error for its own request rather than written.
     cap: usize,
@@ -314,7 +314,7 @@ impl Wire {
 
     fn with_limits(writer: impl io::Write + Send + 'static, cap: usize, timeout: Duration) -> Self {
         Self {
-            out: waylode_lib::output::BoundedOutput::new(
+            out: waylode_core::output::BoundedOutput::new(
                 writer,
                 "waylode-mcp-stdout",
                 cap,
@@ -502,7 +502,7 @@ impl Watchlist {
 /// request arrives — so an idle server costs no wakeups and an overdue
 /// request is answered at its deadline rather than up to a tick late.
 fn spawn_watchdog(watchlist: Arc<Watchlist>, wire: Arc<Wire>) {
-    let _ = waylode_lib::supervisor::spawn_service("mcp-watchdog", move || {
+    let _ = waylode_core::supervisor::spawn_service("mcp-watchdog", move || {
         let Ok(mut queue) = watchlist.queue.lock() else {
             return;
         };
@@ -570,7 +570,8 @@ fn dispatch(
 ) {
     dispatch_with(
         |work| {
-            waylode_lib::supervisor::spawn_once("mcp-request", "mcp request worker", work).map(drop)
+            waylode_core::supervisor::spawn_once("mcp-request", "mcp request worker", work)
+                .map(drop)
         },
         ready,
         wire,
@@ -784,7 +785,7 @@ impl HostInput {
         if let Ok(mut wake) = wire.input_wake.lock() {
             *wake = Some(sender.clone());
         }
-        waylode_lib::supervisor::spawn_once("waylode-mcp-stdin", "mcp stdin reader", move || {
+        waylode_core::supervisor::spawn_once("waylode-mcp-stdin", "mcp stdin reader", move || {
             // `Wire` keeps a sender clone to wake the reader, so the
             // channel cannot report this worker's death by disconnecting.
             // Whatever ends the loop — EOF, an error, a panic — the reader
@@ -1255,7 +1256,7 @@ fn answer_command_line() -> Option<Vec<String>> {
     let text = match invocation(&args) {
         Invocation::Serve => return None,
         Invocation::Command(args) => return Some(args),
-        Invocation::Help => usage(waylode_lib::agent_env::running_under_current().is_some()),
+        Invocation::Help => usage(waylode_core::agent_env::running_under_current().is_some()),
         Invocation::Version => version_text(),
         Invocation::Unknown(given) => {
             eprintln!(
@@ -1273,39 +1274,39 @@ fn main() {
     // Agent and scheduled work: shed before the app the user is looking at is
     // deferred, on every thread this process starts. First, so no thread has
     // already been given the app's default.
-    waylode_lib::engine::process::run_process_as_background();
+    waylode_core::engine::process::run_process_as_background();
     // A caller (an agent) is blocked on every read this server answers, so its
     // background spawns wait out a low budget, bounded, rather than being shed
     // at 0.000s. Still above the reserve: see the function's doc comment for
     // why this is not Reactive.
-    waylode_lib::engine::process::run_process_awaiting_background_budget();
+    waylode_core::engine::process::run_process_awaiting_background_budget();
     // And from the per-user spawn budget every GitPulse process shares, before
     // any spawn builds the gate.
-    waylode_lib::engine::process::run_process_with_shared_spawn_budget();
+    waylode_core::engine::process::run_process_with_shared_spawn_budget();
     // Both switches above only set a flag. Everything below logs, spawns or
     // arms a handler, and none of it applies to printing a usage line.
     let command = answer_command_line();
-    waylode_lib::logging::init();
+    waylode_core::logging::init();
     if command.is_some() {
         // A one-shot caller reads stderr beside the answer, and the setup
         // narration below is for a long-lived server's log. Warnings and
         // errors still reach both the log file and stderr.
         log::set_max_level(log::LevelFilter::Warn);
     }
-    waylode_lib::logging::install_panic_hook();
+    waylode_core::logging::install_panic_hook();
     // Same descriptor headroom the GUI takes: this server answers agent
     // traffic through the same git engine, and a launchd-inherited limit
     // of 256 fails its spawns exactly the same way.
-    log::info!(target: "setup", "{}", waylode_lib::limits::raise_open_file_limit().describe());
+    log::info!(target: "setup", "{}", waylode_core::limits::raise_open_file_limit().describe());
     // An agent host that stops this server sends SIGTERM. Without a handler
     // the default action ends the process instantly and every `git` a tool
     // call had in flight keeps running against the user's repository, holding
     // `.git/index.lock`, attributed to a server that no longer exists.
     // Reported either way, so a guarantee that could not be armed is in the
     // log rather than assumed.
-    let signals = waylode_lib::procguard::install_signal_handlers();
+    let signals = waylode_core::procguard::install_signal_handlers();
     signals.log_setup();
-    waylode_lib::procguard::containment().log_setup();
+    waylode_core::procguard::containment().log_setup();
 
     if let Some(args) = command {
         exit_reaping(run_one_shot(&args));
@@ -1349,13 +1350,13 @@ fn main() {
 /// `procguard::CHILD_GRACE` — the window in which `git` removes its own
 /// `.git/index.lock` instead of leaving it for the user to find.
 fn exit_reaping(code: i32) -> ! {
-    let sweep = waylode_lib::procguard::reap_all(waylode_lib::procguard::CHILD_GRACE);
+    let sweep = waylode_core::procguard::reap_all(waylode_core::procguard::CHILD_GRACE);
     if sweep.is_complete() {
         log::info!(target: "shutdown", "{}", sweep.describe());
     } else {
         log::warn!(target: "shutdown", "{}", sweep.describe());
     }
-    waylode_lib::procguard::exit(code);
+    waylode_core::procguard::exit(code);
 }
 
 // ---------------------------------------------------------------------------
@@ -1437,7 +1438,7 @@ impl CliOutput {
 /// in the background (a worktree's seeded index refresh) must run here
 /// instead, so the process declares itself short-lived first.
 fn run_one_shot(args: &[String]) -> i32 {
-    waylode_lib::devmap::live::run_process_short_lived();
+    waylode_core::devmap::live::run_process_short_lived();
     match args.split_first() {
         Some((command, rest)) if command == "trust" => run_trust(rest),
         _ => run_command(args),
@@ -1475,17 +1476,17 @@ fn run_trust(_args: &[String]) -> i32 {
     output.code
 }
 
-/// `trust` on a host with no desktop: [`waylode_lib::trust_cli`] with this
+/// `trust` on a host with no desktop: [`waylode_core::trust_cli`] with this
 /// process's own terminals, environment and streams.
 #[cfg(not(feature = "gui"))]
 fn run_trust(args: &[String]) -> i32 {
     use std::io::IsTerminal;
-    use waylode_lib::trust_cli;
+    use waylode_core::trust_cli;
     // One-shot commands run at Warn (see `main`), which would drop the one log
     // line each grant and revoke writes; `trust` is the command whose changes
     // are worth keeping a record of.
     log::set_max_level(log::LevelFilter::Info);
-    let agent = waylode_lib::agent_env::running_under_current().is_some();
+    let agent = waylode_core::agent_env::running_under_current().is_some();
     let command = match trust_cli::parse_for(args, agent) {
         Ok(command) => command,
         Err(message) => {
@@ -1500,7 +1501,7 @@ fn run_trust(args: &[String]) -> i32 {
     let (mut stdout, mut stderr) = (io::stdout().lock(), io::stderr().lock());
     // Without a usable home folder no folder can be judged, so refuse here,
     // before a prompt, rather than run with the home rule silently absent.
-    let places = match waylode_lib::repository_trust::folder::Places::here() {
+    let places = match waylode_core::repository_trust::folder::Places::here() {
         Ok(places) => places,
         Err(why) => {
             eprintln!("waylode-mcp: {why}");
@@ -1606,7 +1607,7 @@ enum ReadFailure {
 fn read_argument_source_within(source: &str, within: Duration) -> Result<String, ReadFailure> {
     let (sender, receiver) = mpsc::sync_channel(1);
     let owned = source.to_owned();
-    let spawned = waylode_lib::supervisor::spawn_once(
+    let spawned = waylode_core::supervisor::spawn_once(
         "waylode-mcp-argument",
         "mcp one-shot argument read",
         move || {
@@ -1973,7 +1974,7 @@ where
     let (sender, receiver) = mpsc::sync_channel(1);
     let worker_panicked = panicked.clone();
     let spawned =
-        waylode_lib::supervisor::spawn_once("waylode-mcp-call", "mcp one-shot call", move || {
+        waylode_core::supervisor::spawn_once("waylode-mcp-call", "mcp one-shot call", move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(ready)));
             // The receiver is gone only when the budget already ran out.
             let _ = sender.send(outcome.unwrap_or(worker_panicked));
@@ -2203,7 +2204,7 @@ mod tests {
         let code = run_one_shot(&["call".to_owned(), "gitpulse_no_such_tool".to_owned()]);
         assert_eq!(code, exit_status::USAGE);
         assert!(
-            waylode_lib::devmap::live::process_is_short_lived(),
+            waylode_core::devmap::live::process_is_short_lived(),
             "run_one_shot must call run_process_short_lived before the command"
         );
     }
@@ -2867,7 +2868,7 @@ mod cli_tests {
     #[test]
     #[cfg(unix)]
     fn a_json_source_that_never_ends_stalls_at_the_deadline() {
-        use waylode_lib::procguard::LockedSpawn;
+        use waylode_core::procguard::LockedSpawn;
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("brief.fifo");
         assert!(std::process::Command::new("mkfifo")

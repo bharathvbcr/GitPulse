@@ -6920,12 +6920,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "waylode"
+name = "waylode-core"
 version = "0.2.0-beta.2"
 dependencies = [
- "async-channel",
  "base64 0.23.1",
- "block2",
  "dc-glob",
  "dc-redact",
  "dc-regress",
@@ -6939,7 +6937,6 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "gix",
- "gtk",
  "http",
  "libc",
  "log",
@@ -6949,13 +6946,11 @@ dependencies = [
  "notify",
  "objc2",
  "objc2-foundation",
- "objc2-user-notifications",
  "portable-pty",
  "proptest",
  "rayon",
  "regex",
  "reqwest",
- "rfd",
  "rusqlite",
  "rustls",
  "rustls-native-certs",
@@ -6963,12 +6958,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "syntect",
- "tao",
- "tauri",
- "tauri-build",
- "tauri-plugin-autostart",
- "tauri-plugin-opener",
- "tauri-plugin-single-instance",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
@@ -6978,8 +6967,46 @@ dependencies = [
  "vt100",
  "waylode-protocol",
  "windows-sys 0.61.2",
- "wry",
  "zeroize",
+]
+
+[[package]]
+name = "waylode-desktop"
+version = "0.2.0-beta.2"
+dependencies = [
+ "async-channel",
+ "base64 0.23.1",
+ "block2",
+ "dc-store",
+ "gtk",
+ "http",
+ "libc",
+ "log",
+ "notify",
+ "objc2",
+ "objc2-foundation",
+ "objc2-user-notifications",
+ "proptest",
+ "rayon",
+ "regex",
+ "rfd",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tao",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-autostart",
+ "tauri-plugin-opener",
+ "tauri-plugin-single-instance",
+ "tempfile",
+ "tokio",
+ "url",
+ "waylode-core",
+ "waylode-protocol",
+ "windows-sys 0.61.2",
+ "wry",
 ]
 
 [[package]]

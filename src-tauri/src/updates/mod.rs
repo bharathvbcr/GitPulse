@@ -1560,7 +1560,7 @@ mod tests {
     #[test]
     fn the_release_marker_asset_is_the_one_the_release_scripts_publish() {
         let script = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            std::path::Path::new(env!("WAYLODE_TAURI_ROOT"))
                 .join("../scripts/check-release-assets.mjs"),
         )
         .expect("read check-release-assets.mjs");

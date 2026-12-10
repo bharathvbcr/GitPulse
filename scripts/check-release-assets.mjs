@@ -1364,12 +1364,23 @@ function parseArgs(argv) {
 
 /** @param {string[]} [argv] */
 
-/** The version and identifier `tauri build` bundles from `src-tauri/tauri.conf.json`. */
+/** The version and identifier `tauri build` bundles from `src-tauri/waylode-desktop/tauri.conf.json`. */
 function tauriConfMeta() {
-  const config = JSON.parse(readFileSync(path.join(REPO_ROOT, "src-tauri", "tauri.conf.json"), "utf8"));
+  const desktopPath = path.join(REPO_ROOT, "src-tauri", "waylode-desktop", "tauri.conf.json");
+  const confPath = existsSync(desktopPath) ? desktopPath : path.join(REPO_ROOT, "src-tauri", "tauri.conf.json");
+  const config = JSON.parse(readFileSync(confPath, "utf8"));
   if (typeof config.version !== "string" || !config.version) throw new Error("tauri.conf.json has no version");
   if (typeof config.identifier !== "string" || !config.identifier) throw new Error("tauri.conf.json has no identifier");
   return { version: config.version, identifier: config.identifier };
+}
+
+function workspaceCargoManifests() {
+  const desktop = path.join(REPO_ROOT, "src-tauri", "waylode-desktop", "Cargo.toml");
+  const core = path.join(REPO_ROOT, "src-tauri", "waylode-core", "Cargo.toml");
+  if (existsSync(desktop) && existsSync(core)) {
+    return `${readFileSync(desktop, "utf8")}\n${readFileSync(core, "utf8")}`;
+  }
+  return readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8");
 }
 
 function tauriConfVersion() {
@@ -1406,7 +1417,7 @@ export function main(argv = process.argv.slice(2)) {
       return 0;
     }
     if (options.app) {
-      const cargo = readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8");
+      const cargo = workspaceCargoManifests();
       const { version: expectedVersion, identifier: expectedIdentifier } = tauriConfMeta();
       const result = inspectAppBundle({
         appPath: options.app,
@@ -1424,7 +1435,7 @@ export function main(argv = process.argv.slice(2)) {
     if (options.contents) {
       const parsedTag = parseTag(options.tag ?? "");
       if (!parsedTag.ok) throw new Error(parsedTag.reason);
-      const cargo = readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8");
+      const cargo = workspaceCargoManifests();
       /** @type {Record<string, string>} */
       const files = {};
       for (const spec of bundleSpecs(parsedTag.version)) files[spec.asset] = path.join(options.contents, spec.asset);

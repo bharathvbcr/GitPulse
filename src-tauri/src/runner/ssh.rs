@@ -675,7 +675,7 @@ mod tests {
 
     #[test]
     fn the_module_never_spells_an_option_that_accepts_an_unknown_host_key() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/runner");
+        let dir = Path::new(env!("WAYLODE_TAURI_ROOT")).join("src/runner");
         // Assembled here so this file does not contain what it forbids.
         let needles = [
             ["accept", "-new"].concat(),

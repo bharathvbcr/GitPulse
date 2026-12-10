@@ -10,7 +10,7 @@ use std::time::SystemTime;
 const SESSION: &str = "7d1f3b52-44aa-4c0e-9d21-6a0b8e5c1f77";
 
 fn shipped_commands() -> Vec<(String, String)> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = std::path::Path::new(env!("WAYLODE_TAURI_ROOT"))
         .join("..")
         .join("plugins")
         .join("waylode")

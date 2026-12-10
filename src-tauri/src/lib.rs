@@ -29,10 +29,6 @@ pub(crate) mod coverage_toolchain;
 pub mod daemon;
 pub mod daemon_lock;
 pub(crate) mod deadline;
-#[cfg(feature = "gui")]
-pub mod desktop;
-#[cfg(not(feature = "gui"))]
-#[path = "desktop_headless.rs"]
 pub mod desktop;
 pub mod devmap;
 pub mod diff;
@@ -46,6 +42,7 @@ pub mod grants;
 pub mod graph;
 pub mod harness;
 pub mod hooks;
+pub mod host;
 #[cfg(feature = "gui")]
 pub mod host_platform;
 // Both builds: `ledger::transcript_fts` checkpoints its WAL through

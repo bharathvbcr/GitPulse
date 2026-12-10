@@ -12909,7 +12909,7 @@ done
     /// it, with nothing in the UI to explain why — so it fails here instead.
     #[test]
     fn the_shipped_manifest_asks_only_for_events_this_binary_serves() {
-        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let manifest = std::path::Path::new(env!("WAYLODE_TAURI_ROOT"))
             .parent()
             .expect("the crate has a parent directory")
             .join("plugins/waylode/hooks/hooks.json");
@@ -13291,7 +13291,7 @@ done
     fn the_manifest_matcher_and_the_judged_write_tools_agree() {
         let manifest: Value = serde_json::from_str(
             &std::fs::read_to_string(
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugins/waylode/hooks/hooks.json"),
+                Path::new(env!("WAYLODE_TAURI_ROOT")).join("../plugins/waylode/hooks/hooks.json"),
             )
             .expect("the plugin ships a hooks manifest"),
         )
@@ -15383,7 +15383,7 @@ done
 
     #[test]
     fn hooks_module_never_writes_a_git_ref() {
-        let hooks_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let hooks_dir = Path::new(env!("WAYLODE_TAURI_ROOT"))
             .join("src")
             .join("hooks");
         let mut checked = 0usize;
