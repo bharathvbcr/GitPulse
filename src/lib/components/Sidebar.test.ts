@@ -240,16 +240,39 @@ describe("Sidebar repo pulse strip", () => {
 });
 
 describe("Sidebar quick actions", () => {
-  it("wires fetch/pull/push/stash as fire-and-forget actions disabled while loading", () => {
+  it("wires fetch/pull/push/stash with per-action busy guards from mutationActivity and clean-tree stash guard", () => {
+    expect(source).toContain("const mutationActivityStore = repoStore.mutationActivity;");
+    expect(source).toContain("activeMutations.includes(\"fetch\")");
+    expect(source).toContain("activeMutations.includes(\"pull\") || activeMutations.includes(\"pull-rebase\")");
+    expect(source).toContain("activeMutations.includes(\"push\") || activeMutations.includes(\"push-force\")");
+    expect(source).toContain("activeMutations.includes(\"stash\")");
     expect(source).toContain("void repoStore.fetch()");
     expect(source).toContain("void repoStore.pull()");
     expect(source).toContain("void repoStore.push()");
     expect(source).toContain("void repoStore.stashSave()");
-    expect((source.match(/disabled={\$repoStore\.isLoading}/g) ?? []).length).toBeGreaterThanOrEqual(4);
+    expect(source).toContain("disabled={$repoStore.isLoading || fetchBusy}");
+    expect(source).toContain("disabled={$repoStore.isLoading || pullBusy}");
+    expect(source).toContain("disabled={$repoStore.isLoading || pushBusy}");
+    expect(source).toContain("let stashDisabled = $derived($repoStore.isLoading || stashBusy || dirtyCount === 0);");
+    expect(source).toContain("disabled={stashDisabled}");
+    expect(source).toContain('aria-busy={fetchBusy || undefined}');
+    expect(source).toContain('aria-busy={pullBusy || undefined}');
+    expect(source).toContain('aria-busy={pushBusy || undefined}');
+    expect(source).toContain('aria-busy={stashBusy || undefined}');
     expect(source).toContain('aria-label="Fetch from remote"');
     expect(source).toContain('aria-label="Pull from upstream"');
     expect(source).toContain('aria-label="Push to upstream"');
     expect(source).toContain('aria-label="Stash changes"');
+
+    // Both expanded and collapsed rail show spinning loaders while busy.
+    const rail = source.slice(source.indexOf("{#snippet rail()}"), source.indexOf("{#snippet resizer()}"));
+    expect(rail).toContain("disabled={$repoStore.isLoading || fetchBusy}");
+    expect(rail).toContain("disabled={$repoStore.isLoading || pullBusy}");
+    expect(rail).toContain("disabled={$repoStore.isLoading || pushBusy}");
+    expect(rail).toContain("aria-busy={fetchBusy || undefined}");
+    expect(rail).toContain("aria-busy={pullBusy || undefined}");
+    expect(rail).toContain("aria-busy={pushBusy || undefined}");
+    expect((rail.match(/<Loader size=\{14\} class="animate-spin" \/>/g) ?? []).length).toBe(3);
   });
 
   it("shows fetch, pull, push, and stash as pills that become icons before they overflow", () => {
@@ -260,13 +283,15 @@ describe("Sidebar quick actions", () => {
     expect(row).toContain("min-w-0");
     expect(row).toContain("@container/actions");
     expect(row).not.toContain("gp-icon-btn");
-    // Visible words. Stash is the short label; the tooltip stays the full one.
+    // Visible words. Stash is the short label; the tooltip reflects clean vs dirty tree.
     expect(row).toContain(">Fetch</span>");
     expect(row).toContain(">Pull</span>");
     expect(row).toContain(">Push</span>");
     expect(row).toContain(">Stash</span>");
     expect(row).not.toContain(">Stash changes</span>");
-    expect(row).toContain('title="Stash changes"');
+    expect(row).toContain("title={stashTitle}");
+    expect(source).toContain('dirtyCount === 0 ? "Nothing to stash (working tree clean)" : "Stash changes"');
+    expect((row.match(/<Loader size=\{13\} class="shrink-0 animate-spin" \/>/g) ?? []).length).toBe(4);
     expect(row).toContain('aria-label="Fetch from remote"');
     expect(row).toContain('aria-label="Pull from upstream"');
     expect(row).toContain('aria-label="Push to upstream"');

@@ -85,14 +85,16 @@
     quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending,
   );
   let commitDisabled = $derived(
-    !commitMessage.trim() || conflictedCount > 0 || nothingToCommit,
+    isCommitting || !commitMessage.trim() || conflictedCount > 0 || nothingToCommit,
   );
   let commitTitle = $derived(
-    nothingToCommit
-      ? AGENT_COMMIT_CLEAN
-      : quickCommit
-        ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
-        : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
+    isCommitting
+      ? "Committing…"
+      : nothingToCommit
+        ? AGENT_COMMIT_CLEAN
+        : quickCommit
+          ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
+          : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
   );
 
   // A1: one preview batch for staged paths — DiffFileRail reads the same store.
@@ -235,6 +237,7 @@
    * (or could not read) and commits past it.
    */
   async function handleCommit(forceQuick = false, allowSecrets = false) {
+    if (isCommitting) return;
     const message = commitMessage.trim();
     const useQuick = (forceQuick || includeUnstaged) && !isAmending;
     lastAttemptQuick = useQuick;
@@ -266,6 +269,7 @@
     if (isImeComposition(event)) return;
     if (!(event.metaKey || event.ctrlKey) || event.key !== "Enter") return;
     event.preventDefault();
+    if (isCommitting) return;
     if (event.shiftKey && !isAmending) {
       includeUnstaged = true;
       void handleCommit(true);
@@ -486,7 +490,7 @@
   <!-- The refusal's text names shape, path and line only; the toast announces
        it like any commit error. -->
   {#if commitError?.kind === "secret_scan_blocked"}
-    <div data-secret-scan-blocked class="flex flex-col gap-1.5">
+    <div role="alert" data-secret-scan-blocked class="flex flex-col gap-1.5">
       <div class="text-micro text-danger whitespace-pre-wrap font-mono leading-relaxed">{commitError.message}</div>
       <div class="flex items-center gap-1.5">
         <button
@@ -516,7 +520,7 @@
       onDismiss={() => { commitError = null; void focusMessage(); }}
     />
   {:else if commitError}
-    <div class="text-micro text-danger whitespace-pre-wrap font-mono leading-relaxed">{commitError.message}</div>
+    <div role="alert" class="text-micro text-danger whitespace-pre-wrap font-mono leading-relaxed">{commitError.message}</div>
   {:else if lastVerdict}
     <div
       class="text-micro flex flex-col gap-0.5 {lastVerdict.status === 'unchecked'
@@ -576,12 +580,18 @@
         type="button"
         onclick={() => void handleCommit()}
         disabled={commitDisabled}
+        aria-busy={isCommitting || undefined}
         title={commitTitle}
         class="gp-btn min-w-0 flex-1 justify-center rounded-none shadow-none whitespace-nowrap"
         data-variant="primary"
       >
-        <Send size={12} />
-        <span>{quickCommit ? "Commit all" : "Commit"} ({commitCount})</span>
+        {#if isCommitting}
+          <Loader size={12} class="animate-spin" />
+          <span>Committing…</span>
+        {:else}
+          <Send size={12} />
+          <span>{quickCommit ? "Commit all" : "Commit"} ({commitCount})</span>
+        {/if}
       </button>
       <!-- Dims with Commit: a full-strength rule across a disabled pill read
            as a live seam. -->
