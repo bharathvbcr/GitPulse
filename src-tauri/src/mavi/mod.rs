@@ -723,7 +723,28 @@ pub async fn cmd_mavi_inspect_attachments(
     off_thread(move || Ok(wire::inspect_attachment_paths(paths)?)).await
 }
 
-/// Answers one permission request with `allow` or `deny`.
+/// Shared implementation for [`cmd_mavi_answer`], kept synchronous so unit
+/// tests can verify decision parsing, message limits, and host rule-index
+/// validation without a Tauri runtime.
+fn answer_request(
+    state: &MaviState,
+    id: &str,
+    request_id: &str,
+    decision: &str,
+    message: Option<&str>,
+    rule_indices: Option<&[usize]>,
+) -> Result<(), CommandError> {
+    let decision = wire::Decision::parse(decision)
+        .ok_or_else(|| CommandError::plain("Answer allow, allow_session, or deny."))?;
+    if message.is_some_and(|m| m.len() > wire::MAX_TEXT_BYTES) {
+        return Err(CommandError::plain("The note is too long."));
+    }
+    Ok(state
+        .get(id)?
+        .answer(request_id, decision, message, rule_indices)?)
+}
+
+/// Answers one permission request with `allow`, `allow_session`, or `deny`.
 #[tauri::command(async)]
 pub async fn cmd_mavi_answer(
     state: tauri::State<'_, MaviState>,
@@ -731,20 +752,18 @@ pub async fn cmd_mavi_answer(
     request_id: String,
     decision: String,
     message: Option<String>,
+    rule_indices: Option<Vec<usize>>,
 ) -> Result<(), IpcError> {
     let state = state.inner().clone();
     off_thread(move || {
-        let decision = wire::Decision::parse(&decision)
-            .ok_or_else(|| CommandError::plain("Answer allow or deny."))?;
-        if message
-            .as_ref()
-            .is_some_and(|m| m.len() > wire::MAX_TEXT_BYTES)
-        {
-            return Err(CommandError::plain("The note is too long."));
-        }
-        Ok(state
-            .get(&id)?
-            .answer(&request_id, decision, message.as_deref())?)
+        answer_request(
+            &state,
+            &id,
+            &request_id,
+            &decision,
+            message.as_deref(),
+            rule_indices.as_deref(),
+        )
     })
     .await
 }
@@ -1233,5 +1252,143 @@ mod tests {
         assert_eq!(infos[0].size_bytes, Some(5));
         assert_eq!(infos[1].kind, "directory");
         assert_eq!(infos[1].name, "nested");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cmd_mavi_answer_validates_rule_indices_and_rejects_unsafe_allow_session() {
+        use std::process::Command;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let root_text = root.to_string_lossy().into_owned();
+
+        let script = r#"read first
+echo '{"type":"system","subtype":"init","session_id":"0d235a3d-03cf-44a9-ad04-effb59321456","tools":["WebFetch","AskUserQuestion"]}'
+echo '{"type":"control_request","request_id":"r-web","request":{"subtype":"can_use_tool","tool_name":"WebFetch","input":{"url":"https://docs.rs/serde"},"tool_use_id":"t1","permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"},{"type":"addRules","rules":[{"toolName":"WebFetch","ruleContent":"domain:docs.rs"}],"behavior":"allow","destination":"session"}]}}'
+echo '{"type":"control_request","request_id":"r-ask","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Scope?","options":[{"label":"A"}]}]},"tool_use_id":"t2","permission_suggestions":[{"type":"addRules","rules":[{"toolName":"AskUserQuestion"}],"behavior":"allow","destination":"session"}]}}'
+echo '{"type":"control_request","request_id":"r-hidden","request":{"subtype":"can_use_tool","tool_name":"WebFetch","input":{"mavi_input_hidden":"too_large","bytes":2000000},"tool_use_id":"t3","permission_suggestions":[{"type":"addRules","rules":[{"toolName":"WebFetch"}],"behavior":"allow","destination":"session"}]}}'
+read answer
+echo "$answer" > answer.json
+read never
+"#;
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).current_dir(root);
+
+        let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let emit: session::Emit = Arc::new(move |name, payload| {
+            if name == session::EVENT {
+                if let Some(entries) = payload.get("entries").and_then(|v| v.as_array()) {
+                    let mut guard = sink.lock().unwrap();
+                    for entry in entries {
+                        if let Some(line) = entry.get("line").and_then(|v| v.as_str()) {
+                            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(line) {
+                                guard.push(parsed);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let session = session::Session::spawn(
+            "sess-1".into(),
+            MaviTarget::Local { root: root_text },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            history::History::default(),
+        )
+        .unwrap();
+        let state = MaviState::default();
+        state
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("sess-1".into(), Arc::clone(&session));
+
+        session.send("fetch").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let guard = seen.lock().unwrap();
+                guard
+                    .iter()
+                    .filter(|v| v["type"] == "control_request")
+                    .count()
+                    >= 3
+            }
+        ));
+
+        // Page copy of r-web must only expose the sanitized addRules entry (setMode stripped).
+        {
+            let guard = seen.lock().unwrap();
+            let web_req = guard
+                .iter()
+                .find(|v| v["request_id"] == "r-web")
+                .expect("r-web emitted");
+            let suggestions = web_req["request"]["permission_suggestions"]
+                .as_array()
+                .expect("sanitized suggestion present");
+            assert_eq!(suggestions.len(), 1);
+            assert_eq!(suggestions[0]["type"], "addRules");
+            assert_eq!(suggestions[0]["rules"][0]["toolName"], "WebFetch");
+        }
+
+        // Reject out-of-range rule index and empty rule indices.
+        assert!(
+            answer_request(&state, "sess-1", "r-web", "allow_session", None, Some(&[5])).is_err()
+        );
+        assert!(
+            answer_request(&state, "sess-1", "r-web", "allow_session", None, Some(&[])).is_err()
+        );
+
+        // Reject allow_session on AskUserQuestion and hidden-input requests.
+        assert!(answer_request(
+            &state,
+            "sess-1",
+            "r-ask",
+            "allow_session",
+            Some(r#"{"answers":{"Scope?":"A"}}"#),
+            Some(&[0])
+        )
+        .is_err());
+        assert!(answer_request(
+            &state,
+            "sess-1",
+            "r-hidden",
+            "allow_session",
+            None,
+            Some(&[0])
+        )
+        .is_err());
+
+        // Valid allow_session with host-validated index 0 succeeds and emits updatedPermissions.
+        answer_request(&state, "sess-1", "r-web", "allow_session", None, Some(&[0])).unwrap();
+
+        let answer_path = root.join("answer.json");
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                std::fs::read_to_string(&answer_path)
+                    .map(|s| s.ends_with('\n'))
+                    .unwrap_or(false)
+            }
+        ));
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&answer_path).unwrap()).unwrap();
+        assert_eq!(written["response"]["response"]["behavior"], "allow");
+        let perms = written["response"]["response"]["updatedPermissions"]
+            .as_array()
+            .expect("updatedPermissions emitted");
+        assert_eq!(perms.len(), 1);
+        assert_eq!(perms[0]["rules"][0]["toolName"], "WebFetch");
+        assert_eq!(perms[0]["rules"][0]["ruleContent"], "domain:docs.rs");
+
+        let _ = session.stop();
     }
 }

@@ -11,10 +11,11 @@
    * screen reader starts at the request, but focus alone answers nothing.
    */
   import { onDestroy, tick } from "svelte";
-  import { ShieldQuestion, Check, X, Copy, LoaderCircle } from "@lucide/svelte";
-  import type { ToolItem } from "../../mavi/types";
+  import { ShieldQuestion, Check, CheckCheck, X, Copy, LoaderCircle } from "@lucide/svelte";
+  import type { MaviApprovalDecision, ToolItem } from "../../mavi/types";
   import { hunksFromInput } from "../../mavi/changes";
   import { describeTool, isEditTool } from "../../mavi/rows";
+  import { formatToolPreview } from "../../mavi/toolPreviews";
   import { createCopyFlash } from "../../desktop/clipboard";
   import { hostPlatform } from "../../stores/platformStore";
   import { KEYMAP_ACTION_EVENT } from "../../stores/keymapStore";
@@ -30,14 +31,18 @@
   }: {
     tool: ToolItem;
     root: string | null;
-    onAnswer: (decision: "allow" | "deny", message?: string) => Promise<void>;
+    onAnswer: (
+      decision: MaviApprovalDecision,
+      message?: string,
+      ruleIndices?: readonly number[],
+    ) => Promise<void>;
     compact?: boolean;
     /** The thread runs in Bypass, so this request came from a check Bypass does not switch off. */
     bypass?: boolean;
   } = $props();
 
   let busy = $state(false);
-  let pendingDecision = $state<"allow" | "deny" | null>(null);
+  let pendingDecision = $state<MaviApprovalDecision | null>(null);
   let denying = $state(false);
   let note = $state("");
   let error = $state<string | null>(null);
@@ -53,14 +58,29 @@
   let why = $derived(
     tool.name === "Bash" && typeof tool.input.description === "string" ? tool.input.description : null,
   );
+  let preview = $derived(
+    tool.approval?.hiddenBytes === undefined && !command && !isEditTool(tool.name)
+      ? formatToolPreview(tool, root)
+      : null,
+  );
+  let sessionRules = $derived(
+    tool.approval?.hiddenBytes === undefined && tool.name !== "AskUserQuestion"
+      ? (tool.approval?.sessionRules ?? [])
+      : [],
+  );
+  let sessionScopeLabel = $derived(sessionRules.map((rule) => rule.label).join(", "));
 
-  async function answer(decision: "allow" | "deny") {
+  async function answer(decision: MaviApprovalDecision, ruleIndices?: readonly number[]) {
     if (busy) return;
     busy = true;
     pendingDecision = decision;
     error = null;
     try {
-      await onAnswer(decision, decision === "deny" ? note : undefined);
+      await onAnswer(
+        decision,
+        decision === "deny" ? note : undefined,
+        decision === "allow_session" ? ruleIndices : undefined,
+      );
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -188,8 +208,31 @@
       <div class="mavi-proposed" class:mavi-proposed-compact={compact}>
         <MaviHunks {hunks} numbered={false} maxLines={compact ? 40 : 200} />
       </div>
-    {:else if !isEditTool(tool.name)}
-      <pre class="mavi-command font-mono text-meta select-text">{JSON.stringify(tool.input, null, 2).slice(0, 2000)}</pre>
+    {:else if preview}
+      <div class="mavi-preview" data-testid="mavi-tool-preview">
+        <div class="mavi-preview-head flex items-center gap-2 mb-2">
+          <span class="gp-label">{preview.title}</span>
+          {#if preview.badge}
+            <span class="gp-chip text-micro" data-tone="neutral">{preview.badge}</span>
+          {/if}
+        </div>
+        <dl class="mavi-preview-grid text-meta">
+          {#each preview.fields as field (field.label)}
+            <dt class="mavi-preview-key text-textMuted">{field.label}</dt>
+            <dd class="mavi-preview-val text-textPrimary select-text">
+              {#if field.multiline}
+                <pre class="mavi-preview-block {field.mono ? 'font-mono' : 'font-sans'} text-meta select-text">{field.value}</pre>
+              {:else}
+                <span class:font-mono={field.mono} class="break-all">{field.value}</span>
+              {/if}
+            </dd>
+          {/each}
+        </dl>
+        <details class="mavi-raw-json mt-2.5" data-testid="mavi-raw-json">
+          <summary class="text-micro text-textMuted cursor-pointer select-none">Raw JSON</summary>
+          <pre class="mavi-command font-mono text-meta select-text mt-1.5">{preview.rawJson}</pre>
+        </details>
+      </div>
     {/if}
 
     {#if denying}
@@ -205,7 +248,7 @@
       </label>
     {/if}
 
-    <footer class="flex items-center gap-2 mt-3.5">
+    <footer class="flex flex-wrap items-center gap-2 mt-3.5">
       {#if denying}
         <button class="gp-btn" data-variant="danger" disabled={busy} onclick={() => answer("deny")} title="Confirm deny ({shortcutTextLabel('⌘⌫', $hostPlatform.os)})">
           {#if busy && pendingDecision === "deny"}
@@ -227,6 +270,23 @@
           Allow
           <span class="gp-keycap ml-0.5 text-micro">{shortcutTextLabel("⌘↵", $hostPlatform.os)}</span>
         </button>
+        {#if sessionRules.length > 0}
+          <button
+            class="gp-btn"
+            data-testid="mavi-allow-session"
+            disabled={busy}
+            onclick={() => answer("allow_session", sessionRules.map((rule) => rule.index))}
+            title="Allow for this session: {sessionScopeLabel}"
+          >
+            {#if busy && pendingDecision === "allow_session"}
+              <LoaderCircle size={12} class="animate-spin" aria-hidden="true" />
+            {:else}
+              <CheckCheck size={12} aria-hidden="true" />
+            {/if}
+            <span>Allow for session</span>
+            <span class="mavi-session-scope font-mono text-micro text-textMuted truncate">{sessionScopeLabel}</span>
+          </button>
+        {/if}
         <button class="gp-btn" disabled={busy} onclick={() => { denying = true; void tick().then(() => denyNoteEl?.focus()); }} title="Deny ({shortcutTextLabel('⌘⌫', $hostPlatform.os)})">
           Deny
           <span class="gp-keycap ml-0.5 text-micro">{shortcutTextLabel("⌘⌫", $hostPlatform.os)}</span>
@@ -276,5 +336,33 @@
   }
   .mavi-proposed-compact {
     max-height: 9rem;
+  }
+  .mavi-preview-grid {
+    display: grid;
+    grid-template-columns: minmax(5.5rem, auto) minmax(0, 1fr);
+    gap: 6px 12px;
+    margin: 0;
+  }
+  .mavi-preview-key {
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .mavi-preview-val {
+    margin: 0;
+    min-width: 0;
+  }
+  .mavi-preview-block {
+    margin: 0;
+    padding: 6px 8px;
+    border-radius: var(--gp-r-sm);
+    background: rgb(var(--c-bg) / 0.65);
+    border: 1px solid var(--gp-edge);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 10rem;
+    overflow: auto;
+  }
+  .mavi-session-scope {
+    max-width: 16rem;
   }
 </style>

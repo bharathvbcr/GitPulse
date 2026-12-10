@@ -54,10 +54,16 @@ pub fn codex_policy_for_mode(
     }
 }
 
-/// Maps Mavi's `allow`/`deny` decision onto Codex's P0-4 decision surface.
+/// Maps Mavi's decision onto Codex's P0-4 decision surface.
+///
+/// `waylode_protocol::wire::ApprovalDecisionKind` does not yet define an
+/// `AllowSession` variant, so `Decision::AllowSession` falls back cleanly to
+/// `ApprovalDecisionKind::AllowOnce`.
 pub(crate) fn codex_decision_from_mavi(decision: super::wire::Decision) -> ApprovalDecisionKind {
     match decision {
-        super::wire::Decision::Allow => ApprovalDecisionKind::AllowOnce,
+        super::wire::Decision::Allow | super::wire::Decision::AllowSession => {
+            ApprovalDecisionKind::AllowOnce
+        }
         super::wire::Decision::Deny => ApprovalDecisionKind::Deny,
     }
 }
@@ -845,7 +851,41 @@ pub(crate) fn spawn_acp_driver(
                                             .map(|o| o.option_id)
                                     });
                                 match allow_opt {
-                                    Some(option_id) => AcpPermissionDecision::SelectOption { option_id },
+                                    Some(option_id) => {
+                                        AcpPermissionDecision::SelectOption { option_id }
+                                    }
+                                    None => AcpPermissionDecision::Cancel,
+                                }
+                            }
+                            super::wire::Decision::AllowSession => {
+                                let allow_opt = client
+                                    .open_permissions()
+                                    .into_iter()
+                                    .find(|p| p.request_id == request_id)
+                                    .and_then(|p| {
+                                        p.params
+                                            .options
+                                            .iter()
+                                            .find(|o| {
+                                                matches!(
+                                                    o.kind,
+                                                    crate::acp::protocol::PermissionOptionKind::AllowAlways
+                                                )
+                                            })
+                                            .or_else(|| {
+                                                p.params.options.iter().find(|o| {
+                                                    matches!(
+                                                        o.kind,
+                                                        crate::acp::protocol::PermissionOptionKind::AllowOnce
+                                                    )
+                                                })
+                                            })
+                                            .map(|o| o.option_id.clone())
+                                    });
+                                match allow_opt {
+                                    Some(option_id) => {
+                                        AcpPermissionDecision::SelectOption { option_id }
+                                    }
                                     None => AcpPermissionDecision::Cancel,
                                 }
                             }
@@ -1099,6 +1139,22 @@ mod tests {
             Signal::PermissionRequest {
                 request_id: "tc-9".into()
             }
+        );
+    }
+
+    #[test]
+    fn maps_allow_session_to_allow_once_fallback_on_codex() {
+        assert_eq!(
+            codex_decision_from_mavi(super::super::wire::Decision::Allow),
+            ApprovalDecisionKind::AllowOnce
+        );
+        assert_eq!(
+            codex_decision_from_mavi(super::super::wire::Decision::AllowSession),
+            ApprovalDecisionKind::AllowOnce
+        );
+        assert_eq!(
+            codex_decision_from_mavi(super::super::wire::Decision::Deny),
+            ApprovalDecisionKind::Deny
         );
     }
 }

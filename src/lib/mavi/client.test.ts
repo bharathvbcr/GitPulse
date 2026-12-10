@@ -68,6 +68,13 @@ describe("maviClient", () => {
     ]);
   });
 
+  it("forwards allow_session with ruleIndices when provided", async () => {
+    await maviClient.answer("s", "r3", "allow_session", undefined, [0, 1]);
+    expect(calls.invoke).toEqual([
+      ["cmd_mavi_answer", { id: "s", requestId: "r3", decision: "allow_session", message: null, ruleIndices: [0, 1] }],
+    ]);
+  });
+
   it("orders the modes from least authority to most, Bypass last", () => {
     expect(MAVI_MODES.map((m) => m.id)).toEqual(["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"]);
   });

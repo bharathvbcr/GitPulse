@@ -954,21 +954,25 @@ impl Session {
         request_id: &str,
         decision: wire::Decision,
         message: Option<&str>,
+        rule_indices: Option<&[usize]>,
     ) -> Result<(), String> {
-        let (line, tool, input) = {
+        let (line, entry) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-            let (tool, input) = core
+            let entry = core
                 .pending
-                .peek(request_id)
+                .peek_entry(request_id)
                 .ok_or("That request is no longer waiting for an answer.")?;
             // Built before the request closes: an answer the host refuses (a
-            // question allowed without answers) leaves it open and answerable.
-            let line = wire::Pending::respond(request_id, &tool, &input, decision, message)?;
-            core.pending.take(request_id);
+            // question allowed without answers, out-of-range rule index, or
+            // allow_session on AskUserQuestion/hidden input) leaves it open and
+            // answerable.
+            let line =
+                wire::Pending::respond_entry(request_id, &entry, decision, message, rule_indices)?;
+            core.pending.take_entry(request_id);
             if core.pending.len() == 0 && core.phase == MaviPhase::Approval {
                 core.phase = MaviPhase::Working;
             }
-            (line, tool, input)
+            (line, entry)
         };
         let deliver = if self.has_backend_ctrl() {
             self.send_backend(super::codex::BackendControl::Answer {
@@ -981,7 +985,7 @@ impl Session {
         if let Err(e) = deliver {
             // Not delivered: the request is still open, and still answerable.
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-            core.pending.restore(request_id, tool, input);
+            core.pending.restore_entry(request_id, entry);
             if core.phase == MaviPhase::Working {
                 core.phase = MaviPhase::Approval;
             }
@@ -989,6 +993,7 @@ impl Session {
         }
         let decision = match decision {
             wire::Decision::Allow => "allow",
+            wire::Decision::AllowSession => "allow_session",
             wire::Decision::Deny => "deny",
         };
         self.note(
@@ -1410,7 +1415,7 @@ impl Session {
     /// `mavi_mode` entry produced on the processor thread, whether the summary
     /// changed, whether a turn just ended, and any pending mode-switch reply.
     fn take_line(&self, line: String) -> LineOutcome {
-        let prepared = wire::prepare(line);
+        let mut prepared = wire::prepare(line);
         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
         core.last_activity_ms = now_ms();
         core.reconnecting = false;
@@ -1424,8 +1429,24 @@ impl Session {
                 // The input is recorded as the agent sent it, before the page
                 // copy was slimmed or redacted: Allow echoes what the agent
                 // asked to run, never a copy with `[REDACTED]` in it.
-                if let Some(value) = prepared.raw.as_ref().or(prepared.value.as_ref()) {
-                    core.pending.record(request_id, value);
+                let input_hidden = prepared
+                    .value
+                    .as_ref()
+                    .and_then(|v| v.pointer("/request/input/mavi_input_hidden"))
+                    .and_then(Value::as_str)
+                    .is_some();
+                let sanitized =
+                    if let Some(value) = prepared.raw.as_ref().or(prepared.value.as_ref()) {
+                        let mode = core.mode.clone();
+                        core.pending
+                            .record_with_mode(request_id, value, Some(&mode), input_hidden)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                if let Some(page_val) = prepared.value.as_mut() {
+                    wire::apply_sanitized_suggestions_to_page(page_val, &sanitized);
+                    prepared.text = wire::capped(page_val.to_string());
                 }
                 if core.phase != MaviPhase::Ended {
                     core.phase = MaviPhase::Approval;
@@ -1960,7 +1981,7 @@ read never
         let (session, dir, _seen) = asking_session();
         let answers = r#"{"answers":{"Which audit scope?":"Full","Which checks?":"lint, tests"}}"#;
         session
-            .answer("q1", wire::Decision::Allow, Some(answers))
+            .answer("q1", wire::Decision::Allow, Some(answers), None)
             .unwrap();
         let line = written_answer(&dir);
         let response = &line["response"]["response"];
@@ -1985,28 +2006,30 @@ read never
         let (session, dir, _seen) = asking_session();
         // A bare Allow used to answer "no answers"; it is refused and the
         // request stays open.
-        assert!(session.answer("q1", wire::Decision::Allow, None).is_err());
         assert!(session
-            .answer("q1", wire::Decision::Allow, Some(r#"{"answers":{}}"#))
+            .answer("q1", wire::Decision::Allow, None, None)
+            .is_err());
+        assert!(session
+            .answer("q1", wire::Decision::Allow, Some(r#"{"answers":{}}"#), None)
             .is_err());
         let foreign = r#"{"answers":{"Which audit scope?":"Full","Which checks?":"lint","Rm everything?":"yes"}}"#;
         assert!(session
-            .answer("q1", wire::Decision::Allow, Some(foreign))
+            .answer("q1", wire::Decision::Allow, Some(foreign), None)
             .is_err());
         let blank = r#"{"answers":{"Which audit scope?":"  ","Which checks?":"lint"}}"#;
         assert!(session
-            .answer("q1", wire::Decision::Allow, Some(blank))
+            .answer("q1", wire::Decision::Allow, Some(blank), None)
             .is_err());
         let missing = r#"{"answers":{"Which audit scope?":"Full"}}"#;
         assert!(session
-            .answer("q1", wire::Decision::Allow, Some(missing))
+            .answer("q1", wire::Decision::Allow, Some(missing), None)
             .is_err());
         assert!(!dir.path().join("answer.json").exists());
         // Still open and answerable. A free-text answer is the person's text.
         let ok =
             r#"{"answers":{"Which audit scope?":"only the mavi folder","Which checks?":"lint"}}"#;
         session
-            .answer("q1", wire::Decision::Allow, Some(ok))
+            .answer("q1", wire::Decision::Allow, Some(ok), None)
             .unwrap();
         let line = written_answer(&dir);
         assert_eq!(
@@ -2019,7 +2042,9 @@ read never
     #[test]
     fn declining_a_question_says_it_is_not_consent() {
         let (session, dir, _seen) = asking_session();
-        session.answer("q1", wire::Decision::Deny, None).unwrap();
+        session
+            .answer("q1", wire::Decision::Deny, None, None)
+            .unwrap();
         let line = written_answer(&dir);
         let response = &line["response"]["response"];
         assert_eq!(response["behavior"], "deny");
@@ -2112,8 +2137,12 @@ read never
             session.send("again").is_err(),
             "a second turn is refused while one runs"
         );
-        assert!(session.answer("nope", wire::Decision::Allow, None).is_err());
-        session.answer("r1", wire::Decision::Allow, None).unwrap();
+        assert!(session
+            .answer("nope", wire::Decision::Allow, None, None)
+            .is_err());
+        session
+            .answer("r1", wire::Decision::Allow, None, None)
+            .unwrap();
         wait_for(&seen, |s| {
             lines_of(s).iter().any(|l| l["type"] == "mavi_turn_files")
         });
@@ -2958,7 +2987,9 @@ read never
                 .find(|l| l["type"] == "control_request" && l["request"]["tool_name"] == "Edit")
                 .and_then(|l| l["request_id"].as_str().map(str::to_owned));
             if let Some(id) = request {
-                session.answer(&id, wire::Decision::Allow, None).unwrap();
+                session
+                    .answer(&id, wire::Decision::Allow, None, None)
+                    .unwrap();
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -3286,7 +3317,7 @@ done
             || { session.summary().phase == MaviPhase::Approval }
         ));
         session
-            .answer("cmd-77", wire::Decision::Allow, None)
+            .answer("cmd-77", wire::Decision::Allow, None, None)
             .unwrap();
 
         assert!(crate::test_support::wait_until(

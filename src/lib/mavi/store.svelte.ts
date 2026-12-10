@@ -868,10 +868,20 @@ class MaviStore {
     }
   }
 
-  async answer(key: string, requestId: string, decision: "allow" | "deny", message?: string): Promise<void> {
+  async answer(
+    key: string,
+    requestId: string,
+    decision: "allow" | "deny" | "allow_session",
+    message?: string,
+    ruleIndices?: readonly number[],
+  ): Promise<void> {
     const record = this.record(key);
     if (!record?.sessionId) return;
-    await maviClient.answer(record.sessionId, requestId, decision, message);
+    if (ruleIndices !== undefined) {
+      await maviClient.answer(record.sessionId, requestId, decision, message, ruleIndices);
+    } else {
+      await maviClient.answer(record.sessionId, requestId, decision, message);
+    }
   }
 
   async setMode(key: string, mode: MaviModeId, acknowledged = false): Promise<void> {
