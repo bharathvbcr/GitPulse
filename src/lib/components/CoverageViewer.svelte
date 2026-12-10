@@ -1325,6 +1325,7 @@
           detail: details.join("\n\n"),
           summary: formatRunSummary(res),
           exitCode: res.exit_code,
+          durationMs: totalDurationMs,
           failedCommand: step.command,
         };
       }
