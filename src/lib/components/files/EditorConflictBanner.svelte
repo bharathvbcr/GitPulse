@@ -80,7 +80,7 @@
             {onDisk ? "On disk" : "Your draft"}
           </div>
           <div
-            class="max-h-64 overflow-auto rounded border border-edgeSoft bg-black/20 p-2 font-mono text-meta leading-5 whitespace-pre select-text"
+            class="max-h-64 overflow-auto rounded border border-edgeSoft bg-background p-2 font-mono text-meta leading-5 whitespace-pre select-text"
             tabindex="0"
             role="textbox"
             aria-readonly="true"

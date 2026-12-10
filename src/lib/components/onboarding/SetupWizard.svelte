@@ -367,7 +367,8 @@
                   </button>
                   <button
                     type="button"
-                    class="gp-btn gp-btn-primary"
+                    class="gp-btn"
+                    data-variant="primary"
                     data-size="sm"
                     data-testid="setup-connect-agent"
                     onclick={() => setWizardStep("connect")}
@@ -380,7 +381,8 @@
               <div class="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1.5"
+                  class="gp-btn text-meta inline-flex items-center gap-1.5"
+                  data-variant="primary"
                   disabled={!anyMissingInstallReady}
                   onclick={() => void runInstallStack({ devcouncilPreset: "analysis" })}
                 >
@@ -668,7 +670,8 @@
               {:else}
                 <button
                   type="button"
-                  class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1"
+                  class="gp-btn text-meta inline-flex items-center gap-1"
+                  data-variant="primary"
                   disabled={$installing !== null ||
                     !$ladder ||
                     !bestRung}
@@ -807,7 +810,8 @@
             <div class="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                class="gp-btn gp-btn-primary text-meta"
+                class="gp-btn text-meta"
+                data-variant="primary"
                 disabled={$verifying}
                 onclick={() => void runVerify($wizard.tool)}
               >
@@ -932,7 +936,7 @@
             <button type="button" class="gp-btn text-meta" onclick={() => setWizardStep("connect")}>
               Connect your agent
             </button>
-            <button type="button" class="gp-btn gp-btn-primary text-meta" onclick={() => void finishSetup()}>Done</button>
+            <button type="button" class="gp-btn text-meta" data-variant="primary" onclick={() => void finishSetup()}>Done</button>
           </div>
         {/if}
 
@@ -957,15 +961,15 @@
             Step {stepIndex + 1} of {steps.length}
           </span>
           {#if $wizard.step === "explain"}
-            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("source")}>
+            <button type="button" class="gp-btn text-meta inline-flex items-center gap-1" data-variant="primary" onclick={() => setWizardStep("source")}>
               Continue <ChevronRight size={12} />
             </button>
           {:else if $wizard.step === "source"}
-            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("preflight")}>
+            <button type="button" class="gp-btn text-meta inline-flex items-center gap-1" data-variant="primary" onclick={() => setWizardStep("preflight")}>
               Continue <ChevronRight size={12} />
             </button>
           {:else if $wizard.step === "preflight"}
-            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("install")}>
+            <button type="button" class="gp-btn text-meta inline-flex items-center gap-1" data-variant="primary" onclick={() => setWizardStep("install")}>
               Continue <ChevronRight size={12} />
             </button>
           {:else if $wizard.step === "install"}
@@ -973,11 +977,11 @@
               Continue <ChevronRight size={12} />
             </button>
           {:else if $wizard.step === "verify"}
-            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("connect")}>
+            <button type="button" class="gp-btn text-meta inline-flex items-center gap-1" data-variant="primary" onclick={() => setWizardStep("connect")}>
               Continue <ChevronRight size={12} />
             </button>
           {:else if $wizard.step === "connect"}
-            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("done")}>
+            <button type="button" class="gp-btn text-meta inline-flex items-center gap-1" data-variant="primary" onclick={() => setWizardStep("done")}>
               Continue <ChevronRight size={12} />
             </button>
           {/if}

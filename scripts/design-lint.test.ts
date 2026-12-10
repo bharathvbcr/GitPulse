@@ -136,6 +136,27 @@ describe("design-lint rules: one positive and one negative fixture each", () => 
     expect(lintSource("src/lib/ui/copy/vocabulary.ts", 'export const n = "border-red-500/60!";\n').filter((v) => v.rule === 3)).toHaveLength(1);
   });
 
+  it("rule 3 flags raw text-white, bg-white, text-black, and bg-black utilities while allowing bg-black on gp-scrim", () => {
+    const found = lintSource(
+      "src/lib/x.svelte",
+      '<span class="text-white hover:text-white bg-white/40 text-black bg-black/20">x</span>\n<div class="gp-scrim bg-black/40">scrim</div>\n',
+    ).filter((v) => v.rule === 3);
+    expect(found.map((v) => v.message.split(":")[0])).toEqual(["text-white", "hover", "bg-white/40", "text-black", "bg-black/20"]);
+  });
+
+  it("rule 4 catches underscored rgb() literals inside Tailwind arbitrary utilities and allows var(--c-*)", () => {
+    const literal = lintSource(
+      "src/lib/x.svelte",
+      '<span class="shadow-[0_0_6px_rgb(251_191_36/0.8)]"></span>\n',
+    ).filter((v) => v.rule === 4);
+    expect(literal).toHaveLength(1);
+    const tokenized = lintSource(
+      "src/lib/x.svelte",
+      '<span class="shadow-[0_0_6px_rgb(var(--c-warn)/0.8)]"></span>\n',
+    ).filter((v) => v.rule === 4);
+    expect(tokenized).toEqual([]);
+  });
+
   it("TypeScript files run no rule but 1, 3, 9, 10 and 14 (strings only)", () => {
     const ts = lintSource("src/lib/x.ts", 'export const c = "text-[10px] border-t z-50 rounded-3xl text-amber-400 uppercase tracking-wide";\n');
     expect([...new Set(ts.map((v) => v.rule))]).toEqual([1, 3]);
@@ -960,7 +981,7 @@ describe("the committed gate config", () => {
     for (const e of cfg.deferred) expect(e.owner).not.toBe("");
   });
 
-  it("allow-lists nothing but the brand marks (rule 4), the model picker's invisible native select (rule 12), Firebase's own word \"project\" two agent prompts and the embedded browser's reload (rule 14), and the two non-Dialog modal shells (rule 20)", () => {
+  it("allow-lists only the intentional fixed-color components (rule 3), the brand marks (rule 4), the model picker's invisible native select (rule 12), Firebase's own word \"project\" two agent prompts and the embedded browser's reload (rule 14), and the two non-Dialog modal shells (rule 20)", () => {
     const cfg = readGateConfig(configFile);
     expect(cfg.allow.map((e) => `${e.rule}:${e.file}${e.term ? `:${e.term}` : ""}`)).toEqual([
       "4:src/lib/components/Logo.svelte",
@@ -972,6 +993,13 @@ describe("the committed gate config", () => {
       "12:src/lib/components/HarnessBadge.svelte:<select>",
       "20:src/lib/components/CommandPalette.svelte",
       "20:src/lib/components/NativeNotificationBridgeView.svelte",
+      "3:src/lib/components/WallpaperSettings.svelte",
+      "3:src/lib/components/Toggle.svelte",
+      "3:src/lib/components/RepoLogo.svelte",
+      "3:src/lib/components/RepoLogoChoices.svelte",
+      "3:src/lib/components/CommitRow.svelte",
+      "3:src/lib/components/CommitDetails.svelte",
+      "3:src/lib/components/GraphNodeTooltip.svelte",
     ]);
   });
 

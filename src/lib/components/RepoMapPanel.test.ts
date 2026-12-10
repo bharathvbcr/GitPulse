@@ -652,7 +652,7 @@ describe("RepoMapPanel navigator tree", () => {
   });
 
   it("uses the shared notice, empty and loading shapes and plain-word copy", () => {
-    expect(template).toContain("gp-notice gp-notice-warn");
+    expect(template).toContain('class="gp-notice" data-tone="warn"');
     expect(template).toContain("<EmptyState");
     expect(template).toContain("No code map yet");
     expect(template).not.toContain("Loading…");

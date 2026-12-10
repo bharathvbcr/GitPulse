@@ -1085,34 +1085,44 @@
   {/if}
 
   {#if cliKnownAbsent}
-    <div class="gp-notice gp-notice-warn shrink-0 space-y-2">
-      <p class="text-xs text-textPrimary">{mapFailureMessage("no_cli")}</p>
-      <button
-        type="button"
-        class="gp-btn text-meta px-2 py-0.5"
-        onclick={() => openSetupWizard("devmap", "explain")}
-      >
-        Set up code map
-      </button>
-      <ExternalToolsPanel
-        only={SETUP_TOOL}
-        compact
-        onInstalled={() => {
-          void reload();
-        }}
-      />
+    <div class="mx-3 mt-2 shrink-0">
+      <div class="gp-notice" data-tone="warn">
+        <div class="min-w-0 flex-1 space-y-2">
+          <p class="text-xs text-textPrimary">{mapFailureMessage("no_cli")}</p>
+          <button
+            type="button"
+            class="gp-btn text-meta px-2 py-0.5"
+            onclick={() => openSetupWizard("devmap", "explain")}
+          >
+            Set up code map
+          </button>
+          <ExternalToolsPanel
+            only={SETUP_TOOL}
+            compact
+            onInstalled={() => {
+              void reload();
+            }}
+          />
+        </div>
+      </div>
     </div>
   {:else if load && !load.available && mapFailureMode !== "other"}
-    <div class={["gp-notice shrink-0 space-y-1", !indexActivity && "gp-notice-warn"]}>
-      {#if indexActivity}
-        <p class="text-xs text-textMuted" data-testid="map-index-activity">{indexActivity}</p>
-      {:else}
-        <p class="text-xs text-textPrimary">{mapFailureText}</p>
-      {/if}
+    <div class="mx-3 mt-2 shrink-0">
+      <div class="gp-notice mx-0! mt-0!" data-tone={indexActivity ? undefined : "warn"}>
+        <div class="min-w-0 flex-1 space-y-1">
+          {#if indexActivity}
+            <p class="text-xs text-textMuted" data-testid="map-index-activity">{indexActivity}</p>
+          {:else}
+            <p class="text-xs text-textPrimary">{mapFailureText}</p>
+          {/if}
+        </div>
+      </div>
     </div>
   {:else if indexPaused}
-    <div class="gp-notice gp-notice-warn shrink-0">
-      <p class="text-xs text-textPrimary" data-testid="map-index-paused">{indexPaused}</p>
+    <div class="mx-3 mt-2 shrink-0">
+      <div class="gp-notice" data-tone="warn">
+        <p class="text-xs text-textPrimary" data-testid="map-index-paused">{indexPaused}</p>
+      </div>
     </div>
   {/if}
 
@@ -1155,7 +1165,7 @@
   </div>
 
   {#if actionNote}
-    <div class={["gp-notice shrink-0", actionNoteKind === "error" ? "gp-notice-error" : "text-textMuted"]} role="status">
+    <div class={["gp-notice mx-3! mt-2! shrink-0", actionNoteKind !== "error" && "text-textMuted"]} data-tone={actionNoteKind === "error" ? "danger" : undefined} role="status">
       {boundStrip(actionNote)}
     </div>
   {/if}

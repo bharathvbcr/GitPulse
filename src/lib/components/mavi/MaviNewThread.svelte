@@ -1139,7 +1139,7 @@
   </div>
 
   {#if error}
-    <p class="gp-notice gp-notice-error text-meta w-full mx-0" role="alert">{error}</p>
+    <p class="gp-notice text-meta w-full mx-0" data-tone="danger" role="alert">{error}</p>
   {/if}
 
   {#if where === "ssh" && agent === "claude"}

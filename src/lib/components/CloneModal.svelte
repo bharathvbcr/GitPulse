@@ -180,7 +180,8 @@
     <button
       onclick={handleClone}
       disabled={!url.trim() || !targetDir.trim() || isCloning || depth === "invalid"}
-      class="gp-btn-primary"
+      class="gp-btn"
+      data-variant="primary"
     >
       <Check size={14} />
       <span>{isCloning ? "Cloning…" : "Clone repository"}</span>

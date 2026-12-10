@@ -1780,7 +1780,7 @@
   {#if !isPopoutMode && $interfaceStore.globalSurface === "repository" && $repoStore.currentPath}
     <a
       href="#{VIEW_PANE_ID}"
-      class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 rounded-full bg-accent px-3 py-1.5 text-xs font-semibold text-white shadow-float focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+      class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 rounded-full bg-accent px-3 py-1.5 text-xs font-semibold text-onAccent shadow-float focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
       style:z-index={LAYERS.TOOLTIP}
       onclick={(event) => {
         event.preventDefault();
@@ -1846,7 +1846,7 @@
         <Bug size={14} />
         {#if diagnosticErrorCount > 0}
           <span
-            class="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-danger text-white text-micro leading-[15px] font-semibold text-center"
+            class="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-danger text-onDanger text-micro leading-[15px] font-semibold text-center"
             title="{diagnosticErrorCount} error{diagnosticErrorCount === 1 ? '' : 's'} recorded"
           >
             {diagnosticErrorCount > 99 ? "99+" : diagnosticErrorCount}
@@ -1911,7 +1911,8 @@
         <div class="w-full flex gap-3">
           <button
             onclick={() => repoStore.pickAndOpenRepo()}
-            class="gp-btn-primary flex-1 py-2.5! px-4! text-xs!"
+            class="gp-btn flex-1 py-2.5! px-4!"
+            data-variant="primary"
           >
             <FolderOpen size={15} />
             <span>Open repository</span>

@@ -15,8 +15,16 @@
     },
     "3": {
       "name": "palette-colors",
-      "total": 0,
-      "files": {}
+      "total": 9,
+      "files": {
+        "src/lib/components/CommitDetails.svelte": 1,
+        "src/lib/components/CommitRow.svelte": 1,
+        "src/lib/components/GraphNodeTooltip.svelte": 2,
+        "src/lib/components/RepoLogo.svelte": 1,
+        "src/lib/components/RepoLogoChoices.svelte": 1,
+        "src/lib/components/Toggle.svelte": 1,
+        "src/lib/components/WallpaperSettings.svelte": 2
+      }
     },
     "4": {
       "name": "color-literals",
@@ -100,8 +108,10 @@
     },
     "18": {
       "name": "unused-gp-class",
-      "total": 0,
-      "files": {}
+      "total": 4,
+      "files": {
+        "src/app.css": 4
+      }
     },
     "19": {
       "name": "page-width-cap",

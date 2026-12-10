@@ -49,7 +49,8 @@ describe("PromptModal", () => {
       confirmLabel: "Delete task",
     });
     const { body } = render(PromptModal);
-    expect(body).toContain("gp-btn-danger");
+    expect(body).toContain('class="gp-btn"');
+    expect(body).toContain('data-variant="danger"');
     expect(body).toContain("Delete task");
   });
 
