@@ -99,21 +99,21 @@ export function parseEditionSchemaCapabilities(jsonText) {
 }
 
 /**
- * Extracts `RelayCapability::as_str` string values from `src-tauri/src/remote/config.rs`,
- * or returns `null` when `enum RelayCapability` is not declared in this repo (Primary core).
- * @param {string} rustSource
- * @returns {string[] | null}
+ * Extracts the `{ ... }` body of the first `match` inside `fnName` within `implRe`.
+ * @param {string} code
+ * @param {RegExp} implRe
+ * @param {string} fnName
+ * @returns {string | null}
  */
-export function parseRustRelayCapabilities(rustSource) {
-  const code = withoutComments(rustSource);
-  if (!/\benum\s+RelayCapability\b/.test(code)) return null;
-  const implIdx = code.search(/\bimpl\s+RelayCapability\b/);
-  if (implIdx === -1) return [];
-  const asStrIdx = code.indexOf("fn as_str", implIdx);
-  if (asStrIdx === -1) return [];
-  const matchIdx = code.indexOf("match", asStrIdx);
+function extractMatchBody(code, implRe, fnName) {
+  const implIdx = code.search(implRe);
+  if (implIdx === -1) return null;
+  const fnIdx = code.indexOf(`fn ${fnName}`, implIdx);
+  if (fnIdx === -1) return null;
+  const matchIdx = code.indexOf("match", fnIdx);
+  if (matchIdx === -1) return null;
   const openBrace = code.indexOf("{", matchIdx);
-  if (openBrace === -1) return [];
+  if (openBrace === -1) return null;
   let depth = 0;
   let end = openBrace;
   for (let i = openBrace; i < code.length; i++) {
@@ -126,8 +126,80 @@ export function parseRustRelayCapabilities(rustSource) {
       }
     }
   }
-  const body = code.slice(openBrace + 1, end);
+  return code.slice(openBrace + 1, end);
+}
+
+/**
+ * Extracts `Tier::<Variant> => "<wire>"` mappings from `impl Tier { fn as_str(...) }`.
+ * @param {string} rustSource
+ * @returns {Map<string, string>}
+ */
+export function parseRustTierWireNames(rustSource) {
+  const code = withoutComments(rustSource);
+  const body = extractMatchBody(code, /\bimpl\s+Tier\b/, "as_str");
+  const out = new Map();
+  if (!body) return out;
+  for (const m of body.matchAll(/(?:Tier|Self)::([A-Za-z0-9_]+)\s*=>\s*"([^"]+)"/g)) {
+    out.set(m[1], m[2]);
+  }
+  return out;
+}
+
+/**
+ * Extracts `RelayCapability::as_str` string values from `src-tauri/src/remote/config.rs`,
+ * or returns `null` when `enum RelayCapability` is not declared in this repo (Primary core).
+ * @param {string} rustSource
+ * @returns {string[] | null}
+ */
+export function parseRustRelayCapabilities(rustSource) {
+  const code = withoutComments(rustSource);
+  if (!/\benum\s+RelayCapability\b/.test(code)) return null;
+  const body = extractMatchBody(code, /\bimpl\s+RelayCapability\b/, "as_str");
+  if (!body) return [];
   return [...body.matchAll(/=>\s*"([^"]+)"/g)].map((m) => m[1]);
+}
+
+/**
+ * Extracts `capability_wire_name -> tier_wire_name` from `impl RelayCapability`
+ * (`as_str` + `minimum_tier`) combined with `Tier::as_str`.
+ * Returns `null` when `enum RelayCapability` is not declared (Primary core).
+ * @param {string} rustSource
+ * @returns {{ capToTier: Map<string, string>, unmapped: string[] } | null}
+ */
+export function parseRustRelayCapabilityTiers(rustSource) {
+  const code = withoutComments(rustSource);
+  if (!/\benum\s+RelayCapability\b/.test(code)) return null;
+  const tierWire = parseRustTierWireNames(rustSource);
+  const asStrBody = extractMatchBody(code, /\bimpl\s+RelayCapability\b/, "as_str") ?? "";
+  const variantToCap = new Map();
+  for (const m of asStrBody.matchAll(/(?:Self|RelayCapability)::([A-Za-z0-9_]+)\s*=>\s*"([^"]+)"/g)) {
+    variantToCap.set(m[1], m[2]);
+  }
+  const minTierBody = extractMatchBody(code, /\bimpl\s+RelayCapability\b/, "minimum_tier") ?? "";
+  const variantToTier = new Map();
+  for (const arm of minTierBody.split(",")) {
+    const arrowIdx = arm.indexOf("=>");
+    if (arrowIdx === -1) continue;
+    const lhs = arm.slice(0, arrowIdx);
+    const rhs = arm.slice(arrowIdx + 2);
+    const tierMatch = /Tier::([A-Za-z0-9_]+)/.exec(rhs);
+    if (!tierMatch) continue;
+    const wire = tierWire.get(tierMatch[1]);
+    if (!wire) continue;
+    for (const v of lhs.matchAll(/(?:Self|RelayCapability)::([A-Za-z0-9_]+)/g)) {
+      variantToTier.set(v[1], wire);
+    }
+  }
+  /** @type {Map<string, string>} */
+  const capToTier = new Map();
+  /** @type {string[]} */
+  const unmapped = [];
+  for (const [variant, cap] of variantToCap.entries()) {
+    const tier = variantToTier.get(variant);
+    if (tier) capToTier.set(cap, tier);
+    else unmapped.push(cap);
+  }
+  return { capToTier, unmapped };
 }
 
 /**
@@ -228,7 +300,14 @@ export function checkLocalContractChecksum(repoRoot) {
     };
   }
   const specPath = path.join(repoRoot, SPEC_CONTRACT_REL);
-  if (existsSync(specPath) && !contractBytes.equals(readFileSync(specPath))) {
+  if (!existsSync(specPath)) {
+    return {
+      reader,
+      verdict: "unverifiable",
+      detail: `${SPEC_CONTRACT_REL} is missing`,
+    };
+  }
+  if (!contractBytes.equals(readFileSync(specPath))) {
     return {
       reader,
       verdict: "stale",
@@ -239,7 +318,8 @@ export function checkLocalContractChecksum(repoRoot) {
 }
 
 /**
- * Checks Rust `RelayCapability` (when present) against `contracts/edition-boundary.schema.json`.
+ * Checks Rust `Tier::as_str` and `RelayCapability` (when present) against
+ * `contracts/edition-boundary.schema.json`, including capability-to-tier mappings.
  * @param {string} repoRoot
  * @returns {Row}
  */
@@ -256,28 +336,52 @@ export function checkRelayCapabilityParity(repoRoot) {
   } catch (err) {
     return { reader, verdict: "unverifiable", detail: err instanceof Error ? err.message : String(err) };
   }
-  const rustCaps = parseRustRelayCapabilities(readFileSync(configPath, "utf8"));
-  if (rustCaps === null) {
-    // Primary core repo does not declare RelayCapability; verify Tier enum names match schema tiers.
-    const configCode = withoutComments(readFileSync(configPath, "utf8"));
-    const missingTiers = schema.tiers.filter((t) => !configCode.includes(`"${t}"`));
-    if (missingTiers.length > 0) {
-      return { reader, verdict: "stale", detail: `missing wire tiers in remote/config.rs: ${missingTiers.join(", ")}` };
-    }
-    return { reader, verdict: "match", detail: `Primary core matches all ${schema.tiers.length} wire tiers` };
+  const rustSource = readFileSync(configPath, "utf8");
+  const tierWireNames = new Set(parseRustTierWireNames(rustSource).values());
+  const schemaTierSet = new Set(schema.tiers);
+  const missingTiers = [...schemaTierSet].filter((t) => !tierWireNames.has(t));
+  const extraTiers = [...tierWireNames].filter((t) => !schemaTierSet.has(t));
+  if (tierWireNames.size === 0 || missingTiers.length > 0 || extraTiers.length > 0) {
+    /** @type {string[]} */
+    const parts = [];
+    if (tierWireNames.size === 0) parts.push("Tier::as_str mapping not found in remote/config.rs");
+    if (missingTiers.length > 0) parts.push(`missing wire tiers in Tier::as_str: ${missingTiers.join(", ")}`);
+    if (extraTiers.length > 0) parts.push(`extra wire tiers in Tier::as_str: ${extraTiers.join(", ")}`);
+    return { reader, verdict: "stale", detail: parts.join("; ") };
+  }
+
+  const rustCapTiers = parseRustRelayCapabilityTiers(rustSource);
+  if (rustCapTiers === null) {
+    return { reader, verdict: "match", detail: `Primary core Tier::as_str matches all ${schema.tiers.length} wire tiers` };
   }
   const schemaSet = new Set(schema.capabilities.keys());
+  const rustCaps = parseRustRelayCapabilities(rustSource) ?? [];
   const rustSet = new Set(rustCaps);
   const missingInRust = [...schemaSet].filter((c) => !rustSet.has(c));
   const extraInRust = [...rustSet].filter((c) => !schemaSet.has(c));
-  if (missingInRust.length > 0 || extraInRust.length > 0) {
+  /** @type {string[]} */
+  const tierMismatches = [];
+  for (const [cap, expectedTier] of schema.capabilities.entries()) {
+    const actualTier = rustCapTiers.capToTier.get(cap);
+    if (actualTier && actualTier !== expectedTier) {
+      tierMismatches.push(`${cap}: Rust=${actualTier} vs schema=${expectedTier}`);
+    }
+  }
+  if (
+    missingInRust.length > 0 ||
+    extraInRust.length > 0 ||
+    rustCapTiers.unmapped.length > 0 ||
+    tierMismatches.length > 0
+  ) {
     /** @type {string[]} */
     const parts = [];
     if (missingInRust.length > 0) parts.push(`missing in Rust: ${missingInRust.join(", ")}`);
     if (extraInRust.length > 0) parts.push(`missing in schema: ${extraInRust.join(", ")}`);
+    if (rustCapTiers.unmapped.length > 0) parts.push(`missing minimum_tier: ${rustCapTiers.unmapped.join(", ")}`);
+    if (tierMismatches.length > 0) parts.push(`tier mismatch: ${tierMismatches.join(", ")}`);
     return { reader, verdict: "stale", detail: parts.join("; ") };
   }
-  return { reader, verdict: "match", detail: `${rustSet.size} capabilities match 1-to-1` };
+  return { reader, verdict: "match", detail: `${rustSet.size} capabilities and ${tierWireNames.size} tiers match 1-to-1` };
 }
 
 /**

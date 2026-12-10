@@ -95,12 +95,27 @@ describe("check-edition-parity", () => {
       repo,
       "src-tauri/src/remote/config.rs",
       `
+      pub enum Tier { Free, Pro }
+      impl Tier {
+        pub fn as_str(self) -> &'static str {
+          match self {
+            Tier::Free => "free",
+            Tier::Pro => "pro",
+          }
+        }
+      }
       pub enum RelayCapability { ShareReceivingInbox, DeviceSync }
       impl RelayCapability {
         pub fn as_str(self) -> &'static str {
           match self {
             Self::ShareReceivingInbox => "share_receiving_inbox",
             Self::DeviceSync => "device_sync_typo",
+          }
+        }
+        pub fn minimum_tier(self) -> Tier {
+          match self {
+            Self::ShareReceivingInbox => Tier::Free,
+            Self::DeviceSync => Tier::Pro,
           }
         }
       }
@@ -111,6 +126,67 @@ describe("check-edition-parity", () => {
     expect(row.verdict).toBe("stale");
     expect(row.detail).toContain("device_sync");
     expect(row.detail).toContain("device_sync_typo");
+  });
+
+  it("fails when a RelayCapability is assigned to the wrong minimum_tier", () => {
+    const repo = makeTempDir("parity-tier-");
+    const schema = JSON.stringify({
+      examples: [
+        {
+          wire_tiers: [
+            { tier_id: "free", capabilities: ["share_receiving_inbox"] },
+            { tier_id: "pro", capabilities: ["device_sync"] },
+          ],
+        },
+      ],
+    });
+    writeFile(repo, "contracts/edition-boundary.schema.json", schema);
+    writeFile(
+      repo,
+      "src-tauri/src/remote/config.rs",
+      `
+      pub enum Tier { Free, Pro }
+      impl Tier {
+        pub fn as_str(self) -> &'static str {
+          match self {
+            Tier::Free => "free",
+            Tier::Pro => "pro",
+          }
+        }
+      }
+      pub enum RelayCapability { ShareReceivingInbox, DeviceSync }
+      impl RelayCapability {
+        pub fn as_str(self) -> &'static str {
+          match self {
+            Self::ShareReceivingInbox => "share_receiving_inbox",
+            Self::DeviceSync => "device_sync",
+          }
+        }
+        pub fn minimum_tier(self) -> Tier {
+          match self {
+            Self::ShareReceivingInbox | Self::DeviceSync => Tier::Free,
+          }
+        }
+      }
+      `,
+    );
+
+    const row = checkRelayCapabilityParity(repo);
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("tier mismatch");
+    expect(row.detail).toContain("device_sync");
+  });
+
+  it("fails unverifiable when spec copy of edition-boundary.schema.json is missing", () => {
+    const repo = makeTempDir("parity-spec-");
+    const content = '{"schema_version":1}\n';
+    writeFile(repo, "contracts/edition-boundary.schema.json", content);
+    const hash = createHash("sha256").update(content).digest("hex");
+    writeFile(repo, "contracts/CHECKSUMS", `${hash}  edition-boundary.schema.json\n`);
+
+    const row = checkLocalContractChecksum(repo);
+    expect(row.verdict).toBe("unverifiable");
+    expect(row.detail).toContain("specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json");
   });
 
   it("fails when features/client.ts surface IDs diverge from features/registry.rs", () => {

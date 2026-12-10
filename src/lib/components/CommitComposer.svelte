@@ -239,11 +239,12 @@
    */
   async function handleCommit(forceQuick = false, allowSecrets = false) {
     let message = commitMessage.trim();
-    const useQuick = (forceQuick || includeUnstaged) && !isAmending;
+    const amending = isAmending;
+    const useQuick = (forceQuick || includeUnstaged) && !amending;
     lastAttemptQuick = useQuick;
     if (!message) return;
     if (conflictedCount > 0) return;
-    if (useQuick ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending) return;
+    if (useQuick ? dirtyCount === 0 : stagedFiles.length === 0 && !amending) return;
     const epoch = tabScope.epoch;
     commitError = null;
     isCommitting = true;
@@ -254,16 +255,19 @@
           repoPath: activeRepo,
           worktreePath: activeRepo,
         }).catch(() => null);
+        if (!tabScope.isCurrent(epoch)) return;
         if (boundTaskId) {
           const boundTask = await getTask(boundTaskId).catch(() => null);
+          if (!tabScope.isCurrent(epoch)) return;
           const issueNumber = boundTask ? extractLinkedIssueNumber(boundTask) : null;
           message = appendTaskTrailers(message, { taskId: boundTaskId, issueNumber }) || message;
         }
       }
+      if (!tabScope.isCurrent(epoch)) return;
       await finishCommit(
         useQuick
           ? await repoStore.quickCommit(message, allowSecrets)
-          : await repoStore.commit(message, isAmending, allowSecrets),
+          : await repoStore.commit(message, amending, allowSecrets),
         epoch,
       );
     } finally {

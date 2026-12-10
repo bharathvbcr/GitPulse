@@ -146,20 +146,24 @@ impl PlatformTrustAnchor {
                     if self.service == TRUST_ANCHOR_SERVICE
                         && self.access_group == DEFAULT_KEYCHAIN_ACCESS_GROUP
                     {
-                        if let Ok(key) = macos_data_protection::read_item_32(
+                        match macos_data_protection::read_item_32(
                             LEGACY_KEYCHAIN_ACCESS_GROUP,
                             LEGACY_TRUST_ANCHOR_SERVICE,
                             account,
                         ) {
-                            return Ok(key);
+                            Ok(key) => return Ok(key),
+                            Err(TrustAnchorError::Unavailable(_)) => {}
+                            Err(legacy_err) => return Err(legacy_err),
                         }
                     } else if self.service == TRUST_ANCHOR_SERVICE {
-                        if let Ok(key) = macos_data_protection::read_item_32(
+                        match macos_data_protection::read_item_32(
                             &self.access_group,
                             LEGACY_TRUST_ANCHOR_SERVICE,
                             account,
                         ) {
-                            return Ok(key);
+                            Ok(key) => return Ok(key),
+                            Err(TrustAnchorError::Unavailable(_)) => {}
+                            Err(legacy_err) => return Err(legacy_err),
                         }
                     }
                     Err(TrustAnchorError::Unavailable(primary_err))
