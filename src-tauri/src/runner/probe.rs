@@ -16,9 +16,10 @@ use super::registry::Tools;
 use super::ssh::{is_remote_text, MAX_OUTPUT};
 use super::types::{CheckStatus, ProbeCheck, RunnerProbe};
 use super::wire::{
-    PROBE_CLAUDE_AUTH_EXIT, PROBE_CLAUDE_PLUGINS, PROBE_CLAUDE_PLUGIN_EXIT,
-    PROBE_LOGIN_PATH_HELPERS, PROBE_WAYLODE_HOOK_PATH, PROBE_WAYLODE_HOOK_VERSION,
-    PROBE_WAYLODE_MCP_PATH, PROBE_WAYLODE_MCP_VERSION, RUNNER_DIR,
+    PROBE_CLAUDE_AUTH_EXIT, PROBE_CLAUDE_PLUGINS, PROBE_CLAUDE_PLUGIN_EXIT, PROBE_DEVMAP_PATH,
+    PROBE_DEVMAP_VERSION, PROBE_LOGIN_PATH_HELPERS, PROBE_WAYLODE_HOOK_PATH,
+    PROBE_WAYLODE_HOOK_VERSION, PROBE_WAYLODE_MCP_PATH, PROBE_WAYLODE_MCP_VERSION,
+    PROBE_WAYLODE_PTYD_PATH, PROBE_WAYLODE_PTYD_VERSION, RUNNER_DIR,
 };
 use std::collections::BTreeMap;
 
@@ -502,6 +503,46 @@ pub fn evaluate(facts: &Facts, at: String) -> Evaluated {
             )
         }
     });
+    // Headless Linux helpers (`waylode-ptyd` and `devmap`): optional, advisory
+    // only; when absent, sessions fall back to `tmux` unless the user consents
+    // to bootstrap them.
+    let ptyd = waylode_tool(
+        "waylode-ptyd",
+        PROBE_WAYLODE_PTYD_PATH,
+        PROBE_WAYLODE_PTYD_VERSION,
+    );
+    let devmap = waylode_tool("devmap", PROBE_DEVMAP_PATH, PROBE_DEVMAP_VERSION);
+    checks.push(match (ptyd, devmap) {
+        (Err(_), _) | (_, Err(_)) => {
+            not_reported("remote_helpers", false, "waylode-ptyd and devmap")
+        }
+        (Ok(Some(ptyd)), Ok(Some(devmap))) => check(
+            "remote_helpers",
+            false,
+            CheckStatus::Pass,
+            format!("{ptyd}, {devmap}"),
+        ),
+        (ptyd, devmap) => {
+            let missing: Vec<&str> = [
+                (ptyd.as_ref().ok(), "waylode-ptyd"),
+                (devmap.as_ref().ok(), "devmap"),
+            ]
+            .into_iter()
+            .filter(|(found, _)| matches!(found, Some(None)))
+            .map(|(_, name)| name)
+            .collect();
+            check(
+                "remote_helpers",
+                false,
+                CheckStatus::Fail,
+                format!(
+                    "{} not on the runner's login PATH; tmux fallback remains available or you can \
+                     bootstrap static Linux helpers.",
+                    missing.join(" and ")
+                ),
+            )
+        }
+    });
     checks.push(match (facts.get("claude_path"), waylode_plugin_installed(facts)) {
         (Some(""), _) | (None, _) => {
             not_reported("waylode_plugin", false, "whether the Waylode plugin is installed")
@@ -650,6 +691,8 @@ fn tools_from(facts: &Facts) -> Result<Tools, String> {
             SignIn::SignedOut => Some(false),
             SignIn::Unknown => None,
         },
+        waylode_ptyd: optional(PROBE_WAYLODE_PTYD_PATH)?,
+        devmap: optional(PROBE_DEVMAP_PATH)?,
     };
     if tools.claude.is_none() && tools.codex.is_none() {
         return Err("neither claude_path nor codex_path is a path".to_string());
@@ -1234,5 +1277,66 @@ mod tests {
             "the whole script is read before it runs"
         );
         assert!(SCRIPT.contains("exec </dev/null"));
+    }
+
+    #[test]
+    fn probe_reports_waylode_ptyd_and_devmap_as_advisory_and_records_paths() {
+        let mut pairs = good();
+        pairs.push(("waylode_ptyd_path", "/home/u/.waylode/bin/waylode-ptyd"));
+        pairs.push(("waylode_ptyd_version", "waylode-ptyd 0.4.0"));
+        pairs.push(("devmap_path", "/home/u/.waylode/bin/devmap"));
+        pairs.push(("devmap_version", "devmap 0.2.1"));
+        let e = eval(&pairs);
+        assert!(e.probe.ready);
+        let helpers = e
+            .probe
+            .checks
+            .iter()
+            .find(|c| c.id == "remote_helpers")
+            .expect("remote_helpers check present");
+        assert!(!helpers.required);
+        assert_eq!(helpers.status, CheckStatus::Pass);
+        assert!(
+            helpers.detail.contains("waylode-ptyd 0.4.0"),
+            "{}",
+            helpers.detail
+        );
+        assert!(
+            helpers.detail.contains("devmap 0.2.1"),
+            "{}",
+            helpers.detail
+        );
+        let tools = e.tools.expect("tools recorded");
+        assert_eq!(
+            tools.waylode_ptyd.as_deref(),
+            Some("/home/u/.waylode/bin/waylode-ptyd")
+        );
+        assert_eq!(tools.devmap.as_deref(), Some("/home/u/.waylode/bin/devmap"));
+    }
+
+    #[test]
+    fn missing_waylode_ptyd_and_devmap_keep_runner_ready_with_advisory_note() {
+        let mut pairs = good();
+        pairs.push(("waylode_ptyd_path", ""));
+        pairs.push(("waylode_ptyd_version", ""));
+        pairs.push(("devmap_path", ""));
+        pairs.push(("devmap_version", ""));
+        let e = eval(&pairs);
+        assert!(
+            e.probe.ready,
+            "advisory helper absence must not block readiness"
+        );
+        let helpers = e
+            .probe
+            .checks
+            .iter()
+            .find(|c| c.id == "remote_helpers")
+            .expect("remote_helpers check present");
+        assert!(!helpers.required);
+        assert_eq!(helpers.status, CheckStatus::Fail);
+        assert!(helpers.detail.contains("tmux"), "{}", helpers.detail);
+        let tools = e.tools.expect("tools recorded");
+        assert!(tools.waylode_ptyd.is_none());
+        assert!(tools.devmap.is_none());
     }
 }

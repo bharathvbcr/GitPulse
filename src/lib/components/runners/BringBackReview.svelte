@@ -10,6 +10,11 @@
   <div class="text-xs font-medium text-textPrimary">
     Quarantine review: <code class="font-mono">{review.quarantine_ref}</code> ({review.files_total} file(s))
   </div>
+  {#if review.diverged && review.divergence_note}
+    <div class="gp-notice text-meta" data-tone="warn" role="status" data-testid="runner-bringback-diverged">
+      {review.divergence_note}
+    </div>
+  {/if}
   {#if partial}
     <div class="gp-notice text-meta" data-tone="warn" role="status" data-testid="runner-bringback-partial">{partial}</div>
   {/if}

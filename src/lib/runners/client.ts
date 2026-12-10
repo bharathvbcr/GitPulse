@@ -111,6 +111,40 @@ export interface SnapshotReview {
   files: ReviewedFile[];
   files_total: number;
   files_truncated: boolean;
+  diverged?: boolean;
+  divergence_note?: string | null;
+}
+
+export interface SnapshotFilePage {
+  quarantine_ref: string;
+  merge_base: string;
+  offset: number;
+  limit: number;
+  files: ReviewedFile[];
+  files_total: number;
+  has_more: boolean;
+}
+
+export type BootstrapTool = "waylode_ptyd" | "devmap";
+export type BootstrapTrigger = "user_consented" | "background_reconnect";
+
+export type BootstrapFallback = { kind: "tmux"; tmux_path: string };
+
+export interface BootstrapOutcome {
+  tool: BootstrapTool;
+  target_triple: string;
+  remote_binary_path: string;
+  expected_sha256: string;
+  fallback: BootstrapFallback;
+}
+
+export interface IncrementalSyncResult {
+  session_id: string;
+  head: string;
+  tree: string;
+  changed: boolean;
+  checkpoint_ref: string | null;
+  review: SnapshotReview | null;
 }
 
 export interface CloudVmView {
@@ -464,6 +498,52 @@ export function stopRunnerSession(sessionId: string): Promise<StopOutcome> {
 
 export function bringBackRunnerSession(sessionId: string): Promise<SnapshotReview> {
   return invoke<SnapshotReview>("cmd_runner_bring_back", { sessionId });
+}
+
+export function syncRunnerSessionIncremental(
+  sessionId: string,
+  pullCheckpoint = false,
+): Promise<IncrementalSyncResult> {
+  return invoke<IncrementalSyncResult>("cmd_runner_sync_incremental", {
+    sessionId,
+    pullCheckpoint,
+  });
+}
+
+export function listQuarantineReviewFilesPage(params: {
+  repoPath: string;
+  mergeBase: string;
+  quarantineRef: string;
+  offset: number;
+  limit: number;
+}): Promise<SnapshotFilePage> {
+  return invoke<SnapshotFilePage>("cmd_runner_review_files_page", {
+    repoPath: params.repoPath,
+    mergeBase: params.mergeBase,
+    quarantineRef: params.quarantineRef,
+    offset: params.offset,
+    limit: params.limit,
+  });
+}
+
+export function bootstrapRunnerHelper(params: {
+  runnerId: string;
+  tool: BootstrapTool;
+  version: string;
+  expectedSha256: string;
+  binaryPath: string;
+  installDir?: string | null;
+  trigger: BootstrapTrigger;
+}): Promise<BootstrapOutcome> {
+  return invoke<BootstrapOutcome>("cmd_runner_bootstrap_helper", {
+    runnerId: params.runnerId,
+    tool: params.tool,
+    version: params.version,
+    expectedSha256: params.expectedSha256,
+    binaryPath: params.binaryPath,
+    installDir: params.installDir ?? null,
+    trigger: params.trigger,
+  });
 }
 
 export function cleanupRunnerSession(sessionId: string): Promise<void> {

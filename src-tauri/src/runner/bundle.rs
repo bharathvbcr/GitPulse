@@ -21,10 +21,10 @@ pub const FORMAT_VERSION: u32 = 1;
 const MAX_OBJECTS: usize = 200_000;
 const MAX_SCAN_BLOBS: usize = 20_000;
 const MAX_SCAN_BLOB_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_SCAN_TOTAL_BYTES: u64 = 40 * 1024 * 1024;
-const MAX_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
-const RAW_CAP: usize = 4 * 1024 * 1024;
+const RAW_CAP: usize = 16 * 1024 * 1024;
+pub const DEFAULT_REVIEW_PAGE_SIZE: usize = 500;
 const NAMED: usize = 10;
 const BUNDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const QUARANTINE_PREFIX: &str = "refs/gitpulse/quarantine/";
@@ -65,6 +65,20 @@ pub struct SnapshotReview {
     pub files: Vec<ReviewedFile>,
     pub files_total: usize,
     pub files_truncated: bool,
+    pub diverged: bool,
+    pub divergence_note: Option<String>,
+}
+
+/// One page of changed files between `merge_base` and a quarantine ref.
+#[derive(Clone, Debug, Serialize)]
+pub struct SnapshotFilePage {
+    pub quarantine_ref: String,
+    pub merge_base: String,
+    pub offset: usize,
+    pub limit: usize,
+    pub files: Vec<ReviewedFile>,
+    pub files_total: usize,
+    pub has_more: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -456,27 +470,41 @@ pub fn check_for_secrets(
             _ => unreadable.push(format!("{name} (too large to check)")),
         }
     }
-    let mut total = 0u64;
-    for (_, size) in &blobs {
-        total = total.saturating_add(*size);
-    }
-    if blobs.len() > MAX_SCAN_BLOBS || total > MAX_SCAN_TOTAL_BYTES {
+    if blobs.len() > MAX_SCAN_BLOBS {
         return Err(LocalBundleError::SecretsFound(
-            "This snapshot carries too much new content to check for secrets, so it was not sent."
+            "This snapshot carries too many new blobs to check for secrets, so it was not sent."
                 .to_string(),
         ));
     }
+    // Stream blobs through `git cat-file --batch` in bounded memory batches
+    // capped at `MAX_SCAN_BLOB_BYTES` (8 MiB per batch) instead of buffering
+    // all blobs in memory under a 40 MiB total ceiling.
     let mut findings: Vec<String> = Vec::new();
-    if !blobs.is_empty() {
+    let mut idx = 0usize;
+    while idx < blobs.len() {
+        let mut batch_blobs: Vec<(&str, u64)> = Vec::new();
+        let mut batch_bytes = 0u64;
+        while idx < blobs.len() {
+            let (oid, size) = blobs[idx];
+            if !batch_blobs.is_empty() && batch_bytes.saturating_add(size) > MAX_SCAN_BLOB_BYTES {
+                break;
+            }
+            batch_blobs.push((oid, size));
+            batch_bytes = batch_bytes.saturating_add(size);
+            idx += 1;
+            if batch_bytes >= MAX_SCAN_BLOB_BYTES {
+                break;
+            }
+        }
         let mut want = String::new();
-        for (oid, _) in &blobs {
+        for (oid, _) in &batch_blobs {
             want.push_str(oid);
             want.push('\n');
         }
         let batch = git_with_stdin(repo, &hardened(&["cat-file", "--batch"]), want.as_bytes())
             .map_err(git_failed)?;
         let mut at = 0usize;
-        for (oid, size) in &blobs {
+        for (oid, size) in &batch_blobs {
             let name = paths.get(oid).copied().unwrap_or(oid);
             let header_end = batch[at..].iter().position(|b| *b == b'\n').map(|n| at + n);
             let Some(header_end) = header_end else {
@@ -724,8 +752,8 @@ pub fn import_into_quarantine(
 
     let mut files = parse_raw_diff_z(&raw);
     let files_total = files.len();
-    let files_truncated = files_total > 500;
-    files.truncate(500);
+    let files_truncated = files_total > DEFAULT_REVIEW_PAGE_SIZE;
+    files.truncate(DEFAULT_REVIEW_PAGE_SIZE);
 
     Ok(SnapshotReview {
         id,
@@ -736,6 +764,63 @@ pub fn import_into_quarantine(
         files,
         files_total,
         files_truncated,
+        diverged: false,
+        divergence_note: None,
+    })
+}
+
+/// Lists one page of changed files between `merge_base` and a quarantine ref,
+/// allowing callers to paginate cleanly past 500 changed files with accurate
+/// `files_total` counts.
+pub fn list_quarantine_files(
+    repo_text: &str,
+    quarantine_ref: &str,
+    merge_base: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<SnapshotFilePage, LocalBundleError> {
+    let repo = validate_repo(repo_text).map_err(LocalBundleError::Command)?;
+    if !quarantine_ref.starts_with(QUARANTINE_PREFIX) {
+        return Err(snapshot_refused(
+            "Only quarantine refs under refs/gitpulse/quarantine/ can be listed.",
+        ));
+    }
+    validate_ref_name(quarantine_ref).map_err(git_failed)?;
+    if !is_hex_oid(merge_base) {
+        return Err(snapshot_refused("Invalid merge_base commit id."));
+    }
+    let effective_limit = limit.clamp(1, DEFAULT_REVIEW_PAGE_SIZE);
+    let raw = git_bytes_capped(
+        &repo,
+        &hardened(&[
+            "diff-tree",
+            "-r",
+            "--raw",
+            "-z",
+            "--no-commit-id",
+            merge_base,
+            quarantine_ref,
+        ]),
+        RAW_CAP,
+    )
+    .map(|(bytes, _)| bytes)
+    .map_err(git_failed)?;
+
+    let all = parse_raw_diff_z(&raw);
+    let files_total = all.len();
+    let start = offset.min(files_total);
+    let end = start.saturating_add(effective_limit).min(files_total);
+    let files = all[start..end].to_vec();
+    let has_more = end < files_total;
+
+    Ok(SnapshotFilePage {
+        quarantine_ref: quarantine_ref.to_string(),
+        merge_base: merge_base.to_string(),
+        offset: start,
+        limit: effective_limit,
+        files,
+        files_total,
+        has_more,
     })
 }
 
@@ -985,6 +1070,76 @@ fn seed_skip_worktree(repo: &Path, index: &Path) -> Result<(), LocalBundleError>
     Ok(())
 }
 
+fn capture_submodule_gitlinks(repo: &Path, index: &Path) -> Result<(), LocalBundleError> {
+    let gitmodules = repo.join(".gitmodules");
+    match std::fs::symlink_metadata(&gitmodules) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+        _ => return Ok(()),
+    }
+    let Ok(out) = git_out(
+        repo,
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "--get-regexp",
+            r"^submodule\..*\.path$",
+        ],
+    ) else {
+        return Ok(());
+    };
+    for line in out.lines() {
+        let Some((_, subpath)) = line.split_once(' ') else {
+            continue;
+        };
+        let subpath = subpath.trim();
+        if subpath.is_empty()
+            || subpath.starts_with('/')
+            || subpath.split('/').any(|seg| seg == "..")
+        {
+            continue;
+        }
+        let sub_dir = repo.join(subpath);
+        let mut oid: Option<String> = None;
+        if sub_dir.join(".git").exists()
+            && !std::fs::symlink_metadata(&sub_dir)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true)
+        {
+            if let Ok(head) = git_out(repo, &["-C", subpath, "rev-parse", "--verify", "HEAD"]) {
+                let trimmed = head.trim();
+                if is_hex_oid(trimmed) {
+                    oid = Some(trimmed.to_string());
+                }
+            }
+        }
+        if oid.is_none() {
+            if let Ok(staged) = git_out(repo, &["ls-files", "--stage", "--", subpath]) {
+                for entry in staged.lines() {
+                    let mut parts = entry.split_whitespace();
+                    if let (Some("160000"), Some(staged_oid)) = (parts.next(), parts.next()) {
+                        if is_hex_oid(staged_oid) {
+                            oid = Some(staged_oid.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(sub_oid) = oid {
+            let cacheinfo = format!("160000,{sub_oid},{subpath}");
+            git_with_index(
+                repo,
+                index,
+                &hardened(&["update-index", "--add", "--cacheinfo", &cacheinfo]),
+                b"",
+            )
+            .map_err(git_failed)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn build_snapshot_into(
     repo: &Path,
     hidden: &str,
@@ -1018,6 +1173,7 @@ pub fn build_snapshot_into(
     run(&["read-tree", "HEAD"], b"")?;
     seed_skip_worktree(repo, &index)?;
     run(&["add", "-A"], b"")?;
+    capture_submodule_gitlinks(repo, &index)?;
     apply_worktreeinclude(repo, &index, &head)?;
     refuse_env_files(repo, &index)?;
     let tree = String::from_utf8_lossy(&run(&["write-tree"], b"")?)

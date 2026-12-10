@@ -178,6 +178,28 @@ pub struct TickReport {
 /// Result of bringing remote runner work back into a local quarantine ref.
 pub type RunnerBringBackReview = SnapshotReview;
 
+/// Outcome of a consent-gated remote Linux helper bootstrap (`waylode-ptyd` or `devmap`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BootstrapOutcome {
+    pub tool: super::transport::remote_ops::BootstrapTool,
+    pub target_triple: String,
+    pub remote_binary_path: String,
+    pub expected_sha256: String,
+    pub fallback: super::transport::remote_ops::BootstrapFallback,
+}
+
+/// Outcome of a mid-session incremental sync (`collect.v1.sh peek` and optional
+/// incremental delta fetch into `refs/gitpulse/quarantine/`).
+#[derive(Debug, Clone, Serialize)]
+pub struct IncrementalSyncResult {
+    pub session_id: String,
+    pub head: String,
+    pub tree: String,
+    pub changed: bool,
+    pub checkpoint_ref: Option<String>,
+    pub review: Option<SnapshotReview>,
+}
+
 /// One approval of a host or folder, as the list shows it (`cmd_runner_approval_*`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ApprovalView {
