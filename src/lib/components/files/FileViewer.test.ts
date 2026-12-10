@@ -401,6 +401,37 @@ describe("FileViewer", () => {
     expect(source).toContain("matched.nonce > lastHandledSvgModeNonce");
   });
 
+  it("renders semantic button tabs without nested interactive controls and closes tabs via keyboard, middle-click, or external button", () => {
+    const tablistStart = source.indexOf("bind:this={tabStrip}");
+    const scrollCueStart = source.indexOf("<ScrollCue target={tabStrip}", tablistStart);
+    const tablistMarkup = source.slice(tablistStart, scrollCueStart);
+    expect(tablistMarkup).toContain('role="tablist"');
+    expect(tablistMarkup).toContain("<button");
+    expect(tablistMarkup).toContain('type="button"');
+    expect(tablistMarkup).toContain('role="tab"');
+    expect(tablistMarkup).not.toMatch(/<div[^>]*role="tab"/);
+    // Only the tab button itself lives inside role="tablist": no nested close <button>.
+    expect(tablistMarkup.match(/<button\b/g)?.length).toBe(1);
+    expect(tablistMarkup).toContain('e.key === "Delete" || e.key === "Backspace"');
+    expect(tablistMarkup).toContain("onauxclick=");
+    expect(tablistMarkup).toContain("e.button === 1");
+    expect(tablistMarkup).not.toContain('aria-label={`Close ${tab.name}`}');
+
+    // The active-tab close button sits outside role="tablist" alongside the other tab actions.
+    const afterTablist = source.slice(scrollCueStart, source.indexOf("bind:this={livePulseToggle}", scrollCueStart));
+    expect(afterTablist).toContain("aria-label={`Close ${activeTab.name}`}");
+    expect(afterTablist).toContain("closeTab(activeTab.path)");
+
+    // Closing from the keyboard moves focus to the next active tab or to the Explorer toggle when none remain.
+    const closeTabBody = source.slice(
+      source.indexOf("async function closeTab"),
+      source.indexOf("async function closeAllTabs"),
+    );
+    expect(closeTabBody).toContain("await tick()");
+    expect(closeTabBody).toContain("focusTabAt(tabStrip, nextIndex)");
+    expect(closeTabBody).toContain("explorerToggle?.focus()");
+  });
+
   it("supports read-only plain-folder browsing via explorerBrowseFolder and syncs on repository switch", () => {
     expect(source).toContain("explorerBrowseFolder");
     expect(source).toContain("syncBrowseFolderWithRepo(repo)");
