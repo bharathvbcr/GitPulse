@@ -420,8 +420,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 477 with the two GitHub PR review thread commands:
     // cmd_github_pr_review_threads and cmd_github_pr_thread_action.
     // 479 with cmd_github_pr_files and cmd_github_pr_file_patch.
+    // 480 with cmd_tracker_save_token for storing Linear/Jira API tokens in OS Keychain.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(479);
+    expect(found.size).toBe(480);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",

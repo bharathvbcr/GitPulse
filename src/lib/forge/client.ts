@@ -1,5 +1,12 @@
 import { invoke } from "../ipc/invoke";
-import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
+import {
+  getTask,
+  taskWrite,
+  WorkbenchError,
+  type Task,
+  type TaskDraft,
+  type TaskStatus,
+} from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
 export type ForgeKind = "git_hub" | "git_lab" | "bitbucket" | "gitea" | "forgejo";
@@ -190,6 +197,18 @@ export function importJiraIssues(params: {
   });
 }
 
+export function saveTrackerToken(params: {
+  tracker: TrackerKind;
+  token: string;
+  siteBaseUrl?: string | null;
+}): Promise<void> {
+  return invoke<void>("cmd_tracker_save_token", {
+    tracker: params.tracker,
+    token: params.token.trim(),
+    siteBaseUrl: params.siteBaseUrl?.trim() ? params.siteBaseUrl.trim() : null,
+  });
+}
+
 export function mapImportedStatusToWorkbench(raw: string): TaskStatus {
   const lower = raw.trim().toLowerCase();
   if (lower === "done") return "done";
@@ -205,10 +224,43 @@ export function mapImportedPriorityToWorkbench(raw: string): 0 | 1 | 2 | 3 {
   return 2;
 }
 
+export function isNotFoundWorkbenchError(err: unknown): boolean {
+  if (err instanceof WorkbenchError && err.code === "not_found") return true;
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "not_found"
+  );
+}
+
+export async function lookupExistingTaskRevisions(
+  ids: readonly string[],
+  getTaskFn: (id: string) => Promise<Pick<Task, "revision">> = getTask,
+): Promise<Record<string, number>> {
+  const revisions: Record<string, number> = {};
+  const results = await Promise.all(
+    ids.map(async (id): Promise<[string, number] | null> => {
+      try {
+        const existing = await getTaskFn(id);
+        return [id, existing.revision];
+      } catch (err) {
+        if (isNotFoundWorkbenchError(err)) return null;
+        return null;
+      }
+    }),
+  );
+  for (const entry of results) {
+    if (entry) revisions[entry[0]] = entry[1];
+  }
+  return revisions;
+}
+
 export function buildWorkbenchTaskFromImport(
   imported: WorkbenchImportedTask,
   repositoryId: string,
   requestId: string,
+  expectedRevision = 0,
 ): Record<string, unknown> {
   const urlLine = imported.external_url ? `\n\nSource: ${imported.external_url}` : "";
   const draft: TaskDraft = {
@@ -231,7 +283,7 @@ export function buildWorkbenchTaskFromImport(
     links: [],
   };
   return {
-    ...taskWrite(imported.id, 0, draft),
+    ...taskWrite(imported.id, expectedRevision, draft),
     request_id: requestId,
   };
 }
@@ -241,12 +293,27 @@ export async function importTasksToWorkbench(
   repositoryId: string,
   putTaskFn: (input: Record<string, unknown>) => Promise<Task>,
   makeRequestId: () => string,
+  getTaskFn: (id: string) => Promise<Pick<Task, "revision">> = getTask,
 ): Promise<{ imported: Task[]; failed: Array<{ id: string; error: string }> }> {
   const imported: Task[] = [];
   const failed: Array<{ id: string; error: string }> = [];
   for (const item of items) {
     try {
-      const payload = buildWorkbenchTaskFromImport(item, repositoryId, makeRequestId());
+      let expectedRevision = 0;
+      try {
+        const existing = await getTaskFn(item.id);
+        expectedRevision = existing.revision;
+      } catch (err) {
+        if (!isNotFoundWorkbenchError(err)) {
+          throw err;
+        }
+      }
+      const payload = buildWorkbenchTaskFromImport(
+        item,
+        repositoryId,
+        makeRequestId(),
+        expectedRevision,
+      );
       imported.push(await putTaskFn(payload));
     } catch (err) {
       failed.push({

@@ -468,6 +468,7 @@
     "allow-cmd-forge-account-remove",
     "allow-cmd-tracker-import-linear",
     "allow-cmd-tracker-import-jira",
+    "allow-cmd-tracker-save-token",
     "allow-cmd-runner-status",
     "allow-cmd-runner-list",
     "allow-cmd-runner-add",

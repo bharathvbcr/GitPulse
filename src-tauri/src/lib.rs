@@ -1098,6 +1098,7 @@ pub fn run() {
             cmd_forge_account_remove,
             cmd_tracker_import_linear,
             cmd_tracker_import_jira,
+            cmd_tracker_save_token,
             cmd_runner_status,
             cmd_runner_list,
             cmd_runner_add,
