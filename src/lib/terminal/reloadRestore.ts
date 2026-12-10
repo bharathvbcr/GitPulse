@@ -20,7 +20,18 @@
  * dock was showing are in no strip of this dock, so they stay in Sessions.
  */
 
-import { LAUNCHERS, openAttachedChildTab, setTabTitle, type LauncherKind, type TabState, type TerminalTab } from "./tabs";
+import {
+  LAUNCHERS,
+  openAttachedChildTab,
+  openBrowserTab,
+  openFileTab,
+  openSnippetTab,
+  setTabTitle,
+  type LauncherKind,
+  type TabKind,
+  type TabState,
+  type TerminalTab,
+} from "./tabs";
 import { MAX_PERSISTED_SNIPPET_CHARS, parsePersistedLeaves, type PersistedSplitLeafMeta } from "./splitTree";
 
 /** The tab strip as saved: order, the focused tab, and each tab's own record. */
@@ -43,6 +54,10 @@ const MAX_ID_LENGTH = 128;
 
 function isSessionLauncher(launcher: string): launcher is LauncherKind {
   return LAUNCHERS.some((entry) => entry.kind === launcher);
+}
+
+function isStandaloneNonSessionLauncher(launcher: string): launcher is "file" | "browser" {
+  return launcher === "file" || launcher === "browser";
 }
 
 /** What a tab saves about itself, for a split leaf or a strip entry alike. */
@@ -69,9 +84,10 @@ export function leafMetaForTab(tab: TerminalTab, slotIndex: number, backendId: s
 }
 
 /**
- * The strip to save: terminal tabs that have a backend session and have not
- * ended, in strip order. Null when there are none, so the saved value does not
- * claim a strip that nothing could restore.
+ * The strip to save: live terminal tabs with a backend session plus standalone
+ * `file` (including snippet) and `browser` tabs, in strip order. Null when
+ * there are none, so the saved value does not claim a strip that nothing could
+ * restore.
  */
 export function buildTabStrip(
   tabs: readonly TerminalTab[],
@@ -83,9 +99,15 @@ export function buildTabStrip(
   const leaves: Record<string, PersistedSplitLeafMeta> = {};
   const seen = new Set<string>();
   tabs.forEach((tab, slotIndex) => {
+    if (order.length >= MAX_STRIP_ENTRIES) return;
+    if (isStandaloneNonSessionLauncher(tab.launcher)) {
+      order.push(tab.id);
+      leaves[tab.id] = leafMetaForTab(tab, slotIndex, null);
+      return;
+    }
     if (!isSessionLauncher(tab.launcher) || hasEnded(tab)) return;
     const backendId = backendIdOf(tab);
-    if (!backendId || seen.has(backendId) || order.length >= MAX_STRIP_ENTRIES) return;
+    if (!backendId || seen.has(backendId)) return;
     seen.add(backendId);
     order.push(tab.id);
     leaves[tab.id] = leafMetaForTab(tab, slotIndex, backendId);
@@ -144,8 +166,8 @@ export function parsePersistedTabStrip(raw: string | null | undefined): Persiste
 /** One tab to bring back. `eager` tabs attach now; the rest when first shown. */
 export interface RestoreTab {
   readonly oldId: string;
-  readonly sessionId: string;
-  readonly launcher: LauncherKind;
+  readonly sessionId: string | null;
+  readonly launcher: TabKind;
   readonly meta: PersistedSplitLeafMeta;
   readonly title: string | undefined;
   readonly eager: boolean;
@@ -175,31 +197,45 @@ export function planReloadRestore(input: {
   belongsHere: (fact: AdoptedFact, meta: PersistedSplitLeafMeta) => boolean;
   splitLeafIds: ReadonlySet<string>;
   maxTabs: number;
+  allowBrowser?: boolean;
 }): RestorePlan {
-  const { strip, available, belongsHere, splitLeafIds, maxTabs } = input;
+  const { strip, available, belongsHere, splitLeafIds, maxTabs, allowBrowser = true } = input;
   if (!strip) return { tabs: [], activeOldId: null, dropped: [] };
   const bySession = new Map<string, AdoptedFact>();
   for (const fact of available) if (!bySession.has(fact.sessionId)) bySession.set(fact.sessionId, fact);
 
-  const kept: Array<{ oldId: string; fact: AdoptedFact; meta: PersistedSplitLeafMeta }> = [];
+  const kept: Array<{ oldId: string; fact: AdoptedFact | null; launcher: TabKind; meta: PersistedSplitLeafMeta }> = [];
   const dropped: string[] = [];
   const usedSessions = new Set<string>();
   const usedOldIds = new Set<string>();
   for (const oldId of strip.order) {
     const meta = strip.leaves[oldId];
-    const sessionId = meta?.backendSessionId;
-    if (!meta || !sessionId || usedOldIds.has(oldId) || usedSessions.has(sessionId) || !isSessionLauncher(meta.launcher)) {
+    if (!meta || usedOldIds.has(oldId) || kept.length >= maxTabs) {
+      dropped.push(oldId);
+      continue;
+    }
+    if (isStandaloneNonSessionLauncher(meta.launcher)) {
+      if (meta.launcher === "browser" && !allowBrowser) {
+        dropped.push(oldId);
+        continue;
+      }
+      usedOldIds.add(oldId);
+      kept.push({ oldId, fact: null, launcher: meta.launcher, meta });
+      continue;
+    }
+    const sessionId = meta.backendSessionId;
+    if (!sessionId || usedSessions.has(sessionId) || !isSessionLauncher(meta.launcher)) {
       dropped.push(oldId);
       continue;
     }
     const fact = bySession.get(sessionId);
-    if (!fact || !belongsHere(fact, meta) || kept.length >= maxTabs) {
+    if (!fact || !belongsHere(fact, meta)) {
       dropped.push(oldId);
       continue;
     }
     usedOldIds.add(oldId);
     usedSessions.add(sessionId);
-    kept.push({ oldId, fact, meta });
+    kept.push({ oldId, fact, launcher: fact.launcher, meta });
   }
   if (kept.length === 0) return { tabs: [], activeOldId: null, dropped };
 
@@ -208,13 +244,13 @@ export function planReloadRestore(input: {
   return {
     activeOldId,
     dropped,
-    tabs: kept.map(({ oldId, fact, meta }) => ({
+    tabs: kept.map(({ oldId, fact, launcher, meta }) => ({
       oldId,
-      sessionId: fact.sessionId,
-      launcher: fact.launcher,
+      sessionId: fact?.sessionId ?? null,
+      launcher,
       meta,
-      title: fact.title,
-      eager: oldId === activeOldId || splitLeafIds.has(oldId),
+      title: fact?.title,
+      eager: fact === null || oldId === activeOldId || splitLeafIds.has(oldId),
     })),
   };
 }
@@ -228,21 +264,51 @@ export interface RestoredStrip {
 }
 
 /**
- * Builds the tab state for a plan through `openAttachedChildTab`, so a restored
- * tab is the same kind of tab a reload's split leaves and agent children
- * already are: it carries `attachSessionId` and takes its session over.
+ * Builds the tab state for a plan: session tabs go through
+ * `openAttachedChildTab` (carrying `attachSessionId` and `checkout`), while
+ * standalone `file`, snippet, and `browser` tabs reopen directly in order.
  */
 export function buildRestoredStrip(plan: RestorePlan): RestoredStrip {
   let state: TabState = { tabs: [], activeId: null };
   const idMap = new Map<string, string>();
   const deferred = new Set<string>();
   for (const entry of plan.tabs) {
+    if (entry.launcher === "file") {
+      const opened = entry.meta.snippet
+        ? openSnippetTab(state, {
+            title: entry.meta.snippet.title,
+            content: entry.meta.snippet.content,
+            reuseExisting: false,
+            focus: false,
+          })
+        : openFileTab(state, {
+            filePath: entry.meta.filePath,
+            checkout: entry.meta.checkout,
+            line: entry.meta.revealLine ?? null,
+            column: entry.meta.revealColumn ?? null,
+            reuseExisting: false,
+            focus: false,
+          });
+      if (!opened.id) continue;
+      state = opened.state;
+      idMap.set(entry.oldId, opened.id);
+      continue;
+    }
+    if (entry.launcher === "browser") {
+      const opened = openBrowserTab(state, entry.meta.url);
+      if (!opened.id) continue;
+      state = opened.state;
+      idMap.set(entry.oldId, opened.id);
+      continue;
+    }
+    if (!entry.sessionId) continue;
     const parentSessionId = entry.meta.parentSessionId;
     const opened = openAttachedChildTab(state, {
       sessionId: entry.sessionId,
       parentSessionId,
       launcher: entry.launcher,
       title: parentSessionId ? (entry.title ?? null) : null,
+      checkout: entry.meta.checkout,
       focus: false,
     });
     if (!opened.id) continue;
@@ -314,5 +380,11 @@ export function mergeRestoredTabs(
 
 /** Whether a saved strip is worth holding the dock empty for until adoption has listed sessions. */
 export function stripWorthWaitingFor(strip: PersistedTabStrip | null): boolean {
-  return strip !== null && strip.order.some((id) => Boolean(strip.leaves[id]?.backendSessionId));
+  return (
+    strip !== null &&
+    strip.order.some((id) => {
+      const meta = strip.leaves[id];
+      return Boolean(meta?.backendSessionId) || (meta !== undefined && isStandaloneNonSessionLauncher(meta.launcher));
+    })
+  );
 }
