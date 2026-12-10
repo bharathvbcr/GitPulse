@@ -623,3 +623,93 @@ pub async fn cmd_tracker_import_jira(
     })
     .await
 }
+
+/// Returns non-secret credential status (`keychain`, `env`, or `none`) for an integration.
+/// Never returns raw tokens to the webview.
+#[tauri::command(async)]
+pub async fn cmd_integration_credential_status(
+    provider: crate::github::forge::keychain::IntegrationProvider,
+    account: Option<String>,
+) -> Result<crate::github::forge::keychain::IntegrationCredentialStatus, IpcError> {
+    off_thread(move || {
+        crate::github::forge::keychain::provider_credential_status(provider, account.as_deref())
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Saves a token for an integration in the OS credential vault and returns non-secret status.
+#[tauri::command(async)]
+pub async fn cmd_integration_credential_save(
+    provider: crate::github::forge::keychain::IntegrationProvider,
+    account: Option<String>,
+    token: String,
+) -> Result<crate::github::forge::keychain::IntegrationCredentialStatus, IpcError> {
+    let token = zeroize::Zeroizing::new(token);
+    off_thread(move || {
+        crate::github::forge::keychain::save_provider_token(provider, account.as_deref(), token)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Deletes a saved token for an integration from the OS credential vault and returns updated status.
+#[tauri::command(async)]
+pub async fn cmd_integration_credential_delete(
+    provider: crate::github::forge::keychain::IntegrationProvider,
+    account: Option<String>,
+) -> Result<crate::github::forge::keychain::IntegrationCredentialStatus, IpcError> {
+    off_thread(move || {
+        crate::github::forge::keychain::delete_provider_token(provider, account.as_deref())
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Tests connectivity for an integration using its stored OS credential or environment fallback.
+#[tauri::command(async)]
+pub async fn cmd_integration_test_connection(
+    provider: crate::github::forge::keychain::IntegrationProvider,
+    account: Option<String>,
+    site_base_url: Option<String>,
+    email: Option<String>,
+) -> Result<crate::github::forge::IntegrationTestResult, IpcError> {
+    off_thread(move || {
+        crate::github::forge::test_integration_connection(
+            provider,
+            account.as_deref(),
+            site_base_url.as_deref(),
+            email.as_deref(),
+        )
+    })
+    .await
+}
+
+/// Loads non-secret external task-source settings from `external-sources.json`.
+#[tauri::command(async)]
+pub async fn cmd_external_sources_config_get(
+) -> Result<crate::task_source::ExternalSourcesConfigFile, IpcError> {
+    off_thread(|| {
+        let dir = crate::tool_config::default_config_dir();
+        Ok(
+            crate::task_source::load_external_sources_config(dir.as_deref())
+                .map_err(CommandError::from)?
+                .unwrap_or_default(),
+        )
+    })
+    .await
+}
+
+/// Validates and persists non-secret external task-source settings to `external-sources.json`.
+#[tauri::command(async)]
+pub async fn cmd_external_sources_config_save(
+    config: crate::task_source::ExternalSourcesConfigFile,
+) -> Result<crate::task_source::ExternalSourcesConfigFile, IpcError> {
+    off_thread(move || {
+        let dir = crate::tool_config::default_config_dir();
+        crate::task_source::save_external_sources_config(dir.as_deref(), &config)
+            .map_err(CommandError::from)?;
+        Ok(config)
+    })
+    .await
+}

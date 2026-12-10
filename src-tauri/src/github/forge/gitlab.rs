@@ -12,7 +12,7 @@ use http::Method;
 use serde::Deserialize;
 use url::Url;
 
-pub const GITLAB_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.forge.gitlab";
+pub const GITLAB_KEYCHAIN_SERVICE: &str = super::keychain::GITLAB_APP_SERVICE;
 const GITLAB_TOKEN_ENVS: &[&str] = &["GITLAB_TOKEN", "GL_TOKEN"];
 
 /// GitLab REST v4 [`ForgeProvider`] implementation supporting gitlab.com and self-hosted GitLab.
@@ -62,7 +62,7 @@ impl GitLabProvider {
         let resp = forge_http_request(Method::GET, url, &headers, None)?;
         if resp.status == 401 || resp.status == 403 {
             return Err(CommandError::from(format!(
-                "GitLab authentication required for {} (HTTP {}). Store a token in Keychain or set GITLAB_TOKEN.",
+                "GitLab authentication required for {} (HTTP {}). Save a token in Settings → Integrations or set GITLAB_TOKEN.",
                 repo.host, resp.status
             )));
         }
@@ -111,7 +111,7 @@ impl ForgeProvider for GitLabProvider {
         }
         let token = Self::auth_token(&repo.host).ok_or_else(|| {
             CommandError::from(format!(
-                "Posting a GitLab note to {} requires a token in Keychain or GITLAB_TOKEN",
+                "Posting a GitLab note to {} requires a token in Settings → Integrations or GITLAB_TOKEN",
                 repo.host
             ))
         })?;

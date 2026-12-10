@@ -35,6 +35,7 @@
     RotateCcw,
     Search,
     Keyboard,
+    KeyRound,
     X,
     Puzzle,
     SquareTerminal,
@@ -156,6 +157,7 @@
   import KeybindingsSettings from "./KeybindingsSettings.svelte";
   import CustomLaunchersEditor from "./settings/CustomLaunchersEditor.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
+  import IntegrationsSettingsSection from "./settings/IntegrationsSettingsSection.svelte";
 
   const loadWorkspaceImporter = () => import("./settings/WorkspaceImportModal.svelte");
   let workspaceImporterOpen = $state(false);
@@ -808,6 +810,7 @@
     analysis: FlaskConical,
     keybindings: Keyboard,
     agents: Plug,
+    integrations: KeyRound,
     permissions: Lock,
     hygiene: ShieldCheck,
     awake: Moon,
@@ -2123,6 +2126,36 @@
                     />
                   </div>
                 </section>
+                </div>
+              {:else if entry.id === "integrations"}
+                <div class="flex flex-col gap-4">
+                  <section
+                    class="flex flex-col gap-3"
+                    hidden={!any(["integrations-gitlab", "integrations-bitbucket"])}
+                  >
+                    <h3 class="gp-label">Git Forges</h3>
+                    <div data-setting="integrations-gitlab" hidden={!shown("integrations-gitlab")}>
+                      <IntegrationsSettingsSection provider="gitlab" active={isOpen && activeSection === "integrations"} />
+                    </div>
+                    <div data-setting="integrations-bitbucket" hidden={!shown("integrations-bitbucket")}>
+                      <IntegrationsSettingsSection provider="bitbucket" active={isOpen && activeSection === "integrations"} />
+                    </div>
+                  </section>
+                  <section
+                    class="flex flex-col gap-3"
+                    hidden={!any(["integrations-linear", "integrations-jira", "integrations-trello"])}
+                  >
+                    <h3 class="gp-label">Issue Trackers</h3>
+                    <div data-setting="integrations-linear" hidden={!shown("integrations-linear")}>
+                      <IntegrationsSettingsSection provider="linear" active={isOpen && activeSection === "integrations"} />
+                    </div>
+                    <div data-setting="integrations-jira" hidden={!shown("integrations-jira")}>
+                      <IntegrationsSettingsSection provider="jira" active={isOpen && activeSection === "integrations"} />
+                    </div>
+                    <div data-setting="integrations-trello" hidden={!shown("integrations-trello")}>
+                      <IntegrationsSettingsSection provider="trello" active={isOpen && activeSection === "integrations"} />
+                    </div>
+                  </section>
                 </div>
               {:else if entry.id === "permissions"}
                 <PermissionsSettings
