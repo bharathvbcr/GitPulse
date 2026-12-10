@@ -119,3 +119,143 @@ export function ensureNonEmptyWindow(
   // no band is expressible and the input window is returned as-is.
   return end > start ? { start, end } : win;
 }
+
+/**
+ * Dynamic variable-height row offset index backed by a Fenwick tree (BIT) over
+ * measured height deltas from `defaultRowHeight`.
+ *
+ * Construction is O(1) work (zero-initialized typed array), height updates are
+ * O(log N), offset lookups are O(log N), and `findStartIndex` / `computeWindow`
+ * run in O((log N)^2), keeping wrapped diffs up to 300,000+ rows responsive
+ * without rebuilding an O(N) prefix-sum array on every `ResizeObserver` tick.
+ */
+export class VariableHeightIndex {
+  readonly count: number;
+  readonly defaultRowHeight: number;
+  private readonly bit: Float64Array;
+  private readonly overrides = new Map<number, number>();
+  private totalDelta = 0;
+
+  constructor(count: number, defaultRowHeight: number) {
+    this.count = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+    this.defaultRowHeight =
+      Number.isFinite(defaultRowHeight) && defaultRowHeight > 0 ? defaultRowHeight : 1;
+    this.bit = new Float64Array(this.count + 1);
+  }
+
+  /** Returns the current height (measured override or default estimate) for row `index`. */
+  heightOf(index: number): number {
+    if (!Number.isInteger(index) || index < 0 || index >= this.count) {
+      return this.defaultRowHeight;
+    }
+    return this.overrides.get(index) ?? this.defaultRowHeight;
+  }
+
+  /**
+   * Records a measured height for row `index`.
+   *
+   * Returns the signed height delta (`newHeight - oldHeight`), or `0` when the
+   * input is invalid or within the 0.5px jitter deadband.
+   */
+  setHeight(index: number, height: number): number {
+    if (!Number.isInteger(index) || index < 0 || index >= this.count) return 0;
+    if (!Number.isFinite(height) || height <= 0) return 0;
+    const prev = this.overrides.get(index) ?? this.defaultRowHeight;
+    const diff = height - prev;
+    if (Math.abs(diff) < 0.5) return 0;
+
+    if (Math.abs(height - this.defaultRowHeight) < 0.5) {
+      this.overrides.delete(index);
+    } else {
+      this.overrides.set(index, height);
+    }
+    this.totalDelta += diff;
+    for (let i = index + 1; i <= this.count; i += i & -i) {
+      this.bit[i] += diff;
+    }
+    return diff;
+  }
+
+  /** Total scroll height across all rows. */
+  totalHeight(): number {
+    if (this.count <= 0) return 0;
+    const total = this.count * this.defaultRowHeight + this.totalDelta;
+    return Number.isFinite(total) && total > 0 ? total : 0;
+  }
+
+  /** Cumulative top pixel offset of row `index` (clamped to `[0, count]`). */
+  offsetOf(index: number): number {
+    if (this.count <= 0 || !Number.isFinite(index) || index <= 0) return 0;
+    const clamped = Math.min(this.count, Math.floor(index));
+    let delta = 0;
+    for (let i = clamped; i > 0; i -= i & -i) {
+      delta += this.bit[i];
+    }
+    const offset = clamped * this.defaultRowHeight + delta;
+    return Number.isFinite(offset) && offset > 0 ? offset : 0;
+  }
+
+  /**
+   * Binary search for the first row whose bottom edge is strictly greater than
+   * `scrollTop` (i.e. the first row visible at `scrollTop`).
+   * Returns `count` when `scrollTop >= totalHeight()`.
+   */
+  findStartIndex(scrollTop: number): number {
+    if (this.count <= 0 || !Number.isFinite(scrollTop) || scrollTop <= 0) return 0;
+    if (scrollTop >= this.totalHeight()) return this.count;
+    let lo = 0;
+    let hi = this.count;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.offsetOf(mid + 1) > scrollTop) {
+        hi = mid;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    return lo;
+  }
+
+  /** Clamps `scrollTop` to `[0, max(0, totalHeight() - viewportHeight)]`. */
+  clampScrollTop(scrollTop: number, viewportHeight: number): number {
+    if (!Number.isFinite(scrollTop) || this.count <= 0) return 0;
+    if (!Number.isFinite(viewportHeight) || viewportHeight < 0) return 0;
+    const safeScrollTop = Math.max(0, scrollTop);
+    const maxScroll = Math.max(0, this.totalHeight() - viewportHeight);
+    return Math.min(safeScrollTop, maxScroll);
+  }
+
+  /** Computes the visible `[start, end)` row window with overscan for variable heights. */
+  computeWindow(scrollTop: number, viewportHeight: number, overscan: number): VirtualWindow {
+    if (this.count <= 0 || !Number.isFinite(scrollTop)) {
+      return { start: 0, end: 0 };
+    }
+    const safeScrollTop = Math.max(0, scrollTop);
+    const scan =
+      overscan === Number.POSITIVE_INFINITY
+        ? this.count
+        : Number.isFinite(overscan)
+          ? Math.max(0, Math.floor(overscan))
+          : 0;
+
+    const firstVisible = this.findStartIndex(safeScrollTop);
+    const start = Math.max(0, Math.min(firstVisible - scan, this.count));
+
+    let lastVisibleExclusive: number;
+    if (Number.isFinite(viewportHeight) && viewportHeight > 0) {
+      const bottomEdge = safeScrollTop + viewportHeight;
+      const atBottom = this.findStartIndex(bottomEdge);
+      // Include the row straddling `bottomEdge` unless `bottomEdge` lands
+      // exactly on its top edge.
+      lastVisibleExclusive =
+        atBottom < this.count && this.offsetOf(atBottom) < bottomEdge
+          ? atBottom + 1
+          : atBottom;
+    } else {
+      lastVisibleExclusive = firstVisible;
+    }
+
+    const end = Math.max(start, Math.min(this.count, lastVisibleExclusive + scan));
+    return ensureNonEmptyWindow({ start, end }, this.count, this.defaultRowHeight, viewportHeight);
+  }
+}

@@ -236,7 +236,7 @@ export const CONTRACTS = Object.freeze([
   { label: "repository trust", rustPath: rust("repository_trust.rs"), tsPath: ts("repos", "repositoryTrust.ts"), structs: ["TrustPreview"] },
   { label: "ci-local", rustPath: rust("ci_local.rs"), tsPath: ts("github", "types.ts"), structs: ["CiLocalReport"] },
   { label: "workflows", rustPath: rust("github", "actions.rs"), tsPath: ts("github", "types.ts"), structs: ["WorkflowsReport"] },
-  { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestDetail", "PullRequestDiff", "PullRequestReviewComment", "PullRequestReviewThread", "PullRequestReviewThreads", "PrReviewInlineComment"] },
+  { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestDetail", "PullRequestDiff", "PullRequestReviewComment", "PullRequestReviewThread", "PullRequestReviewThreads", "PrReviewInlineComment", "PullRequestFileEntry", "PullRequestFilesPage", "PullRequestFilePatch"] },
   { label: "remote-context", rustPath: rust("github", "forge", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["RemoteContext"] },
   { label: "forge-core", rustPath: rust("github", "forge", "mod.rs"), tsPath: ts("forge", "client.ts"), structs: ["ForgeCapabilities", "ForgeRepoRef", "NamedForgeRemote", "ForgePipelineRun", "ForgeNoteReceipt"] },
   { label: "forge-accounts", rustPath: rust("github", "forge", "accounts.rs"), tsPath: ts("forge", "client.ts"), structs: ["ForgeAccountView", "ForgeAuthTestResult"] },

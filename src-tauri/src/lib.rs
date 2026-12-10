@@ -835,6 +835,8 @@ pub fn run() {
             cmd_github_pr_diff,
             cmd_github_pr_review_threads,
             cmd_github_pr_thread_action,
+            cmd_github_pr_files,
+            cmd_github_pr_file_patch,
             cmd_github_pr_action,
             cmd_github_workflows,
             cmd_firebase_status,

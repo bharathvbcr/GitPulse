@@ -289,6 +289,35 @@ export interface PrReviewInlineComment {
   body: string;
 }
 
+/** Mirrors `PullRequestFileEntry` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFileEntry {
+  filename: string;
+  previous_filename: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  changes: number;
+  patch: string | null;
+}
+
+/** Mirrors `PullRequestFilesPage` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFilesPage {
+  number: number;
+  page: number;
+  per_page: number;
+  files: PullRequestFileEntry[];
+  has_next_page: boolean;
+}
+
+/** Mirrors `PullRequestFilePatch` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFilePatch {
+  number: number;
+  filename: string;
+  patch: string;
+  truncated: boolean;
+  total_bytes: number;
+}
+
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 

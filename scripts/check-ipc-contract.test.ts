@@ -414,10 +414,14 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_workspace_import_preview. 416 + 49 = 465.
     // 473 with the crash dialog's eight commands: pending, resolve, preflight,
     // post, comment, bundle, and the two safe-mode ones.
-    // 475 with the two GitHub PR review thread commands:
+    // 475 with the six multi-forge account/context commands (cmd_remote_context,
+    // cmd_forge_account_*, cmd_forge_accounts_list) replacing cmd_github_context
+    // and the three cmd_forge_discover/_load_context/_post_note commands.
+    // 477 with the two GitHub PR review thread commands:
     // cmd_github_pr_review_threads and cmd_github_pr_thread_action.
+    // 479 with cmd_github_pr_files and cmd_github_pr_file_patch.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(475);
+    expect(found.size).toBe(479);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",
