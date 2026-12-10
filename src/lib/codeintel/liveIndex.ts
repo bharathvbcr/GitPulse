@@ -34,8 +34,9 @@ import { describeError } from "../ui/copy/describeFailure";
 
 /**
  * Mirror of Rust `build_is_echo_or_failure` for the *publication* half:
- * an `unchanged: true` build is a successful warm-path echo, not a new
- * index. Missing `unchanged` is not an echo — only an explicit true is.
+ * an `unchanged: true` build or a `retired_stale_lease: true` delta sync is a
+ * successful warm-path echo, not a new index. Missing fields are not treated
+ * as echoes — only an explicit true is.
  */
 function isUnchangedEcho(build: DevmapBuildOutcome | null | undefined): boolean {
   if (!build || build.ok !== true) return false;
@@ -43,7 +44,8 @@ function isUnchangedEcho(build: DevmapBuildOutcome | null | undefined): boolean 
   if (report === null || report === undefined || typeof report !== "object" || Array.isArray(report)) {
     return false;
   }
-  return (report as { unchanged?: unknown }).unchanged === true;
+  const fields = report as { unchanged?: unknown; retired_stale_lease?: unknown };
+  return fields.unchanged === true || fields.retired_stale_lease === true;
 }
 
 /** Coalesce watcher ticks the same way `handleRepoChanged` does (200ms). */

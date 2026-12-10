@@ -1426,6 +1426,26 @@ impl DoctorReport {
                 (!text.is_empty()).then(|| format!("{key}: {text}"))
             })
             .collect();
+        if let Some(note) = payload
+            .get("plugin_cleanup_note")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+        {
+            extra_warnings.push(format!("plugin_cleanup_note: {note}"));
+        }
+        if let Some(git) = payload.get("git").and_then(Value::as_object) {
+            for field in ["warning", "error"] {
+                if let Some(message) = git
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|message| !message.is_empty())
+                {
+                    extra_warnings.push(format!("git.{field}: {message}"));
+                }
+            }
+        }
         extra_warnings.sort();
         Self {
             available: true,
@@ -1986,6 +2006,71 @@ mod tests {
             last.contains(&(MAX_WARNINGS - 1).to_string())
                 && last.contains(&(MAX_WARNINGS * 4).to_string()),
             "the cap did not report what it dropped: {last}"
+        );
+    }
+
+    #[test]
+    fn plugin_cleanup_note_and_nested_git_diagnostics_are_collected() {
+        let payload = serde_json::json!({
+            "version": "0.2.2",
+            "plugin_cleanup_note": "removed obsolete plugin cache under ~/.claude/plugins",
+            "git": {
+                "path": "/usr/bin/git",
+                "version": "2.39.0",
+                "raw_version": "git version 2.39.0",
+                "honors_no_lazy_fetch": false,
+                "warning": "git 2.39.0 does not honour GIT_NO_LAZY_FETCH",
+                "error": null
+            }
+        });
+        let report = DoctorReport::from_payload(&payload, "/usr/local/bin/devmap".into());
+        assert_eq!(
+            report.extra_warnings,
+            vec![
+                "git.warning: git 2.39.0 does not honour GIT_NO_LAZY_FETCH".to_string(),
+                "plugin_cleanup_note: removed obsolete plugin cache under ~/.claude/plugins"
+                    .to_string(),
+            ]
+        );
+        assert_eq!(report.warnings(), report.extra_warnings);
+
+        let git_error_payload = serde_json::json!({
+            "version": "0.2.2",
+            "plugin_cleanup_note": null,
+            "git": {
+                "path": null,
+                "version": null,
+                "raw_version": null,
+                "honors_no_lazy_fetch": null,
+                "warning": "   ",
+                "error": "git not found on PATH"
+            }
+        });
+        let error_report =
+            DoctorReport::from_payload(&git_error_payload, "/usr/local/bin/devmap".into());
+        assert_eq!(
+            error_report.extra_warnings,
+            vec!["git.error: git not found on PATH".to_string()]
+        );
+
+        let clean_payload = serde_json::json!({
+            "version": "0.2.2",
+            "plugin_cleanup_note": "",
+            "git": {
+                "path": "/usr/bin/git",
+                "version": "2.46.0",
+                "raw_version": "git version 2.46.0",
+                "honors_no_lazy_fetch": true,
+                "warning": null,
+                "error": null
+            }
+        });
+        let clean_report =
+            DoctorReport::from_payload(&clean_payload, "/usr/local/bin/devmap".into());
+        assert!(
+            clean_report.warnings().is_empty(),
+            "unexpected warnings: {:?}",
+            clean_report.warnings()
         );
     }
 
