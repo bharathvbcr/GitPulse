@@ -18,6 +18,6 @@ export function openManviFocus(id: ManviFocusId): void {
   if (destination.kind === "view") {
     repoStore.setActiveTab(destination.tab, destination.section);
   } else {
-    window.dispatchEvent(new CustomEvent("gitpulse:settings"));
+    window.dispatchEvent(new CustomEvent("waylode:settings"));
   }
 }

@@ -25,7 +25,7 @@ import { DEFAULT_ACCENT } from "../accents";
 import {
   exportTheme,
   validateTheme,
-  type GitPulseTheme,
+  type WaylodeTheme,
   type ThemeError,
 } from "./themeSchema";
 import {
@@ -45,7 +45,7 @@ const SYSTEM_UI = "system-ui";
 const SYSTEM_MONO = "ui-monospace";
 
 export type ThemeImport =
-  | { readonly ok: true; readonly theme: GitPulseTheme; readonly ignoredKeys: readonly string[] }
+  | { readonly ok: true; readonly theme: WaylodeTheme; readonly ignoredKeys: readonly string[] }
   | { readonly ok: false; readonly reason: string; readonly errors: readonly ThemeError[] };
 
 /** Parses and validates theme file text (`gitpulse-theme/1` or VS Code JSON/JSONC). Never throws. */
@@ -135,7 +135,7 @@ export async function importThemeFile(
 }
 
 /** The preference changes importing `theme` makes. The palette stays in `customTheme`. */
-export function themeToPatch(theme: GitPulseTheme): Partial<AppearancePrefs> {
+export function themeToPatch(theme: WaylodeTheme): Partial<AppearancePrefs> {
   return {
     customTheme: theme,
     // The theme brings its own accent; a leftover custom accent would hide it.
@@ -151,7 +151,7 @@ export function themeToPatch(theme: GitPulseTheme): Partial<AppearancePrefs> {
 }
 
 /** Suggested file name for an exported theme: the name, lower-cased, hyphenated. */
-export function themeFileName(theme: GitPulseTheme): string {
+export function themeFileName(theme: WaylodeTheme): string {
   const slug = theme.name
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, "-")
@@ -160,7 +160,7 @@ export function themeFileName(theme: GitPulseTheme): string {
 }
 
 export type ThemeExportResult =
-  | { readonly ok: true; readonly theme: GitPulseTheme; readonly json: string; readonly fileName: string }
+  | { readonly ok: true; readonly theme: WaylodeTheme; readonly json: string; readonly fileName: string }
   | { readonly ok: false; readonly reason: string; readonly errors: readonly ThemeError[] };
 
 /**

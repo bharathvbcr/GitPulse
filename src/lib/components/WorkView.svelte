@@ -385,7 +385,7 @@
   });
 
   function openMcpSettings() {
-    window.dispatchEvent(new CustomEvent("gitpulse:settings"));
+    window.dispatchEvent(new CustomEvent("waylode:settings"));
   }
 
   /**

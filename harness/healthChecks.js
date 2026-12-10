@@ -739,10 +739,10 @@ export async function runHostLoadChecks(ctx) {
     takeManviFocus();
     let settingsEvents = 0;
     const onSettings = () => { settingsEvents += 1; };
-    window.addEventListener("gitpulse:settings", onSettings);
+    window.addEventListener("waylode:settings", onSettings);
     root.querySelector('[data-testid="host-load-steward-configure"]').click();
     await tick();
-    window.removeEventListener("gitpulse:settings", onSettings);
+    window.removeEventListener("waylode:settings", onSettings);
     check("Open Settings on the steward block deep-links to Settings → Agents → Manvi system steward", () =>
       get(manviFocusRequest) === "steward" && settingsEvents === 1);
     takeManviFocus();

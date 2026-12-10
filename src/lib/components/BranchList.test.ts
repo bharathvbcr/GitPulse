@@ -25,7 +25,7 @@ const HEADER_ACTIONS = [
   {
     aria: "Clean stale branches",
     title: "Clean stale",
-    handler: 'onclick={() => window.dispatchEvent(new CustomEvent("gitpulse:branch-cleanup"))}',
+    handler: 'onclick={() => window.dispatchEvent(new CustomEvent("waylode:branch-cleanup"))}',
   },
 ] as const;
 

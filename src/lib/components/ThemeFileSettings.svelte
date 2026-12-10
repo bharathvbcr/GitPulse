@@ -13,7 +13,7 @@
     themeToPatch,
   } from "../ui/appearance/themeFile";
   import { MAX_VSCODE_JSON_BYTES, MAX_VSIX_BYTES } from "../ui/appearance/vscodeTheme";
-  import type { GitPulseTheme } from "../ui/appearance/themeSchema";
+  import type { WaylodeTheme } from "../ui/appearance/themeSchema";
   import ThemeTile from "./ThemeTile.svelte";
 
   /**
@@ -49,12 +49,12 @@
     status = "";
   }
 
-  function applySaved(saved: GitPulseTheme) {
+  function applySaved(saved: WaylodeTheme) {
     interfaceStore.applyTheme(saved);
     say(`Applied “${saved.name}”.`);
   }
 
-  function removeSaved(saved: GitPulseTheme) {
+  function removeSaved(saved: WaylodeTheme) {
     interfaceStore.removeSavedTheme(saved);
     say(`Removed “${saved.name}” from your themes.`);
   }

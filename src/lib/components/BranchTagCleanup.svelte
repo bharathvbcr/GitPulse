@@ -256,7 +256,7 @@
 
   /** The existing stale-branch dialog, reached by the event every other entry point uses. */
   function openStaleBranches() {
-    window.dispatchEvent(new CustomEvent("gitpulse:branch-cleanup"));
+    window.dispatchEvent(new CustomEvent("waylode:branch-cleanup"));
   }
 
   // A plan describes one repository. Keyed on the repository alone: repoStore

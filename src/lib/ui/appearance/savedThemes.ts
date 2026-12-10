@@ -8,15 +8,15 @@
  * repaired. The list is bounded so it cannot grow the preference blob, which is
  * saved whole on every change, without limit.
  */
-import { validateTheme, type GitPulseTheme } from "./themeSchema";
+import { validateTheme, type WaylodeTheme } from "./themeSchema";
 
 /** Most themes kept. A theme is a few hundred bytes; this bounds the blob at a few KB. */
 export const MAX_SAVED_THEMES = 24;
 
 /** Reads a stored list: validated, de-duplicated by name and appearance, bounded. */
-export function readSavedThemes(raw: unknown): readonly GitPulseTheme[] {
+export function readSavedThemes(raw: unknown): readonly WaylodeTheme[] {
   if (!Array.isArray(raw)) return [];
-  const out: GitPulseTheme[] = [];
+  const out: WaylodeTheme[] = [];
   const seen = new Set<string>();
   for (const item of raw.slice(0, MAX_SAVED_THEMES * 2)) {
     const checked = validateTheme(item);
@@ -31,7 +31,7 @@ export function readSavedThemes(raw: unknown): readonly GitPulseTheme[] {
 }
 
 /** Identity on the shelf: the same name in the same appearance is the same theme. */
-export function savedThemeKey(theme: Pick<GitPulseTheme, "name" | "appearance">): string {
+export function savedThemeKey(theme: Pick<WaylodeTheme, "name" | "appearance">): string {
   return `${theme.appearance}\u0000${theme.name.toLowerCase()}`;
 }
 
@@ -43,9 +43,9 @@ export type SaveOutcome = "added" | "replaced" | "full";
  * rather than silently evicting someone's theme.
  */
 export function withSavedTheme(
-  list: readonly GitPulseTheme[],
-  theme: GitPulseTheme,
-): { readonly list: readonly GitPulseTheme[]; readonly outcome: SaveOutcome } {
+  list: readonly WaylodeTheme[],
+  theme: WaylodeTheme,
+): { readonly list: readonly WaylodeTheme[]; readonly outcome: SaveOutcome } {
   const key = savedThemeKey(theme);
   const at = list.findIndex((entry) => savedThemeKey(entry) === key);
   if (at >= 0) {
@@ -58,9 +58,9 @@ export function withSavedTheme(
 }
 
 export function withoutSavedTheme(
-  list: readonly GitPulseTheme[],
-  theme: Pick<GitPulseTheme, "name" | "appearance">,
-): readonly GitPulseTheme[] {
+  list: readonly WaylodeTheme[],
+  theme: Pick<WaylodeTheme, "name" | "appearance">,
+): readonly WaylodeTheme[] {
   const key = savedThemeKey(theme);
   return list.filter((entry) => savedThemeKey(entry) !== key);
 }

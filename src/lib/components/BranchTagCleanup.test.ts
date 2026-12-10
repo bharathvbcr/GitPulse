@@ -72,7 +72,7 @@ describe("BranchTagCleanup rendering", () => {
   });
 
   it("opens the existing stale-branch dialog through its event", () => {
-    expect(functionBody(source, "openStaleBranches")).toContain('"gitpulse:branch-cleanup"');
+    expect(functionBody(source, "openStaleBranches")).toContain('"waylode:branch-cleanup"');
   });
 
   it("anchors the card for deep links and takes focus with the scroll", () => {

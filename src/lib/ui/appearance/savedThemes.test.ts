@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { MAX_SAVED_THEMES, readSavedThemes, savedThemeKey, withSavedTheme, withoutSavedTheme } from "./savedThemes";
-import { THEME_SCHEMA_ID, validateTheme, type GitPulseTheme } from "./themeSchema";
+import { THEME_SCHEMA_ID, validateTheme, type WaylodeTheme } from "./themeSchema";
 
-function theme(name: string, appearance: "dark" | "light" = "dark", accent = "#4cc9ff"): GitPulseTheme {
+function theme(name: string, appearance: "dark" | "light" = "dark", accent = "#4cc9ff"): WaylodeTheme {
   const checked = validateTheme({ schema: THEME_SCHEMA_ID, name, appearance, colors: { base: "#101010", accent } });
   if (!checked.ok) throw new Error("fixture invalid");
   return checked.theme;
