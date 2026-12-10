@@ -34,11 +34,30 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
-use waylode_protocol::canonical::hex_encode;
-use waylode_protocol::crypto::verify_approval_decision;
+use waylode_protocol::canonical::{hex_encode, input_sha256_hex};
+use waylode_protocol::crypto::{verify_approval_decision, RevocationPolicy};
 use waylode_protocol::wire::{
     ApprovalDecisionKind, DeviceCertificate, SignedApprovalDecision, MAX_PTY_FRAME_BYTES,
 };
+
+/// Canonical tool name used when hashing the `PtyInputUnlock` payload so mobile
+/// `WaylodeCrypto.presentApprovalSheet` and host [`PtyInputGate::unlock_session`]
+/// produce identical SHA-256 digests.
+pub const PTY_INPUT_UNLOCK_TOOL_NAME: &str = "pty_input_unlock";
+
+/// Computes the canonical SHA-256 digest binding `(session_id, consent_token_id)`
+/// for a session-scoped hardware P-256 [`PtyInputUnlockRequest`].
+pub fn pty_unlock_digest(
+    session_id: &str,
+    consent_token_id: &str,
+) -> Result<String, PtyGateDenial> {
+    let payload = serde_json::json!({
+        "consent_grant_id": consent_token_id,
+        "session_key": session_id,
+    });
+    input_sha256_hex(PTY_INPUT_UNLOCK_TOOL_NAME, &payload, "")
+        .map_err(|e| PtyGateDenial::ProtocolVerificationFailed(e.to_string()))
+}
 
 /// Re-exported `<= 16 KiB` PTY chunk ceiling from `waylode-protocol`.
 pub const MAX_PTY_CHUNK_BYTES: usize = MAX_PTY_FRAME_BYTES;
@@ -163,8 +182,31 @@ pub struct PtyInputConsentToken {
     pub expires_at: i64,
 }
 
-/// Mobile request to inject keystrokes into a PTY session, carrying a hardware
-/// P-256 [`SignedApprovalDecision`] (`ticket_id == consent_token_id`,
+/// Mobile request to unlock interactive PTY input for an active Desktop-granted
+/// consent window via one hardware P-256 [`SignedApprovalDecision`]
+/// (`ticket_id == consent_token_id`, `input_sha256 == pty_unlock_digest(session_id, consent_token_id)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyInputUnlockRequest {
+    pub session_id: String,
+    pub consent_token_id: String,
+    /// Hardware P-256 step-up authorization verified via `waylode-protocol`.
+    pub step_up: SignedApprovalDecision,
+}
+
+/// Interactive `pty_input` frame carried over an authenticated Noise `IK` tunnel
+/// after a valid [`PtyInputUnlockRequest`] has unlocked the consent window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtySessionInputRequest {
+    pub session_id: String,
+    pub consent_token_id: String,
+    /// Authenticated peer device identifier from the Noise `IK` tunnel.
+    pub device_id: String,
+    /// Base64-encoded raw bytes to write (`<= 16 KiB` decoded).
+    pub payload_b64: String,
+}
+
+/// Mobile request to inject keystrokes into a PTY session with a per-payload
+/// hardware P-256 [`SignedApprovalDecision`] (`ticket_id == consent_token_id`,
 /// `input_sha256 == sha256(payload)`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedPtyInputRequest {
@@ -186,6 +228,8 @@ pub enum PtyGateDenial {
     ConsentExpired,
     ConsentSessionMismatch,
     ConsentDeviceMismatch,
+    UnlockRequired,
+    DeviceRevoked,
     PayloadInvalidBase64,
     PayloadEmpty,
     PayloadTooLarge,
@@ -214,6 +258,15 @@ impl std::fmt::Display for PtyGateDenial {
             }
             PtyGateDenial::ConsentDeviceMismatch => {
                 write!(f, "consent token is bound to a different mobile device")
+            }
+            PtyGateDenial::UnlockRequired => {
+                write!(
+                    f,
+                    "pty.input requires a verified P-256 PtyInputUnlock handshake for this consent window"
+                )
+            }
+            PtyGateDenial::DeviceRevoked => {
+                write!(f, "mobile device has been revoked; pty.input refused")
             }
             PtyGateDenial::PayloadInvalidBase64 => write!(f, "payload_b64 is invalid base64"),
             PtyGateDenial::PayloadEmpty => write!(f, "pty.input payload is empty"),
@@ -296,6 +349,8 @@ pub struct PtyInputGate {
     pty_input_entitled: bool,
     enterprise_policy: RemoteApprovalPolicy,
     consents: Mutex<HashMap<String, PtyInputConsentToken>>,
+    /// Active P-256-unlocked windows keyed by `(consent_token_id, session_id, device_id) -> expires_at`.
+    unlocked_windows: Mutex<HashMap<(String, String, String), i64>>,
     used_nonces: Mutex<BoundedNonceSet>,
     audit_log: Mutex<VecDeque<PtyAuditEntry>>,
 }
@@ -311,6 +366,7 @@ impl PtyInputGate {
             pty_input_entitled,
             enterprise_policy,
             consents: Mutex::new(HashMap::new()),
+            unlocked_windows: Mutex::new(HashMap::new()),
             used_nonces: Mutex::new(BoundedNonceSet::with_capacity(MAX_USED_NONCES)),
             audit_log: Mutex::new(VecDeque::new()),
         }
@@ -368,17 +424,314 @@ impl PtyInputGate {
         Ok(token)
     }
 
-    /// Immediately revokes a Desktop consent token.
+    /// Immediately revokes a Desktop consent token and any unlocked windows bound to it.
     pub fn revoke_consent(&self, token_id: &str) -> bool {
-        self.consents
+        let removed = self
+            .consents
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(token_id)
+            .is_some();
+        self.unlocked_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(tok, _, _), _| tok != token_id);
+        removed
+    }
+
+    /// Explicitly relocks a previously unlocked `(consent_token_id, session_id, device_id)` window.
+    pub fn lock_session(&self, consent_token_id: &str, session_id: &str, device_id: &str) -> bool {
+        self.unlocked_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(
+                consent_token_id.to_string(),
+                session_id.to_string(),
+                device_id.to_string(),
+            ))
             .is_some()
     }
 
-    /// Validates a mobile `pty.input` request against all Opus P0-7 gates via
-    /// `waylode-protocol`, records an audit entry regardless of outcome, and
+    /// Returns whether `(consent_token_id, session_id, device_id)` currently has an unexpired P-256 unlock window.
+    pub fn is_window_unlocked(
+        &self,
+        consent_token_id: &str,
+        session_id: &str,
+        device_id: &str,
+        now_secs: i64,
+    ) -> bool {
+        let unlocked_until = self
+            .unlocked_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(
+                consent_token_id.to_string(),
+                session_id.to_string(),
+                device_id.to_string(),
+            ))
+            .copied();
+        unlocked_until.is_some_and(|exp| now_secs < exp)
+    }
+
+    /// Verifies one hardware P-256 [`SignedApprovalDecision`] for a `PtyInputUnlock`
+    /// handshake bound to `(consent_token_id, session_id, device_id)`.
+    ///
+    /// On success, records an active unlocked window expiring at `consent.expires_at`
+    /// so subsequent Noise `IK` `PtyInput` frames can be authorized via
+    /// [`Self::authorize_session_input`] without per-keystroke biometric prompts.
+    pub fn unlock_session(
+        &self,
+        req: &PtyInputUnlockRequest,
+        device_cert: &DeviceCertificate,
+        revocations: &RevocationCache,
+        now_secs: i64,
+    ) -> Result<i64, PtyGateDenial> {
+        let digest = pty_unlock_digest(&req.session_id, &req.consent_token_id)
+            .unwrap_or_else(|_| req.step_up.input_sha256.clone());
+        let result = self.evaluate_unlock(req, device_cert, revocations, now_secs, &digest);
+        let (allowed, denial_reason) = match &result {
+            Ok(_) => (true, None),
+            Err(denial) => (false, Some(denial.to_string())),
+        };
+        self.record_audit(PtyAuditEntry {
+            timestamp_secs: now_secs,
+            host_id: self.host_id.clone(),
+            session_id: req.session_id.clone(),
+            device_id: req.step_up.device_id.clone(),
+            consent_token_id: req.consent_token_id.clone(),
+            payload_sha256: digest,
+            payload_bytes: 0,
+            allowed,
+            denial_reason,
+        });
+        result
+    }
+
+    fn evaluate_unlock(
+        &self,
+        req: &PtyInputUnlockRequest,
+        device_cert: &DeviceCertificate,
+        revocations: &RevocationCache,
+        now_secs: i64,
+        expected_digest: &str,
+    ) -> Result<i64, PtyGateDenial> {
+        if !self.pty_input_entitled {
+            return Err(PtyGateDenial::EntitlementDisabled);
+        }
+        if self.enterprise_policy == RemoteApprovalPolicy::Deny {
+            return Err(PtyGateDenial::EnterprisePolicyDenied);
+        }
+
+        let consent = self.validate_consent(
+            &req.consent_token_id,
+            &req.session_id,
+            &req.step_up.device_id,
+            now_secs,
+        )?;
+        if device_cert.device_id != req.step_up.device_id {
+            return Err(PtyGateDenial::ConsentDeviceMismatch);
+        }
+
+        let policy = revocations
+            .enforced_policy(now_secs)
+            .map_err(|e| PtyGateDenial::ProtocolVerificationFailed(e.to_string()))?;
+        let kind = verify_approval_decision(
+            &req.step_up,
+            device_cert,
+            revocations.identity_pub_ed25519(),
+            &self.host_id,
+            &req.consent_token_id,
+            expected_digest,
+            policy,
+            now_secs,
+        )
+        .map_err(|e| PtyGateDenial::ProtocolVerificationFailed(e.to_string()))?;
+
+        if kind != ApprovalDecisionKind::AllowOnce {
+            return Err(PtyGateDenial::StepUpMustAllowOnce);
+        }
+
+        let mut nonces = self
+            .used_nonces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !nonces.insert(req.step_up.nonce.clone()) {
+            return Err(PtyGateDenial::NonceReplayed);
+        }
+        drop(nonces);
+
+        let mut windows = self
+            .unlocked_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        windows.retain(|_, exp| now_secs < *exp);
+        while windows.len() >= MAX_PTY_CONSENTS {
+            let Some(oldest) = windows
+                .iter()
+                .min_by_key(|(k, exp)| (**exp, (*k).clone()))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            windows.remove(&oldest);
+        }
+        windows.insert(
+            (
+                req.consent_token_id.clone(),
+                req.session_id.clone(),
+                req.step_up.device_id.clone(),
+            ),
+            consent.expires_at,
+        );
+        Ok(consent.expires_at)
+    }
+
+    /// Authorizes a Noise `IK` `PtyInput` frame within an active P-256-unlocked
+    /// consent window, logging a SHA-256 digest in [`PtyAuditEntry`] without
+    /// recording raw keystrokes.
+    pub fn authorize_session_input(
+        &self,
+        req: &PtySessionInputRequest,
+        revocations: &RevocationCache,
+        now_secs: i64,
+    ) -> Result<Vec<u8>, PtyGateDenial> {
+        let decoded_for_audit = base64::engine::general_purpose::STANDARD
+            .decode(req.payload_b64.trim())
+            .ok();
+        let payload_sha256 = decoded_for_audit
+            .as_deref()
+            .map(sha256_hex)
+            .unwrap_or_else(|| sha256_hex(req.payload_b64.as_bytes()));
+
+        let result = self.evaluate_session_input(req, revocations, now_secs);
+        let (allowed, payload_bytes, denial_reason) = match &result {
+            Ok(bytes) => (true, bytes.len(), None),
+            Err(denial) => (false, 0, Some(denial.to_string())),
+        };
+        self.record_audit(PtyAuditEntry {
+            timestamp_secs: now_secs,
+            host_id: self.host_id.clone(),
+            session_id: req.session_id.clone(),
+            device_id: req.device_id.clone(),
+            consent_token_id: req.consent_token_id.clone(),
+            payload_sha256,
+            payload_bytes,
+            allowed,
+            denial_reason,
+        });
+        result
+    }
+
+    fn evaluate_session_input(
+        &self,
+        req: &PtySessionInputRequest,
+        revocations: &RevocationCache,
+        now_secs: i64,
+    ) -> Result<Vec<u8>, PtyGateDenial> {
+        if !self.pty_input_entitled {
+            return Err(PtyGateDenial::EntitlementDisabled);
+        }
+        if self.enterprise_policy == RemoteApprovalPolicy::Deny {
+            return Err(PtyGateDenial::EnterprisePolicyDenied);
+        }
+
+        // 1. Validate active Desktop-granted consent token.
+        let consent = self.validate_consent(
+            &req.consent_token_id,
+            &req.session_id,
+            &req.device_id,
+            now_secs,
+        )?;
+
+        // 2. Enforce non-stale revocation cache and fail closed if device was revoked.
+        let policy = revocations
+            .enforced_policy(now_secs)
+            .map_err(|e| PtyGateDenial::ProtocolVerificationFailed(e.to_string()))?;
+        if let RevocationPolicy::Enforced { list, .. } = policy {
+            if list
+                .revoked_device_ids
+                .iter()
+                .any(|id| id == &req.device_id)
+            {
+                self.lock_session(&req.consent_token_id, &req.session_id, &req.device_id);
+                return Err(PtyGateDenial::DeviceRevoked);
+            }
+        }
+
+        // 3. Require an active, unexpired P-256 unlock handshake for this exact tuple.
+        let window_key = (
+            req.consent_token_id.clone(),
+            req.session_id.clone(),
+            req.device_id.clone(),
+        );
+        let unlocked_until = self
+            .unlocked_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&window_key)
+            .copied()
+            .ok_or(PtyGateDenial::UnlockRequired)?;
+        if now_secs >= unlocked_until || now_secs >= consent.expires_at {
+            self.lock_session(&req.consent_token_id, &req.session_id, &req.device_id);
+            return Err(PtyGateDenial::ConsentExpired);
+        }
+
+        // 4. Decode and bound payload bytes (`<= 16 KiB`).
+        let payload = base64::engine::general_purpose::STANDARD
+            .decode(req.payload_b64.trim())
+            .map_err(|_| PtyGateDenial::PayloadInvalidBase64)?;
+        if payload.is_empty() {
+            return Err(PtyGateDenial::PayloadEmpty);
+        }
+        if payload.len() > MAX_PTY_CHUNK_BYTES {
+            return Err(PtyGateDenial::PayloadTooLarge);
+        }
+
+        Ok(payload)
+    }
+
+    fn validate_consent(
+        &self,
+        consent_token_id: &str,
+        session_id: &str,
+        device_id: &str,
+        now_secs: i64,
+    ) -> Result<PtyInputConsentToken, PtyGateDenial> {
+        let consent = {
+            let guard = self
+                .consents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .get(consent_token_id)
+                .cloned()
+                .ok_or(PtyGateDenial::ConsentMissing)?
+        };
+        if now_secs >= consent.expires_at {
+            return Err(PtyGateDenial::ConsentExpired);
+        }
+        if consent.session_id != session_id {
+            return Err(PtyGateDenial::ConsentSessionMismatch);
+        }
+        if consent.mobile_device_id != device_id {
+            return Err(PtyGateDenial::ConsentDeviceMismatch);
+        }
+        Ok(consent)
+    }
+
+    fn record_audit(&self, entry: PtyAuditEntry) {
+        let mut log = self
+            .audit_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while log.len() >= MAX_PTY_AUDIT_ENTRIES {
+            log.pop_front();
+        }
+        log.push_back(entry);
+    }
+
+    /// Validates a per-payload signed mobile `pty.input` request against all Opus P0-7
+    /// gates via `waylode-protocol`, records an audit entry regardless of outcome, and
     /// returns the verified raw payload bytes only if every check passes.
     pub fn authorize_input(
         &self,
@@ -392,14 +745,7 @@ impl PtyInputGate {
             Ok(bytes) => (true, bytes.len(), None),
             Err(denial) => (false, 0, Some(denial.to_string())),
         };
-        let mut log = self
-            .audit_log
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while log.len() >= MAX_PTY_AUDIT_ENTRIES {
-            log.pop_front();
-        }
-        log.push_back(PtyAuditEntry {
+        self.record_audit(PtyAuditEntry {
             timestamp_secs: now_secs,
             host_id: self.host_id.clone(),
             session_id: req.session_id.clone(),
