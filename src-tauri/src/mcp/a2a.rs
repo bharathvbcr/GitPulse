@@ -61,6 +61,7 @@ pub(crate) fn notify_in_process_waiters() {
     }
 }
 
+#[derive(Debug, Clone)]
 struct CallerIdentity {
     env_session_id: Option<String>,
     env_terminal_id: Option<String>,
@@ -1096,12 +1097,8 @@ fn discovery_report(
 }
 
 pub(crate) fn handle_agent_deregister(a: super::AgentDeregisterArgs) -> Result<Value, String> {
-    crate::repository_trust::require(Path::new(&a.repo_path))
-        .map_err(CommandError::into_message)?;
-    crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-    let caller = resolve_caller_identity();
-    let reconciled = agent_bus::list_reconciled_peers(&a.repo_path).unwrap_or_default();
-    let removed_peer_ids = if let Some(sid) = proven_caller_session(&caller, &reconciled) {
+    let verified = require_trusted_deregister_caller(&a.repo_path, &a.peer_id)?;
+    let removed_peer_ids = if let Some(sid) = verified.proven_session() {
         agent_bus::deregister_peer_as(
             &a.repo_path,
             &a.peer_id,
@@ -1578,25 +1575,89 @@ fn refuse_spoofed_sender(
     Ok(())
 }
 
-/// [`refuse_spoofed_sender`] for the callers that do not go through `waylode_agent_send`
-/// (handoff offers, updates and results).
-pub(super) fn require_caller_is(repo_path: &str, from_peer: &str) -> Result<(), String> {
+/// Proof that the current MCP caller passed repository trust, harness command guard, and
+/// [`refuse_spoofed_sender`] for the acting peer identifier.
+///
+/// Keeping the fields private ensures a [`VerifiedActor`] can only be constructed by
+/// [`require_trusted_caller`] or [`require_trusted_deregister_caller`], preventing write
+/// handlers from skipping caller verification by accident.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedActor {
+    actor_id: String,
+    caller: CallerIdentity,
+    reconciled: Vec<agent_bus::ReconciledPeer>,
+}
+
+impl VerifiedActor {
+    /// Trimmed peer identifier that passed caller verification.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.actor_id
+    }
+
+    /// Reconciled peer snapshot captured during verification.
+    pub(crate) fn reconciled(&self) -> &[agent_bus::ReconciledPeer] {
+        &self.reconciled
+    }
+
+    /// Proven provider session id derived from the caller's ancestor process, if any.
+    pub(crate) fn proven_session(&self) -> Option<String> {
+        proven_caller_session(&self.caller, &self.reconciled)
+    }
+}
+
+/// Verifies repository trust, harness command guard, and caller identity for `actor_id` in one
+/// step, returning a [`VerifiedActor`] token on success.
+///
+/// Every MCP write handler that acts on behalf of a peer (`from_peer`, `from_agent`, `agent_id`,
+/// `peer_id`, `actor_peer`) must call this before mutating state so cross-agent spoofing is
+/// rejected with `sender_spoof_refused`.
+pub(crate) fn require_trusted_caller(
+    repo_path: &str,
+    actor_id: &str,
+) -> Result<VerifiedActor, String> {
+    crate::repository_trust::require(Path::new(repo_path)).map_err(CommandError::into_message)?;
+    crate::harness::guard_command(repo_path, &["git", "worktree", "list"])?;
     let caller = resolve_caller_identity();
     let reconciled =
         agent_bus::list_reconciled_peers(repo_path).map_err(CommandError::into_message)?;
-    refuse_spoofed_sender(&caller, &reconciled, from_peer.trim())
+    let clean = actor_id.trim();
+    refuse_spoofed_sender(&caller, &reconciled, clean)?;
+    Ok(VerifiedActor {
+        actor_id: clean.to_string(),
+        caller,
+        reconciled,
+    })
+}
+
+/// Like [`require_trusted_caller`], but also checks every peer record that `deregister_peer`
+/// would match by `provider_session_id`, `terminal_session_id`, or `run_id` alias so an
+/// anonymous or foreign caller cannot bypass `sender_spoof_refused` with a session/run selector.
+pub(crate) fn require_trusted_deregister_caller(
+    repo_path: &str,
+    selector: &str,
+) -> Result<VerifiedActor, String> {
+    let verified = require_trusted_caller(repo_path, selector)?;
+    let clean = verified.as_str();
+    let clean_lower = clean.to_ascii_lowercase();
+    for peer in &verified.reconciled {
+        let matched_by_alias = peer
+            .record
+            .provider_session_id
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(&clean_lower))
+            || peer.record.terminal_session_id.as_deref() == Some(clean)
+            || peer.record.run_id.as_deref() == Some(clean);
+        if matched_by_alias {
+            refuse_spoofed_sender(&verified.caller, &verified.reconciled, &peer.record.peer_id)?;
+        }
+    }
+    Ok(verified)
 }
 
 pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String> {
-    crate::repository_trust::require(Path::new(&a.repo_path))
-        .map_err(CommandError::into_message)?;
-    crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-
-    let caller = resolve_caller_identity();
-    let reconciled =
-        agent_bus::list_reconciled_peers(&a.repo_path).map_err(CommandError::into_message)?;
-    let from_clean = a.from_peer.trim();
-    refuse_spoofed_sender(&caller, &reconciled, from_clean)?;
+    let verified = require_trusted_caller(&a.repo_path, &a.from_peer)?;
+    let reconciled = verified.reconciled();
+    let from_clean = verified.as_str();
 
     let to_peer_opt = a
         .to_peer
@@ -1716,13 +1777,13 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
             .filter(|_| provider_class.is_some() || split_class)
         {
             Some(_) if split_class => {
-                let (tid, lookup) = caller_split(&a.repo_path, &reconciled);
+                let (tid, lookup) = caller_split(&a.repo_path, reconciled);
                 let tid = tid.unwrap_or_default();
                 let chosen =
-                    split_groups::resolve_split_targets(&lookup, &tid, from_clean, &reconciled)?;
+                    split_groups::resolve_split_targets(&lookup, &tid, from_clean, reconciled)?;
                 if let SplitLookup::InSplit { members, .. } = &lookup {
                     split_unreachable = Some(
-                        split_groups::join_members(members, &tid, &reconciled)
+                        split_groups::join_members(members, &tid, reconciled)
                             .into_iter()
                             .filter(|m| !m.is_self && m.peers.is_empty())
                             .map(|m| m.terminal_session_id)
@@ -1731,7 +1792,7 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
                 }
                 chosen
             }
-            Some(selector) => agent_bus::resolve_provider_class(&reconciled, selector, from_clean)
+            Some(selector) => agent_bus::resolve_provider_class(reconciled, selector, from_clean)
                 .map_err(|e| e.into_command_error().into_message())?,
             None => reconciled
                 .iter()
@@ -3330,13 +3391,11 @@ fn wait_response(
 }
 
 pub(crate) fn handle_claim_transfer(a: super::ClaimTransferArgs) -> Result<Value, String> {
-    crate::repository_trust::require(Path::new(&a.repo_path))
-        .map_err(CommandError::into_message)?;
-    crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+    let verified = require_trusted_caller(&a.repo_path, &a.from_peer)?;
 
     let res = agent_bus::execute_claim_transfer(ClaimTransferRequest {
         repo_path: a.repo_path.clone(),
-        from_peer: a.from_peer,
+        from_peer: verified.as_str().to_string(),
         to_peer: a.to_peer,
         files: a.files.unwrap_or_default(),
         symbols: a.symbols.unwrap_or_default(),

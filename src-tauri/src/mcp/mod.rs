@@ -68,6 +68,8 @@ mod split_scope_tests;
 mod tool_alias_tests;
 // Unix-only: its fixtures are `git init`s and it runs the tools in-process.
 #[cfg(all(test, unix))]
+mod actor_sweep_tests;
+#[cfg(all(test, unix))]
 mod trust_sweep_tests;
 
 /// Write tools that act on the host and never on a repository, so there is no
@@ -6479,17 +6481,15 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_worktree_claim" => {
             let a: WorktreeClaimArgs = parse(name, arguments)?;
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
+            let verified = a2a::require_trusted_caller(&a.repo_path, &a.agent_id)?;
             if let Some(ref wt_path) = a.worktree_path {
                 crate::engine::worktree::resolve_worktree_family(&a.repo_path, wt_path)
                     .map_err(CommandError::into_message)?;
             }
-            crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
             let (claim, claim_conflicts) =
                 crate::engine::agent_bus::register_or_update_lane_with_conflicts(
                     &a.repo_path,
-                    &a.agent_id,
+                    verified.as_str(),
                     &a.branch,
                     a.worktree_path.as_deref(),
                     a.sparse_cone.as_deref().unwrap_or(&[]),
@@ -6505,10 +6505,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_worktree_release" => {
             let a: WorktreeReleaseArgs = parse(name, arguments)?;
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
-            crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-            let released = crate::engine::agent_bus::release_lane(&a.repo_path, &a.agent_id)
+            let verified = a2a::require_trusted_caller(&a.repo_path, &a.agent_id)?;
+            let released = crate::engine::agent_bus::release_lane(&a.repo_path, verified.as_str())
                 .map_err(CommandError::into_message)?;
             Ok(json!({
                 "ok": true,
@@ -6518,14 +6516,12 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_worktree_send_message" => {
             let a: WorktreeSendMessageArgs = parse(name, arguments)?;
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
-            crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            let verified = a2a::require_trusted_caller(&a.repo_path, &a.from_agent)?;
             let kind = a.kind.as_deref().unwrap_or("note");
             let message = crate::engine::agent_bus::post_thread_message(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
-                &a.from_agent,
+                verified.as_str(),
                 a.to_agent.as_deref(),
                 a.thread_key.as_deref(),
                 kind,
@@ -6809,9 +6805,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_inbox_post" => {
             let a: InboxPostArgs = parse(name, arguments)?;
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
-            crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            let verified = a2a::require_trusted_caller(&a.repo_path, &a.from_agent)?;
             let kind = a.kind.as_deref().unwrap_or("ask");
             let effective_body =
                 if let Some(title) = a.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -6837,7 +6831,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let message = crate::engine::agent_bus::post_thread_message(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
-                &a.from_agent,
+                verified.as_str(),
                 a.to_agent.as_deref(),
                 Some(&a.thread_key),
                 kind,
@@ -6899,13 +6893,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_inbox_withdraw" => {
             let a: InboxWithdrawArgs = parse(name, arguments)?;
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
-            crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            let verified = a2a::require_trusted_caller(&a.repo_path, &a.from_agent)?;
             let message = crate::engine::agent_bus::withdraw_ask(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
-                &a.from_agent,
+                verified.as_str(),
                 &a.thread_key,
                 &a.reason,
             )
@@ -6918,13 +6910,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_inbox_answer" => {
             let a: InboxAnswerArgs = parse(name, arguments)?;
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
-            crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            let verified = a2a::require_trusted_caller(&a.repo_path, &a.from_agent)?;
             let message = crate::engine::agent_bus::answer_ask(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
-                &a.from_agent,
+                verified.as_str(),
                 &a.thread_key,
                 &a.body,
             )
@@ -6960,12 +6950,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_kickoff_agent" => {
             let a: KickoffAgentArgs = parse(name, arguments)?;
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
-            crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            let verified = a2a::require_trusted_caller(&a.repo_path, &a.from_agent)?;
             // Refuse before the lane claim, worktree creation, and task update below:
             // a kickoff that is refused at the post must not leave them behind.
-            crate::engine::agent_bus::require_agent_sender(&a.from_agent)
+            crate::engine::agent_bus::require_agent_sender(verified.as_str())
                 .map_err(CommandError::into_message)?;
             let provider = a.provider.as_deref().unwrap_or("claude");
             let branch = a
@@ -7749,6 +7737,17 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
             "waylode_session_teardown in 'single' mode requires at least one of terminal_session_id, run_id, or peer_id (or pass mode: 'idle_repo_sessions')"
                 .to_string(),
         );
+    }
+
+    if !dry_run {
+        if let Some(pid) = a
+            .peer_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _verified = a2a::require_trusted_deregister_caller(&a.repo_path, pid)?;
+        }
     }
 
     let repo_root = crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
