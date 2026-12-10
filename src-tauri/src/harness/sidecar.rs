@@ -1986,6 +1986,24 @@ fn serve_command(
 ) -> Result<Command, HarnessError> {
     let mut command = sidecar_command(binary, dir, selection, claude);
     attach_claude_key(&mut command, claude)?;
+    let binding = crate::insights::spend_proxy::prepare_launch(
+        crate::insights::spend_proxy::LaunchSpec {
+            session_id: format!(
+                "manvi-sidecar-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis())
+            ),
+            provider: "manvi".to_string(),
+            repo_path: dir.to_string_lossy().into_owned(),
+            is_remote: false,
+            upstream_overrides: std::collections::BTreeMap::new(),
+        },
+    )
+    .map_err(HarnessError::Unavailable)?;
+    for (k, v) in binding.env {
+        command.env(k, v);
+    }
     Ok(command)
 }
 

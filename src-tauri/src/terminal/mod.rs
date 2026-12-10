@@ -4509,7 +4509,7 @@ fn repaint(master: &SharedMaster, program: &str, rows: u16, cols: u16, why: Nudg
 /// checkout's root is what is validated and trusted, and the PTY starts in
 /// the directory inside it — a subdirectory when the attempt was prepared
 /// for one.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 #[cfg(feature = "gui")]
 pub(crate) fn spawn_tracked_session_isolated<R: tauri::Runtime>(
     app: &AppHandle<R>,
@@ -4520,6 +4520,27 @@ pub(crate) fn spawn_tracked_session_isolated<R: tauri::Runtime>(
     launcher: session_identity::Launcher,
     program: String,
     args: Vec<String>,
+    output: OutputSink,
+    observer: Arc<dyn SessionObserver>,
+    isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+) -> Result<TerminalSpawned, CommandError> {
+    spawn_tracked_session_isolated_with_env(
+        app, state, cwd, rows, cols, launcher, program, args, None, output, observer, isolation,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
+pub(crate) fn spawn_tracked_session_isolated_with_env<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &TerminalSessions,
+    cwd: &str,
+    rows: u16,
+    cols: u16,
+    launcher: session_identity::Launcher,
+    program: String,
+    args: Vec<String>,
+    env: Option<HashMap<String, String>>,
     output: OutputSink,
     observer: Arc<dyn SessionObserver>,
     isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
@@ -4538,7 +4559,7 @@ pub(crate) fn spawn_tracked_session_isolated<R: tauri::Runtime>(
         cols,
         Some(program),
         Some(args),
-        None,
+        env,
         output,
         events,
         Some(observer),

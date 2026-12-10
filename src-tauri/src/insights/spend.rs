@@ -519,6 +519,8 @@ pub struct SpendSummary {
     pub sessions: Vec<SessionSpendRow>,
     pub breakers: SpendBreakerConfig,
     pub breaker_status: SpendBreakerStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ungated_warnings: Vec<crate::insights::spend_proxy::UngatedLaunchWarning>,
 }
 
 fn utc_today_and_period() -> (String, String) {
@@ -766,6 +768,43 @@ pub fn spend_summary_in_dir(
         after_id = last_id;
     }
 
+    // Merge real-time user-level proxy totals (global across all repositories)
+    // so the HUD and breaker status reflect spend immediately with zero
+    // transcript ingestion lag while avoiding double-counting once offline
+    // transcripts catch up.
+    if let Some(live) = config_dir.and_then(|dir| {
+        crate::insights::spend_store::read_existing_snapshot(dir, today_prefix, &period_ym)
+    }) {
+        today_nano = today_nano.max(live.today_cost_nano_usd);
+        month_nano = month_nano.max(live.month_cost_nano_usd).max(today_nano);
+        for rec in live.sessions {
+            let entry = by_session.entry(rec.session_id).or_default();
+            if entry.agent_kind.is_empty() {
+                entry.agent_kind = sanitize_agent_kind(&rec.provider);
+            }
+            if entry.model.is_empty() && !rec.model.is_empty() {
+                entry.model = rec.model;
+            }
+            let prev_in = entry.usage.input;
+            let prev_out = entry.usage.output;
+            let prev_cr = entry.usage.cache_read;
+            let prev_cc = entry.usage.cache_creation;
+
+            entry.usage.input = entry.usage.input.max(rec.usage.input);
+            entry.usage.output = entry.usage.output.max(rec.usage.output);
+            entry.usage.cache_read = entry.usage.cache_read.max(rec.usage.cache_read);
+            entry.usage.cache_creation = entry.usage.cache_creation.max(rec.usage.cache_creation);
+            entry.cost_nano = entry.cost_nano.max(rec.cost_nano_usd);
+
+            total_input = total_input.saturating_add(entry.usage.input.saturating_sub(prev_in));
+            total_output = total_output.saturating_add(entry.usage.output.saturating_sub(prev_out));
+            total_cache_read =
+                total_cache_read.saturating_add(entry.usage.cache_read.saturating_sub(prev_cr));
+            total_cache_creation = total_cache_creation
+                .saturating_add(entry.usage.cache_creation.saturating_sub(prev_cc));
+        }
+    }
+
     let session_cap = if breakers.enabled {
         breakers.session_cap_usd
     } else {
@@ -798,6 +837,7 @@ pub fn spend_summary_in_dir(
 
     let today_cost_usd = nano_to_usd(today_nano);
     let breaker_status = evaluate_breakers(&breakers, today_cost_usd, &sessions);
+    let ungated_warnings = crate::insights::spend_proxy::active_ungated_warnings();
 
     Ok(SpendSummary {
         repo_path: repo_str,
@@ -814,6 +854,7 @@ pub fn spend_summary_in_dir(
         sessions,
         breakers,
         breaker_status,
+        ungated_warnings,
     })
 }
 

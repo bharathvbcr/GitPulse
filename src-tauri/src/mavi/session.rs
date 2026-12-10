@@ -296,6 +296,27 @@ impl Session {
         reconnect: Option<ReconnectPolicy>,
     ) -> Result<Arc<Session>, String> {
         let resumed = history.resumed.clone();
+        let (is_remote, repo_path) = match &target {
+            MaviTarget::Local { root } => (false, root.clone()),
+            MaviTarget::Ssh { host, dir } => (true, format!("{host}:{dir}")),
+        };
+        let proxy_binding = crate::insights::spend_proxy::prepare_launch(
+            crate::insights::spend_proxy::LaunchSpec {
+                session_id: id.clone(),
+                provider: "claude".to_string(),
+                repo_path,
+                is_remote,
+                upstream_overrides: std::collections::BTreeMap::new(),
+            },
+        )?;
+        if let Some(warning) = &proxy_binding.ungated_warning {
+            if let Ok(payload) = serde_json::to_value(warning) {
+                emit("spend-proxy-warning", payload);
+            }
+        }
+        for (k, v) in &proxy_binding.env {
+            command.env(k, v);
+        }
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -398,10 +419,29 @@ impl Session {
         target: MaviTarget,
         mode: String,
         model: Option<String>,
-        config: crate::remote::codex_app_server::CodexLaunchConfig,
+        mut config: crate::remote::codex_app_server::CodexLaunchConfig,
         emit: Emit,
         resumed: Option<String>,
     ) -> Result<Arc<Session>, String> {
+        let repo_path = match &target {
+            MaviTarget::Local { root } => root.clone(),
+            MaviTarget::Ssh { host, dir } => format!("{host}:{dir}"),
+        };
+        let proxy_binding = crate::insights::spend_proxy::prepare_launch(
+            crate::insights::spend_proxy::LaunchSpec {
+                session_id: id.clone(),
+                provider: "codex".to_string(),
+                repo_path,
+                is_remote: false,
+                upstream_overrides: std::collections::BTreeMap::new(),
+            },
+        )?;
+        if let Some(warning) = &proxy_binding.ungated_warning {
+            if let Ok(payload) = serde_json::to_value(warning) {
+                emit("spend-proxy-warning", payload);
+            }
+        }
+        config.env.extend(proxy_binding.env);
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
         let (session, msg_tx) = Self::new_backend_session(
@@ -424,10 +464,25 @@ impl Session {
         target: MaviTarget,
         mode: String,
         model: Option<String>,
-        config: crate::acp::AcpLaunchConfig,
+        mut config: crate::acp::AcpLaunchConfig,
         cwd: String,
         emit: Emit,
     ) -> Result<Arc<Session>, String> {
+        let proxy_binding = crate::insights::spend_proxy::prepare_launch(
+            crate::insights::spend_proxy::LaunchSpec {
+                session_id: id.clone(),
+                provider: "mavi".to_string(),
+                repo_path: cwd.clone(),
+                is_remote: false,
+                upstream_overrides: std::collections::BTreeMap::new(),
+            },
+        )?;
+        if let Some(warning) = &proxy_binding.ungated_warning {
+            if let Ok(payload) = serde_json::to_value(warning) {
+                emit("spend-proxy-warning", payload);
+            }
+        }
+        config.env.extend(proxy_binding.env);
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
         let (session, msg_tx) = Self::new_backend_session(
@@ -3256,6 +3311,7 @@ done
             program: script,
             args: vec![],
             cwd: root.clone(),
+            env: std::collections::BTreeMap::new(),
             approval_policy: CodexApprovalPolicy::OnRequest,
             sandbox_mode: CodexSandboxMode::WorkspaceWrite,
             rpc_timeout: Duration::from_secs(5),

@@ -77,7 +77,16 @@ fn parse_launch(input: &str) -> Result<(String, Option<u32>), WorkbenchError> {
 
 /// Parameters sent to `work.runs.managed.prepare`, kept in one function so
 /// `scripts/serve-ops-contract.test.ts` checks them against `ManagedPrepareParams`.
+#[allow(dead_code)]
 pub(crate) fn prepare_params(id: &str, max_continuations: Option<u32>) -> Value {
+    prepare_params_with_env(id, max_continuations, None)
+}
+
+fn prepare_params_with_env(
+    id: &str,
+    max_continuations: Option<u32>,
+    proxy_env: Option<&std::collections::BTreeMap<String, String>>,
+) -> Value {
     let request_id = format!("managed_launch_{id}");
     let expected_revision = terminal_launch::PREPARED_REVISION;
     let mut params = json!({
@@ -87,6 +96,9 @@ pub(crate) fn prepare_params(id: &str, max_continuations: Option<u32>) -> Value 
     });
     if let Some(n) = max_continuations.filter(|n| *n > 0) {
         params["max_continuations"] = json!(n);
+    }
+    if let Some(env) = proxy_env.filter(|m| !m.is_empty()) {
+        params["env"] = json!(env);
     }
     params
 }
@@ -237,14 +249,43 @@ fn launch_with(
             ),
         ));
     }
+    let provider = row["item"]["provider"]
+        .as_str()
+        .unwrap_or("manvi")
+        .to_string();
+    let repo_path = row["item"]["cwd"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let proxy_binding = crate::insights::spend_proxy::prepare_launch(
+        crate::insights::spend_proxy::LaunchSpec {
+            session_id: id.clone(),
+            provider,
+            repo_path,
+            is_remote: false,
+            upstream_overrides: std::collections::BTreeMap::new(),
+        },
+    )
+    .map_err(|msg| {
+        release_unclaimed(
+            state,
+            &id,
+            WorkbenchError::new("spend_proxy_unavailable", msg),
+        )
+    })?;
     // Stable for this attempt across UI reloads. The store forbids repeating a
     // consumed claim; only the owning live Manvi session can recover this call.
     let prepared = match call(
         "work.runs.managed.prepare",
-        prepare_params(&id, max_continuations),
+        prepare_params_with_env(&id, max_continuations, Some(&proxy_binding.env)),
     ) {
         Ok(prepared) => prepared,
-        Err(error) => return Err(release_unclaimed(state, &id, error)),
+        Err(error) => {
+            if let Some(token) = proxy_binding.token.as_deref() {
+                crate::insights::spend_proxy::mark_launch_ended(token);
+            }
+            return Err(release_unclaimed(state, &id, error));
+        }
     };
     let activation = (|| {
         let prepared: Prepared = serde_json::from_value(prepared)
