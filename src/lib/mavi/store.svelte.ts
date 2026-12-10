@@ -139,6 +139,12 @@ const PANES_KEY = "gitpulse.mavi.panes";
 /** Conversations side by side on the Mavi page; more would leave each too narrow to read. */
 export const MAX_MAVI_PANES = 4;
 
+/** Maximum loaded timelines kept in memory (active panes plus a small LRU buffer of recently hidden threads). */
+export const MAX_LOADED_TIMELINES = 8;
+
+/** Fallback flush interval (ms) when `document.hidden` pauses `requestAnimationFrame`. */
+const HIDDEN_FLUSH_MS = 16;
+
 /** One conversation column: a thread, or the new-thread form when `key` is null. */
 export interface MaviPane {
   readonly id: string;
@@ -227,6 +233,10 @@ class MaviStore {
   summaryErrors = $state<Record<string, string>>({});
   #started = false;
   #buffer = new Map<string, MaviEntry[]>();
+  #pendingEntries = new Map<string, MaviEntry[]>();
+  #flushFrame: number | null = null;
+  #flushTimer: ReturnType<typeof setTimeout> | null = null;
+  #lru: string[] = [];
   #loading = new Set<string>();
   #flushing = new Set<string>();
   #loads = new Map<string, Promise<void>>();
@@ -265,7 +275,14 @@ class MaviStore {
     const live = await maviClient.list();
     const known = new Set(live.map((s) => s.id));
     for (const record of this.records) {
-      if (record.sessionId && !known.has(record.sessionId)) record.sessionId = null;
+      if (record.sessionId && !known.has(record.sessionId)) {
+        delete this.summaries[record.sessionId];
+        this.#pendingEntries.delete(record.sessionId);
+        record.sessionId = null;
+      }
+    }
+    for (const id of Object.keys(this.summaries)) {
+      if (!known.has(id)) delete this.summaries[id];
     }
     for (const summary of live) this.#onSummary(summary);
     this.#persist();
@@ -368,23 +385,30 @@ class MaviStore {
   closePane(paneId: string): void {
     const index = this.panes.findIndex((p) => p.id === paneId);
     if (index < 0) return;
+    const closedKey = this.panes[index]!.key;
+    if (closedKey) this.#touchLru(closedKey);
     if (this.panes.length === 1) {
       this.panes[0]!.key = null;
       this.#persistPanes();
+      this.#evictTimelines();
       return;
     }
     const remaining = this.panes.filter((p) => p.id !== paneId);
     this.panes = remaining;
     if (this.focusedPaneId === paneId) this.focusedPaneId = remaining[Math.min(index, remaining.length - 1)]!.id;
     this.#persistPanes();
+    this.#evictTimelines();
   }
 
   /** Points a pane at the new-thread form, leaving the thread it showed running. */
   clearPane(paneId: string): void {
     const pane = this.panes.find((p) => p.id === paneId);
     if (!pane || pane.key === null) return;
+    const prevKey = pane.key;
     pane.key = null;
+    this.#touchLru(prevKey);
     this.#persistPanes();
+    this.#evictTimelines();
   }
 
   #persist(): void {
@@ -497,6 +521,114 @@ class MaviStore {
     }
   }
 
+  #touchLru(key: string): void {
+    const idx = this.#lru.indexOf(key);
+    if (idx >= 0) this.#lru.splice(idx, 1);
+    this.#lru.push(key);
+  }
+
+  #removeLru(key: string): void {
+    const idx = this.#lru.indexOf(key);
+    if (idx >= 0) this.#lru.splice(idx, 1);
+  }
+
+  /**
+   * Evicts least-recently-used hidden timelines past `MAX_LOADED_TIMELINES`,
+   * keeping threads displayed in `this.panes` or currently replaying in `#loads`.
+   */
+  #evictTimelines(): void {
+    const loadedKeys = Object.keys(this.timelines);
+    if (loadedKeys.length <= MAX_LOADED_TIMELINES) return;
+
+    const pinned = new Set<string>();
+    for (const pane of this.panes) {
+      if (pane.key) pinned.add(pane.key);
+    }
+    for (const key of this.#loads.keys()) pinned.add(key);
+    for (const key of this.#loading) pinned.add(key);
+
+    for (const key of loadedKeys) {
+      if (!this.#lru.includes(key)) this.#lru.unshift(key);
+    }
+
+    let loadedCount = loadedKeys.length;
+    for (let i = 0; i < this.#lru.length && loadedCount > MAX_LOADED_TIMELINES; ) {
+      const key = this.#lru[i]!;
+      if (!(key in this.timelines)) {
+        this.#lru.splice(i, 1);
+        continue;
+      }
+      if (pinned.has(key)) {
+        i += 1;
+        continue;
+      }
+      delete this.timelines[key];
+      this.#buffer.delete(key);
+      const record = this.record(key);
+      if (record?.sessionId) this.#pendingEntries.delete(record.sessionId);
+      this.#lru.splice(i, 1);
+      loadedCount -= 1;
+    }
+  }
+
+  #applyBufferedEntries(sessionId: string, entries: MaviEntry[]): void {
+    const record = this.recordFor(sessionId);
+    if (!record) return;
+    if (this.#loading.has(record.key)) {
+      const pending = this.#buffer.get(record.key) ?? [];
+      pending.push(...entries);
+      this.#buffer.set(record.key, pending);
+      return;
+    }
+    const timeline = this.timelines[record.key];
+    if (!timeline) return;
+    for (const entry of entries) applyLine(timeline, entry.line, entry.seq, entry.at_ms ?? null);
+  }
+
+  #flushPendingEntries(): void {
+    if (this.#flushFrame !== null) {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(this.#flushFrame);
+      this.#flushFrame = null;
+    }
+    if (this.#flushTimer !== null) {
+      clearTimeout(this.#flushTimer);
+      this.#flushTimer = null;
+    }
+    if (this.#pendingEntries.size === 0) return;
+    const batch = this.#pendingEntries;
+    this.#pendingEntries = new Map();
+    for (const [sessionId, entries] of batch) {
+      this.#applyBufferedEntries(sessionId, entries);
+    }
+  }
+
+  #flushPendingForSession(sessionId: string | null | undefined): void {
+    if (!sessionId) return;
+    const entries = this.#pendingEntries.get(sessionId);
+    if (!entries) return;
+    this.#pendingEntries.delete(sessionId);
+    this.#applyBufferedEntries(sessionId, entries);
+  }
+
+  #scheduleEntryFlush(): void {
+    const hidden = typeof document !== "undefined" && document.hidden;
+    if (hidden) {
+      if (this.#flushTimer === null) {
+        this.#flushTimer = setTimeout(() => {
+          this.#flushTimer = null;
+          this.#flushPendingEntries();
+        }, HIDDEN_FLUSH_MS);
+      }
+      return;
+    }
+    if (this.#flushFrame === null) {
+      this.#flushFrame = requestAnimationFrame(() => {
+        this.#flushFrame = null;
+        this.#flushPendingEntries();
+      });
+    }
+  }
+
   #onEntries(sessionId: string, entries: MaviEntry[]): void {
     const record = this.recordFor(sessionId);
     if (!record) return;
@@ -509,6 +641,13 @@ class MaviStore {
     }
     const timeline = this.timelines[record.key];
     if (!timeline) return;
+    if (typeof requestAnimationFrame === "function") {
+      const queued = this.#pendingEntries.get(sessionId);
+      if (queued) queued.push(...entries);
+      else this.#pendingEntries.set(sessionId, [...entries]);
+      this.#scheduleEntryFlush();
+      return;
+    }
     for (const entry of entries) applyLine(timeline, entry.line, entry.seq, entry.at_ms ?? null);
   }
 
@@ -518,6 +657,8 @@ class MaviStore {
    */
   async open(key: string, paneId?: string): Promise<void> {
     this.#place(key, paneId);
+    this.#touchLru(key);
+    this.#evictTimelines();
     const record = this.record(key);
     if (!record) return;
     if (this.viewing) {
@@ -530,11 +671,14 @@ class MaviStore {
   /** Fills a thread's timeline once: live events reach only timelines that exist. */
   async #ensureLoaded(record: ThreadRecord): Promise<void> {
     const key = record.key;
+    this.#touchLru(key);
     if (this.timelines[key] || !record.sessionId) {
       if (!this.timelines[key]) this.timelines[key] = emptyThread();
+      this.#evictTimelines();
       return;
     }
     await this.#load(record);
+    this.#evictTimelines();
   }
 
   /** Replays a thread's session once at a time: a second caller joins the first. */
@@ -604,6 +748,8 @@ class MaviStore {
     this.timelines[record.key] = emptyThread();
     this.#persist();
     this.#place(record.key, paneId);
+    this.#touchLru(record.key);
+    this.#evictTimelines();
     // Anything the agent printed before the record existed (a startup hook).
     await this.#load(record);
     try {
@@ -633,9 +779,16 @@ class MaviStore {
     if (acknowledged) base.acknowledged = true;
     base.threadKey = key;
     delete this.errors[key];
+    const previousSessionId = record.sessionId;
     const summary = await maviClient.start(base);
+    if (previousSessionId && previousSessionId !== summary.id) {
+      if (!record.conversationId) this.#flushPendingForSession(previousSessionId);
+      else this.#pendingEntries.delete(previousSessionId);
+      delete this.summaries[previousSessionId];
+    }
     record.sessionId = summary.id;
     this.summaries[summary.id] = summary;
+    this.#touchLru(key);
     if (record.conversationId) {
       // The host seeds the conversation's earlier turns from Claude Code's
       // transcript into the new session, so the timeline is rebuilt from that
@@ -700,6 +853,11 @@ class MaviStore {
     if (existing) {
       // The conversation was a Mavi thread before it moved to the terminal.
       record = existing;
+      const previousSessionId = record.sessionId;
+      if (previousSessionId && previousSessionId !== summary.id) {
+        delete this.summaries[previousSessionId];
+        this.#pendingEntries.delete(previousSessionId);
+      }
       record.sessionId = summary.id;
       record.mode = options.mode;
       record.movedToTerminalAt = null;
@@ -725,6 +883,8 @@ class MaviStore {
     this.summaries[summary.id] = summary;
     this.timelines[key] = emptyThread();
     this.#place(key, paneId);
+    this.#touchLru(key);
+    this.#evictTimelines();
     await this.#load(this.record(key) ?? record);
     // A thread adopted under a placeholder title takes its first prompt's.
     // Written through the store's own copy: a write to the object passed in
@@ -794,6 +954,7 @@ class MaviStore {
     } else {
       // A thread never opened this run has no timeline: replay it first.
       await this.#ensureLoaded(from);
+      this.#flushPendingForSession(from.sessionId);
       text = buildClientTranscript(this.timelines[fromKey]);
       if (!text.trim()) return { ok: false, reason: `“${from.title}” has no conversation to share yet.` };
     }
@@ -882,14 +1043,16 @@ class MaviStore {
     if (record.mode === mode && (!live || summary?.mode === mode)) return;
     if (live && record.sessionId) {
       const updated = await maviClient.setMode(record.sessionId, mode, acknowledged);
-      const existing = this.summaries[updated.id];
-      if (!existing || (existing.phase !== "ended" && updated.last_activity_ms >= existing.last_activity_ms)) {
-        this.summaries[updated.id] = updated;
-      }
       const current = this.record(key);
-      if (current && current.sessionId === updated.id && this.summaries[updated.id]?.phase !== "ended") {
-        current.mode = updated.mode;
-        this.#persist();
+      if (current && current.sessionId === updated.id) {
+        const existing = this.summaries[updated.id];
+        if (!existing || (existing.phase !== "ended" && updated.last_activity_ms >= existing.last_activity_ms)) {
+          this.summaries[updated.id] = updated;
+        }
+        if (this.summaries[updated.id]?.phase !== "ended") {
+          current.mode = updated.mode;
+          this.#persist();
+        }
       }
       return;
     }
@@ -916,6 +1079,7 @@ class MaviStore {
     this.summarizing[key] = true;
     delete this.summaryErrors[key];
     try {
+      this.#flushPendingForSession(record.sessionId);
       const summary = this.summaryOf(record);
       const timeline = this.timelines[key];
       const touched = new Set<string>(summary?.touched ?? []);
@@ -990,7 +1154,11 @@ class MaviStore {
     delete this.summarizing[key];
     delete this.summaryErrors[key];
     this.#buffer.delete(key);
-    if (record?.sessionId) delete this.summaries[record.sessionId];
+    this.#removeLru(key);
+    if (record?.sessionId) {
+      this.#pendingEntries.delete(record.sessionId);
+      delete this.summaries[record.sessionId];
+    }
     let emptied = false;
     for (const pane of this.panes) {
       if (pane.key === key) {

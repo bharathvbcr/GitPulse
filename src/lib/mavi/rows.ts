@@ -160,14 +160,55 @@ function lastRunning(tools: readonly ToolItem[]): ToolItem | null {
   return null;
 }
 
+interface RowsCache {
+  root: string | null;
+  firstItem: TimelineItem | undefined;
+  lastPrefixItem: TimelineItem | undefined;
+  prefixEnd: number;
+  prefixRows: Row[];
+  anchor: string;
+  nth: number;
+}
+
+/**
+ * Per-items-array prefix cache so appending or streaming at the tail only
+ * scans the active tail instead of rebuilding every row from index 0.
+ */
+const rowsCache = new WeakMap<readonly TimelineItem[], RowsCache>();
+
 export function toRows(items: readonly TimelineItem[], root: string | null): Row[] {
-  const rows: Row[] = [];
+  const cached = rowsCache.get(items);
+  const canReuse =
+    cached !== undefined &&
+    cached.root === root &&
+    items.length >= cached.prefixEnd &&
+    (cached.prefixEnd === 0 ||
+      (items[0] === cached.firstItem && items[cached.prefixEnd - 1] === cached.lastPrefixItem));
+
+  const start = canReuse ? cached.prefixEnd : 0;
+  const rows: Row[] = canReuse ? cached.prefixRows.slice() : [];
   let group: ToolItem[] = [];
   // A group's key names the message row before it and its place after that
   // row, not its first tool: an answered request that joins the group must
   // not rename it (that would collapse a group the reader had opened).
-  let anchor = "start";
-  let nth = 0;
+  let anchor = canReuse ? cached.anchor : "start";
+  let nth = canReuse ? cached.nth : 0;
+
+  let canAdvance = true;
+  let nextPrefixEnd = start;
+  let nextPrefixRowCount = rows.length;
+  let nextAnchor = anchor;
+  let nextNth = nth;
+
+  const checkpoint = (index: number) => {
+    if (canAdvance && group.length === 0) {
+      nextPrefixEnd = index + 1;
+      nextPrefixRowCount = rows.length;
+      nextAnchor = anchor;
+      nextNth = nth;
+    }
+  };
+
   const close = () => {
     if (!group.length) return;
     const tools = group;
@@ -190,35 +231,66 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
     });
     group = [];
   };
-  for (const item of items) {
+
+  for (let i = start; i < items.length; i++) {
+    const item = items[i]!;
     if (item.kind === "tool") {
+      const openApproval = item.approval?.state === "open";
+      if (item.status === "running" || openApproval) canAdvance = false;
       // An open request is always shown, a subagent's too: hiding it would
       // leave the agent waiting on an answer nobody can give.
-      if (item.approval?.state === "open") {
+      if (openApproval) {
         close();
         rows.push({ kind: "approval", key: `a:${item.id}`, tool: item });
         continue;
       }
       // Other subagent calls belong to their Task row, not the main flow.
-      if (item.parentId) continue;
+      if (item.parentId) {
+        checkpoint(i);
+        continue;
+      }
       // A question and its answer are the conversation, not tool noise.
       if (isQuestionTool(item)) {
         close();
         rows.push({ kind: "question", key: `q:${item.id}`, tool: item });
+        checkpoint(i);
         continue;
       }
       group.push(item);
       continue;
     }
-    if (item.kind === "thinking" && !item.text.trim() && !item.streaming) {
-      // A finished thought with nothing to show: keep the group together.
-      continue;
+    if (item.kind === "thinking") {
+      // Check `streaming` before `text` so thinking deltas never register a
+      // reactive dependency on `item.text` while the block is still streaming.
+      if (item.streaming) {
+        canAdvance = false;
+      } else {
+        const hasText = item.text.trim().length > 0;
+        if (!item.final && !hasText) canAdvance = false;
+        if (!hasText) {
+          // A finished thought with nothing to show: keep the group together.
+          checkpoint(i);
+          continue;
+        }
+      }
     }
     close();
     rows.push({ kind: "item", key: item.id, item: item as Exclude<TimelineItem, ToolItem> });
     anchor = item.id;
     nth = 0;
+    checkpoint(i);
   }
   close();
+
+  rowsCache.set(items, {
+    root,
+    firstItem: items[0],
+    lastPrefixItem: nextPrefixEnd > 0 ? items[nextPrefixEnd - 1] : undefined,
+    prefixEnd: nextPrefixEnd,
+    prefixRows: rows.slice(0, nextPrefixRowCount),
+    anchor: nextAnchor,
+    nth: nextNth,
+  });
+
   return rows;
 }
