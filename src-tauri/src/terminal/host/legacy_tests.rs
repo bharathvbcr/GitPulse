@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The protocol the app under test pretends to speak.
-const PRETEND: u32 = 7;
+const PRETEND: u32 = 8;
 /// A deadline short enough for a test to wait out and long enough not to flake.
 const SHORT: Duration = Duration::from_millis(400);
 
@@ -310,7 +310,12 @@ fn a_protocol_without_a_dialect_is_reported_and_never_connected_to() {
     assert_eq!(scan.hosts[0].status, LegacyStatus::NoCompat);
     assert_eq!(fake.accepts.load(Ordering::Acquire), 0);
     assert!(
-        !has_compat(PRETEND) && !has_compat(3) && has_compat(4) && has_compat(5) && has_compat(6)
+        !has_compat(PRETEND)
+            && !has_compat(3)
+            && has_compat(4)
+            && has_compat(5)
+            && has_compat(6)
+            && has_compat(7)
     );
 }
 

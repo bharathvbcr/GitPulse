@@ -28,7 +28,10 @@ use std::io::{self, Read, Write};
 /// 7 added `Request::SetProtected` and `WireEnded.kill_origin` so `waylode-ptyd`
 /// enforces protection during detached idle-shell reaping and attributes reaped
 /// exits durably across restarts.
-pub const PROTOCOL: u32 = 7;
+/// 8 added optional `since_offset` on `Request::Attach`, monotonic `written`
+/// byte offset on `HostFrame::Output`, and delta-replay metadata on attach
+/// replies (`TerminalSpawned`).
+pub const PROTOCOL: u32 = 8;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -83,6 +86,8 @@ pub enum Request {
         session: String,
         rows: u16,
         cols: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_offset: Option<u64>,
     },
     AttachTracked {
         run_id: String,
@@ -194,6 +199,9 @@ pub enum HostFrame {
     /// The payload is output for `session`'s current view.
     Output {
         session: String,
+        /// Monotonic `Ring::written` byte counter after this chunk, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        written: Option<u64>,
     },
     /// `session` will send nothing more; its exit follows.
     End {
@@ -537,7 +545,7 @@ mod tests {
     /// named for the protocol.
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
-        assert_eq!(PROTOCOL, 7);
+        assert_eq!(PROTOCOL, 8);
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)
@@ -815,5 +823,66 @@ mod tests {
         .unwrap();
         let back_iso: Envelope = serde_json::from_str(&wire_iso).unwrap();
         assert_eq!(back_iso.request, Request::Spawn { request: req_iso });
+    }
+
+    #[test]
+    fn protocol_eight_attach_since_offset_and_output_written_round_trip() {
+        assert_eq!(PROTOCOL, 8);
+
+        // Request::Attach omits since_offset when None and carries it when Some.
+        let attach_none = Envelope {
+            id: 10,
+            request: Request::Attach {
+                session: "term-1-a".into(),
+                rows: 24,
+                cols: 80,
+                since_offset: None,
+            },
+        };
+        let wire_none = serde_json::to_value(&attach_none).unwrap();
+        assert!(wire_none.get("since_offset").is_none());
+        assert_eq!(
+            serde_json::from_value::<Envelope>(wire_none).unwrap(),
+            attach_none
+        );
+
+        let attach_some = Envelope {
+            id: 11,
+            request: Request::Attach {
+                session: "term-1-a".into(),
+                rows: 24,
+                cols: 80,
+                since_offset: Some(12345),
+            },
+        };
+        let wire_some = serde_json::to_value(&attach_some).unwrap();
+        assert_eq!(wire_some["since_offset"], 12345);
+        assert_eq!(
+            serde_json::from_value::<Envelope>(wire_some).unwrap(),
+            attach_some
+        );
+
+        // HostFrame::Output omits written when None and carries it when Some.
+        let out_none = HostFrame::Output {
+            session: "term-1-a".into(),
+            written: None,
+        };
+        let wire_out_none = serde_json::to_value(&out_none).unwrap();
+        assert!(wire_out_none.get("written").is_none());
+        assert_eq!(
+            serde_json::from_value::<HostFrame>(wire_out_none).unwrap(),
+            out_none
+        );
+
+        let out_some = HostFrame::Output {
+            session: "term-1-a".into(),
+            written: Some(98765),
+        };
+        let wire_out_some = serde_json::to_value(&out_some).unwrap();
+        assert_eq!(wire_out_some["written"], 98765);
+        assert_eq!(
+            serde_json::from_value::<HostFrame>(wire_out_some).unwrap(),
+            out_some
+        );
     }
 }

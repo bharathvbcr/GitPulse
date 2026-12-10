@@ -340,7 +340,13 @@
   import { sharedPortRadarCoordinator } from "../terminal/portRadarCoordinator";
   import { createDevServerPreview, RECHECK_MS as DEV_SERVER_RECHECK_MS } from "../terminal/devServerPreview";
   import { createRafWriteQueue, ECHO_WINDOW_MS, LEADING_WRITE_MAX_BYTES, SLOW_LANE_GRACE_MS } from "../terminal/rafWriteQueue";
-  import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
+  import {
+    createOffsetTracker,
+    createSnapshotPersister,
+    scrollbackSnapshots,
+    type PersistedTerminalSnapshot,
+  } from "../terminal/scrollbackSnapshot";
+  import { flushOnPageHide } from "../async/deferredWrite";
   import { createSyncFrameWriter } from "../terminal/syncFrames";
   import { applyHelperTextareaHardening, createEraseGuard, describeTerminalControl, webkit229ChordEvent, type TerminalInputEvent } from "../terminal/eraseGuard";
   import { terminalSessions } from "../terminal/sessionRegistry";
@@ -1717,6 +1723,10 @@
     term = created;
     appliedTheme = termTheme();
     if (!disposed) {
+      if (pendingSnapshotData) {
+        created.write(pendingSnapshotData);
+        pendingSnapshotData = null;
+      }
       for (const token of credit.flush()) paintOutput(token);
     }
     return term;
@@ -1799,6 +1809,30 @@
     },
   });
 
+  const offsetTracker = createOffsetTracker();
+  let pendingSnapshotData: string | null = null;
+
+  const snapshotPersister = createSnapshotPersister({
+    sessionId: () => (!exited && !disposed && nativeSessionId ? nativeSessionId : null),
+    dimensions: () => (term ? { rows: term.rows, cols: term.cols } : null),
+    writtenOffset: () => offsetTracker.currentOffset(),
+    serialize: () => (serializeAddon ? serializeAddon.serialize() : null),
+    save: ({ sessionId, data, writtenOffset, rows, cols }) =>
+      invoke("cmd_terminal_save_snapshot", { sessionId, data, writtenOffset, rows, cols }),
+  });
+
+  function deletePersistedSnapshot(sessionId: string | null | undefined) {
+    if (!sessionId) return;
+    void invoke("cmd_terminal_delete_snapshot", { sessionId }).catch(() => {});
+  }
+
+  function flushPersistedSnapshot() {
+    if (disposed || exited || !nativeSessionId) return;
+    syncFrames.flush();
+    rafWrites.flushSync();
+    snapshotPersister.flush();
+  }
+
   function paintOutput(token: PaintToken) {
     const termNow = term;
     if (!termNow || disposed) {
@@ -1807,7 +1841,10 @@
     }
     try {
       syncFrames.push(token.bytes, () => {
-        acknowledgeOutput(token.sessionId, token.release());
+        const released = token.release();
+        offsetTracker.notePainted(released);
+        snapshotPersister.markDirty();
+        acknowledgeOutput(token.sessionId, released);
       });
     } catch (err) {
       acknowledgeOutput(token.sessionId, token.release());
@@ -2051,7 +2088,7 @@
       taskRunId,
       continuesRunId: resume?.runId,
       transport: {
-        spawn: () => {
+        spawn: async () => {
           // A tab hidden before its shell starts measures as NaN; NaN becomes
           // `null` on the wire and the backend's u16 refuses the spawn.
           const boxed = hasRenderedBox(container);
@@ -2105,7 +2142,31 @@
             spawnResume = decided.resume;
           }
           if (attachTo) {
-            return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_terminal_attach", { sessionId: attachTo, rows, cols, onOutput }));
+            const loaded = await invoke<PersistedTerminalSnapshot | null>("cmd_terminal_load_snapshot", {
+              sessionId: attachTo,
+            }).catch(() => null);
+            const usableSnapshot =
+              loaded && loaded.rows === rows && loaded.cols === cols && loaded.data.length > 0
+                ? loaded
+                : null;
+            const spawned = await withOutput((onOutput) =>
+              invoke<TerminalSpawned>("cmd_terminal_attach", {
+                sessionId: attachTo,
+                rows,
+                cols,
+                ...(usableSnapshot ? { sinceOffset: usableSnapshot.written_offset } : {}),
+                onOutput,
+              }),
+            );
+            offsetTracker.reset(spawned.written_offset ?? 0, spawned.replayed_bytes ?? 0);
+            snapshotPersister.reset();
+            if (usableSnapshot && spawned.delta_replayed === true) {
+              if (term && !disposed) term.write(usableSnapshot.data);
+              else pendingSnapshotData = usableSnapshot.data;
+            } else {
+              pendingSnapshotData = null;
+            }
+            return spawned;
           }
           if (taskRunId) return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_workbench_launch_terminal", {
             input: JSON.stringify({ id: taskRunId, expected_revision: 1, rows, cols }),
@@ -2130,7 +2191,10 @@
         },
         write: (sessionId, data, binary) => invoke("cmd_terminal_write", { sessionId, data, binary }),
         resize: (sessionId, rows, cols) => invoke("cmd_terminal_resize", { sessionId, rows, cols }),
-        kill: async (sessionId, origin) => settleKill(sessionId, await invoke<KillOutcome>("cmd_terminal_kill", origin ? { sessionId, origin } : { sessionId })),
+        kill: async (sessionId, origin) => {
+          deletePersistedSnapshot(sessionId);
+          return settleKill(sessionId, await invoke<KillOutcome>("cmd_terminal_kill", origin ? { sessionId, origin } : { sessionId }));
+        },
         detach: (sessionId) => invoke<boolean>("cmd_terminal_detach", { sessionId }),
       },
       // Only a plain shell positively at its prompt may end with its view.
@@ -2179,6 +2243,11 @@
           if (taskRunId) reportAttemptStart(taskRunId, status, message);
         },
         started(spawned) {
+          if (spawned.delta_replayed === undefined) {
+            offsetTracker.reset(spawned.written_offset ?? 0, spawned.replayed_bytes ?? 0);
+            snapshotPersister.reset();
+          }
+          snapshotPersister.start();
           shellPath = spawned.shell;
           onIsolation(spawned.isolation ?? null);
           // The backend's own id for this PTY, which is what a notification is
@@ -2280,6 +2349,8 @@
         },
         exit(event) {
           acks.drop(event.id);
+          snapshotPersister.reset();
+          deletePersistedSnapshot(event.id);
           stopAgentMeta?.();
           stopAgentMeta = null;
           agentEvents.forgetAgentMeta(event.id);
@@ -2313,6 +2384,7 @@
         // does nothing at all on the ground state. Queued behind what was
         // painted, ahead of what the resumed stream sends.
         skipped() {
+          offsetTracker.noteSkipped();
           if (!term || disposed) return;
           syncFrames.flush();
           rafWrites.flushSync();
@@ -3320,9 +3392,13 @@
         void spawnPty();
       });
     window.addEventListener("pagehide", flushBackendTitleSync);
+    const stopSnapshotUnload = flushOnPageHide(flushPersistedSnapshot);
     return () => {
       window.removeEventListener("pagehide", flushBackendTitleSync);
       flushBackendTitleSync();
+      stopSnapshotUnload();
+      flushPersistedSnapshot();
+      snapshotPersister.dispose();
       if (host) {
         for (const type of ERASE_CAPTURE_EVENTS) host.removeEventListener(type, onEraseCapture, true);
         host.removeEventListener("paste", onPasteCapture, true);

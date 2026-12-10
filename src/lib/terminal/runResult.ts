@@ -203,6 +203,12 @@ export interface TerminalSpawned {
   cwd: string;
   /** The isolation the session runs under; absent for a session started without any. */
   isolation?: EffectiveIsolation;
+  /** Monotonic `Ring::written` byte counter at the end of attach replay (or 0 on fresh spawn). */
+  written_offset?: number;
+  /** Exact bytes delivered in the attach replay (after stripping cursor queries). */
+  replayed_bytes?: number;
+  /** True when attach accepted `sinceOffset` and replayed only unseen delta bytes. */
+  delta_replayed?: boolean;
 }
 
 /**

@@ -133,6 +133,9 @@ impl TabSpawner for Recorder {
             shell: tab.program.clone(),
             cwd: tab.repo_path.clone(),
             isolation: None,
+            written_offset: None,
+            replayed_bytes: None,
+            delta_replayed: None,
         })
     }
 }
@@ -4316,6 +4319,9 @@ impl TabSpawner for RunningTabs {
             shell: tab.program.clone(),
             cwd: tab.repo_path.clone(),
             isolation: None,
+            written_offset: None,
+            replayed_bytes: None,
+            delta_replayed: None,
         })
     }
 }
