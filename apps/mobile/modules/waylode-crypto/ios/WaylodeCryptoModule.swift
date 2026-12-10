@@ -33,6 +33,14 @@ public final class WaylodeCryptoModule: Module {
             return try self.ensureOrCreateDeviceKeys()
         }
 
+        AsyncFunction("setPinnedAccountIdentityPub") { (identityPubB64: String) throws in
+            try self.setPinnedAccountIdentityPub(identityPubB64: identityPubB64)
+        }
+
+        AsyncFunction("clearPinnedAccountIdentityPub") { () throws in
+            try self.clearPinnedAccountIdentityPub()
+        }
+
         AsyncFunction("hashCanonical") { (toolName: String, toolInputJson: String, cwd: String) throws -> String in
             return try WaylodeRustBridge.shared.hashCanonical(
                 toolName: toolName,
@@ -425,6 +433,48 @@ public final class WaylodeCryptoModule: Module {
             throw NSError(domain: "WaylodeCrypto", code: Int(status))
         }
         return rawPublic
+    }
+
+    private func setPinnedAccountIdentityPub(identityPubB64: String) throws {
+        guard let keyData = Data(base64Encoded: identityPubB64), keyData.count == 32 else {
+            throw NSError(domain: "WaylodeCrypto", code: 1009, userInfo: [
+                NSLocalizedDescriptionKey: "Pinned account identity public key must decode to exactly 32 bytes.",
+            ])
+        }
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: Self.pinnedAccountIdentityPubAccount,
+            kSecAttrAccessGroup as String: Self.appGroup,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecValueData as String: keyData,
+        ]
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        if status == errSecDuplicateItem {
+            throw NSError(domain: "WaylodeCrypto", code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: "Account identity key is already pinned; call clearPinnedAccountIdentityPub first.",
+            ])
+        }
+        guard status == errSecSuccess else {
+            throw NSError(domain: "WaylodeCrypto", code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: "Failed to persist pinned account identity public key (OSStatus \(status)).",
+            ])
+        }
+    }
+
+    private func clearPinnedAccountIdentityPub() throws {
+        let deleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: Self.pinnedAccountIdentityPubAccount,
+            kSecAttrAccessGroup as String: Self.appGroup,
+        ]
+        let status = SecItemDelete(deleteQuery as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw NSError(domain: "WaylodeCrypto", code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: "Failed to clear pinned account identity public key (OSStatus \(status)).",
+            ])
+        }
     }
 
     private func loadSharedKeychainSecret(account: String) throws -> Data {

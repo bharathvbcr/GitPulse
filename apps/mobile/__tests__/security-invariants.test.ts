@@ -66,6 +66,8 @@ function makeMockBinding(
         key_storage_backend: "ios_secure_enclave",
       };
     },
+    async setPinnedAccountIdentityPub() {},
+    async clearPinnedAccountIdentityPub() {},
     async hashCanonical() {
       return "a".repeat(64);
     },
@@ -407,12 +409,13 @@ describe("Opus P0-4: ApprovalDecision rejects updatedInput and updatedPermission
     expect(() =>
       parsePairingQrPayload(
         JSON.stringify({
-          v: 1,
+          v: 2,
           host_id: "mac-1",
           relay_url: "ws://relay.attacker.example/v1/tunnel/ws",
           host_x25519_pub_b64: "pub==",
+          account_identity_pub_ed25519_b64: "pub==",
+          host_cert_json: "{}",
           pairing_token: "tok-1",
-          safety_code: "482-910",
           expires_at_ms: 1_900_000_000_000,
         }),
       ),

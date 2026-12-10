@@ -46,6 +46,22 @@ class WaylodeCryptoModule : Module() {
             ensureOrCreateDeviceKeys()
         }
 
+        AsyncFunction("setPinnedAccountIdentityPub") { identityPubB64: String ->
+            val keyBytes = try {
+                Base64.decode(identityPubB64, Base64.DEFAULT)
+            } catch (e: IllegalArgumentException) {
+                throw IllegalArgumentException("Invalid base64 account identity public key", e)
+            }
+            require(keyBytes.size == 32) {
+                "Pinned account identity public key must decode to exactly 32 bytes"
+            }
+            WaylodeRustBridge.setPinnedAccountIdentityPub(reactContext, keyBytes)
+        }
+
+        AsyncFunction("clearPinnedAccountIdentityPub") {
+            WaylodeRustBridge.clearPinnedAccountIdentityPub(reactContext)
+        }
+
         AsyncFunction("hashCanonical") { toolName: String, toolInputJson: String, cwd: String ->
             WaylodeRustBridge.nativeHashCanonical(toolName, toolInputJson, cwd)
         }

@@ -27,6 +27,7 @@ object WaylodeRustBridge {
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val WRAP_KEY_ALIAS = "com.gitpulse.mobile.identity.wrap.aes256.v1"
     private const val PREFS_NAME = "gitpulse_wrapped_identity_keys"
+    private const val ACCOUNT_IDENTITY_PUB_KEY = "account_identity_pub_ed25519_v1"
     private const val GCM_TAG_BITS = 128
 
     private val pendingHandshakes = ConcurrentHashMap<String, Long>()
@@ -162,7 +163,7 @@ object WaylodeRustBridge {
     ): Pair<String, String> {
         val secret = unwrapIdentitySecret(context, "x25519_v1")
             ?: throw IllegalStateException("X25519 identity key not initialized")
-        val identityPub = unwrapIdentitySecret(context, "account_identity_pub_ed25519_v1")
+        val identityPub = unwrapIdentitySecret(context, ACCOUNT_IDENTITY_PUB_KEY)
             ?: throw IllegalStateException("Pinned account IdentityKey pubkey missing")
         return try {
             val (handle, firstMessage) = nativeTunnelInitiatorNew(
@@ -196,8 +197,28 @@ object WaylodeRustBridge {
     }
 
     fun loadPinnedAccountIdentityPub(context: Context): ByteArray {
-        return unwrapIdentitySecret(context, "account_identity_pub_ed25519_v1")
+        return unwrapIdentitySecret(context, ACCOUNT_IDENTITY_PUB_KEY)
             ?: throw IllegalStateException("Pinned account IdentityKey pubkey missing")
+    }
+
+    @Synchronized
+    fun setPinnedAccountIdentityPub(context: Context, identityPub: ByteArray) {
+        require(identityPub.size == 32) {
+            "Pinned account identity public key must be exactly 32 bytes"
+        }
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.contains(ACCOUNT_IDENTITY_PUB_KEY)) {
+            throw IllegalStateException(
+                "Account identity key is already pinned; call clearPinnedAccountIdentityPub first.",
+            )
+        }
+        wrapIdentitySecret(context, ACCOUNT_IDENTITY_PUB_KEY, identityPub)
+    }
+
+    @Synchronized
+    fun clearPinnedAccountIdentityPub(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().remove(ACCOUNT_IDENTITY_PUB_KEY).apply()
     }
 
     fun tunnelEncrypt(sessionId: String, plaintext: ByteArray): String {
