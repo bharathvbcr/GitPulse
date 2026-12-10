@@ -288,36 +288,36 @@ pub async fn cmd_terminal_deliver_peer(
 /// so a wake that arrived while it was unmounted or the window hibernated is not lost.
 #[tauri::command(async)]
 pub async fn cmd_peer_inbox_pending(
+    state: State<'_, crate::terminal::TerminalSessions>,
     desktop: State<'_, crate::desktop::DesktopState>,
     session_id: String,
     provider_session_id: Option<String>,
     repo_path: Option<String>,
 ) -> Result<crate::desktop::peer_wake::PeerInboxPending, String> {
     let queue = desktop.peer_wakes.clone();
-    tokio::task::spawn_blocking(move || {
-        crate::desktop::peer_wake::inbox_pending(
+    crate::terminal::control_async(&state, "peer_inbox_pending", move |_state| {
+        Ok(crate::desktop::peer_wake::inbox_pending(
             &queue,
             &session_id,
             provider_session_id.as_deref(),
             repo_path.as_deref(),
-        )
+        ))
     })
     .await
-    .map_err(|e| e.to_string())
 }
 
 /// Stores the pill's Auto-wake choice on the tab's peer record (a person's write).
 #[tauri::command(async)]
 pub async fn cmd_peer_set_auto_wake(
+    state: State<'_, crate::terminal::TerminalSessions>,
     repo_path: String,
     session_id: String,
     enabled: bool,
 ) -> Result<bool, String> {
-    tokio::task::spawn_blocking(move || {
+    crate::terminal::control_async(&state, "peer_set_auto_wake", move |_state| {
         crate::desktop::peer_wake::set_auto_wake(&repo_path, &session_id, enabled)
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 /// One split group as the terminal panel sends it: backend session ids in pane order.
@@ -906,4 +906,126 @@ pub async fn cmd_terminal_grant_to_parent(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod peer_inbox_control_pool_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    use tauri::Manager;
+
+    #[test]
+    fn peer_inbox_commands_run_on_terminal_control_pool_when_blocking_pool_is_saturated() {
+        let repo_dir = crate::codeintel::tests::repo_with_one_generation();
+        let repo = repo_dir.path().to_str().unwrap().to_string();
+        crate::test_support::trust_repo(repo_dir.path());
+        crate::engine::agent_bus::upsert_peer(
+            &repo,
+            crate::engine::agent_bus::PeerUpsert {
+                peer_id: Some("agy:term-pool".into()),
+                provider: "agy".into(),
+                surface: "terminal".into(),
+                terminal_session_id: Some("term-pool".into()),
+                worktree_path: repo.clone(),
+                auto_wake: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let app = tauri::test::mock_builder()
+            .manage(crate::terminal::TerminalSessions::default())
+            .manage(crate::desktop::DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            // Saturate the single Tokio blocking thread so any command routed through
+            // `tokio::task::spawn_blocking` / `off_thread` would deadlock here.
+            let (started_tx, started_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            });
+            started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("blocking pool occupier should start");
+
+            // Track async heartbeat ticks on the single-threaded Tokio worker to prove
+            // peer-inbox commands do not starve the worker thread.
+            let heartbeat = tokio::spawn(async {
+                let mut max_lag = Duration::ZERO;
+                for _ in 0..5 {
+                    let tick = Instant::now();
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let lag = tick.elapsed().saturating_sub(Duration::from_millis(5));
+                    if lag > max_lag {
+                        max_lag = lag;
+                    }
+                }
+                max_lag
+            });
+
+            let pending = tokio::time::timeout(
+                Duration::from_secs(5),
+                cmd_peer_inbox_pending(
+                    app.state::<crate::terminal::TerminalSessions>(),
+                    app.state::<crate::desktop::DesktopState>(),
+                    "term-pool".into(),
+                    None,
+                    Some(repo.clone()),
+                ),
+            )
+            .await
+            .expect("cmd_peer_inbox_pending must not wait behind saturated spawn_blocking")
+            .expect("cmd_peer_inbox_pending should succeed");
+            assert_eq!(pending.auto_wake, Some(false));
+
+            let enabled = tokio::time::timeout(
+                Duration::from_secs(5),
+                cmd_peer_set_auto_wake(
+                    app.state::<crate::terminal::TerminalSessions>(),
+                    repo.clone(),
+                    "term-pool".into(),
+                    true,
+                ),
+            )
+            .await
+            .expect("cmd_peer_set_auto_wake must not wait behind saturated spawn_blocking")
+            .expect("cmd_peer_set_auto_wake should succeed");
+            assert!(enabled);
+
+            let pending_after = tokio::time::timeout(
+                Duration::from_secs(5),
+                cmd_peer_inbox_pending(
+                    app.state::<crate::terminal::TerminalSessions>(),
+                    app.state::<crate::desktop::DesktopState>(),
+                    "term-pool".into(),
+                    None,
+                    Some(repo.clone()),
+                ),
+            )
+            .await
+            .expect("second cmd_peer_inbox_pending must not wait behind saturated spawn_blocking")
+            .expect("second cmd_peer_inbox_pending should succeed");
+            assert_eq!(pending_after.auto_wake, Some(true));
+
+            let max_lag = heartbeat.await.unwrap();
+            assert!(
+                max_lag < Duration::from_secs(1),
+                "single-threaded Tokio worker should stay responsive (max_lag={max_lag:?})"
+            );
+
+            let _ = release_tx.send(());
+            blocker.await.unwrap();
+        });
+    }
 }
