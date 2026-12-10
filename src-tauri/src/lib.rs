@@ -762,6 +762,8 @@ pub fn run() {
             cmd_list_turn_checkpoints,
             cmd_diff_turn_checkpoint,
             cmd_restore_turn_checkpoint,
+            cmd_turn_checkpoint_settings,
+            cmd_turn_checkpoint_settings_save,
             cmd_non_standard_ref_inventory,
             cmd_reset_preview,
             cmd_search_content,

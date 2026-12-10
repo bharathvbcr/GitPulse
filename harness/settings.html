@@ -340,6 +340,16 @@
             return structuredClone(hostLoadStatus);
           }
           if (cmd === "cmd_host_relief_status") return { state: "absent" };
+          if (cmd === "cmd_turn_checkpoint_settings") {
+            if (!window.__gpTurnCheckpoints) {
+              window.__gpTurnCheckpoints = { enabled: false };
+            }
+            return structuredClone(window.__gpTurnCheckpoints);
+          }
+          if (cmd === "cmd_turn_checkpoint_settings_save") {
+            window.__gpTurnCheckpoints = { enabled: Boolean(args?.settings?.enabled) };
+            return structuredClone(window.__gpTurnCheckpoints);
+          }
           if (cmd === "cmd_lappi_settings") {
             return {
               settings: { ask_on_ambiguous_commit_type: false, record_caller_data: false },

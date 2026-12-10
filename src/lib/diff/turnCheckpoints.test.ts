@@ -7,14 +7,20 @@ const { invoke } = vi.hoisted(() => ({
 vi.mock("../ipc/invoke", () => ({ invoke }));
 
 import {
+  classifyTurnCheckpointsEmptyState,
   diffTurnCheckpoint,
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointSettings,
+  isDirtyWorktreeRestoreError,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
+  runRestoreTurnCheckpointFlow,
+  saveTurnCheckpointSettings,
   totalOmittedFiles,
   type Omissions,
+  type TurnCheckpointRestore,
   type TurnCheckpointSummary,
 } from "./turnCheckpoints";
 
@@ -80,6 +86,162 @@ describe("turnCheckpoints IPC wrappers", () => {
         },
       ],
     ]);
+  });
+  it("calls settings get and save commands with exact parameter names", async () => {
+    invoke.mockClear();
+    await getTurnCheckpointSettings();
+    await saveTurnCheckpointSettings({ enabled: true });
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_turn_checkpoint_settings"],
+      ["cmd_turn_checkpoint_settings_save", { settings: { enabled: true } }],
+    ]);
+  });
+});
+
+describe("turnCheckpoints empty-state and restore helpers", () => {
+  const sampleRestore = (forced = false): TurnCheckpointRestore => ({
+    checkpoint_ref: "refs/gitpulse/turns/repo/turn-001",
+    commit: "abcdef123456",
+    tree: "123456abcdef",
+    branch: "feat/auth",
+    head_before: "000000111111",
+    head_after: "000000111111",
+    op_snapshot_ref: "refs/gitpulse/ops/repo/000042",
+    op_snapshot_seq: 42,
+    forced,
+  });
+
+  it("classifies empty states for filtered, non-macOS, disabled, and active waiting hosts", () => {
+    expect(
+      classifyTurnCheckpointsEmptyState({ isMac: true, captureEnabled: false, totalEntries: 3 }),
+    ).toBe("filtered");
+    expect(
+      classifyTurnCheckpointsEmptyState({ isMac: false, captureEnabled: false, totalEntries: 0 }),
+    ).toBe("unsupported");
+    expect(
+      classifyTurnCheckpointsEmptyState({ isMac: false, captureEnabled: true, totalEntries: 0 }),
+    ).toBe("unsupported");
+    expect(
+      classifyTurnCheckpointsEmptyState({ isMac: true, captureEnabled: false, totalEntries: 0 }),
+    ).toBe("disabled");
+    expect(
+      classifyTurnCheckpointsEmptyState({ isMac: true, captureEnabled: true, totalEntries: 0 }),
+    ).toBe("waiting");
+  });
+
+  it("detects dirty-worktree restore refusal errors accurately", () => {
+    expect(
+      isDirtyWorktreeRestoreError(
+        new Error("working tree has uncommitted changes; pass force=true to overwrite them"),
+      ),
+    ).toBe(true);
+    expect(
+      isDirtyWorktreeRestoreError({
+        message: "working tree became dirty before restore; pass force=true to overwrite",
+      }),
+    ).toBe(true);
+    expect(isDirtyWorktreeRestoreError(new Error("cannot restore checkpoint into a bare repository"))).toBe(
+      false,
+    );
+  });
+
+  it("restores a clean worktree on the first attempt with force: false after confirmation", async () => {
+    const confirm = vi.fn().mockResolvedValueOnce(true);
+    const restore = vi.fn().mockResolvedValueOnce(sampleRestore(false));
+    const checkpoint = sampleTurn();
+
+    const outcome = await runRestoreTurnCheckpointFlow({
+      repoPath: "/tmp/repo",
+      checkpoint,
+      confirm,
+      restore,
+    });
+
+    expect(outcome).toEqual({ status: "restored", result: sampleRestore(false) });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(restore).toHaveBeenCalledWith("/tmp/repo", checkpoint.ref_name, { force: false });
+  });
+
+  it("cancels restore without calling backend when initial confirmation is declined", async () => {
+    const confirm = vi.fn().mockResolvedValueOnce(false);
+    const restore = vi.fn();
+
+    const outcome = await runRestoreTurnCheckpointFlow({
+      repoPath: "/tmp/repo",
+      checkpoint: sampleTurn(),
+      confirm,
+      restore,
+    });
+
+    expect(outcome).toEqual({ status: "cancelled" });
+    expect(restore).not.toHaveBeenCalled();
+  });
+
+  it("prompts for destructive overwrite and retries with force: true on dirty worktree refusal", async () => {
+    const confirm = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(true);
+    const restore = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new Error("working tree has uncommitted changes; pass force=true to overwrite them"),
+      )
+      .mockResolvedValueOnce(sampleRestore(true));
+    const checkpoint = sampleTurn();
+
+    const outcome = await runRestoreTurnCheckpointFlow({
+      repoPath: "/tmp/repo",
+      checkpoint,
+      confirm,
+      restore,
+    });
+
+    expect(outcome).toEqual({ status: "restored", result: sampleRestore(true) });
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(confirm.mock.calls[1][0]).toMatchObject({
+      destructive: true,
+      confirmLabel: "Overwrite and restore",
+    });
+    expect(restore.mock.calls).toEqual([
+      ["/tmp/repo", checkpoint.ref_name, { force: false }],
+      ["/tmp/repo", checkpoint.ref_name, { force: true }],
+    ]);
+  });
+
+  it("does not retry with force: true when dirty worktree overwrite confirmation is declined", async () => {
+    const confirm = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    const restore = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new Error("working tree has uncommitted changes; pass force=true to overwrite them"),
+      );
+    const checkpoint = sampleTurn();
+
+    const outcome = await runRestoreTurnCheckpointFlow({
+      repoPath: "/tmp/repo",
+      checkpoint,
+      confirm,
+      restore,
+    });
+
+    expect(outcome).toEqual({ status: "cancelled" });
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(restore).toHaveBeenCalledWith("/tmp/repo", checkpoint.ref_name, { force: false });
+  });
+
+  it("rethrows non-dirty restore errors without prompting for overwrite", async () => {
+    const confirm = vi.fn().mockResolvedValueOnce(true);
+    const restore = vi.fn().mockRejectedValueOnce(new Error("checkpoint ref not found"));
+
+    await expect(
+      runRestoreTurnCheckpointFlow({
+        repoPath: "/tmp/repo",
+        checkpoint: sampleTurn(),
+        confirm,
+        restore,
+      }),
+    ).rejects.toThrow("checkpoint ref not found");
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(restore).toHaveBeenCalledTimes(1);
   });
 });
 

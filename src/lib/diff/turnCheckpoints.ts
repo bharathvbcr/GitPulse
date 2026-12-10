@@ -2,6 +2,13 @@
  * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing.
  */
 import { invoke } from "../ipc/invoke";
+import type { ConfirmPromptOptions } from "../stores/modalStore";
+import { formatErrorRaw } from "../ui/formatError";
+
+/** Mirrors `TurnCheckpointSettings` in src-tauri/src/tool_config.rs. */
+export interface TurnCheckpointSettings {
+  enabled: boolean;
+}
 
 /** Mirrors `Omissions` in src-tauri/src/engine/turn_checkpoint.rs: what a checkpoint left out. */
 export interface Omissions {
@@ -93,6 +100,93 @@ export async function restoreTurnCheckpoint(
     checkpointRef,
     force: options.force ?? false,
   });
+}
+
+export async function getTurnCheckpointSettings(): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings");
+}
+
+export async function saveTurnCheckpointSettings(
+  settings: TurnCheckpointSettings,
+): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings_save", { settings });
+}
+
+export type TurnCheckpointsEmptyKind = "filtered" | "unsupported" | "disabled" | "waiting";
+
+/**
+ * Classifies which empty-state callout the Turns rail should show when zero
+ * checkpoints are currently visible in the list.
+ */
+export function classifyTurnCheckpointsEmptyState(state: {
+  isMac: boolean;
+  captureEnabled: boolean;
+  totalEntries: number;
+}): TurnCheckpointsEmptyKind {
+  if (state.totalEntries > 0) return "filtered";
+  if (!state.isMac) return "unsupported";
+  return state.captureEnabled ? "waiting" : "disabled";
+}
+
+/**
+ * Detects the dirty-worktree refusal returned by `restore_turn_checkpoint`
+ * (`src-tauri/src/engine/turn_checkpoint.rs`) when `force` is false.
+ */
+export function isDirtyWorktreeRestoreError(err: unknown): boolean {
+  const message = formatErrorRaw(err).toLowerCase();
+  return (
+    message.includes("working tree has uncommitted changes") ||
+    message.includes("working tree became dirty before restore")
+  );
+}
+
+export type ConfirmFn = (options: Omit<ConfirmPromptOptions, "mode">) => Promise<boolean>;
+
+export type RestoreTurnCheckpointOutcome =
+  | { status: "cancelled" }
+  | { status: "restored"; result: TurnCheckpointRestore };
+
+/**
+ * Runs the two-step confirmed restore flow for a selected checkpoint:
+ * 1. Confirms restore intent before touching the worktree.
+ * 2. Attempts restore with `force: false` so dirty worktrees are protected.
+ * 3. If the backend refuses because of uncommitted changes, prompts for
+ *    explicit destructive confirmation before retrying with `force: true`.
+ */
+export async function runRestoreTurnCheckpointFlow(params: {
+  repoPath: string;
+  checkpoint: Pick<TurnCheckpointSummary, "id" | "label" | "ref_name">;
+  confirm: ConfirmFn;
+  restore?: typeof restoreTurnCheckpoint;
+}): Promise<RestoreTurnCheckpointOutcome> {
+  const { repoPath, checkpoint, confirm, restore = restoreTurnCheckpoint } = params;
+  const targetName = checkpoint.label.trim() || checkpoint.id;
+
+  const proceed = await confirm({
+    title: "Restore turn checkpoint?",
+    message: `Update your working tree to "${targetName}". Waylode saves a pre-restore undo snapshot before changing files.`,
+    confirmLabel: "Restore checkpoint",
+  });
+  if (!proceed) return { status: "cancelled" };
+
+  try {
+    const result = await restore(repoPath, checkpoint.ref_name, { force: false });
+    return { status: "restored", result };
+  } catch (err) {
+    if (!isDirtyWorktreeRestoreError(err)) throw err;
+
+    const overwrite = await confirm({
+      title: "Overwrite uncommitted changes?",
+      message:
+        "Your working tree has uncommitted changes. Restoring this checkpoint will overwrite them after saving a pre-restore undo snapshot.",
+      confirmLabel: "Overwrite and restore",
+      destructive: true,
+    });
+    if (!overwrite) return { status: "cancelled" };
+
+    const result = await restore(repoPath, checkpoint.ref_name, { force: true });
+    return { status: "restored", result };
+  }
 }
 
 export function totalOmittedFiles(omissions: Omissions): number {
