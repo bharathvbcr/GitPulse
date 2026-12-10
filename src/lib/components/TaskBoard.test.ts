@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
+import { render } from "svelte/server";
+import TaskBoard from "./TaskBoard.svelte";
 
 /**
  * What TaskBoard does is checked by rendering it: `harness/tasksChecks.js`
@@ -86,5 +88,79 @@ describe("TaskBoard source contracts", () => {
   it("offers a repository sort trigger and menu in the scope navigator", () => {
     expect(source).toContain('data-testid="task-repo-sort-trigger"');
     expect(source).toContain('data-testid="task-repo-sort-menu"');
+  });
+
+  it("exposes aria-expanded and conditional aria-controls on toolbar disclosure buttons", () => {
+    const disclosures = [
+      {
+        label: "Search syntax",
+        marker: 'aria-label="Search syntax"',
+        expanded: "aria-expanded={initialized && showSearchHelp}",
+        controls: 'aria-controls={initialized && showSearchHelp ? "task-search-help" : undefined}',
+      },
+      {
+        label: "Archive",
+        marker: 'aria-label="Archive"',
+        expanded: "aria-expanded={showArchive}",
+        controls: 'aria-controls={showArchive ? "task-archive-dock" : undefined}',
+      },
+      {
+        label: "Suggest next",
+        marker: 'data-testid="task-suggest-toggle"',
+        expanded: "aria-expanded={initialized && showSuggest}",
+        controls: 'aria-controls={initialized && showSuggest ? "task-suggest" : undefined}',
+      },
+      {
+        label: "Organize",
+        marker: 'data-testid="task-organize-toggle"',
+        expanded: "aria-expanded={initialized && showOrganize}",
+        controls: 'aria-controls={initialized && showOrganize ? "task-organize" : undefined}',
+      },
+    ];
+
+    for (const item of disclosures) {
+      const idx = source.indexOf(item.marker);
+      expect(idx, `${item.label} button not found`).toBeGreaterThan(-1);
+      const start = source.lastIndexOf("<button", idx);
+      const end = source.indexOf(">", idx);
+      const tag = source.slice(start, end + 1);
+      expect(tag, `${item.label} should not use aria-pressed`).not.toContain("aria-pressed");
+      expect(tag, `${item.label} should bind aria-expanded`).toContain(item.expanded);
+      expect(tag, `${item.label} should bind conditional aria-controls`).toContain(item.controls);
+    }
+
+    // On an uninitialized board, closed disclosure buttons expose aria-expanded="false"
+    // and omit aria-controls so no dangling IDREF is published.
+    const html = render(TaskBoard).body;
+    for (const marker of [
+      'aria-label="Search syntax"',
+      'data-testid="task-suggest-toggle"',
+      'data-testid="task-organize-toggle"',
+    ]) {
+      const idx = html.indexOf(marker);
+      expect(idx, `${marker} missing in rendered HTML`).toBeGreaterThan(-1);
+      const start = html.lastIndexOf("<button", idx);
+      const end = html.indexOf(">", idx);
+      const tag = html.slice(start, end + 1);
+      expect(tag).toContain('aria-expanded="false"');
+      expect(tag).not.toContain("aria-controls=");
+      expect(tag).not.toContain("aria-pressed=");
+    }
+  });
+
+  it("wraps ul.read-notes in a persistent polite status region without role='status' on ul or li", () => {
+    expect(source).toMatch(
+      /<div role="status" aria-live="polite">\s*\{#if hasReadNotes\}/,
+    );
+    const ulStart = source.indexOf('<ul class="read-notes');
+    const ulEnd = source.indexOf("</ul>", ulStart);
+    expect(ulStart).toBeGreaterThan(-1);
+    expect(ulEnd).toBeGreaterThan(ulStart);
+    const ulBlock = source.slice(ulStart, ulEnd + "</ul>".length);
+    expect(ulBlock).not.toContain('role="status"');
+
+    // The persistent polite status wrapper is mounted even before read notes appear.
+    const html = render(TaskBoard).body;
+    expect(html).toContain('<div role="status" aria-live="polite">');
   });
 });

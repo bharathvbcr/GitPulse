@@ -1044,45 +1044,47 @@
       />
     </div>
   {:else}
-    {#if noteGroups.length > 0}
-      <!-- One card, above the table so a hidden column never hides it. A
-           failure every repository shares is one line naming them all. -->
-      <section
-        class="gp-notice mx-3! mt-2! shrink-0 flex-col! gap-0! p-0!"
-        data-tone="unknown"
-        data-testid="agents-gaps"
-        aria-label="What the plane couldn't read"
-      >
-        <div class="flex flex-wrap items-center gap-2 px-3 pt-2 pb-1">
-          <CircleAlert size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
-          <span class="text-meta font-semibold text-textPrimary">
-            {notesBlock ? "Not everything could be read" : "Some of this is partial"}
-          </span>
-          <span class="text-meta text-textMuted">{plural(notes.length, "note", "notes")}</span>
-          <button
-            type="button"
-            class="gp-btn ml-auto" data-size="sm"
-            onclick={refresh}
-            disabled={scanning}
-            data-testid="agents-gaps-retry"
-          >
-            <RefreshCw size={11} class={scanning ? "animate-spin" : ""} />
-            <span>{scanning ? "Reading…" : "Try again"}</span>
-          </button>
-        </div>
-        <ul class="flex flex-col gap-1.5 px-3 pb-2.5 pl-[33px] max-h-56 overflow-y-auto">
-          {#each noteGroups as group (group.key)}
-            <li class="text-meta text-textSecondary min-w-0" role="status" data-gap-kind={group.kind}>
-              <span class="font-medium text-textPrimary">{gapGroupTitle(group)}.</span> {group.reason}
-              {#if group.labels.length > 1}
-                <!-- Every name, wrapped: the card scrolls, so none is dropped. -->
-                <span class="mt-0.5 block text-textMuted" data-gap-names>{group.labels.join(", ")}</span>
-              {/if}
-            </li>
-          {/each}
-        </ul>
-      </section>
-    {/if}
+    <div role="status" aria-live="polite" class="shrink-0">
+      {#if noteGroups.length > 0}
+        <!-- One card, above the table so a hidden column never hides it. A
+             failure every repository shares is one line naming them all. -->
+        <section
+          class="gp-notice mx-3! mt-2! shrink-0 flex-col! gap-0! p-0!"
+          data-tone="unknown"
+          data-testid="agents-gaps"
+          aria-label="What the plane couldn't read"
+        >
+          <div class="flex flex-wrap items-center gap-2 px-3 pt-2 pb-1">
+            <CircleAlert size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
+            <span class="text-meta font-semibold text-textPrimary">
+              {notesBlock ? "Not everything could be read" : "Some of this is partial"}
+            </span>
+            <span class="text-meta text-textMuted">{plural(notes.length, "note", "notes")}</span>
+            <button
+              type="button"
+              class="gp-btn ml-auto" data-size="sm"
+              onclick={refresh}
+              disabled={scanning}
+              data-testid="agents-gaps-retry"
+            >
+              <RefreshCw size={11} class={scanning ? "animate-spin" : ""} />
+              <span>{scanning ? "Reading…" : "Try again"}</span>
+            </button>
+          </div>
+          <ul class="flex flex-col gap-1.5 px-3 pb-2.5 pl-[33px] max-h-56 overflow-y-auto">
+            {#each noteGroups as group (group.key)}
+              <li class="text-meta text-textSecondary min-w-0" data-gap-kind={group.kind}>
+                <span class="font-medium text-textPrimary">{gapGroupTitle(group)}.</span> {group.reason}
+                {#if group.labels.length > 1}
+                  <!-- Every name, wrapped: the card scrolls, so none is dropped. -->
+                  <span class="mt-0.5 block text-textMuted" data-gap-names>{group.labels.join(", ")}</span>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        </section>
+      {/if}
+    </div>
 
     {#if showAttentionTray}
       <section
