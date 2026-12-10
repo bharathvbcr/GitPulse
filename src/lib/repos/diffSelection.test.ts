@@ -11,12 +11,12 @@ function harness(answer: (cmd: string, args: Record<string, unknown>) => Promise
     selectedCommitId: null,
     selectedIsStaged: false,
     selectedIgnoreWhitespace: true,
-    selectedDiff: null,
     viewSections: { history: "list" },
     activeTab: "work",
   } as unknown as RepoSession;
+  let selectedDiff: string | null = null;
   let epoch = 0;
-  const applied: Partial<RepoSession>[] = [];
+  const applied: Array<Partial<RepoSession> & { selectedDiff?: string | null }> = [];
   const calls: Array<[string, Record<string, unknown>]> = [];
   const sel = createDiffSelection({
     invoke: (async (cmd: string, args: Record<string, unknown>) => {
@@ -24,15 +24,28 @@ function harness(answer: (cmd: string, args: Record<string, unknown>) => Promise
       return answer(cmd, args);
     }) as never,
     activeSession: () => session,
-    applyToSession: (_id, _gen, patch) => {
+    activeSelectedDiff: () => selectedDiff,
+    applyToSession: (_id, _gen, patch, payloadPatch) => {
       const next = typeof patch === "function" ? patch(session) : patch;
-      applied.push(next);
+      if (payloadPatch && "selectedDiff" in payloadPatch) {
+        selectedDiff = payloadPatch.selectedDiff ?? null;
+      }
+      applied.push({
+        ...next,
+        ...(payloadPatch && "selectedDiff" in payloadPatch ? { selectedDiff } : {}),
+      });
       session = { ...session, ...next };
       return true;
     },
     openEpoch: () => epoch,
   });
-  return { sel, applied, calls, navigate: () => (epoch += 1), session: () => session };
+  return {
+    sel,
+    applied,
+    calls,
+    navigate: () => (epoch += 1),
+    session: () => ({ ...session, selectedDiff }),
+  };
 }
 
 const payload = { text: "diff", truncated: false, truncation_reason: null };

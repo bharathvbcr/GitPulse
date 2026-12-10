@@ -197,6 +197,39 @@ export interface DiffPayload {
   truncation_reason: string | null;
 }
 
+/**
+ * Compact scalar counts retained on every open `RepoSession` so background tabs
+ * can render tab-strip badges and Fleet dashboard indicators without holding
+ * full status, branch, tag, stash, or diff payloads in memory.
+ */
+export interface SessionSummary {
+  isDirty: boolean;
+  changedCount: number;
+  conflictedCount: number;
+  stagedCount: number;
+  additions: number;
+  deletions: number;
+  churnPartial: boolean;
+  sync: { ahead: number; behind: number } | null;
+  stashCount: number;
+}
+
+/**
+ * Heavy per-repository payloads held in memory for at most one active tab at a
+ * time. Switching tabs or entering deep idle shedding releases this container
+ * while keeping every tab's scalar `SessionSummary` and UI state intact.
+ */
+export interface ActiveTabPayload {
+  tabId: string;
+  selectedDiff: string | null;
+  statuses: FileStatus[];
+  branches: BranchInfo[];
+  tags: TagInfo[];
+  stashEntries: StashEntry[];
+}
+
+export type ActivePayloadPatch = Partial<Omit<ActiveTabPayload, "tabId">>;
+
 export interface RepoSession {
   id: string;
   path: string;
@@ -205,11 +238,10 @@ export interface RepoSession {
   /** From `ResolvedRepo.common_dir`; null until resolved or when unreadable. */
   commonDir: string | null;
   pinned: boolean;
-  branches: BranchInfo[];
-  tags: TagInfo[];
   currentBranch: string | null;
   defaultBranch: string | null;
-  statuses: FileStatus[];
+  /** Scalar counts derived from the latest snapshot or status poll. */
+  summary: SessionSummary;
   selectedCommitId: string | null;
   /**
    * The base of a two-commit comparison (`selectedCompareBase..selectedCommitId`),
@@ -227,7 +259,6 @@ export interface RepoSession {
    * commit/range selection merely records the preference for the next click.
    */
   selectionKind: SelectionKind;
-  selectedDiff: string | null;
   /**
    * True when the backend cut this diff at its read budget.
    *
@@ -331,12 +362,6 @@ export interface RepoSession {
    * window, or an agent, so it is never inferred from our own mutations.
    */
   operation: OperationState;
-  /**
-   * The stash stack. Carried on the session because it is part of the
-   * work-in-progress answer: a stash is work that exists only here, and it is
-   * invisible from every other surface in the app.
-   */
-  stashEntries: StashEntry[];
   /** True when the stash probe failed, so an empty list is not read as "none". */
   stashFailed: boolean;
   stashTruncated: boolean;
@@ -456,6 +481,7 @@ export interface RepoState {
 export interface InternalState {
   workspace: WorkspaceTabs;
   sessions: Record<string, RepoSession>;
+  activePayload: ActiveTabPayload | null;
   workspaceError: string | null;
 }
 

@@ -12,10 +12,10 @@ function harness(options_: { onAbort?: "abort" | "cancellation" } = {}) {
     selectedCommitId: null,
     selectedIsStaged: false,
     selectedIgnoreWhitespace: true,
-    selectedDiff: null,
     viewSections: { history: "list" },
     activeTab: "work",
   } as unknown as RepoSession;
+  let selectedDiff: string | null = null;
   const reads: Array<{ commitId: unknown; signal: AbortSignal | undefined; answer: (text: string) => void }> = [];
   const sel = createDiffSelection({
     invoke: ((_cmd: string, args: Record<string, unknown>, options?: { signal?: AbortSignal }) =>
@@ -28,13 +28,17 @@ function harness(options_: { onAbort?: "abort" | "cancellation" } = {}) {
         options?.signal?.addEventListener("abort", () => reject(refusal), { once: true });
       })) as never,
     activeSession: () => session,
-    applyToSession: (_id, _gen, patch) => {
+    activeSelectedDiff: () => selectedDiff,
+    applyToSession: (_id, _gen, patch, payloadPatch) => {
       session = { ...session, ...(typeof patch === "function" ? patch(session) : patch) };
+      if (payloadPatch && "selectedDiff" in payloadPatch) {
+        selectedDiff = payloadPatch.selectedDiff ?? null;
+      }
       return true;
     },
     openEpoch: () => 0,
   });
-  return { sel, reads, session: () => session };
+  return { sel, reads, session: () => ({ ...session, selectedDiff }) };
 }
 
 const commit = (commitId: string): DiffSelectionSpec => ({

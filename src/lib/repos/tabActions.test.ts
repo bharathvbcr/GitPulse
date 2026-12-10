@@ -22,6 +22,7 @@ function buildHarness(paths: readonly { path: string; group?: string | null }[],
   let internal: InternalState = {
     workspace: emptyWorkspace(),
     sessions: {},
+    activePayload: null,
     workspaceError: null,
   };
   for (const item of paths) {
@@ -107,6 +108,9 @@ function buildHarness(paths: readonly { path: string; group?: string | null }[],
     },
     setSessions: (sessions) => {
       internal = { ...internal, sessions };
+    },
+    clearActivePayload: () => {
+      internal = { ...internal, activePayload: null };
     },
     replaceWorkspace: (workspace) => {
       internal = { ...internal, workspace };

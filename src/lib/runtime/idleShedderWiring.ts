@@ -137,6 +137,8 @@ export interface IdleShedderWiringDeps {
   };
   invalidateListing?: (repoPath?: string) => void;
   evictHarness?: () => number;
+  shedActiveRepo?: () => boolean | void;
+  restoreActiveRepo?: () => Promise<void> | void;
   publishStage?: (stage: IdleStage) => void;
   writeWakeHint?: (hint: {
     surface: string;
@@ -239,6 +241,8 @@ export function startIdleShedder(deps: IdleShedderWiringDeps = {}): IdleShedder 
   const graph = deps.graph ?? graphStore;
   const invalidateListing = deps.invalidateListing ?? invalidateRepoListing;
   const evictHarness = deps.evictHarness ?? (() => harnessStore.evictInactiveRepositories());
+  const shedActiveRepo = deps.shedActiveRepo ?? (() => repoStore.shedActivePayload());
+  const restoreActiveRepo = deps.restoreActiveRepo ?? (() => repoStore.restoreActivePayload());
   const publishStage = deps.publishStage ?? publishIdleStage;
   const writeWakeHint = deps.writeWakeHint ?? writeWakeSkeletonHint;
   const now = deps.now ?? (deps.timers ? () => deps.timers!.now() : () => Date.now());
@@ -294,6 +298,7 @@ export function startIdleShedder(deps: IdleShedderWiringDeps = {}): IdleShedder 
         gpu.slots.setSuspended?.(true);
         graph.shedAll();
         invalidateListing();
+        shedActiveRepo();
         sendIdleHint(true);
         publishStage("deep_shed");
       },
@@ -318,6 +323,7 @@ export function startIdleShedder(deps: IdleShedderWiringDeps = {}): IdleShedder 
                 refScope: filter.refScope,
               })
               .catch(() => undefined);
+            void Promise.resolve(restoreActiveRepo()).catch(() => undefined);
           }
         }
       },
