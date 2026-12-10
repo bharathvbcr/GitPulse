@@ -1261,6 +1261,7 @@ pub(crate) fn base_grammar_identity(language: &str) -> String {
                 "svelte",
                 tree_sitter_svelte_ng::LANGUAGE.into(),
             ),
+            #[cfg(devmap_has_vendored_grammars)]
             "vue" => (
                 "vendored/tree-sitter-vue",
                 "ce8011a",
@@ -1276,6 +1277,7 @@ pub(crate) fn base_grammar_identity(language: &str) -> String {
             // Deliberately unlinked (UNSAFE_GRAMMARS / MSVC VLAs). Fingerprint
             // must not call into a grammar that is not in the binary.
             "cobol" => return "unavailable:cobol".to_string(),
+            #[cfg(devmap_has_vendored_grammars)]
             "liquid" => (
                 "vendored/tree-sitter-liquid",
                 "depth1",
@@ -1338,6 +1340,9 @@ mod tests {
         let mut expected = Vec::new();
         let mut mismatched = Vec::new();
         for language in &languages {
+            if !cfg!(devmap_has_vendored_grammars) && matches!(*language, "vue" | "liquid") {
+                continue;
+            }
             let compiled = grammar_version_for(language);
             if compiled != format!("unavailable:{language}") {
                 expected.push(format!("    ({language:?}, {compiled:?}),"));
@@ -1408,6 +1413,9 @@ mod tests {
         ];
         let mut seen = std::collections::BTreeSet::new();
         for language in linked {
+            if !cfg!(devmap_has_vendored_grammars) && matches!(language, "vue" | "liquid") {
+                continue;
+            }
             let identity = grammar_version_for(language);
             assert!(
                 !identity.starts_with("unavailable:"),

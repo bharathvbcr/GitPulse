@@ -111,7 +111,9 @@ fn unwrap(mut node: Node) -> Node {
         // `<T>x` writes its type first; every other wrapper writes the value
         // first.
         let inner = if node.kind() == "type_assertion" {
-            node.named_child(node.named_child_count().saturating_sub(1))
+            u32::try_from(node.named_child_count().saturating_sub(1))
+                .ok()
+                .and_then(|idx| node.named_child(idx))
         } else {
             node.named_child(0)
         };

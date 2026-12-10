@@ -1867,8 +1867,9 @@ pub(super) fn is_call_callee(node: Node) -> bool {
     // resolved on the name alone — `super.go()` inside `Child.go` was read as a
     // use of `Child.go` itself.
     if parent.kind() == "navigation_expression"
-        && parent
-            .named_child(parent.named_child_count().saturating_sub(1))
+        && u32::try_from(parent.named_child_count().saturating_sub(1))
+            .ok()
+            .and_then(|idx| parent.named_child(idx))
             .is_some_and(|member| member.id() == node.id())
         && parent.named_child_count() >= 2
         && bounded_parent(parent).is_some_and(|grand| {

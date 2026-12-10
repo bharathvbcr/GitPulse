@@ -180,9 +180,12 @@ dc-store = { path = "vendored/dc-store" }
 devmap-query = { path = "vendored/devmap-query", default-features = false }
 devmap-store = { path = "vendored/devmap-store", default-features = false }
 devmap-resolve = { path = "vendored/devmap-resolve", default-features = false }
-# Path admission only (`is_indexable_source`, fixture dirs, Data liveness).
-# Keep `default-features = false` — this must not pull tree-sitter grammars.
-devmap-extract = { path = "vendored/devmap-extract", default-features = false }
+# Path admission (`is_indexable_source`, fixture dirs, Data liveness) plus bounded
+# in-process single-file Tree-sitter extraction (`extract_file_with_budget`) for
+# entity-collision fallback when the persisted DevMap store is stale or absent.
+# Build footprint: enabling `parse` compiles 49 additional crates and 32
+# C-compiled Tree-sitter grammars (requiring a C compiler in CI and release builds).
+devmap-extract = { path = "vendored/devmap-extract", default-features = false, features = ["parse"] }
 
 # "Which commits could have caused this symptom": git blame joined to the code
 # graph, so only the lines belonging to symbols the symptom actually depends on

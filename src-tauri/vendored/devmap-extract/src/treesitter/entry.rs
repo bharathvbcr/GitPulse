@@ -146,7 +146,9 @@ pub(crate) fn grammar_for(lang: &str) -> Option<(&'static str, Language)> {
         "rust" => Some(("rust", tree_sitter_rust::LANGUAGE.into())),
         "go" => Some(("go", tree_sitter_go::LANGUAGE.into())),
         "hcl" => Some(("hcl", tree_sitter_hcl::LANGUAGE.into())),
+        #[cfg(devmap_has_vendored_grammars)]
         "vue" => Some(("vue", vendored::vue())),
+        #[cfg(devmap_has_vendored_grammars)]
         "liquid" => Some(("liquid", vendored::liquid())),
         "astro" => Some(("astro", tree_sitter_astro_next::LANGUAGE.into())),
         "kotlin" => Some(("kotlin", tree_sitter_kotlin_ng::LANGUAGE.into())),
@@ -291,12 +293,12 @@ pub(crate) fn parse_until(
 ) -> (Option<tree_sitter::Tree>, bool) {
     let mut cancelled = false;
     let tree = {
-        let mut cancel = |_: &tree_sitter::ParseState| -> bool {
+        let mut cancel = |_: &tree_sitter::ParseState| -> std::ops::ControlFlow<()> {
             if std::time::Instant::now() >= deadline {
                 cancelled = true;
-                return true;
+                return std::ops::ControlFlow::Break(());
             }
-            false
+            std::ops::ControlFlow::Continue(())
         };
         let options = tree_sitter::ParseOptions::new().progress_callback(&mut cancel);
         let bytes = source.as_bytes();

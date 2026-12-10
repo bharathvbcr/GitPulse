@@ -48,10 +48,11 @@ pub struct EntityCollisionVerdict {
     /// Closed intervals [s, e + 1] in line-boundary coordinates where edits touch or overlap.
     #[serde(default)]
     pub contended_lines: Vec<(u64, u64)>,
-    /// Set when the head_sha check failed for every party that failed. Never
+    /// Set when the persisted DevMap index was stale or absent and in-process
+    /// fallback could not extract symbols for every party that failed. Never
     /// inferred from `reason`, which carries user-chosen worktree names and
-    /// source text. Not part of the wire shape.
-    #[serde(skip)]
+    /// source text.
+    #[serde(default)]
     pub stale: bool,
 }
 
@@ -530,6 +531,114 @@ fn short_party(party: &CollisionParty) -> String {
         .to_string()
 }
 
+/// Maximum time spent parsing a single overlapping file in-process during
+/// fallback extraction, so a pathological source file cannot stall a
+/// `PreToolUse` hook.
+const FALLBACK_PARSE_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Extract non-`File` symbol spans from `source` in-process using
+/// `devmap_extract::extract_file_with_budget`, bounded by `max_bytes` and
+/// `budget`. Never touches the persisted DevMap SQLite database or CSR sidecar.
+fn extract_symbols_from_source(
+    file_path: &str,
+    source: &str,
+    max_bytes: u64,
+    budget: std::time::Duration,
+) -> Result<Vec<CodeintelFileSymbol>, String> {
+    if source.len() as u64 > max_bytes {
+        return Err(format!(
+            "in-process fallback declined file exceeding {max_bytes} byte limit ({} bytes)",
+            source.len()
+        ));
+    }
+    let extraction = devmap_extract::extract_file_with_budget(file_path, source, budget);
+    match &extraction.parse_outcome {
+        devmap_extract::ParseOutcome::Clean | devmap_extract::ParseOutcome::Partial { .. } => {}
+        devmap_extract::ParseOutcome::Failed { reason } => {
+            return Err(format!("in-process fallback parse failed: {reason}"));
+        }
+        devmap_extract::ParseOutcome::Skipped { reason } => {
+            return Err(format!("in-process fallback skipped file: {reason}"));
+        }
+        devmap_extract::ParseOutcome::Fallback { reason } => {
+            return Err(format!(
+                "in-process fallback has no Tree-sitter grammar for {file_path}: {reason}"
+            ));
+        }
+    }
+    let items: Vec<CodeintelFileSymbol> = extraction
+        .symbols
+        .into_iter()
+        .filter(|sym| !matches!(sym.kind, devmap_extract::SymbolKind::File))
+        .map(|sym| {
+            let (span_start_line, span_end_line) = sym.span.line_range(source);
+            CodeintelFileSymbol {
+                symbol_name: sym.name,
+                qualified_name: sym.qualified_name,
+                kind: sym.kind.as_str().to_string(),
+                span_start_line,
+                span_end_line,
+            }
+        })
+        .collect();
+    if items.is_empty() {
+        return Err(format!(
+            "in-process fallback extracted no symbols for {file_path} at HEAD"
+        ));
+    }
+    if items.iter().any(|s| s.span_start_line == 0) {
+        return Err("in-process fallback could not compute symbol line spans".into());
+    }
+    Ok(items)
+}
+
+/// Read the `head` blob for `file_path` and extract its symbol spans in-process.
+/// Any non-cancellation failure is marked `stale: true` because it was only
+/// reached after the persisted DevMap store was missing or lagged behind `head`.
+fn extract_head_blob_symbols(
+    repo_str: &str,
+    file_path: &str,
+    head: &str,
+    stale_reason: &str,
+) -> Result<Vec<CodeintelFileSymbol>, PartyFailure> {
+    let blob = match GitReader::get_file_blob_view(repo_str, file_path, Some(head)) {
+        Ok(blob) => blob,
+        Err(error) if read_cancel::is_cancelled_error(&error) => {
+            return Err(PartyFailure::read(error));
+        }
+        Err(error) => {
+            return Err(PartyFailure {
+                reason: format!(
+                    "{stale_reason}; in-process fallback could not read HEAD blob: {}",
+                    error.into_message()
+                ),
+                stale: true,
+                cancelled: false,
+            });
+        }
+    };
+    let Some(text) = blob.text else {
+        return Err(PartyFailure {
+            reason: format!(
+                "{stale_reason}; in-process fallback declined binary or non-UTF-8 blob"
+            ),
+            stale: true,
+            cancelled: false,
+        });
+    };
+    extract_symbols_from_source(
+        file_path,
+        &text,
+        codeintel::MAX_OVERLAY_FILE_BYTES,
+        FALLBACK_PARSE_BUDGET,
+    )
+    .map_err(|reason| PartyFailure {
+        reason: format!("{stale_reason}; {reason}"),
+        stale: true,
+        cancelled: false,
+    })
+}
+
 /// One party's edits to `file_path`, joined to its symbols. With `incoming`,
 /// the text the tool call is about to replace is folded into the party's
 /// hunks first: the edit is this party's too, and a party whose dirty edits
@@ -566,41 +675,36 @@ fn party_old_side_symbols(
 
     let head = GitReader::head_id(&repo_str).map_err(PartyFailure::read)?;
     let spans = codeintel::symbols_for_file(&repo_str, file_path, &head);
-    if !spans.available {
-        return Err(PartyFailure::other(
-            spans
-                .reason
-                .unwrap_or_else(|| "DevMap store unavailable".into()),
-        ));
-    }
-    if !spans.head_matches {
-        // The one typed staleness fact: the index was built for another HEAD.
-        return Err(PartyFailure {
-            reason: spans
-                .reason
-                .unwrap_or_else(|| format!("index head_sha does not equal HEAD ({head})")),
-            stale: true,
-            cancelled: false,
+    let symbols = if spans.available && spans.head_matches {
+        if spans.items.iter().any(|s| s.span_start_line == 0) {
+            return Err(PartyFailure::other(spans.reason.unwrap_or_else(|| {
+                "symbol line spans could not be computed from the indexed blob".into()
+            })));
+        }
+        if spans.truncated {
+            // A capped page is a prefix of the file's symbols; an edit outside it
+            // would read as touching nothing.
+            return Err(PartyFailure::other(format!(
+                "symbol list truncated ({} of {} symbols shown)",
+                spans.shown, spans.total
+            )));
+        }
+        if spans.items.iter().all(|s| s.kind == FILE_KIND) {
+            // An unindexed path, or the new path of a rename: no rows is not a
+            // disjoint set.
+            return Err(PartyFailure::other("no indexed symbols for path at HEAD"));
+        }
+        spans.items
+    } else {
+        let stale_reason = spans.reason.unwrap_or_else(|| {
+            if !spans.available {
+                "DevMap store unavailable".into()
+            } else {
+                format!("index head_sha does not equal HEAD ({head})")
+            }
         });
-    }
-    if spans.items.iter().any(|s| s.span_start_line == 0) {
-        return Err(PartyFailure::other(spans.reason.unwrap_or_else(|| {
-            "symbol line spans could not be computed from the indexed blob".into()
-        })));
-    }
-    if spans.truncated {
-        // A capped page is a prefix of the file's symbols; an edit outside it
-        // would read as touching nothing.
-        return Err(PartyFailure::other(format!(
-            "symbol list truncated ({} of {} symbols shown)",
-            spans.shown, spans.total
-        )));
-    }
-    if spans.items.iter().all(|s| s.kind == FILE_KIND) {
-        // An unindexed path, or the new path of a rename: no rows is not a
-        // disjoint set.
-        return Err(PartyFailure::other("no indexed symbols for path at HEAD"));
-    }
+        extract_head_blob_symbols(&repo_str, file_path, &head, &stale_reason)?
+    };
 
     let (mut hunks, head_diff) = old_side_diff(&repo, file_path).map_err(PartyFailure::read)?;
     if let Some(replaced) = incoming {
@@ -616,7 +720,7 @@ fn party_old_side_symbols(
             "no hunks in the worktree diff (binary, mode-only or empty)",
         ));
     }
-    party_edits(file_path, &spans.items, &hunks).map_err(PartyFailure::other)
+    party_edits(file_path, &symbols, &hunks).map_err(PartyFailure::other)
 }
 
 /// Old-side hunks of the worktree against HEAD: the union of the staged and
@@ -2516,14 +2620,18 @@ class C:
 
     #[test]
     fn one_stale_party_is_file_level_and_a_stale_phrase_hides_the_other_partys_failure() {
-        let syms = rust_symbols();
+        // Unsupported extension so the in-process Tree-sitter fallback declines
+        // and surfaces the stale/unindexed failure at FileLevel.
+        const UNSUPPORTED: &str = "notes.txt";
+        const TEXT: &str = "alpha\nbeta\ngamma\n";
+        let syms = [("notes", "notes.txt::notes", "Function", 1, 3)];
         // Left: index generation built for another commit.
         let left = worktree_named(
             "c14-",
-            FILE,
-            RUST_TEXT,
+            UNSUPPORTED,
+            TEXT,
             &syms,
-            &replace_line(RUST_TEXT, 17, "    let x = 9;"),
+            "alpha-left\nbeta\ngamma\n",
         );
         {
             let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(
@@ -2533,33 +2641,194 @@ class C:
             conn.execute("UPDATE generations SET head_sha = 'deadbeef'", [])
                 .unwrap();
         }
-        // Right: not indexed at all (no store).
+        // Right: untracked file (a non-stale failure).
         let dir = tempfile::TempDir::new().unwrap();
         crate::test_support::git_in(dir.path(), &["init", "-b", "main"]);
-        crate::test_support::write(dir.path(), FILE, RUST_TEXT);
+        crate::test_support::write(dir.path(), "other.txt", "seed\n");
         crate::test_support::git_in(dir.path(), &["add", "."]);
         crate::test_support::git_in(dir.path(), &["commit", "-m", "base"]);
-        crate::test_support::write(
-            dir.path(),
-            FILE,
-            &replace_line(RUST_TEXT, 21, "    let y = 9;"),
-        );
-        let v = verdict_for(FILE, &left, &dir);
+        crate::test_support::write(dir.path(), UNSUPPORTED, "alpha\nbeta\ngamma-right\n");
+
+        let v = verdict_for(UNSUPPORTED, &left, &dir);
         assert_eq!(v.kind, EntityCollisionKind::FileLevel, "{v:?}");
-        // The unindexed party's failure is not staleness, so the hook must ask.
+        assert!(
+            !v.stale,
+            "stale left must not mask right's non-stale untracked failure: {v:?}"
+        );
         assert!(
             hook_asks(&v),
             "stale left masked right's non-stale failure: {}",
             v.reason
         );
-        // And the unindexed party alone asks.
-        let v = verdict_for(
+    }
+
+    #[test]
+    fn stale_and_unindexed_parties_classify_disjoint_and_shared_symbols_in_process() {
+        use crate::test_support::{git_in, write};
+        let syms = rust_symbols();
+
+        // 1. Stale DevMap store (HEAD advanced by a headless commit without re-indexing).
+        let stale_left = worktree_named("c14-", FILE, RUST_TEXT, &syms, RUST_TEXT);
+        write(stale_left.path(), "unrelated.txt", "commit\n");
+        git_in(stale_left.path(), &["add", "unrelated.txt"]);
+        git_in(stale_left.path(), &["commit", "-m", "advance HEAD"]);
+        write(
+            stale_left.path(),
             FILE,
-            &dir,
-            &rust_edit(&syms, &replace_line(RUST_TEXT, 17, "    let x = 9;")),
+            &replace_line(RUST_TEXT, 17, "    let x = 9;"),
         );
+
+        // 2. Missing DevMap store (never indexed).
+        let unindexed_right = tempfile::TempDir::new().unwrap();
+        git_in(unindexed_right.path(), &["init", "-b", "main"]);
+        write(unindexed_right.path(), FILE, RUST_TEXT);
+        git_in(unindexed_right.path(), &["add", "."]);
+        git_in(unindexed_right.path(), &["commit", "-m", "base"]);
+        write(
+            unindexed_right.path(),
+            FILE,
+            &replace_line(RUST_TEXT, 21, "    let y = 9;"),
+        );
+
+        // Disjoint functions (`foo` vs `bar`) classify cleanly via in-process Tree-sitter.
+        let disjoint = verdict_for(FILE, &stale_left, &unindexed_right);
+        assert_eq!(
+            disjoint.kind,
+            EntityCollisionKind::DisjointSymbols,
+            "{disjoint:?}"
+        );
+        assert!(!disjoint.stale, "{disjoint:?}");
+        assert!(
+            !unindexed_right.path().join(".devmap").exists()
+                && !unindexed_right.path().join(".devcouncil").exists(),
+            "in-process fallback must never create .devmap or .devcouncil on disk"
+        );
+
+        // Shared function (`bar` vs `bar`) classifies as SharedSymbol even when both are stale/unindexed.
+        write(
+            stale_left.path(),
+            FILE,
+            &replace_line(RUST_TEXT, 21, "    let y = 7;"),
+        );
+        let shared = verdict_for(FILE, &stale_left, &unindexed_right);
+        assert_eq!(shared.kind, EntityCollisionKind::SharedSymbol, "{shared:?}");
+        assert!(!shared.stale, "{shared:?}");
+        assert!(
+            shared.shared_symbols.iter().any(|s| s == "bar"),
+            "expected `bar` in shared_symbols, got: {shared:?}"
+        );
+    }
+
+    #[test]
+    fn fallback_guards_reject_unsupported_and_oversized_files_as_stale_ask() {
+        use crate::test_support::{git_in, write};
+
+        // 1. Unsupported extension with no DevMap store -> FileLevel + stale: true + Ask.
+        const UNSUPPORTED: &str = "notes.txt";
+        let make_plain = |edited: &str| {
+            let dir = tempfile::TempDir::new().unwrap();
+            git_in(dir.path(), &["init", "-b", "main"]);
+            write(dir.path(), UNSUPPORTED, "line 1\nline 2\nline 3\n");
+            git_in(dir.path(), &["add", "."]);
+            git_in(dir.path(), &["commit", "-m", "base"]);
+            write(dir.path(), UNSUPPORTED, edited);
+            dir
+        };
+        let left = make_plain("line 1 left\nline 2\nline 3\n");
+        let right = make_plain("line 1\nline 2\nline 3 right\n");
+        let v = verdict_for(UNSUPPORTED, &left, &right);
         assert_eq!(v.kind, EntityCollisionKind::FileLevel, "{v:?}");
-        assert!(hook_asks(&v), "{}", v.reason);
+        assert!(
+            v.stale,
+            "expected stale: true for unsupported fallback: {v:?}"
+        );
+        assert!(v.index_stale(), "{v:?}");
+        let json = serde_json::to_value(&v).unwrap();
+        assert_eq!(
+            json.get("stale").and_then(serde_json::Value::as_bool),
+            Some(true),
+            "EntityCollisionVerdict.stale must be serialized: {json}"
+        );
+        assert!(
+            hook_asks(&v),
+            "stale FileLevel verdict must retain PermissionDecision::Ask: {v:?}"
+        );
+
+        // 2. Oversized file exceeding MAX_OVERLAY_FILE_BYTES is declined before parsing.
+        let oversized =
+            "fn f() {}\n".repeat((crate::codeintel::MAX_OVERLAY_FILE_BYTES as usize / 10) + 2);
+        assert!(oversized.len() as u64 > crate::codeintel::MAX_OVERLAY_FILE_BYTES);
+        let err = extract_symbols_from_source(
+            "src/oversized.rs",
+            &oversized,
+            crate::codeintel::MAX_OVERLAY_FILE_BYTES,
+            FALLBACK_PARSE_BUDGET,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("exceeding"),
+            "expected size-limit error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn in_process_fallback_latency_stays_within_hook_budget() {
+        let ts_source = r#"
+export class Scheduler {
+  private queue: string[] = [];
+
+  enqueue(item: string): void {
+    this.queue.push(item);
+  }
+
+  drain(): string[] {
+    const items = [...this.queue];
+    this.queue.length = 0;
+    return items;
+  }
+}
+
+export function formatSummary(count: number): string {
+  return `processed ${count} items`;
+}
+"#;
+        let t_rs = std::time::Instant::now();
+        let rs_syms = extract_symbols_from_source(
+            "src/lib.rs",
+            RUST_TEXT,
+            crate::codeintel::MAX_OVERLAY_FILE_BYTES,
+            FALLBACK_PARSE_BUDGET,
+        )
+        .expect("Rust fallback extraction should succeed");
+        let rs_elapsed = t_rs.elapsed();
+
+        let t_ts = std::time::Instant::now();
+        let ts_syms = extract_symbols_from_source(
+            "src/scheduler.ts",
+            ts_source,
+            crate::codeintel::MAX_OVERLAY_FILE_BYTES,
+            FALLBACK_PARSE_BUDGET,
+        )
+        .expect("TypeScript fallback extraction should succeed");
+        let ts_elapsed = t_ts.elapsed();
+
+        assert!(rs_syms.iter().any(|s| s.symbol_name == "foo"));
+        assert!(rs_syms.iter().any(|s| s.symbol_name == "bar"));
+        assert!(ts_syms.iter().any(|s| s.symbol_name == "Scheduler"));
+        assert!(ts_syms.iter().any(|s| s.symbol_name == "formatSummary"));
+        eprintln!(
+            "FALLBACK_PERF rust={rs_elapsed:?} ({} syms) typescript={ts_elapsed:?} ({} syms)",
+            rs_syms.len(),
+            ts_syms.len()
+        );
+        assert!(
+            rs_elapsed < FALLBACK_PARSE_BUDGET,
+            "Rust fallback exceeded parse budget: {rs_elapsed:?}"
+        );
+        assert!(
+            ts_elapsed < FALLBACK_PARSE_BUDGET,
+            "TypeScript fallback exceeded parse budget: {ts_elapsed:?}"
+        );
     }
 
     #[test]

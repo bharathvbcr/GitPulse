@@ -1250,12 +1250,15 @@ pub fn collision_decision_with_claims(facts: &CollisionFacts, claims: &ClaimNoti
         reason.push_str(&format!("\n(Scan was incomplete: {}.)", facts.partial));
     }
 
-    // Same file, but the symbols do not overlap (or the index could not say):
+    // Same file, and both sides resolved to disjoint symbols that do not touch:
     // an Ask would turn an edit that cannot conflict into a refusal, because a
-    // headless agent's Ask is a deny. The agent is told instead.
-    if facts.entity.as_ref().is_some_and(|e| {
-        e.kind == crate::insights::EntityCollisionKind::DisjointSymbols || e.index_stale()
-    }) {
+    // headless agent's Ask is a deny. The agent is told instead. Stale or
+    // unparseable FileLevel verdicts stay fail-safe with PermissionDecision::Ask.
+    if facts
+        .entity
+        .as_ref()
+        .is_some_and(|e| e.kind == crate::insights::EntityCollisionKind::DisjointSymbols)
+    {
         let summary = format!(
             "GitPulse: {} is also changed in another worktree, but this edit is not known to conflict.",
             or_unknown(&facts.target)
@@ -8048,7 +8051,7 @@ mod tests {
     }
 
     #[test]
-    fn head_sha_mismatch_entity_keeps_file_level_wording_as_a_notice() {
+    fn head_sha_mismatch_entity_keeps_fail_safe_ask_decision() {
         let output = collision_decision(&CollisionFacts {
             ok: true,
             error: String::new(),
@@ -8069,12 +8072,19 @@ mod tests {
                 stale: true,
             }),
         });
-        let specific = output.hook_specific_output.as_ref().expect("a notice");
+        let specific = output
+            .hook_specific_output
+            .as_ref()
+            .expect("an Ask decision");
         assert_eq!(
-            specific.permission_decision, None,
-            "a stale index says nothing about the symbols, so it informs and does not Ask"
+            specific.permission_decision,
+            Some(PermissionDecision::Ask),
+            "an unparseable or stale FileLevel verdict must remain fail-safe with Ask"
         );
-        let reason = specific.additional_context.as_deref().unwrap_or_default();
+        let reason = specific
+            .permission_decision_reason
+            .as_deref()
+            .unwrap_or_default();
         assert!(
             reason.contains("will conflict when these branches meet"),
             "{reason}"

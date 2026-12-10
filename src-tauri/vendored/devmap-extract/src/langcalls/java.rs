@@ -121,7 +121,7 @@ fn java_type_target(type_node: Node) -> Option<(Node, Option<Node>)> {
         // left, so the constructed type is the last segment — the mirror image
         // of C++'s right-nested `qualified_identifier`.
         "scoped_type_identifier" => {
-            let count = type_node.named_child_count();
+            let count = u32::try_from(type_node.named_child_count()).ok()?;
             let last = type_node.named_child(count.checked_sub(1)?)?;
             let scope = count
                 .checked_sub(2)
@@ -141,7 +141,9 @@ fn java_type_target(type_node: Node) -> Option<(Node, Option<Node>)> {
 /// `split_call_target` applies to C++'s `qualified_identifier`.
 fn scope_tail(scope: Node) -> Option<Node> {
     match scope.kind() {
-        "scoped_type_identifier" => scope.named_child(scope.named_child_count().checked_sub(1)?),
+        "scoped_type_identifier" => {
+            scope.named_child(u32::try_from(scope.named_child_count().checked_sub(1)?).ok()?)
+        }
         _ => Some(scope),
     }
 }

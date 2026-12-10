@@ -820,6 +820,13 @@ pub struct ParallelAgentRadarReport {
     pub lanes_registered: usize,
     pub csr_graph_available: bool,
     pub csr_generation: Option<u64>,
+    /// Git `HEAD` SHA the CSR graph's DevMap generation was built from, if recorded.
+    #[serde(default)]
+    pub csr_head_sha: Option<String>,
+    /// True when a CSR graph is mapped but its generation `head_sha` does not
+    /// match the anchor repository's current `HEAD` (or cannot be verified).
+    #[serde(default)]
+    pub csr_stale: bool,
     pub claim_conflicts: Vec<ClaimConflict>,
     pub semantic_conflicts: Vec<SemanticLaneConflict>,
     pub odb_merge_conflicts: Vec<OdbPairConflict>,
@@ -7228,7 +7235,18 @@ pub fn scan_parallel_agent_radar(
 
     let csr_opt = open_worktree_or_anchor_csr(&anchor_path);
     let csr_graph_available = csr_opt.is_some();
-    let csr_generation = csr_opt.as_ref().map(|(_, g)| *g);
+    let csr_generation = csr_opt.as_ref().map(|(_, g, _)| *g);
+    let csr_head_sha = csr_opt.as_ref().and_then(|(_, _, sha)| sha.clone());
+    let csr_stale = if csr_graph_available {
+        let anchor_head =
+            crate::engine::git_reader::GitReader::head_id(&anchor_path.to_string_lossy()).ok();
+        match (&csr_head_sha, &anchor_head) {
+            (Some(csr_sha), Some(head)) => csr_sha != head,
+            _ => true,
+        }
+    } else {
+        false
+    };
 
     let OverlayScan {
         scanned: worktrees_scanned,
@@ -7243,7 +7261,7 @@ pub fn scan_parallel_agent_radar(
     truncated |= overlays_truncated;
 
     let mut semantic_conflicts = match csr_opt.as_ref() {
-        Some((csr, _)) => compute_semantic_conflicts(&overlays, csr),
+        Some((csr, _, _)) => compute_semantic_conflicts(&overlays, csr),
         None => Vec::new(),
     };
     if semantic_conflicts.len() > MAX_RADAR_CONFLICTS_PER_LAYER {
@@ -7274,6 +7292,8 @@ pub fn scan_parallel_agent_radar(
         lanes_registered: lanes.len(),
         csr_graph_available,
         csr_generation,
+        csr_head_sha,
+        csr_stale,
         claim_conflicts,
         semantic_conflicts,
         odb_merge_conflicts,
@@ -7715,6 +7735,49 @@ mod tests {
                 .iter()
                 .any(|c| c.relation == "caller_callee_1hop" && c.caller_callee_linked_nodes >= 1),
             "expected in-memory 1-hop caller/callee collision without delta.sqlite on disk, got: {radar:?}"
+        );
+    }
+
+    #[test]
+    fn radar_reports_csr_stale_and_csr_head_sha_when_csr_lags_behind_head() {
+        let anchor_dir = seed_clean_indexed_anchor_with_csr();
+        let anchor = anchor_dir.path();
+        let indexed_head =
+            crate::engine::git_reader::GitReader::head_id(&anchor.to_string_lossy()).unwrap();
+
+        // When CSR generation matches HEAD, csr_stale is false and csr_head_sha equals HEAD.
+        let fresh = scan_parallel_agent_radar(anchor.to_str().unwrap()).unwrap();
+        assert!(fresh.csr_graph_available, "{fresh:?}");
+        assert_eq!(fresh.csr_head_sha.as_deref(), Some(indexed_head.as_str()));
+        assert!(!fresh.csr_stale, "fresh CSR should not be stale: {fresh:?}");
+
+        // Advance HEAD with a headless commit without rebuilding the CSR sidecar.
+        fs::write(anchor.join("notes.txt"), "headless commit\n").unwrap();
+        git(anchor, &["add", "notes.txt"]);
+        git(
+            anchor,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "advance HEAD past CSR",
+            ],
+        );
+
+        let stale = scan_parallel_agent_radar(anchor.to_str().unwrap()).unwrap();
+        assert!(stale.csr_graph_available, "{stale:?}");
+        assert_eq!(
+            stale.csr_head_sha.as_deref(),
+            Some(indexed_head.as_str()),
+            "csr_head_sha should report the indexed generation SHA: {stale:?}"
+        );
+        assert!(
+            stale.csr_stale,
+            "csr_stale must be true after HEAD advances past CSR generation: {stale:?}"
         );
     }
 

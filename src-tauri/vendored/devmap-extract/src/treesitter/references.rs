@@ -574,8 +574,9 @@ pub(super) fn swift_leading_dot_context(node: Node, source: &str) -> Option<Stri
             // An implicit return is the body's last expression.
             "statements"
                 if returned
-                    || parent
-                        .named_child(parent.named_child_count().checked_sub(1)?)
+                    || u32::try_from(parent.named_child_count().checked_sub(1)?)
+                        .ok()
+                        .and_then(|idx| parent.named_child(idx))
                         .is_some_and(|last| last.id() == current.id()) => {}
             "function_body" | "computed_property" | "computed_getter" => {}
             "function_declaration" => {

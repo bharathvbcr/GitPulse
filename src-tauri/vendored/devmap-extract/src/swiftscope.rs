@@ -190,7 +190,7 @@ pub(crate) fn use_is_in_own_initializer(node: Node, source: &str, name: &str) ->
                 }
                 let mut bound = Vec::new();
                 for index in 0..parent.child_count() {
-                    let Some(child) = parent.child(index) else {
+                    let Some(child) = parent.child(index as u32) else {
                         continue;
                     };
                     if parent.field_name_for_child(index as u32) == Some("name")
@@ -221,7 +221,7 @@ pub(crate) fn use_is_in_own_initializer(node: Node, source: &str, name: &str) ->
                 let mut introduced: Option<String> = None;
                 let mut assigned = false;
                 for index in 0..parent.child_count() {
-                    let Some(child) = parent.child(index) else {
+                    let Some(child) = parent.child(index as u32) else {
                         continue;
                     };
                     match (parent.field_name_for_child(index as u32), child.kind()) {
@@ -467,7 +467,7 @@ fn index_function(node: Node, source: &str, built: &mut FileIndex) {
     let bounds = generic_bounds(node, source);
     let mut returned = None;
     for index in 0..node.child_count() {
-        let Some(child) = node.child(index) else {
+        let Some(child) = node.child(index as u32) else {
             continue;
         };
         if node.field_name_for_child(index as u32) == Some("name")
@@ -729,7 +729,7 @@ fn declared_properties(
         *typed = None;
     };
     for index in 0..node.child_count() {
-        let Some(child) = node.child(index) else {
+        let Some(child) = node.child(index as u32) else {
             continue;
         };
         match (node.field_name_for_child(index as u32), child.kind()) {
@@ -1195,7 +1195,7 @@ fn parameter(node: Node, source: &str, bounds: &BTreeMap<String, String>, out: &
     let mut tuple: Option<Node> = None;
     let mut plain = false;
     for index in 0..node.child_count() {
-        let Some(child) = node.child(index) else {
+        let Some(child) = node.child(index as u32) else {
             continue;
         };
         if node.field_name_for_child(index as u32) != Some("name") {
@@ -1387,7 +1387,7 @@ fn property(node: Node, source: &str, bounds: &BTreeMap<String, String>, out: &m
         *init = None;
     };
     for index in 0..node.child_count() {
-        let Some(child) = node.child(index) else {
+        let Some(child) = node.child(index as u32) else {
             continue;
         };
         match (node.field_name_for_child(index as u32), child.kind()) {
@@ -1670,7 +1670,7 @@ fn conditions(node: Node, source: &str, out: &mut Bindings) {
         }
     };
     for index in 0..node.child_count() {
-        let Some(child) = node.child(index) else {
+        let Some(child) = node.child(index as u32) else {
             continue;
         };
         match node.field_name_for_child(index as u32) {
@@ -2368,7 +2368,7 @@ fn annotated_closure_parameters(
         let mut position = None;
         let mut count = 0usize;
         for index in 0..holder.child_count() {
-            let Some(item) = holder.child(index) else {
+            let Some(item) = holder.child(index as u32) else {
                 continue;
             };
             if holder.field_name_for_child(index as u32) != Some("value") {
@@ -2399,7 +2399,7 @@ fn annotated_closure_parameters(
     let mut annotations = Vec::new();
     let mut patterns = 0usize;
     for index in 0..declaration.child_count() {
-        let Some(item) = declaration.child(index) else {
+        let Some(item) = declaration.child(index as u32) else {
             continue;
         };
         match (declaration.field_name_for_child(index as u32), item.kind()) {

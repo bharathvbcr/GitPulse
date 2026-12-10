@@ -128,7 +128,7 @@ fn invoked_object_reference<'tree>(node: Node<'tree>) -> Option<(Node<'tree>, No
 fn trigger_routine<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
     let mut previous_kind = "";
     for index in 0..node.child_count() {
-        let child = node.child(index)?;
+        let child = node.child(u32::try_from(index).ok()?)?;
         if child.kind() == "object_reference" && TRIGGER_ROUTINE_KEYWORDS.contains(&previous_kind) {
             return Some(child);
         }
