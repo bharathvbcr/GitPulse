@@ -113,4 +113,10 @@ describe("gh --json field lists match both gh and the structs that parse them", 
       expect(fields.length, `${subcommand} vocabulary`).toBeGreaterThan(3);
     }
   });
+
+  it("pr_view_leading_args requests files and statusCheckRollup for PR detail tabs and omitted-file manifest", () => {
+    const fields = requestedFields(read("github/mod.rs"), "pr_view_leading_args");
+    expect(fields).toContain("files");
+    expect(fields).toContain("statusCheckRollup");
+  });
 });

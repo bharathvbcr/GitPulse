@@ -3,7 +3,9 @@ import {
   checkoutPullRequestInPlace,
   describePrAction,
   describePrWorktree,
+  mapReviewCommentSide,
   openPullRequestWorktree,
+  toInlineReviewComments,
   type PrWorktreeOpened,
 } from "./prActions";
 import type { PullRequestDetail } from "./types";
@@ -30,6 +32,8 @@ const pr: PullRequestDetail = {
   merge_state: "CLEAN",
   review_decision: "",
   ci_status: "success",
+  checks: [],
+  files: [],
 };
 
 describe("describePrAction", () => {
@@ -159,5 +163,66 @@ describe("opening a pull request", () => {
   it("rejects with the backend's refusal and records nothing", async () => {
     invoke.mockRejectedValue(new Error("Worktree path already exists: /x"));
     await expect(openPullRequestWorktree("/repo", 7)).rejects.toThrow("already exists");
+  });
+});
+
+describe("inline review submission helpers", () => {
+  it("maps diff sides old -> LEFT and new/ctx -> RIGHT", () => {
+    expect(mapReviewCommentSide("old")).toBe("LEFT");
+    expect(mapReviewCommentSide("new")).toBe("RIGHT");
+    expect(mapReviewCommentSide("ctx")).toBe("RIGHT");
+  });
+
+  it("converts ReviewComments to GitHub inline review payloads", () => {
+    const mapped = toInlineReviewComments([
+      {
+        id: "1",
+        scopeKey: "pr:/repo:7:abc",
+        filePath: "src/a.ts",
+        startLine: 10,
+        endLine: 12,
+        side: "old",
+        snippet: "-old",
+        note: "  Keep backwards compat  ",
+        createdAt: 1,
+      },
+      {
+        id: "2",
+        scopeKey: "pr:/repo:7:abc",
+        filePath: "src/b.ts",
+        startLine: 5,
+        endLine: 5,
+        side: "ctx",
+        snippet: " ctx",
+        note: "Check edge case",
+        createdAt: 2,
+      },
+    ]);
+    expect(mapped).toEqual([
+      { path: "src/a.ts", line: 12, side: "LEFT", body: "Keep backwards compat" },
+      { path: "src/b.ts", line: 5, side: "RIGHT", body: "Check edge case" },
+    ]);
+  });
+
+  it("describes submit_review with inline comment count and pinned head_oid", () => {
+    const confirmation = describePrAction(
+      {
+        kind: "submit_review",
+        input: {
+          number: 7,
+          verdict: "request_changes",
+          body: "Please fix these two spots",
+          head_oid: pr.head_oid,
+          comments: [{ path: "src/a.ts", line: 12, side: "LEFT", body: "Fix" }],
+        },
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(confirmation.destructive).toBe(false);
+    expect(confirmation.message).toContain("Request changes on #7 Add search with 1 inline comment?");
+    expect(confirmation.message).toContain("Pinned to head commit ccccccc");
+    expect(confirmation.message).toContain("Please fix these two spots");
+    expect(confirmation.message).toContain("published on GitHub (acme/gitpulse)");
   });
 });

@@ -20,9 +20,19 @@
     confirmAndRunPrAction,
     describePrWorktree,
     openPullRequestWorktree,
+    toInlineReviewComments,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+    PullRequestFileDiff,
+    PullRequestThreads,
+  } from "../../github/types";
+  import { openExternal } from "../../desktop/openExternal";
+  import { ExternalLink } from "@lucide/svelte";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -171,13 +181,27 @@
       `Merged #${number}.`,
     );
   }
-  let activeTab = $state<"overview" | "files">("overview");
+  let activeTab = $state<"overview" | "discussion" | "checks" | "files">("overview");
   let diff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+
+  let threads = $state<PullRequestThreads | null>(null);
+  let threadsLoading = $state(false);
+  let threadsError = $state<string | null>(null);
+  let threadsGuard: AsyncGuard | null = null;
+  let loadedThreadsKey = "";
+
+  let loadedOmittedPatches = $state<Record<string, PullRequestFileDiff>>({});
+  let loadingOmittedFiles = $state<Record<string, boolean>>({});
+  let omittedFileErrors = $state<Record<string, string>>({});
+
+  let publishOpen = $state(false);
+  let inlineVerdict = $state<PrReviewVerdict>("comment");
+  let inlineSummary = $state("");
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -214,6 +238,42 @@
     }
   }
 
+  async function publishInlineReview() {
+    if (!detail || busy || locked || prComments.length === 0) return;
+    busy = true;
+    actionError = null;
+    try {
+      const result = await confirmAndRunPrAction(
+        repoPath,
+        {
+          kind: "submit_review",
+          input: {
+            number,
+            verdict: inlineVerdict,
+            body: inlineSummary,
+            head_oid: detail.head_oid,
+            comments: toInlineReviewComments(prComments),
+          },
+        },
+        slug,
+        { pr: detail },
+      );
+      if (!result) return;
+      reviewCommentsStore.clearScope(reviewScopeKey);
+      inlineSummary = "";
+      publishOpen = false;
+      onChanged(
+        `${result.output || "Review published."}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`,
+      );
+      await load();
+      void loadThreads(true);
+    } catch (error) {
+      actionError = failure("publish", "the inline review", error);
+    } finally {
+      busy = false;
+    }
+  }
+
   async function loadDiff(force = false) {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (!force && loadedDiffKey === key && diff !== null) return;
@@ -235,21 +295,112 @@
     }
   }
 
-  function selectTab(tab: "overview" | "files") {
+  async function loadThreads(force = false) {
+    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    if (!force && loadedThreadsKey === key && threads !== null) return;
+    threadsGuard?.cancel();
+    const guard = createAsyncGuard();
+    threadsGuard = guard;
+    threadsLoading = true;
+    threadsError = null;
+    try {
+      const next = await invoke<PullRequestThreads>("cmd_github_pr_threads", { repoPath, number });
+      if (guard.isLive()) {
+        threads = next;
+        loadedThreadsKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+      }
+    } catch (error) {
+      if (guard.isLive()) threadsError = failure("load", `#${number} discussion`, error);
+    } finally {
+      if (guard.isLive()) threadsLoading = false;
+    }
+  }
+
+  async function loadOmittedFile(filePath: string) {
+    if (loadingOmittedFiles[filePath]) return;
+    const scopeAtStart = `${repoPath}:${number}`;
+    loadingOmittedFiles = { ...loadingOmittedFiles, [filePath]: true };
+    const { [filePath]: _, ...restErrors } = omittedFileErrors;
+    omittedFileErrors = restErrors;
+    try {
+      const fileDiff = await invoke<PullRequestFileDiff>("cmd_github_pr_file_diff", {
+        repoPath,
+        number,
+        filePath,
+      });
+      if (`${repoPath}:${number}` !== scopeAtStart) return;
+      loadedOmittedPatches = { ...loadedOmittedPatches, [filePath]: fileDiff };
+    } catch (error) {
+      if (`${repoPath}:${number}` !== scopeAtStart) return;
+      omittedFileErrors = {
+        ...omittedFileErrors,
+        [filePath]: failure("load", filePath, error),
+      };
+    } finally {
+      if (`${repoPath}:${number}` === scopeAtStart) {
+        const { [filePath]: __, ...restLoading } = loadingOmittedFiles;
+        loadingOmittedFiles = restLoading;
+      }
+    }
+  }
+
+  function selectTab(tab: "overview" | "discussion" | "checks" | "files") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "files") {
+      void loadDiff();
+      void loadThreads();
+    } else if (tab === "discussion") {
+      void loadThreads();
+    }
+  }
+
+  function checkTone(status: string): string {
+    switch (status) {
+      case "success":
+        return "ok";
+      case "failure":
+        return "danger";
+      case "pending":
+        return "warn";
+      default:
+        return "neutral";
+    }
+  }
+
+  function reviewStateTone(state: string): string {
+    switch (state.toUpperCase()) {
+      case "APPROVED":
+        return "ok";
+      case "CHANGES_REQUESTED":
+        return "danger";
+      case "COMMENTED":
+        return "accent";
+      default:
+        return "neutral";
+    }
   }
 
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
+    threadsGuard?.cancel();
     activeTab = "overview";
     diff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    threads = null;
+    threadsLoading = false;
+    threadsError = null;
+    loadedThreadsKey = "";
+    loadedOmittedPatches = {};
+    loadingOmittedFiles = {};
+    omittedFileErrors = {};
+    publishOpen = false;
+    inlineSummary = "";
     return () => {
       diffGuard?.cancel();
+      threadsGuard?.cancel();
     };
   });
 
@@ -257,6 +408,9 @@
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
       void loadDiff();
+    }
+    if ((activeTab === "discussion" || activeTab === "files") && detail && loadedThreadsKey !== "" && loadedThreadsKey !== key && !threadsLoading && !threadsError) {
+      void loadThreads();
     }
   });
 </script>
@@ -286,6 +440,7 @@
         class="gp-seg-btn px-2! text-micro"
         aria-selected={activeTab === "overview"}
         data-active={activeTab === "overview" ? "true" : "false"}
+        data-testid="pr-tab-overview"
         onclick={() => selectTab("overview")}
       >
         {#if macos && activeTab === "overview"}
@@ -302,8 +457,47 @@
         type="button"
         role="tab"
         class="gp-seg-btn px-2! text-micro"
+        aria-selected={activeTab === "discussion"}
+        data-active={activeTab === "discussion" ? "true" : "false"}
+        data-testid="pr-tab-discussion"
+        onclick={() => selectTab("discussion")}
+      >
+        {#if macos && activeTab === "discussion"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "pr-detail-view" }}
+            out:sendSelection={{ key: "pr-detail-view" }}
+          ></span>
+        {/if}
+        <span>Discussion</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn px-2! text-micro"
+        aria-selected={activeTab === "checks"}
+        data-active={activeTab === "checks" ? "true" : "false"}
+        data-testid="pr-tab-checks"
+        onclick={() => selectTab("checks")}
+      >
+        {#if macos && activeTab === "checks"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "pr-detail-view" }}
+            out:sendSelection={{ key: "pr-detail-view" }}
+          ></span>
+        {/if}
+        <span>Checks ({(detail.checks ?? []).length})</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn px-2! text-micro"
         aria-selected={activeTab === "files"}
         data-active={activeTab === "files" ? "true" : "false"}
+        data-testid="pr-tab-files"
         onclick={() => selectTab("files")}
       >
         {#if macos && activeTab === "files"}
@@ -317,7 +511,135 @@
         <span>Files ({detail.changed_files})</span>
       </button>
     </div>
-    {#if activeTab === "files"}
+    {#if activeTab === "discussion"}
+      <div class="space-y-2.5" data-testid="pr-discussion-panel">
+        {#if threadsLoading && !threads}
+          <Skeleton variant="text" count={3} />
+        {:else if threadsError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+            <span>{threadsError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadThreads(true)}>Try again</button>
+          </div>
+        {:else if threads}
+          {#if threads.truncated}
+            <div class="gp-notice text-micro" data-tone="unknown">
+              Showing the first page of discussion items; open on GitHub for the full history.
+            </div>
+          {/if}
+          {#if threads.comments.length === 0 && threads.reviews.length === 0 && threads.review_threads.length === 0}
+            <div class="text-textMuted italic">No comments or review threads yet.</div>
+          {:else}
+            {#if threads.comments.length > 0}
+              <div class="space-y-1.5">
+                <div class="text-micro font-medium text-textMuted uppercase tracking-wide">Comments ({threads.comments.length})</div>
+                {#each threads.comments as comment (comment.id)}
+                  <div class="rounded border border-border bg-background p-2 space-y-1">
+                    <div class="flex items-center justify-between gap-2 text-micro text-textMuted">
+                      <span class="font-medium text-textPrimary">{comment.author}</span>
+                      <span class="flex items-center gap-1.5 font-mono">
+                        {#if comment.created_at}<span>{comment.created_at.slice(0, 10)}</span>{/if}
+                        {#if comment.url}
+                          <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Open comment on GitHub" onclick={() => void openExternal(comment.url)}>
+                            <ExternalLink size={11} />
+                          </button>
+                        {/if}
+                      </span>
+                    </div>
+                    <div class="whitespace-pre-wrap break-words text-textPrimary/90 font-sans">{comment.body}</div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+            {#if threads.reviews.length > 0}
+              <div class="space-y-1.5">
+                <div class="text-micro font-medium text-textMuted uppercase tracking-wide">Reviews ({threads.reviews.length})</div>
+                {#each threads.reviews as rev (rev.id)}
+                  <div class="rounded border border-border bg-background p-2 space-y-1">
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-micro text-textMuted">
+                      <span class="flex items-center gap-1.5">
+                        <span class="font-medium text-textPrimary">{rev.author}</span>
+                        <span class="gp-chip" data-tone={reviewStateTone(rev.state)}>{rev.state.toLowerCase().replace(/_/g, " ")}</span>
+                      </span>
+                      <span class="flex items-center gap-1.5 font-mono">
+                        {#if rev.submitted_at}<span>{rev.submitted_at.slice(0, 10)}</span>{/if}
+                        {#if rev.url}
+                          <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Open review on GitHub" onclick={() => void openExternal(rev.url)}>
+                            <ExternalLink size={11} />
+                          </button>
+                        {/if}
+                      </span>
+                    </div>
+                    {#if rev.body.trim()}
+                      <div class="whitespace-pre-wrap break-words text-textPrimary/90 font-sans">{rev.body}</div>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            {/if}
+            {#if threads.review_threads.length > 0}
+              <div class="space-y-1.5">
+                <div class="text-micro font-medium text-textMuted uppercase tracking-wide">Inline Review Threads ({threads.review_threads.length})</div>
+                {#each threads.review_threads as thread (thread.id)}
+                  <div class="rounded border border-border bg-background p-2 space-y-1.5">
+                    <div class="flex flex-wrap items-center gap-1.5 text-micro font-mono text-textMuted">
+                      <span class="text-textPrimary">{thread.path}:{thread.line ?? thread.original_line ?? "?"}</span>
+                      <span class="gp-chip" data-tone="neutral">{thread.side}</span>
+                      {#if thread.is_resolved}<span class="gp-chip" data-tone="ok">resolved</span>{/if}
+                      {#if thread.is_outdated}<span class="gp-chip" data-tone="neutral">outdated</span>{/if}
+                    </div>
+                    {#each thread.comments as tc (tc.id)}
+                      <div class="pl-2 border-l-2 border-border space-y-0.5">
+                        <div class="flex items-center justify-between gap-2 text-micro text-textMuted">
+                          <span class="font-medium text-textPrimary">{tc.author}</span>
+                          {#if tc.url}
+                            <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Open inline comment on GitHub" onclick={() => void openExternal(tc.url)}>
+                              <ExternalLink size={11} />
+                            </button>
+                          {/if}
+                        </div>
+                        <div class="whitespace-pre-wrap break-words text-textPrimary/90 font-sans">{tc.body}</div>
+                      </div>
+                    {/each}
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          {/if}
+        {/if}
+      </div>
+    {:else if activeTab === "checks"}
+      <div class="space-y-1.5" data-testid="pr-checks-panel">
+        {#if (detail.checks ?? []).length === 0}
+          <div class="text-textMuted italic">No CI checks reported for this pull request.</div>
+        {:else}
+          {#each detail.checks ?? [] as check, idx (`${idx}:${check.name}:${check.workflow}`)}
+            <div class="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-background px-2.5 py-1.5 text-micro">
+              <div class="flex items-center gap-2 min-w-0 flex-1">
+                <span class="gp-chip shrink-0" data-tone={checkTone(check.status)}>{check.status}</span>
+                <span class="font-medium text-textPrimary truncate">{check.name}</span>
+                {#if check.workflow}
+                  <span class="text-textMuted font-mono truncate">{check.workflow}</span>
+                {/if}
+              </div>
+              <div class="flex items-center gap-2 shrink-0 font-mono text-textMuted">
+                {#if check.conclusion}<span>{check.conclusion.toLowerCase().replace(/_/g, " ")}</span>{/if}
+                {#if check.url}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    onclick={() => void openExternal(check.url)}
+                  >
+                    <ExternalLink size={11} />
+                    <span>Details</span>
+                  </button>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        {/if}
+      </div>
+    {:else if activeTab === "files"}
       {#if diffLoading && !diff}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
@@ -327,40 +649,96 @@
         </div>
       {:else if diff}
         {#if prComments.length > 0}
-          <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
-            <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
-              {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
-            </span>
-            <button
-              type="button"
-              class="gp-btn"
-              data-variant="primary"
-              data-size="sm"
-              disabled={sendingComments}
-              data-testid="pr-send-review-comments"
-              onclick={() => void sendPrCommentsToAgent("terminal")}
-            >
-              Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
-            </button>
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              disabled={sendingComments}
-              data-testid="pr-send-review-comments-mavi"
-              onclick={() => void sendPrCommentsToAgent("mavi")}
-            >
-              Send to Mavi
-            </button>
-            <button
-              type="button"
-              class="gp-btn ml-auto"
-              data-variant="ghost"
-              data-size="sm"
-              onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
-            >
-              Clear
-            </button>
+          <div class="space-y-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
+                {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
+              </span>
+              {#if open}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="primary"
+                  data-size="sm"
+                  disabled={busy || locked}
+                  data-testid="pr-publish-review-toggle"
+                  onclick={() => (publishOpen = !publishOpen)}
+                >
+                  Publish review to GitHub
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant={open ? undefined : "primary"}
+                data-size="sm"
+                disabled={sendingComments}
+                data-testid="pr-send-review-comments"
+                onclick={() => void sendPrCommentsToAgent("terminal")}
+              >
+                Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
+              </button>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                disabled={sendingComments}
+                data-testid="pr-send-review-comments-mavi"
+                onclick={() => void sendPrCommentsToAgent("mavi")}
+              >
+                Send to Mavi
+              </button>
+              <button
+                type="button"
+                class="gp-btn ml-auto"
+                data-variant="ghost"
+                data-size="sm"
+                onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
+              >
+                Clear
+              </button>
+            </div>
+            {#if open && publishOpen}
+              <div class="space-y-1.5 pt-1 border-t border-accent/25" data-testid="pr-publish-review-form">
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="flex items-center gap-1.5 text-textMuted">
+                    Verdict
+                    <select
+                      class="gp-select"
+                      bind:value={inlineVerdict}
+                      disabled={busy || locked}
+                      aria-label="Inline review verdict for #{number}"
+                    >
+                      <option value="comment">Comment</option>
+                      <option value="approve">Approve</option>
+                      <option value="request_changes">Request changes</option>
+                    </select>
+                  </label>
+                  <span class="font-mono text-textMuted">pinned to {shortHash(detail.head_oid)}</span>
+                </div>
+                <textarea
+                  class="gp-field-multi w-full min-h-12 font-sans"
+                  placeholder="Optional overall review summary…"
+                  aria-label="Inline review summary for #{number}"
+                  bind:value={inlineSummary}
+                  disabled={busy || locked}
+                ></textarea>
+                <div class="flex items-center justify-end gap-1.5">
+                  <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" disabled={busy} onclick={() => (publishOpen = false)}>Cancel</button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="primary"
+                    data-size="sm"
+                    disabled={busy || locked}
+                    data-testid="pr-publish-review-github"
+                    onclick={() => void publishInlineReview()}
+                  >
+                    Publish {prComments.length} inline comment{prComments.length === 1 ? "" : "s"}…
+                  </button>
+                </div>
+              </div>
+            {/if}
           </div>
         {/if}
         <UnifiedPatchView
@@ -371,6 +749,12 @@
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
+          manifestFiles={detail.files ?? []}
+          {loadedOmittedPatches}
+          {loadingOmittedFiles}
+          {omittedFileErrors}
+          onLoadOmittedFile={loadOmittedFile}
+          reviewThreads={threads?.review_threads ?? []}
         />
       {/if}
     {:else}

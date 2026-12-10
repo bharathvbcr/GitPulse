@@ -1,4 +1,10 @@
-import type { PrAction, PullRequestDetail } from "./types";
+import type {
+  PrAction,
+  PrInlineReviewComment,
+  PrSubmitReviewInput,
+  PullRequestDetail,
+} from "./types";
+import type { ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
@@ -85,6 +91,30 @@ export async function checkoutPullRequestInPlace(
 
 export { withVerdict };
 
+export type PrSubmitReviewAction = {
+  kind: "submit_review";
+  input: PrSubmitReviewInput;
+};
+
+export type ConfirmablePrAction = PrAction | PrSubmitReviewAction;
+
+/** Maps local diff comment sides (`"old" | "new" | "ctx"`) to GitHub REST review sides (`"LEFT" | "RIGHT"`). */
+export function mapReviewCommentSide(side: ReviewCommentSide): "LEFT" | "RIGHT" {
+  return side === "old" ? "LEFT" : "RIGHT";
+}
+
+/** Converts local anchored review comments into GitHub inline review payloads. */
+export function toInlineReviewComments(
+  comments: readonly ReviewComment[],
+): PrInlineReviewComment[] {
+  return comments.map((comment) => ({
+    path: comment.filePath,
+    line: comment.endLine,
+    side: mapReviewCommentSide(comment.side),
+    body: comment.note.trim(),
+  }));
+}
+
 /**
  * Confirms, sends and journals one pull-request action — the only way the
  * panel sends one. Resolves `null` when the person cancels; a refusal or a
@@ -92,16 +122,27 @@ export { withVerdict };
  */
 export async function confirmAndRunPrAction(
   repoPath: string,
-  action: PrAction,
+  action: ConfirmablePrAction,
   slug: string,
   context: { pr?: PullRequestDetail | null; headBranch?: string | null },
 ): Promise<Guarded<string> | null> {
   const confirmation = describePrAction(action, slug, context);
   const confirmed = await askConfirm(confirmation);
   if (!confirmed) return null;
-  const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} #${action.number}`;
+  const label =
+    action.kind === "create"
+      ? `pr create ${action.base}`
+      : action.kind === "submit_review"
+        ? `pr submit_review #${action.input.number}`
+        : `pr ${action.kind} #${action.number}`;
   try {
-    const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
+    const result =
+      action.kind === "submit_review"
+        ? await invoke<Guarded<string>>("cmd_github_pr_submit_review", {
+            repoPath,
+            input: action.input,
+          })
+        : await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
     harnessStore.recordVerdict(result.policy, repoPath);
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
     return result;
@@ -145,7 +186,7 @@ const METHOD_LABEL = {
  * merge is pinned to.
  */
 export function describePrAction(
-  action: PrAction,
+  action: ConfirmablePrAction,
   slug: string,
   context: { pr?: PullRequestDetail | null; headBranch?: string | null },
 ): PrActionConfirmation {
@@ -173,6 +214,23 @@ export function describePrAction(
           published,
         ].join("\n\n"),
         confirmLabel: action.verdict === "approve" ? "Approve" : "Submit Review",
+        destructive: false,
+      };
+    }
+    case "submit_review": {
+      const { input } = action;
+      const subject = context.pr ? `#${input.number} ${context.pr.title}` : `#${input.number}`;
+      const count = input.comments.length;
+      const lines = [
+        `${VERDICT_LABEL[input.verdict]} ${subject} with ${count} inline comment${count === 1 ? "" : "s"}?`,
+        `Pinned to head commit ${shortHash(input.head_oid)} — if new commits were pushed, GitHub refuses instead of anchoring comments on stale lines.`,
+        input.body.trim() ? `Review summary:\n${input.body.trim()}` : "No summary text.",
+        published,
+      ];
+      return {
+        title: input.verdict === "approve" ? "Approve & Publish Inline Review" : "Publish Review to GitHub",
+        message: lines.join("\n\n"),
+        confirmLabel: input.verdict === "approve" ? "Approve & Publish" : "Publish Review",
         destructive: false,
       };
     }

@@ -198,6 +198,50 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Issue comments, submitted reviews, and inline review threads for one pull request
+/// via `gh api graphql`. Read-only and lazily loaded on demand.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_threads(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestThreads, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_threads(&repo_path, number)).await
+}
+
+/// On-demand unified patch for a single file in a pull request via `gh api`.
+/// Read-only; used when the bulk diff exceeded `MAX_PR_DIFF_BYTES`.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_file_diff(
+    repo_path: String,
+    number: u64,
+    file_path: String,
+) -> Result<crate::github::PullRequestFileDiff, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_file_diff(&repo_path, number, &file_path))
+        .await
+}
+
+/// Publishes a pull request review with optional inline line comments via
+/// `gh api --method POST repos/{owner}/{repo}/pulls/{number}/reviews --input -`,
+/// pinned to `head_oid`. Builds the exact argv once, judges it through the policy
+/// gate, and executes that same argv.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_submit_review(
+    repo_path: String,
+    input: crate::github::PrSubmitReviewInput,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let payload = crate::github::build_pr_submit_review_payload(&input)?;
+        let argv = crate::github::pr_submit_review_argv(&remote, input.number)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::github::run_pr_submit_review(&repo_path, &argv, &payload)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.

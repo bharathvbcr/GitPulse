@@ -83,5 +83,52 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments"');
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
+    expect(prSource).toContain('data-testid="pr-tab-discussion"');
+    expect(prSource).toContain('data-testid="pr-tab-checks"');
+    expect(prSource).toContain('data-testid="pr-tab-files"');
+    expect(prSource).toContain('data-testid="pr-publish-review-toggle"');
+    expect(prSource).toContain("Publish review to GitHub");
+  });
+
+  it("renders omitted file manifest when diff is truncated and renders GitHub inline review threads", () => {
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        patch: SAMPLE_PATCH,
+        truncated: true,
+        totalBytes: 600 * 1024,
+        manifestFiles: [
+          { path: "src/auth.ts", additions: 1, deletions: 0, status: "modified" },
+          { path: "src/omitted.ts", additions: 42, deletions: 3, status: "modified" },
+        ],
+        onLoadOmittedFile: () => {},
+        reviewThreads: [
+          {
+            id: "PRRT_1",
+            path: "src/auth.ts",
+            line: 11,
+            original_line: 11,
+            side: "RIGHT",
+            is_resolved: false,
+            is_outdated: false,
+            comments: [
+              {
+                id: "PRRC_1",
+                author: "carol",
+                body: "Consider returning Result here",
+                created_at: "2026-11-10T11:00:00Z",
+                url: "https://github.com/acme/repo/pull/42#discussion_r1",
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    expect(body).toContain('data-testid="unified-omitted-files"');
+    expect(body).toContain("src/omitted.ts");
+    expect(body).toContain('data-testid="unified-load-omitted-file"');
+    expect(body).toContain('data-testid="unified-review-thread"');
+    expect(body).toContain("Consider returning Result here");
+    expect(body).toContain("carol");
   });
 });

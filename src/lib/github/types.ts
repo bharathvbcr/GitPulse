@@ -204,6 +204,23 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** Mirrors `PullRequestCheck` in src-tauri/src/github/mod.rs. */
+export interface PullRequestCheck {
+  name: string;
+  status: string;
+  conclusion: string;
+  url: string;
+  workflow: string;
+}
+
+/** Mirrors `PullRequestFileEntry` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFileEntry {
+  path: string;
+  additions: number;
+  deletions: number;
+  status: string;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -225,6 +242,8 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  checks: PullRequestCheck[];
+  files: PullRequestFileEntry[];
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
@@ -233,6 +252,75 @@ export interface PullRequestDiff {
   patch: string;
   truncated: boolean;
   total_bytes: number;
+}
+
+/** Mirrors `PullRequestComment` in src-tauri/src/github/mod.rs. */
+export interface PullRequestComment {
+  id: string;
+  author: string;
+  body: string;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestReviewSummary` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewSummary {
+  id: string;
+  author: string;
+  state: string;
+  body: string;
+  submitted_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestReviewThread` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewThread {
+  id: string;
+  path: string;
+  line: number | null;
+  original_line: number | null;
+  side: string;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  comments: PullRequestComment[];
+}
+
+/** Mirrors `PullRequestThreads` in src-tauri/src/github/mod.rs (`gh api graphql`). */
+export interface PullRequestThreads {
+  number: number;
+  comments: PullRequestComment[];
+  reviews: PullRequestReviewSummary[];
+  review_threads: PullRequestReviewThread[];
+  truncated: boolean;
+}
+
+/** Mirrors `PullRequestFileDiff` in src-tauri/src/github/mod.rs (`gh api`). */
+export interface PullRequestFileDiff {
+  number: number;
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  patch: string;
+  truncated: boolean;
+  total_bytes: number;
+}
+
+/** Mirrors `PrInlineReviewComment` in src-tauri/src/github/mod.rs. */
+export interface PrInlineReviewComment {
+  path: string;
+  line: number;
+  side: string;
+  body: string;
+}
+
+/** Mirrors `PrSubmitReviewInput` in src-tauri/src/github/mod.rs. */
+export interface PrSubmitReviewInput {
+  number: number;
+  verdict: PrReviewVerdict;
+  body: string;
+  head_oid: string;
+  comments: PrInlineReviewComment[];
 }
 
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";

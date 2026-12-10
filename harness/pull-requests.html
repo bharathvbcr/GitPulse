@@ -31,9 +31,19 @@
         body: number === 8 ? LONG_BODY : number === 9 ? "" : "Adds repository search.", body_truncated: number === 8,
         additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN",
         review_decision: number === 7 ? "" : "APPROVED", ci_status: "success",
+        checks: [
+          { name: "Frontend CI", status: "success", conclusion: "SUCCESS", url: "https://github.com/acme/gitpulse/actions/runs/1", workflow: "CI" },
+          { name: "Rust Clippy", status: "failure", conclusion: "FAILURE", url: "https://github.com/acme/gitpulse/actions/runs/2", workflow: "CI" },
+        ],
+        files: [
+          { path: "src/search.ts", additions: 8, deletions: 2, status: "modified" },
+          { path: "src/omitted.ts", additions: 4, deletions: 1, status: "modified" },
+        ],
       });
       const sent = [];
       let views = 0;
+      let threadLoads = 0;
+      let fileDiffLoads = [];
       /** The next action gh refuses, with gh's own words. */
       let refuseNext = null;
       /** #10's first read fails, with gh's words; the read after Try again succeeds. */
@@ -44,6 +54,55 @@
             views += 1;
             if (args.number === 10 && failView10) { failView10 = false; throw new Error("gh: HTTP 502 from api.github.com"); }
             return detail(args.number);
+          case "cmd_github_pr_threads":
+            threadLoads += 1;
+            return {
+              number: args.number,
+              comments: [
+                { id: "IC_1", author: "grace", body: "Looks clean overall!", created_at: "2026-11-10T10:00:00Z", url: "https://github.com/acme/gitpulse/pull/7#issuecomment-1" },
+              ],
+              reviews: [
+                { id: "PRR_1", author: "linus", state: "COMMENTED", body: "Left one inline note.", submitted_at: "2026-11-10T10:30:00Z", url: "https://github.com/acme/gitpulse/pull/7#pullrequestreview-1" },
+              ],
+              review_threads: [
+                {
+                  id: "PRRT_1",
+                  path: "src/search.ts",
+                  line: 2,
+                  original_line: 2,
+                  side: "RIGHT",
+                  is_resolved: false,
+                  is_outdated: false,
+                  comments: [
+                    { id: "PRRC_1", author: "linus", body: "Guard empty queries here.", created_at: "2026-11-10T10:31:00Z", url: "https://github.com/acme/gitpulse/pull/7#discussion_r1" },
+                  ],
+                },
+              ],
+              truncated: false,
+            };
+          case "cmd_github_pr_diff":
+            return {
+              number: args.number,
+              patch: "diff --git a/src/search.ts b/src/search.ts\n--- a/src/search.ts\n+++ b/src/search.ts\n@@ -1,2 +1,3 @@\n export function search(q: string) {\n+  if (!q) return [];\n   return [q];\n }\n",
+              truncated: true,
+              total_bytes: 600 * 1024,
+            };
+          case "cmd_github_pr_file_diff":
+            fileDiffLoads.push(args.filePath);
+            return {
+              number: args.number,
+              path: args.filePath,
+              status: "modified",
+              additions: 4,
+              deletions: 1,
+              patch: `diff --git a/${args.filePath} b/${args.filePath}\n--- a/${args.filePath}\n+++ b/${args.filePath}\n@@ -1,1 +1,2 @@\n export const ok = true;\n+export const loadedOnDemand = true;\n`,
+              truncated: false,
+              total_bytes: 140,
+            };
+          case "cmd_github_pr_submit_review":
+            if (refuseNext) { const message = refuseNext; refuseNext = null; throw new Error(message); }
+            sent.push({ kind: "submit_review", input: args.input });
+            return { policy: null, output: "Review submitted" };
           case "cmd_github_pr_action":
             if (refuseNext) { const message = refuseNext; refuseNext = null; throw new Error(message); }
             sent.push(args.action);
@@ -220,6 +279,32 @@
             sent.at(-1).kind === "worktree" && sent.at(-1).number === 9 &&
             sent.at(-1).cowCaches === true && sent.at(-1).runHooks === false &&
             sent.filter(action => action.kind === "checkout").length === 1);
+
+          // --- tabs: Checks, Discussion (lazy), Files (omitted manifest + inline threads) ---
+          check("initial PR detail load does not eagerly fetch discussion threads", () => threadLoads === 0);
+          open.querySelector('[data-testid="pr-tab-checks"]').click();
+          await until(() => !!open.querySelector('[data-testid="pr-checks-panel"]'));
+          check("Checks tab lists every statusCheckRollup item with status", () => {
+            const text = open.querySelector('[data-testid="pr-checks-panel"]').textContent;
+            return text.includes("Frontend CI") && text.includes("Rust Clippy") && text.includes("failure");
+          });
+          open.querySelector('[data-testid="pr-tab-discussion"]').click();
+          await until(() => open.querySelector('[data-testid="pr-discussion-panel"]')?.textContent.includes("Guard empty queries here."));
+          check("Discussion tab lazily loads comments, reviews, and inline threads", () => {
+            const text = open.querySelector('[data-testid="pr-discussion-panel"]').textContent;
+            return threadLoads === 1 && text.includes("Looks clean overall!") && text.includes("Left one inline note.") && text.includes("src/search.ts:2");
+          });
+          open.querySelector('[data-testid="pr-tab-files"]').click();
+          await until(() => !!open.querySelector('[data-testid="unified-omitted-files"]'));
+          check("Files tab renders inline threads and omitted file manifest", () =>
+            open.textContent.includes("Guard empty queries here.") &&
+            open.querySelector('[data-testid="unified-omitted-files"]').textContent.includes("src/omitted.ts"));
+          open.querySelector('[data-testid="unified-load-omitted-file"]').click();
+          await until(() => open.textContent.includes("loadedOnDemand"));
+          check("clicking an omitted file loads its patch on demand", () =>
+            fileDiffLoads.includes("src/omitted.ts") && open.textContent.includes("loadedOnDemand"));
+          open.querySelector('[data-testid="pr-tab-overview"]').click();
+          await tick();
 
           check("no unhandled runtime errors", () => errors.length === 0);
           report();
