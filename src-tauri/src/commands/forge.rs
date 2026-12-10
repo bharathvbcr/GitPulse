@@ -198,9 +198,20 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
-/// Creates, reviews or merges a pull request through gh. Each is published
-/// on GitHub, so the frontend confirms first. The argv is built once, judged,
-/// and that same argv is what runs.
+/// Review comments for one pull request, grouped into threads via GitHub's
+/// REST API (`GET repos/{owner}/{repo}/pulls/{number}/comments`). Read-only
+/// and ungated, like [`cmd_github_pr_view`] and [`cmd_github_pr_diff`].
+#[tauri::command(async)]
+pub async fn cmd_github_pr_comments(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestComments, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_comments(&repo_path, number)).await
+}
+
+/// Creates, reviews, replies to review comments, or merges a pull request
+/// through gh. Each is published on GitHub, so the frontend confirms first.
+/// The argv is built once, judged, and that same argv is what runs.
 #[tauri::command(async)]
 pub async fn cmd_github_pr_action(
     repo_path: String,
@@ -214,9 +225,10 @@ pub async fn cmd_github_pr_action(
             _ => None,
         };
         let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
+        let stdin = crate::github::pr_action_stdin(&action)?;
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = crate::github::run_pr_action(&repo_path, &argv)?;
+        let output = crate::github::run_pr_action_with_stdin(&repo_path, &argv, stdin.as_deref())?;
         Ok(Guarded { policy, output })
     })
     .await

@@ -235,13 +235,64 @@ export interface PullRequestDiff {
   total_bytes: number;
 }
 
+/** Mirrors `PrReviewComment` in src-tauri/src/github/mod.rs (REST review comment). */
+export interface PrReviewComment {
+  id: number;
+  in_reply_to_id: number | null;
+  author: string;
+  body: string;
+  path: string;
+  line: number | null;
+  start_line: number | null;
+  side: string;
+  created_at: string;
+  updated_at: string;
+  html_url: string;
+}
+
+/** Mirrors `PrReviewThread` in src-tauri/src/github/mod.rs (grouped by `in_reply_to_id`). */
+export interface PrReviewThread {
+  id: number;
+  path: string;
+  line: number | null;
+  start_line: number | null;
+  side: string;
+  html_url: string;
+  root: PrReviewComment;
+  replies: PrReviewComment[];
+}
+
+/** Mirrors `PullRequestComments` in src-tauri/src/github/mod.rs (`cmd_github_pr_comments`). */
+export interface PullRequestComments {
+  number: number;
+  threads: PrReviewThread[];
+  truncated: boolean;
+}
+
+/** Mirrors `PrInlineComment` in src-tauri/src/github/mod.rs. */
+export interface PrInlineComment {
+  path: string;
+  line: number;
+  start_line?: number;
+  side: string;
+  body: string;
+}
+
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
-  | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
+  | {
+      kind: "review";
+      number: number;
+      verdict: PrReviewVerdict;
+      body: string;
+      head_oid?: string | null;
+      comments?: PrInlineComment[];
+    }
+  | { kind: "reply_to_review_comment"; number: number; comment_id: number; body: string }
   | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
 
 /**

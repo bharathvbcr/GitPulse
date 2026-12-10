@@ -165,14 +165,34 @@ export function describePrAction(
       };
     case "review": {
       const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const inlineCount = action.comments?.length ?? 0;
+      const lines = [
+        `${VERDICT_LABEL[action.verdict]} ${subject}?`,
+        action.body.trim() ? `Review text:\n${action.body.trim()}` : "No review text.",
+      ];
+      if (inlineCount > 0) {
+        lines.push(
+          `Includes ${inlineCount} inline comment${inlineCount === 1 ? "" : "s"} anchored to the diff.`,
+        );
+      }
+      lines.push(published);
       return {
         title: action.verdict === "approve" ? "Approve Pull Request" : "Submit Review",
+        message: lines.join("\n\n"),
+        confirmLabel: action.verdict === "approve" ? "Approve" : "Submit Review",
+        destructive: false,
+      };
+    }
+    case "reply_to_review_comment": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      return {
+        title: "Reply to Review Comment",
         message: [
-          `${VERDICT_LABEL[action.verdict]} ${subject}?`,
-          action.body.trim() ? `Review text:\n${action.body.trim()}` : "No review text.",
+          `Post a reply on ${subject}?`,
+          `Reply text:\n${action.body.trim()}`,
           published,
         ].join("\n\n"),
-        confirmLabel: action.verdict === "approve" ? "Approve" : "Submit Review",
+        confirmLabel: "Post Reply",
         destructive: false,
       };
     }

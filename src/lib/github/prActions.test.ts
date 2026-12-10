@@ -37,12 +37,44 @@ describe("describePrAction", () => {
     for (const action of [
       { kind: "create", title: "t", body: "", base: "main", draft: false } as const,
       { kind: "review", number: 7, verdict: "approve", body: "" } as const,
+      { kind: "reply_to_review_comment", number: 7, comment_id: 99, body: "Done" } as const,
       { kind: "merge", number: 7, method: "squash", delete_branch: false, head_oid: pr.head_oid } as const,
     ]) {
       expect(describePrAction(action, "acme/gitpulse", { pr, headBranch: "feat/x" }).message).toContain(
         "published on GitHub (acme/gitpulse)",
       );
     }
+  });
+
+  it("lists the inline comment count in the review confirmation modal and describes replies", () => {
+    const inlineReview = describePrAction(
+      {
+        kind: "review",
+        number: 7,
+        verdict: "comment",
+        body: "Two small notes",
+        head_oid: pr.head_oid,
+        comments: [
+          { path: "src/a.ts", line: 10, side: "RIGHT", body: "nit 1" },
+          { path: "src/b.ts", line: 20, side: "LEFT", body: "nit 2" },
+        ],
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(inlineReview.message).toContain("Includes 2 inline comments anchored to the diff.");
+    expect(inlineReview.destructive).toBe(false);
+
+    const reply = describePrAction(
+      { kind: "reply_to_review_comment", number: 7, comment_id: 42, body: "Fixed in latest push" },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(reply.title).toBe("Reply to Review Comment");
+    expect(reply.confirmLabel).toBe("Post Reply");
+    expect(reply.message).toContain("Post a reply on #7 Add search?");
+    expect(reply.message).toContain("Fixed in latest push");
+    expect(reply.destructive).toBe(false);
   });
 
   it("names the pinned head and the branch deletion on a merge, and marks it destructive", () => {

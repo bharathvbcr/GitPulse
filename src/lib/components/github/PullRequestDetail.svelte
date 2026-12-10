@@ -22,7 +22,16 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrInlineComment,
+    PrMergeMethod,
+    PrReviewThread,
+    PrReviewVerdict,
+    PullRequestComments,
+    PullRequestDetail,
+    PullRequestDiff,
+  } from "../../github/types";
+  import { openExternal } from "../../desktop/openExternal";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -72,6 +81,14 @@
 
   let detail = $state<PullRequestDetail | null>(null);
   let loadError = $state<string | null>(null);
+  let comments = $state<PullRequestComments | null>(null);
+  let commentsLoading = $state(false);
+  let commentsError = $state<string | null>(null);
+  let commentsExpanded = $state(true);
+  let commentsGuard: AsyncGuard | null = null;
+  let replyingToId = $state<number | null>(null);
+  let replyBody = $state("");
+  let includeInlineComments = $state(true);
   let actionError = $state<string | null>(null);
   let busy = $state(false);
   let reviewBody = $state("");
@@ -103,13 +120,46 @@
     }
   }
 
+  async function loadComments() {
+    commentsGuard?.cancel();
+    const guard = createAsyncGuard();
+    commentsGuard = guard;
+    commentsLoading = true;
+    commentsError = null;
+    try {
+      const next = await invoke<PullRequestComments>("cmd_github_pr_comments", { repoPath, number });
+      if (guard.isLive()) comments = next;
+    } catch (error) {
+      if (guard.isLive()) commentsError = failure("load", `#${number} review comments`, error);
+    } finally {
+      if (guard.isLive()) commentsLoading = false;
+    }
+  }
+
   $effect(() => {
-    void number;
+    void `${repoPath}:${number}`;
+    comments = null;
+    commentsError = null;
+    replyingToId = null;
+    replyBody = "";
     void load();
-    return () => inflight?.cancel();
+    void loadComments();
+    return () => {
+      inflight?.cancel();
+      commentsGuard?.cancel();
+    };
   });
 
   const open = $derived(detail?.state === "OPEN");
+
+  function formatThreadAnchor(thread: PrReviewThread): string {
+    const path = thread.path || "General";
+    if (thread.line === null) return path;
+    if (thread.start_line !== null && thread.start_line < thread.line) {
+      return `${path}:${thread.start_line}-${thread.line}`;
+    }
+    return `${path}:${thread.line}`;
+  }
 
   async function run(action: Parameters<typeof confirmAndRunPrAction>[1], done: string) {
     if (busy) return;
@@ -118,15 +168,26 @@
     try {
       const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
       if (!result) return;
-      reviewBody = "";
+      if (action.kind === "review") {
+        reviewBody = "";
+        if (action.comments && action.comments.length > 0) {
+          reviewCommentsStore.clearScope(reviewScopeKey);
+        }
+      } else if (action.kind === "reply_to_review_comment") {
+        replyingToId = null;
+        replyBody = "";
+      }
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
       // The list reload may drop this pull request and unmount the row; the
       // effect's teardown then cancels this read, so it is not wasted work.
-      await load();
+      await Promise.all([load(), loadComments()]);
     } catch (error) {
-      actionError = action.kind === "merge"
-        ? failure("merge", `#${number}`, error)
-        : failure("submit", "the review", error);
+      actionError =
+        action.kind === "merge"
+          ? failure("merge", `#${number}`, error)
+          : action.kind === "reply_to_review_comment"
+            ? failure("post", "the reply", error)
+            : failure("submit", "the review", error);
     } finally {
       busy = false;
     }
@@ -161,7 +222,36 @@
   }
 
   function review(verdict: PrReviewVerdict) {
-    void run({ kind: "review", number, verdict, body: reviewBody }, "Review submitted.");
+    const inlineComments: PrInlineComment[] =
+      includeInlineComments && prComments.length > 0
+        ? prComments.map((comment) => ({
+            path: comment.filePath,
+            line: comment.endLine,
+            ...(comment.endLine > comment.startLine ? { start_line: comment.startLine } : {}),
+            side: comment.side === "old" ? "LEFT" : "RIGHT",
+            body: comment.note,
+          }))
+        : [];
+    const action =
+      inlineComments.length > 0
+        ? {
+            kind: "review" as const,
+            number,
+            verdict,
+            body: reviewBody,
+            head_oid: detail?.head_oid ?? null,
+            comments: inlineComments,
+          }
+        : { kind: "review" as const, number, verdict, body: reviewBody };
+    void run(action, "Review submitted.");
+  }
+
+  function postReply(commentId: number) {
+    if (!replyBody.trim()) return;
+    void run(
+      { kind: "reply_to_review_comment", number, comment_id: commentId, body: replyBody },
+      "Reply posted.",
+    );
   }
 
   function merge() {
@@ -181,6 +271,9 @@
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  const canSubmitReviewWithBodyOrInline = $derived(
+    reviewBody.trim().length > 0 || (includeInlineComments && prComments.length > 0),
+  );
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
@@ -383,6 +476,127 @@
       <div class="text-textMuted italic">No description.</div>
     {/if}
 
+    <div class="rounded-lg border border-edge bg-background/40 p-2.5 space-y-2" data-testid="pr-review-threads-card">
+      <div class="flex items-center justify-between gap-2">
+        <button
+          type="button"
+          class="flex items-center gap-1.5 text-left font-medium text-textPrimary"
+          aria-expanded={commentsExpanded}
+          data-testid="pr-review-threads-toggle"
+          onclick={() => (commentsExpanded = !commentsExpanded)}
+        >
+          <span class="text-micro text-textMuted font-mono">{commentsExpanded ? "▾" : "▸"}</span>
+          <span>Review comments</span>
+          {#if comments}
+            <span class="gp-chip" data-tone="neutral">{comments.threads.length}</span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="ghost"
+          data-size="sm"
+          disabled={commentsLoading}
+          onclick={() => void loadComments()}
+        >Refresh</button>
+      </div>
+      {#if commentsExpanded}
+        {#if commentsError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert" data-testid="pr-review-threads-error">
+            <span class="min-w-0 flex-1">{commentsError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadComments()}>Try again</button>
+          </div>
+        {:else if commentsLoading && !comments}
+          <Skeleton variant="text" count={2} />
+        {:else if comments && comments.threads.length === 0}
+          <div class="text-meta text-textMuted italic">No review comments yet.</div>
+        {:else if comments}
+          <div class="space-y-2.5">
+            {#each comments.threads as thread (thread.id)}
+              <div class="rounded-lg border border-edge/80 bg-background/60 p-2.5 space-y-2" data-testid="pr-review-thread">
+                <div class="flex flex-wrap items-center gap-2 text-meta">
+                  <span class="gp-chip font-mono" data-tone="neutral" data-testid="pr-review-thread-anchor">
+                    {formatThreadAnchor(thread)}
+                  </span>
+                  <span class="font-mono text-textMuted">@{thread.root.author || "unknown"}</span>
+                  <button
+                    type="button"
+                    class="gp-btn ml-auto"
+                    data-variant="ghost"
+                    data-size="sm"
+                    title="Open on GitHub to resolve or view this thread"
+                    onclick={() => void openExternal(thread.html_url || detail.url)}
+                  >Open on GitHub</button>
+                </div>
+                <div class="whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{thread.root.body}</div>
+                {#if thread.replies.length > 0}
+                  <div class="pl-3 border-l border-edge space-y-2">
+                    {#each thread.replies as reply (reply.id)}
+                      <div class="space-y-0.5" data-testid="pr-review-thread-reply">
+                        <div class="text-meta font-mono text-textMuted">@{reply.author || "unknown"}</div>
+                        <div class="whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{reply.body}</div>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+                {#if open}
+                  {#if replyingToId === thread.id}
+                    <div class="space-y-1.5 pt-1" data-testid="pr-review-reply-form">
+                      <textarea
+                        class="gp-field-multi w-full min-h-14 font-sans"
+                        placeholder="Write a reply…"
+                        aria-label="Reply to review comment on {formatThreadAnchor(thread)}"
+                        bind:value={replyBody}
+                        disabled={busy || locked}
+                      ></textarea>
+                      <div class="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-variant="primary"
+                          data-size="sm"
+                          disabled={busy || locked || !replyBody.trim()}
+                          onclick={() => postReply(thread.id)}
+                        >Post reply…</button>
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-variant="ghost"
+                          data-size="sm"
+                          disabled={busy || locked}
+                          onclick={() => {
+                            replyingToId = null;
+                            replyBody = "";
+                          }}
+                        >Cancel</button>
+                      </div>
+                    </div>
+                  {:else}
+                    <div>
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        disabled={busy || locked}
+                        data-testid="pr-review-reply-btn"
+                        onclick={() => {
+                          replyingToId = thread.id;
+                          replyBody = "";
+                        }}
+                      >Reply</button>
+                    </div>
+                  {/if}
+                {/if}
+              </div>
+            {/each}
+            {#if comments.truncated}
+              <div class="text-meta text-warn">Showing the first 100 review comments; open on GitHub for the rest.</div>
+            {/if}
+          </div>
+        {/if}
+      {/if}
+    </div>
+
     <div class="flex flex-wrap gap-1.5">
       <button
         type="button"
@@ -404,15 +618,26 @@
       <div class="space-y-1.5">
         <textarea
           class="gp-field-multi w-full min-h-16 font-sans"
-          placeholder="Review comment (required to comment or request changes)"
+          placeholder="Review comment (required to comment or request changes unless inline comments are included)"
           aria-label="Review comment for #{number}"
           bind:value={reviewBody}
           disabled={busy || locked}
         ></textarea>
+        {#if prComments.length > 0}
+          <label class="flex items-center gap-1.5 text-meta text-textMuted" data-testid="pr-include-inline-comments">
+            <Checkbox
+              ariaLabel="Include {prComments.length} inline comment{prComments.length === 1 ? '' : 's'}"
+              checked={includeInlineComments}
+              disabled={busy || locked}
+              onchange={(next) => (includeInlineComments = next)}
+            />
+            <span>Include {prComments.length} inline comment{prComments.length === 1 ? "" : "s"}</span>
+          </label>
+        {/if}
         <div class="flex flex-wrap gap-1.5">
           <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("comment")}>Comment…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !canSubmitReviewWithBodyOrInline} onclick={() => review("comment")}>Comment…</button>
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !canSubmitReviewWithBodyOrInline} onclick={() => review("request_changes")}>Request changes…</button>
         </div>
       </div>
       <div class="flex flex-wrap items-center gap-2 pt-3">

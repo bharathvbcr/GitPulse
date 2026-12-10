@@ -84,4 +84,15 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
   });
+
+  it("wires REST review comments feed, reply action, and inline review toggle in Overview", () => {
+    const prSource = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(prSource).toContain('invoke<PullRequestComments>("cmd_github_pr_comments"');
+    expect(prSource).toContain('data-testid="pr-review-threads-card"');
+    expect(prSource).toContain('data-testid="pr-review-threads-error"');
+    expect(prSource).toContain("Open on GitHub");
+    expect(prSource).toContain('kind: "reply_to_review_comment"');
+    expect(prSource).toContain('data-testid="pr-include-inline-comments"');
+    expect(prSource).toContain("Include {prComments.length} inline comment");
+  });
 });

@@ -38,15 +38,77 @@
       let refuseNext = null;
       /** #10's first read fails, with gh's words; the read after Try again succeeds. */
       let failView10 = true;
+      /** #8's first review comments fetch fails; clicking Try again recovers. */
+      let failComments8 = true;
+      const pr7Threads = [
+        {
+          id: 101,
+          path: "src/search.ts",
+          line: 14,
+          start_line: null,
+          side: "RIGHT",
+          html_url: "https://github.com/acme/gitpulse/pull/7#discussion_r101",
+          root: {
+            id: 101,
+            in_reply_to_id: null,
+            author: "grace",
+            body: "Should this debounce rapid keystrokes?",
+            path: "src/search.ts",
+            line: 14,
+            start_line: null,
+            side: "RIGHT",
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:00Z",
+            html_url: "https://github.com/acme/gitpulse/pull/7#discussion_r101",
+          },
+          replies: [
+            {
+              id: 102,
+              in_reply_to_id: 101,
+              author: "ada",
+              body: "Good point, adding 150ms debounce.",
+              path: "src/search.ts",
+              line: 14,
+              start_line: null,
+              side: "RIGHT",
+              created_at: "2026-01-01T00:05:00Z",
+              updated_at: "2026-01-01T00:05:00Z",
+              html_url: "https://github.com/acme/gitpulse/pull/7#discussion_r102",
+            },
+          ],
+        },
+      ];
       mockIPC((cmd, args) => {
         switch (cmd) {
           case "cmd_github_pr_view":
             views += 1;
             if (args.number === 10 && failView10) { failView10 = false; throw new Error("gh: HTTP 502 from api.github.com"); }
             return detail(args.number);
+          case "cmd_github_pr_comments":
+            if (args.number === 8 && failComments8) { failComments8 = false; throw new Error("gh: HTTP 503 service unavailable"); }
+            return {
+              number: args.number,
+              threads: args.number === 7 ? structuredClone(pr7Threads) : [],
+              truncated: false,
+            };
           case "cmd_github_pr_action":
             if (refuseNext) { const message = refuseNext; refuseNext = null; throw new Error(message); }
             sent.push(args.action);
+            if (args.action.kind === "reply_to_review_comment" && args.action.number === 7) {
+              pr7Threads[0].replies.push({
+                id: 103,
+                in_reply_to_id: args.action.comment_id,
+                author: "you",
+                body: args.action.body,
+                path: "src/search.ts",
+                line: 14,
+                start_line: null,
+                side: "RIGHT",
+                created_at: "2026-01-01T00:10:00Z",
+                updated_at: "2026-01-01T00:10:00Z",
+                html_url: "https://github.com/acme/gitpulse/pull/7#discussion_r103",
+              });
+            }
             return { policy: null, output: `done ${args.action.kind}` };
           case "cmd_github_open_pr_worktree":
             sent.push({ kind: "worktree", number: args.number, cowCaches: args.cowCaches, runHooks: args.runHooks });
@@ -74,6 +136,7 @@
       const { mount, tick } = await import("svelte");
       const { get } = await import("svelte/store");
       const { promptState, completePrompt } = await import("../src/lib/stores/modalStore");
+      const { reviewCommentsStore } = await import("../src/lib/diff/reviewComments");
       const { createChecks } = await import("./checks.ts");
       const Host = (await import("./PullRequestHost.svelte")).default;
       let changed = 0;
@@ -220,6 +283,75 @@
             sent.at(-1).kind === "worktree" && sent.at(-1).number === 9 &&
             sent.at(-1).cowCaches === true && sent.at(-1).runHooks === false &&
             sent.filter(action => action.kind === "checkout").length === 1);
+
+          // --- review comments feed, error retry, reply, and inline comments ---
+          await until(() => open.textContent.includes("src/search.ts:14"));
+          check("overview loads and groups review comment threads with file and line badges", () =>
+            open.textContent.includes("src/search.ts:14") &&
+            open.textContent.includes("@grace") &&
+            open.textContent.includes("Should this debounce rapid keystrokes?") &&
+            open.textContent.includes("@ada") &&
+            open.textContent.includes("Open on GitHub"));
+
+          await until(() => !!pane(8).querySelector('[data-testid="pr-review-threads-error"]'));
+          check("failed review comments fetch surfaces an explicit error banner with Try again", () =>
+            pane(8).querySelector('[data-testid="pr-review-threads-error"]').textContent.includes("HTTP 503") &&
+            !!button(pane(8).querySelector('[data-testid="pr-review-threads-error"]'), "Try again"));
+          button(pane(8).querySelector('[data-testid="pr-review-threads-error"]'), "Try again").click();
+          await until(() => pane(8).textContent.includes("No review comments yet."));
+          check("clicking Try again on review comments recovers cleanly", () =>
+            !pane(8).querySelector('[data-testid="pr-review-threads-error"]'));
+
+          const sentBeforeReply = sent.length;
+          open.querySelector('[data-testid="pr-review-reply-btn"]').click();
+          await tick();
+          await set(open.querySelector('[data-testid="pr-review-reply-form"] textarea'), "Added debounce in latest push");
+          button(open, "Post reply…").click();
+          await until(() => !!prompt());
+          check("reply confirms before posting to GitHub", () =>
+            prompt().options.title === "Reply to Review Comment" &&
+            prompt().options.message.includes("Added debounce in latest push") &&
+            sent.length === sentBeforeReply);
+          completePrompt(true);
+          await until(() => sent.length === sentBeforeReply + 1 && open.textContent.includes("Added debounce in latest push"));
+          check("confirmed reply sends reply_to_review_comment and appears after reload", () =>
+            sent.at(-1).kind === "reply_to_review_comment" &&
+            sent.at(-1).comment_id === 101 &&
+            sent.at(-1).body === "Added debounce in latest push");
+
+          // Queue an inline comment and verify Overview review form publishes it.
+          const scopeKey7 = `pr:/fixture/GitPulse:7:${HEAD}`;
+          reviewCommentsStore.add({
+            scopeKey: scopeKey7,
+            filePath: "src/search.ts",
+            startLine: 18,
+            endLine: 20,
+            side: "new",
+            snippet: "return results;",
+            note: "Guard empty query",
+          });
+          await tick();
+          await until(() => !!open.querySelector('[data-testid="pr-include-inline-comments"]'));
+          check("overview review form shows Include N inline comments toggle and enables Comment", () =>
+            open.querySelector('[data-testid="pr-include-inline-comments"]').textContent.includes("Include 1 inline comment") &&
+            !button(open, "Comment…").disabled);
+          const sentBeforeInline = sent.length;
+          button(open, "Comment…").click();
+          await until(() => !!prompt());
+          check("review confirmation lists inline comment count before publishing", () =>
+            prompt().options.message.includes("Includes 1 inline comment anchored to the diff.") &&
+            sent.length === sentBeforeInline);
+          completePrompt(true);
+          await until(() => sent.length === sentBeforeInline + 1);
+          check("submitting review with inline comments sends head_oid and comments and clears store", () =>
+            sent.at(-1).kind === "review" &&
+            sent.at(-1).head_oid === HEAD &&
+            sent.at(-1).comments?.length === 1 &&
+            sent.at(-1).comments[0].path === "src/search.ts" &&
+            sent.at(-1).comments[0].start_line === 18 &&
+            sent.at(-1).comments[0].line === 20 &&
+            sent.at(-1).comments[0].side === "RIGHT" &&
+            reviewCommentsStore.forScope(scopeKey7).length === 0);
 
           check("no unhandled runtime errors", () => errors.length === 0);
           report();
