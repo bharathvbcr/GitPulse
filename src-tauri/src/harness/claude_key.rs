@@ -220,7 +220,8 @@ pub(crate) fn validate_setup_token(raw: &str) -> Result<&str, String> {
     Ok(token)
 }
 
-/// The program and item store of the login Keychain, or `None` off macOS.
+/// The legacy `security` CLI path (macOS only; empty elsewhere) and in-process
+/// OS keychain item store, or `None` on unsupported platforms.
 fn system_backend() -> Option<(PathBuf, Arc<dyn GenericPasswords>)> {
     #[cfg(target_os = "macos")]
     {
@@ -229,7 +230,11 @@ fn system_backend() -> Option<(PathBuf, Arc<dyn GenericPasswords>)> {
             Arc::new(crate::secitem::SecItems),
         ))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        Some((PathBuf::new(), Arc::new(crate::secitem::SecItems)))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
     }
@@ -268,10 +273,12 @@ impl Keychain {
                 "The Claude API key cannot use the login Keychain: {why}"
             ));
         }
-        // Keychain storage exists only on macOS; on any other platform every
-        // operation is refused rather than silently storing nothing.
-        let (program, items) =
-            backend().ok_or("Saving a Claude API key needs the macOS Keychain.")?;
+        // Keychain storage requires a supported OS credential store; on any
+        // unsupported platform every operation is refused rather than silently
+        // storing nothing or falling back to a plaintext file.
+        let (program, items) = backend().ok_or(
+            "Saving a Claude API key needs an OS Keychain (macOS Keychain, Linux Secret Service, or Windows Credential Manager).",
+        )?;
         Ok(Self { program, items })
     }
 
@@ -390,6 +397,9 @@ impl Keychain {
                     None => return Ok(None),
                 }
             } else {
+                if self.program.as_os_str().is_empty() {
+                    return Ok(None);
+                }
                 let (ok, stdout, stderr, code) = self.run_with_code(
                     &[
                         "find-generic-password",
@@ -456,6 +466,9 @@ impl Keychain {
                 format!("Could not check the {} in the Keychain: {e}", item.what).into()
             });
         }
+        if self.program.as_os_str().is_empty() {
+            return Ok(false);
+        }
         let (ok, _, stderr, code) = self.run_with_code(
             &["find-generic-password", "-s", service, "-a", item.account],
             None,
@@ -501,6 +514,9 @@ impl Keychain {
             return self.items.delete(service, item.account).map_err(|e| {
                 format!("Could not remove the {} from the Keychain: {e}", item.what).into()
             });
+        }
+        if self.program.as_os_str().is_empty() {
+            return Ok(());
         }
         let (ok, _, stderr, code) = self.run_with_code(
             &["delete-generic-password", "-s", service, "-a", item.account],

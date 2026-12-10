@@ -17,6 +17,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+/// Compile-time crypto audit approval flag. Remains `false` until external
+/// cryptography audit sign-off (`[T-11]`) completes.
+pub const CRYPTO_AUDIT_APPROVED: bool = false;
+
+/// E2EE secret-vault features gated by `CRYPTO_AUDIT_APPROVED` (fail-closed).
+pub const CRYPTO_AUDIT_GATED_FEATURES: &[&str] = &["secrets_vault", "space_secrets"];
+
 /// Exit code emitted by `wayloded --relay` when tier is `free` or remote
 /// control opt-in is disabled. Guaranteed before opening any socket/network.
 pub const EXIT_CODE_FREE_OR_DISABLED: i32 = 4;
@@ -235,6 +242,10 @@ pub struct RemoteControlConfig {
     /// for non-loopback URLs.
     #[serde(default)]
     pub allow_insecure_loopback: bool,
+    /// Explicit preview opt-in for unreviewed E2EE crypto features (`secrets_vault`,
+    /// `space_secrets`). Fail-closed (`false`) by default until `CRYPTO_AUDIT_APPROVED`.
+    #[serde(default)]
+    pub allow_unreviewed_crypto: bool,
 }
 
 fn default_keychain_access_group() -> String {
@@ -253,6 +264,7 @@ impl Default for RemoteControlConfig {
             org_policy_bundle: None,
             workspace_roots: Vec::new(),
             allow_insecure_loopback: false,
+            allow_unreviewed_crypto: false,
         }
     }
 }
@@ -342,6 +354,8 @@ pub struct EffectiveRelayConfig {
 pub enum RelayGateError {
     /// Hard Free/Local invariant: exit code `4`, zero sockets/network opened.
     FreeOrDisabled(String),
+    /// E2EE crypto audit gate is active (`CRYPTO_AUDIT_APPROVED == false`).
+    CryptoAuditGateActive(String),
     /// Enterprise policy bundle missing signature / expired / invalid.
     InvalidEnterpriseBundle(String),
     /// Invalid or insecure relay URL.
@@ -351,7 +365,9 @@ pub enum RelayGateError {
 impl RelayGateError {
     pub fn exit_code(&self) -> i32 {
         match self {
-            RelayGateError::FreeOrDisabled(_) => EXIT_CODE_FREE_OR_DISABLED,
+            RelayGateError::FreeOrDisabled(_) | RelayGateError::CryptoAuditGateActive(_) => {
+                EXIT_CODE_FREE_OR_DISABLED
+            }
             RelayGateError::InvalidEnterpriseBundle(_) | RelayGateError::InvalidRelayUrl(_) => 1,
         }
     }
@@ -361,10 +377,39 @@ impl std::fmt::Display for RelayGateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RelayGateError::FreeOrDisabled(msg)
+            | RelayGateError::CryptoAuditGateActive(msg)
             | RelayGateError::InvalidEnterpriseBundle(msg)
             | RelayGateError::InvalidRelayUrl(msg) => f.write_str(msg),
         }
     }
+}
+
+/// Enforces the E2EE crypto-audit gate fail-closed for sealed customer payloads.
+pub fn evaluate_crypto_audit_gate(cfg: &RemoteControlConfig) -> Result<(), RelayGateError> {
+    if !CRYPTO_AUDIT_APPROVED && !cfg.allow_unreviewed_crypto {
+        return Err(RelayGateError::CryptoAuditGateActive(
+            "E2EE crypto audit gate is active: set allow_unreviewed_crypto=true to acknowledge unreviewed cryptography"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Enforces the fail-closed E2EE crypto-audit gate for a specific feature
+/// (`secrets_vault`, `space_secrets`).
+pub fn require_crypto_audit_gate(
+    feature_id: &str,
+    allow_unreviewed_crypto: bool,
+) -> Result<(), RelayGateError> {
+    if CRYPTO_AUDIT_GATED_FEATURES.contains(&feature_id)
+        && !CRYPTO_AUDIT_APPROVED
+        && !allow_unreviewed_crypto
+    {
+        return Err(RelayGateError::CryptoAuditGateActive(format!(
+            "E2EE crypto audit gate is active for '{feature_id}': external crypto audit sign-off is required or set allow_unreviewed_crypto=true"
+        )));
+    }
+    Ok(())
 }
 
 impl std::error::Error for RelayGateError {}
@@ -658,11 +703,46 @@ pub fn probe_keychain_status(access_group: &str) -> KeychainStatus {
     {
         macos_keychain_probe::probe(access_group)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        match crate::secitem::probe_status() {
+            crate::secitem::KeychainProbeState::Unlocked => KeychainStatus::Unlocked {
+                access_group: access_group.to_string(),
+            },
+            crate::secitem::KeychainProbeState::Locked(reason) => {
+                KeychainStatus::KeychainLocked { reason }
+            }
+            crate::secitem::KeychainProbeState::Unavailable(reason) => {
+                KeychainStatus::Unavailable { reason }
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = access_group;
         KeychainStatus::Unavailable {
             reason: "OS Secret Service trust anchor is not provisioned on this platform".into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod crypto_gate_tests {
+    use super::*;
+
+    #[test]
+    fn crypto_audit_gate_fails_closed_by_default() {
+        assert!(!CRYPTO_AUDIT_APPROVED);
+        let cfg = RemoteControlConfig::default();
+        assert!(!cfg.allow_unreviewed_crypto);
+        let err = evaluate_crypto_audit_gate(&cfg).unwrap_err();
+        assert!(matches!(err, RelayGateError::CryptoAuditGateActive(_)));
+        assert_eq!(err.exit_code(), EXIT_CODE_FREE_OR_DISABLED);
+
+        for feature in ["secrets_vault", "space_secrets"] {
+            let err = require_crypto_audit_gate(feature, false).unwrap_err();
+            assert!(matches!(err, RelayGateError::CryptoAuditGateActive(_)));
+            assert!(require_crypto_audit_gate(feature, true).is_ok());
         }
     }
 }

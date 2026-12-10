@@ -383,6 +383,52 @@ impl FailoverMachine {
     }
 }
 
+/// Keychain secret store backed by the platform OS keychain (`Security.framework`
+/// on macOS, FreeDesktop Secret Service on Linux, Windows Credential Manager on
+/// Windows) through the shared [`crate::secitem`] client.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KeychainHotspotSecrets;
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+impl KeychainHotspotSecrets {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+impl HotspotSecretStore for KeychainHotspotSecrets {
+    fn save_secret(&self, ssid: &str, password: &str) -> Result<(), String> {
+        let ssid = validate_ssid(ssid)?;
+        if password.is_empty() {
+            return Err("Hotspot password cannot be empty.".into());
+        }
+        crate::secitem::SecItems.upsert(KEYCHAIN_SERVICE, ssid, password.as_bytes())
+    }
+
+    fn read_secret(&self, ssid: &str) -> Result<Option<String>, String> {
+        use crate::secitem::GenericPasswords as _;
+        use zeroize::Zeroize as _;
+        let ssid = validate_ssid(ssid)?;
+        crate::secitem::SecItems
+            .read(KEYCHAIN_SERVICE, ssid)?
+            .map(|mut bytes| {
+                let res = String::from_utf8(bytes.clone())
+                    .map_err(|_| "Keychain hotspot secret is not valid UTF-8".to_string());
+                bytes.zeroize();
+                res
+            })
+            .transpose()
+    }
+
+    fn delete_secret(&self, ssid: &str) -> Result<(), String> {
+        use crate::secitem::GenericPasswords as _;
+        let ssid = validate_ssid(ssid)?;
+        crate::secitem::SecItems.delete(KEYCHAIN_SERVICE, ssid)
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
@@ -391,45 +437,6 @@ mod imp {
     use objc2::runtime::{AnyClass, AnyObject, Bool};
     use objc2_foundation::{NSError, NSSet, NSString};
     use std::sync::OnceLock;
-
-    use crate::secitem::{GenericPasswords, SecItems};
-
-    /// Keychain secret store backed directly by `Security.framework` C FFI,
-    /// through the shared [`crate::secitem`] client.
-    #[derive(Debug, Default, Clone, Copy)]
-    pub struct KeychainHotspotSecrets;
-
-    impl KeychainHotspotSecrets {
-        pub const fn new() -> Self {
-            Self
-        }
-    }
-
-    impl HotspotSecretStore for KeychainHotspotSecrets {
-        fn save_secret(&self, ssid: &str, password: &str) -> Result<(), String> {
-            let ssid = validate_ssid(ssid)?;
-            if password.is_empty() {
-                return Err("Hotspot password cannot be empty.".into());
-            }
-            SecItems.upsert(KEYCHAIN_SERVICE, ssid, password.as_bytes())
-        }
-
-        fn read_secret(&self, ssid: &str) -> Result<Option<String>, String> {
-            let ssid = validate_ssid(ssid)?;
-            SecItems
-                .read(KEYCHAIN_SERVICE, ssid)?
-                .map(|bytes| {
-                    String::from_utf8(bytes)
-                        .map_err(|_| "Keychain hotspot secret is not valid UTF-8".to_string())
-                })
-                .transpose()
-        }
-
-        fn delete_secret(&self, ssid: &str) -> Result<(), String> {
-            let ssid = validate_ssid(ssid)?;
-            SecItems.delete(KEYCHAIN_SERVICE, ssid)
-        }
-    }
 
     static CORE_WLAN_LOADED: OnceLock<Result<(), String>> = OnceLock::new();
 
@@ -667,13 +674,13 @@ mod imp {
 #[cfg(target_os = "macos")]
 pub use imp::{
     connect_hotspot_in_process, ensure_corewlan, probe_wifi_status, try_restore_primary_wifi,
-    KeychainHotspotSecrets, WifiStatus,
+    WifiStatus,
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub type PlatformHotspotSecretStore = KeychainHotspotSecrets;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub type PlatformHotspotSecretStore = UnsupportedHotspotSecretStore;
 
 #[cfg(not(target_os = "macos"))]
