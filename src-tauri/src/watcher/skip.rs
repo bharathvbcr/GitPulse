@@ -78,7 +78,7 @@ use std::time::{Duration, Instant};
 /// A kept read older than this is not served. A silently dead stream (or a
 /// global git setting no worktree watch can see) leaves the answer stale for at
 /// most this long; the real read at the cap is also what convicts it.
-pub(crate) const KEPT_STATUS_MAX_AGE: Duration = Duration::from_secs(60);
+pub(crate) const KEPT_STATUS_MAX_AGE: Duration = Duration::from_secs(300);
 /// How long a suspect watch is given for an event to arrive before it is
 /// convicted. The stream's own latency is milliseconds.
 pub(crate) const SUSPECT_GRACE: Duration = Duration::from_secs(3);
@@ -910,6 +910,11 @@ mod portable_tests {
             assert!(line.contains(key), "{line}");
         }
         assert!(line.starts_with("[poll-skip] "));
+    }
+
+    #[test]
+    fn kept_status_max_age_is_300_seconds() {
+        assert_eq!(KEPT_STATUS_MAX_AGE, Duration::from_secs(300));
     }
 }
 

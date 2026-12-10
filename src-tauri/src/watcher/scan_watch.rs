@@ -39,8 +39,9 @@ use std::time::{Duration, Instant};
 pub(crate) const SCAN_WATCH_CAP: usize = 32;
 /// A scan watch nobody asked for in this long is retired.
 pub(crate) const SCAN_WATCH_IDLE: Duration = Duration::from_secs(10 * 60);
-/// How often idle scan watches are looked for when no request arrives.
-const REAP_TICK: Duration = Duration::from_secs(60);
+/// How often idle scan watches are looked for when at least one scan watch is
+/// active and no request arrives.
+const REAP_TICK: Duration = Duration::from_secs(120);
 /// Requests waiting for the registration thread. A full queue drops the ask:
 /// the next scan asks again.
 const QUEUE: usize = 64;
@@ -69,7 +70,7 @@ pub fn install(tabs: &WatcherState) {
     }
     let (tx, rx) = sync_channel::<String>(QUEUE);
     let scan = ScanWatches {
-        state: WatcherState::default(),
+        state: WatcherState::with_visibility(tabs.visibility_flag()),
         tabs: tabs.clone(),
         wanted: Mutex::new(HashMap::new()),
         requests: tx,
@@ -83,16 +84,38 @@ pub fn install(tabs: &WatcherState) {
             return;
         };
         loop {
-            let asked = match rx.recv_timeout(REAP_TICK) {
-                Ok(key) => Some(key),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return,
+            let has_active_watches = !scan.state.watched_roots().is_empty();
+            let Some(asked) = recv_next(&rx, has_active_watches, REAP_TICK) else {
+                return;
             };
             scan.step(asked, Instant::now());
         }
     });
     if let Err(error) = started {
         log::warn!(target: "watcher", "scan watches not started: {error}");
+    }
+}
+
+/// Waits for the next scan-watch request. When zero scan watches are active,
+/// blocks indefinitely on `rx.recv()` so the reaper thread never wakes on idle
+/// ticks; when at least one watch is active, wakes on `reap_tick` to retire
+/// idle watches. Returns `None` when the request channel is closed.
+fn recv_next(
+    rx: &std::sync::mpsc::Receiver<String>,
+    has_active_watches: bool,
+    reap_tick: Duration,
+) -> Option<Option<String>> {
+    if has_active_watches {
+        match rx.recv_timeout(reap_tick) {
+            Ok(key) => Some(Some(key)),
+            Err(RecvTimeoutError::Timeout) => Some(None),
+            Err(RecvTimeoutError::Disconnected) => None,
+        }
+    } else {
+        match rx.recv() {
+            Ok(key) => Some(Some(key)),
+            Err(_) => None,
+        }
     }
 }
 
@@ -310,5 +333,42 @@ mod tests {
         // The unit-test process never runs the app's setup.
         want(Path::new("/definitely/not/installed"));
         assert!(installed().get().is_none());
+    }
+
+    #[test]
+    fn reap_tick_is_120_seconds() {
+        assert_eq!(REAP_TICK, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn reaper_does_not_wake_when_zero_scan_watches_are_active() {
+        let (tx, rx) = sync_channel::<String>(4);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let result = recv_next(&rx, false, Duration::from_millis(20));
+            let _ = done_tx.send(result);
+        });
+
+        // Wait well past the reap_tick: with zero active watches, recv_next
+        // must remain blocked on rx.recv() rather than timing out.
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_millis(80)),
+            Err(RecvTimeoutError::Timeout)
+        );
+
+        // Sending a request wakes it immediately.
+        tx.send("/repo/a".to_string()).unwrap();
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Some(Some("/repo/a".to_string()))
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn reaper_wakes_on_timeout_when_scan_watches_are_active() {
+        let (_tx, rx) = sync_channel::<String>(4);
+        let result = recv_next(&rx, true, Duration::from_millis(20));
+        assert_eq!(result, Some(None));
     }
 }

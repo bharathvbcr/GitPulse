@@ -1,14 +1,24 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSession } from "./projection";
-import { createStatusPoller, STATUS_UNAVAILABLE_AFTER_FAILURES } from "./statusPoller";
+import {
+  createStatusPoller,
+  STATUS_UNAVAILABLE_AFTER_FAILURES,
+  WATCH_REASSERT_EVERY_MS,
+} from "./statusPoller";
 import type { FileStatus, RepoSession } from "./storeTypes";
 import { WATCH_ACTIVE, watchFailed } from "./watchState";
 
 function harness(options: {
   session?: RepoSession;
   hidden?: boolean;
+  isBackground?: () => boolean;
   invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
   hydrate?: () => Promise<void>;
+  decideCadence?: (input: { baseMs: number; lagMs: number; paused: boolean }) => {
+    run: boolean;
+    delayMs: number;
+    reason: string;
+  };
 } = {}) {
   let current: RepoSession | undefined =
     options.session ?? createSession({ id: "t1", path: "/repo/a", pinned: false }, { watch: WATCH_ACTIVE });
@@ -45,7 +55,8 @@ function harness(options: {
     notePollApplied: () => {},
     acquireWatch,
     hydrate,
-    isBackground: () => options.hidden ?? false,
+    decideCadence: options.decideCadence,
+    isBackground: options.isBackground ?? (() => options.hidden ?? false),
     now: () => clock,
   });
 
@@ -63,7 +74,115 @@ function harness(options: {
   };
 }
 
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
 describe("createStatusPoller", () => {
+  it("sets WATCH_REASSERT_EVERY_MS to 300 seconds (5 minutes)", () => {
+    expect(WATCH_REASSERT_EVERY_MS).toBe(300_000);
+  });
+
+  it("backs off from 6s to 15s to 30s on unchanged polls and resets immediately on change or resetBackoff", async () => {
+    vi.useFakeTimers();
+    const baseMsLog: number[] = [];
+    let currentStatuses: FileStatus[] = [];
+    const h = harness({
+      invoke: async () => currentStatuses,
+      decideCadence: ({ baseMs, paused }) => {
+        baseMsLog.push(baseMs);
+        return { run: !paused, delayMs: baseMs, reason: "test" };
+      },
+    });
+
+    h.poller.ensure();
+    expect(baseMsLog).toEqual([6_000]);
+
+    // First unchanged poll -> next rest is 15s.
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(baseMsLog).toEqual([6_000, 15_000]);
+
+    // Second unchanged poll -> next rest is 30s.
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(baseMsLog).toEqual([6_000, 15_000, 30_000]);
+
+    // Third unchanged poll -> stays capped at 30s.
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(baseMsLog).toEqual([6_000, 15_000, 30_000, 30_000]);
+
+    // A status change resets back to 6s immediately.
+    currentStatuses = [
+      { path: "src/changed.ts", status_code: "M", is_staged: false, is_conflicted: false, additions: 2, deletions: 0 },
+    ];
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(baseMsLog).toEqual([6_000, 15_000, 30_000, 30_000, 6_000]);
+
+    // One unchanged poll backs off to 15s, then resetBackoff() (e.g. repo-changed) resets to 6s.
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(baseMsLog).toEqual([6_000, 15_000, 30_000, 30_000, 6_000, 15_000]);
+    h.poller.resetBackoff();
+    expect(baseMsLog).toEqual([6_000, 15_000, 30_000, 30_000, 6_000, 15_000, 6_000]);
+
+    h.poller.stop();
+  });
+
+  it("re-asserts the watch immediately and resets backoff on hidden-to-visible resume", async () => {
+    vi.useFakeTimers();
+    const listeners = new Set<() => void>();
+    let hidden = false;
+    const doc = {
+      get hidden() {
+        return hidden;
+      },
+      get visibilityState() {
+        return hidden ? "hidden" : "visible";
+      },
+      addEventListener: (type: string, fn: () => void) => {
+        if (type === "visibilitychange") listeners.add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        if (type === "visibilitychange") listeners.delete(fn);
+      },
+      setHidden(next: boolean) {
+        hidden = next;
+        for (const fn of [...listeners]) fn();
+      },
+    };
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("window", {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+
+    const baseMsLog: number[] = [];
+    const h = harness({
+      isBackground: () => hidden,
+      decideCadence: ({ baseMs, paused }) => {
+        baseMsLog.push(baseMs);
+        return { run: !paused, delayMs: baseMs, reason: "test" };
+      },
+    });
+
+    h.poller.ensure();
+    await vi.advanceTimersByTimeAsync(6_000);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(baseMsLog.at(-1)).toBe(30_000);
+    expect(h.acquireWatch).not.toHaveBeenCalled();
+
+    // Hide window: pauses polling.
+    doc.setHidden(true);
+    expect(h.acquireWatch).not.toHaveBeenCalled();
+
+    // Show window: immediately re-asserts watch and resets poll cadence to 6s.
+    doc.setHidden(false);
+    expect(h.acquireWatch).toHaveBeenCalledTimes(1);
+    expect(h.acquireWatch).toHaveBeenCalledWith("t1", "/repo/a", true);
+    expect(baseMsLog.at(-1)).toBe(6_000);
+
+    h.poller.stop();
+  });
+
   it("delegates degraded-watch sessions to full hydrate instead of status-only poll", async () => {
     const session = createSession({ id: "t1", path: "/repo/a", pinned: false }, { watch: watchFailed("watch unavailable") });
     const invoke = vi.fn(async () => []);

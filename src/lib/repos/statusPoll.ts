@@ -13,6 +13,12 @@ import type { RepoChange } from "./events";
 
 export const STATUS_POLL_INTERVAL_MS = 6_000;
 /**
+ * Progressive rest intervals for consecutive unchanged status polls on a shown
+ * idle window: 6 s -> 15 s -> 30 s. Any observed change, `repo-changed` event,
+ * tab switch, or hidden-to-visible resume resets back to the 6 s floor.
+ */
+export const STATUS_POLL_IDLE_STEPS_MS = [STATUS_POLL_INTERVAL_MS, 15_000, 30_000] as const;
+/**
  * How many times its own cost a poll waits before the next one. `git status`
  * on a large work tree took 4 s on average (9.4 s at worst), and a fixed 6 s
  * rest after it kept git running about 40% of the time on the one repository
@@ -26,28 +32,24 @@ export const STATUS_POLL_MAX_INTERVAL_MS = CADENCE_CEILING_MS;
 export interface PollRestInput {
   /** How long the last poll's `git status` took; null before the first. */
   lastDurationMs: number | null;
+  /** Consecutive unchanged polls since the last change, watcher event, tab switch, or visibility resume. */
+  unchangedCount?: number;
 }
 
 /**
  * The rest between one poll finishing and the next starting, before the
- * event-loop stretch `decideCadence` adds on top: never shorter than
- * {@link STATUS_POLL_INTERVAL_MS}, and never shorter than
- * {@link STATUS_POLL_COST_FACTOR} times what the last poll cost.
- *
- * There is deliberately NO longer rest for a repository that looks quiet. On
- * Linux and Windows the worktree watch is non-recursive
- * (`watcher/debouncer.rs`), so an unstaged edit to a nested file writes
- * nothing under `.git` and raises no event: this poll is the primary detector
- * of ordinary edits there. On macOS the watch is recursive but its event
- * filter may be wrong about delivery (`watcher/filter.rs`), and a wrongly
- * dropped event is covered by this poll; the backend answers a poll from the
- * read it kept when the stream delivered no event at all since
- * ({@link statusPollRequest}), so the cadence stays and the git process goes.
- * Either way a quiet minute must not make the first edit after it up to a
- * minute late.
+ * event-loop stretch `decideCadence` adds on top: starts at
+ * {@link STATUS_POLL_INTERVAL_MS}, steps through {@link STATUS_POLL_IDLE_STEPS_MS}
+ * (6 s -> 15 s -> 30 s) as consecutive unchanged polls accumulate, and is never
+ * shorter than {@link STATUS_POLL_COST_FACTOR} times what the last poll cost.
  */
 export function statusPollRestMs(input: PollRestInput): number {
-  const base = STATUS_POLL_INTERVAL_MS;
+  const unchanged =
+    typeof input.unchangedCount === "number" && Number.isFinite(input.unchangedCount) && input.unchangedCount > 0
+      ? Math.floor(input.unchangedCount)
+      : 0;
+  const stepIndex = Math.min(unchanged, STATUS_POLL_IDLE_STEPS_MS.length - 1);
+  const base = STATUS_POLL_IDLE_STEPS_MS[stepIndex];
   const cost =
     input.lastDurationMs !== null && Number.isFinite(input.lastDurationMs) && input.lastDurationMs > 0
       ? input.lastDurationMs * STATUS_POLL_COST_FACTOR

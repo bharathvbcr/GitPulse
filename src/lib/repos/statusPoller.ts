@@ -30,7 +30,7 @@ export const STATUS_UNAVAILABLE_AFTER_FAILURES = 3;
  * returns immediately when the session is still registered, and creates a fresh
  * watcher when it was reaped.
  */
-export const WATCH_REASSERT_EVERY_MS = 60_000;
+export const WATCH_REASSERT_EVERY_MS = 300_000;
 
 export type SessionPatchOrFn =
   | Partial<RepoSession>
@@ -71,17 +71,34 @@ export function createStatusPoller(deps: StatusPollerDeps) {
   let sequenceSource = 0;
   let lastWatchReassertAt = now();
   let lastDurationMs: number | null = null;
+  let unchangedCount = 0;
+  let wasBackground = isBackground();
 
   const polledChangeListeners = new Set<(path: string, change: RepoChange) => void>();
 
   const foregroundBinding = createForegroundBinding(() => {
     if (!wanted) return;
     if (isBackground()) {
+      wasBackground = true;
       if (timer !== null) {
         clearTimeout(timer);
         timer = null;
       }
       return;
+    }
+    const resumed = wasBackground;
+    wasBackground = false;
+    if (resumed) {
+      unchangedCount = 0;
+      const session = deps.activeSession();
+      if (session && !session.trustRequired) {
+        lastWatchReassertAt = now();
+        void deps.acquireWatch(session.id, session.path, true);
+      }
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
     }
     arm();
   });
@@ -89,7 +106,7 @@ export function createStatusPoller(deps: StatusPollerDeps) {
   function arm(): void {
     if (!wanted || timer !== null || typeof setTimeout === "undefined") return;
     const decision = cadence({
-      baseMs: statusPollRestMs({ lastDurationMs }),
+      baseMs: statusPollRestMs({ lastDurationMs, unchangedCount }),
       lagMs: readEventLoopDelay(),
       paused: isBackground(),
     });
@@ -112,6 +129,7 @@ export function createStatusPoller(deps: StatusPollerDeps) {
   function ensure(): void {
     if (wanted || typeof setTimeout === "undefined") return;
     wanted = true;
+    wasBackground = isBackground();
     foregroundBinding.bind();
     arm();
   }
@@ -127,6 +145,13 @@ export function createStatusPoller(deps: StatusPollerDeps) {
 
   function resetDuration(): void {
     lastDurationMs = null;
+    unchangedCount = 0;
+  }
+
+  function resetBackoff(): void {
+    if (unchangedCount === 0) return;
+    unchangedCount = 0;
+    rearm();
   }
 
   function onPolledChange(listener: (path: string, change: RepoChange) => void): () => void {
@@ -180,6 +205,7 @@ export function createStatusPoller(deps: StatusPollerDeps) {
       try {
         statuses = await invokeFn<FileStatus[]>("cmd_get_status", statusPollRequest(path));
       } catch (error) {
+        unchangedCount = 0;
         const failed =
           deps.sessionById(sessionId)?.statusPollFailures ?? STATUS_UNAVAILABLE_AFTER_FAILURES;
         if (
@@ -218,8 +244,10 @@ export function createStatusPoller(deps: StatusPollerDeps) {
           live.generation === generation &&
           statusesEqual(statuses, live.statuses)
         ) {
+          unchangedCount += 1;
           return;
         }
+        unchangedCount = 0;
         const before = live && live.generation === generation ? live.statuses : [];
         deps.applyToSession(sessionId, generation, { statuses });
         const polled = changeFromStatusPoll(before, statuses);
@@ -240,6 +268,7 @@ export function createStatusPoller(deps: StatusPollerDeps) {
     stop,
     run,
     resetDuration,
+    resetBackoff,
     onPolledChange,
   };
 }

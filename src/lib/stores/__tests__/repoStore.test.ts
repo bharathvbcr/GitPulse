@@ -2116,7 +2116,7 @@ describe("repoStore status poll lifecycle", () => {
     await vi.advanceTimersByTimeAsync(STATUS_POLL_INTERVAL_MS + 100);
     expect(heard, "a quiet poll announces nothing").toEqual([]);
     edited = true;
-    await vi.advanceTimersByTimeAsync(STATUS_POLL_INTERVAL_MS + 100);
+    await vi.advanceTimersByTimeAsync(15_000 + 100);
     expect(heard).toEqual([{ path: "/r/poll-nested", kinds: ["worktree", "documents"], paths: ["docs/guide.md", "README.md"] }]);
     stop();
   });
@@ -2942,15 +2942,15 @@ describe("repoStore status poll publish gating", () => {
     await vi.advanceTimersByTimeAsync(1);
     const baseline = publishes;
 
-    // Two full ticks of identical payloads: neither may reach subscribers.
+    // Two full ticks of identical payloads (6s then 15s backoff): neither may reach subscribers.
     await vi.advanceTimersByTimeAsync(STATUS_POLL_INTERVAL_MS);
     expect(publishes).toBe(baseline);
-    await vi.advanceTimersByTimeAsync(STATUS_POLL_INTERVAL_MS);
+    await vi.advanceTimersByTimeAsync(15_000);
     expect(publishes).toBe(baseline);
 
-    // A real change still publishes exactly once per tick.
+    // A real change still publishes exactly once on the next tick (30s backoff).
     mutate = true;
-    await vi.advanceTimersByTimeAsync(STATUS_POLL_INTERVAL_MS);
+    await vi.advanceTimersByTimeAsync(30_000);
     expect(publishes).toBe(baseline + 1);
 
     unsub();
@@ -4277,11 +4277,12 @@ describe("repoStore watch self-healing", () => {
       await store.openRepo("/r/live");
       expect(watchCalls).toBe(1);
 
-      // Nine ticks: no re-assert yet, so the 6s path stays subprocess-free.
-      await vi.advanceTimersByTimeAsync(STATUS_POLL_INTERVAL_MS * 9 + 10);
+      // Before the 5-minute re-assert window, no re-assert runs.
+      await vi.advanceTimersByTimeAsync(270_000);
       expect(watchCalls).toBe(1);
 
-      await vi.advanceTimersByTimeAsync(STATUS_POLL_INTERVAL_MS + 10);
+      // Once 5 minutes have elapsed, the next poll tick re-asserts the watch.
+      await vi.advanceTimersByTimeAsync(60_000);
       expect(watchCalls).toBe(2);
     } finally {
       vi.useRealTimers();
@@ -4305,7 +4306,7 @@ describe("repoStore watch self-healing", () => {
 
       // The watcher dies out from under us.
       healthy = false;
-      await vi.advanceTimersByTimeAsync(STATUS_POLL_INTERVAL_MS * 10 + 50);
+      await vi.advanceTimersByTimeAsync(330_000);
 
       const state = get(store).watch;
       expect(state.status).toBe("degraded");
@@ -4331,7 +4332,7 @@ describe("repoStore watch self-healing", () => {
       expect(get(store).watch.status).toBe("degraded");
 
       healthy = true;
-      await vi.advanceTimersByTimeAsync(STATUS_POLL_INTERVAL_MS * 10 + 50);
+      await vi.advanceTimersByTimeAsync(330_000);
       expect(get(store).watch.status).toBe("watching");
     } finally {
       vi.useRealTimers();

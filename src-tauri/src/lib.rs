@@ -844,6 +844,7 @@ pub fn run() {
             cmd_ci_local,
             cmd_watch_repo,
             cmd_unwatch_repo,
+            cmd_set_window_visibility,
             cmd_resolve_repo,
             cmd_repository_trust,
             cmd_grant_repository_trust,

@@ -24,6 +24,7 @@ import { filterStore } from "./filterStore";
 import { graphStore, type InvokeFn } from "./graphStore";
 import { sessionsByRepo, terminalSessions } from "../terminal/sessionRegistry";
 import { requestRepositoryTrust } from "../repos/repositoryTrust";
+import type { RepoChange } from "../repos/events";
 import {
   displayName,
   isCaseInsensitiveFs,
@@ -805,7 +806,17 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     loadBranchGraphFacet: hydration.loadBranchGraphFacet,
     loadMetadataFacet: hydration.loadMetadataFacet,
     onPolledChange: statusPoller.onPolledChange,
-    handleRepoChanged: watchCoordinator.handleRepoChanged,
+    handleRepoChanged: async (changedPath?: string | null, change?: RepoChange | null) => {
+      if (!changedPath) {
+        statusPoller.resetBackoff();
+      } else {
+        const active = activeSession();
+        if (active && sameRepo(active.path, changedPath, options)) {
+          statusPoller.resetBackoff();
+        }
+      }
+      await watchCoordinator.handleRepoChanged(changedPath, change);
+    },
     markRepoGone: watchCoordinator.markRepoGone,
     flushPersistedWorkspace: () => {
       flushPersist(true);

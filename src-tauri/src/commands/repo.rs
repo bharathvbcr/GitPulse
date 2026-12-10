@@ -109,3 +109,8 @@ pub async fn cmd_unwatch_repo(
     let watcher_state = state.inner().clone();
     off_thread(move || unwatch(&watcher_state, repo_path).map_err(CommandError::from)).await
 }
+
+#[tauri::command]
+pub fn cmd_set_window_visibility(state: State<'_, WatcherState>, visible: bool) {
+    state.set_window_visible(visible);
+}
