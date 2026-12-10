@@ -111,7 +111,13 @@ import {
   type EditorChoice,
 } from "../desktop/editorChoice";
 
-export type GlobalSurface = "repository" | "fleet" | "tasks" | "agents";
+export type GlobalSurface = "repository" | "fleet" | "tasks" | "agents" | "system";
+
+export type SystemSurfaceTab = "host-load" | "terminal-recovery" | "agent-mcp";
+
+export function isSystemSurfaceTab(value: unknown): value is SystemSurfaceTab {
+  return value === "host-load" || value === "terminal-recovery" || value === "agent-mcp";
+}
 
 /**
  * How much of a worktree the macOS FSEvents stream covers. "narrow" leaves out
@@ -235,6 +241,8 @@ export interface InterfacePrefs extends AppearancePrefs {
    * and lose the user's tabs.
    */
   globalSurface: GlobalSurface;
+  /** Active sub-tab on the global System surface. */
+  systemTab: SystemSurfaceTab;
   /**
    * Whether the Fleet Pulse panel is expanded above the Fleet grid.
    *
@@ -539,7 +547,7 @@ export interface SavedInterfaceProfile {
   readonly payload: Record<string, unknown>;
 }
 
-const GLOBAL_SURFACES_SET: ReadonlySet<string> = new Set(["fleet", "tasks", "agents"]);
+const GLOBAL_SURFACES_SET: ReadonlySet<string> = new Set(["fleet", "tasks", "agents", "system"]);
 const DEFAULT_STATUS_BAR_WIDGETS: Record<StatusBarWidgetId, boolean> = {
   language: true,
   cadence: true,
@@ -698,6 +706,7 @@ const DEFAULTS: InterfacePrefs = {
   diagnosticsButton: "always",
   headerLabels: "auto",
   globalSurface: "repository",
+  systemTab: "host-load",
   fleetPulseOpen: true,
   fleetHiddenColumns: [],
   fleetCompact: false,
@@ -953,9 +962,10 @@ function readPrefs(): InterfacePrefs {
         ? parsed.diagnosticsButton
         : DEFAULTS.diagnosticsButton,
       headerLabels: readHeaderLabelMode(parsed, DEFAULTS.headerLabels),
-      globalSurface: parsed.globalSurface === "tasks" || parsed.globalSurface === "fleet" || parsed.globalSurface === "agents" || parsed.globalSurface === "repository"
+      globalSurface: parsed.globalSurface === "tasks" || parsed.globalSurface === "fleet" || parsed.globalSurface === "agents" || parsed.globalSurface === "system" || parsed.globalSurface === "repository"
         ? parsed.globalSurface
         : parsed.fleetOpen === true ? "fleet" : "repository",
+      systemTab: isSystemSurfaceTab(parsed.systemTab) ? parsed.systemTab : DEFAULTS.systemTab,
       fleetPulseOpen: bool(parsed.fleetPulseOpen, DEFAULTS.fleetPulseOpen),
       fleetHiddenColumns: columnKeys(parsed.fleetHiddenColumns, DEFAULTS.fleetHiddenColumns),
       fleetCompact: bool(parsed.fleetCompact, DEFAULTS.fleetCompact),
@@ -1271,6 +1281,13 @@ function createInterfaceStore() {
     setAutoScanGithubAlerts: (enabled: boolean) =>
       patch({ autoScanGithubAlerts: enabled }),
     setGlobalSurface: (globalSurface: GlobalSurface) => patch({ globalSurface }),
+    setSystemOpen: (open: boolean) => patch({ globalSurface: open ? "system" : "repository" }),
+    setSystemTab: (systemTab: SystemSurfaceTab) => patch({ systemTab }),
+    openSystemSurface: (tab?: SystemSurfaceTab) =>
+      patch((prefs) => ({
+        globalSurface: "system",
+        systemTab: tab ?? prefs.systemTab,
+      })),
     setFleetOpen: (open: boolean) => patch({ globalSurface: open ? "fleet" : "repository" }),
     toggleFleet: () => patch((prefs) => ({ globalSurface: prefs.globalSurface === "fleet" ? "repository" : "fleet" })),
     setTasksOpen: (open: boolean) => patch({ globalSurface: open ? "tasks" : "repository" }),

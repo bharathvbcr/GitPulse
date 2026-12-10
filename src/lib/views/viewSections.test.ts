@@ -105,12 +105,13 @@ describe("view sections", () => {
     // Secrets, Search, Blame and Reflog folded away before Resolve did. A
     // second map beside this one answered only restored sessions, so a caller
     // naming Secrets opened Pulse rather than Health.
-    expect(resolveSection("insights", "secrets")).toBe("health");
+    expect(resolveSection("insights", "secrets")).toBe("security");
+    expect(resolveSection("insights", "health")).toBe("security");
     expect(resolveSection("code", "search")).toBe("explorer");
     expect(resolveSection("code", "blame")).toBe("explorer");
     expect(resolveSection("history", "reflog")).toBe("graph");
     expect(sanitizeViewSections({ insights: "secrets", work: "resolve" })).toEqual({
-      insights: "health",
+      insights: "security",
       work: "overview",
     });
   });

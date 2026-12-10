@@ -57,7 +57,7 @@ const BARS: ReadonlyArray<readonly [file: string, anchors: readonly string[]]> =
   ["../components/TerminalDock.svelte", ["px-2.5 flex items-center gap-2 select-none"]],
   ["../components/CoverageViewer.svelte", ["data-coverage-family-strip", "px-3 py-1.5 font-sans flex flex-wrap"]],
   ["../components/WorkOverviewPane.svelte", ['data-testid="work-blocked-verdict"', 'data-testid="work-retained-drafts"']],
-  ["../components/HealthPanel.svelte", ["px-4 py-1.5 flex flex-wrap items-center"]],
+  ["../components/health/SecurityPanel.svelte", ["px-4 py-1.5 flex flex-wrap items-center"]],
   ["../components/BlameViewer.svelte", [
     "px-4 py-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5",
     "px-4 py-2 font-sans shrink-0 flex flex-col gap-1.5",

@@ -153,7 +153,7 @@
         fill-opacity="0.7"
       />
     {/each}
-  {:else if view === "insights" && section === "health"}
+  {:else if view === "insights" && section === "security"}
     <rect x="10" y="24" width="236" height="62" rx="6" fill="rgb(var(--c-surface))" />
     <path
       d="M40 36 l12 -6 12 6 v14 c0 10 -8 16 -12 18 -4 -2 -12 -8 -12 -18 z"
@@ -171,6 +171,24 @@
         fill={row === 0 ? "rgb(var(--c-danger))" : row === 1 ? "rgb(var(--c-warn))" : "rgb(var(--c-ok))"}
       />
       <rect x="100" y={35 + row * 16} width={70 - row * 8} height="5" rx="2.5" fill="rgb(var(--c-text-muted))" fill-opacity="0.4" />
+    {/each}
+  {:else if view === "insights" && section === "dependencies"}
+    {#each [0, 1, 2] as row (row)}
+      <rect x="16" y={26 + row * 20} width="224" height="16" rx="4" fill="rgb(var(--c-surface))" />
+      <rect x="24" y={31 + row * 20} width={68 - row * 6} height="6" rx="3" fill="rgb(var(--c-text-muted))" fill-opacity="0.45" />
+      <rect x="152" y={31 + row * 20} width="32" height="6" rx="3" fill="rgb(var(--c-border))" fill-opacity="0.45" />
+      <rect x="192" y={31 + row * 20} width="40" height="6" rx="3" fill={row === 0 ? "rgb(var(--c-warn))" : "rgb(var(--c-accent))"} fill-opacity="0.55" />
+    {/each}
+  {:else if view === "insights" && section === "code-quality"}
+    <rect x="16" y="26" width="224" height="24" rx="5" fill="rgb(var(--c-surface))" />
+    {#each [0, 1, 2] as col (col)}
+      <rect x={28 + col * 72} y="32" width="48" height="5" rx="2.5" fill="rgb(var(--c-accent))" fill-opacity="0.55" />
+      <rect x={34 + col * 72} y="41" width="36" height="4" rx="2" fill="rgb(var(--c-text-muted))" fill-opacity="0.35" />
+    {/each}
+    {#each [0, 1] as row (row)}
+      <rect x="16" y={56 + row * 15} width="224" height="12" rx="4" fill="rgb(var(--c-surface))" />
+      <rect x="24" y={59 + row * 15} width="84" height="5" rx="2.5" fill="rgb(var(--c-text-muted))" fill-opacity="0.4" />
+      <rect x="184" y={59 + row * 15} width="46" height="5" rx="2.5" fill="rgb(var(--c-warn))" fill-opacity="0.5" />
     {/each}
   {:else if view === "insights" && section === "storage"}
     <rect x="16" y="28" width="224" height="14" rx="7" fill="rgb(var(--c-border))" fill-opacity="0.25" />

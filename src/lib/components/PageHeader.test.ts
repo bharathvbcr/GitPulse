@@ -108,9 +108,12 @@ describe("every page takes its header from PageHeader", () => {
     ["TaskBoard.svelte", "<PageHeader {title}"],
     ["pulse/PulseView.svelte", 'title="Repository pulse"'],
     ["CoverageViewer.svelte", 'title="Coverage"'],
-    ["HealthPanel.svelte", 'title="Health"'],
+    ["health/SecurityPanel.svelte", 'title="Security"'],
+    ["health/DependenciesPanel.svelte", 'title="Dependencies"'],
+    ["health/CodeQualityPanel.svelte", 'title="Code Quality"'],
     ["StoragePanel.svelte", 'title="Storage"'],
     ["AgentsView.svelte", 'title="Agents"'],
+    ["SystemSurface.svelte", 'title="System"'],
   ];
 
   it.each(pages)("%s renders <PageHeader> and draws no header of its own", (file, usage) => {

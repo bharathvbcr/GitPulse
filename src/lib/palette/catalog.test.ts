@@ -89,17 +89,16 @@ describe("command catalog and context", () => {
     expect(new Set(ids).size).toBe(ids.length);
     resetExplorerLens();
   });
-  it("still finds secrets after the Secrets section folded into Health", async () => {
+  it("still finds secrets after the Secrets section folded into Security", async () => {
     // "Scan working tree for secrets" was the retired section's door. Typing
     // "secrets" must still land on the pane that scans them, not on nothing.
     const navigate = vi.spyOn(repoStore, "setActiveTab").mockImplementation(() => {});
     const commands = buildCommands(ready(), () => {});
     expect(commands.some(c => c.id === "insights:secrets")).toBe(false);
     const sections = rankItems(commands, "secrets").filter(c => c.id.startsWith("insights:"));
-    expect(sections[0]?.id).toBe("insights:health");
-    expect(sections[0]?.label).toBe("Scan dependencies and secrets");
+    expect(sections[0]?.id).toBe("insights:security");
     await sections[0]?.action();
-    expect(navigate).toHaveBeenLastCalledWith("insights", "health");
+    expect(navigate).toHaveBeenLastCalledWith("insights", "security");
   });
   it("keeps a door to the conflicts now that Resolve leads Overview", async () => {
     // Resolve had its own command, then a section of Policy. Folding both
@@ -184,16 +183,15 @@ describe("command catalog and context", () => {
     }
   });
 
-  it("finds the dependency scan under both of the words it replaced", () => {
-    // "Scan npm vulnerabilities and updates" and "Scan working tree for
-    // secrets" became this one command. The scans start when Health mounts
-    // (harness/healthChecks.js: "opening Health starts the secrets scan
-    // together with the dependency scan"), so the command is only honest while
-    // both old queries still rank it first among the Insights sections.
+  it("routes security and dependency queries to their focused Insights sections", () => {
     const commands = buildCommands(ready(), () => {});
-    for (const query of ["npm", "vulnerabilities", "outdated", "dependencies", "secrets", "working tree"]) {
+    for (const query of ["vulnerabilities", "secrets", "working tree"]) {
       const first = rankItems(commands, query).find(c => c.id.startsWith("insights:"));
-      expect(first?.id, `"${query}" should reach Health`).toBe("insights:health");
+      expect(first?.id, `"${query}" should reach Security`).toBe("insights:security");
+    }
+    for (const query of ["npm", "outdated", "dependencies"]) {
+      const first = rankItems(commands, query).find(c => c.id.startsWith("insights:"));
+      expect(first?.id, `"${query}" should reach Dependencies`).toBe("insights:dependencies");
     }
   });
   it("reveals the repository surface when opening any view or view section from the palette", async () => {

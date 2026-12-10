@@ -22,7 +22,9 @@ const read = (relative: string): string => readFileSync(join(lib, relative), "ut
  * draws the shared control. Each also imports the shared slice.
  */
 const CONVERTED: readonly { file: string; slices: boolean }[] = [
-  { file: "components/HealthPanel.svelte", slices: true },
+  { file: "components/health/SecurityPanel.svelte", slices: true },
+  { file: "components/health/DependenciesPanel.svelte", slices: true },
+  { file: "components/health/CodeQualityPanel.svelte", slices: true },
   { file: "components/health/SecretsSection.svelte", slices: true },
   // The alert tables are sliced by the panel (it owns the rows); the section
   // owns the control beneath them.

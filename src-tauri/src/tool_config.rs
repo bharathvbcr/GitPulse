@@ -1484,7 +1484,7 @@ pub const KNOWN_BACKGROUND_FEATURES: &[&str] = &["bg:ci-watch", "bg:devmap-live-
 /// Whole surfaces the person can turn off (`surface:<name>`): the planes
 /// beside the repository views. Mirrored by the frontend's catalog (a parity
 /// test pins both).
-pub const KNOWN_SURFACE_FEATURES: &[&str] = &["surface:fleet", "surface:tasks", "surface:agents"];
+pub const KNOWN_SURFACE_FEATURES: &[&str] = &["surface:fleet", "surface:tasks", "surface:agents", "surface:system"];
 
 /// Interface elements the person can hide (`hide:<name>`). These only change
 /// what is drawn: no protection, policy or background work is switched off by
@@ -1537,7 +1537,7 @@ impl FeatureSettings {
 }
 
 /// Whether `id` has the shape
-/// `^(view:[a-z]+|section:[a-z]+:[a-z]+|(bg|surface|hide):-*[a-z][a-z-]*)$` within the
+/// `^(view:[a-z]+|section:[a-z]+:-*[a-z][a-z-]*|(bg|surface|hide):-*[a-z][a-z-]*)$` within the
 /// byte bound.
 fn validate_feature_id(id: &str) -> Result<(), String> {
     let word = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase());
@@ -1550,7 +1550,7 @@ fn validate_feature_id(id: &str) -> Result<(), String> {
         word(rest)
     } else if let Some(rest) = id.strip_prefix("section:") {
         rest.split_once(':')
-            .is_some_and(|(view, section)| word(view) && word(section))
+            .is_some_and(|(view, section)| word(view) && name(section))
     } else if let Some(rest) = id
         .strip_prefix("bg:")
         .or_else(|| id.strip_prefix("surface:"))
@@ -4994,7 +4994,7 @@ mod tests {
                 vec!["BG:ci-watch".to_string()],
                 vec!["view:".to_string()],
                 vec!["section:work".to_string()],
-                vec!["section:work:over-view".to_string()],
+                vec!["section:work:over_view".to_string()],
                 vec![format!("bg:{}", "a".repeat(62))],
                 many,
             ] {

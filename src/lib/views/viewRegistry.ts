@@ -188,8 +188,8 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
     id: "insights",
     label: "Insights",
     summary:
-      "On-demand measurements of this repository: activity, coverage, health (dependencies and secrets) and disk. A scan that couldn't run is never shown as clean.",
-    paletteCommand: "Open Insights — activity, dependencies, coverage, secrets and disk",
+      "On-demand measurements of this repository: activity, coverage, security, dependencies, code quality and disk. A scan that couldn't run is never shown as clean.",
+    paletteCommand: "Open Insights — activity, coverage, security, dependencies, code quality and disk",
     // Scans of one subject: this repository. They were separate header
     // entries, each empty until someone ran it. As sections they share one
     // scan-card shell and one honesty contract about truncation.
@@ -208,17 +208,26 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
           "Line and file coverage from this repository's own test commands. Truncation and failures are named, not dressed as 100%.",
         paletteCommand: "Open Coverage",
       },
-      // Secrets was a section of its own. It is a finding about this
-      // repository like the advisories beside it, and alone it had no way to
-      // hand its findings to a coding agent; inside Health it shares the
-      // verdict and the agent bar. A restored "secrets" lands here
-      // (`RETIRED_SECTIONS` below).
       {
-        id: "health",
-        label: "Health",
+        id: "security",
+        label: "Security",
         summary:
-          "Local audits across ecosystems, Dependabot and code scanning alerts, working-tree secrets, and dead code from the code map. A scanner that did not run is listed, not implied clean. No secret values are shown.",
-        paletteCommand: "Scan dependencies and secrets",
+          "Local vulnerability audits, GitHub Dependabot and code scanning alerts, working-tree secrets, and remediation controls. A scanner that did not run is listed, not implied clean. No secret values are shown.",
+        paletteCommand: "Open Security — vulnerabilities, Dependabot, code scanning and secrets",
+      },
+      {
+        id: "dependencies",
+        label: "Dependencies",
+        summary:
+          "Repository configuration issues, outdated npm packages, package manifests, and detected ecosystems.",
+        paletteCommand: "Open Dependencies — outdated packages, manifests and ecosystems",
+      },
+      {
+        id: "code-quality",
+        label: "Code Quality",
+        summary:
+          "Indexed code map status and unreferenced dead-code candidates. Truncation and incomplete walks are named, not dressed as clean.",
+        paletteCommand: "Open Code Quality — code map status and dead-code candidates",
       },
       {
         id: "storage",
@@ -333,8 +342,9 @@ export const RETIRED_SECTIONS: Readonly<Partial<Record<ViewTab, Readonly<Record<
   // Overview, where cleanup and the policy journal live. Both ids point at the
   // destination directly, because this lookup does not chain.
   work: { resolve: "overview", policy: "overview" },
-  // Secrets became a section of Health: one verdict, one agent bar.
-  insights: { secrets: "health" },
+  // Health split into Security, Dependencies, and Code Quality; persisted
+  // health and secrets selections land on Security.
+  insights: { health: "security", secrets: "security" },
   // Search and Blame became toggles inside Explorer (`files/explorerLens.ts`):
   // the file a saved session was searching or blaming is still the selection.
   code: { search: "explorer", blame: "explorer" },

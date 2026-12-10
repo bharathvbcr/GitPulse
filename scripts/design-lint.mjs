@@ -1404,7 +1404,8 @@ export function fontShorthandSize(value) {
  */
 export const PAGE_COMPONENTS = new Set([
   "StoragePanel", "FirebasePanel", "GitHubPanel", "CodeStackViewer", "WorkView", "HygienePanel",
-  "RepoPanel", "OutgoingCommitReview", "CoverageViewer", "GlobalCleaner", "AgentsView", "HealthPanel",
+  "RepoPanel", "OutgoingCommitReview", "CoverageViewer", "GlobalCleaner", "AgentsView",
+  "SystemSurface", "health/SecurityPanel", "health/DependenciesPanel", "health/CodeQualityPanel",
 ].map((n) => `src/lib/components/${n}.svelte`));
 /** A width that is not a cap: the parent's own measure, or none. */
 const PAGE_CAP_EXEMPT = /^max-w-(?:full|none|min|max|fit|0|\[\d*\.?\d+%\]|\[var\(.*\)\])$/;

@@ -8,7 +8,7 @@ import { HEALTH_SECTION_IDS } from "../../health/sections";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "SecretsSection.svelte"), "utf8");
-const panel = readFileSync(join(here, "..", "HealthPanel.svelte"), "utf8");
+const panel = readFileSync(join(here, "SecurityPanel.svelte"), "utf8");
 
 describe("SecretsSection", () => {
   it("invokes the secrets scan command and never asks for secret fields", () => {

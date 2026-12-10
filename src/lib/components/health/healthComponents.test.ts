@@ -209,7 +209,11 @@ describe("HealthTable", () => {
   it("pins the short columns so a name keeps the spare width", () => {
     // Equal shares made the severity badge as wide as the advisory, and let
     // "devDependencies" break mid-word while Current sat in the same width.
-    const panel = readFileSync(join(here, "../HealthPanel.svelte"), "utf8");
+    const panel = [
+      source("SecurityPanel.svelte"),
+      source("DependenciesPanel.svelte"),
+      source("CodeQualityPanel.svelte"),
+    ].join("\n");
     const block = (name: string) => panel.slice(panel.indexOf(`const ${name}`), panel.indexOf("];", panel.indexOf(`const ${name}`)));
     for (const name of ["DEPENDABOT_COLUMNS", "VULNERABILITY_COLUMNS"]) {
       const cols = block(name);
@@ -262,44 +266,49 @@ describe("Health components fill the pane and share one link affordance", () => 
   });
 
   it("keeps the catalog and the components agreed on section ids", () => {
-    const panel = readFileSync(join(here, "..", "HealthPanel.svelte"), "utf8");
+    const panels = [
+      source("SecurityPanel.svelte"),
+      source("DependenciesPanel.svelte"),
+      source("CodeQualityPanel.svelte"),
+    ].join("\n");
     const used = new Set(
-      [...panel.matchAll(/\bid="([a-z-]+)"\s*$/gm)].map((m) => m[1]),
+      [...panels.matchAll(/\bid="([a-z-]+)"\s*$/gm)].map((m) => m[1]),
     );
     const known = new Set(HEALTH_SECTIONS.map((s) => s.id));
     for (const id of used) {
       if (!/^(summary|plan|vulnerabilities|dependabot|code-scanning|issues|outdated|packages|code-graph|dead-code)$/.test(id)) {
         continue;
       }
-      expect(known, `HealthPanel renders section "${id}" with no catalog entry`).toContain(id);
+      expect(known, `Health panels render section "${id}" with no catalog entry`).toContain(id);
     }
   });
 });
 
-describe("HealthPanel — verdict first, identifiers truncated", () => {
-  const panel = readFileSync(join(here, "..", "HealthPanel.svelte"), "utf8");
+describe("Split health panels — verdict first, identifiers truncated", () => {
+  const security = source("SecurityPanel.svelte");
+  const dependencies = source("DependenciesPanel.svelte");
+  const codeQuality = source("CodeQualityPanel.svelte");
+  const allPanels = [security, dependencies, codeQuality].join("\n");
 
   it("puts the verdict ahead of the GitHub freshness line once a report is loaded", () => {
     // The freshness disclosure used to open the scroll in every state. With a
     // report it now follows the verdict card; before one exists it still leads.
-    // The branches are gated on `shownReport` (the report of the repository
-    // open now), not on `report`; see its comment in HealthPanel.svelte.
-    const lead = panel.indexOf("{#if !shownReport}\n      {@render githubFreshness()}");
-    const verdict = panel.indexOf("<HealthSummaryCard");
-    const after = panel.indexOf("{@render githubFreshness()}", verdict);
+    const lead = security.indexOf("{#if !shownReport}\n      {@render githubFreshness()}");
+    const verdict = security.indexOf("<HealthSummaryCard");
+    const after = security.indexOf("{@render githubFreshness()}", verdict);
     expect(lead).toBeGreaterThan(-1);
     expect(verdict).toBeGreaterThan(lead);
     expect(after).toBeGreaterThan(verdict);
-    expect(panel.match(/\{@render githubFreshness\(\)\}/g)).toHaveLength(2);
+    expect(security.match(/\{@render githubFreshness\(\)\}/g)).toHaveLength(2);
   });
 
   it("prints every severity chip through one case helper", () => {
-    expect(panel).toContain("severityLabel(alert.severity)");
-    expect(panel).toContain("severityLabel(vuln.severity)");
-    expect(panel).toContain("severityLabel(issue.severity)");
+    expect(security).toContain("severityLabel(alert.severity)");
+    expect(security).toContain("severityLabel(vuln.severity)");
+    expect(dependencies).toContain("severityLabel(issue.severity)");
     // `capitalize` leaves GitHub's "HIGH" alone, which is how one page showed
     // HIGH, High and Warning.
-    expect(panel).not.toMatch(/gp-chip capitalize/);
+    expect(allPanels).not.toMatch(/gp-chip capitalize/);
   });
 
   it("truncates package names and paths and keeps the full text on a title", () => {
@@ -312,8 +321,8 @@ describe("HealthPanel — verdict first, identifiers truncated", () => {
       "title={where}",
       "title={vulnWhere}",
     ]) {
-      expect(panel, cell).toContain(cell);
+      expect(allPanels, cell).toContain(cell);
     }
-    expect(panel).toMatch(/font-mono text-textPrimary truncate" title=\{pkg\.name\}/);
+    expect(dependencies).toMatch(/font-mono text-textPrimary truncate" title=\{pkg\.name\}/);
   });
 });

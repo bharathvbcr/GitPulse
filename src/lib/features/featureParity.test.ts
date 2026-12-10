@@ -69,7 +69,7 @@ describe.each([
 });
 
 /** Rust's `validate_feature_id` shape, as the contract schema states it. */
-const ID_SHAPE = /^(view:[a-z]+|section:[a-z]+:[a-z]+|(bg|surface|hide):-*[a-z][a-z-]*)$/;
+const ID_SHAPE = /^(view:[a-z]+|section:[a-z]+:-*[a-z][a-z-]*|(bg|surface|hide):-*[a-z][a-z-]*)$/;
 
 describe("the one feature id grammar", () => {
   it("gives every catalog id a shape Rust accepts and the schema states", () => {

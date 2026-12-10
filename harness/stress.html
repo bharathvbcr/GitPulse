@@ -482,7 +482,10 @@
       const LOADERS = {
         PulseView: () => import("../src/lib/components/pulse/PulseView.svelte"),
         StoragePanel: () => import("../src/lib/components/StoragePanel.svelte"),
-        HealthPanel: () => import("../src/lib/components/HealthPanel.svelte"),
+        SecurityPanel: () => import("../src/lib/components/health/SecurityPanel.svelte"),
+        DependenciesPanel: () => import("../src/lib/components/health/DependenciesPanel.svelte"),
+        CodeQualityPanel: () => import("../src/lib/components/health/CodeQualityPanel.svelte"),
+        SystemSurface: () => import("../src/lib/components/SystemSurface.svelte"),
         CoverageViewer: () => import("../src/lib/components/CoverageViewer.svelte"),
         FleetView: () => import("../src/lib/components/FleetView.svelte"),
         TerminalPanel: () => import("../src/lib/components/TerminalPanel.svelte"),
