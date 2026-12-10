@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  COMMAND_PALETTE_COACH_MARK_ID,
   cancelInstall,
   cloneSource,
   closeSetupWizard,
@@ -23,6 +24,7 @@ import {
   setWizardPreset,
 } from "./onboardingStore";
 import { bestInstallRung } from "./externalTools";
+import { interfaceStore } from "../stores/interfaceStore";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
@@ -535,5 +537,77 @@ describe("bestInstallRung & stack install", () => {
     const installCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_external_tool_install");
     expect(installCalls).toHaveLength(1);
     expect(get(onboardingStore.stackInstall).failed).toEqual({ tool: "devmap", reason: "cargo failed" });
+  });
+});
+
+describe("showFirstRunCard sequencing", () => {
+  const missingToolsStatus = {
+    devmap: { tool: "devmap", installed: false },
+    manvi: { tool: "manvi", installed: false },
+  } as never;
+
+  const activeConfig = {
+    config: {
+      version: 1,
+      devmap: {},
+      manvi: {},
+      onboarding: { skipped_tools: [], dismissed: false },
+    },
+    path: "/tmp/tools.json",
+    stale: [],
+  } as never;
+
+  beforeEach(() => {
+    onboardingStore.status.set(null);
+    onboardingStore.config.set(null);
+    interfaceStore.resetCoachMarks();
+  });
+
+  it("stays hidden until the Command Palette coach mark is dismissed", () => {
+    onboardingStore.status.set(missingToolsStatus);
+    onboardingStore.config.set(activeConfig);
+
+    expect(get(onboardingStore.showFirstRunCard)).toBe(false);
+
+    interfaceStore.dismissCoachMark("some-other-mark");
+    expect(get(onboardingStore.showFirstRunCard)).toBe(false);
+
+    interfaceStore.dismissCoachMark(COMMAND_PALETTE_COACH_MARK_ID);
+    expect(get(onboardingStore.showFirstRunCard)).toBe(true);
+  });
+
+  it("stays hidden after CoachMark dismissal when onboarding was dismissed, completed, or both tools are installed", () => {
+    interfaceStore.dismissCoachMark(COMMAND_PALETTE_COACH_MARK_ID);
+    onboardingStore.status.set(missingToolsStatus);
+    onboardingStore.config.set({
+      config: {
+        version: 1,
+        devmap: {},
+        manvi: {},
+        onboarding: { skipped_tools: [], dismissed: true },
+      },
+      path: "/tmp/tools.json",
+      stale: [],
+    } as never);
+    expect(get(onboardingStore.showFirstRunCard)).toBe(false);
+
+    onboardingStore.config.set({
+      config: {
+        version: 1,
+        devmap: {},
+        manvi: {},
+        onboarding: { skipped_tools: [], dismissed: false, completed_at: "2026-01-01T00:00:00.000Z" },
+      },
+      path: "/tmp/tools.json",
+      stale: [],
+    } as never);
+    expect(get(onboardingStore.showFirstRunCard)).toBe(false);
+
+    onboardingStore.config.set(activeConfig);
+    onboardingStore.status.set({
+      devmap: { tool: "devmap", installed: true },
+      manvi: { tool: "manvi", installed: true },
+    } as never);
+    expect(get(onboardingStore.showFirstRunCard)).toBe(false);
   });
 });

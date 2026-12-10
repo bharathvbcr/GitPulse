@@ -3,16 +3,18 @@ import { describe, expect, it, beforeEach } from "vitest";
 import { render } from "svelte/server";
 import ToastContainer from "./ToastContainer.svelte";
 import { toastStore } from "../stores/toastStore";
+import { LAYERS } from "../ui/layers";
 
 describe("ToastContainer", () => {
   beforeEach(() => {
     toastStore.clear();
   });
 
-  it("renders toast container with region and aria attributes", () => {
+  it("renders toast container with region, aria attributes, and LAYERS.TOAST z-index", () => {
     const { body } = render(ToastContainer);
     expect(body).toContain('role="region"');
     expect(body).toContain('aria-label="Notifications"');
+    expect(body).toContain(`z-index: ${LAYERS.TOAST}`);
   });
 
   it("renders active toasts with proper roles and content", () => {

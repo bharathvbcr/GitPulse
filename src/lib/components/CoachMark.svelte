@@ -47,7 +47,7 @@
     aria-label={title}
   >
     <div class="flex items-start gap-2.5">
-      <div class="p-1.5 rounded-full bg-accent/15 text-accent shrink-0 mt-0.5 animate-pulse">
+      <div class="p-1.5 rounded-full bg-accent/15 text-accent shrink-0 mt-0.5">
         <Sparkles size={13} />
       </div>
 
