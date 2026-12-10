@@ -91,6 +91,7 @@ jobs:
           workspaces: |
             src-tauri
             crates/waylode-worktree
+            src-tauri/crates/waylode-protocol
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           # Saved after a red or cancelled run too: the cache is written only
           # by a green job otherwise, and an instrumented build is the
@@ -283,6 +284,29 @@ jobs:
           path: worktree-lcov.info
           if-no-files-found: error
 
+      - name: Generate Protocol Crate Coverage (LCOV + summary)
+        run: |
+          cargo llvm-cov --branch --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --workspace --locked --lcov --output-path protocol-lcov.info -- --test-threads=1
+          cargo llvm-cov --branch --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --workspace --locked --summary-only --no-run > protocol-coverage-summary.txt
+          cat protocol-coverage-summary.txt
+
+      - name: Verify Protocol LCOV Was Produced
+        run: |
+          test -f protocol-lcov.info || {
+            echo "protocol-lcov.info missing — cargo llvm-cov did not emit lcov";
+            exit 1;
+          }
+
+      - name: Validate Protocol LCOV
+        run: node scripts/check-coverage-floor.mjs --frontend coverage/lcov.info --rust protocol-lcov.info --rust-lines 0
+
+      - name: Upload Protocol Crate Coverage Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: protocol-lcov
+          path: protocol-lcov.info
+          if-no-files-found: error
+
       - name: Report Coverage Summary
         run: |
           {
@@ -296,6 +320,11 @@ jobs:
             echo "#### Rust (\`cargo llvm-cov\` — \`crates/waylode-worktree\`)"
             echo '```'
             cat worktree-coverage-summary.txt
+            echo '```'
+            echo
+            echo "#### Rust (\`cargo llvm-cov\` — \`src-tauri/crates/waylode-protocol\`)"
+            echo '```'
+            cat protocol-coverage-summary.txt
             echo '```'
             echo
             echo "#### Frontend"
