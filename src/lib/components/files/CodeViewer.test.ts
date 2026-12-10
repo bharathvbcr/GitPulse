@@ -169,7 +169,8 @@ describe("CodeViewer", () => {
     expect(source).toContain("contentWidth");
     expect(source).toContain("scaledRowHeight");
     expect(source).toContain("style:height=\"{rowPx}px\"");
-    expect(source).toContain("rowHeight={rowPx}");
+    expect(source).toContain('rowHeightToken="--gp-row-h-code-effective"');
+    expect(source).toContain("bind:measuredRowHeight={rowPx}");
     expect(source).not.toContain("leading-5");
     expect(source).not.toContain("min-w-0 pr-4");
     expect(source).not.toContain("absolute top-10");

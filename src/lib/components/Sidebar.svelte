@@ -59,6 +59,7 @@
   import TrustExtensionBanner from "./TrustExtensionBanner.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
   import VirtualList from "./VirtualList.svelte";
+  import { ROW_HEIGHT_TOKENS } from "../dom/tokenHeight";
   import LazyView from "./LazyView.svelte";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
   import { panelId, tabId } from "../dom/tablist";
@@ -227,12 +228,11 @@
   // An agent can touch thousands of files in one pass. Each list is a
   // VirtualList over fixed-height rows inside a box that grows with the list up
   // to MAX_LIST_ROWS rows and then scrolls, so the DOM holds a window of rows
-  // however many files changed. CHANGE_ROW_HEIGHT includes the 2px gap the rows
-  // used to get from space-y-0.5; windowing positions rows by this number, so a
-  // row must not wrap or grow past it.
-  const CHANGE_ROW_HEIGHT = 30;
+  // however many files changed. Row height is measured reactively from
+  // `--gp-row-h-sidebar` so density, font scale, and mods stay in sync.
+  let changeRowHeight = $state<number>(ROW_HEIGHT_TOKENS.sidebar.fallback);
   const MAX_LIST_ROWS = 14;
-  const listHeight = (count: number) => Math.min(count, MAX_LIST_ROWS) * CHANGE_ROW_HEIGHT;
+  const listHeight = (count: number) => Math.min(count, MAX_LIST_ROWS) * changeRowHeight;
 
   /* --- Persisted shell + section state ------------------------------------ */
 
@@ -788,7 +788,10 @@
             <div style="height: {listHeight(filteredStaged.length)}px">
               <VirtualList
                 items={filteredStaged}
-                rowHeight={CHANGE_ROW_HEIGHT}
+                rowHeight={ROW_HEIGHT_TOKENS.sidebar.fallback}
+                rowHeightToken={ROW_HEIGHT_TOKENS.sidebar.token}
+                rowHeightBounds={ROW_HEIGHT_TOKENS.sidebar.bounds}
+                bind:measuredRowHeight={changeRowHeight}
                 bind:scrollTop={stagedScroll}
                 key={(_, i) => stagedKeys[i]}
                 class="h-full"
@@ -796,7 +799,7 @@
                 {#snippet row(f)}
                   {#if f}
                     {@const parts = formatPathParts(f.path)}
-                    <div class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
+                    <div class="pb-0.5" style="height: {changeRowHeight}px">
                       <div class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors">
                         <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
                         <button
@@ -876,7 +879,10 @@
             <div style="height: {listHeight(filteredUnstaged.length)}px">
               <VirtualList
                 items={filteredUnstaged}
-                rowHeight={CHANGE_ROW_HEIGHT}
+                rowHeight={ROW_HEIGHT_TOKENS.sidebar.fallback}
+                rowHeightToken={ROW_HEIGHT_TOKENS.sidebar.token}
+                rowHeightBounds={ROW_HEIGHT_TOKENS.sidebar.bounds}
+                bind:measuredRowHeight={changeRowHeight}
                 bind:scrollTop={unstagedScroll}
                 key={(_, i) => unstagedKeys[i]}
                 class="h-full"
@@ -884,7 +890,7 @@
                 {#snippet row(f)}
                   {#if f}
                     {@const parts = formatPathParts(f.path)}
-                    <div class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
+                    <div class="pb-0.5" style="height: {changeRowHeight}px">
                       <div class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors">
                         <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
                         <button

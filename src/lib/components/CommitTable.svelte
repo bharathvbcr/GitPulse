@@ -8,6 +8,7 @@
   import { themeStore } from "../stores/themeStore";
   import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { observeTokenHeight, ROW_HEIGHT_TOKENS } from "../dom/tokenHeight";
   import { avatarUrlFor, githubAvatarsVersion, requestAuthorAvatars } from "../authors/githubAvatars";
   import { avatarImage, onAvatarImagesLoaded } from "../authors/avatarImages";
   import {
@@ -112,7 +113,22 @@
   const renderer = new GraphRenderer(GRAPH_DENSITY_CONFIGS[get(interfaceStore).density]);
   const scheduler = createFrameScheduler();
 
-  let rowHeight = $derived(GRAPH_DENSITY_CONFIGS[$interfaceStore.density].rowHeight);
+  let rowHeight = $state<number>(ROW_HEIGHT_TOKENS.commit.fallback);
+
+  $effect(() => {
+    const target = root;
+    if (!target) return;
+    const handle = observeTokenHeight(
+      ROW_HEIGHT_TOKENS.commit.token,
+      ROW_HEIGHT_TOKENS.commit.fallback,
+      ROW_HEIGHT_TOKENS.commit.bounds,
+      (px) => {
+        rowHeight = px;
+      },
+      { target },
+    );
+    return () => handle.disconnect();
+  });
 
   let gpuCtx: CanvasRenderingContext2D | null = null;
   let attachedCanvas: HTMLCanvasElement | null = null;
@@ -474,7 +490,7 @@
       widthCss: graphContentWidth,
       heightCss: containerHeight,
       dpr: window.devicePixelRatio || 1,
-      densitySignature: $densityStore,
+      densitySignature: `${$interfaceStore.density}:${rowHeight}`,
       theme: currentTheme(),
       scrollTop,
       startIndex,
@@ -739,9 +755,11 @@
     $graphStore.headId;
     $densityStore;
     $interfaceStore.density;
+    rowHeight;
     $interfaceStore.showGraphAvatars;
     $interfaceStore.graphWidthMode;
     renderer.setGlobalDensity($interfaceStore.density);
+    renderer.setRowHeight(rowHeight);
     // Density flips change the gutter width and can shift layout around it;
     // the cached pointer rects must not survive the shift or hit-testing
     // lands offset by exactly whatever moved. Same contract as the theme
@@ -1026,6 +1044,7 @@
           <CommitRow
             {row}
             density={$densityStore}
+            {rowHeight}
             timestampStyle={$interfaceStore.timestampStyle}
             refs={refsByCommit.get(row.id) ?? []}
             isSelected={currentId === row.id}

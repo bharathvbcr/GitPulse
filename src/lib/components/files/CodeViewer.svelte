@@ -3,8 +3,8 @@
   import { hostPlatform } from "../../stores/platformStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
-  import { densityStore } from "../../stores/densityStore";
-  import { CODE_ZOOM_MAX, CODE_ZOOM_MIN, rowHeight, scaledRowHeight } from "../../ui/density";
+  import { CODE_ZOOM_MAX, CODE_ZOOM_MIN, scaledRowHeight } from "../../ui/density";
+  import { ROW_HEIGHT_TOKENS } from "../../dom/tokenHeight";
   import { invoke } from "../../ipc/invoke";
   import {
     detectLanguageFromPath,
@@ -120,7 +120,6 @@
     agentSend?: { repoPath: string; checkout: string };
   } = $props();
 
-  let ROW_HEIGHT = $derived(rowHeight("code", $densityStore));
   let actionBar: HTMLDivElement | undefined = $state();
   let statusBar: HTMLDivElement | undefined = $state();
   const OVERSCAN = 20;
@@ -138,8 +137,12 @@
   let wordWrap = $state(false);
   let showWhitespace = $state(false);
   let zoomPercent = $state(100);
-  /** One height for the virtual slot and the row box, so they cannot overlap. */
-  let rowPx = $derived(scaledRowHeight(ROW_HEIGHT, zoomPercent));
+  let clampedZoomFactor = $derived(
+    Math.min(CODE_ZOOM_MAX, Math.max(CODE_ZOOM_MIN, zoomPercent)) / 100,
+  );
+  let fallbackRowPx = $derived(scaledRowHeight(ROW_HEIGHT_TOKENS.code.fallback, zoomPercent));
+  /** One height for the virtual slot and the row box, measured from `--gp-row-h-code-effective`. */
+  let rowPx = $state<number>(ROW_HEIGHT_TOKENS.code.fallback);
 
   let selectedLine = $state<number | null>(null);
   let selectedLineEnd = $state<number | null>(null);
@@ -943,6 +946,7 @@
 
 <div
   bind:this={codeViewerRoot}
+  style="--gp-code-zoom: {clampedZoomFactor}; --gp-row-h-code-effective: calc(var(--gp-row-h-code, {ROW_HEIGHT_TOKENS.code.fallback}px) * var(--gp-code-zoom, 1));"
   class="flex flex-col h-full bg-background font-sans text-xs min-h-0 relative overflow-hidden select-text"
   onkeydown={handleKeydown}
   tabindex="0"
@@ -1223,7 +1227,10 @@
         >
           <VirtualList
             items={rawLines}
-            rowHeight={rowPx}
+            rowHeight={fallbackRowPx}
+            rowHeightToken="--gp-row-h-code-effective"
+            rowHeightBounds={ROW_HEIGHT_TOKENS.code.bounds}
+            bind:measuredRowHeight={rowPx}
             overscan={OVERSCAN}
             contentWidth
             bind:scrollTop

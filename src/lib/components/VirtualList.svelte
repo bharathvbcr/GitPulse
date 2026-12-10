@@ -1,19 +1,43 @@
 <script lang="ts" generics="T">
-  import type { Snippet } from "svelte";
+  import { untrack, type Snippet } from "svelte";
   import {
     clampScrollTop,
     computeWindow,
     ensureNonEmptyWindow,
   } from "../dom/virtualWindow";
   import { observeResize } from "../dom/observeResize";
+  import {
+    clampFallbackHeight,
+    observeTokenHeight,
+    type TokenHeightBounds,
+  } from "../dom/tokenHeight";
   import ScrollCue from "./ScrollCue.svelte";
 
   interface Props {
     /** Rows to window over. Omit and pass `itemCount` to render blanks. */
     items?: readonly T[];
     itemCount?: number;
-    /** Fixed row height in px; rows must not wrap while virtualizing. */
+    /**
+     * Fixed (or fallback) row height in px; rows must not wrap while
+     * virtualizing. When `rowHeightToken` is provided, this serves as the
+     * deterministic fallback for SSR and headless tests without a layout engine.
+     */
     rowHeight: number;
+    /**
+     * Optional CSS custom property name (e.g. `"--gp-row-h-diff"`). When set,
+     * VirtualList observes the token's computed pixel height via a lightweight
+     * hidden probe and uses that clamped value for windowing.
+     */
+    rowHeightToken?: string;
+    /** Optional per-surface guardrail bounds for `rowHeightToken` measurements. */
+    rowHeightBounds?: TokenHeightBounds;
+    /**
+     * Optional two-way bindable active row height in px. Reflects the clamped
+     * CSS token measurement when `rowHeightToken` is set, or `rowHeight`
+     * otherwise, so callers can keep row styles and scroll-to-row math in sync
+     * without mounting a second probe.
+     */
+    measuredRowHeight?: number;
     /**
      * Set false to lay every row out in normal flow instead of windowing.
      *
@@ -67,6 +91,9 @@
     items,
     itemCount,
     rowHeight,
+    rowHeightToken,
+    rowHeightBounds,
+    measuredRowHeight = $bindable(0),
     virtualize = true,
     overscan = 8,
     contentWidth = false,
@@ -78,7 +105,15 @@
   }: Props = $props();
 
   let scroller: HTMLDivElement | undefined = $state();
+  let probeHost: HTMLDivElement | undefined = $state();
   let viewportHeight = $state(0);
+  let tokenRowHeight = $state<number | null>(null);
+
+  let activeRowHeight = $derived(
+    rowHeightToken
+      ? (tokenRowHeight ?? clampFallbackHeight(rowHeight, rowHeightBounds))
+      : rowHeight,
+  );
 
   let total = $derived(itemCount ?? items?.length ?? 0);
   // Render from the clamped anchor: when the list shrinks under a deep
@@ -87,14 +122,14 @@
   // Window AND translate both derive from the clamped value so the tail
   // paints immediately, and ensureNonEmptyWindow absorbs the residual float
   // edge where the clamped cap rounds past the last row. The spacer below
-  // stays at total * rowHeight, so the scrollbar keeps telling the truth and
-  // the 0.5px sync guard lets the bindable converge on its own.
-  let effectiveScrollTop = $derived(clampScrollTop(scrollTop, total, rowHeight, viewportHeight));
+  // stays at total * activeRowHeight, so the scrollbar keeps telling the truth
+  // and the 0.5px sync guard lets the bindable converge on its own.
+  let effectiveScrollTop = $derived(clampScrollTop(scrollTop, total, activeRowHeight, viewportHeight));
   let win = $derived(
     ensureNonEmptyWindow(
-      computeWindow(effectiveScrollTop, viewportHeight, total, rowHeight, overscan),
+      computeWindow(effectiveScrollTop, viewportHeight, total, activeRowHeight, overscan),
       total,
-      rowHeight,
+      activeRowHeight,
       viewportHeight
     )
   );
@@ -108,6 +143,36 @@
   function handleScroll(event: Event) {
     scrollTop = (event.target as HTMLDivElement).scrollTop;
   }
+
+  $effect(() => {
+    const next = activeRowHeight;
+    if (untrack(() => measuredRowHeight) !== next) {
+      measuredRowHeight = next;
+    }
+  });
+
+  $effect(() => {
+    const token = rowHeightToken;
+    const el = probeHost ?? scroller;
+    const fallback = rowHeight;
+    const bounds = rowHeightBounds;
+    if (!token || !el) {
+      if (untrack(() => tokenRowHeight) !== null) tokenRowHeight = null;
+      return;
+    }
+    const handle = observeTokenHeight(
+      token,
+      fallback,
+      bounds,
+      (px) => {
+        if (px !== untrack(() => activeRowHeight)) {
+          tokenRowHeight = px;
+        }
+      },
+      { target: el },
+    );
+    return () => handle.disconnect();
+  });
 
   $effect(() => {
     const el = scroller;
@@ -133,10 +198,10 @@
 
 {#snippet body()}
   {#if virtualize}
-    <div style="height: {total * rowHeight}px; position: relative;">
+    <div style="height: {total * activeRowHeight}px; position: relative;">
       <div
         class="absolute top-0 {contentWidth ? 'left-0 w-max min-w-full' : 'inset-x-0'}"
-        style="transform: translate3d(0, {win.start * rowHeight}px, 0);"
+        style="transform: translate3d(0, {win.start * activeRowHeight}px, 0);"
       >
         {#if key && keyedRows}
           {#each keyedRows as r (key(r.item, r.index))}
@@ -163,6 +228,7 @@
 
 {#if scrollCue}
   <div class="relative min-h-0 min-w-0 {className}">
+    <div bind:this={probeHost} aria-hidden="true" style="position:fixed;width:0;height:0;overflow:hidden;pointer-events:none;visibility:hidden;"></div>
     <div bind:this={scroller} onscroll={handleScroll} class="overflow-auto gp-scroll h-full">
       {@render body()}
     </div>
@@ -170,6 +236,7 @@
   </div>
 {:else}
   <div bind:this={scroller} onscroll={handleScroll} class="overflow-auto gp-scroll relative {className}">
+    <div bind:this={probeHost} aria-hidden="true" style="position:fixed;width:0;height:0;overflow:hidden;pointer-events:none;visibility:hidden;"></div>
     {@render body()}
   </div>
 {/if}

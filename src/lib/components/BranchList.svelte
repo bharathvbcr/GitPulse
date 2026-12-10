@@ -55,11 +55,10 @@
   import { browserStorage } from "../repos/persist";
   import { repoScope } from "../repos/repoScope.svelte";
   import {
-    branchRowHeight,
     branchRowLines,
-    sidebarRowHeight,
     BRANCH_OVERSCAN,
   } from "../sidebar/metrics";
+  import { observeTokenHeight, ROW_HEIGHT_TOKENS } from "../dom/tokenHeight";
   import { formatTimestamp, timestampTitle } from "../ui/timestampStyle";
   import { plural } from "../format";
   import { densityStore } from "../stores/densityStore";
@@ -100,19 +99,22 @@
   let debouncedQuery = $state("");
   const applyFilter = debounce((q: string) => (debouncedQuery = q), FILTER_DEBOUNCE_MS);
 
-  // Row heights follow the density store AND the row-layout preference, so
-  // window math, row styles, and app.css's content-visibility hint can never
-  // drift apart. Both helpers fail-close unknown values to the roomier
-  // height: a row drawn too tall is untidy, a row drawn too short clips its
-  // own content and desynchronises the window.
+  // Row heights are measured reactively from CSS tokens (`--gp-row-h-branch-*`)
+  // so window math, row styles, and app.css's content-visibility hint track
+  // density, font scale, and declarative mods from a single source of truth.
   let rowLayout = $derived($interfaceStore.branchRowLayout);
-  /** Section headers, folder headers and tag rows: always one line. */
-  let HEADER_HEIGHT = $derived(branchRowHeight($densityStore));
-  /** Branch rows: three lines unless the reader asked for a denser list. */
-  let BRANCH_HEIGHT = $derived(sidebarRowHeight("branch", $densityStore, rowLayout));
-  /** The same answer `sidebarRowHeight` reads, so markup and height agree. */
+  /** The same answer markup and height read, so they cannot disagree. */
   let rowLines = $derived(branchRowLines(rowLayout));
   let multiLine = $derived(rowLines > 1);
+  let headerRowPx = $state<number>(ROW_HEIGHT_TOKENS.branchHeader.fallback);
+  let branchTwoLinePx = $state<number>(ROW_HEIGHT_TOKENS.branchTwoLine.fallback);
+  let branchThreeLinePx = $state<number>(ROW_HEIGHT_TOKENS.branchThreeLine.fallback);
+  /** Section headers, folder headers and tag rows: always one line. */
+  let HEADER_HEIGHT = $derived(headerRowPx);
+  /** Branch rows: three lines unless the reader asked for a denser list. */
+  let BRANCH_HEIGHT = $derived(
+    rowLines === 1 ? headerRowPx : rowLines === 2 ? branchTwoLinePx : branchThreeLinePx,
+  );
   // Spacious mode breathes: slightly larger gaps between the chrome bands.
   // Compact stays genuinely tight. Class literals are spelled out in full so
   // Tailwind's scanner sees every variant.
@@ -193,6 +195,43 @@
   let scrollTop = $state(0);
   let viewportHeight = $state(450);
 
+  $effect(() => {
+    const target = containerEl;
+    if (!target) return;
+    const hHeader = observeTokenHeight(
+      ROW_HEIGHT_TOKENS.branchHeader.token,
+      ROW_HEIGHT_TOKENS.branchHeader.fallback,
+      ROW_HEIGHT_TOKENS.branchHeader.bounds,
+      (px) => {
+        headerRowPx = px;
+      },
+      { target },
+    );
+    const hTwo = observeTokenHeight(
+      ROW_HEIGHT_TOKENS.branchTwoLine.token,
+      ROW_HEIGHT_TOKENS.branchTwoLine.fallback,
+      ROW_HEIGHT_TOKENS.branchTwoLine.bounds,
+      (px) => {
+        branchTwoLinePx = px;
+      },
+      { target },
+    );
+    const hThree = observeTokenHeight(
+      ROW_HEIGHT_TOKENS.branchThreeLine.token,
+      ROW_HEIGHT_TOKENS.branchThreeLine.fallback,
+      ROW_HEIGHT_TOKENS.branchThreeLine.bounds,
+      (px) => {
+        branchThreeLinePx = px;
+      },
+      { target },
+    );
+    return () => {
+      hHeader.disconnect();
+      hTwo.disconnect();
+      hThree.disconnect();
+    };
+  });
+
   let workAdd = $derived($repoStore.statuses.reduce((n, s) => n + (s.additions || 0), 0));
   let workDel = $derived($repoStore.statuses.reduce((n, s) => n + (s.deletions || 0), 0));
   let statsPending = $derived($repoStore.statsPending ?? false);
@@ -214,7 +253,7 @@
   // A second source of geometry is exactly how a variable-height list starts
   // scrolling to the wrong row.
   let rowHeights = $derived(
-    allRows.map((row) => sidebarRowHeight(row.kind, $densityStore, rowLayout))
+    allRows.map((row) => (row.kind === "branch" ? BRANCH_HEIGHT : HEADER_HEIGHT))
   );
   let rowOffsets = $derived(buildRowOffsets(rowHeights));
 

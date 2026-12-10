@@ -33,6 +33,7 @@
   import { positionGraphTooltip } from "../canvas/graphInteraction";
   import { createFrameScheduler } from "../motion/frameScheduler";
   import { observeResize } from "../dom/observeResize";
+  import { observeTokenHeight, ROW_HEIGHT_TOKENS } from "../dom/tokenHeight";
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
   import { clampScrollTop, computeWindow, ensureNonEmptyWindow } from "../dom/virtualWindow";
   import { portal } from "../dom/portal";
@@ -46,7 +47,6 @@
   import { freshnessBadge } from "../provenance/badge";
   import type { ProvenanceFreshness } from "../provenance/types";
   import {
-    HISTORY_ROW_HEIGHT,
     RAIL_GRAPH_CONFIG,
     commitLabel,
     compareLabel,
@@ -123,10 +123,26 @@
     onPickWorkingTree: () => void;
   } = $props();
 
-  const ROW = HISTORY_ROW_HEIGHT;
+  let rootEl: HTMLDivElement | undefined = $state();
+  let ROW = $state<number>(ROW_HEIGHT_TOKENS.history.fallback);
   const OVERSCAN = 8;
 
   const renderer = new GraphRenderer(RAIL_GRAPH_CONFIG);
+
+  $effect(() => {
+    const target = rootEl;
+    if (!target) return;
+    const handle = observeTokenHeight(
+      ROW_HEIGHT_TOKENS.history.token,
+      ROW_HEIGHT_TOKENS.history.fallback,
+      ROW_HEIGHT_TOKENS.history.bounds,
+      (px) => {
+        ROW = px;
+      },
+      { target },
+    );
+    return () => handle.disconnect();
+  });
 
   let scroller: HTMLDivElement | undefined = $state();
   let canvas: HTMLCanvasElement | null = $state(null);
@@ -391,7 +407,7 @@
       widthCss: gutter.width,
       heightCss: viewportHeight,
       dpr: window.devicePixelRatio || 1,
-      densitySignature: "rail",
+      densitySignature: `rail:${ROW}`,
       theme: currentTheme(),
       scrollTop: clampScrollTop(scrollTop, rows.length, ROW, viewportHeight),
       startIndex: win.start,
@@ -411,11 +427,13 @@
   // Anything the frame reads repaints it.
   $effect(() => {
     rows;
+    ROW;
     gutter.width;
     viewportHeight;
     selectedCommitId;
     headId;
     cardRow;
+    renderer.setRowHeight(ROW);
     schedulePaint();
   });
 
@@ -470,7 +488,7 @@
   }
 </script>
 
-<div class="flex min-h-0 flex-1 flex-col" data-diff-history>
+<div bind:this={rootEl} class="flex min-h-0 flex-1 flex-col" data-diff-history>
   <!-- Uncommitted work first: it is what a reader most often comes back to,
        and the one change that is not in the graph. -->
   <button

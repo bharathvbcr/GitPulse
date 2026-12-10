@@ -43,6 +43,7 @@
     row,
     isSelected = false,
     density = "spacious",
+    rowHeight,
     timestampStyle = "relative",
     refs = [],
     onSelect,
@@ -54,6 +55,8 @@
     row: VisualCommitRow;
     isSelected?: boolean;
     density?: "spacious" | "compact";
+    /** Measured CSS pixel row height from `--gp-row-h-commit`; keeps DOM rows pixel-aligned with the canvas graph. */
+    rowHeight?: number;
     /**
      * Relative ("3d ago") or absolute ("2026-09-06"). A prop rather than a
      * store read: this component renders once per visible row, and it already
@@ -260,7 +263,8 @@
   aria-pressed={isSelected}
   aria-haspopup="menu"
   aria-expanded={isMenuOpen}
-  class="{isCompact ? 'h-[26px] px-2.5 gap-2 text-meta' : 'h-9 px-3 gap-3 text-xs'} flex items-center cursor-pointer select-none transition-colors rounded-lg group {isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : 'hover:bg-surfaceHover text-textPrimary'}"
+  style:height={rowHeight ? `${rowHeight}px` : undefined}
+  class="{rowHeight ? '' : isCompact ? 'h-[26px]' : 'h-9'} {isCompact ? 'px-2.5 gap-2 text-meta' : 'px-3 gap-3 text-xs'} flex items-center cursor-pointer select-none transition-colors rounded-lg group {isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : 'hover:bg-surfaceHover text-textPrimary'}"
 >
   <!-- Short SHA with interactive Copy Button -->
   <button

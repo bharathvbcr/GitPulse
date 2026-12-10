@@ -507,6 +507,18 @@ export class GraphRenderer {
     this.avatarStyle = density === "compact" ? AVATAR_STYLES.compact : AVATAR_STYLES.spacious;
   }
 
+  /**
+   * Updates the vertical row pitch in CSS pixels (typically measured from
+   * `--gp-row-h-commit` or `--gp-row-h-history`) while keeping lane width,
+   * node radius, and stroke width intact. Ignores non-finite or non-positive
+   * values so a hostile override cannot collapse canvas coordinates.
+   */
+  public setRowHeight(rowHeight: number): void {
+    if (!Number.isFinite(rowHeight) || rowHeight <= 0) return;
+    if (this.config.rowHeight === rowHeight) return;
+    this.config = { ...this.config, rowHeight };
+  }
+
   /** The avatar metrics matching the current density (exposed for hit-testing parity). */
   public getAvatarStyle(): AvatarStyle {
     return { ...this.avatarStyle };

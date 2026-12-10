@@ -349,11 +349,11 @@ describe("BranchList virtual window tail guarantee", () => {
   });
 
   it("sizes each row by its own kind, so the window and the markup agree", () => {
-    // One helper call feeds both the offsets array and the inline heights.
-    // Two independent height decisions is how a variable-height list drifts
-    // into blank bands and overlapping rows.
+    // One CSS-token-measured height source feeds both the offsets array and the
+    // inline heights. Two independent height decisions is how a variable-height
+    // list drifts into blank bands and overlapping rows.
     expect(source).toContain(
-      "allRows.map((row) => sidebarRowHeight(row.kind, $densityStore, rowLayout))",
+      'allRows.map((row) => (row.kind === "branch" ? BRANCH_HEIGHT : HEADER_HEIGHT))',
     );
   });
 
@@ -363,8 +363,9 @@ describe("BranchList virtual window tail guarantee", () => {
     expect(source).not.toContain("const OVERSCAN");
   });
 
-  it("derives ROW_HEIGHT from the density store instead of hardcoding 26", () => {
-    expect(source).toContain("branchRowHeight($densityStore)");
+  it("derives row heights from CSS tokens via observeTokenHeight instead of hardcoding 26", () => {
+    expect(source).toContain("observeTokenHeight(");
+    expect(source).toContain("ROW_HEIGHT_TOKENS.branchHeader");
     expect(source).not.toContain("const ROW_HEIGHT = 26");
     expect(source).toContain("$derived");
   });
@@ -611,8 +612,9 @@ describe("BranchList density-aware rows", () => {
     // Branch rows are the only kind that grows; the other three stay headers.
     expect((source.match(/height: \{BRANCH_HEIGHT\}px/g) ?? []).length).toBe(1);
     expect((source.match(/height: \{HEADER_HEIGHT\}px/g) ?? []).length).toBe(3);
-    expect(source).toContain('sidebarRowHeight("branch", $densityStore, rowLayout)');
-    expect(source).toContain("branchRowHeight($densityStore)");
+    expect(source).toContain("ROW_HEIGHT_TOKENS.branchHeader");
+    expect(source).toContain("ROW_HEIGHT_TOKENS.branchTwoLine");
+    expect(source).toContain("ROW_HEIGHT_TOKENS.branchThreeLine");
   });
 
   it("varies chrome spacing by density without dynamic class fragments", () => {

@@ -1288,6 +1288,30 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --gp-header-h: 32px;
     --gp-pad: 12px;
     --gp-density: 1;
+    /* Surface-specific virtualized row heights (comfortable default). Every
+       token multiplies by var(--ui-font-scale, 1): under native webview-zoom
+       that variable stays 1 (preventing double-scaling); under css-fallback it
+       scales proportionally with uiFontScale. Themes and declarative mods may
+       override any token; VirtualList and observeTokenHeight clamp measurements
+       to per-surface guardrails. */
+    --gp-row-h-diff: calc(20px * var(--ui-font-scale, 1));
+    --gp-row-h-code: calc(20px * var(--ui-font-scale, 1));
+    --gp-row-h-tree: calc(26px * var(--ui-font-scale, 1));
+    --gp-row-h-blame: calc(24px * var(--ui-font-scale, 1));
+    --gp-row-h-coverage-file: calc(26px * var(--ui-font-scale, 1));
+    --gp-row-h-coverage-source: calc(24px * var(--ui-font-scale, 1));
+    --gp-row-h-branch-header: calc(30px * var(--ui-font-scale, 1));
+    --gp-row-h-branch-2: calc(40px * var(--ui-font-scale, 1));
+    --gp-row-h-branch-3: calc(62px * var(--ui-font-scale, 1));
+    --gp-row-h-commit: calc(36px * var(--ui-font-scale, 1));
+    --gp-row-h-sidebar: calc(30px * var(--ui-font-scale, 1));
+    --gp-row-h-rail: calc(22px * var(--ui-font-scale, 1));
+    --gp-row-h-history: calc(26px * var(--ui-font-scale, 1));
+    --gp-row-h-fleet: calc(44px * var(--ui-font-scale, 1));
+    --gp-code-zoom: 1;
+    --gp-fleet-scale: 1;
+    --gp-row-h-code-effective: calc(var(--gp-row-h-code) * var(--gp-code-zoom, 1));
+    --gp-row-h-fleet-effective: calc(var(--gp-row-h-fleet) * var(--gp-fleet-scale, 1));
     /* Narrowest card a `gp-page-grid` track may be (design language 7a). An
        element overrides it for smaller tiles: `[--gp-page-col:14rem]`. */
     --gp-page-col: 18rem;
@@ -1342,6 +1366,20 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --gp-header-h: 28px;
     --gp-pad: 8px;
     --gp-density: 0.85;
+    --gp-row-h-diff: calc(17px * var(--ui-font-scale, 1));
+    --gp-row-h-code: calc(17px * var(--ui-font-scale, 1));
+    --gp-row-h-tree: calc(22px * var(--ui-font-scale, 1));
+    --gp-row-h-blame: calc(20px * var(--ui-font-scale, 1));
+    --gp-row-h-coverage-file: calc(22px * var(--ui-font-scale, 1));
+    --gp-row-h-coverage-source: calc(20px * var(--ui-font-scale, 1));
+    --gp-row-h-branch-header: calc(24px * var(--ui-font-scale, 1));
+    --gp-row-h-branch-2: calc(34px * var(--ui-font-scale, 1));
+    --gp-row-h-branch-3: calc(56px * var(--ui-font-scale, 1));
+    --gp-row-h-commit: calc(26px * var(--ui-font-scale, 1));
+    --gp-row-h-sidebar: calc(26px * var(--ui-font-scale, 1));
+    --gp-row-h-rail: calc(20px * var(--ui-font-scale, 1));
+    --gp-row-h-history: calc(22px * var(--ui-font-scale, 1));
+    --gp-row-h-fleet: calc(38px * var(--ui-font-scale, 1));
   }
 
   html[data-density="comfortable"] {
@@ -1349,6 +1387,20 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --gp-header-h: 32px;
     --gp-pad: 12px;
     --gp-density: 1;
+    --gp-row-h-diff: calc(20px * var(--ui-font-scale, 1));
+    --gp-row-h-code: calc(20px * var(--ui-font-scale, 1));
+    --gp-row-h-tree: calc(26px * var(--ui-font-scale, 1));
+    --gp-row-h-blame: calc(24px * var(--ui-font-scale, 1));
+    --gp-row-h-coverage-file: calc(26px * var(--ui-font-scale, 1));
+    --gp-row-h-coverage-source: calc(24px * var(--ui-font-scale, 1));
+    --gp-row-h-branch-header: calc(30px * var(--ui-font-scale, 1));
+    --gp-row-h-branch-2: calc(40px * var(--ui-font-scale, 1));
+    --gp-row-h-branch-3: calc(62px * var(--ui-font-scale, 1));
+    --gp-row-h-commit: calc(36px * var(--ui-font-scale, 1));
+    --gp-row-h-sidebar: calc(30px * var(--ui-font-scale, 1));
+    --gp-row-h-rail: calc(22px * var(--ui-font-scale, 1));
+    --gp-row-h-history: calc(26px * var(--ui-font-scale, 1));
+    --gp-row-h-fleet: calc(44px * var(--ui-font-scale, 1));
   }
 
   html[data-density="spacious"] {
@@ -1356,6 +1408,20 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --gp-header-h: 36px;
     --gp-pad: 16px;
     --gp-density: 1.15;
+    --gp-row-h-diff: calc(23px * var(--ui-font-scale, 1));
+    --gp-row-h-code: calc(23px * var(--ui-font-scale, 1));
+    --gp-row-h-tree: calc(30px * var(--ui-font-scale, 1));
+    --gp-row-h-blame: calc(28px * var(--ui-font-scale, 1));
+    --gp-row-h-coverage-file: calc(30px * var(--ui-font-scale, 1));
+    --gp-row-h-coverage-source: calc(28px * var(--ui-font-scale, 1));
+    --gp-row-h-branch-header: calc(34px * var(--ui-font-scale, 1));
+    --gp-row-h-branch-2: calc(46px * var(--ui-font-scale, 1));
+    --gp-row-h-branch-3: calc(68px * var(--ui-font-scale, 1));
+    --gp-row-h-commit: calc(42px * var(--ui-font-scale, 1));
+    --gp-row-h-sidebar: calc(34px * var(--ui-font-scale, 1));
+    --gp-row-h-rail: calc(26px * var(--ui-font-scale, 1));
+    --gp-row-h-history: calc(30px * var(--ui-font-scale, 1));
+    --gp-row-h-fleet: calc(50px * var(--ui-font-scale, 1));
   }
 
   /* Corner style (§5, §11). Stamped only when the scale is not 1, so the shipped

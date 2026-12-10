@@ -137,6 +137,7 @@
   import FleetSparkline from "./FleetSparkline.svelte";
   import FleetTotals, { type FleetTotal } from "./FleetTotals.svelte";
   import VirtualList from "./VirtualList.svelte";
+  import { ROW_HEIGHT_TOKENS } from "../dom/tokenHeight";
 
   /** "Couldn't <verb> <object>. <Reason>", the one template for an error toast. */
   function failureLine(verb: string, object: string, err: unknown): string {
@@ -394,9 +395,10 @@
 
   /** Row padding, so a compact grid fits roughly twice as many repositories. */
   const cellPad = $derived($interfaceStore.fleetCompact ? "px-3 py-1" : "px-3 py-2");
-  const FLEET_ROW_SPACIOUS = 44;
-  const FLEET_ROW_COMPACT = 36;
-  const fleetRowHeight = $derived($interfaceStore.fleetCompact ? FLEET_ROW_COMPACT : FLEET_ROW_SPACIOUS);
+  const FLEET_COMPACT_SCALE = Number((36 / 44).toFixed(4));
+  const fleetScale = $derived($interfaceStore.fleetCompact ? FLEET_COMPACT_SCALE : 1);
+  const fleetFallbackHeight = $derived(Math.round(ROW_HEIGHT_TOKENS.fleet.fallback * fleetScale));
+  let fleetRowHeight = $state<number>(ROW_HEIGHT_TOKENS.fleet.fallback);
 
   let columnMenuOpen = $state(false);
 
@@ -682,6 +684,7 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
   class="gp-view flex-1 flex flex-col min-h-0 bg-background"
+  style="--gp-fleet-scale: {fleetScale}; --gp-row-h-fleet-effective: calc(var(--gp-row-h-fleet, {ROW_HEIGHT_TOKENS.fleet.fallback}px) * var(--gp-fleet-scale, 1));"
   data-testid="fleet-view"
   role="region"
   aria-label="Fleet"
@@ -1087,6 +1090,7 @@
               'recent'
                 ? 'opacity-60'
                 : ''}"
+              style:height="var(--gp-row-h-fleet-effective, {fleetRowHeight}px)"
               data-testid="fleet-row"
               data-presence={row.presence}
               data-severity={row.severity}
@@ -1443,7 +1447,10 @@
               <td colspan={shownColumns.length + 1} class="p-0 border-0" style="display: contents;">
                 <VirtualList
                   items={visibleRows}
-                  rowHeight={fleetRowHeight}
+                  rowHeight={fleetFallbackHeight}
+                  rowHeightToken="--gp-row-h-fleet-effective"
+                  rowHeightBounds={ROW_HEIGHT_TOKENS.fleet.bounds}
+                  bind:measuredRowHeight={fleetRowHeight}
                   overscan={10}
                   class="flex-1 min-h-0"
                 >

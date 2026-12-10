@@ -1,8 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import type { BlameLine } from "../files/types";
-  import { densityStore } from "../stores/densityStore";
-  import { rowHeight } from "../ui/density";
+  import { ROW_HEIGHT_TOKENS } from "../dom/tokenHeight";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { invoke } from "../ipc/invoke";
   import { Bug, CornerLeftUp, FileCode, Search, Undo2, X } from "@lucide/svelte";
@@ -353,7 +352,7 @@
     return blameLines.filter((line) => selectionMatches(line, active, timeline));
   });
 
-  const ROW = $derived(rowHeight("blame", $densityStore));
+  let ROW = $state<number>(ROW_HEIGHT_TOKENS.blame.fallback);
 
   let blameRootEl: HTMLDivElement | undefined = $state();
   let blameSearchOpen = $state(false);
@@ -833,7 +832,10 @@
           items={visibleLines}
           contentWidth
           bind:scrollTop={listScroll}
-          rowHeight={ROW}
+          rowHeight={ROW_HEIGHT_TOKENS.blame.fallback}
+          rowHeightToken={ROW_HEIGHT_TOKENS.blame.token}
+          rowHeightBounds={ROW_HEIGHT_TOKENS.blame.bounds}
+          bind:measuredRowHeight={ROW}
           overscan={15}
           class="flex-1 min-w-0 h-full px-1.5"
         >

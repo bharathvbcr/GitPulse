@@ -55,6 +55,7 @@
   import EmptyState from "./EmptyState.svelte";
   import VirtualList from "./VirtualList.svelte";
   import ScrollCue from "./ScrollCue.svelte";
+  import { observeTokenHeight, ROW_HEIGHT_TOKENS } from "../dom/tokenHeight";
   import type { PreviewMarker } from "../codeintel/previewSummary";
 
   let {
@@ -108,8 +109,24 @@
     commentCounts?: ReadonlyMap<string, number> | null;
   } = $props();
 
-  /** Row height for the windowed file list; must match the row's own height. */
-  const ROW_HEIGHT = 22;
+  /** Row height measured from `--gp-row-h-rail`; must match the row's own height. */
+  let railRootEl: HTMLElement | undefined = $state();
+  let rowHeightPx = $state<number>(ROW_HEIGHT_TOKENS.rail.fallback);
+
+  $effect(() => {
+    const target = railRootEl;
+    if (!target) return;
+    const handle = observeTokenHeight(
+      ROW_HEIGHT_TOKENS.rail.token,
+      ROW_HEIGHT_TOKENS.rail.fallback,
+      ROW_HEIGHT_TOKENS.rail.bounds,
+      (px) => {
+        rowHeightPx = px;
+      },
+      { target },
+    );
+    return () => handle.disconnect();
+  });
   /**
    * Below this the list fits on screen and windowing only costs a wrapper.
    * Above it, every row is a DOM node and a tab stop.
@@ -175,7 +192,7 @@
     if (index < 0 || index === lastFollowed) return;
     lastFollowed = index;
     if (!virtualize) return;
-    listScroll = Math.max(0, index * ROW_HEIGHT - ROW_HEIGHT * 4);
+    listScroll = Math.max(0, index * rowHeightPx - rowHeightPx * 4);
   });
 
   function toggleDir(path: string): void {
@@ -262,6 +279,7 @@
 </script>
 
 <aside
+  bind:this={railRootEl}
   class="relative flex shrink-0 flex-col bg-surface font-sans"
   style="width: {width}px"
   aria-label="Files in this diff"
@@ -484,7 +502,7 @@
       <button
         type="button"
         class="flex w-full items-center gap-1 py-0.5 pr-2 text-left text-meta text-textMuted hover:bg-surfaceHover"
-        style="height: {ROW_HEIGHT}px; padding-left: {8 + row.depth * 10}px"
+        style="height: {rowHeightPx}px; padding-left: {8 + row.depth * 10}px"
         aria-expanded={!collapsed.has(row.path)}
         title={row.path}
         onclick={() => toggleDir(row.path)}
@@ -508,7 +526,7 @@
         class="flex w-full items-center gap-1.5 py-0.5 pr-2 text-left text-meta hover:bg-surfaceHover {active
           ? 'bg-accent/10 text-accent'
           : isViewed ? 'text-textMuted/65' : 'text-textMuted'}"
-        style="height: {ROW_HEIGHT}px; padding-left: {8 + row.depth * 10}px"
+        style="height: {rowHeightPx}px; padding-left: {8 + row.depth * 10}px"
         aria-current={active ? "true" : undefined}
         title={marker ? `${row.title} — ${marker.title}` : row.title}
         onclick={() => onOpen(row.entry)}
@@ -570,7 +588,10 @@
   {:else if virtualize}
     <VirtualList
       items={rows}
-      rowHeight={ROW_HEIGHT}
+      rowHeight={ROW_HEIGHT_TOKENS.rail.fallback}
+      rowHeightToken={ROW_HEIGHT_TOKENS.rail.token}
+      rowHeightBounds={ROW_HEIGHT_TOKENS.rail.bounds}
+      bind:measuredRowHeight={rowHeightPx}
       overscan={12}
       bind:scrollTop={listScroll}
       scrollCue

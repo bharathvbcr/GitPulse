@@ -10,9 +10,8 @@
   import { composeLineSpans, shiftMatches, type DiffSpan, type Range } from "../diff/highlight";
   import type { SupportedLanguage } from "../files/syntaxHighlight";
   import { get } from "svelte/store";
-  import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { rowHeight, scaledRowHeight } from "../ui/density";
+  import { ROW_HEIGHT_TOKENS } from "../dom/tokenHeight";
   import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
 
   const parseCache = createParseCache();
@@ -402,10 +401,10 @@
 
   // Fixed row geometry keeps the virtualized window math trivial and lets a
   // half-million-line agent diff render exactly like a twenty-line one.
-  // Row height follows both Density and UI font scale so zoomed code never clips.
-  let ROW_HEIGHT = $derived(
-    scaledRowHeight(rowHeight("diff", $densityStore), Math.round(($interfaceStore.uiFontScale || 1) * 100)),
-  );
+  // Measured reactively from `--gp-row-h-diff` in app.css (which composes
+  // `html[data-density]` and `--ui-font-scale`), avoiding double-scaling under
+  // native webview-zoom and honoring theme/mod overrides.
+  let ROW_HEIGHT = $state<number>(ROW_HEIGHT_TOKENS.diff.fallback);
   /**
    * How many diff lines may be wrapped at once.
    *
@@ -3005,7 +3004,10 @@
         {:else if viewMode === "unified"}
           <VirtualList
             items={lines}
-            rowHeight={ROW_HEIGHT}
+            rowHeight={ROW_HEIGHT_TOKENS.diff.fallback}
+            rowHeightToken={ROW_HEIGHT_TOKENS.diff.token}
+            rowHeightBounds={ROW_HEIGHT_TOKENS.diff.bounds}
+            bind:measuredRowHeight={ROW_HEIGHT}
             virtualize={!wrapping}
             overscan={OVERSCAN}
             contentWidth={!wrapping}
@@ -3022,7 +3024,10 @@
         {:else}
           <VirtualList
             items={splitRows}
-            rowHeight={ROW_HEIGHT}
+            rowHeight={ROW_HEIGHT_TOKENS.diff.fallback}
+            rowHeightToken={ROW_HEIGHT_TOKENS.diff.token}
+            rowHeightBounds={ROW_HEIGHT_TOKENS.diff.bounds}
+            bind:measuredRowHeight={ROW_HEIGHT}
             virtualize={!wrapping}
             overscan={OVERSCAN}
             contentWidth={!wrapping}

@@ -44,24 +44,38 @@ describe("rowHeight", () => {
 });
 
 describe("the density setting reaches every fixed-row surface", () => {
-  const PANES: Array<[string, string]> = [
-    ["DiffViewer.svelte", "diff"],
-    ["files/CodeViewer.svelte", "code"],
-    ["files/FileTreePanel.svelte", "fileTree"],
-    ["BlameViewer.svelte", "blame"],
-    ["CoverageViewer.svelte", "coverageFile"],
+  const VIRTUAL_LIST_PANES: Array<[string, string]> = [
+    ["DiffViewer.svelte", "ROW_HEIGHT_TOKENS.diff"],
+    ["files/CodeViewer.svelte", "ROW_HEIGHT_TOKENS.code"],
+    ["files/FileTreePanel.svelte", "ROW_HEIGHT_TOKENS.fileTree"],
+    ["BlameViewer.svelte", "ROW_HEIGHT_TOKENS.blame"],
+    ["CoverageViewer.svelte", "ROW_HEIGHT_TOKENS.coverageFile"],
+    ["Sidebar.svelte", "ROW_HEIGHT_TOKENS.sidebar"],
+    ["DiffFileRail.svelte", "ROW_HEIGHT_TOKENS.rail"],
+    ["FleetView.svelte", "ROW_HEIGHT_TOKENS.fleet"],
   ];
 
-  it.each(PANES)("%s sizes its rows from the shared owner", (file, surface) => {
+  const OBSERVER_PANES: Array<[string, string]> = [
+    ["BranchList.svelte", "ROW_HEIGHT_TOKENS.branchHeader"],
+    ["CommitTable.svelte", "ROW_HEIGHT_TOKENS.commit"],
+    ["DiffHistoryGraph.svelte", "ROW_HEIGHT_TOKENS.history"],
+  ];
+
+  it.each(VIRTUAL_LIST_PANES)("%s sizes its VirtualList rows from CSS row-height tokens", (file, tokenRef) => {
     const source = read(file);
-    expect(source).toContain("rowHeight(");
-    expect(source).toContain(`"${surface}"`);
-    expect(source).toContain("$densityStore");
+    expect(source).toContain(tokenRef);
+    expect(source).toContain("rowHeightToken=");
   });
 
-  it.each(PANES)("%s no longer hard-codes a row height", (file) => {
+  it.each(OBSERVER_PANES)("%s observes CSS row-height tokens via observeTokenHeight", (file, tokenRef) => {
     const source = read(file);
-    expect(source).not.toMatch(/const ROW_HEIGHT = \d+;/);
+    expect(source).toContain(tokenRef);
+    expect(source).toContain("observeTokenHeight(");
+  });
+
+  it.each([...VIRTUAL_LIST_PANES, ...OBSERVER_PANES])("%s no longer hard-codes a row height", (file) => {
+    const source = read(file);
+    expect(source).not.toMatch(/const (?:CHANGE_|FLEET_)?ROW_HEIGHT\s*=\s*\d+;/);
     expect(source).not.toMatch(/rowHeight=\{2[0-9]\}/);
   });
 

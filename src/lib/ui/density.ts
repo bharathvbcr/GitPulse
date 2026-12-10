@@ -28,6 +28,7 @@ export type DensitySurface =
   | "coverageFile"
   | "coverageSource";
 
+/** @deprecated Use `--gp-row-h-*` CSS tokens and `ROW_HEIGHT_TOKENS` in `src/lib/dom/tokenHeight.ts`. */
 const ROW_HEIGHTS: Record<DensitySurface, Record<DensityMode, number>> = {
   // Diff and code lines are monospace text at a fixed leading; one step down
   // is the tightest that keeps descenders off the row below.
@@ -49,6 +50,8 @@ const ROW_HEIGHTS: Record<DensitySurface, Record<DensityMode, number>> = {
  * Falls back to the spacious value for an unrecognized density rather than
  * returning undefined: a NaN row height silently collapses a virtual list to
  * an empty window, which reads as "this file has no content".
+ *
+ * @deprecated Use `--gp-row-h-*` CSS tokens and `ROW_HEIGHT_TOKENS` in `src/lib/dom/tokenHeight.ts`.
  */
 const ROW_HEIGHTS_3STEP: Record<DensitySurface, Record<Density, number>> = {
   diff: { compact: 17, comfortable: 20, spacious: 23 },
@@ -59,12 +62,16 @@ const ROW_HEIGHTS_3STEP: Record<DensitySurface, Record<Density, number>> = {
   coverageSource: { compact: 20, comfortable: 24, spacious: 28 },
 };
 
+/** @deprecated Bind virtualized surfaces to `--gp-row-h-*` CSS tokens instead. */
 export function rowHeight(surface: DensitySurface, density: DensityMode): number {
   const row = ROW_HEIGHTS[surface];
   return row[density] ?? row.spacious;
 }
 
-/** 3-step row height (`compact` / `comfortable` / `spacious`). */
+/**
+ * 3-step row height (`compact` / `comfortable` / `spacious`).
+ * @deprecated Bind virtualized surfaces to `--gp-row-h-*` CSS tokens instead.
+ */
 export function rowHeightFor(surface: DensitySurface, density: Density): number {
   const row = ROW_HEIGHTS_3STEP[surface];
   return row[density] ?? row.comfortable;
