@@ -131,17 +131,29 @@ describe("release asset completeness contract", () => {
     //
     // That release predates the ARM legs and the attest stage, so its seven
     // names must all still be expected, and what it lacks must be exactly the
-    // five ARM installers and three supplements added since — no renamed
+    // five ARM installers and four supplements added since — no renamed
     // x64 or universal asset may hide in either list.
     const result = inspectReleaseAssets({ tag: "v0.0.3", json: payload });
     expect(result.invalid).toBe(false);
     expect(result.violations.filter((violation) => !violation.startsWith("missing: "))).toEqual([]);
     const supplements = Object.values(supplementNames("0.0.3"));
+    expect(supplements).toHaveLength(4);
+    expect(supplementNames("0.0.3").checksumsBundle).toBe("Waylode_0.0.3_SHA256SUMS.txt.sigstore.json");
     const arm = expectedInstallerNames("0.0.3").filter((name) => /aarch64|arm64/.test(name));
     expect(arm).toHaveLength(5);
     expect(result.violations.map((violation) => violation.slice("missing: ".length)).sort())
       .toEqual([...arm, ...supplements].sort());
     expect(result.actual).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name)));
+  });
+
+  it("enforces the detached Cosign Sigstore bundle for SHA256SUMS.txt in the asset manifest", () => {
+    const bundleName = supplementNames("0.0.3").checksumsBundle;
+    expect(bundleName).toBe("Waylode_0.0.3_SHA256SUMS.txt.sigstore.json");
+    expect(expectedAssetNames("0.0.3")).toContain(bundleName);
+    const withoutBundle = expectedAssetNames("0.0.3").filter((name) => name !== bundleName);
+    const result = inspectReleaseAssets({ tag: "v0.0.3", json: payload("0.0.3", withoutBundle) });
+    expect(result.ok).toBe(false);
+    expect(result.violations).toEqual([`missing: ${bundleName}`]);
   });
 
   it("rejects the pre-v1 archive name, so the rename cannot silently come back", () => {
@@ -256,7 +268,7 @@ describe("a beta ships no rpm", () => {
     // Built from the stable set minus its rpms, not from the manifest under
     // test, so a manifest that still wanted rpms for a beta fails here.
     const betaDraft = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm")).map((name) => name.replace("0.2.0", beta));
-    expect(betaDraft).toHaveLength(13);
+    expect(betaDraft).toHaveLength(14);
     expect(inspectReleaseAssets({ tag: `v${beta}`, json: payload(beta, betaDraft) })).toMatchObject({ ok: true, violations: [] });
     const stable = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
     const result = inspectReleaseAssets({ tag: "v0.2.0", json: payload("0.2.0", stable) });

@@ -366,8 +366,23 @@ bundler has no separate RPM version override; `.rpm` installers ship on stable
 ## Verifying downloads
 
 Every release attaches `Waylode_<version>_SHA256SUMS.txt` listing the SHA-256
-digest of every installer and SBOM. Download the checksums file beside your
-installer and verify before opening:
+digest of every installer and SBOM, along with a detached Sigstore Cosign
+bundle `Waylode_<version>_SHA256SUMS.txt.sigstore.json` signed via GitHub
+Actions OIDC. Download both files beside your installer.
+
+First, verify the cryptographic signature on `Waylode_<version>_SHA256SUMS.txt`
+with [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/):
+
+```sh
+cosign verify-blob \
+  --bundle Waylode_<version>_SHA256SUMS.txt.sigstore.json \
+  --certificate-identity "https://github.com/bharathvbcr/GitPulse/.github/workflows/release.yml@refs/tags/v<version>" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  Waylode_<version>_SHA256SUMS.txt
+```
+
+Once `cosign verify-blob` reports `Verified OK`, verify your installer's SHA-256
+digest against the signed checksums file before opening:
 
 - **macOS:**
   ```sh

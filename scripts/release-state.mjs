@@ -176,6 +176,90 @@ export function fetchReleaseAsset({repo, asset, dest, timeoutMs = DOWNLOAD_TIMEO
   throw lastError ?? new Error(`Download of ${asset.name} failed`);
 }
 
+/** GitHub Actions OIDC issuer URL for keyless Sigstore Cosign signing and verification. */
+export const COSIGN_OIDC_ISSUER = "https://token.actions.githubusercontent.com";
+/** Maximum allowed size of a detached Sigstore Cosign bundle JSON file (1 MiB). */
+const MAX_SIGSTORE_BUNDLE_BYTES = 1024 * 1024;
+
+/**
+ * Resolves the exact Fulcio certificate identity expected for a release workflow
+ * run. Defaults to the tag push identity (`refs/tags/<tag>`). When
+ * `workflowRef` (`GITHUB_WORKFLOW_REF`) is provided, accepts only this
+ * repository's `release.yml` running on `refs/tags/<tag>` or `refs/heads/main`
+ * (manual `workflow_dispatch`), and refuses any other repo, workflow, or ref.
+ *
+ * @param {string} repo
+ * @param {string} tag
+ * @param {string | undefined} [workflowRef]
+ * @returns {string}
+ */
+export function releaseCertificateIdentity(repo, tag, workflowRef) {
+  const prefix = `${repo}/.github/workflows/release.yml@`;
+  if (workflowRef === undefined || workflowRef === "") {
+    return `https://github.com/${prefix}refs/tags/${tag}`;
+  }
+  const normalized = workflowRef.startsWith("https://github.com/")
+    ? workflowRef.slice("https://github.com/".length)
+    : workflowRef;
+  if (normalized !== `${prefix}refs/tags/${tag}` && normalized !== `${prefix}refs/heads/main`) {
+    throw new Error(`Unexpected release workflow identity: ${workflowRef}`);
+  }
+  return `https://github.com/${normalized}`;
+}
+
+/**
+ * Validates that a detached `.sigstore.json` bundle is non-empty, within size
+ * bounds, and parses as a JSON object before upload or verification.
+ *
+ * @param {string} bundleText
+ */
+export function validateSigstoreBundle(bundleText) {
+  if (typeof bundleText !== "string" || bundleText.length === 0 || Buffer.byteLength(bundleText, "utf8") > MAX_SIGSTORE_BUNDLE_BYTES) {
+    throw new Error("Missing, empty or oversized Sigstore bundle");
+  }
+  try {
+    record(JSON.parse(bundleText));
+  } catch {
+    throw new Error("Invalid Sigstore bundle: expected a JSON object");
+  }
+}
+
+/**
+ * @typedef {(request: {blobPath: string, bundlePath: string, certificateIdentity: string, oidcIssuer: string, timeoutMs?: number}) => void} SignatureVerifier
+ */
+
+/**
+ * Verifies a detached Cosign `.sigstore.json` bundle for `blobPath` pinned to
+ * the exact repository workflow certificate identity and GitHub OIDC issuer.
+ *
+ * @type {SignatureVerifier}
+ */
+export function verifyCosignBundle({ blobPath, bundlePath, certificateIdentity, oidcIssuer = COSIGN_OIDC_ISSUER, timeoutMs = COMMAND_TIMEOUT_MS }) {
+  const result = spawnSync(
+    "cosign",
+    [
+      "verify-blob",
+      "--bundle",
+      bundlePath,
+      "--certificate-identity",
+      certificateIdentity,
+      "--certificate-oidc-issuer",
+      oidcIssuer,
+      blobPath,
+    ],
+    {
+      encoding: "utf8",
+      timeout: timeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+      env: { ...process.env },
+    },
+  );
+  if (result.error || result.signal || result.status !== 0) {
+    const detail = result.error?.message ?? result.signal ?? ((result.stderr ?? "").trim() || (result.stdout ?? "").trim()).slice(0, 300);
+    throw new Error(`Cosign verification of ${path.basename(blobPath)} failed${detail ? `: ${detail}` : ""}`);
+  }
+}
+
 /**
  * Validate both SBOM JSON payloads before attesting so a corrupt or empty
  * document from an upstream generator never gets uploaded to a release draft.
@@ -299,8 +383,9 @@ export function parseChecksumsManifest(text) {
 /**
  * Verifies that `manifestText` is a canonical, complete `SHA256SUMS.txt`
  * covering every expected installer and both SBOMs for `version` (and never
- * itself or any unknown file), matching every asset's GitHub SHA-256 digest
- * and exact byte-for-byte reproducible formatting.
+ * itself, its detached `.sigstore.json` bundle, or any unknown file), matching
+ * every asset's GitHub SHA-256 digest and exact byte-for-byte reproducible
+ * formatting.
  *
  * @param {{ version: string, assets: Array<{ name: string, digest: string }>, manifestText: string }} input
  * @returns {Map<string, string>}
@@ -355,11 +440,12 @@ function record(value) {
  *
  * @param {{stage: string, repo: string, tag: string, commit: string, releaseId?: string, notes?: string, sboms?: {spdx: string, cargo: string},
  *   downloadDir?: string, binaries?: string[], fetchAsset?: AssetFetcher, inspect?: typeof inspectBundleContents,
+ *   verifySignature?: SignatureVerifier, workflowRef?: string,
  *   now?: () => number, bundleBudgetMs?: number}} options
  * @param {Runner} [run]
  */
 export function runReleaseStage(options, run = runCommand) {
-  const { stage, repo, tag, commit, releaseId, notes, sboms, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
+  const { stage, repo, tag, commit, releaseId, notes, sboms, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, verifySignature = verifyCosignBundle, workflowRef, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
   if (!["prepare", "check", "attest", "finalize", "ready"].includes(stage)) throw new Error("Expected prepare, check, attest, finalize, or ready");
   if (!/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(repo)) throw new Error("Invalid repository");
   const parsed = parseTag(tag);
@@ -645,7 +731,10 @@ export function runReleaseStage(options, run = runCommand) {
   /**
    * Proves the draft's `SHA256SUMS.txt` asset metadata (byte size and GitHub
    * SHA-256 digest) equals the exact canonical manifest derived from all other
-   * assets on the draft before spending bandwidth downloading installers.
+   * assets on the draft (excluding both `SHA256SUMS.txt` and its detached
+   * `SHA256SUMS.txt.sigstore.json` bundle to avoid circular hashing) and that
+   * the detached bundle is present before spending bandwidth downloading
+   * installers.
    *
    * @param {Record<string, unknown>} release
    */
@@ -654,26 +743,30 @@ export function runReleaseStage(options, run = runCommand) {
     const allAssets = assetDigests(release);
     const sumsAsset = allAssets.find(asset => asset.name === names.checksums);
     if (!sumsAsset) throw new Error(`Checksums manifest ${names.checksums} is not on the draft`);
-    const covered = allAssets.filter(asset => asset.name !== names.checksums);
+    const bundleAsset = allAssets.find(asset => asset.name === names.checksumsBundle);
+    if (!bundleAsset) throw new Error(`Checksums Sigstore bundle ${names.checksumsBundle} is not on the draft`);
+    const covered = allAssets.filter(asset => asset.name !== names.checksums && asset.name !== names.checksumsBundle);
     const expectedSums = formatChecksumsManifest(covered.map(asset => ({ name: asset.name, digest: asset.digest })));
     const expectedBytes = Buffer.byteLength(expectedSums, "utf8");
     const expectedDigest = `sha256:${createHash("sha256").update(expectedSums, "utf8").digest("hex")}`;
     if (sumsAsset.size !== expectedBytes || sumsAsset.digest !== expectedDigest) {
       throw new Error(`SHA256SUMS manifest ${names.checksums} does not match the current draft assets (expected ${expectedDigest}/${expectedBytes}B, got ${sumsAsset.digest}/${String(sumsAsset.size)}B)`);
     }
-    return { sumsAsset, allAssets };
+    return { sumsAsset, bundleAsset, allAssets };
   }
   /**
-   * Downloads each bundled installer and `SHA256SUMS.txt` by asset ID, proves
-   * the bytes are the ones GitHub holds (size and SHA-256 from the draft's
-   * metadata) before opening them, verifies `SHA256SUMS.txt` parses cleanly and
-   * agrees with every draft asset and downloaded installer, requires every
-   * declared binary inside each bundle, and proves the files did not change
-   * while being read. Returns the coverage statement.
+   * Downloads each bundled installer, `SHA256SUMS.txt`, and its detached
+   * `SHA256SUMS.txt.sigstore.json` bundle by asset ID, proves the bytes are
+   * the ones GitHub holds (size and SHA-256 from the draft's metadata) before
+   * opening them, verifies `SHA256SUMS.txt` parses cleanly, agrees with every
+   * draft asset and downloaded installer, and passes `cosign verify-blob`
+   * against the workflow certificate identity, requires every declared binary
+   * inside each bundle, and proves the files did not change while being read.
+   * Returns the coverage statement.
    * @param {Record<string, unknown>} release
    */
   function checkBundleContents(release) {
-    const { sumsAsset, allAssets } = verifyChecksumsMetadata(release);
+    const { sumsAsset, bundleAsset, allAssets } = verifyChecksumsMetadata(release);
     const byName = new Map(allAssets.map(asset => [asset.name, asset]));
     mkdirSync(String(downloadDir), {recursive: true});
     const work = mkdtempSync(path.join(String(downloadDir), "bundles-"));
@@ -695,6 +788,10 @@ export function runReleaseStage(options, run = runCommand) {
       const sumsSize = sumsAsset.size;
       if (typeof sumsSize !== "number" || !Number.isSafeInteger(sumsSize) || sumsSize <= 0 || sumsSize > MAX_ASSET_BYTES) {
         throw new Error(`SHA256SUMS manifest ${sumsAsset.name} has a size outside 1..${MAX_ASSET_BYTES}`);
+      }
+      const bundleSize = bundleAsset.size;
+      if (typeof bundleSize !== "number" || !Number.isSafeInteger(bundleSize) || bundleSize <= 0 || bundleSize > MAX_SIGSTORE_BUNDLE_BYTES) {
+        throw new Error(`Checksums Sigstore bundle ${bundleAsset.name} has a size outside 1..${MAX_SIGSTORE_BUNDLE_BYTES}`);
       }
       const budget = createBudget({totalMs: bundleBudgetMs, now});
       for (const [done, {spec, id, size, digest}] of wanted.entries()) {
@@ -752,12 +849,61 @@ export function runReleaseStage(options, run = runCommand) {
           throw new Error(`Downloaded bundle ${name} does not match ${sumsAsset.name}`);
         }
       }
+      // Download the detached Cosign bundle and verify SHA256SUMS.txt against
+      // this repository's release workflow identity and GitHub Actions OIDC issuer.
+      const bundleDest = path.join(work, bundleAsset.name);
+      /** @type {number} */
+      let bundleDownloadTimeoutMs;
+      try {
+        bundleDownloadTimeoutMs = budget.callTimeout(DOWNLOAD_TIMEOUT_MS);
+      } catch (error) {
+        if (error instanceof BudgetExhausted) throw new Error("bundle check budget exhausted before Cosign signature verification");
+        throw error;
+      }
+      try {
+        fetchAsset({repo, asset: {id: bundleAsset.id, name: bundleAsset.name, size: bundleSize, digest: bundleAsset.digest}, dest: bundleDest, timeoutMs: bundleDownloadTimeoutMs});
+      } catch (error) {
+        try { budget.callTimeout(1); } catch (exhausted) {
+          if (exhausted instanceof BudgetExhausted) throw new Error("bundle check budget exhausted before Cosign signature verification");
+          throw exhausted;
+        }
+        throw error;
+      }
+      const bundleGot = statSync(bundleDest).size;
+      if (bundleGot !== bundleSize) throw new Error(`Checksums Sigstore bundle ${bundleAsset.name} downloaded ${bundleGot} bytes, expected ${bundleSize}`);
+      if (`sha256:${sha256File(bundleDest)}` !== bundleAsset.digest) throw new Error(`Checksums Sigstore bundle ${bundleAsset.name} does not match GitHub's SHA-256`);
+      validateSigstoreBundle(readFileSync(bundleDest, "utf8"));
+      const certificateIdentity = releaseCertificateIdentity(repo, tag, workflowRef);
+      /** @type {number} */
+      let verifyTimeoutMs;
+      try {
+        verifyTimeoutMs = budget.callTimeout(COMMAND_TIMEOUT_MS);
+      } catch (error) {
+        if (error instanceof BudgetExhausted) throw new Error("bundle check budget exhausted before Cosign signature verification");
+        throw error;
+      }
+      try {
+        verifySignature({
+          blobPath: sumsDest,
+          bundlePath: bundleDest,
+          certificateIdentity,
+          oidcIssuer: COSIGN_OIDC_ISSUER,
+          timeoutMs: verifyTimeoutMs,
+        });
+      } catch (error) {
+        try { budget.callTimeout(1); } catch (exhausted) {
+          if (exhausted instanceof BudgetExhausted) throw new Error("bundle check budget exhausted before Cosign signature verification");
+          throw exhausted;
+        }
+        throw error;
+      }
       const result = inspect({version: releaseVersion, binaries: binaries ?? [], files, workDir: work, budget});
       if (!result.ok) throw new Error(`Bundle contents are wrong: ${result.violations.join("; ")} (${result.coverage})`);
       for (const [name, file] of Object.entries(files)) {
         if (`sha256:${sha256File(file)}` !== digests[name]) throw new Error(`Bundle ${name} changed while it was being inspected`);
       }
       if (`sha256:${sha256File(sumsDest)}` !== sumsAsset.digest) throw new Error(`SHA256SUMS manifest ${sumsAsset.name} changed while bundles were being inspected`);
+      if (`sha256:${sha256File(bundleDest)}` !== bundleAsset.digest) throw new Error(`Checksums Sigstore bundle ${bundleAsset.name} changed while bundles were being inspected`);
       return result.coverage;
     } finally {
       rmSync(work, {recursive: true, force: true});
@@ -915,9 +1061,32 @@ export function runReleaseStage(options, run = runCommand) {
       ...[...local].map(([name, hash]) => ({ name, digest: `sha256:${hash}` })),
     ]);
     local.set(names.checksums, sha256(sums));
+    // Sign the canonical checksums manifest with keyless Sigstore Cosign before
+    // uploading any supplement so a signing failure never leaves partial uploads.
+    let bundleText = "";
+    const signDir = mkdtempSync(path.join(tmpdir(), "waylode-release-sign-"));
+    try {
+      const sumsFile = path.join(signDir, names.checksums);
+      const bundleFile = path.join(signDir, names.checksumsBundle);
+      writeFileSync(sumsFile, sums, { encoding: "utf8", mode: 0o600 });
+      const signed = run("cosign", ["sign-blob", "--yes", "--bundle", bundleFile, sumsFile]);
+      if (signed.failed || signed.status !== 0) {
+        throw new Error(`Cosign signing of ${names.checksums} failed`);
+      }
+      try {
+        bundleText = readFileSync(bundleFile, "utf8");
+      } catch {
+        throw new Error(`Cosign did not produce ${names.checksumsBundle}`);
+      }
+    } finally {
+      rmSync(signDir, { recursive: true, force: true });
+    }
+    validateSigstoreBundle(bundleText);
+    local.set(names.checksumsBundle, sha256(bundleText));
     upload(release, names.spdx, sboms?.spdx ?? "", "application/spdx+json");
     upload(release, names.cargo, sboms?.cargo ?? "", "application/vnd.cyclonedx+json");
     upload(release, names.checksums, sums, "text/plain");
+    upload(release, names.checksumsBundle, bundleText, "application/json");
     const confirmed = checkDraft(record(api(`releases/${releaseId}`)));
     // The full set, installers and supplements, must now be exact.
     assetSnapshot(confirmed);
@@ -1033,7 +1202,8 @@ export function main(argv = process.argv.slice(2)) {
       sboms = {spdx: readFileSync(spdx, "utf8"), cargo: readFileSync(cargo, "utf8")};
     }
     const result = runReleaseStage({stage: argv[0], repo, tag,
-      commit, releaseId: process.env.RELEASE_ID, notes, sboms, binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR});
+      commit, releaseId: process.env.RELEASE_ID, notes, sboms, binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR,
+      workflowRef: process.env.GITHUB_WORKFLOW_REF});
     if (process.env.GITHUB_OUTPUT && result.release_id) appendFileSync(process.env.GITHUB_OUTPUT, `release_id=${result.release_id}\n`);
     console.log(JSON.stringify(result));
     return 0;

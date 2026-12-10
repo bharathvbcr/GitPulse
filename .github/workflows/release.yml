@@ -1017,6 +1017,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      id-token: write
     env:
       GH_REPO: ${{ github.repository }}
       RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
@@ -1074,6 +1075,9 @@ jobs:
           cargo cyclonedx --manifest-path src-tauri/Cargo.toml --format json --spec-version 1.5 --target all --override-filename waylode.cargo.cdx
           git diff --exit-code -- src-tauri/Cargo.lock
           mv src-tauri/waylode.cargo.cdx.json "$RUNNER_TEMP/sbom.cargo.cdx.json"
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Upload Checksums And SBOMs To The Draft
         env:
@@ -1159,6 +1163,9 @@ jobs:
         with:
           node-version: 22
 
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
       # The bundle check opens MSI and NSIS installers with 7-Zip, which the
       # ubuntu-24.04 image ships (p7zip-full, a transitional package that
       # pulls in 7zip). Nothing is installed here: a missing tool must fail
@@ -1168,6 +1175,7 @@ jobs:
           set -euo pipefail
           command -v 7z
           command -v gh
+          command -v cosign
 
       - name: Verify Draft Assets And Apply Changelog Notes
         env:
@@ -1190,7 +1198,7 @@ jobs:
           {
             echo "### Release $RELEASE_TAG — draft verified"
             echo
-            echo "$installers, both SBOMs and the canonical SHA-256 manifest have uploaded with matching SHA-256 metadata; SHA256SUMS.txt was downloaded and verified against every asset digest, and the tag, commit, draft ID, and changelog notes agree."
+            echo "$installers, both SBOMs, the canonical SHA-256 manifest, and its detached Cosign bundle have uploaded with matching SHA-256 metadata; SHA256SUMS.txt was downloaded, verified with cosign verify-blob, and checked against every asset digest, and the tag, commit, draft ID, and changelog notes agree."
             echo "Seven installers were downloaded, matched to GitHub's SHA-256 and SHA256SUMS.txt, and opened: the macOS app archive, both debs, both MSIs and both NSIS installers each hold every [[bin]] in src-tauri/Cargo.toml for their architecture and carry no source maps. $unopened"
             echo "The release remains a **draft** for manual publication."
           } >> "$GITHUB_STEP_SUMMARY"
