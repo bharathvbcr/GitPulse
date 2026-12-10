@@ -5195,3 +5195,168 @@ fn turning_the_switch_off_forgets_the_account() {
     assert!(tabs.finish());
     assert_eq!(token_check(&w), token_proof(FAKE_TOKEN));
 }
+
+#[cfg(unix)]
+#[test]
+fn duplicate_fingerprint_across_aliases_is_refused_citing_existing_runner() {
+    let w = World::new();
+    w.machine("mini.local", FAKE_DF);
+    w.machine("mini.ts.net", FAKE_DF);
+
+    let first = w
+        .service
+        .add("mini.local", Some("Mac Mini LAN"), Some(HOST_KEY))
+        .expect("first alias adds cleanly");
+    assert_eq!(first.alias, "mini.local");
+    assert_eq!(first.label, "Mac Mini LAN");
+
+    // Second alias pointing to a host with the exact same verified host key is refused.
+    let err = w
+        .service
+        .add("mini.ts.net", Some("Mac Mini Tailscale"), Some(HOST_KEY))
+        .expect_err("duplicate host key must be refused");
+    assert_eq!(err.code(), Some(Code::AlreadyAdded));
+    assert!(
+        err.message().contains("Mac Mini LAN") && err.message().contains("mini.local"),
+        "conflict message should cite existing runner label and alias: {}",
+        err.message()
+    );
+    // Registry remains unchanged with only the first runner.
+    assert_eq!(w.registry().runners.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_alias_with_different_fingerprint_is_refused_as_host_key_changed() {
+    let w = World::new();
+    w.machine("mini.local", FAKE_DF);
+
+    w.service
+        .add("mini.local", Some("Mac Mini LAN"), Some(HOST_KEY))
+        .expect("first alias adds cleanly");
+
+    let err = w
+        .service
+        .add("mini.local", Some("Mac Mini LAN"), Some(OTHER_HOST_KEY))
+        .expect_err("different key for same alias must be refused");
+    assert_eq!(err.code(), Some(Code::HostKeyChanged));
+    assert_eq!(w.registry().runners.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn discover_hosts_reads_ssh_includes_and_tailscale_peers_with_registered_flags() {
+    let w = World::new();
+    let cfg_dir = w.root().join("ssh_cfg");
+    let conf_d = cfg_dir.join("config.d");
+    std::fs::create_dir_all(&conf_d).unwrap();
+    let root_cfg = cfg_dir.join("config");
+    std::fs::write(
+        &root_cfg,
+        "Include config.d/*.conf\nHost mini\n  HostName mini.test\n  User dev\n",
+    )
+    .unwrap();
+    std::fs::write(
+        conf_d.join("10-gpu.conf"),
+        "Host gpu-box\n  HostName 10.0.0.42\n  Port 2222\n",
+    )
+    .unwrap();
+
+    // Register `mini` so it shows up as already registered.
+    let added = w
+        .service
+        .add("mini", Some("Primary Mini"), Some(HOST_KEY))
+        .expect("mini adds cleanly");
+
+    let svc = RunnerService::new(Deps {
+        state_path: Some(w.root().join(registry::FILE_NAME)),
+        ssh: SshEnv {
+            ssh: w.root().join("ssh"),
+            config_file: Some(root_cfg),
+            known_hosts_file: None,
+            control_dir: None,
+        },
+        multiplexing_note: None,
+        confirm: Arc::new(|_, _| true),
+        clock: Arc::new(|| NOW_MS),
+        max_bundle_bytes: super::service::MAX_BUNDLE_BYTES,
+        provisioner: None,
+        tokens: Arc::new(super::mac_signin::NoTokens),
+    });
+
+    let ts = super::transport::tailscale::TailscaleStatus {
+        available: true,
+        note: None,
+        peers: vec![
+            super::transport::tailscale::TailscalePeer {
+                alias: "mini.tail123.ts.net".into(),
+                hostname: "mini".into(),
+                dns_name: Some("mini.tail123.ts.net".into()),
+                tailscale_ips: vec!["100.64.0.2".into()],
+                os: Some("macOS".into()),
+                online: true,
+            },
+            super::transport::tailscale::TailscalePeer {
+                alias: "build.tail123.ts.net".into(),
+                hostname: "build".into(),
+                dns_name: Some("build.tail123.ts.net".into()),
+                tailscale_ips: vec!["100.64.0.9".into()],
+                os: Some("linux".into()),
+                online: true,
+            },
+        ],
+    };
+
+    let discovered = svc.discover_hosts_with_tailscale(ts).unwrap();
+    assert!(!discovered.ssh_truncated);
+    assert_eq!(discovered.ssh_hosts.len(), 2);
+    let gpu = discovered
+        .ssh_hosts
+        .iter()
+        .find(|h| h.alias == "gpu-box")
+        .expect("included host discovered");
+    assert!(!gpu.registered);
+    assert_eq!(gpu.port, Some(2222));
+
+    let mini_ssh = discovered
+        .ssh_hosts
+        .iter()
+        .find(|h| h.alias == "mini")
+        .expect("root config host discovered");
+    assert!(mini_ssh.registered);
+    assert_eq!(
+        mini_ssh.registered_runner_id.as_deref(),
+        Some(added.id.as_str())
+    );
+    assert_eq!(
+        mini_ssh.registered_runner_label.as_deref(),
+        Some("Primary Mini")
+    );
+
+    assert!(discovered.tailscale_available);
+    assert_eq!(discovered.tailscale_peers.len(), 2);
+    let mini_ts = discovered
+        .tailscale_peers
+        .iter()
+        .find(|p| p.hostname == "mini")
+        .unwrap();
+    assert!(mini_ts.registered);
+    let build_ts = discovered
+        .tailscale_peers
+        .iter()
+        .find(|p| p.hostname == "build")
+        .unwrap();
+    assert!(!build_ts.registered);
+
+    // Fallback when Tailscale is unavailable still returns SSH config hosts cleanly.
+    let fallback = svc
+        .discover_hosts_with_tailscale(super::transport::tailscale::TailscaleStatus {
+            available: false,
+            note: Some("Tailscale CLI not found".into()),
+            peers: Vec::new(),
+        })
+        .unwrap();
+    assert!(!fallback.tailscale_available);
+    assert!(fallback.tailscale_peers.is_empty());
+    assert_eq!(fallback.ssh_hosts.len(), 2);
+}

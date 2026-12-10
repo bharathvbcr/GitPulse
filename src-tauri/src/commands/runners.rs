@@ -5,8 +5,8 @@ use crate::runner::bundle::SnapshotReview;
 use crate::runner::provision::ProvisionRequest;
 use crate::runner::service::RunnerService;
 use crate::runner::types::{
-    ApprovalList, ApprovalView, ProvisionBudgetView, RunnerProbe, RunnerSession, RunnerStarted,
-    RunnerStatus, RunnerView, StopOutcome, TeardownOutcome,
+    ApprovalList, ApprovalView, DiscoveredHosts, ProvisionBudgetView, RunnerProbe, RunnerSession,
+    RunnerStarted, RunnerStatus, RunnerView, StopOutcome, TeardownOutcome,
 };
 use crate::terminal::{OutputChannel, TerminalSessions, TerminalSpawned};
 
@@ -62,6 +62,17 @@ pub async fn cmd_runner_status() -> Result<RunnerStatus, IpcError> {
 #[tauri::command(async)]
 pub async fn cmd_runner_list() -> Result<Vec<RunnerView>, IpcError> {
     off_thread(|| RunnerService::global().list().map_err(CommandError::from)).await
+}
+
+/// Discovers Include-aware `~/.ssh/config` hosts and read-only Tailscale peers.
+#[tauri::command(async)]
+pub async fn cmd_runner_discover_hosts() -> Result<DiscoveredHosts, IpcError> {
+    off_thread(|| {
+        RunnerService::global()
+            .discover_hosts()
+            .map_err(CommandError::from)
+    })
+    .await
 }
 
 /// Registers an `~/.ssh/config` host alias as a runner with strict known_hosts pinning (no TOFU).
@@ -419,6 +430,10 @@ mod runner_command_tests {
         assert!(status.problem.is_none());
 
         assert!(run(cmd_runner_list()).unwrap().is_empty());
+        assert!(run(cmd_runner_discover_hosts())
+            .unwrap()
+            .ssh_hosts
+            .is_empty());
         assert!(run(cmd_runner_sessions(None)).unwrap().is_empty());
 
         let budget = run(cmd_provision_budget_set(2500)).unwrap();

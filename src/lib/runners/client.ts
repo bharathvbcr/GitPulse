@@ -53,6 +53,37 @@ export interface RunnerView {
   sessions: number;
 }
 
+export interface DiscoveredSshHost {
+  alias: string;
+  hostname: string | null;
+  user: string | null;
+  port: number | null;
+  proxy_jump: string | null;
+  registered: boolean;
+  registered_runner_id: string | null;
+  registered_runner_label: string | null;
+}
+
+export interface DiscoveredTailscalePeer {
+  alias: string;
+  hostname: string;
+  dns_name: string | null;
+  tailscale_ips: string[];
+  os: string | null;
+  online: boolean;
+  registered: boolean;
+  registered_runner_id: string | null;
+  registered_runner_label: string | null;
+}
+
+export interface DiscoveredHosts {
+  ssh_hosts: DiscoveredSshHost[];
+  ssh_truncated: boolean;
+  tailscale_available: boolean;
+  tailscale_note: string | null;
+  tailscale_peers: DiscoveredTailscalePeer[];
+}
+
 export interface RunnerSession {
   id: string;
   runner_id: string;
@@ -326,6 +357,10 @@ export function getRunnerStatus(): Promise<RunnerStatus> {
 
 export function listRunners(): Promise<RunnerView[]> {
   return invoke<RunnerView[]>("cmd_runner_list");
+}
+
+export function discoverRunnerHosts(): Promise<DiscoveredHosts> {
+  return invoke<DiscoveredHosts>("cmd_runner_discover_hosts");
 }
 
 export function addRunner(

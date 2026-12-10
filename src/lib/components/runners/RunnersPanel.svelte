@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import {
     Cloud,
+    Compass,
     Cpu,
     Download,
     HardDrive,
@@ -18,6 +19,7 @@
   import RunnerApprovals from "./RunnerApprovals.svelte";
   import RunnerProbeFindings from "./RunnerProbeFindings.svelte";
   import BringBackReview from "./BringBackReview.svelte";
+  import HostDiscoveryDrawer from "./HostDiscoveryDrawer.svelte";
   import UngatedChip from "./UngatedChip.svelte";
   import {
     VM_SIZES,
@@ -114,6 +116,16 @@
 
   function selectHostKeyMode(mode: HostKeyMode) {
     selectedHostKeyMode = mode;
+    error = null;
+  }
+
+  let discoveryOpen = $state(false);
+
+  function handleDiscoveredHostSelect(alias: string, label: string) {
+    newAlias = alias;
+    if (!newLabel.trim()) {
+      newLabel = label;
+    }
     error = null;
   }
 
@@ -623,17 +635,29 @@
         {/if}
         <div class="flex items-center justify-between gap-2">
           <span class="text-micro text-textMuted" data-testid="runner-hostkey-help">{HOST_KEY_MODE_HELP[hostKeyMode]}</span>
-          <button
-            type="submit"
-            class="gp-btn shrink-0"
-            data-variant="primary"
-            data-size="sm"
-            disabled={busyId === "add-runner"}
-            data-testid="runner-add-btn"
-          >
-            <Plus size={11} />
-            <span>Add runner</span>
-          </button>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              onclick={() => (discoveryOpen = true)}
+              data-testid="runner-discover-btn"
+            >
+              <Compass size={11} />
+              <span>Discover hosts</span>
+            </button>
+            <button
+              type="submit"
+              class="gp-btn shrink-0"
+              data-variant="primary"
+              data-size="sm"
+              disabled={busyId === "add-runner"}
+              data-testid="runner-add-btn"
+            >
+              <Plus size={11} />
+              <span>Add runner</span>
+            </button>
+          </div>
         </div>
       </form>
 
@@ -951,4 +975,10 @@
   {#if lastBringBack}
     <BringBackReview review={lastBringBack} />
   {/if}
+
+  <HostDiscoveryDrawer
+    isOpen={discoveryOpen}
+    onClose={() => (discoveryOpen = false)}
+    onSelect={handleDiscoveredHostSelect}
+  />
 </section>

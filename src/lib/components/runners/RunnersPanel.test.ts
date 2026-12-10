@@ -4,9 +4,11 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import RunnersPanel from "./RunnersPanel.svelte";
+import HostDiscoveryDrawer from "./HostDiscoveryDrawer.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "RunnersPanel.svelte"), "utf8");
+const drawerSource = readFileSync(join(here, "HostDiscoveryDrawer.svelte"), "utf8");
 
 describe("RunnersPanel", () => {
   it("renders zero-sign-in Primary SSH Runners and BYOK Cloud VMs controls with Auto-verify as default", () => {
@@ -23,6 +25,8 @@ describe("RunnersPanel", () => {
     expect(body).toMatch(/aria-pressed="true"[^>]*data-testid="runner-mode-auto"/);
     expect(body).not.toContain('data-testid="runner-hostkey-input"');
     expect(body).not.toContain('data-testid="runner-hostca-input"');
+    expect(body).toContain('data-testid="runner-discover-btn"');
+    expect(body).toContain("Discover hosts");
     expect(body).toContain("no TOFU");
     expect(body).toContain('data-testid="cloud-profile-input"');
     expect(body).toContain('data-testid="provision-create-btn"');
@@ -48,6 +52,22 @@ describe("RunnersPanel", () => {
     expect(source).toContain('data-testid="runner-switch-to-paste-key"');
     expect(source).toContain("prepared.hostPublicKey");
     expect(source).toContain("prepared.hostCaLine");
+  });
+
+  it("renders HostDiscoveryDrawer only when open and wires discoverRunnerHosts", () => {
+    const closed = render(HostDiscoveryDrawer, {
+      props: { isOpen: false, onClose: () => {}, onSelect: () => {} },
+    });
+    expect(closed.body).not.toContain('data-testid="runner-discovery-drawer"');
+
+    const open = render(HostDiscoveryDrawer, {
+      props: { isOpen: true, onClose: () => {}, onSelect: () => {} },
+    });
+    expect(open.body).toContain('data-testid="runner-discovery-drawer"');
+    expect(open.body).toContain('role="dialog"');
+    expect(open.body).toContain('aria-modal="true"');
+    expect(drawerSource).toContain("discoverRunnerHosts");
+    expect(source).toContain("HostDiscoveryDrawer");
   });
 
   it("wires only safe permission modes (inspect/ask/edit) and all runner lifecycle actions", () => {

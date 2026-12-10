@@ -474,6 +474,7 @@
     "allow-cmd-tracker-import-jira",
     "allow-cmd-runner-status",
     "allow-cmd-runner-list",
+    "allow-cmd-runner-discover-hosts",
     "allow-cmd-runner-add",
     "allow-cmd-runner-probe",
     "allow-cmd-runner-remove",

@@ -26,6 +26,7 @@ pub mod auth_sock;
 pub mod config_parse;
 pub mod remote_ops;
 pub mod supervisor;
+pub mod tailscale;
 pub mod via;
 
 use super::error::{Code, RunnerRefusal};
