@@ -111,9 +111,9 @@ describe("agents' browser session requests", () => {
 describe("the launch channel's browser requests", () => {
   it("carries the address to the panel and refuses an empty or oversized one", async () => {
     const requests = createTerminalLaunchRequests();
-    const pending = requests.requestBrowser("/repo", " http://localhost:5173/ ");
+    const pending = requests.requestBrowser("/repo", " http://localhost:5173/ ", undefined, "/repo-wt2");
     expect(requests.busy).toBe(true);
-    expect(get(requests)).toMatchObject({ launcher: "browser", url: "http://localhost:5173/" });
+    expect(get(requests)).toMatchObject({ launcher: "browser", url: "http://localhost:5173/", checkout: "/repo-wt2" });
     requests.take("/repo")?.complete();
     await pending;
     expect(requests.busy).toBe(false);

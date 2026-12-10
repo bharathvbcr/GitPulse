@@ -24,6 +24,7 @@ pub const MAX_CLIPBOARD_FILES: usize = 32;
 const MAX_CLIPBOARD_PATH_BYTES: usize = 4096;
 
 const SCRATCH_DIR_NAME: &str = "gitpulse-terminal-captures";
+const STUDIO_ARTIFACTS_DIR_NAME: &str = "studio-artifacts";
 const RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_TOKEN_LEN: usize = 48;
 
@@ -138,6 +139,58 @@ pub fn write_scratch_png_in(
 pub fn write_scratch_png(prefix: &str, owner_id: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     let dir = std::env::temp_dir().join(SCRATCH_DIR_NAME);
     write_scratch_png_in(&dir, prefix, owner_id, bytes)
+}
+
+/// Resolves the per-worktree studio artifact directory under `cache_root`:
+/// `<cache_root>/studio-artifacts/<fnv1a64(canonical_worktree_root)>/`.
+pub fn worktree_artifact_dir_in(
+    cache_root: &Path,
+    worktree_root: &Path,
+) -> Result<PathBuf, String> {
+    let canonical = fs::canonicalize(worktree_root)
+        .map_err(|e| format!("could not canonicalize worktree root: {e}"))?;
+    let hash = crate::ledger::ids::fnv1a64(canonical.as_os_str().as_encoded_bytes());
+    Ok(cache_root
+        .join(STUDIO_ARTIFACTS_DIR_NAME)
+        .join(format!("{hash:016x}")))
+}
+
+/// Resolves the per-worktree studio artifact directory under Waylode's
+/// [`crate::tool_config::default_cache_dir`], never `std::env::temp_dir()`.
+pub fn worktree_artifact_dir(worktree_root: &Path) -> Result<PathBuf, String> {
+    let cache_root = crate::tool_config::default_cache_dir()
+        .ok_or_else(|| "Waylode cache directory is unavailable".to_owned())?;
+    worktree_artifact_dir_in(&cache_root, worktree_root)
+}
+
+/// Validates and writes a PNG artifact into `<cache_root>/studio-artifacts/<worktree_hash>/`
+/// with owner-only `0700` parent directories, `0600` file permissions, PNG magic-byte and
+/// 16 MiB validation, and 24-hour lazy pruning.
+pub fn write_worktree_artifact_png_in(
+    cache_root: &Path,
+    worktree_root: &Path,
+    prefix: &str,
+    owner_id: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let dir = worktree_artifact_dir_in(cache_root, worktree_root)?;
+    let artifacts_root = cache_root.join(STUDIO_ARTIFACTS_DIR_NAME);
+    crate::fs_entry::ensure_private_dir(&artifacts_root)
+        .map_err(|e| format!("studio artifact root directory: {e}"))?;
+    write_scratch_png_in(&dir, prefix, owner_id, bytes)
+}
+
+/// Validates and writes a PNG artifact into Waylode's per-worktree cache directory
+/// (`<default_cache_dir>/studio-artifacts/<fnv1a64(canonical_worktree_root)>/`).
+pub fn write_worktree_artifact_png(
+    worktree_root: &Path,
+    prefix: &str,
+    owner_id: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let cache_root = crate::tool_config::default_cache_dir()
+        .ok_or_else(|| "Waylode cache directory is unavailable".to_owned())?;
+    write_worktree_artifact_png_in(&cache_root, worktree_root, prefix, owner_id, bytes)
 }
 
 fn hex_nibble(byte: u8) -> Option<u8> {
@@ -406,5 +459,62 @@ mod tests {
         assert_eq!(normalized.len(), MAX_CLIPBOARD_FILES);
         assert_eq!(normalized[0], "/repo/src/main.rs");
         assert_eq!(normalized[1], "/repo/docs/spec v2.md");
+    }
+
+    #[test]
+    fn writes_worktree_scoped_artifacts_in_isolated_private_cache_dirs() {
+        let cache = tempfile::tempdir().expect("cache root");
+        let wt_a = tempfile::tempdir().expect("worktree a");
+        let wt_b = tempfile::tempdir().expect("worktree b");
+
+        let path_a = write_worktree_artifact_png_in(
+            cache.path(),
+            wt_a.path(),
+            "browser",
+            "tab-1",
+            &sample_png(),
+        )
+        .expect("write artifact a");
+        let path_b = write_worktree_artifact_png_in(
+            cache.path(),
+            wt_b.path(),
+            "browser",
+            "tab-1",
+            &sample_png(),
+        )
+        .expect("write artifact b");
+
+        assert_ne!(path_a.parent(), path_b.parent());
+        assert!(path_a.starts_with(cache.path().join(STUDIO_ARTIFACTS_DIR_NAME)));
+        assert!(path_b.starts_with(cache.path().join(STUDIO_ARTIFACTS_DIR_NAME)));
+        assert!(!path_a.starts_with(std::env::temp_dir().join(SCRATCH_DIR_NAME)));
+        assert!(!path_a.starts_with(wt_a.path()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root_mode = fs::metadata(cache.path().join(STUDIO_ARTIFACTS_DIR_NAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let dir_mode = fs::metadata(path_a.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = fs::metadata(&path_a).unwrap().permissions().mode() & 0o777;
+            assert_eq!(root_mode, 0o700);
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        let future = SystemTime::now() + RETENTION + Duration::from_secs(5);
+        assert_eq!(
+            prune_expired_in(path_a.parent().unwrap(), future, RETENTION),
+            1
+        );
+        assert!(!path_a.exists());
+        assert!(path_b.exists());
     }
 }

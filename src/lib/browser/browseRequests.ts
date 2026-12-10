@@ -45,7 +45,7 @@ export interface BrowseDeps {
   /** Whether the launch channel is holding another request. */
   busy(): boolean;
   /** Asks the repository's panel for the session; resolves once it opened. */
-  launch(repo: string, url: string): Promise<void>;
+  launch(repo: string, url: string, checkout?: string): Promise<void>;
   /** Says what did not happen. */
   fail(message: string): void;
   sleep?(ms: number): Promise<void>;
@@ -64,7 +64,7 @@ export function createBrowseQueue(deps: BrowseDeps) {
       if (waited >= CHANNEL_WAIT_MS) throw new Error(TERMINAL_SESSION_PENDING);
       await sleep(100);
     }
-    await deps.launch(repo, request.url);
+    await deps.launch(repo, request.url, request.repo);
   }
 
   async function drain(): Promise<void> {
@@ -116,7 +116,7 @@ export async function installBrowseRequests(): Promise<UnlistenFn> {
     },
     showDock: () => repoStore.setTerminalOpen(true),
     busy: () => terminalLaunchRequests.busy,
-    launch: (repo, url) => terminalLaunchRequests.requestBrowser(repo, url),
+    launch: (repo, url, checkout) => terminalLaunchRequests.requestBrowser(repo, url, undefined, checkout),
     fail: (message) => toastStore.error(message),
   });
   return listen("gitpulse-browse", (event) => {

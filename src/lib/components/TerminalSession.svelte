@@ -1071,7 +1071,7 @@
       // cannot open, goes to the system browser as before.
       if (opensInBrowserSession(resolved.url)) {
         try {
-          await terminalLaunchRequests.requestBrowser(repoPath, resolved.url);
+          await terminalLaunchRequests.requestBrowser(repoPath, resolved.url, undefined, workPath !== repoPath ? workPath : undefined);
           return;
         } catch (err) {
           warning = `${resolved.url} opened in your browser: a browser session couldn't (${describeError(err, "terminal")}).`;
@@ -3077,6 +3077,7 @@
           invoke<string>("cmd_terminal_save_clipboard_image", {
             tabId,
             pngBase64,
+            repoPath: workPath,
           }),
         )
         .then((savedPath) => {
@@ -4129,7 +4130,7 @@
               class="gp-btn py-0! px-1.5! text-micro! text-accent border-accent/35 bg-accent/10 flex items-center gap-1"
               data-testid="terminal-dev-server-preview"
               title={`Open ${devServerUrl} in a split browser session`}
-              onclick={() => devServerUrl && void terminalLaunchRequests.requestBrowser(repoPath, devServerUrl)}
+              onclick={() => devServerUrl && void terminalLaunchRequests.requestBrowser(repoPath, devServerUrl, undefined, workPath !== repoPath ? workPath : undefined)}
             >
               <ExternalLink size={10} />
               <span>Preview {previewPort ? `:${previewPort}` : "app"}</span>

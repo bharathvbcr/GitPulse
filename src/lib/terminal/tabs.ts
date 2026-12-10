@@ -880,22 +880,43 @@ const MAX_TAB_URL = 2048;
  * address, brings it forward instead (`opened: false`), so a request repeated
  * in an edit-reload loop reuses its session rather than piling up tabs.
  */
-export function openBrowserTab(state: TabState, url?: string): { state: TabState; id: string | null; opened: boolean } {
+export function openBrowserTab(
+  state: TabState,
+  url?: string,
+  checkout?: string,
+): { state: TabState; id: string | null; opened: boolean } {
   const address = url?.trim().slice(0, MAX_TAB_URL) || undefined;
+  const boundCheckout = checkout?.trim() || undefined;
   if (address) {
-    const existing = browserTabFor(state, address);
+    const existing = browserTabFor(state, address, boundCheckout);
     if (existing) return { state: activateTab(state, existing.id), id: existing.id, opened: false };
   }
   const next = openTab(state, "browser");
   const added = next.tabs.find((tab) => !state.tabs.includes(tab));
   if (!added) return { state, id: null, opened: false };
-  if (!address) return { state: next, id: added.id, opened: true };
-  return { state: setTabUrl(next, added.id, address), id: added.id, opened: true };
+  let updated = next;
+  if (boundCheckout) {
+    updated = {
+      ...updated,
+      tabs: updated.tabs.map((candidate) =>
+        candidate.id === added.id ? { ...candidate, checkout: boundCheckout } : candidate,
+      ),
+    };
+  }
+  if (!address) return { state: updated, id: added.id, opened: true };
+  return { state: setTabUrl(updated, added.id, address), id: added.id, opened: true };
 }
 
-/** The browser tab on `url`, if one is. */
-export function browserTabFor(state: TabState, url: string): TerminalTab | undefined {
-  return state.tabs.find((tab) => tab.launcher === "browser" && tab.url !== undefined && sameAddress(tab.url, url));
+/** The browser tab on `url` (and optional `checkout`), if one is. */
+export function browserTabFor(state: TabState, url: string, checkout?: string): TerminalTab | undefined {
+  const boundCheckout = checkout?.trim() || undefined;
+  return state.tabs.find(
+    (tab) =>
+      tab.launcher === "browser" &&
+      tab.url !== undefined &&
+      sameAddress(tab.url, url) &&
+      (tab.checkout ?? undefined) === boundCheckout,
+  );
 }
 
 /** Records the address a browser tab's page is on. */

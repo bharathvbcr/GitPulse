@@ -698,13 +698,15 @@ pub async fn cmd_manvi_run_action(
     .await
 }
 
-/// Decodes a base64 PNG pasted from the user's clipboard into an owner-only
-/// (`0600`) scratch file so multimodal terminal agents (`claude`, `agy`, `codex`)
-/// can inspect it via `@path`.
+/// Decodes a base64 PNG pasted from the user's clipboard or cropped from the
+/// browser element picker into an owner-only (`0600`) worktree-scoped artifact
+/// file under Waylode's cache directory so multimodal coding agents (`claude`,
+/// `agy`, `codex`) can inspect it via `@path`.
 #[tauri::command(async)]
 pub async fn cmd_terminal_save_clipboard_image(
     tab_id: String,
     png_base64: String,
+    repo_path: String,
 ) -> Result<String, IpcError> {
     const MAX_BASE64_LEN: usize = 24 * 1024 * 1024;
     if png_base64.is_empty() {
@@ -715,12 +717,18 @@ pub async fn cmd_terminal_save_clipboard_image(
     }
     off_thread(move || {
         use base64::Engine as _;
+        let binding = crate::browser::validate_trusted_worktree(&repo_path)?;
         let trimmed = png_base64.trim();
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(trimmed)
             .map_err(|e| CommandError::plain(format!("Invalid clipboard PNG base64: {e}")))?;
-        let path = crate::terminal::scratch_media::write_scratch_png("clipboard", &tab_id, &bytes)
-            .map_err(CommandError::plain)?;
+        let path = crate::terminal::scratch_media::write_worktree_artifact_png(
+            &binding.worktree_root,
+            "clipboard",
+            &tab_id,
+            &bytes,
+        )
+        .map_err(CommandError::plain)?;
         Ok(path.to_string_lossy().into_owned())
     })
     .await
@@ -897,4 +905,63 @@ pub async fn cmd_terminal_grant_to_parent(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cmd_terminal_save_clipboard_image;
+    use base64::Engine as _;
+
+    #[test]
+    fn save_clipboard_image_requires_trusted_worktree_and_writes_under_cache_dir() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let untrusted = tempfile::tempdir().expect("untrusted dir");
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(untrusted.path())
+            .status()
+            .expect("git init");
+
+        let png = [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 1, 2, 3];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+
+        let repo_str = untrusted.path().to_string_lossy().into_owned();
+        let err = rt
+            .block_on(cmd_terminal_save_clipboard_image(
+                "tab-1".into(),
+                b64.clone(),
+                repo_str.clone(),
+            ))
+            .expect_err("untrusted repo must be rejected");
+        let err_msg = format!("{err:?}");
+        assert!(
+            err_msg.contains("REPOSITORY_TRUST_REQUIRED")
+                || err_msg.to_lowercase().contains("trust"),
+            "unexpected error: {err_msg}"
+        );
+
+        let view = crate::repository_trust::inspect(&repo_str).expect("inspect trust");
+        crate::repository_trust::grant(&repo_str, &view.identity, false).expect("grant trust");
+        let saved = rt
+            .block_on(cmd_terminal_save_clipboard_image(
+                "tab-1".into(),
+                b64,
+                repo_str.clone(),
+            ))
+            .expect("trusted repo should save artifact");
+        let saved_path = std::path::PathBuf::from(&saved);
+        let expected_dir = crate::terminal::scratch_media::worktree_artifact_dir(untrusted.path())
+            .expect("worktree artifact dir");
+        assert_eq!(saved_path.parent(), Some(expected_dir.as_path()));
+        assert!(
+            !saved.contains("gitpulse-terminal-captures"),
+            "artifact must not be written under temp dir captures: {saved}"
+        );
+        let _ = std::fs::remove_file(&saved_path);
+        let _ = crate::repository_trust::revoke(&repo_str);
+    }
 }

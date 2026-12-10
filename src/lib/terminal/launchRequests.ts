@@ -86,6 +86,8 @@ interface LaunchRequest {
   prompt?: string;
   /** A browser session's first address (`requestBrowser`); absent otherwise. */
   url?: string;
+  /** Optional worktree checkout path for a browser session when distinct from the dock's repository path. */
+  checkout?: string;
   /** A file pane's repository-relative path and optional reveal coordinates (`requestFile`). */
   filePath?: string;
   fileOpenMode?: "tab" | "split";
@@ -253,9 +255,18 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
      * it. The address is judged again by the backend, which only loads
      * loopback ones.
      */
-    async requestBrowser(repoPath: string, url: string, signal?: AbortSignal): Promise<void> {
+    async requestBrowser(repoPath: string, url: string, signal?: AbortSignal, checkout?: string): Promise<void> {
       if (!url.trim() || url.length > 2048) throw new Error("A browser session needs an address of at most 2048 characters");
-      return enqueue({ repoPath, launcher: "browser", url: url.trim() }, signal);
+      const trimmedCheckout = checkout?.trim() || undefined;
+      return enqueue(
+        {
+          repoPath,
+          launcher: "browser",
+          url: url.trim(),
+          ...(trimmedCheckout ? { checkout: trimmedCheckout } : {}),
+        },
+        signal,
+      );
     },
     /**
      * Opens or reuses a `TerminalFilePane` on `filePath` in `repoPath`'s

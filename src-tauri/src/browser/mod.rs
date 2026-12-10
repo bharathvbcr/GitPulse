@@ -63,11 +63,271 @@ mod pane;
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub use pane::{
-    close, close_all, inspect_point, is_open, open, open_count, set_bounds, set_visible,
-    snapshot_png, with_webview, EventSink,
+    close, close_all, close_for_repository, inspect_point, is_open, open, open_count, set_bounds,
+    set_visible, snapshot_png, verify_binding, with_bound_webview, with_webview, EventSink,
 };
 
+use crate::ipc_error::CommandError;
+use crate::repository_trust::DirectoryKey;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// Verified worktree identity that binds a browser pane to a single authorized
+/// repository worktree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneWorktreeBinding {
+    pub worktree_root: PathBuf,
+    pub(crate) worktree_key: DirectoryKey,
+    pub(crate) common_dir_key: DirectoryKey,
+}
+
+impl PaneWorktreeBinding {
+    /// True when `other` names the same canonical worktree root and filesystem
+    /// identities (worktree and common Git directory).
+    pub fn matches(&self, other: &Self) -> bool {
+        self.worktree_root == other.worktree_root
+            && self.worktree_key == other.worktree_key
+            && self.common_dir_key == other.common_dir_key
+    }
+}
+
+/// A native browser pane paired with the authorized worktree identity it was
+/// opened for.
+#[derive(Debug)]
+pub struct BoundPane<W> {
+    pub webview: W,
+    pub worktree_root: PathBuf,
+    pub(crate) worktree_key: DirectoryKey,
+    pub(crate) common_dir_key: DirectoryKey,
+}
+
+impl<W> BoundPane<W> {
+    pub fn new(webview: W, binding: PaneWorktreeBinding) -> Self {
+        Self {
+            webview,
+            worktree_root: binding.worktree_root,
+            worktree_key: binding.worktree_key,
+            common_dir_key: binding.common_dir_key,
+        }
+    }
+
+    pub fn matches_binding(&self, caller: &PaneWorktreeBinding) -> bool {
+        self.worktree_root == caller.worktree_root
+            && self.worktree_key == caller.worktree_key
+            && self.common_dir_key == caller.common_dir_key
+    }
+
+    pub(crate) fn matches_revoked(
+        &self,
+        common_dir_key: Option<&DirectoryKey>,
+        worktree_key: Option<&DirectoryKey>,
+    ) -> bool {
+        common_dir_key.is_some_and(|key| key == &self.common_dir_key)
+            || worktree_key.is_some_and(|key| key == &self.worktree_key)
+    }
+}
+
+/// Worktree-scoped registry of active browser panes keyed by tab ID.
+#[derive(Debug)]
+pub struct PaneRegistry<W> {
+    panes: HashMap<String, BoundPane<W>>,
+}
+
+impl<W> Default for PaneRegistry<W> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<W> PaneRegistry<W> {
+    pub fn new() -> Self {
+        Self {
+            panes: HashMap::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.panes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.panes.is_empty()
+    }
+
+    pub fn contains_key(&self, id: &str) -> bool {
+        self.panes.contains_key(id)
+    }
+
+    pub fn insert(&mut self, id: String, pane: BoundPane<W>) -> Option<BoundPane<W>> {
+        self.panes.insert(id, pane)
+    }
+
+    pub fn get(&self, id: &str) -> Option<&BoundPane<W>> {
+        self.panes.get(id)
+    }
+
+    /// Returns the pane for `id` only if it is bound to `caller`'s worktree.
+    pub fn get_bound(
+        &self,
+        id: &str,
+        caller: &PaneWorktreeBinding,
+    ) -> Result<&BoundPane<W>, BrowserError> {
+        let pane = self.panes.get(id).ok_or(BrowserError::NotOpen)?;
+        if !pane.matches_binding(caller) {
+            return Err(BrowserError::WorktreeMismatch);
+        }
+        Ok(pane)
+    }
+
+    pub fn remove(&mut self, id: &str) -> Option<BoundPane<W>> {
+        self.panes.remove(id)
+    }
+
+    /// Removes and returns all panes belonging to a revoked repository.
+    pub(crate) fn drain_for_repository(
+        &mut self,
+        common_dir_key: Option<&DirectoryKey>,
+        worktree_key: Option<&DirectoryKey>,
+    ) -> Vec<BoundPane<W>> {
+        let doomed: Vec<String> = self
+            .panes
+            .iter()
+            .filter(|(_, pane)| pane.matches_revoked(common_dir_key, worktree_key))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut removed = Vec::with_capacity(doomed.len());
+        for id in doomed {
+            if let Some(pane) = self.panes.remove(&id) {
+                removed.push(pane);
+            }
+        }
+        removed
+    }
+
+    pub fn drain_all(&mut self) -> Vec<BoundPane<W>> {
+        self.panes.drain().map(|(_, pane)| pane).collect()
+    }
+}
+
+/// Validates that `repo_path` names a trusted, registered repository worktree
+/// and returns its canonical root and filesystem identity keys.
+///
+/// Fails closed with `REPOSITORY_TRUST_REQUIRED` when the repository is not
+/// trusted, and rejects forged, unregistered, bare, or subdirectory paths.
+pub fn validate_trusted_worktree(repo_path: &str) -> Result<PaneWorktreeBinding, CommandError> {
+    let trimmed = repo_path.trim();
+    if trimmed.is_empty() {
+        return Err(CommandError::plain(
+            "Browser sessions require a trusted repository worktree path.",
+        ));
+    }
+    let path = Path::new(trimmed);
+    crate::repository_trust::require(path)?;
+    let worktree_root = crate::repository_trust::resolve_registered_worktree(path, trimmed)
+        .ok_or_else(|| {
+            CommandError::plain(format!(
+                "Browser sessions require a registered repository worktree: {trimmed}"
+            ))
+        })?;
+    let (worktree_key, common_dir_key) =
+        crate::repository_trust::worktree_binding_keys(&worktree_root)?;
+    Ok(PaneWorktreeBinding {
+        worktree_root,
+        worktree_key,
+        common_dir_key,
+    })
+}
+
+#[cfg(feature = "gui")]
+static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+/// Stores the desktop `AppHandle` so trust revocation can close native browser
+/// panes on the AppKit main thread even when invoked off-thread.
+#[cfg(feature = "gui")]
+pub fn set_app_handle(handle: tauri::AppHandle) {
+    let _ = APP.set(handle);
+}
+
+#[cfg(test)]
+type RevokeTestHook = Box<dyn Fn(Option<&DirectoryKey>, Option<&DirectoryKey>) + Send + Sync>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_REVOKE_HOOK: std::cell::RefCell<Option<RevokeTestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Closes all open browser panes bound to a repository whose trust was just
+/// revoked. Called from [`crate::repository_trust::revoke`].
+pub(crate) fn on_repository_trust_revoked(
+    common_dir_key: Option<DirectoryKey>,
+    worktree_key: Option<DirectoryKey>,
+) {
+    #[cfg(test)]
+    TEST_REVOKE_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow().as_ref() {
+            hook(common_dir_key.as_ref(), worktree_key.as_ref());
+        }
+    });
+
+    #[cfg(all(target_os = "macos", feature = "gui"))]
+    {
+        match pane::close_for_repository(common_dir_key.as_ref(), worktree_key.as_ref()) {
+            Ok(0) => {}
+            Ok(closed) => {
+                log::info!(
+                    target: "browser",
+                    "repository trust revoked; closed {closed} browser pane(s)"
+                );
+            }
+            Err(BrowserError::NotMainThread) => {
+                if let Some(app) = APP.get() {
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+                    if let Err(error) = app.run_on_main_thread(move || {
+                        match pane::close_for_repository(
+                            common_dir_key.as_ref(),
+                            worktree_key.as_ref(),
+                        ) {
+                            Ok(0) => {}
+                            Ok(closed) => {
+                                log::info!(
+                                    target: "browser",
+                                    "repository trust revoked; closed {closed} browser pane(s)"
+                                );
+                            }
+                            Err(error) => {
+                                log::warn!(
+                                    target: "browser",
+                                    "repository trust revoked; browser panes were not closed: {error}"
+                                );
+                            }
+                        }
+                        let _ = tx.send(());
+                    }) {
+                        log::warn!(
+                            target: "browser",
+                            "repository trust revoked; could not schedule browser pane closure: {error}"
+                        );
+                    } else {
+                        let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+                    }
+                }
+            }
+            Err(error) => {
+                log::warn!(
+                    target: "browser",
+                    "repository trust revoked; browser panes were not closed: {error}"
+                );
+            }
+        }
+    }
+
+    #[cfg(not(all(target_os = "macos", feature = "gui")))]
+    {
+        let _ = (common_dir_key, worktree_key);
+    }
+}
 
 /// Whether browser sessions are built for this target; reported to the
 /// frontend as `HostPlatform::browser_sessions`.
@@ -2054,6 +2314,8 @@ pub enum BrowserError {
     TooMany,
     /// No pane with this id is open.
     NotOpen,
+    /// The pane belongs to a different repository worktree than the caller.
+    WorktreeMismatch,
     /// Called off the main thread; AppKit views may only be touched there.
     NotMainThread,
     /// The native window or webview could not be reached or built.
@@ -2070,6 +2332,9 @@ impl std::fmt::Display for BrowserError {
                 "{MAX_PANES} browser sessions are open, the most there can be; close one to open another"
             ),
             Self::NotOpen => f.write_str("this browser session is not open"),
+            Self::WorktreeMismatch => {
+                f.write_str("this browser session belongs to a different worktree")
+            }
             Self::NotMainThread => {
                 f.write_str("a browser session can only be changed on the main thread")
             }
@@ -2495,5 +2760,162 @@ mod tests {
         assert!(clamped.contains(&format!("const reqQuery = \"{}\";", "q".repeat(256))));
         assert!(clamped.contains("const reqFrameUrl = null;"));
         assert!(clamped.contains(&format!("const reqShadowHost = \"{}\";", "h".repeat(256))));
+    }
+
+    fn init_git_repo(dir: &Path) {
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .expect("git init");
+        assert!(status.success(), "git init failed");
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(dir)
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(dir)
+            .status();
+        std::fs::write(dir.join("README.md"), "hello\n").expect("write readme");
+        let add = std::process::Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(dir)
+            .status()
+            .expect("git add");
+        assert!(add.success());
+        let commit = std::process::Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(dir)
+            .status()
+            .expect("git commit");
+        assert!(commit.success());
+    }
+
+    #[test]
+    fn pane_registry_binds_worktrees_rejects_cross_worktree_and_closes_on_revoke() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_a = tmp.path().join("repo-a");
+        let repo_b = tmp.path().join("repo-b");
+        let wt_a2 = tmp.path().join("repo-a-wt2");
+        let forged = tmp.path().join("forged-wt");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        std::fs::create_dir_all(&forged).unwrap();
+
+        init_git_repo(&repo_a);
+        init_git_repo(&repo_b);
+
+        let wt_status = std::process::Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt2",
+                wt_a2.to_str().unwrap(),
+            ])
+            .current_dir(&repo_a)
+            .status()
+            .expect("git worktree add");
+        assert!(wt_status.success(), "git worktree add failed");
+
+        // Untrusted repo is rejected with REPOSITORY_TRUST_REQUIRED.
+        let untrusted_err = validate_trusted_worktree(repo_a.to_str().unwrap()).unwrap_err();
+        assert!(
+            untrusted_err
+                .message()
+                .contains(crate::repository_trust::REQUIRED),
+            "expected REPOSITORY_TRUST_REQUIRED, got: {}",
+            untrusted_err.message()
+        );
+
+        // Trust repo_a and repo_b.
+        for repo in [&repo_a, &repo_b] {
+            let repo_str = repo.to_str().unwrap();
+            let view = crate::repository_trust::inspect(repo_str).expect("inspect repo");
+            crate::repository_trust::grant(repo_str, &view.identity, false).expect("trust repo");
+        }
+
+        let bind_a1 = validate_trusted_worktree(repo_a.to_str().unwrap()).expect("bind repo_a");
+        let bind_a2 = validate_trusted_worktree(wt_a2.to_str().unwrap()).expect("bind wt_a2");
+        let bind_b = validate_trusted_worktree(repo_b.to_str().unwrap()).expect("bind repo_b");
+
+        assert_eq!(bind_a1.common_dir_key, bind_a2.common_dir_key);
+        assert_ne!(bind_a1.worktree_key, bind_a2.worktree_key);
+        assert_ne!(bind_a1.common_dir_key, bind_b.common_dir_key);
+
+        // Forged worktree pointing at repo_a's gitdir without registration fails closed.
+        let forged_gitdir = repo_a.join(".git").join("worktrees").join("repo-a-wt2");
+        std::fs::write(
+            forged.join(".git"),
+            format!("gitdir: {}\n", forged_gitdir.display()),
+        )
+        .unwrap();
+        assert!(
+            validate_trusted_worktree(forged.to_str().unwrap()).is_err(),
+            "forged worktree must be rejected"
+        );
+
+        // Subdirectory inside trusted worktree fails closed.
+        let subdir = repo_a.join("nested");
+        std::fs::create_dir_all(&subdir).unwrap();
+        assert!(
+            validate_trusted_worktree(subdir.to_str().unwrap()).is_err(),
+            "subdirectory must be rejected"
+        );
+
+        // Registry enforces cross-worktree isolation.
+        let registry =
+            std::sync::Arc::new(std::sync::Mutex::new(PaneRegistry::<&'static str>::new()));
+        {
+            let mut reg = registry.lock().unwrap();
+            reg.insert("tab-a1".into(), BoundPane::new("wv-a1", bind_a1.clone()));
+            reg.insert("tab-a2".into(), BoundPane::new("wv-a2", bind_a2.clone()));
+            reg.insert("tab-b".into(), BoundPane::new("wv-b", bind_b.clone()));
+
+            assert_eq!(reg.get_bound("tab-a1", &bind_a1).unwrap().webview, "wv-a1");
+            assert!(matches!(
+                reg.get_bound("tab-a1", &bind_a2),
+                Err(BrowserError::WorktreeMismatch)
+            ));
+            assert!(matches!(
+                reg.get_bound("tab-a1", &bind_b),
+                Err(BrowserError::WorktreeMismatch)
+            ));
+        }
+
+        // Hook trust revocation to close panes in our registry, then revoke repo_a.
+        let reg_hook = registry.clone();
+        TEST_REVOKE_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |common_key, wt_key| {
+                let _ = reg_hook
+                    .lock()
+                    .unwrap()
+                    .drain_for_repository(common_key, wt_key);
+            }));
+        });
+        crate::repository_trust::revoke(repo_a.to_str().unwrap()).expect("revoke repo_a");
+        TEST_REVOKE_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+
+        // Both worktrees of repo_a must be closed, while repo_b stays open.
+        {
+            let reg = registry.lock().unwrap();
+            assert!(!reg.contains_key("tab-a1"));
+            assert!(!reg.contains_key("tab-a2"));
+            assert!(reg.contains_key("tab-b"));
+        }
+
+        // Subsequent validation of repo_a and wt_a2 fails with REPOSITORY_TRUST_REQUIRED.
+        let revoked_a1 = validate_trusted_worktree(repo_a.to_str().unwrap()).unwrap_err();
+        assert!(revoked_a1
+            .message()
+            .contains(crate::repository_trust::REQUIRED));
+        let revoked_a2 = validate_trusted_worktree(wt_a2.to_str().unwrap()).unwrap_err();
+        assert!(revoked_a2
+            .message()
+            .contains(crate::repository_trust::REQUIRED));
     }
 }

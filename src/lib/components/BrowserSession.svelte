@@ -29,7 +29,6 @@
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { openExternal } from "../desktop/openExternal";
-  import { invoke } from "../ipc/invoke";
   import { pageZoom } from "../ui/uiScale";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { describeError } from "../ui/copy/describeFailure";
@@ -66,6 +65,7 @@
 
   let {
     tabId,
+    repoPath,
     onscreen = false,
     onTitle,
     initialUrl,
@@ -74,6 +74,8 @@
     onSendToAgent,
   }: {
     tabId: string;
+    /** The repository worktree this browser pane is bound to. */
+    repoPath?: string | null;
     /** This tab's pane is the one (or one of the split panes) on screen. */
     onscreen?: boolean;
     /** The page's title, for the tab strip. */
@@ -87,6 +89,8 @@
     /** Attaches a captured viewport PNG (`@path`) to the active coding agent. */
     onSendToAgent?: (reference: string) => void;
   } = $props();
+
+  const targetRepoPath = $derived(repoPath !== undefined ? (repoPath ?? "") : ($currentRepoPath ?? ""));
 
   let address = $state(lastAddress());
   let editing = $state(false);
@@ -229,12 +233,12 @@
   let discoveryError = $state<string | null>(null);
   let discoverySeq = 0;
 
-  async function refreshLocalServers(repoPath = $currentRepoPath) {
+  async function refreshLocalServers(activeRepoPath = targetRepoPath || null) {
     const seq = ++discoverySeq;
     discoveringServers = true;
     discoveryError = null;
     try {
-      const result = await browserIpc.discoverLocalServers(repoPath);
+      const result = await browserIpc.discoverLocalServers(activeRepoPath);
       if (!disposed && seq === discoverySeq) {
         serverDiscovery = result;
       }
@@ -257,7 +261,7 @@
   }
 
   $effect(() => {
-    const repo = $currentRepoPath;
+    const repo = targetRepoPath || null;
     if (!opened && onscreen && (!initialUrl || terminated)) {
       void refreshLocalServers(repo);
     }
@@ -337,21 +341,27 @@
     cancelPickElement();
     addressInput?.blur();
     if (opened) {
+      const boundRepo = targetRepoPath;
       await pageEventsReady();
       await send(async () => {
-        await browserIpc.navigate(tabId, url);
+        await browserIpc.navigate(tabId, url, boundRepo);
         if (url !== "about:blank") onUrl?.(url);
       });
       return;
     }
     if (opening) return;
+    const boundRepo = targetRepoPath;
+    if (!boundRepo) {
+      error = "Open a trusted repository worktree before starting a browser session.";
+      return;
+    }
     opening = true;
     await pageEventsReady();
     measure();
     const at = bounds ?? { x: 0, y: 0, width: 0, height: 0 };
     try {
       await send(async () => {
-        await browserIpc.open(tabId, url, at);
+        await browserIpc.open(tabId, url, at, boundRepo);
         // wry shows a new view at once; hide it again if it should not be.
         opened = true;
         sentBounds = at;
@@ -371,7 +381,8 @@
       void submit();
       return;
     }
-    if (opened) void send(() => browserIpc.go(tabId, to));
+    const boundRepo = targetRepoPath;
+    if (opened) void send(() => browserIpc.go(tabId, to, boundRepo));
   }
 
   function cancelPickElement() {
@@ -447,7 +458,7 @@
     capturing = true;
     error = null;
     try {
-      const pngPath = await browserIpc.snapshot(tabId);
+      const pngPath = await browserIpc.snapshot(tabId, targetRepoPath);
       const formattedPath = /\s/.test(pngPath) ? `"${pngPath}"` : pngPath;
       onSendToAgent(`@${formattedPath} `);
     } catch (cause) {
@@ -467,7 +478,7 @@
     capturing = true;
     error = null;
     try {
-      const preview = await browserIpc.snapshotPreview(tabId);
+      const preview = await browserIpc.snapshotPreview(tabId, targetRepoPath);
       if (!disposed) {
         pickPreview = preview;
         picking = true;
@@ -493,7 +504,7 @@
       shadowHost?: string;
     },
   ): Promise<BrowserElementPick> {
-    return browserIpc.inspectPoint(tabId, x, y, viewportWidth, viewportHeight, options);
+    return browserIpc.inspectPoint(tabId, x, y, viewportWidth, viewportHeight, targetRepoPath, options);
   }
 
   async function refreshPickSnapshot() {
@@ -507,7 +518,7 @@
           sentVisible = true;
           await browserIpc.setVisible(tabId, true);
           await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-          const fresh = await browserIpc.snapshotPreview(tabId);
+          const fresh = await browserIpc.snapshotPreview(tabId, targetRepoPath);
           if (!disposed && picking) {
             pickPreview = fresh;
             pickSnapshotVersion++;
@@ -546,10 +557,7 @@
             : await cropSnapshotToElementBase64(snapshot.data_url, picks[0]);
         if (encoded) {
           try {
-            imagePath = await invoke<string>("cmd_terminal_save_clipboard_image", {
-              tabId,
-              pngBase64: encoded,
-            });
+            imagePath = await browserIpc.saveArtifact(tabId, targetRepoPath, encoded);
           } catch (cause) {
             imagePath = snapshot.path;
             cropSaveError = describeError(cause, "browser");

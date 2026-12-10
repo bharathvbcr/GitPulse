@@ -6,10 +6,17 @@
 
 use super::{
     policy, sanitize_inspect_option, validate_id, validate_inspect_point, Bounds,
-    BrowserElementPick, BrowserSnapshotPreview, InspectPointOptions, MAX_URL_CHARS,
+    BrowserElementPick, BrowserSnapshotPreview, InspectPointOptions, PaneWorktreeBinding,
+    MAX_URL_CHARS,
 };
 use serde::Deserialize;
 use tauri::AppHandle;
+
+async fn resolve_binding(repo_path: String) -> Result<PaneWorktreeBinding, String> {
+    crate::commands::off_thread(move || super::validate_trusted_worktree(&repo_path))
+        .await
+        .map_err(|e| e.message)
+}
 
 /// A history step for [`cmd_browser_go`].
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -27,17 +34,20 @@ fn loadable(url: &str) -> Result<String, String> {
         .map_err(|why| format!("Browser sessions open local development servers only: {why}"))
 }
 
-/// Opens session `id`'s pane at `bounds` in the main window, showing `url`.
+/// Opens session `id`'s pane at `bounds` in the main window, showing `url`,
+/// bound to the trusted registered worktree at `repo_path`.
 #[tauri::command]
 pub async fn cmd_browser_open(
     app: AppHandle,
     id: String,
     url: String,
     bounds: Bounds,
+    repo_path: String,
 ) -> Result<(), String> {
     validate_id(&id)?;
     bounds.validate()?;
     let url = loadable(&url)?;
+    let binding = resolve_binding(repo_path).await?;
     // wry reports no failed navigation, so whether anything answers there is
     // asked first, and said before the load (`browser::unreachable_event`).
     // A check that could not run says nothing.
@@ -50,7 +60,7 @@ pub async fn cmd_browser_open(
         .ok()
         .flatten()
     };
-    imp::open(app, id, url, bounds, unreachable).await
+    imp::open(app, id, url, bounds, binding, unreachable).await
 }
 
 /// Moves or resizes session `id`'s pane.
@@ -79,9 +89,15 @@ pub async fn cmd_browser_set_visible(
 /// Points session `id` at `url`. A URL the policy refuses is answered here,
 /// since the pane's own navigation handler cancels without a word.
 #[tauri::command]
-pub async fn cmd_browser_navigate(app: AppHandle, id: String, url: String) -> Result<(), String> {
+pub async fn cmd_browser_navigate(
+    app: AppHandle,
+    id: String,
+    url: String,
+    repo_path: String,
+) -> Result<(), String> {
     validate_id(&id)?;
     let url = loadable(&url)?;
+    let binding = resolve_binding(repo_path).await?;
     // wry reports no failed navigation, so whether anything answers there is
     // asked first, and said before the load (`browser::unreachable_event`).
     // A check that could not run says nothing.
@@ -94,14 +110,20 @@ pub async fn cmd_browser_navigate(app: AppHandle, id: String, url: String) -> Re
         .ok()
         .flatten()
     };
-    imp::navigate(app, id, url, unreachable).await
+    imp::navigate(app, id, url, binding, unreachable).await
 }
 
 /// Back, forward or reload in session `id`.
 #[tauri::command]
-pub async fn cmd_browser_go(app: AppHandle, id: String, to: BrowserGo) -> Result<(), String> {
+pub async fn cmd_browser_go(
+    app: AppHandle,
+    id: String,
+    to: BrowserGo,
+    repo_path: String,
+) -> Result<(), String> {
     validate_id(&id)?;
-    imp::go(app, id, to).await
+    let binding = resolve_binding(repo_path).await?;
+    imp::go(app, id, to, binding).await
 }
 
 /// Closes session `id`'s pane. Closing one that is not open is not an error:
@@ -113,23 +135,31 @@ pub async fn cmd_browser_close(app: AppHandle, id: String) -> Result<(), String>
 }
 
 /// Captures a native PNG screenshot of session `id`'s viewport and writes it to
-/// an owner-only `0600` scratch file so local coding agents can inspect `@path`.
+/// an owner-only `0600` worktree-scoped artifact file under Waylode's cache so
+/// local coding agents can inspect `@path`.
 #[tauri::command]
-pub async fn cmd_browser_snapshot(app: AppHandle, id: String) -> Result<String, String> {
+pub async fn cmd_browser_snapshot(
+    app: AppHandle,
+    id: String,
+    repo_path: String,
+) -> Result<String, String> {
     validate_id(&id)?;
-    imp::snapshot(app, id).await
+    let binding = resolve_binding(repo_path).await?;
+    imp::snapshot(app, id, binding).await
 }
 
 /// Captures a native PNG screenshot of session `id`'s viewport, writes an owner-only
-/// `0600` scratch file, and returns both the path and a `data:image/png;base64,...`
-/// preview URL for the interactive element-picker overlay.
+/// `0600` worktree-scoped artifact file, and returns both the path and a
+/// `data:image/png;base64,...` preview URL for the interactive element-picker overlay.
 #[tauri::command]
 pub async fn cmd_browser_snapshot_preview(
     app: AppHandle,
     id: String,
+    repo_path: String,
 ) -> Result<BrowserSnapshotPreview, String> {
     validate_id(&id)?;
-    imp::snapshot_preview(app, id).await
+    let binding = resolve_binding(repo_path).await?;
+    imp::snapshot_preview(app, id, binding).await
 }
 
 /// Evaluates a zero-IPC hit-test inside `WKContentWorld.defaultClientWorld` at `(x, y)`
@@ -140,6 +170,7 @@ pub async fn cmd_browser_snapshot_preview(
 pub async fn cmd_browser_inspect_point(
     app: AppHandle,
     id: String,
+    repo_path: String,
     x: f64,
     y: f64,
     viewport_width: f64,
@@ -153,6 +184,7 @@ pub async fn cmd_browser_inspect_point(
 ) -> Result<BrowserElementPick, String> {
     validate_id(&id)?;
     let (norm_x, norm_y) = validate_inspect_point(x, y, viewport_width, viewport_height)?;
+    let binding = resolve_binding(repo_path).await?;
     let options = InspectPointOptions {
         stack_index: stack_index.unwrap_or(0).min(32),
         ancestor_depth: ancestor_depth.unwrap_or(0).min(32),
@@ -161,7 +193,7 @@ pub async fn cmd_browser_inspect_point(
         frame_url: sanitize_inspect_option(frame_url, MAX_URL_CHARS),
         shadow_host: sanitize_inspect_option(shadow_host, 256),
     };
-    imp::inspect_point(app, id, norm_x, norm_y, options).await
+    imp::inspect_point(app, id, binding, norm_x, norm_y, options).await
 }
 
 /// Discovers loopback local servers (`portless` + bounded `lsof`) and any
@@ -176,7 +208,10 @@ pub async fn cmd_browser_discover_local_servers(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(path) => Some(crate::engine::git_cli::validate_repo(path)?),
+            Some(path) => {
+                crate::repository_trust::require(std::path::Path::new(path))?;
+                Some(crate::engine::git_cli::validate_repo(path)?)
+            }
             None => None,
         };
         Ok::<_, crate::ipc_error::CommandError>(super::local_servers::discover_local_servers(
@@ -189,9 +224,12 @@ pub async fn cmd_browser_discover_local_servers(
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::super::{self as browser, Bounds, BrowserError, EventSink, PaneEvent, EVENT};
+    use super::super::{
+        self as browser, Bounds, BrowserError, EventSink, PaneEvent, PaneWorktreeBinding, EVENT,
+    };
     use super::BrowserGo;
     use crate::desktop::on_main_thread;
+    use std::path::PathBuf;
     use std::sync::Arc;
     use tauri::{AppHandle, Emitter, Manager};
 
@@ -216,11 +254,18 @@ mod imp {
         }
     }
 
+    async fn reverify_bound_trust(bound_root: PathBuf) -> Result<(), String> {
+        crate::commands::off_thread(move || crate::repository_trust::require(&bound_root))
+            .await
+            .map_err(|e| e.message)
+    }
+
     pub async fn open(
         app: AppHandle,
         id: String,
         url: String,
         bounds: Bounds,
+        binding: PaneWorktreeBinding,
         unreachable: Option<PaneEvent>,
     ) -> Result<(), String> {
         report(&app, unreachable);
@@ -228,7 +273,7 @@ mod imp {
             let window = app
                 .get_webview_window("main")
                 .ok_or("the main window is not open")?;
-            browser::open(&window, &id, &url, bounds, Some(sink(app))).map_err(text)
+            browser::open(&window, &id, &url, bounds, binding, Some(sink(app))).map_err(text)
         })
         .await
     }
@@ -248,20 +293,42 @@ mod imp {
         app: AppHandle,
         id: String,
         url: String,
+        binding: PaneWorktreeBinding,
         unreachable: Option<PaneEvent>,
     ) -> Result<(), String> {
         report(&app, unreachable);
+        let bound_root = {
+            let (id, binding) = (id.clone(), binding.clone());
+            on_main_thread(app.clone(), move |_| {
+                browser::verify_binding(&id, &binding).map_err(text)
+            })
+            .await?
+        };
+        reverify_bound_trust(bound_root).await?;
         on_main_thread(app, move |_| {
-            browser::with_webview(&id, |webview| webview.load_url(&url))
+            browser::with_bound_webview(&id, &binding, |webview| webview.load_url(&url))
                 .map_err(text)?
                 .map_err(|e| format!("the page could not be loaded: {e}"))
         })
         .await
     }
 
-    pub async fn go(app: AppHandle, id: String, to: BrowserGo) -> Result<(), String> {
+    pub async fn go(
+        app: AppHandle,
+        id: String,
+        to: BrowserGo,
+        binding: PaneWorktreeBinding,
+    ) -> Result<(), String> {
+        let bound_root = {
+            let (id, binding) = (id.clone(), binding.clone());
+            on_main_thread(app.clone(), move |_| {
+                browser::verify_binding(&id, &binding).map_err(text)
+            })
+            .await?
+        };
+        reverify_bound_trust(bound_root).await?;
         on_main_thread(app, move |_| {
-            browser::with_webview(&id, |webview| match to {
+            browser::with_bound_webview(&id, &binding, |webview| match to {
                 BrowserGo::Back => webview.go_back(),
                 BrowserGo::Forward => webview.go_forward(),
                 BrowserGo::Reload => webview.reload(),
@@ -280,12 +347,17 @@ mod imp {
         .await
     }
 
-    pub async fn snapshot(app: AppHandle, id: String) -> Result<String, String> {
+    pub async fn snapshot(
+        app: AppHandle,
+        id: String,
+        binding: PaneWorktreeBinding,
+    ) -> Result<String, String> {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
         let pane_id = id.clone();
-        on_main_thread(app, move |_| {
+        let bound_root = on_main_thread(app, move |_| {
             browser::snapshot_png(
                 &pane_id,
+                &binding,
                 Box::new(move |outcome| {
                     let _ = sender.send(outcome);
                 }),
@@ -298,7 +370,13 @@ mod imp {
             let bytes = receiver
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .map_err(|e| format!("browser snapshot timed out: {e}"))??;
-            let path = crate::terminal::scratch_media::write_scratch_png("browser", &id, &bytes)?;
+            crate::repository_trust::require(&bound_root)?;
+            let path = crate::terminal::scratch_media::write_worktree_artifact_png(
+                &bound_root,
+                "browser",
+                &id,
+                &bytes,
+            )?;
             Ok(path.to_string_lossy().into_owned())
         })
         .await
@@ -308,12 +386,14 @@ mod imp {
     pub async fn snapshot_preview(
         app: AppHandle,
         id: String,
+        binding: PaneWorktreeBinding,
     ) -> Result<browser::BrowserSnapshotPreview, String> {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
         let pane_id = id.clone();
-        on_main_thread(app, move |_| {
+        let bound_root = on_main_thread(app, move |_| {
             browser::snapshot_png(
                 &pane_id,
+                &binding,
                 Box::new(move |outcome| {
                     let _ = sender.send(outcome);
                 }),
@@ -327,7 +407,13 @@ mod imp {
             let bytes = receiver
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .map_err(|e| format!("browser snapshot timed out: {e}"))??;
-            let path = crate::terminal::scratch_media::write_scratch_png("browser", &id, &bytes)?;
+            crate::repository_trust::require(&bound_root)?;
+            let path = crate::terminal::scratch_media::write_worktree_artifact_png(
+                &bound_root,
+                "browser",
+                &id,
+                &bytes,
+            )?;
             let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
             Ok(browser::BrowserSnapshotPreview {
                 path: path.to_string_lossy().into_owned(),
@@ -341,14 +427,24 @@ mod imp {
     pub async fn inspect_point(
         app: AppHandle,
         id: String,
+        binding: PaneWorktreeBinding,
         norm_x: f64,
         norm_y: f64,
         options: browser::InspectPointOptions,
     ) -> Result<browser::BrowserElementPick, String> {
+        let bound_root = {
+            let (id, binding) = (id.clone(), binding.clone());
+            on_main_thread(app.clone(), move |_| {
+                browser::verify_binding(&id, &binding).map_err(text)
+            })
+            .await?
+        };
+        reverify_bound_trust(bound_root).await?;
         let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
         on_main_thread(app, move |_| {
             browser::inspect_point(
                 &id,
+                &binding,
                 norm_x,
                 norm_y,
                 &options,
@@ -375,7 +471,7 @@ mod imp {
 mod imp {
     use super::super::{
         Bounds, BrowserElementPick, BrowserSnapshotPreview, InspectPointOptions, PaneEvent,
-        UNSUPPORTED,
+        PaneWorktreeBinding, UNSUPPORTED,
     };
     use super::BrowserGo;
     use tauri::AppHandle;
@@ -385,6 +481,7 @@ mod imp {
         _: String,
         _: String,
         _: Bounds,
+        _: PaneWorktreeBinding,
         _: Option<PaneEvent>,
     ) -> Result<(), String> {
         Err(UNSUPPORTED.into())
@@ -399,28 +496,40 @@ mod imp {
         _: AppHandle,
         _: String,
         _: String,
+        _: PaneWorktreeBinding,
         _: Option<PaneEvent>,
     ) -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }
-    pub async fn go(_: AppHandle, _: String, _: BrowserGo) -> Result<(), String> {
+    pub async fn go(
+        _: AppHandle,
+        _: String,
+        _: BrowserGo,
+        _: PaneWorktreeBinding,
+    ) -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }
     pub async fn close(_: AppHandle, _: String) -> Result<(), String> {
         Ok(())
     }
-    pub async fn snapshot(_: AppHandle, _: String) -> Result<String, String> {
+    pub async fn snapshot(
+        _: AppHandle,
+        _: String,
+        _: PaneWorktreeBinding,
+    ) -> Result<String, String> {
         Err(UNSUPPORTED.into())
     }
     pub async fn snapshot_preview(
         _: AppHandle,
         _: String,
+        _: PaneWorktreeBinding,
     ) -> Result<BrowserSnapshotPreview, String> {
         Err(UNSUPPORTED.into())
     }
     pub async fn inspect_point(
         _: AppHandle,
         _: String,
+        _: PaneWorktreeBinding,
         _: f64,
         _: f64,
         _: InspectPointOptions,
@@ -451,11 +560,11 @@ mod tests {
         for (command, call) in [
             (
                 "cmd_browser_open",
-                "imp::open(app, id, url, bounds, unreachable)",
+                "imp::open(app, id, url, bounds, binding, unreachable)",
             ),
             (
                 "cmd_browser_navigate",
-                "imp::navigate(app, id, url, unreachable)",
+                "imp::navigate(app, id, url, binding, unreachable)",
             ),
         ] {
             let body = body_of("", &format!("pub async fn {command}("), "");
@@ -473,6 +582,57 @@ mod tests {
             let load = body.find("on_main_thread(").expect("the load");
             assert!(report < load, "imp::{name} says it only after the load");
         }
+    }
+
+    #[test]
+    fn discover_local_servers_rejects_untrusted_repo_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(tmp.path())
+            .status()
+            .expect("git init");
+        assert!(status.success());
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let err = rt
+            .block_on(cmd_browser_discover_local_servers(Some(
+                tmp.path().to_string_lossy().into_owned(),
+            )))
+            .unwrap_err();
+        assert!(
+            err.contains(crate::repository_trust::REQUIRED),
+            "expected REPOSITORY_TRUST_REQUIRED, got: {err}"
+        );
+    }
+
+    #[test]
+    fn browser_commands_source_enforces_worktree_binding_and_cache_artifacts() {
+        for command in [
+            "cmd_browser_open",
+            "cmd_browser_navigate",
+            "cmd_browser_go",
+            "cmd_browser_snapshot",
+            "cmd_browser_snapshot_preview",
+            "cmd_browser_inspect_point",
+        ] {
+            let body = body_of("", &format!("pub async fn {command}("), "");
+            assert!(
+                body.contains("resolve_binding(repo_path).await?"),
+                "{command} must validate repo_path through resolve_binding"
+            );
+        }
+        let prod_src = include_str!("commands.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("commands.rs has #[cfg(test)]");
+        assert!(
+            !prod_src.contains("write_scratch_png("),
+            "browser snapshots must use write_worktree_artifact_png, never write_scratch_png"
+        );
     }
 
     #[test]

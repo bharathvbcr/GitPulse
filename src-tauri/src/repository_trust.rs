@@ -153,6 +153,17 @@ impl DirectoryIdentity {
     fn persisted_object_matches(&self, other: &Self) -> bool {
         self.file_identity == other.file_identity
     }
+
+    pub(crate) fn key(&self) -> DirectoryKey {
+        DirectoryKey {
+            #[cfg(unix)]
+            device: self.device,
+            #[cfg(unix)]
+            inode: self.inode,
+            #[cfg(windows)]
+            file_identity: self.file_identity,
+        }
+    }
 }
 
 /// What makes two spellings of a directory one directory, for comparing them
@@ -174,14 +185,19 @@ pub(crate) struct DirectoryKey {
 /// whatever their spelling or case.
 pub(crate) fn directory_key(path: &Path) -> Result<DirectoryKey, CommandError> {
     let identity = directory(path)?;
-    Ok(DirectoryKey {
-        #[cfg(unix)]
-        device: identity.device,
-        #[cfg(unix)]
-        inode: identity.inode,
-        #[cfg(windows)]
-        file_identity: identity.file_identity,
-    })
+    Ok(identity.key())
+}
+
+/// Returns the `(worktree_key, common_dir_key)` filesystem identities for a
+/// repository worktree root, inspected in a single pass.
+pub(crate) fn worktree_binding_keys(
+    worktree_root: &Path,
+) -> Result<(DirectoryKey, DirectoryKey), CommandError> {
+    let path_str = worktree_root
+        .to_str()
+        .ok_or("Worktree path is not valid UTF-8")?;
+    let id = identity(path_str)?;
+    Ok((id.checkout.key(), id.common_dir.key()))
 }
 
 impl Identity {
@@ -2549,6 +2565,12 @@ fn revoke_at(root: &Path, repo_path: &str) -> Result<(), CommandError> {
         forget_records(root, repository.as_deref(), &repo)?;
         forget_unreadable_named(root, repository.as_deref(), &repo)
     })?;
+    let common_dir_key = resolved.as_ref().map(|id| id.common_dir.key());
+    let worktree_key = resolved
+        .as_ref()
+        .map(|id| id.checkout.key())
+        .or_else(|| directory_key(&repo).ok());
+    crate::browser::on_repository_trust_revoked(common_dir_key, worktree_key);
     log::info!(
         target: "trust",
         "repository trust revoked (now always asks): repository={}",

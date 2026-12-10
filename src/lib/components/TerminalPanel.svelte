@@ -3020,7 +3020,7 @@
         return;
       }
       if (claimed.launcher === "browser") {
-        claimed.complete(openBrowserFor(claimed.url));
+        claimed.complete(openBrowserFor(claimed.url, claimed.checkout));
         return;
       }
       if (claimed.launcher === "file") {
@@ -3260,9 +3260,10 @@
    * a request repeated after an edit wants the change — otherwise a tab opens
    * on it. Returns why nothing opened, or undefined.
    */
-  function openBrowserFor(url: string | undefined): string | undefined {
+  function openBrowserFor(url: string | undefined, checkout?: string): string | undefined {
     if (!repoPath) return "Open a repository first";
-    const existing = url ? browserTabFor(tabState, url) : undefined;
+    const resolvedCheckout = checkout && !sameRepo(checkout, repoPath, pathOpts) ? checkout : undefined;
+    const existing = url ? browserTabFor(tabState, url, resolvedCheckout) : undefined;
     if (existing) {
       selectTab(existing.id);
       if (url) void tick().then(() => browsers[existing.id]?.show(url));
@@ -3270,7 +3271,7 @@
     }
     if (!canCreateKind("browser")) return capacityTitleFor("browser");
     const prevActive = tabState.activeId;
-    const opened = openBrowserTab(tabState, url);
+    const opened = openBrowserTab(tabState, url, resolvedCheckout);
     if (!opened.id) return capacityTitleFor("browser");
     focusTabStrip = false;
     const anchorGroup = prevActive ? findGroupForPane(splitGroups, prevActive) : null;
@@ -8181,6 +8182,7 @@
             {#if tab.launcher === "browser"}
             <BrowserSession
               bind:this={browsers[tab.id]}
+              repoPath={tab.checkout ?? repoPath}
               tabId={tab.id}
               onscreen={paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })}
               onTitle={(title) => (tabState = setTabTitle(tabState, tab.id, title))}

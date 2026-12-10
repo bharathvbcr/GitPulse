@@ -3,12 +3,13 @@
 //! module docs in `browser/mod.rs` for why they are raw wry.
 
 use super::{
-    cap, policy, Bounds, BrowserError, PageEvent, PaneEvent, MAX_PANES, MAX_TITLE_CHARS,
-    MAX_URL_CHARS,
+    cap, policy, BoundPane, Bounds, BrowserError, PageEvent, PaneEvent, PaneRegistry,
+    PaneWorktreeBinding, MAX_PANES, MAX_TITLE_CHARS, MAX_URL_CHARS,
 };
+use crate::repository_trust::DirectoryKey;
 use objc2::MainThreadMarker;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{
@@ -20,9 +21,10 @@ pub type EventSink = Arc<dyn Fn(PaneEvent) + Send + Sync>;
 
 thread_local! {
     // AppKit views are main-thread only and `WebView` is neither `Send` nor
-    // `Sync`, so the panes live in the main thread's own map and every entry
-    // point checks it is running there.
-    static PANES: RefCell<HashMap<String, WebView>> = RefCell::new(HashMap::new());
+    // `Sync`, so the panes live in the main thread's own registry keyed by tab
+    // id, each bound to a verified repository worktree, and every entry point
+    // checks it is running on the main thread.
+    static PANES: RefCell<PaneRegistry<WebView>> = RefCell::new(PaneRegistry::new());
 }
 
 fn main_thread() -> Result<MainThreadMarker, BrowserError> {
@@ -104,13 +106,14 @@ fn builder(
     // when none is installed (`wkwebview/navigation.rs`).
 }
 
-/// Opens pane `id` on `window` at `bounds`, showing `url`, reporting its page
-/// to `sink`. Main thread only.
+/// Opens pane `id` on `window` at `bounds`, showing `url`, bound to `binding`,
+/// reporting its page to `sink`. Main thread only.
 pub fn open(
     window: &tauri::WebviewWindow,
     id: &str,
     url: &str,
     bounds: Bounds,
+    binding: PaneWorktreeBinding,
     sink: Option<EventSink>,
 ) -> Result<(), BrowserError> {
     main_thread()?;
@@ -138,7 +141,9 @@ pub fn open(
             // SAFETY: `webview.webview()` is a live `WKWebView` on the AppKit main thread.
             let _ = unsafe { crate::desktop::webview_perf::unlock_wkwebview_120hz(raw) };
         }
-        panes.borrow_mut().insert(id.to_owned(), webview);
+        panes
+            .borrow_mut()
+            .insert(id.to_owned(), BoundPane::new(webview, binding));
         Ok(())
     })
 }
@@ -146,7 +151,41 @@ pub fn open(
 /// Runs `f` with pane `id`'s webview. Main thread only.
 pub fn with_webview<T>(id: &str, f: impl FnOnce(&WebView) -> T) -> Result<T, BrowserError> {
     main_thread()?;
-    PANES.with(|panes| panes.borrow().get(id).map(f).ok_or(BrowserError::NotOpen))
+    PANES.with(|panes| {
+        panes
+            .borrow()
+            .get(id)
+            .map(|pane| f(&pane.webview))
+            .ok_or(BrowserError::NotOpen)
+    })
+}
+
+/// Verifies pane `id` is bound to `caller`'s worktree and returns its canonical
+/// worktree root. Main thread only.
+pub fn verify_binding(id: &str, caller: &PaneWorktreeBinding) -> Result<PathBuf, BrowserError> {
+    main_thread()?;
+    PANES.with(|panes| {
+        panes
+            .borrow()
+            .get_bound(id, caller)
+            .map(|pane| pane.worktree_root.clone())
+    })
+}
+
+/// Runs `f` with pane `id`'s webview only if the pane is bound to `caller`'s
+/// worktree. Main thread only.
+pub fn with_bound_webview<T>(
+    id: &str,
+    caller: &PaneWorktreeBinding,
+    f: impl FnOnce(&WebView) -> T,
+) -> Result<T, BrowserError> {
+    main_thread()?;
+    PANES.with(|panes| {
+        panes
+            .borrow()
+            .get_bound(id, caller)
+            .map(|pane| f(&pane.webview))
+    })
 }
 
 pub fn is_open(id: &str) -> bool {
@@ -178,21 +217,37 @@ pub fn close(id: &str) -> Result<(), BrowserError> {
     main_thread()?;
     // Taken out of the map before it is dropped, so nothing the drop runs can
     // find the map borrowed.
-    let webview = PANES.with(|panes| panes.borrow_mut().remove(id));
-    match webview {
-        Some(webview) => {
-            drop(webview);
+    let pane = PANES.with(|panes| panes.borrow_mut().remove(id));
+    match pane {
+        Some(pane) => {
+            drop(pane);
             Ok(())
         }
         None => Err(BrowserError::NotOpen),
     }
 }
 
+/// Removes every pane bound to the repository identified by `common_dir_key`
+/// or `worktree_key`; returns how many were closed. Main thread only.
+pub fn close_for_repository(
+    common_dir_key: Option<&DirectoryKey>,
+    worktree_key: Option<&DirectoryKey>,
+) -> Result<usize, BrowserError> {
+    main_thread()?;
+    let doomed = PANES.with(|panes| {
+        panes
+            .borrow_mut()
+            .drain_for_repository(common_dir_key, worktree_key)
+    });
+    let count = doomed.len();
+    drop(doomed);
+    Ok(count)
+}
+
 /// Removes every pane; returns how many there were. Main thread only.
 pub fn close_all() -> Result<usize, BrowserError> {
     main_thread()?;
-    let panes: Vec<WebView> =
-        PANES.with(|panes| panes.borrow_mut().drain().map(|(_, w)| w).collect());
+    let panes = PANES.with(|panes| panes.borrow_mut().drain_all());
     let count = panes.len();
     drop(panes);
     Ok(count)
@@ -206,8 +261,9 @@ pub fn close_all() -> Result<usize, BrowserError> {
 /// once WebKit finishes compositing the snapshot.
 pub fn snapshot_png(
     id: &str,
+    caller: &PaneWorktreeBinding,
     done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
-) -> Result<(), BrowserError> {
+) -> Result<PathBuf, BrowserError> {
     use block2::RcBlock;
     use objc2::exception::catch;
     use objc2::rc::Retained;
@@ -221,7 +277,8 @@ pub fn snapshot_png(
     /// `NSBitmapImageFileTypePNG` (`AppKit/NSBitmapImageRep.h`).
     const NS_BITMAP_IMAGE_FILE_TYPE_PNG: usize = 4;
 
-    let raw_webview = with_webview(id, |webview| {
+    let bound_root = verify_binding(id, caller)?;
+    let raw_webview = with_bound_webview(id, caller, |webview| {
         objc2::rc::Retained::as_ptr(&webview.webview()) as *mut AnyObject
     })?;
     if raw_webview.is_null() {
@@ -289,7 +346,7 @@ pub fn snapshot_png(
         ];
     }));
     match dispatched {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(bound_root),
         Err(Some(exc)) => Err(BrowserError::Native(format!(
             "Objective-C exception taking snapshot: {exc:?}"
         ))),
@@ -307,6 +364,7 @@ pub fn snapshot_png(
 /// Main thread only.
 pub fn inspect_point(
     id: &str,
+    caller: &PaneWorktreeBinding,
     norm_x: f64,
     norm_y: f64,
     options: &super::InspectPointOptions,
@@ -325,7 +383,7 @@ pub fn inspect_point(
     let script = super::inspect_point_script(norm_x, norm_y, options);
 
     if let Some(world_cls) = AnyClass::get(c"WKContentWorld") {
-        let raw_webview = with_webview(id, |webview| {
+        let raw_webview = with_bound_webview(id, caller, |webview| {
             objc2::rc::Retained::as_ptr(&webview.webview()) as *mut AnyObject
         })?;
         if raw_webview.is_null() {
@@ -400,7 +458,7 @@ pub fn inspect_point(
     }
 
     let slot = Mutex::new(Some(done));
-    with_webview(id, |webview| {
+    with_bound_webview(id, caller, |webview| {
         webview.evaluate_script_with_callback(&script, move |raw| {
             if let Some(deliver) = slot
                 .lock()

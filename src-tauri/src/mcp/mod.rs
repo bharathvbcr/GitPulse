@@ -6551,7 +6551,12 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             }
             let root = crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
                 .ok_or_else(|| format!("{} is not inside a git repository", a.repo_path))?;
-            let repo = root.to_string_lossy().into_owned();
+            let worktree_root = crate::repository_trust::resolve_registered_worktree(
+                &root,
+                &root.to_string_lossy(),
+            )
+            .ok_or_else(|| format!("{} is not a registered repository worktree", a.repo_path))?;
+            let repo = worktree_root.to_string_lossy().into_owned();
             let url = crate::browser::policy::check_loopback(a.url.trim())?.to_string();
             let profile = crate::browser::profile_dir()
                 .ok_or("GitPulse's profile directory is unknown (no HOME)")?;

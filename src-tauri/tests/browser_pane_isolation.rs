@@ -319,6 +319,25 @@ mod mac {
         };
         check.fact(format!("tauri::is_dev() = {}", tauri::is_dev()));
 
+        // Trusted temporary repository worktree for binding panes in this test.
+        let fixture_dir = tempfile::tempdir().expect("browser isolation fixture tempdir");
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(fixture_dir.path())
+            .status()
+            .expect("git init fixture");
+        assert!(init.success(), "git init fixture failed");
+        let fixture_repo = fixture_dir.path().to_string_lossy().into_owned();
+        let preview = waylode_lib::repository_trust::inspect(&fixture_repo)
+            .expect("inspect fixture repo trust");
+        waylode_lib::repository_trust::grant(&fixture_repo, &preview.identity, false)
+            .expect("grant fixture repo session trust");
+        let binding = browser::validate_trusted_worktree(&fixture_repo)
+            .expect("validate fixture worktree binding");
+        let fixture_repo_json =
+            serde_json::to_string(&binding.worktree_root.to_string_lossy().into_owned())
+                .expect("serialize fixture repo path");
+
         // 1. Control: Tauri's own webview reaches Rust.
         match report(main_reports, "main") {
             Ok(r) => {
@@ -346,6 +365,7 @@ mod mac {
         let collected = events.clone();
         let sink: EventSink = Arc::new(move |event| collected.lock().unwrap().push(event));
         let child_url = format!("{dev_origin}child");
+        let binding_step2 = binding.clone();
         let opened = on_main(app, move |app| {
             let main = app.get_webview_window("main").expect("main window");
             let baseline = subview_count(content_view(&main));
@@ -359,6 +379,7 @@ mod mac {
                     width: 320.0,
                     height: 240.0,
                 },
+                binding_step2,
                 Some(sink),
             )
             .map(|()| baseline)
@@ -564,12 +585,14 @@ mod mac {
         // would take for its own.
         let cycles = 5;
         let url = "about:blank";
+        let binding_cycles = binding.clone();
         let counts = on_main(app, move |app| {
             let main = app.get_webview_window("main").expect("main window");
             let content = content_view(&main);
             let mut counts = Vec::new();
             for _ in 0..cycles {
-                browser::open(&main, "cycle", url, SMALL, None).map_err(|e| e.to_string())?;
+                browser::open(&main, "cycle", url, SMALL, binding_cycles.clone(), None)
+                    .map_err(|e| e.to_string())?;
                 browser::close("cycle").map_err(|e| e.to_string())?;
                 counts.push(subview_count(content));
             }
@@ -592,11 +615,20 @@ mod mac {
             format!("{dev_origin}child"),
             format!("http://127.0.0.1:{other_port}/child"),
         );
+        let binding_both = binding.clone();
         let both = on_main(app, move |app| {
             let main = app.get_webview_window("main").expect("main window");
-            browser::open(&main, A, &url_a, SMALL, None).map_err(|e| e.to_string())?;
-            browser::open(&main, B, &url_b, Bounds { x: 120.0, ..SMALL }, None)
+            browser::open(&main, A, &url_a, SMALL, binding_both.clone(), None)
                 .map_err(|e| e.to_string())?;
+            browser::open(
+                &main,
+                B,
+                &url_b,
+                Bounds { x: 120.0, ..SMALL },
+                binding_both.clone(),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
             let content = content_view(&main);
             let (a, b) = (pane_view(A)?, pane_view(B)?);
             let (above_a, above_b): (*mut AnyObject, *mut AnyObject) =
@@ -633,18 +665,34 @@ mod mac {
         }
 
         // The id is unique and the count is capped.
+        let binding_cap = binding.clone();
         let refusals = on_main(app, move |app| {
             let main = app.get_webview_window("main").expect("main window");
-            let duplicate = browser::open(&main, A, "about:blank", SMALL, None);
+            let duplicate =
+                browser::open(&main, A, "about:blank", SMALL, binding_cap.clone(), None);
             let mut opened = browser::open_count();
             let mut index = 0;
             while opened < browser::MAX_PANES {
-                browser::open(&main, &format!("cap-{index}"), "about:blank", SMALL, None)
-                    .map_err(|e| e.to_string())?;
+                browser::open(
+                    &main,
+                    &format!("cap-{index}"),
+                    "about:blank",
+                    SMALL,
+                    binding_cap.clone(),
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
                 index += 1;
                 opened = browser::open_count();
             }
-            let over = browser::open(&main, "one-too-many", "about:blank", SMALL, None);
+            let over = browser::open(
+                &main,
+                "one-too-many",
+                "about:blank",
+                SMALL,
+                binding_cap.clone(),
+                None,
+            );
             Ok::<_, String>((
                 matches!(duplicate, Err(browser::BrowserError::AlreadyOpen)),
                 matches!(over, Err(browser::BrowserError::TooMany)),
@@ -720,10 +768,18 @@ mod mac {
 
         // 9. A main-page reload closes every pane, through GitPulse's own
         //    page-load handler (installed on this app, as `lib.rs` does).
-        let reloaded = on_main(app, |app| {
+        let binding_reload = binding.clone();
+        let reloaded = on_main(app, move |app| {
             let main = app.get_webview_window("main").expect("main window");
-            browser::open(&main, "before-reload", "about:blank", SMALL, None)
-                .map_err(|e| e.to_string())?;
+            browser::open(
+                &main,
+                "before-reload",
+                "about:blank",
+                SMALL,
+                binding_reload.clone(),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
             let open = browser::open_count();
             main.eval("location.reload()").map_err(|e| e.to_string())?;
             Ok::<_, String>(open)
@@ -757,11 +813,12 @@ mod mac {
     try {{ await inv(cmd, args); r[name] = 'ok'; }} catch (e) {{ r[name] = 'error: ' + String((e && e.message) || e); }}
   }};
   const id = 'tab-7';
-  await step('open', 'cmd_browser_open', {{ id, url: '{child}', bounds: {{ x: 5, y: 6, width: 210, height: 120 }} }});
+  const repoPath = {fixture_repo_json};
+  await step('open', 'cmd_browser_open', {{ id, url: '{child}', bounds: {{ x: 5, y: 6, width: 210, height: 120 }}, repoPath }});
   await new Promise((done) => setTimeout(done, 1500));
   await step('bounds', 'cmd_browser_set_bounds', {{ id, bounds: {{ x: 7, y: 8, width: 200, height: 100 }} }});
   await step('hide', 'cmd_browser_set_visible', {{ id, visible: false }});
-  await step('navigate', 'cmd_browser_navigate', {{ id, url: '{child}?again' }});
+  await step('navigate', 'cmd_browser_navigate', {{ id, url: '{child}?again', repoPath }});
   // navigate returns once the load is requested. A reload issued while it is
   // still provisional cancels it and reloads `/child` (seen at load ~50,
   // 2026-11-10), so wait, bounded, for the navigated page to finish loading.
@@ -769,12 +826,12 @@ mod mac {
   for (let waited = 0; waited < 10000 && !r.events.some(landed); waited += 50) {{
     await new Promise((done) => setTimeout(done, 50));
   }}
-  await step('deadOpen', 'cmd_browser_open', {{ id: 'tab-9', url: '{dead}', bounds: {{ x: 0, y: 0, width: 10, height: 10 }} }});
+  await step('deadOpen', 'cmd_browser_open', {{ id: 'tab-9', url: '{dead}', bounds: {{ x: 0, y: 0, width: 10, height: 10 }}, repoPath }});
   await step('deadClose', 'cmd_browser_close', {{ id: 'tab-9' }});
-  await step('remote', 'cmd_browser_navigate', {{ id, url: 'https://example.com/' }});
-  await step('go', 'cmd_browser_go', {{ id, to: 'reload' }});
-  await step('badGo', 'cmd_browser_go', {{ id, to: 'home' }});
-  await step('badId', 'cmd_browser_open', {{ id: '../x', url: '{child}', bounds: {{ x: 0, y: 0, width: 1, height: 1 }} }});
+  await step('remote', 'cmd_browser_navigate', {{ id, url: 'https://example.com/', repoPath }});
+  await step('go', 'cmd_browser_go', {{ id, to: 'reload', repoPath }});
+  await step('badGo', 'cmd_browser_go', {{ id, to: 'home', repoPath }});
+  await step('badId', 'cmd_browser_open', {{ id: '../x', url: '{child}', bounds: {{ x: 0, y: 0, width: 1, height: 1 }}, repoPath }});
   await step('badBounds', 'cmd_browser_set_bounds', {{ id, bounds: {{ x: 0, y: 0, width: -1, height: 1 }} }});
   await step('missing', 'cmd_browser_set_visible', {{ id: 'tab-404', visible: true }});
   await new Promise((done) => setTimeout(done, 1000));
