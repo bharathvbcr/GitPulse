@@ -50,6 +50,14 @@ pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(30);
 /// Socket send buffer asked for: a few output messages, so a burst does not
 /// make the reader wait on the app's read loop for each one.
 const SEND_BUFFER_BYTES: libc::c_int = 1024 * 1024;
+/// Maximum serialized JSON payload per `HostFrame::MaviEvent` frame, kept well
+/// below `proto::MAX_HEADER_BYTES` (512 KiB) so large NDJSON batches never
+/// exceed the frame cap or starve interactive PTY writes.
+const MAVI_EVENT_CHUNK_BYTES: usize = 256 * 1024;
+/// Maximum serialized JSON payload per `Request::MaviEvents` reply chunk,
+/// leaving headroom for the reply envelope and `MaviSummary` inside
+/// `proto::MAX_HEADER_BYTES`.
+const MAVI_REPLAY_CHUNK_BYTES: usize = 384 * 1024;
 
 /// How `serve` was started.
 #[derive(Debug, Clone)]
@@ -372,8 +380,83 @@ impl SessionEvents for HostEvents {
     }
 }
 
+fn mavi_emit(link: Arc<Link>) -> crate::mavi::session::Emit {
+    Arc::new(move |name, payload| {
+        if name == crate::mavi::session::STATUS_EVENT {
+            if let Ok(summary) =
+                serde_json::from_value::<crate::mavi::session::MaviSummary>(payload)
+            {
+                let _ = link.send(&HostFrame::MaviStatus { summary }, &[]);
+            }
+            return;
+        }
+        if name != crate::mavi::session::EVENT {
+            return;
+        }
+        let Some(id) = payload
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let Ok(entries) = serde_json::from_value::<Vec<crate::mavi::session::MaviEntry>>(
+            payload
+                .get("entries")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+        ) else {
+            return;
+        };
+        let mut chunk = Vec::new();
+        let mut used = 0usize;
+        for entry in entries {
+            let encoded = serde_json::to_string(&entry)
+                .map(|s| s.len() + 1)
+                .unwrap_or_else(|_| entry.line.len().saturating_add(96));
+            if !chunk.is_empty() && used.saturating_add(encoded) > MAVI_EVENT_CHUNK_BYTES {
+                let batch = std::mem::take(&mut chunk);
+                let _ = link.send(
+                    &HostFrame::MaviEvent {
+                        id: id.clone(),
+                        entries: batch,
+                    },
+                    &[],
+                );
+                used = 0;
+            }
+            if encoded > MAVI_EVENT_CHUNK_BYTES {
+                let marker = crate::mavi::session::MaviEntry {
+                    seq: entry.seq,
+                    line: serde_json::json!({
+                        "type": "mavi_truncated",
+                        "seq": entry.seq,
+                        "bytes": entry.line.len(),
+                        "reason": "frame_limit",
+                    })
+                    .to_string(),
+                    at_ms: entry.at_ms,
+                };
+                used = used.saturating_add(marker.line.len().saturating_add(64));
+                chunk.push(marker);
+            } else {
+                used = used.saturating_add(encoded);
+                chunk.push(entry);
+            }
+        }
+        if !chunk.is_empty() {
+            let _ = link.send(&HostFrame::MaviEvent { id, entries: chunk }, &[]);
+        }
+    })
+}
+
 struct Host {
     engine: Engine,
+    mavi: crate::mavi::MaviEngine,
+    /// Dedicated worker pool for Mavi control requests so slow worktree
+    /// fingerprinting (`git status` / remote SSH) never blocks the socket read
+    /// loop or starves interactive PTY control calls.
+    mavi_control: crate::terminal::executor::Executor,
     link: Arc<Link>,
     receipts: Arc<Receipts>,
     /// Each session's saved output, or why the store could not be opened: a
@@ -396,11 +479,67 @@ struct Host {
 
 impl Host {
     fn session_count(&self) -> usize {
-        self.engine.lock_sessions().len()
+        self.engine.lock_sessions().len() + self.mavi.live_count()
     }
 
     fn sink(&self) -> OutputSink {
         link_sink(self.link.clone())
+    }
+
+    fn mavi_control_request(&self, request: Request) -> Result<serde_json::Value, String> {
+        match request {
+            Request::MaviStart { request } => {
+                let emit = mavi_emit(self.link.clone());
+                json(
+                    self.mavi
+                        .start(request, emit)
+                        .map_err(|e| e.into_message())?,
+                )
+            }
+            Request::MaviSend {
+                session,
+                text,
+                attachments,
+            } => json(
+                self.mavi
+                    .send(&session, &text, &attachments)
+                    .map_err(|e| e.into_message())?,
+            ),
+            Request::MaviAnswer {
+                session,
+                request_id,
+                decision,
+                message,
+            } => json(
+                self.mavi
+                    .answer(&session, &request_id, &decision, message.as_deref())
+                    .map_err(|e| e.into_message())?,
+            ),
+            Request::MaviInterrupt { session } => json(
+                self.mavi
+                    .interrupt(&session)
+                    .map_err(|e| e.into_message())?,
+            ),
+            Request::MaviSetMode {
+                session,
+                mode,
+                acknowledged,
+            } => json(
+                self.mavi
+                    .set_mode(&session, &mode, acknowledged)
+                    .map_err(|e| e.into_message())?,
+            ),
+            Request::MaviStop { session } => {
+                json(self.mavi.stop(&session).map_err(|e| e.into_message())?)
+            }
+            Request::MaviList => json(self.mavi.list()),
+            Request::MaviEvents { session, after } => json(
+                self.mavi
+                    .events_chunk(&session, after, MAVI_REPLAY_CHUNK_BYTES)
+                    .map_err(|e| e.into_message())?,
+            ),
+            _ => Err("not a mavi request".into()),
+        }
     }
 
     fn control(&self, request: Request) -> Result<serde_json::Value, String> {
@@ -554,7 +693,15 @@ impl Host {
             | Request::Ack { .. }
             | Request::Background { .. }
             | Request::Limit { .. }
-            | Request::Stall { .. } => Err("not a control request".into()),
+            | Request::Stall { .. }
+            | Request::MaviStart { .. }
+            | Request::MaviSend { .. }
+            | Request::MaviAnswer { .. }
+            | Request::MaviInterrupt { .. }
+            | Request::MaviSetMode { .. }
+            | Request::MaviStop { .. }
+            | Request::MaviList
+            | Request::MaviEvents { .. } => Err("not a control request".into()),
         }
     }
 
@@ -619,6 +766,26 @@ impl Host {
                     let resized = engine::resize_session(&host.engine, &session, rows, cols);
                     reply_to.reply(id, resized.clone().map(|()| serde_json::Value::Null));
                     resized
+                });
+                if let Err(error) = queued {
+                    conn.reply(id, Err(error));
+                }
+            }
+            request @ (Request::MaviStart { .. }
+            | Request::MaviSend { .. }
+            | Request::MaviAnswer { .. }
+            | Request::MaviInterrupt { .. }
+            | Request::MaviSetMode { .. }
+            | Request::MaviStop { .. }
+            | Request::MaviList
+            | Request::MaviEvents { .. }) => {
+                let operation = operation_label(&request);
+                let (host, reply_to) = (self.clone(), conn.clone());
+                let queued = self.mavi_control.spawn(operation, move || {
+                    let result = host.mavi_control_request(request);
+                    let outcome = result.as_ref().map(|_| ()).map_err(Clone::clone);
+                    reply_to.reply(id, result);
+                    outcome
                 });
                 if let Err(error) = queued {
                     conn.reply(id, Err(error));
@@ -698,6 +865,14 @@ fn operation_label(request: &Request) -> &'static str {
         Request::SetAgentMeta { .. } => "host_agent_meta",
         Request::OrchestrationSnapshot => "host_orchestration_snapshot",
         Request::List => "host_list",
+        Request::MaviStart { .. } => "host_mavi_start",
+        Request::MaviSend { .. } => "host_mavi_send",
+        Request::MaviAnswer { .. } => "host_mavi_answer",
+        Request::MaviInterrupt { .. } => "host_mavi_interrupt",
+        Request::MaviSetMode { .. } => "host_mavi_set_mode",
+        Request::MaviStop { .. } => "host_mavi_stop",
+        Request::MaviList => "host_mavi_list",
+        Request::MaviEvents { .. } => "host_mavi_events",
         _ => "host_control",
     }
 }
@@ -854,15 +1029,34 @@ fn prepare(stream: &UnixStream) -> std::io::Result<()> {
 /// Runs the host until it is idle long enough, retired, or signalled. Returns
 /// the process exit code.
 pub fn serve(config: ServeConfig) -> i32 {
-    serve_with(config, Engine::default(), true)
+    serve_with(
+        config,
+        Engine::default(),
+        crate::mavi::MaviEngine::default(),
+        true,
+    )
 }
 
 #[cfg(test)]
 pub(in crate::terminal) fn serve_for_unit_test(config: ServeConfig, engine: Engine) -> i32 {
-    serve_with(config, engine, false)
+    serve_with(config, engine, crate::mavi::MaviEngine::default(), false)
 }
 
-fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) -> i32 {
+#[cfg(test)]
+fn serve_for_unit_test_with_mavi(
+    config: ServeConfig,
+    engine: Engine,
+    mavi: crate::mavi::MaviEngine,
+) -> i32 {
+    serve_with(config, engine, mavi, false)
+}
+
+fn serve_with(
+    config: ServeConfig,
+    engine: Engine,
+    mavi: crate::mavi::MaviEngine,
+    install_shutdown_hook: bool,
+) -> i32 {
     if let Err(error) = crate::local_socket::private_dir(&config.dir) {
         eprintln!("waylode-ptyd: {error}");
         return exit_code::FAILED;
@@ -922,6 +1116,13 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     };
     let host = Arc::new(Host {
         engine,
+        mavi,
+        mavi_control: crate::terminal::executor::Executor::new(
+            "mavi-host",
+            8,
+            64,
+            Duration::from_secs(30),
+        ),
         link: Arc::default(),
         receipts,
         transcripts,
@@ -939,6 +1140,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             if let Err(error) = engine::shutdown_sessions(&host.engine) {
                 log::warn!(target: "terminal_host", "terminal shutdown incomplete: {error}");
             }
+            host.mavi.stop_all();
             // What the sessions printed while they were being stopped.
             if let Ok(transcripts) = &host.transcripts {
                 if !transcripts.flush(Duration::from_secs(3)) {
@@ -1496,5 +1698,172 @@ mod tests {
         payload.error = Some("PTY reader failed: x".into());
         mark_signalled(&mut payload, true);
         assert_eq!(payload.error.as_deref(), Some("PTY reader failed: x"));
+    }
+
+    #[test]
+    fn hosted_mavi_session_survives_client_detach_keeps_host_alive_and_enforces_ssh_modes() {
+        use crate::mavi::session::{MaviPhase, MaviTarget, Session};
+        use crate::mavi::{MaviEngine, MaviState, StartRequest, SSH_UNGATED_REFUSAL};
+        use crate::terminal::host::client::{HostClient, HostConfig};
+        use crate::terminal::host::proto::{write_frame, Envelope, Request};
+        use crate::test_support::env::{coverage_relaxed, wait_until};
+        use std::os::unix::net::UnixStream;
+        use std::process::Command;
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let dir = tempfile::Builder::new()
+            .prefix("ut-mavi")
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let mavi = MaviEngine::default();
+        let mavi_for_host = mavi.clone();
+        let config = super::ServeConfig {
+            dir: dir.path().to_path_buf(),
+            idle_exit: Duration::from_millis(300),
+            wakeups: None,
+        };
+        let (done, exited) = mpsc::channel();
+        crate::supervisor::spawn_one_of_many("unit-mavi-ptyd", "unit test mavi host", move || {
+            let _ = done.send(super::serve_for_unit_test_with_mavi(
+                config,
+                crate::terminal::Engine::default(),
+                mavi_for_host,
+            ));
+        })
+        .unwrap();
+        let socket = dir
+            .path()
+            .join(crate::terminal::host::socket_name(super::PROTOCOL));
+        assert!(
+            wait_until(Duration::from_secs(10), || socket.exists()),
+            "the host never bound its socket"
+        );
+
+        let host_cfg = HostConfig {
+            dir: dir.path().to_path_buf(),
+            binary: None,
+            idle_exit: None,
+            log_dir: None,
+        };
+        let client1 = HostClient::new(host_cfg.clone());
+        let state1 = MaviState::hosted(client1.clone());
+
+        // 1. Unified host enforces SSH_MODES allowlist on MaviStart.
+        let bad_ssh: StartRequest = serde_json::from_value(serde_json::json!({
+            "host": "devbox",
+            "dir": "~/repo",
+            "mode": "bypass",
+            "acknowledged": true
+        }))
+        .unwrap();
+        let err = client1.mavi_start(bad_ssh).unwrap_err();
+        assert_eq!(err, SSH_UNGATED_REFUSAL);
+
+        // 2. Host a live Mavi session inside waylode-ptyd.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(
+            r#"printf '{"type":"system","subtype":"init","session_id":"0d235a3d-03cf-44a9-ad04-effb59321456"}\n'
+while IFS= read -r line; do
+  printf '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"hosted reply"}]}}\n'
+  printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.02}\n'
+done"#,
+        );
+        let session = Session::spawn(
+            "mavi-hosted-1".into(),
+            MaviTarget::Ssh {
+                host: "devbox".into(),
+                dir: "~/repo".into(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            Arc::new(|_, _| {}),
+            crate::mavi::history::History::default(),
+        )
+        .unwrap();
+        mavi.insert_for_test(session);
+
+        // Send a turn over the Unix socket through HostClient.
+        let turn = client1.mavi_send("mavi-hosted-1", "ping", vec![]).unwrap();
+        assert_eq!(turn, 1);
+        assert!(wait_until(Duration::from_secs(5), || {
+            client1
+                .mavi_list()
+                .ok()
+                .and_then(|list| list.into_iter().find(|s| s.id == "mavi-hosted-1"))
+                .is_some_and(|s| s.phase == MaviPhase::Idle && s.turns == 1)
+        }));
+
+        // 3. Simulate GUI exit: stop_all on hosted MaviState is a no-op and client1 drops.
+        crate::mavi::stop_all(&state1);
+        drop(state1);
+        drop(client1);
+
+        // Wait past idle_exit (300ms): the live Mavi session must keep waylode-ptyd alive
+        // and refuse Retire with sessions == 1.
+        std::thread::sleep(Duration::from_millis(450));
+        assert!(
+            exited.try_recv().is_err(),
+            "waylode-ptyd exited while a hosted Mavi session was still live"
+        );
+        {
+            let mut probe = UnixStream::connect(&socket).unwrap();
+            write_frame(
+                &mut probe,
+                &Envelope {
+                    id: 1,
+                    request: Request::Retire,
+                },
+                &[],
+            )
+            .unwrap();
+            let reply = read_reply(&mut probe).expect("retire reply");
+            assert_eq!(
+                reply.pointer("/ok/retired"),
+                Some(&serde_json::Value::Bool(false)),
+                "retire must be refused while a Mavi session is live: {reply}"
+            );
+            assert_eq!(
+                reply.pointer("/ok/sessions"),
+                Some(&serde_json::Value::from(1)),
+                "retire must count the live Mavi session: {reply}"
+            );
+        }
+
+        // 4. Reconnect with a fresh HostClient: list & replay ring must be intact.
+        let client2 = HostClient::new(host_cfg);
+        let listed = client2.mavi_list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "mavi-hosted-1");
+        assert_eq!(listed[0].phase, MaviPhase::Idle);
+
+        let replay = client2.mavi_events("mavi-hosted-1", 0).unwrap();
+        assert!(
+            replay
+                .entries
+                .iter()
+                .any(|e| e.line.contains("hosted reply")),
+            "replay ring must survive client disconnect/reconnect: {:?}",
+            replay.entries
+        );
+
+        // 5. Stop the session, drop client2, and verify waylode-ptyd exits cleanly on idle.
+        client2.mavi_stop("mavi-hosted-1").unwrap();
+        assert!(wait_until(Duration::from_secs(5), || {
+            client2
+                .mavi_list()
+                .ok()
+                .and_then(|list| list.into_iter().find(|s| s.id == "mavi-hosted-1"))
+                .is_some_and(|s| s.phase == MaviPhase::Ended)
+        }));
+        drop(client2);
+
+        assert_eq!(
+            exited
+                .recv_timeout(coverage_relaxed(Duration::from_secs(10)))
+                .expect("waylode-ptyd should exit once no live sessions or clients remain"),
+            super::exit_code::IDLE
+        );
     }
 }

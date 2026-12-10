@@ -1355,6 +1355,12 @@ struct SessionParts {
 
 #[cfg(unix)]
 impl TerminalSessions {
+    /// Returns the shared `waylode-ptyd` client used by both PTY terminals and
+    /// hosted Mavi sessions.
+    pub(crate) fn host_client(&self) -> &host::client::HostClient {
+        &self.host
+    }
+
     fn downgrade(&self) -> WeakTerminalSessions {
         WeakTerminalSessions {
             host: self.host.downgrade(),

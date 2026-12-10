@@ -35,6 +35,8 @@ export interface MaviSummary {
   readonly exit_ok: boolean;
   /** How the last turn ended: "ok", "failed" or "interrupted"; null before any. */
   readonly last_turn: string | null;
+  /** True while a transient SSH transport reconnect is in progress. */
+  readonly reconnecting?: boolean;
 }
 
 export interface MaviEntry {

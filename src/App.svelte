@@ -598,11 +598,13 @@
     const terminalAgents = decision.backend === "host" ? [] : await quitCode.quitRisks(get(terminalSessions), {
       onError: (what, error) => diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
     });
-    // Mavi agents end with the app whatever the terminal backend keeps.
+    // When the terminal host (`waylode-ptyd`) is active, Mavi sessions live
+    // inside it and detach on GUI exit; otherwise they end with the app.
     const maviAgents = quitCode.maviQuitRisks(
       maviStore.records,
       (record) => maviStore.summaryOf(record),
       (record) => maviStore.queues[record.key]?.length ?? 0,
+      { hosted: decision.backend === "host" },
     );
     const agents = [...terminalAgents, ...maviAgents];
     if (agents.length > 0) {

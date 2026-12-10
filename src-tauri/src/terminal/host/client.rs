@@ -544,6 +544,8 @@ struct Inner {
     /// Shared `SessionStart` metadata map so adopted sessions keep their
     /// `conversation_id` and `artifact_dir` across GUI restarts.
     agent_meta: Arc<Mutex<HashMap<String, crate::terminal::AgentSessionMeta>>>,
+    /// Sink delivering hosted Mavi timeline and status events to the GUI.
+    mavi_emit: Mutex<Option<crate::mavi::session::Emit>>,
     /// Run once by `adopt`, between its scan of `proxies` and its read of
     /// `vouched.late`, so a test can confirm a spawn exactly there.
     #[cfg(test)]
@@ -606,6 +608,7 @@ impl HostClient {
                 starter: None,
                 orchestration,
                 agent_meta,
+                mavi_emit: Mutex::default(),
                 #[cfg(test)]
                 adopt_seam: Mutex::default(),
             }),
@@ -647,6 +650,7 @@ impl HostClient {
                 starter: None,
                 orchestration,
                 agent_meta,
+                mavi_emit: Mutex::default(),
                 #[cfg(test)]
                 adopt_seam: Mutex::default(),
             }),
@@ -684,6 +688,7 @@ impl HostClient {
                 starter: Some(Arc::new(starter)),
                 orchestration,
                 agent_meta,
+                mavi_emit: Mutex::default(),
                 adopt_seam: Mutex::default(),
             }),
         }
@@ -1280,6 +1285,129 @@ impl HostClient {
                 None
             }
         }
+    }
+
+    /// Registers the sink that receives live Mavi timeline and status frames
+    /// pushed by `waylode-ptyd`.
+    pub fn set_mavi_emit(&self, emit: crate::mavi::session::Emit) {
+        *lock(&self.inner.mavi_emit) = Some(emit);
+    }
+
+    /// Starts a Mavi session inside `waylode-ptyd`.
+    pub fn mavi_start(
+        &self,
+        request: crate::mavi::StartRequest,
+    ) -> Result<crate::mavi::session::MaviSummary, String> {
+        self.call(Request::MaviStart { request }, SPAWN_DEADLINE)
+    }
+
+    /// Sends one user turn to a hosted Mavi session.
+    pub fn mavi_send(
+        &self,
+        id: &str,
+        text: &str,
+        attachments: Vec<crate::mavi::MaviAttachmentInput>,
+    ) -> Result<u64, String> {
+        self.call(
+            Request::MaviSend {
+                session: id.to_owned(),
+                text: text.to_owned(),
+                attachments,
+            },
+            Duration::from_secs(40),
+        )
+    }
+
+    /// Answers an open permission request on a hosted Mavi session.
+    pub fn mavi_answer(
+        &self,
+        id: &str,
+        request_id: &str,
+        decision: &str,
+        message: Option<String>,
+    ) -> Result<(), String> {
+        self.call(
+            Request::MaviAnswer {
+                session: id.to_owned(),
+                request_id: request_id.to_owned(),
+                decision: decision.to_owned(),
+                message,
+            },
+            CALL_DEADLINE,
+        )
+    }
+
+    /// Interrupts the running turn on a hosted Mavi session.
+    pub fn mavi_interrupt(&self, id: &str) -> Result<(), String> {
+        self.call(
+            Request::MaviInterrupt {
+                session: id.to_owned(),
+            },
+            CALL_DEADLINE,
+        )
+    }
+
+    /// Switches permission mode on a live hosted Mavi session.
+    pub fn mavi_set_mode(
+        &self,
+        id: &str,
+        mode: &str,
+        acknowledged: bool,
+    ) -> Result<crate::mavi::session::MaviSummary, String> {
+        self.call(
+            Request::MaviSetMode {
+                session: id.to_owned(),
+                mode: mode.to_owned(),
+                acknowledged,
+            },
+            Duration::from_secs(35),
+        )
+    }
+
+    /// Stops a hosted Mavi session.
+    pub fn mavi_stop(&self, id: &str) -> Result<(), String> {
+        self.call(
+            Request::MaviStop {
+                session: id.to_owned(),
+            },
+            CALL_DEADLINE,
+        )
+    }
+
+    /// Lists hosted Mavi sessions without spawning a host if none is running.
+    pub fn mavi_list(&self) -> Result<Vec<crate::mavi::session::MaviSummary>, String> {
+        if !self.inner.is_live_or_socket_present() {
+            return Ok(Vec::new());
+        }
+        self.call(Request::MaviList, CALL_DEADLINE)
+    }
+
+    /// Replays timeline entries after `after` from a hosted Mavi session,
+    /// looping over bounded chunks so no single frame exceeds `MAX_HEADER_BYTES`.
+    pub fn mavi_events(&self, id: &str, after: u64) -> Result<crate::mavi::MaviReplay, String> {
+        const MAX_CHUNKS: usize = 256;
+        let mut cursor = after;
+        let mut entries = Vec::new();
+        for _ in 0..MAX_CHUNKS {
+            let chunk: crate::mavi::MaviReplayChunk = self.call(
+                Request::MaviEvents {
+                    session: id.to_owned(),
+                    after: cursor,
+                },
+                CALL_DEADLINE,
+            )?;
+            let last_seq = chunk.entries.last().map(|e| e.seq);
+            entries.extend(chunk.entries);
+            if !chunk.has_more || last_seq.is_none_or(|seq| seq <= cursor) {
+                return Ok(crate::mavi::MaviReplay {
+                    entries,
+                    next_seq: chunk.next_seq,
+                    summary: chunk.summary,
+                });
+            }
+            cursor = last_seq.expect("checked");
+        }
+        Err("Mavi replay exceeded chunk limit.".into())
     }
 
     /// Closes a session and waits until its exit has been recorded here, as
@@ -2216,6 +2344,24 @@ impl Inner {
                     move || inner.record_exit(ended),
                 ) {
                     log::error!(target: "terminal", "a terminal exit could not be recorded now; the host keeps it for the next connect: {error}");
+                }
+            }
+            HostFrame::MaviEvent { id, entries } => {
+                let emit = lock(&self.mavi_emit).clone();
+                if let Some(emit) = emit {
+                    emit(
+                        crate::mavi::session::EVENT,
+                        serde_json::json!({ "id": id, "entries": entries }),
+                    );
+                }
+            }
+            HostFrame::MaviStatus { summary } => {
+                let emit = lock(&self.mavi_emit).clone();
+                if let Some(emit) = emit {
+                    emit(
+                        crate::mavi::session::STATUS_EVENT,
+                        serde_json::to_value(summary).unwrap_or(serde_json::Value::Null),
+                    );
                 }
             }
             HostFrame::Reply { id, .. } => {
