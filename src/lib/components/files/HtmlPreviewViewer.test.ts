@@ -14,6 +14,7 @@ import {
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "HtmlPreviewViewer.svelte"), "utf8");
+const splitPaneSource = readFileSync(join(here, "PreviewSplitPane.svelte"), "utf8");
 
 afterEach(() => {
   clearHtmlViewMode();
@@ -84,6 +85,7 @@ describe("HtmlPreviewViewer contracts", () => {
     expect(body).toContain("data-html-split-code");
     expect(body).toContain("data-html-split-preview");
     expect(body).toContain('data-testid="html-split-sash"');
+    expect(body).toContain('aria-orientation="vertical"');
     expect(body).toContain('data-testid="html-preview-iframe"');
   });
 
@@ -176,8 +178,8 @@ describe("HtmlPreviewViewer contracts", () => {
   it("uses mx-auto framing without overflow-clipping items-center, skips digests on asset reads, and supports vertical split sashes", () => {
     expect(source).not.toMatch(/overflow-auto[^"]*items-center/);
     expect(source).toContain("withDigest: false");
-    expect(source).toContain('aria-orientation="horizontal"');
-    expect(source).toContain('aria-orientation="vertical"');
+    expect(splitPaneSource).toContain('aria-orientation="horizontal"');
+    expect(splitPaneSource).toContain('aria-orientation="vertical"');
     expect(source).toContain("use:fileSearchControl={previewSearchController}");
     expect(source).toContain("const iframeKey = $derived(`${repoPath ?? \"\"}\\0${filePath}\\0${refreshNonce}`);");
     expect(source).toContain("{#key iframeKey}");

@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import UnifiedPatchView from "../UnifiedPatchView.svelte";
 import { dispatchReviewCommentsToAgent, reviewCommentsStore } from "../../diff/reviewComments";
+import { buildUnifiedRangeAnchor, splitUnifiedPatch } from "../../diff/unifiedPatch";
 
 const SAMPLE_PATCH = [
   "diff --git a/src/auth.ts b/src/auth.ts",
@@ -21,7 +22,7 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     reviewCommentsStore.clearScope("pr:/repo#42");
   });
 
-  it("renders per-line review comment action and anchored comment pill in UnifiedPatchView", () => {
+  it("renders per-line review comment action, inline edit control, and anchored comment pill in UnifiedPatchView", () => {
     reviewCommentsStore.add({
       scopeKey: "pr:/repo#42",
       filePath: "src/auth.ts",
@@ -37,16 +38,34 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
         patch: SAMPLE_PATCH,
         comments: reviewCommentsStore.forScope("pr:/repo#42"),
         onAddComment: () => {},
+        onUpdateComment: () => {},
         onRemoveComment: () => {},
       },
     });
 
     expect(body).toContain('data-testid="unified-line-comment-btn"');
+    expect(body).toContain('data-testid="unified-inline-edit-btn"');
     expect(body).toContain("src/auth.ts:11");
     expect(body).toContain("Use typed DomainError here");
   });
 
-  it("dispatches anchored PR comments via send_to_agent / Mavi bridge and exposes PR actions", async () => {
+  it("anchors multi-line Shift-click ranges with full startLine-endLine and combined diff snippet", () => {
+    const [file] = splitUnifiedPatch(SAMPLE_PATCH);
+    const anchor = buildUnifiedRangeAnchor(
+      file,
+      { hunkIdx: 0, lineIdx: 0 },
+      { hunkIdx: 0, lineIdx: 2 },
+    );
+    expect(anchor).not.toBeNull();
+    expect(anchor!.filePath).toBe("src/auth.ts");
+    expect(anchor!.startLine).toBe(10);
+    expect(anchor!.endLine).toBe(12);
+    expect(anchor!.snippet).toContain("  const ok = true;");
+    expect(anchor!.snippet).toContain("+   if (!ok) throw new Error('bad');");
+    expect(anchor!.snippet).toContain("  return ok;");
+  });
+
+  it("dispatches anchored PR comments via send_to_agent / Mavi bridge and wires shared ReviewCommentsDrawer", async () => {
     const c1 = reviewCommentsStore.add({
       scopeKey: "pr:/repo#42",
       filePath: "src/auth.ts",
@@ -67,6 +86,8 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
       { sendToTerminal, sendToMavi },
     );
     expect(terminalRes.sent).toBe(true);
+    expect(terminalRes.includedCount).toBe(1);
+    expect(terminalRes.omittedCount).toBe(0);
     expect(sendToTerminal).toHaveBeenCalledTimes(1);
     expect(sendToTerminal.mock.calls[0]?.[0]).toContain("src/auth.ts:11-12");
     expect(sendToTerminal.mock.calls[0]?.[0]).toContain("Wrap with typed AuthError");
@@ -80,8 +101,9 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(sendToMavi).toHaveBeenCalledTimes(1);
 
     const prSource = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
-    expect(prSource).toContain('data-testid="pr-send-review-comments"');
-    expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
-    expect(prSource).toContain("Send {prComments.length} review comment");
+    expect(prSource).toContain("ReviewCommentsDrawer");
+    expect(prSource).toContain('sendTestId="pr-send-review-comments"');
+    expect(prSource).toContain('maviTestId="pr-send-review-comments-mavi"');
+    expect(prSource).toContain("onUpdateComment={updatePrComment}");
   });
 });

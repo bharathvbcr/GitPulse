@@ -388,10 +388,13 @@
   import { sendToAgentFromPage } from "../terminal/sendFromPage";
   import { composeMaviThread } from "../mavi/navigate";
   import { stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
+  import ReviewCommentsDrawer from "./ReviewCommentsDrawer.svelte";
   import {
     dispatchReviewCommentsToAgent,
+    partitionReviewCommentsForAgent,
     reviewCommentsStore,
     type AddReviewCommentInput,
+    type ReviewComment,
     type ReviewCommentSide,
   } from "../diff/reviewComments";
   import { toastStore } from "../stores/toastStore";
@@ -1134,6 +1137,61 @@
   let commentDraftNote = $state("");
   let commentsDrawerOpen = $state(false);
   let sendingReviewComments = $state(false);
+  let activeReviewBatchIndex = $state(0);
+  let pendingJumpComment = $state<ReviewComment | null>(null);
+
+  const reviewCommentBatches = $derived(
+    partitionReviewCommentsForAgent(reviewComments, { label: changeLabel }),
+  );
+
+  $effect(() => {
+    if (reviewCommentBatches.length === 0) {
+      activeReviewBatchIndex = 0;
+    } else if (activeReviewBatchIndex >= reviewCommentBatches.length) {
+      activeReviewBatchIndex = reviewCommentBatches.length - 1;
+    }
+  });
+
+  function findLineIndexForComment(comment: ReviewComment): number | null {
+    let fallback: number | null = null;
+    for (let i = 0; i < lines.length; i += 1) {
+      const info = lineAnchorInfo(i);
+      if (!info || info.filePath !== comment.filePath) continue;
+      if (info.lineNumber === comment.startLine) {
+        if (info.side === comment.side) return i;
+        if (fallback === null) fallback = i;
+      }
+    }
+    if (fallback !== null) return fallback;
+    const section = outline.files.find((f) => f.path === comment.filePath);
+    return section ? section.index : null;
+  }
+
+  function jumpToReviewComment(comment: ReviewComment): void {
+    const lineIdx = findLineIndexForComment(comment);
+    if (lineIdx !== null) {
+      scrollToLine(lineIdx);
+      return;
+    }
+    const entry = rail.entries.find((e) => e.path === comment.filePath);
+    if (!entry) return;
+    pendingJumpComment = comment;
+    openRailEntry(entry);
+  }
+
+  $effect(() => {
+    const target = pendingJumpComment;
+    if (!target) return;
+    void lines;
+    const lineIdx = findLineIndexForComment(target);
+    if (lineIdx !== null) {
+      scrollToLine(lineIdx);
+      pendingJumpComment = null;
+    } else if (activeViewedPath === target.filePath && lines.length > 0) {
+      scrollToLine(0);
+      pendingJumpComment = null;
+    }
+  });
 
   function lineAnchorInfo(index: number): {
     filePath: string;
@@ -1212,7 +1270,10 @@
     ).length;
   }
 
-  async function sendReviewComments(target: "terminal" | "mavi"): Promise<void> {
+  async function sendReviewComments(
+    target: "terminal" | "mavi",
+    batchIndex = activeReviewBatchIndex,
+  ): Promise<void> {
     if (reviewComments.length === 0 || sendingReviewComments) return;
     sendingReviewComments = true;
     try {
@@ -1222,6 +1283,7 @@
           target,
           checkout: $currentRepoPath ?? undefined,
           label: changeLabel,
+          batchIndex,
         },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
@@ -1229,11 +1291,25 @@
         },
       );
       if (res.sent) {
-        toastStore.success(
-          target === "mavi"
-            ? `Opened Mavi composer with ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"}.`
-            : `Sent ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"} to agent.`,
-        );
+        const countLabel = `${res.includedCount} review comment${res.includedCount === 1 ? "" : "s"}`;
+        if (res.omittedCount > 0) {
+          const remainingBatches = res.batchCount - 1;
+          const remainingLabel = `${res.omittedCount} comment${res.omittedCount === 1 ? "" : "s"} remaining in ${remainingBatches} other batch${remainingBatches === 1 ? "" : "es"}.`;
+          toastStore.warning(
+            target === "mavi"
+              ? `Opened Mavi composer with batch ${res.batchIndex + 1} of ${res.batchCount} (${countLabel}). ${remainingLabel}`
+              : `Sent batch ${res.batchIndex + 1} of ${res.batchCount} (${countLabel}) to agent. ${remainingLabel}`,
+          );
+          if (res.batchIndex + 1 < res.batchCount) {
+            activeReviewBatchIndex = res.batchIndex + 1;
+          }
+        } else {
+          toastStore.success(
+            target === "mavi"
+              ? `Opened Mavi composer with ${countLabel}.`
+              : `Sent ${countLabel} to agent.`,
+          );
+        }
       }
     } finally {
       sendingReviewComments = false;
@@ -2689,7 +2765,13 @@
             title="Format anchored review comments and send to the active agent"
           >
             <Send size={13} />
-            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
+            <span>
+              {#if reviewCommentBatches.length > 1}
+                Send batch {activeReviewBatchIndex + 1} of {reviewCommentBatches.length} to agent
+              {:else}
+                Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent
+              {/if}
+            </span>
           </button>
         {/if}
 
@@ -3138,70 +3220,24 @@
 
   <!-- Review comments drawer across files -->
   {#if commentsDrawerOpen && reviewComments.length > 0}
-    <div
-      class="shrink-0 max-h-52 overflow-y-auto bg-surface/85 px-3 py-2 font-sans text-xs space-y-1.5"
-      data-testid="diff-review-comments-drawer"
-    >
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <span class="font-semibold text-textPrimary">
-          Anchored review comments ({reviewComments.length})
-        </span>
-        <div class="flex items-center gap-1.5">
-          <button
-            type="button"
-            class="gp-btn"
-            data-variant="primary"
-            data-size="sm"
-            disabled={sendingReviewComments}
-            onclick={() => void sendReviewComments("terminal")}
-          >
-            <Send size={12} />
-            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
-          </button>
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            disabled={sendingReviewComments}
-            data-testid="diff-send-review-comments-mavi"
-            onclick={() => void sendReviewComments("mavi")}
-          >
-            Send to Mavi
-          </button>
-          <button
-            type="button"
-            class="gp-btn"
-            data-variant="ghost"
-            data-size="sm"
-            onclick={() => {
-              reviewCommentsStore.clearScope(reviewScopeKey);
-              commentsDrawerOpen = false;
-            }}
-          >
-            Clear all
-          </button>
-        </div>
-      </div>
-      {#each reviewComments as comment (comment.id)}
-        <div class="flex items-start justify-between gap-2 rounded-lg border border-edge bg-background px-2.5 py-1.5">
-          <div class="min-w-0 flex-1">
-            <div class="font-mono text-micro text-accent">
-              {comment.filePath}:{comment.startLine}{comment.endLine > comment.startLine ? `-${comment.endLine}` : ""}
-            </div>
-            <p class="mt-0.5 text-meta text-textPrimary whitespace-pre-wrap break-words">{comment.note}</p>
-          </div>
-          <button
-            type="button"
-            class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
-            data-size="sm"
-            aria-label={`Remove comment on ${comment.filePath}:${comment.startLine}`}
-            onclick={() => reviewCommentsStore.remove(reviewScopeKey, comment.id)}
-          >
-            <Trash2 size={11} />
-          </button>
-        </div>
-      {/each}
-    </div>
+    <ReviewCommentsDrawer
+      comments={reviewComments}
+      label={changeLabel}
+      sending={sendingReviewComments}
+      activeBatchIndex={activeReviewBatchIndex}
+      onSelectBatch={(idx) => (activeReviewBatchIndex = idx)}
+      onSend={(target, batchIndex) => void sendReviewComments(target, batchIndex)}
+      onUpdate={(id, note) => reviewCommentsStore.update(reviewScopeKey, id, note)}
+      onRemove={(id) => reviewCommentsStore.remove(reviewScopeKey, id)}
+      onClear={() => {
+        reviewCommentsStore.clearScope(reviewScopeKey);
+        commentsDrawerOpen = false;
+      }}
+      onJump={jumpToReviewComment}
+      drawerTestId="diff-review-comments-drawer"
+      sendTestId="diff-drawer-send-review-comments"
+      maviTestId="diff-send-review-comments-mavi"
+    />
   {/if}
 
   <!-- Selection bar: only the action that applies to this side of the index. -->

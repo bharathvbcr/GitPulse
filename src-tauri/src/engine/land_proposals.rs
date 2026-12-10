@@ -26,7 +26,8 @@
 
 use crate::engine::git_cli::{
     git_captured, git_captured_with_stdin, git_spawn_quarantined_streaming, git_text,
-    resolve_git_common_dir, without_lazy_fetch,
+    read_batch_answers, read_objects_batch, resolve_git_common_dir, without_lazy_fetch,
+    BatchObject,
 };
 use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, validate_ref_name, SNAPSHOT_IDENTITY_ARGS,
@@ -59,6 +60,14 @@ pub const MAX_PROPOSAL_FILES: usize = 512;
 const BRANCH_HASH_HEX_LEN: usize = 16;
 const MAX_TRAILER_BYTES: usize = 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
+/// Byte budget per `cat-file --batch` chunk (48 MiB, safely below 64 MiB `MAX_OUTPUT_BYTES`).
+const PROPOSAL_BATCH_BYTE_BUDGET: usize = 48 * 1024 * 1024;
+/// Per-object framing overhead (`<oid> <type> <size>\n` + trailing `\n`) budgeted in each chunk.
+const BATCH_OBJECT_HEADER_OVERHEAD: usize = 128;
+/// Maximum pathspecs per `ls-tree` invocation to stay safely under OS argv limits.
+const LS_TREE_PATHSPEC_CHUNK: usize = 256;
+/// Maximum commit OIDs per `cat-file --batch` call in `list_proposals_report`.
+const PROPOSAL_COMMIT_BATCH_COUNT: usize = 4096;
 
 // ── Ref Naming & Validation ──────────────────────────────────────────────────
 
@@ -1099,13 +1108,13 @@ pub fn create_proposal(
     })
 }
 
-fn parse_proposal_commit(
-    repo: &Path,
+fn parse_proposal_commit_bytes(
     ref_name: &str,
     proposal_commit_oid: &str,
     committer_unix: i64,
+    raw_bytes: &[u8],
 ) -> Result<ProposalSummary, CommandError> {
-    let raw = git_text(repo, &["cat-file", "commit", proposal_commit_oid])?;
+    let raw = String::from_utf8_lossy(raw_bytes);
     let (header, body) = raw
         .split_once("\n\n")
         .ok_or_else(|| format!("Proposal commit {proposal_commit_oid} has no message body"))?;
@@ -1168,6 +1177,47 @@ fn parse_proposal_commit(
     })
 }
 
+fn parse_proposal_commit(
+    repo: &Path,
+    ref_name: &str,
+    proposal_commit_oid: &str,
+    committer_unix: i64,
+) -> Result<ProposalSummary, CommandError> {
+    let raw = git_text(repo, &["cat-file", "commit", proposal_commit_oid])?;
+    parse_proposal_commit_bytes(
+        ref_name,
+        proposal_commit_oid,
+        committer_unix,
+        raw.as_bytes(),
+    )
+}
+
+/// Packs unique `(oid, byte_size)` items into chunks whose combined payload
+/// (including `cat-file --batch` framing overhead) stays within `budget` bytes.
+fn chunk_oids_by_size(items: &[(String, usize)], budget: usize) -> Vec<Vec<String>> {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(items.len());
+    let mut chunks: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut current_bytes: usize = 0;
+
+    for (oid, size) in items {
+        if !seen.insert(oid.as_str()) {
+            continue;
+        }
+        let cost = size.saturating_add(BATCH_OBJECT_HEADER_OVERHEAD);
+        if !current.is_empty() && current_bytes.saturating_add(cost) > budget {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current.push(oid.clone());
+        current_bytes = current_bytes.saturating_add(cost);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 /// Reads a proposal package by `(branch, source_commit_oid)`.
 /// Returns `Ok(None)` when the proposal ref does not exist.
 pub fn read_proposal(
@@ -1190,7 +1240,7 @@ pub fn read_proposal_by_ref(
     };
     let summary = parse_proposal_commit(repo, ref_name, &proposal_commit_oid, committer_unix)?;
 
-    let ls_run = git_captured(repo, &["ls-tree", "-r", "-z", &summary.tree_oid])?
+    let ls_run = git_captured(repo, &["ls-tree", "-r", "-l", "-z", &summary.tree_oid])?
         .require_complete("git ls-tree")?;
     if !ls_run.success {
         return Err(format!(
@@ -1201,9 +1251,16 @@ pub fn read_proposal_by_ref(
         .into());
     }
 
-    let mut files = Vec::new();
+    struct ProposalTreeEntry {
+        path: String,
+        mode: String,
+        blob_oid: String,
+        size: usize,
+    }
+
+    let mut entries: Vec<ProposalTreeEntry> = Vec::new();
     for record in ls_run.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-        if files.len() >= MAX_PROPOSAL_FILES {
+        if entries.len() >= MAX_PROPOSAL_FILES {
             return Err(format!(
                 "Proposal tree {} exceeds maximum file count ({MAX_PROPOSAL_FILES})",
                 summary.tree_oid
@@ -1221,6 +1278,7 @@ pub fn read_proposal_by_ref(
         let mode = fields.next().unwrap_or_default();
         let obj_type = fields.next().unwrap_or_default();
         let blob_oid = fields.next().unwrap_or_default();
+        let size_text = fields.next().unwrap_or_default();
         if obj_type != "blob" || !is_full_lowercase_oid(blob_oid) {
             return Err(format!(
                 "Invalid proposal tree entry for {path:?}: type={obj_type:?}, oid={blob_oid:?}"
@@ -1228,9 +1286,7 @@ pub fn read_proposal_by_ref(
             .into());
         }
         validate_proposed_path(path)?;
-        let size_text = git_text(repo, &["cat-file", "-s", blob_oid])?;
         let size: usize = size_text
-            .trim()
             .parse()
             .map_err(|_| format!("Invalid blob size for {blob_oid}"))?;
         if size > MAX_PROPOSAL_FILE_BYTES {
@@ -1239,11 +1295,51 @@ pub fn read_proposal_by_ref(
             )
             .into());
         }
-        let bytes = crate::engine::git_cli::git(repo, &["cat-file", "blob", blob_oid])?;
-        files.push(ProposedFileEntry {
+        entries.push(ProposalTreeEntry {
             path: path.to_string(),
             mode: mode.to_string(),
             blob_oid: blob_oid.to_string(),
+            size,
+        });
+    }
+
+    let oid_sizes: Vec<(String, usize)> = entries
+        .iter()
+        .map(|entry| (entry.blob_oid.clone(), entry.size))
+        .collect();
+    let chunks = chunk_oids_by_size(&oid_sizes, PROPOSAL_BATCH_BYTE_BUDGET);
+
+    let mut blobs: HashMap<String, Vec<u8>> = HashMap::with_capacity(entries.len());
+    for chunk in chunks {
+        let answers = read_objects_batch(
+            repo,
+            &chunk,
+            BatchObject {
+                kind: "blob",
+                noun: "proposal blob",
+            },
+            MAX_OUTPUT_BYTES,
+            &|bytes| bytes.to_vec(),
+        );
+        for oid in chunk {
+            let bytes = answers
+                .get(&oid)
+                .ok_or_else(|| format!("Missing batch answer for proposal blob {oid}"))?
+                .clone()?;
+            blobs.insert(oid, bytes);
+        }
+    }
+
+    let mut files = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let bytes = blobs
+            .get(&entry.blob_oid)
+            .ok_or_else(|| format!("Missing proposal blob {}", entry.blob_oid))?
+            .clone();
+        files.push(ProposedFileEntry {
+            path: entry.path,
+            mode: entry.mode,
+            blob_oid: entry.blob_oid,
             bytes,
         });
     }
@@ -1271,7 +1367,7 @@ pub fn list_proposals_report(
         ],
     )?;
 
-    let mut proposals = Vec::new();
+    let mut candidates: Vec<(&str, &str, i64)> = Vec::new();
     let mut skipped = 0usize;
     for line in raw.lines() {
         if line.is_empty() {
@@ -1296,7 +1392,66 @@ pub fn list_proposals_report(
             skipped += 1;
             continue;
         };
-        match parse_proposal_commit(repo, ref_name, oid, committer_unix) {
+        candidates.push((ref_name, oid, committer_unix));
+    }
+
+    let mut unique_oids: Vec<String> = Vec::with_capacity(candidates.len());
+    let mut seen_oids: HashSet<&str> = HashSet::with_capacity(candidates.len());
+    for &(_, oid, _) in &candidates {
+        if seen_oids.insert(oid) {
+            unique_oids.push(oid.to_string());
+        }
+    }
+
+    let mut commit_bytes: HashMap<String, Vec<u8>> = HashMap::with_capacity(unique_oids.len());
+    for chunk in unique_oids.chunks(PROPOSAL_COMMIT_BATCH_COUNT) {
+        let mut remaining: Vec<String> = chunk.to_vec();
+        while !remaining.is_empty() {
+            let answers = read_objects_batch(
+                repo,
+                &remaining,
+                BatchObject {
+                    kind: "commit",
+                    noun: "proposal commit",
+                },
+                MAX_OUTPUT_BYTES,
+                &|bytes| bytes.to_vec(),
+            );
+            let mut next_remaining: Vec<String> = Vec::new();
+            let mut progressed = false;
+            for oid in remaining {
+                match answers.get(&oid) {
+                    Some(Ok(bytes)) => {
+                        commit_bytes.insert(oid, bytes.clone());
+                        progressed = true;
+                    }
+                    Some(Err(err))
+                        if err
+                            .message()
+                            .contains("before this proposal commit was read")
+                            || err.message().contains("inside the proposal commit") =>
+                    {
+                        next_remaining.push(oid);
+                    }
+                    _ => {
+                        progressed = true;
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+            remaining = next_remaining;
+        }
+    }
+
+    let mut proposals = Vec::with_capacity(candidates.len());
+    for (ref_name, oid, committer_unix) in candidates {
+        let Some(raw_commit) = commit_bytes.get(oid) else {
+            skipped += 1;
+            continue;
+        };
+        match parse_proposal_commit_bytes(ref_name, oid, committer_unix, raw_commit) {
             Ok(summary) => proposals.push(summary),
             Err(_) => skipped += 1,
         }
@@ -1662,6 +1817,17 @@ pub(crate) fn inspect_merge_conflicts_quarantined(
     ours_commit: &str,
     theirs_commit: &str,
 ) -> Result<QuarantinedMergeInspection, CommandError> {
+    inspect_merge_conflicts_quarantined_with_blobs(repo, ours_commit, theirs_commit, true)
+}
+
+/// Same as [`inspect_merge_conflicts_quarantined`], optionally skipping merged
+/// conflict blob reads when callers only need conflict keys and stage entries.
+pub(crate) fn inspect_merge_conflicts_quarantined_with_blobs(
+    repo: &Path,
+    ours_commit: &str,
+    theirs_commit: &str,
+    include_conflict_blobs: bool,
+) -> Result<QuarantinedMergeInspection, CommandError> {
     if !is_full_oid(ours_commit) || !is_full_oid(theirs_commit) {
         return Err("Merge operands must be full commit OIDs".into());
     }
@@ -1742,6 +1908,20 @@ pub(crate) fn inspect_merge_conflicts_quarantined(
             });
     }
 
+    let mut blob_results: HashMap<String, (Option<String>, Option<Vec<u8>>)> =
+        if include_conflict_blobs && !per_path.is_empty() {
+            let paths: Vec<&str> = per_path.keys().map(String::as_str).collect();
+            read_blobs_from_quarantined_tree_batch(
+                repo,
+                &quarantine,
+                &alternates,
+                &merged_tree_oid,
+                &paths,
+            )?
+        } else {
+            HashMap::new()
+        };
+
     let mut conflicts = Vec::with_capacity(per_path.len());
     for (path, mut stages) in per_path {
         stages.sort_by_key(|s| s.stage);
@@ -1765,13 +1945,8 @@ pub(crate) fn inspect_merge_conflicts_quarantined(
             theirs_mode,
         );
 
-        let (conflict_blob_mode, conflict_blob_bytes) = read_blob_from_quarantined_tree(
-            repo,
-            &quarantine,
-            &alternates,
-            &merged_tree_oid,
-            &path,
-        )?;
+        let (conflict_blob_mode, conflict_blob_bytes) =
+            blob_results.remove(&path).unwrap_or((None, None));
 
         conflicts.push(ExtractedConflictFile {
             key,
@@ -1788,55 +1963,154 @@ pub(crate) fn inspect_merge_conflicts_quarantined(
     })
 }
 
-fn read_blob_from_quarantined_tree(
+fn read_blobs_from_quarantined_tree_batch(
     repo: &Path,
     quarantine: &ObjectQuarantine,
     alternates: &OsStr,
     tree_oid: &str,
-    rel_path: &str,
-) -> Result<(Option<String>, Option<Vec<u8>>), CommandError> {
-    let deadline = Instant::now() + DEFAULT_TIMEOUT;
-    let literal = format!(":(literal){rel_path}");
-    let ls = quarantine
-        .run(repo, &["ls-tree", "-z", tree_oid, "--", &literal], deadline)
-        .map_err(|e| CommandError::plain(e.to_string()))?;
-    if !ls.success {
-        return Err(format!(
-            "Failed reading merged tree entry for {rel_path}: {}",
-            String::from_utf8_lossy(&ls.stderr).trim()
-        )
-        .into());
+    rel_paths: &[&str],
+) -> Result<HashMap<String, (Option<String>, Option<Vec<u8>>)>, CommandError> {
+    struct QuarantinedTreeEntry {
+        mode: String,
+        blob_oid: Option<(String, usize)>,
     }
-    let Some(record) = ls.stdout.split(|&b| b == 0).find(|r| !r.is_empty()) else {
-        return Ok((None, None));
-    };
-    let Some(tab) = record.iter().position(|&b| b == b'\t') else {
-        return Err("Malformed ls-tree output for merged tree".into());
-    };
-    let meta = std::str::from_utf8(&record[..tab])
-        .map_err(|e| format!("Invalid UTF-8 in ls-tree header: {e}"))?;
-    let mut parts = meta.split_whitespace();
-    let mode = parts.next().unwrap_or_default().to_string();
-    let obj_type = parts.next().unwrap_or_default();
-    let oid = parts.next().unwrap_or_default();
-    if obj_type != "blob" || !is_full_lowercase_oid(oid) {
-        return Ok((Some(mode), None));
+
+    let wanted: HashSet<&str> = rel_paths.iter().copied().collect();
+    let mut tree_entries: HashMap<String, QuarantinedTreeEntry> =
+        HashMap::with_capacity(rel_paths.len());
+
+    for path_chunk in rel_paths.chunks(LS_TREE_PATHSPEC_CHUNK) {
+        let deadline = Instant::now() + DEFAULT_TIMEOUT;
+        let literals: Vec<String> = path_chunk
+            .iter()
+            .map(|rel_path| format!(":(literal){rel_path}"))
+            .collect();
+        let mut args: Vec<&str> = Vec::with_capacity(6 + literals.len());
+        args.extend(["ls-tree", "-r", "-l", "-z", tree_oid, "--"]);
+        for literal in &literals {
+            args.push(literal.as_str());
+        }
+        let ls = without_lazy_fetch(|| quarantine.run(repo, &args, deadline))
+            .map_err(|e| CommandError::plain(e.to_string()))?;
+        if !ls.success {
+            return Err(format!(
+                "Failed reading merged tree entries for {tree_oid}: {}",
+                String::from_utf8_lossy(&ls.stderr).trim()
+            )
+            .into());
+        }
+
+        for record in ls.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+            let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+                return Err("Malformed ls-tree output for merged tree".into());
+            };
+            let meta = std::str::from_utf8(&record[..tab])
+                .map_err(|e| format!("Invalid UTF-8 in ls-tree header: {e}"))?;
+            let path = std::str::from_utf8(&record[tab + 1..])
+                .map_err(|e| format!("Invalid UTF-8 in ls-tree path: {e}"))?;
+            if !wanted.contains(path) {
+                continue;
+            }
+            let mut parts = meta.split_whitespace();
+            let mode = parts.next().unwrap_or_default().to_string();
+            let obj_type = parts.next().unwrap_or_default();
+            let oid = parts.next().unwrap_or_default();
+            let size_str = parts.next().unwrap_or_default();
+            if obj_type != "blob" || !is_full_lowercase_oid(oid) {
+                tree_entries.insert(
+                    path.to_string(),
+                    QuarantinedTreeEntry {
+                        mode,
+                        blob_oid: None,
+                    },
+                );
+                continue;
+            }
+            let size: usize = size_str
+                .parse()
+                .map_err(|_| format!("Invalid merged conflict blob size for {path}"))?;
+            if size > MAX_PROPOSAL_FILE_BYTES {
+                return Err(format!(
+                    "Merged conflict blob for {path} exceeds {MAX_PROPOSAL_FILE_BYTES} bytes"
+                )
+                .into());
+            }
+            tree_entries.insert(
+                path.to_string(),
+                QuarantinedTreeEntry {
+                    mode,
+                    blob_oid: Some((oid.to_string(), size)),
+                },
+            );
+        }
     }
-    let bytes = run_quarantined_with_stdin(
-        repo,
-        quarantine,
-        alternates,
-        &["cat-file", "blob", oid],
-        b"",
-        DEFAULT_TIMEOUT,
-    )?;
-    if bytes.len() > MAX_PROPOSAL_FILE_BYTES {
-        return Err(format!(
-            "Merged conflict blob for {rel_path} exceeds {MAX_PROPOSAL_FILE_BYTES} bytes"
-        )
-        .into());
+
+    let mut oid_sizes: Vec<(String, usize)> = Vec::new();
+    for path in rel_paths {
+        if let Some(entry) = tree_entries.get(*path) {
+            if let Some((oid, size)) = &entry.blob_oid {
+                oid_sizes.push((oid.clone(), *size));
+            }
+        }
     }
-    Ok((Some(mode), Some(bytes)))
+
+    let chunks = chunk_oids_by_size(&oid_sizes, PROPOSAL_BATCH_BYTE_BUDGET);
+    let mut blobs: HashMap<String, Vec<u8>> = HashMap::with_capacity(oid_sizes.len());
+    for chunk in chunks {
+        let mut query = String::new();
+        for oid in &chunk {
+            query.push_str(oid);
+            query.push('\n');
+        }
+        let stdout = without_lazy_fetch(|| {
+            run_quarantined_with_stdin(
+                repo,
+                quarantine,
+                alternates,
+                &["cat-file", "--batch"],
+                query.as_bytes(),
+                DEFAULT_TIMEOUT,
+            )
+        })?;
+        let questions: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        let mut answers: HashMap<String, Result<Vec<u8>, CommandError>> =
+            HashMap::with_capacity(chunk.len());
+        read_batch_answers(
+            &stdout,
+            &questions,
+            BatchObject {
+                kind: "blob",
+                noun: "merged conflict blob",
+            },
+            &|bytes| bytes.to_vec(),
+            None,
+            &mut answers,
+        );
+        for oid in chunk {
+            let bytes = answers
+                .remove(&oid)
+                .ok_or_else(|| format!("Missing batch answer for merged conflict blob {oid}"))??;
+            blobs.insert(oid, bytes);
+        }
+    }
+
+    let mut results: HashMap<String, (Option<String>, Option<Vec<u8>>)> =
+        HashMap::with_capacity(rel_paths.len());
+    for path in rel_paths {
+        if let Some(entry) = tree_entries.remove(*path) {
+            let bytes = match entry.blob_oid {
+                Some((oid, _)) => Some(
+                    blobs
+                        .get(&oid)
+                        .ok_or_else(|| format!("Missing merged conflict blob {oid} for {path}"))?
+                        .clone(),
+                ),
+                None => None,
+            };
+            results.insert((*path).to_string(), (Some(entry.mode), bytes));
+        }
+    }
+    Ok(results)
 }
 
 /// Extracts [`ConflictFileKey`] entries for `(ours_commit, theirs_commit)` in a
@@ -1846,7 +2120,8 @@ pub fn extract_conflict_keys(
     ours_commit: &str,
     theirs_commit: &str,
 ) -> Result<Vec<ConflictFileKey>, CommandError> {
-    let inspection = inspect_merge_conflicts_quarantined(repo, ours_commit, theirs_commit)?;
+    let inspection =
+        inspect_merge_conflicts_quarantined_with_blobs(repo, ours_commit, theirs_commit, false)?;
     Ok(inspection.conflicts.into_iter().map(|c| c.key).collect())
 }
 
@@ -2292,5 +2567,220 @@ mod tests {
             verify_required: true,
         });
         assert!(!d.allowed);
+    }
+
+    #[test]
+    fn batched_list_read_and_quarantined_inspect_stay_within_spawn_ceilings() {
+        use crate::engine::process::spawn_log;
+
+        let (_dir, repo) = init_test_repo();
+
+        // Create a 16-file conflict between `main` and `feat`.
+        for i in 0..16 {
+            fs::write(
+                repo.join(format!("dir_{}/file_{i:02}.txt", i % 4)),
+                format!("header\nbase-{i}\nfooter\n"),
+            )
+            .or_else(|_| {
+                fs::create_dir_all(repo.join(format!("dir_{}", i % 4)))?;
+                fs::write(
+                    repo.join(format!("dir_{}/file_{i:02}.txt", i % 4)),
+                    format!("header\nbase-{i}\nfooter\n"),
+                )
+            })
+            .unwrap();
+        }
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "base"]);
+
+        crate::test_support::git_in(&repo, &["checkout", "-q", "-b", "feat"]);
+        for i in 0..16 {
+            fs::write(
+                repo.join(format!("dir_{}/file_{i:02}.txt", i % 4)),
+                format!("header\ntheirs-{i}\nfooter\n"),
+            )
+            .unwrap();
+        }
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "feat"]);
+        let feat_oid = git_text(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(&repo, &["checkout", "-q", "main"]);
+        for i in 0..16 {
+            fs::write(
+                repo.join(format!("dir_{}/file_{i:02}.txt", i % 4)),
+                format!("header\nours-{i}\nfooter\n"),
+            )
+            .unwrap();
+        }
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "ours"]);
+        let tip_oid = git_text(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Create the 16-file proposal.
+        let mut proposed_files = Vec::with_capacity(16);
+        for i in 0..16 {
+            proposed_files.push(ProposedFileInput {
+                path: format!("dir_{}/file_{i:02}.txt", i % 4),
+                mode: "100644".to_string(),
+                bytes: format!("header\nresolved-{i}\nfooter\n").into_bytes(),
+            });
+        }
+        let multi_summary = create_proposal(
+            &repo,
+            &CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: tip_oid.clone(),
+                source_commit_oid: feat_oid.clone(),
+                resolver: "batch-test".to_string(),
+                requested_by: "tester".to_string(),
+                files: proposed_files,
+                expected_old_oid: None,
+            },
+        )
+        .unwrap();
+
+        // Create 11 more active proposals (12 total) + 1 non-commit blob ref to test `skipped`.
+        for i in 0..11 {
+            crate::test_support::git_in(
+                &repo,
+                &["checkout", "-q", "-b", &format!("extra-{i}"), &tip_oid],
+            );
+            let src = commit_file(
+                &repo,
+                "extra.txt",
+                &format!("extra-{i}\n"),
+                &format!("extra-{i}"),
+            );
+            create_proposal(
+                &repo,
+                &CreateProposalRequest {
+                    branch: "main".to_string(),
+                    tip_oid: tip_oid.clone(),
+                    source_commit_oid: src,
+                    resolver: "batch-test".to_string(),
+                    requested_by: format!("agent-{i}"),
+                    files: vec![ProposedFileInput {
+                        path: "extra.txt".to_string(),
+                        mode: "100644".to_string(),
+                        bytes: format!("resolved-extra-{i}\n").into_bytes(),
+                    }],
+                    expected_old_oid: None,
+                },
+            )
+            .unwrap();
+        }
+        crate::test_support::git_in(&repo, &["checkout", "-q", "main"]);
+        let bad_blob = git_text(&repo, &["hash-object", "-w", "--stdin"]).unwrap_or_default();
+        let _ = bad_blob;
+        let bad_ref = format!(
+            "{PROPOSAL_REF_PREFIX}{}/{}",
+            branch_proposal_hash("main").unwrap(),
+            "a".repeat(tip_oid.len())
+        );
+        crate::test_support::git_in(&repo, &["update-ref", &bad_ref, &multi_summary.tree_oid]);
+
+        // 1. list_proposals_report over 12 valid + 1 invalid ref: <= 2 Git spawns.
+        let before = spawn_log::spawns_in(&repo).len();
+        let report = list_proposals_report(&repo, None).unwrap();
+        let list_spawns = spawn_log::spawns_in(&repo).len() - before;
+        assert_eq!(report.proposals.len(), 12);
+        assert_eq!(report.skipped, 1);
+        assert!(
+            list_spawns <= 2,
+            "list_proposals_report spawned {list_spawns} Git processes (ceiling: 2)"
+        );
+
+        // 2. read_proposal_by_ref over 16 files: <= 4 Git spawns.
+        let before = spawn_log::spawns_in(&repo).len();
+        let pkg = read_proposal_by_ref(&repo, &multi_summary.ref_name)
+            .unwrap()
+            .expect("proposal must exist");
+        let read_spawns = spawn_log::spawns_in(&repo).len() - before;
+        assert_eq!(pkg.files.len(), 16);
+        assert!(
+            read_spawns <= 4,
+            "read_proposal_by_ref spawned {read_spawns} Git processes (ceiling: 4)"
+        );
+
+        // 3. inspect_merge_conflicts_quarantined over 16 files: <= 3 Git spawns.
+        let before = spawn_log::spawns_in(&repo).len();
+        let inspection = inspect_merge_conflicts_quarantined(&repo, &tip_oid, &feat_oid).unwrap();
+        let inspect_spawns = spawn_log::spawns_in(&repo).len() - before;
+        assert!(!inspection.clean);
+        assert_eq!(inspection.conflicts.len(), 16);
+        for conflict in &inspection.conflicts {
+            assert!(
+                conflict.conflict_blob_bytes.is_some(),
+                "missing conflict blob for {}",
+                conflict.key.path
+            );
+        }
+        assert!(
+            inspect_spawns <= 3,
+            "inspect_merge_conflicts_quarantined spawned {inspect_spawns} Git processes (ceiling: 3)"
+        );
+    }
+
+    #[test]
+    fn read_proposal_chunks_batches_when_total_bytes_exceed_48_mib_budget() {
+        use crate::engine::process::spawn_log;
+
+        let (_dir, repo) = init_test_repo();
+        let (_base, tip, feat) = setup_conflict_pair(&repo);
+
+        // 4 files x 13 MiB = 52 MiB (> 48 MiB PROPOSAL_BATCH_BYTE_BUDGET, each <= 16 MiB).
+        let file_len = 13 * 1024 * 1024;
+        let files: Vec<ProposedFileInput> = (0..4u8)
+            .map(|i| {
+                let mut bytes = vec![b'a' + i; file_len];
+                bytes[0] = b'0' + i;
+                bytes[file_len - 1] = b'\n';
+                ProposedFileInput {
+                    path: format!("large_{i}.txt"),
+                    mode: "100644".to_string(),
+                    bytes,
+                }
+            })
+            .collect();
+
+        let summary = create_proposal(
+            &repo,
+            &CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: tip,
+                source_commit_oid: feat,
+                resolver: "chunk-test".to_string(),
+                requested_by: "tester".to_string(),
+                files,
+                expected_old_oid: None,
+            },
+        )
+        .unwrap();
+
+        let before = spawn_log::spawns_in(&repo).len();
+        let pkg = read_proposal_by_ref(&repo, &summary.ref_name)
+            .unwrap()
+            .expect("large proposal must be readable");
+        let spawns = spawn_log::spawns_in(&repo).len() - before;
+
+        assert_eq!(pkg.files.len(), 4);
+        for (i, entry) in pkg.files.iter().enumerate() {
+            assert_eq!(entry.path, format!("large_{i}.txt"));
+            assert_eq!(entry.bytes.len(), file_len);
+            assert_eq!(entry.bytes[0], b'0' + i as u8);
+            assert_eq!(entry.bytes[file_len - 1], b'\n');
+        }
+        // 1 for-each-ref + 1 cat-file commit + 1 ls-tree -r -l -z + 2 cat-file --batch chunks = 5.
+        assert_eq!(
+            spawns, 5,
+            "52 MiB proposal should chunk into 2 cat-file --batch calls (5 total spawns), got {spawns}"
+        );
     }
 }

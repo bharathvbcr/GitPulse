@@ -343,3 +343,66 @@ export function splitUnifiedPatch(patch: string): UnifiedPatchFile[] {
   finalizeFile();
   return files;
 }
+
+export interface UnifiedLinePosition {
+  readonly hunkIdx: number;
+  readonly lineIdx: number;
+}
+
+export interface UnifiedRangeAnchor {
+  readonly filePath: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly side: "old" | "new" | "ctx";
+  readonly snippet: string;
+  readonly startPos: UnifiedLinePosition;
+  readonly endPos: UnifiedLinePosition;
+}
+
+function compareLinePos(a: UnifiedLinePosition, b: UnifiedLinePosition): number {
+  return a.hunkIdx !== b.hunkIdx ? a.hunkIdx - b.hunkIdx : a.lineIdx - b.lineIdx;
+}
+
+/**
+ * Builds an anchored single- or multi-line review selection across one or more
+ * lines in a parsed `UnifiedPatchFile`, matching `DiffViewer.openCommentForSelection`.
+ */
+export function buildUnifiedRangeAnchor(
+  file: UnifiedPatchFile,
+  from: UnifiedLinePosition,
+  to: UnifiedLinePosition,
+): UnifiedRangeAnchor | null {
+  const [startPos, endPos] = compareLinePos(from, to) <= 0 ? [from, to] : [to, from];
+  const collected: { lineNum: number; side: "old" | "new" | "ctx"; snippetLine: string }[] = [];
+
+  for (let h = Math.max(0, startPos.hunkIdx); h <= Math.min(file.hunks.length - 1, endPos.hunkIdx); h += 1) {
+    const hunk = file.hunks[h];
+    if (!hunk) continue;
+    const lo = h === startPos.hunkIdx ? Math.max(0, startPos.lineIdx) : 0;
+    const hi = h === endPos.hunkIdx ? Math.min(hunk.lines.length - 1, endPos.lineIdx) : hunk.lines.length - 1;
+    for (let l = lo; l <= hi; l += 1) {
+      const line = hunk.lines[l];
+      if (!line || line.kind === "meta") continue;
+      const side: "old" | "new" | "ctx" =
+        line.kind === "del" ? "old" : line.kind === "add" ? "new" : "ctx";
+      const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0);
+      if (lineNum <= 0) continue;
+      const prefix = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
+      collected.push({ lineNum, side, snippetLine: `${prefix} ${line.text}` });
+    }
+  }
+
+  if (collected.length === 0) return null;
+  const startLine = Math.min(...collected.map((c) => c.lineNum));
+  const endLine = Math.max(...collected.map((c) => c.lineNum));
+  return {
+    filePath: file.path,
+    startLine,
+    endLine,
+    side: collected[0].side,
+    snippet: collected.map((c) => c.snippetLine).join("\n"),
+    startPos,
+    endPos,
+  };
+}
+

@@ -1,6 +1,9 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { untrack } from "svelte";
   import { Award, Copy, Download, GitBranch, Play, Plus, RefreshCw, Trophy, Workflow } from "@lucide/svelte";
+  import Skeleton from "../Skeleton.svelte";
+  import { beginGeneration } from "../../async/guard";
+  import { repoScope } from "../../repos/repoScope.svelte";
   import {
     computeCampaignDagLayers,
     createCampaign,
@@ -47,9 +50,26 @@
     { label: "Codex", provider: "codex", model: null },
   ]);
 
+  const refreshGen = beginGeneration();
+  const tabScope = repoScope(
+    () => $currentRepoPath,
+    (path) => {
+      refreshGen.next();
+      campaigns = [];
+      races = [];
+      replayExport = null;
+      error = null;
+      notice = null;
+      busy = false;
+      loading = path !== null && active;
+    },
+  );
+
   async function refresh() {
     const repo = $currentRepoPath;
     if (!repo) return;
+    const token = refreshGen.next();
+    const epoch = tabScope.epoch;
     loading = true;
     error = null;
     try {
@@ -57,21 +77,27 @@
         listCampaigns(repo),
         listBestOfNRaces(repo),
       ]);
+      if (!refreshGen.isCurrent(token) || !tabScope.isCurrent(epoch)) return;
       campaigns = nextCampaigns;
       races = nextRaces;
     } catch (err) {
+      if (!refreshGen.isCurrent(token) || !tabScope.isCurrent(epoch)) return;
       error = formatError(err);
     } finally {
-      loading = false;
+      if (refreshGen.isCurrent(token) && tabScope.isCurrent(epoch)) {
+        loading = false;
+      }
     }
   }
 
   $effect(() => {
-    if (active && $currentRepoPath) void refresh();
-  });
-
-  onMount(() => {
-    if (active && $currentRepoPath) void refresh();
+    const isActive = active;
+    const repo = $currentRepoPath;
+    if (isActive && repo) {
+      untrack(() => {
+        void refresh();
+      });
+    }
   });
 
   function addDraftNode() {
@@ -94,33 +120,40 @@
     event.preventDefault();
     const repo = $currentRepoPath;
     if (!repo || !campTitle.trim()) return;
+    const epoch = tabScope.epoch;
     busy = true;
     error = null;
     notice = null;
     try {
       const created = await createCampaign(repo, campTitle.trim(), Math.max(1, campMaxParallel), draftNodes);
+      if (!tabScope.isCurrent(epoch)) return;
       campaigns = [created, ...campaigns];
       campTitle = "";
       notice = `Launched campaign "${created.title}" (${created.nodes.length} nodes).`;
     } catch (err) {
+      if (!tabScope.isCurrent(epoch)) return;
       error = formatError(err);
     } finally {
-      busy = false;
+      if (tabScope.isCurrent(epoch)) busy = false;
     }
   }
 
-  async function handleExportReplay(campaignId: string, nodeId: string) {
+  async function handleExportReplay(campaignId: string, nodeId: string, campaignRepo?: string) {
     const repo = $currentRepoPath;
-    if (!repo) return;
+    if (!repo || (campaignRepo && campaignRepo !== repo)) return;
+    const epoch = tabScope.epoch;
     busy = true;
     error = null;
     try {
-      replayExport = await exportCampaignReplayBundle(repo, campaignId, nodeId);
-      notice = `Exported redacted replay bundle ${replayExport.bundle_id} (${replayExport.redacted_secrets_count} secret(s) scrubbed).`;
+      const exported = await exportCampaignReplayBundle(repo, campaignId, nodeId);
+      if (!tabScope.isCurrent(epoch)) return;
+      replayExport = exported;
+      notice = `Exported redacted replay bundle ${exported.bundle_id} (${exported.redacted_secrets_count} secret(s) scrubbed).`;
     } catch (err) {
+      if (!tabScope.isCurrent(epoch)) return;
       error = formatError(err);
     } finally {
-      busy = false;
+      if (tabScope.isCurrent(epoch)) busy = false;
     }
   }
 
@@ -133,35 +166,41 @@
     event.preventDefault();
     const repo = $currentRepoPath;
     if (!repo || !raceTitle.trim() || !racePrompt.trim()) return;
+    const epoch = tabScope.epoch;
     busy = true;
     error = null;
     notice = null;
     try {
       const created = await startBestOfNRace(repo, raceTitle.trim(), racePrompt.trim(), raceCandidates);
+      if (!tabScope.isCurrent(epoch)) return;
       races = [created, ...races];
       raceTitle = "";
       racePrompt = "";
       notice = `Started Best-of-${created.candidates.length} race "${created.title}".`;
     } catch (err) {
+      if (!tabScope.isCurrent(epoch)) return;
       error = formatError(err);
     } finally {
-      busy = false;
+      if (tabScope.isCurrent(epoch)) busy = false;
     }
   }
 
-  async function handlePromoteWinner(raceId: string, candidateId: string) {
+  async function handlePromoteWinner(raceId: string, candidateId: string, raceRepo?: string) {
     const repo = $currentRepoPath;
-    if (!repo) return;
+    if (!repo || (raceRepo && raceRepo !== repo)) return;
+    const epoch = tabScope.epoch;
     busy = true;
     error = null;
     try {
       const updated = await promoteBestOfNWinner(repo, raceId, candidateId);
+      if (!tabScope.isCurrent(epoch)) return;
       races = races.map((r) => (r.id === updated.id ? updated : r));
       notice = `Promoted winner ${candidateId} for race "${updated.title}".`;
     } catch (err) {
+      if (!tabScope.isCurrent(epoch)) return;
       error = formatError(err);
     } finally {
-      busy = false;
+      if (tabScope.isCurrent(epoch)) busy = false;
     }
   }
 
@@ -253,7 +292,9 @@
       </div>
     </form>
 
-    {#if campaigns.length === 0}
+    {#if loading && campaigns.length === 0}
+      <Skeleton variant="card" count={2} />
+    {:else if campaigns.length === 0}
       <p class="text-meta text-textMuted">No Campaign DAGs recorded for this repository yet.</p>
     {:else}
       <div class="flex flex-col gap-3">
@@ -294,7 +335,7 @@
                         class="gp-btn mt-0.5"
                         data-size="sm"
                         disabled={busy}
-                        onclick={() => void handleExportReplay(campaign.id, node.id)}
+                        onclick={() => void handleExportReplay(campaign.id, node.id, campaign.repo_path)}
                         data-testid="campaign-export-replay-btn"
                       >
                         <Download size={10} />
@@ -350,7 +391,9 @@
       </div>
     </form>
 
-    {#if races.length === 0}
+    {#if loading && races.length === 0}
+      <Skeleton variant="card" count={2} />
+    {:else if races.length === 0}
       <p class="text-meta text-textMuted">No Best-of-N worktree races started yet.</p>
     {:else}
       <div class="flex flex-col gap-3">
@@ -408,7 +451,7 @@
                             data-variant="primary"
                             data-size="sm"
                             disabled={busy}
-                            onclick={() => void handlePromoteWinner(race.id, c.id)}
+                            onclick={() => void handlePromoteWinner(race.id, c.id, race.repo_path)}
                             data-testid="promote-winner-btn"
                           >
                             Promote Winner
