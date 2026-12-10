@@ -95,6 +95,7 @@ export const PROFILE_ALLOWLIST_KEYS = [
   "sidebarSide",
   "terminalDockPosition",
   "zenMode",
+  "navRailCollapsed",
   "hiddenViews",
   "hiddenSections",
   "viewOrder",
@@ -116,7 +117,7 @@ export const PROFILE_ALLOWLIST_KEYS = [
 export const PROFILE_FEATURES_KEY = "disabledFeatures";
 
 const ALLOWLIST_SET: ReadonlySet<string> = new Set([...PROFILE_ALLOWLIST_KEYS, PROFILE_FEATURES_KEY]);
-const SURFACE_IDS: ReadonlySet<string> = new Set(["fleet", "tasks", "agents"]);
+const SURFACE_IDS: ReadonlySet<string> = new Set(["fleet", "tasks", "agents", "diagnostics"]);
 
 export interface ProfileDocument {
   readonly schema: typeof PROFILE_SCHEMA_ID;
@@ -252,6 +253,7 @@ export function validateProfileImport(
         else skippedFields.push(key);
         break;
       case "zenMode":
+      case "navRailCollapsed":
       case "reduceMotion":
       case "reduceTransparency":
       case "showHarnessBadges":

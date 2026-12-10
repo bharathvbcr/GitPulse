@@ -29,6 +29,8 @@
   } from "../stores/hostLoadStore";
   import { hostPlatform } from "../stores/platformStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { featureStore } from "../features/featureStore";
+  import { surfaceDisabled } from "../features/clamp";
   import { LAYERS } from "../ui/layers";
   import { fileManagerName } from "../ui/platformCopy";
   import { popover, popoverExit, restoreFocusTo } from "../ui/popover";
@@ -49,6 +51,7 @@
   let openHealthBtnEl = $state<HTMLButtonElement | null>(null);
 
   let bar = $derived(bottomBarMetrics($hostLoadPulse, detail, reliefChipInput($hostRelief)));
+  let diagnosticsDisabled = $derived(surfaceDisabled("diagnostics", $featureStore.disabled));
   let panelModel = $derived(
     $hostLoadPulse ? popoverDetailModel($hostLoadPulse, $hostLoadStatus, $hostLoadHistory) : null,
   );
@@ -69,6 +72,7 @@
   }
 
   function openHostDiagnostics(): void {
+    if (diagnosticsDisabled) return;
     interfaceStore.setGlobalSurface("diagnostics");
     closePanel(false);
   }
@@ -303,16 +307,18 @@
             {/if}
           </div>
         </div>
-        <button
-          bind:this={openHealthBtnEl}
-          type="button"
-          onclick={openHostDiagnostics}
-          class="gp-btn shrink-0"
-          data-size="sm"
-          data-testid="host-load-open-health"
-        >
-          Host Diagnostics
-        </button>
+        {#if !diagnosticsDisabled}
+          <button
+            bind:this={openHealthBtnEl}
+            type="button"
+            onclick={openHostDiagnostics}
+            class="gp-btn shrink-0"
+            data-size="sm"
+            data-testid="host-load-open-health"
+          >
+            Host Diagnostics
+          </button>
+        {/if}
       </div>
 
       <!-- CPU -->

@@ -171,6 +171,17 @@ describe("an imported profile cannot reach the keymap or the stylesheet unchecke
     expect(res.patch.density).toBe("compact");
     expect(res.skippedFields).toContain("someFutureKey");
   });
+
+  it("validates navRailCollapsed and accepts diagnostics in hiddenSurfaces", () => {
+    const ok = profile({ navRailCollapsed: true, hiddenSurfaces: ["diagnostics", "tasks"] });
+    expect(ok.patch.navRailCollapsed).toBe(true);
+    expect(ok.patch.hiddenSurfaces).toEqual(["diagnostics", "tasks"]);
+    expect(ok.skippedFields).toEqual([]);
+
+    const bad = profile({ navRailCollapsed: "yes" });
+    expect(bad.patch.navRailCollapsed).toBeUndefined();
+    expect(bad.skippedFields).toContain("navRailCollapsed");
+  });
 });
 
 describe("hidden is cosmetic and disabled is the one off switch", () => {

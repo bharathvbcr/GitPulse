@@ -1136,21 +1136,33 @@
             interfaceStore.toggleZenMode();
             return;
           case "surface.fleet":
-            e.preventDefault();
-            interfaceStore.toggleFleet();
-            return;
+            if (!surfaceDisabled("fleet", disabledFeatures)) {
+              e.preventDefault();
+              interfaceStore.toggleFleet();
+              return;
+            }
+            break;
           case "surface.agents":
-            e.preventDefault();
-            interfaceStore.setAgentsOpen(true);
-            return;
+            if (!surfaceDisabled("agents", disabledFeatures)) {
+              e.preventDefault();
+              interfaceStore.setAgentsOpen(true);
+              return;
+            }
+            break;
           case "surface.tasks":
-            e.preventDefault();
-            interfaceStore.setTasksOpen(true);
-            return;
+            if (!surfaceDisabled("tasks", disabledFeatures)) {
+              e.preventDefault();
+              interfaceStore.setTasksOpen(true);
+              return;
+            }
+            break;
           case "surface.diagnostics":
-            e.preventDefault();
-            interfaceStore.setDiagnosticsOpen(true);
-            return;
+            if (!surfaceDisabled("diagnostics", disabledFeatures)) {
+              e.preventDefault();
+              interfaceStore.setDiagnosticsOpen(true);
+              return;
+            }
+            break;
           case "view.work":
           case "view.code":
           case "view.history":

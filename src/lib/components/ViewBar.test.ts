@@ -142,9 +142,14 @@ describe("ViewBar", () => {
   });
 
   it("keeps the drag spacer beside the folded context slot", () => {
-    // The spacer keeps a 48px floor (min-w-12) beside the folded context slot.
+    // The spacer keeps a 48px floor (min-w-12) between the context slot/search
+    // and the trailing controls cluster.
+    const contextSlot = source.indexOf("data-viewbar-context");
     const spacer = source.indexOf('class="h-full min-w-12 flex-1"');
-    expect(spacer).toBeGreaterThan(-1);
+    const trailing = source.indexOf("bind:this={trailing}");
+    expect(contextSlot).toBeGreaterThan(-1);
+    expect(spacer).toBeGreaterThan(contextSlot);
+    expect(trailing).toBeGreaterThan(spacer);
   });
 
   it("loads the glance as its own chunk on mount, after the drag spacer and before the Agents pill", () => {
