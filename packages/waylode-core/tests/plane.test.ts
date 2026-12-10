@@ -186,4 +186,106 @@ describe("packages/waylode-core plane projection", () => {
     expect(manviDesc.canRemoteApprove).toBe(true);
     expect(manviDesc.isUngated).toBe(false);
   });
+
+  it("nests child terminals under parentSessionId, resists cycles, and rolls up subagents", () => {
+    const childSubagent: SubagentSummary = {
+      agent_id: "sub-child-1",
+      parent_session_id: "sess-child",
+      kind: "claude",
+      status: "needs_you",
+      label: "lint-fixer",
+      started_at_ms: 1_800_000_000_000,
+      updated_at_ms: 1_800_000_001_000,
+    };
+
+    const nested = projectAgentPlane({
+      probes: [],
+      terminals: [
+        makeTerminal({ key: "t-parent", sessionId: "sess-parent", title: "Parent" }),
+        makeTerminal({
+          key: "t-child",
+          sessionId: "sess-child",
+          parentSessionId: "sess-parent",
+          title: "Child",
+          activeSubagents: [childSubagent],
+        }),
+      ],
+      tasks: null,
+      paths: PATHS,
+    });
+
+    const parent = nested.rows.find((row) => row.sessionId === "sess-parent")!;
+    const child = nested.rows.find((row) => row.sessionId === "sess-child")!;
+    expect(child.parentId).toBe(parent.id);
+    expect(parent.children).toContain(child);
+    expect(nested.roots).toEqual([parent]);
+    expect(parent.rollup.descendants).toBe(2);
+    expect(parent.rollup.subagents).toBe(1);
+    expect(parent.rollup.liveSubagents).toBe(1);
+    expect(parent.rollup.attention).toContain("needs-you");
+    expect(nested.activeSubagents).toBe(1);
+
+    // Cycle of parentSessionId references never loops or drops rows.
+    const cyclic = projectAgentPlane({
+      probes: [],
+      terminals: [
+        makeTerminal({ key: "t-a", sessionId: "sess-a", parentSessionId: "sess-b" }),
+        makeTerminal({ key: "t-b", sessionId: "sess-b", parentSessionId: "sess-a" }),
+        makeTerminal({ key: "t-self", sessionId: "sess-self", parentSessionId: "sess-self" }),
+      ],
+      tasks: null,
+      paths: PATHS,
+    });
+    expect(cyclic.rows).toHaveLength(3);
+    expect(cyclic.roots.length).toBeGreaterThanOrEqual(2);
+    expect(cyclic.rows.find((row) => row.sessionId === "sess-self")!.parentId).toBeNull();
+  });
+
+  it("respects explicit bellAsks for signalled terminals and tasks", () => {
+    const baseInput: PlaneInput = {
+      probes: [],
+      terminals: [
+        makeTerminal({
+          key: "t-bell",
+          sessionId: "sess-bell",
+          attention: "signalled",
+          attentionChannel: "bell",
+        }),
+      ],
+      tasks: {
+        ok: true,
+        unread: false,
+        error: "",
+        complete: true,
+        tasks: [
+          {
+            runId: "run-bell",
+            title: "Bell task",
+            repoPath: "/Users/dev/GitPulse",
+            cwd: "/Users/dev/GitPulse/.claude/worktrees/bell",
+            provider: "claude",
+            tone: "signalled",
+            disconnected: false,
+            unstarted: false,
+            pendingCount: 0,
+            pendingMore: false,
+          },
+        ],
+      },
+      paths: PATHS,
+    };
+
+    const quiet = projectAgentPlane({ ...baseInput, bellAsks: false });
+    expect(quiet.rows.find((row) => row.liveKey === "t-bell")!.attention).toEqual([]);
+    expect(quiet.attention.needing).toBe(0);
+    expect(quiet.rows.some((row) => row.taskRunId === "run-bell")).toBe(false);
+
+    const asking = projectAgentPlane({ ...baseInput, bellAsks: true });
+    const bellTerminal = asking.rows.find((row) => row.liveKey === "t-bell")!;
+    const bellTask = asking.rows.find((row) => row.taskRunId === "run-bell")!;
+    expect(bellTerminal.attention).toEqual(["signalled"]);
+    expect(bellTerminal.attentionUrgency).toBe("blocking");
+    expect(bellTask.attention).toEqual(["signalled"]);
+    expect(asking.attention.needing).toBe(2);
+  });
 });

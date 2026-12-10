@@ -5,6 +5,8 @@
 
 export interface PathIdentityOptions {
   caseInsensitive: boolean;
+  /** Optional hook overriding key derivation for caller instrumentation. */
+  resolveIdentityKey?: (path: string, options: PathIdentityOptions) => string;
 }
 
 const CONTROL = /[\u0000-\u001F\u007F]/;
@@ -61,6 +63,7 @@ export function normalizeRepoPath(raw: string): string | null {
 }
 
 export function identityKey(path: string, options: PathIdentityOptions): string {
+  if (options.resolveIdentityKey) return options.resolveIdentityKey(path, options);
   const normalized = normalizeRepoPath(path);
   if (!normalized) return "";
   return options.caseInsensitive ? normalized.toLowerCase() : normalized;

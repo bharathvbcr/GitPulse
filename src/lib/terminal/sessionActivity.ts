@@ -28,6 +28,15 @@
  */
 
 import { writable, type Readable } from "svelte/store";
+import {
+  ATTENTION_EVENTS,
+  asksForReader as coreAsksForReader,
+  classifyAttentionUrgency as coreClassifyAttentionUrgency,
+  type AttentionKind,
+  type AttentionUrgency,
+  type SessionAttention,
+  type SessionAttentionUrgency,
+} from "@waylode/core/vocabulary";
 import hiddenCodepoints from "../../../scripts/fixtures/hidden-codepoints.json";
 import { MAX_TERMINAL_SESSIONS } from "./sessionLimit";
 
@@ -41,37 +50,13 @@ export const ATTENTION_EVENT = "gitpulse-session-attention";
  * notifier's"), which reads the Rust table and fails if a name or its kind
  * differs here; `parseAttention` drops an event outside this table.
  */
-export const ATTENTION_EVENTS = {
-  permission_prompt: { kind: "needs-you", urgency: "blocking", label: "Needs your permission" },
-  permission_request: { kind: "needs-you", urgency: "blocking", label: "Needs your permission" },
-  idle_prompt: { kind: "finished", urgency: "informational", label: "Waiting for you" },
-  agent_needs_input: { kind: "needs-you", urgency: "blocking", label: "Needs your input" },
-  elicitation_dialog: { kind: "needs-you", urgency: "blocking", label: "Asking you a question" },
-  elicitation_url_dialog: { kind: "needs-you", urgency: "blocking", label: "Asking you to open a link" },
-  agent_completed: { kind: "finished", urgency: "informational", label: "Finished its work" },
-  turn_finished: { kind: "finished", urgency: "informational", label: "Finished its turn" },
-  error: { kind: "error", urgency: "error", label: "Stopped on an error" },
-  prompt_submitted: { kind: "clear", urgency: "clear", label: "Working again" },
-  tool_finished: { kind: "clear", urgency: "clear", label: "Working again" },
-  session_ended: { kind: "clear", urgency: "clear", label: "Session ended" },
-} as const satisfies Record<string, { kind: AttentionKind | "clear"; urgency: AttentionUrgency; label: string }>;
-
-/**
- * Semantic urgency of an attention announcement (`alerts::bridge::Urgency`).
- */
-export type AttentionUrgency = "blocking" | "error" | "informational" | "clear";
-
-/**
- * Standing attention urgency persisted on `SessionAttention` (never `"clear"`,
- * since `"clear"` resolves standing attention to `null`).
- */
-export type SessionAttentionUrgency = Exclude<AttentionUrgency, "clear">;
-
-/**
- * `signalled` is a terminal convention (a bell, an OSC 9 notice) that says
- * only that the program wanted attention, never why.
- */
-export type AttentionKind = "needs-you" | "finished" | "error" | "signalled";
+export {
+  ATTENTION_EVENTS,
+  type AttentionKind,
+  type AttentionUrgency,
+  type SessionAttention,
+  type SessionAttentionUrgency,
+};
 
 /**
  * Whether a bell or OSC notice counts as an ask (the "Count a terminal bell
@@ -85,8 +70,6 @@ let signalledAsks = false;
 export function setSignalledAsksForReader(on: boolean): void {
   signalledAsks = on;
 }
-
-const VALID_STANDING_URGENCIES = new Set<string>(["blocking", "error", "informational"]);
 
 /**
  * Classifies a `SessionAttention` object or bare `AttentionKind` into its
@@ -102,26 +85,7 @@ export function classifyAttentionUrgency(
   target: SessionAttention | AttentionKind | null | undefined,
   bellAsks: boolean = signalledAsks,
 ): SessionAttentionUrgency | null {
-  if (!target) return null;
-  if (typeof target === "string") {
-    if (target === "needs-you") return "blocking";
-    if (target === "error") return "error";
-    if (target === "finished") return "informational";
-    if (target === "signalled") return bellAsks ? "blocking" : "informational";
-    return null;
-  }
-  if (target.kind === "signalled") {
-    if (target.urgency === "blocking" || target.urgency === "error") return target.urgency;
-    return bellAsks ? "blocking" : "informational";
-  }
-  if (target.urgency && VALID_STANDING_URGENCIES.has(target.urgency)) {
-    return target.urgency;
-  }
-  if (target.event && Object.hasOwn(ATTENTION_EVENTS, target.event)) {
-    const mapped = ATTENTION_EVENTS[target.event as keyof typeof ATTENTION_EVENTS].urgency;
-    return mapped === "clear" ? null : mapped;
-  }
-  return classifyAttentionUrgency(target.kind, bellAsks);
+  return coreClassifyAttentionUrgency(target, bellAsks);
 }
 
 /**
@@ -163,19 +127,7 @@ export function asksForReader(
   kindOrAttention: SessionAttention | AttentionKind | null | undefined,
   bellAsks: boolean = signalledAsks,
 ): boolean {
-  const urgency = classifyAttentionUrgency(kindOrAttention, bellAsks);
-  return urgency === "blocking" || urgency === "error";
-}
-
-export interface SessionAttention {
-  kind: AttentionKind;
-  urgency?: SessionAttentionUrgency;
-  event?: string | null;
-  channel?: string;
-  label: string;
-  /** What the agent said, when it said anything. */
-  detail: string | null;
-  at: number;
+  return coreAsksForReader(kindOrAttention, bellAsks);
 }
 
 export interface SessionActivity {
