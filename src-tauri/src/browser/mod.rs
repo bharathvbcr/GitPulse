@@ -63,8 +63,8 @@ mod pane;
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub use pane::{
-    close, close_all, inspect_point, is_open, open, open_count, set_bounds, set_visible,
-    snapshot_png, with_webview, EventSink,
+    close, close_all, inspect_point, is_open, list_panes_for_repo, open, open_count, open_for_repo,
+    pane_owned_by, set_bounds, set_visible, snapshot_png, update_url, with_webview, EventSink,
 };
 
 use serde::{Deserialize, Serialize};
@@ -90,6 +90,40 @@ pub struct BrowseRequest {
     pub url: String,
 }
 
+/// Summary of an open browser pane belonging to a repository worktree, returned
+/// by `waylode_browser_list`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct BrowserPaneInfo {
+    pub pane_id: String,
+    pub url: String,
+    pub title: String,
+    pub repo_path: String,
+}
+
+/// Optional parameters for `waylode_browser_inspect` forwarded over
+/// `Request::BrowserRead`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BrowserInspectParams {
+    pub selector: Option<String>,
+    pub query: Option<String>,
+    pub x: Option<u32>,
+    pub y: Option<u32>,
+    pub viewport_width: Option<u32>,
+    pub viewport_height: Option<u32>,
+    pub stack_index: Option<u32>,
+    pub ancestor_depth: Option<u32>,
+    pub frame_url: Option<String>,
+    pub shadow_host: Option<String>,
+}
+
+/// Resolves the canonical git worktree root for `path` so pane ownership checks
+/// match identically across symlink aliases (e.g. `/var` vs `/private/var`).
+pub fn canonical_repo_root(path: &std::path::Path) -> Option<String> {
+    let root = crate::engine::git_cli::find_git_root(path)?;
+    let canonical = std::fs::canonicalize(&root).unwrap_or(root);
+    Some(canonical.to_string_lossy().into_owned())
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's own profile to ask instead of the hermetic HOME's, whose
@@ -110,6 +144,20 @@ pub(crate) fn profile_dir() -> Option<std::path::PathBuf> {
 /// How long `ask_app_to_browse` waits for the running app's greeting.
 #[cfg(target_os = "macos")]
 const BROWSE_HELLO: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(target_os = "macos")]
+const BROWSER_LIST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
+#[cfg(target_os = "macos")]
+const BROWSER_INSPECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
+#[cfg(target_os = "macos")]
+const BROWSER_SNAPSHOT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(12);
+
+#[cfg(target_os = "macos")]
+fn next_browser_read_id(action: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("br-{action}-{}-{n}", std::process::id())
+}
 
 /// Asks the GitPulse that owns profile directory `dir` to open a browser
 /// session on `url` in repository `repo`'s dock, through its single-instance
@@ -134,6 +182,131 @@ pub fn ask_app_to_browse(dir: &std::path::Path, repo: &str, url: &str) -> Result
                      sessions refuses it: rebuild and reinstall the app."
                 )
             })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (dir, repo);
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
+/// Asks the running desktop owner for all open browser panes owned by canonical
+/// worktree `repo`.
+pub fn ask_app_to_browser_list(
+    dir: &std::path::Path,
+    repo: &str,
+) -> Result<Vec<BrowserPaneInfo>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::desktop::instance::{reach_owner, Request};
+        let owner = reach_owner(dir, BROWSE_HELLO)
+            .ok_or("Waylode is not running, so there are no open browser sessions to list")?;
+        let request = Request::BrowserRead {
+            id: next_browser_read_id("list"),
+            repo: repo.to_owned(),
+            action: "list".to_owned(),
+            pane_id: None,
+            selector: None,
+            query: None,
+            x: None,
+            y: None,
+            viewport_width: None,
+            viewport_height: None,
+            stack_index: None,
+            ancestor_depth: None,
+            frame_url: None,
+            shadow_host: None,
+        };
+        let value = owner.browser_read(&request, BROWSER_LIST_DEADLINE)?;
+        serde_json::from_value(value).map_err(|error| {
+            format!("Waylode returned an unexpected browser list payload: {error}")
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (dir, repo);
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
+/// Asks the running desktop owner to inspect a DOM element in `pane_id` owned
+/// by canonical worktree `repo`.
+pub fn ask_app_to_browser_inspect(
+    dir: &std::path::Path,
+    repo: &str,
+    pane_id: &str,
+    params: &BrowserInspectParams,
+) -> Result<BrowserElementPick, String> {
+    validate_id(pane_id)?;
+    #[cfg(target_os = "macos")]
+    {
+        use crate::desktop::instance::{reach_owner, Request};
+        let owner = reach_owner(dir, BROWSE_HELLO)
+            .ok_or("Waylode is not running, so there is no open browser session to inspect")?;
+        let request = Request::BrowserRead {
+            id: next_browser_read_id("inspect"),
+            repo: repo.to_owned(),
+            action: "inspect".to_owned(),
+            pane_id: Some(pane_id.to_owned()),
+            selector: params.selector.clone(),
+            query: params.query.clone(),
+            x: params.x,
+            y: params.y,
+            viewport_width: params.viewport_width,
+            viewport_height: params.viewport_height,
+            stack_index: params.stack_index,
+            ancestor_depth: params.ancestor_depth,
+            frame_url: params.frame_url.clone(),
+            shadow_host: params.shadow_host.clone(),
+        };
+        let value = owner.browser_read(&request, BROWSER_INSPECT_DEADLINE)?;
+        serde_json::from_value(value).map_err(|error| {
+            format!("Waylode returned an unexpected browser inspect payload: {error}")
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (dir, repo, params);
+        Err(UNSUPPORTED.to_owned())
+    }
+}
+
+/// Asks the running desktop owner to capture a viewport PNG snapshot of
+/// `pane_id` owned by canonical worktree `repo`, returning the `0600` scratch
+/// file path.
+pub fn ask_app_to_browser_snapshot(
+    dir: &std::path::Path,
+    repo: &str,
+    pane_id: &str,
+) -> Result<String, String> {
+    validate_id(pane_id)?;
+    #[cfg(target_os = "macos")]
+    {
+        use crate::desktop::instance::{reach_owner, Request};
+        let owner = reach_owner(dir, BROWSE_HELLO)
+            .ok_or("Waylode is not running, so there is no open browser session to snapshot")?;
+        let request = Request::BrowserRead {
+            id: next_browser_read_id("snapshot"),
+            repo: repo.to_owned(),
+            action: "snapshot".to_owned(),
+            pane_id: Some(pane_id.to_owned()),
+            selector: None,
+            query: None,
+            x: None,
+            y: None,
+            viewport_width: None,
+            viewport_height: None,
+            stack_index: None,
+            ancestor_depth: None,
+            frame_url: None,
+            shadow_host: None,
+        };
+        let value = owner.browser_read(&request, BROWSER_SNAPSHOT_DEADLINE)?;
+        value
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| "Waylode returned an unexpected browser snapshot payload".to_owned())
     }
     #[cfg(not(target_os = "macos"))]
     {

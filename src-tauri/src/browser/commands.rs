@@ -34,10 +34,16 @@ pub async fn cmd_browser_open(
     id: String,
     url: String,
     bounds: Bounds,
+    repo_path: Option<String>,
 ) -> Result<(), String> {
     validate_id(&id)?;
     bounds.validate()?;
     let url = loadable(&url)?;
+    let canonical_repo = repo_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| super::canonical_repo_root(std::path::Path::new(raw)));
     // wry reports no failed navigation, so whether anything answers there is
     // asked first, and said before the load (`browser::unreachable_event`).
     // A check that could not run says nothing.
@@ -50,7 +56,7 @@ pub async fn cmd_browser_open(
         .ok()
         .flatten()
     };
-    imp::open(app, id, url, bounds, unreachable).await
+    imp::open(app, id, url, bounds, canonical_repo, unreachable).await
 }
 
 /// Moves or resizes session `id`'s pane.
@@ -187,6 +193,20 @@ pub async fn cmd_browser_discover_local_servers(
     .map_err(|e| e.message)
 }
 
+/// Serves a synchronous read-only [`crate::desktop::instance::Request::BrowserRead`]
+/// over the single-instance mailbox on behalf of `waylode-mcp`.
+///
+/// Re-checks repository trust and canonical worktree ownership before touching
+/// any native `WKWebView`, delegating directly to `browser::list_panes_for_repo`,
+/// `browser::inspect_point`, and `browser::snapshot_png`.
+#[cfg(target_os = "macos")]
+pub fn serve_browser_read(
+    app: &AppHandle,
+    request: &crate::desktop::instance::Request,
+) -> Result<serde_json::Value, String> {
+    imp::serve_browser_read(app, request)
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::super::{self as browser, Bounds, BrowserError, EventSink, PaneEvent, EVENT};
@@ -221,6 +241,7 @@ mod imp {
         id: String,
         url: String,
         bounds: Bounds,
+        repo_path: Option<String>,
         unreachable: Option<PaneEvent>,
     ) -> Result<(), String> {
         report(&app, unreachable);
@@ -228,7 +249,8 @@ mod imp {
             let window = app
                 .get_webview_window("main")
                 .ok_or("the main window is not open")?;
-            browser::open(&window, &id, &url, bounds, Some(sink(app))).map_err(text)
+            browser::open_for_repo(&window, &id, &url, bounds, repo_path, Some(sink(app)))
+                .map_err(text)
         })
         .await
     }
@@ -254,7 +276,9 @@ mod imp {
         on_main_thread(app, move |_| {
             browser::with_webview(&id, |webview| webview.load_url(&url))
                 .map_err(text)?
-                .map_err(|e| format!("the page could not be loaded: {e}"))
+                .map_err(|e| format!("the page could not be loaded: {e}"))?;
+            browser::update_url(&id, &url);
+            Ok(())
         })
         .await
     }
@@ -369,6 +393,144 @@ mod imp {
         .await
         .map_err(|e| e.message)
     }
+
+    fn run_on_main_sync<T: Send + 'static>(
+        app: &AppHandle,
+        f: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        app.run_on_main_thread(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+                .unwrap_or_else(|_| Err("the main-thread browser read panicked".to_string()));
+            let _ = tx.send(outcome);
+        })
+        .map_err(|error| format!("could not schedule browser read on main thread: {error}"))?;
+        rx.recv_timeout(std::time::Duration::from_secs(4))
+            .map_err(|error| format!("browser read on main thread timed out: {error}"))?
+    }
+
+    pub fn serve_browser_read(
+        app: &AppHandle,
+        request: &crate::desktop::instance::Request,
+    ) -> Result<serde_json::Value, String> {
+        use crate::desktop::instance::Request;
+        let Request::BrowserRead {
+            repo,
+            action,
+            pane_id,
+            selector,
+            query,
+            x,
+            y,
+            viewport_width,
+            viewport_height,
+            stack_index,
+            ancestor_depth,
+            frame_url,
+            shadow_host,
+            ..
+        } = request
+        else {
+            return Err("not a browser read request".into());
+        };
+        crate::repository_trust::require(std::path::Path::new(repo))
+            .map_err(crate::ipc_error::CommandError::into_message)?;
+        let canonical_repo = browser::canonical_repo_root(std::path::Path::new(repo))
+            .ok_or_else(|| format!("{repo} is not inside a git repository"))?;
+
+        match action.as_str() {
+            "list" => {
+                let repo_filter = canonical_repo;
+                let panes = run_on_main_sync(app, move || {
+                    browser::list_panes_for_repo(&repo_filter).map_err(text)
+                })?;
+                serde_json::to_value(panes).map_err(|error| error.to_string())
+            }
+            "inspect" => {
+                let pane_id = pane_id
+                    .as_deref()
+                    .ok_or("browser inspect requires pane_id")?
+                    .to_owned();
+                browser::validate_id(&pane_id)?;
+                let (norm_x, norm_y) = match (x, y, viewport_width, viewport_height) {
+                    (None, None, None, None) => (0.5, 0.5),
+                    (Some(px), Some(py), Some(vw), Some(vh)) => browser::validate_inspect_point(
+                        f64::from(*px),
+                        f64::from(*py),
+                        f64::from(*vw),
+                        f64::from(*vh),
+                    )?,
+                    _ => {
+                        return Err(
+                            "inspect coordinates require x, y, viewport_width, and viewport_height together"
+                                .into(),
+                        );
+                    }
+                };
+                let options = browser::InspectPointOptions {
+                    stack_index: stack_index.unwrap_or(0).min(32),
+                    ancestor_depth: ancestor_depth.unwrap_or(0).min(32),
+                    selector: browser::sanitize_inspect_option(selector.clone(), 512),
+                    query: browser::sanitize_inspect_option(query.clone(), 256),
+                    frame_url: browser::sanitize_inspect_option(
+                        frame_url.clone(),
+                        browser::MAX_URL_CHARS,
+                    ),
+                    shadow_host: browser::sanitize_inspect_option(shadow_host.clone(), 256),
+                };
+                let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
+                let repo_filter = canonical_repo;
+                run_on_main_sync(app, move || {
+                    browser::pane_owned_by(&pane_id, &repo_filter).map_err(text)?;
+                    browser::inspect_point(
+                        &pane_id,
+                        norm_x,
+                        norm_y,
+                        &options,
+                        Box::new(move |outcome| {
+                            let _ = sender.send(outcome);
+                        }),
+                    )
+                    .map_err(text)
+                })?;
+                let raw = receiver
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .map_err(|error| format!("browser element inspection timed out: {error}"))??;
+                let pick = browser::parse_evaluated_element_pick(&raw)?;
+                serde_json::to_value(pick).map_err(|error| error.to_string())
+            }
+            "snapshot" => {
+                let pane_id = pane_id
+                    .as_deref()
+                    .ok_or("browser snapshot requires pane_id")?
+                    .to_owned();
+                browser::validate_id(&pane_id)?;
+                let (sender, receiver) =
+                    std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
+                let repo_filter = canonical_repo;
+                let pane_for_main = pane_id.clone();
+                run_on_main_sync(app, move || {
+                    browser::pane_owned_by(&pane_for_main, &repo_filter).map_err(text)?;
+                    browser::snapshot_png(
+                        &pane_for_main,
+                        Box::new(move |outcome| {
+                            let _ = sender.send(outcome);
+                        }),
+                    )
+                    .map_err(text)
+                })?;
+                let bytes = receiver
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .map_err(|error| format!("browser snapshot timed out: {error}"))??;
+                let path =
+                    crate::terminal::scratch_media::write_scratch_png("browser", &pane_id, &bytes)?;
+                Ok(serde_json::json!({
+                    "path": path.to_string_lossy().into_owned(),
+                }))
+            }
+            other => Err(format!("unsupported browser read action: {other}")),
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -385,6 +547,7 @@ mod imp {
         _: String,
         _: String,
         _: Bounds,
+        _: Option<String>,
         _: Option<PaneEvent>,
     ) -> Result<(), String> {
         Err(UNSUPPORTED.into())
@@ -451,7 +614,7 @@ mod tests {
         for (command, call) in [
             (
                 "cmd_browser_open",
-                "imp::open(app, id, url, bounds, unreachable)",
+                "imp::open(app, id, url, bounds, canonical_repo, unreachable)",
             ),
             (
                 "cmd_browser_navigate",
