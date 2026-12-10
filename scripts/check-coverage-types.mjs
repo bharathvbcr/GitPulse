@@ -237,6 +237,7 @@ export const CONTRACTS = Object.freeze([
   { label: "ci-local", rustPath: rust("ci_local.rs"), tsPath: ts("github", "types.ts"), structs: ["CiLocalReport"] },
   { label: "workflows", rustPath: rust("github", "actions.rs"), tsPath: ts("github", "types.ts"), structs: ["WorkflowsReport"] },
   { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestDetail", "PullRequestDiff"] },
+  { label: "github-diff-cache", rustPath: rust("github", "diff_cache.rs"), tsPath: ts("github", "types.ts"), structs: ["PrDiffFileManifestEntry", "PrDiffManifest", "PrDiffFileChunk"] },
   // Firebase deployment state. `RolloutCommit.hash` is the join key to local
   // history, so a rename there would silently stop every commit matching and
   // render as "nothing is deployed" rather than as an error.

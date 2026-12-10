@@ -347,6 +347,7 @@ pub fn run() {
         .manage(workbench::WorkbenchState::default())
         .manage(mavi::MaviState::default())
         .manage(mods::ModsState::load_default())
+        .manage(crate::github::diff_cache::PrDiffIndexCache::default())
         .setup(|app| {
             use tauri::Manager as _;
             // On Windows/Linux, `tauri_plugin_single_instance` establishes
@@ -832,6 +833,8 @@ pub fn run() {
             cmd_github_open_pr_worktree,
             cmd_github_pr_view,
             cmd_github_pr_diff,
+            cmd_github_pr_diff_manifest,
+            cmd_github_pr_diff_file_chunk,
             cmd_github_pr_action,
             cmd_github_workflows,
             cmd_firebase_status,

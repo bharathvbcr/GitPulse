@@ -22,6 +22,14 @@ import { findMatches, hasUnboundedNesting, matchLabel } from "../text/lineSearch
 import { detectLanguageFromPath } from "../files/syntaxHighlight";
 import type { RailEntry } from "./fileRail";
 import { wallClockBudget } from "../testing/wallClock";
+import {
+  computeDiffDocument,
+  computeUnifiedPatchModel,
+  type DiffWorkerRequest,
+  type DiffWorkerResponse,
+} from "./diffWorker";
+import { DiffRequestCancelledError, DiffWorkerClient, type WorkerLike } from "./diffWorkerClient";
+import { computeVariableWindow, VariableHeightIndex } from "../dom/virtualWindow";
 
 /** Nested-quantifier search patterns, kept out of this file so CodeQL does not treat them as a regex. */
 function nestedQuantifierSearchPatterns(): string[] {
@@ -715,6 +723,107 @@ describe("performance bounds", () => {
       expect(result.matches).toHaveLength(400_000);
       expect(result.truncated).toBe(false);
       expectWithinBudget(performance.now() - started, 400, "findMatches: 400k lines");
+    },
+    STRESS_TIMEOUT_MS,
+  );
+
+  it(
+    "completes worker RPC round-trips with monotonic cancellation on rapid switches",
+    async () => {
+      const rawLarge = randomDiff(401, 60, 15, 40);
+      const mockWorker: WorkerLike = {
+        onmessage: null,
+        onerror: null,
+        postMessage(req: DiffWorkerRequest) {
+          queueMicrotask(() => {
+            if (!mockWorker.onmessage) return;
+            const res: DiffWorkerResponse =
+              req.kind === "parseDiff"
+                ? { id: req.id, kind: "parseDiff", ok: true, result: computeDiffDocument(req.raw, req.maxLines) }
+                : { id: req.id, kind: "parsePatch", ok: true, result: computeUnifiedPatchModel(req.patch) };
+            mockWorker.onmessage({ data: res } as MessageEvent<DiffWorkerResponse>);
+          });
+        },
+        terminate() {},
+      };
+      const client = new DiffWorkerClient({ createWorker: () => mockWorker });
+      const started = performance.now();
+
+      const stale = client.parseDiff(rawLarge, 300_000);
+      client.cancel(stale.id);
+      const latest = client.parseDiff(rawLarge, 300_000);
+
+      await expect(stale.promise).rejects.toBeInstanceOf(DiffRequestCancelledError);
+      const doc = await latest.promise;
+      expect(doc.outline.files).toHaveLength(60);
+      expect(doc.lines.length).toBeGreaterThan(30_000);
+      expectWithinBudget(performance.now() - started, 600, "worker round-trip: 30k+ lines");
+      client.dispose();
+    },
+    STRESS_TIMEOUT_MS,
+  );
+
+  it(
+    "stitches chunked file patches and precomputes hunk offsets in linear time",
+    () => {
+      const chunks: string[] = [];
+      const hunksPerChunk = 25;
+      const linesPerHunk = 40;
+      for (let c = 0; c < 12; c += 1) {
+        const parts: string[] = [];
+        if (c === 0) {
+          parts.push("diff --git a/src/massive.ts b/src/massive.ts", "--- a/src/massive.ts", "+++ b/src/massive.ts");
+        }
+        for (let h = 0; h < hunksPerChunk; h += 1) {
+          const base = (c * hunksPerChunk + h) * linesPerHunk + 1;
+          parts.push(`@@ -${base},${linesPerHunk} +${base},${linesPerHunk} @@`);
+          for (let l = 0; l < linesPerHunk; l += 1) {
+            parts.push(l % 2 === 0 ? `+export const v_${base + l} = ${base + l};` : ` const keep_${base + l} = true;`);
+          }
+        }
+        chunks.push(parts.join("\n"));
+      }
+
+      const started = performance.now();
+      const stitched = chunks.join("\n");
+      const model = computeUnifiedPatchModel(stitched);
+      expect(model.files).toHaveLength(1);
+      expect(model.files[0].hunks).toHaveLength(hunksPerChunk * 12);
+      expect(model.files[0].totalLines).toBe(hunksPerChunk * 12 * linesPerHunk);
+      // Verify precomputed O(1) hunk offsets are monotonic and exact.
+      let expectedOffset = 0;
+      for (const hunk of model.files[0].hunks) {
+        expect(hunk.startLineOffset).toBe(expectedOffset);
+        expectedOffset += hunk.lines.length;
+      }
+      expectWithinBudget(performance.now() - started, 400, "chunked file stitching: 12k lines / 300 hunks");
+    },
+    STRESS_TIMEOUT_MS,
+  );
+
+  it(
+    "windows 20,000 variable-height wrapped rows smoothly without full-list mount",
+    () => {
+      const totalRows = 20_000;
+      const started = performance.now();
+      const index = new VariableHeightIndex(totalRows, 20);
+      for (let i = 0; i < totalRows; i += 1) {
+        if (i % 5 === 0) index.setHeight(i, 60);
+        else if (i % 3 === 0) index.setHeight(i, 40);
+      }
+
+      let maxMounted = 0;
+      const steps = 200;
+      for (let s = 0; s < steps; s += 1) {
+        const scrollTop = (index.totalHeight / steps) * s;
+        const win = computeVariableWindow(index, scrollTop, 720, 12);
+        const mounted = win.end - win.start;
+        if (mounted > maxMounted) maxMounted = mounted;
+        expect(win.offsetTop).toBe(index.offsetOf(win.start));
+      }
+      expect(maxMounted).toBeGreaterThan(0);
+      expect(maxMounted).toBeLessThan(120);
+      expectWithinBudget(performance.now() - started, 250, "variable-height virtual scroll: 20k rows");
     },
     STRESS_TIMEOUT_MS,
   );

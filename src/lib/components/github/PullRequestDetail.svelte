@@ -22,7 +22,8 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type { PrDiffManifest, PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import { fetchPrDiffFileChunk, fetchPrDiffLegacy, fetchPrDiffManifest } from "../../github/prDiff";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -172,7 +173,8 @@
     );
   }
   let activeTab = $state<"overview" | "files">("overview");
-  let diff = $state<PullRequestDiff | null>(null);
+  let diffManifest = $state<PrDiffManifest | null>(null);
+  let legacyDiff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
@@ -215,24 +217,40 @@
   }
 
   async function loadDiff(force = false) {
-    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (!force && loadedDiffKey === key && diff !== null) return;
+    const headOid = detail?.head_oid ?? "";
+    const key = `${repoPath}:${number}:${headOid}`;
+    if (!force && loadedDiffKey === key && (diffManifest !== null || legacyDiff !== null)) return;
     diffGuard?.cancel();
     const guard = createAsyncGuard();
     diffGuard = guard;
     diffLoading = true;
     diffError = null;
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
-      if (guard.isLive()) {
-        diff = next;
-        loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+      if (headOid) {
+        const nextManifest = await fetchPrDiffManifest(repoPath, number, headOid);
+        if (guard.isLive()) {
+          diffManifest = nextManifest;
+          legacyDiff = null;
+          loadedDiffKey = `${repoPath}:${number}:${headOid}`;
+        }
+      } else {
+        const nextLegacy = await fetchPrDiffLegacy(repoPath, number);
+        if (guard.isLive()) {
+          legacyDiff = nextLegacy;
+          diffManifest = null;
+          loadedDiffKey = `${repoPath}:${number}:${headOid}`;
+        }
       }
     } catch (error) {
       if (guard.isLive()) diffError = failure("load", `#${number} files`, error);
     } finally {
       if (guard.isLive()) diffLoading = false;
     }
+  }
+
+  function loadPrFileChunk(filePath: string, startLine: number, maxLines: number) {
+    const headOid = detail?.head_oid ?? "";
+    return fetchPrDiffFileChunk(repoPath, number, headOid, filePath, startLine, maxLines);
   }
 
   function selectTab(tab: "overview" | "files") {
@@ -244,7 +262,8 @@
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
     activeTab = "overview";
-    diff = null;
+    diffManifest = null;
+    legacyDiff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
@@ -318,14 +337,14 @@
       </button>
     </div>
     {#if activeTab === "files"}
-      {#if diffLoading && !diff}
+      {#if diffLoading && !diffManifest && !legacyDiff}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
         <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
           <span>{diffError}</span>
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
-      {:else if diff}
+      {:else if diffManifest || legacyDiff}
         {#if prComments.length > 0}
           <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
             <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
@@ -364,9 +383,11 @@
           </div>
         {/if}
         <UnifiedPatchView
-          patch={diff.patch}
-          truncated={diff.truncated}
-          totalBytes={diff.total_bytes}
+          manifest={diffManifest}
+          loadFileChunk={diffManifest ? loadPrFileChunk : undefined}
+          patch={legacyDiff?.patch ?? ""}
+          truncated={legacyDiff?.truncated ?? false}
+          totalBytes={diffManifest?.total_bytes ?? legacyDiff?.total_bytes}
           emptyMessage="No textual file changes in this pull request."
           comments={prComments}
           onAddComment={addPrComment}

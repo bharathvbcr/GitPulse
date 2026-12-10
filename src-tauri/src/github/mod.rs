@@ -1,12 +1,14 @@
 use crate::analyzer::deps::severity_rank;
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::engine::process::{
-    capture_command, classify_tool_probe, run_command_in, CapturedOutput, RunError, ToolProbe,
+    build_capture_command, capture_command, classify_tool_probe, run_command_in, spawn_streaming,
+    CapturedOutput, RunError, ToolProbe,
 };
 use crate::ipc_error::CommandError;
 pub mod actions;
 pub mod avatars;
 pub mod ci_watch_playbook;
+pub mod diff_cache;
 pub mod forge;
 pub mod outcome;
 pub mod pr_worktree;
@@ -2970,6 +2972,123 @@ pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
         truncated: true,
         total_bytes,
     }
+}
+
+/// Streams `gh pr diff <number> --color=never` stdout directly into the bounded
+/// [`diff_cache::PrDiffIndexCache`] without buffering the full diff string or
+/// truncating files past 512 KB.
+pub fn get_or_index_pr_diff(
+    repo_path: &str,
+    number: u64,
+    head_oid: &str,
+    cache: &diff_cache::PrDiffIndexCache,
+) -> Result<std::sync::Arc<diff_cache::IndexedPrDiff>, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let trimmed_oid = head_oid.trim().to_string();
+    let cache_key = diff_cache::PrDiffCacheKey::new(repo_path, number, &trimmed_oid);
+    if let Some(hit) = cache.get(&cache_key) {
+        return Ok(hit);
+    }
+
+    let repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let num_str = number.to_string();
+    let args = gh_argv(&remote, &pr_diff_leading_args(&num_str));
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let mut cmd = build_capture_command(
+        "gh",
+        &arg_refs,
+        Some(&repo),
+        &[],
+        path_var.as_deref(),
+        home.as_deref(),
+    );
+    let mut child = spawn_streaming(&mut cmd, "gh", Duration::from_secs(120))?;
+    // Close stdin so `gh` never blocks waiting for interactive input.
+    let _ = child.take_stdin();
+
+    let stdout = child
+        .take_stdout()
+        .ok_or_else(|| CommandError::plain("Failed to capture gh pr diff stdout pipe"))?;
+    let stderr = child.take_stderr();
+
+    let stderr_handle = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        if let Some(err_pipe) = stderr {
+            let _ = err_pipe
+                .take((MAX_GH_ERROR_BYTES.saturating_mul(2)) as u64)
+                .read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let index_result = diff_cache::index_diff_reader(number, trimmed_oid, stdout);
+    let status = child
+        .wait_and_reap()
+        .map_err(|e| CommandError::plain(format!("Failed waiting for gh pr diff: {e}")))?;
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+    if !status.success() {
+        let stderr_text = bounded_error(String::from_utf8_lossy(&stderr_bytes).trim().to_string());
+        if stderr_text.is_empty() {
+            return Err(format!("gh pr diff failed with status {}", status).into());
+        }
+        return Err(stderr_text.into());
+    }
+
+    let indexed = std::sync::Arc::new(index_result.map_err(CommandError::from)?);
+    cache.insert(cache_key, std::sync::Arc::clone(&indexed));
+    Ok(indexed)
+}
+
+/// Returns the complete file manifest for a pull request diff without 512 KB
+/// truncation.
+pub fn fetch_pull_request_diff_manifest(
+    repo_path: &str,
+    number: u64,
+    head_oid: &str,
+    cache: &diff_cache::PrDiffIndexCache,
+) -> Result<diff_cache::PrDiffManifest, CommandError> {
+    let indexed = get_or_index_pr_diff(repo_path, number, head_oid, cache)?;
+    Ok(indexed.manifest())
+}
+
+/// Returns one bounded (<256 KB) line chunk for a single file within a cached
+/// pull request diff.
+pub fn fetch_pull_request_diff_file_chunk(
+    repo_path: &str,
+    number: u64,
+    head_oid: &str,
+    file_path: &str,
+    start_line: usize,
+    max_lines: usize,
+    cache: &diff_cache::PrDiffIndexCache,
+) -> Result<diff_cache::PrDiffFileChunk, CommandError> {
+    let indexed = get_or_index_pr_diff(repo_path, number, head_oid, cache)?;
+    indexed
+        .read_file_chunk(file_path, start_line, max_lines)
+        .map_err(CommandError::from)
+}
+
+/// Thin compatibility wrapper over [`PrDiffIndexCache`] for callers expecting
+/// the legacy single-string [`PullRequestDiff`] payload.
+pub fn fetch_pull_request_diff_cached(
+    repo_path: &str,
+    number: u64,
+    cache: &diff_cache::PrDiffIndexCache,
+) -> Result<PullRequestDiff, CommandError> {
+    let indexed = get_or_index_pr_diff(repo_path, number, "", cache)?;
+    indexed.read_legacy_diff().map_err(CommandError::from)
 }
 
 /// Fetches the unified diff for one pull request via `gh pr diff`. Read-only.

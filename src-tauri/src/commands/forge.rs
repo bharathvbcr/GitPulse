@@ -194,8 +194,48 @@ pub async fn cmd_github_pr_view(
 pub async fn cmd_github_pr_diff(
     repo_path: String,
     number: u64,
+    cache: tauri::State<'_, crate::github::diff_cache::PrDiffIndexCache>,
 ) -> Result<crate::github::PullRequestDiff, IpcError> {
-    off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
+    let cache = cache.inner().clone();
+    off_thread(move || crate::github::fetch_pull_request_diff_cached(&repo_path, number, &cache))
+        .await
+}
+
+/// Streams and indexes the full PR diff into the bounded LRU cache and returns
+/// the complete file manifest without 512 KB truncation.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_diff_manifest(
+    repo_path: String,
+    number: u64,
+    head_oid: String,
+    cache: tauri::State<'_, crate::github::diff_cache::PrDiffIndexCache>,
+) -> Result<crate::github::diff_cache::PrDiffManifest, IpcError> {
+    let cache = cache.inner().clone();
+    off_thread(move || {
+        crate::github::fetch_pull_request_diff_manifest(&repo_path, number, &head_oid, &cache)
+    })
+    .await
+}
+
+/// Reads one bounded (<256 KB) line slice of a single file from the indexed PR
+/// diff cache.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_diff_file_chunk(
+    repo_path: String,
+    number: u64,
+    head_oid: String,
+    file_path: String,
+    start_line: usize,
+    max_lines: usize,
+    cache: tauri::State<'_, crate::github::diff_cache::PrDiffIndexCache>,
+) -> Result<crate::github::diff_cache::PrDiffFileChunk, IpcError> {
+    let cache = cache.inner().clone();
+    off_thread(move || {
+        crate::github::fetch_pull_request_diff_file_chunk(
+            &repo_path, number, &head_oid, &file_path, start_line, max_lines, &cache,
+        )
+    })
+    .await
 }
 
 /// Creates, reviews or merges a pull request through gh. Each is published
@@ -205,7 +245,9 @@ pub async fn cmd_github_pr_diff(
 pub async fn cmd_github_pr_action(
     repo_path: String,
     action: crate::github::PrAction,
+    cache: tauri::State<'_, crate::github::diff_cache::PrDiffIndexCache>,
 ) -> Result<Guarded<String>, IpcError> {
+    let cache = cache.inner().clone();
     off_thread(move || {
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
@@ -213,10 +255,17 @@ pub async fn cmd_github_pr_action(
             crate::github::PrAction::Create { .. } => GitReader::current_branch(&repo_path)?,
             _ => None,
         };
+        let evict_number = match &action {
+            crate::github::PrAction::Merge { number, .. } => Some(*number),
+            _ => None,
+        };
         let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
         let output = crate::github::run_pr_action(&repo_path, &argv)?;
+        if let Some(number) = evict_number {
+            cache.evict_pr(&repo_path, number);
+        }
         Ok(Guarded { policy, output })
     })
     .await
