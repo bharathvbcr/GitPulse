@@ -123,15 +123,15 @@
       "files": {
         "Cargo.toml": "19fe6b2e033a138cae83c07ceaa69324cc2b8620f3ddb778b4173f62e7fed5ef",
         "src/blame.rs": "9cd2ffce6f97e50de4c4dd68a79f8ee91a6ba4a25148188a94dbe8958ce1a804",
-        "src/blast.rs": "e247834bfb4a0d826c96450c6a9f2a7f83d7da3208d0db3687b9b477d5ea0641",
+        "src/blast.rs": "da9e319eece1d37e10e3b19080a5fcbf37ca8bed3aa62857c3bc05a6878934c8",
         "src/blob.rs": "e8d2ae69a1148d3c53a4318928d51637cdfb264976b89e3c572ef08d8b1ca147",
         "src/budget.rs": "62c98d69b2c40510912f31e4082b74ca60fe85cfc44a849c26c204fd50ecbb3a",
         "src/change.rs": "f122eaa196510f06129fae65761a73f3625132180f3a322b8b89d034961661c9",
         "src/history.rs": "b62c9432180efebeb2d3a8112a40e58d9a520c1c10f37b34e1198b522d54ee26",
         "src/join.rs": "8a57dd32862a44e48145de925f29a0a505a3e0d8dee24b7cf17a432513099474",
-        "src/lib.rs": "2ae65415075418d1eeadfe532641aab77e4aac5ac417a6e391479d17fd22f6d3",
+        "src/lib.rs": "46e9cb8ae1bc4c8795af66af853078d996fd1d23e3d5ed76be8b0a13b3506181",
         "src/rank.rs": "631608b67f47f95c5c1f474385f9ae6b2a797806b7a114200c12c414651d126f",
-        "src/suspects.rs": "fcf60e64226a05ce35c15e4a02b4e32bee82a055785400a9ef6c506a5cb432f7"
+        "src/suspects.rs": "8200b904cf831ceadd1199203f15d2962f6a55a74a462d8425fb737cb460ffc6"
       }
     },
     {
@@ -158,7 +158,7 @@
       ],
       "files": {
         "Cargo.toml": "36ed32cbba5bbb6b8630202bd9e27fa603685e6dc8531a9f9de21946d3e1a286",
-        "src/lib.rs": "1aeb7d303684086b07650f2eeda4df8a8462d440ca2b358c8dcfd4004c4391ee"
+        "src/lib.rs": "b50039c2f1bce52499e98cefb2d82dfad0d75b0755cc375fa08005aa5389bdab"
       }
     },
     {
