@@ -54,10 +54,13 @@
 
 use super::debouncer::Registration;
 use super::skip::PollSkip;
-use super::{event_has_signal, is_worktree_root, IgnoreRules};
+use super::{
+    event_has_signal, is_other_checkout_state, is_turn_checkpoint_ref, is_worktree_root,
+    IgnoreRules,
+};
 use crate::engine::git_reader::FileStatus;
 use notify::{Event, RecursiveMode};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 /// How the worktree root is registered. Recursive only where the backend's
@@ -262,18 +265,68 @@ impl EventFilter {
         })
     }
 
+    /// True when `event` belongs strictly to a linked worktree's shared
+    /// `common_dir` (outside both the worktree root and this worktree's own
+    /// `git_dir`) and every path is unrelated sibling/shared noise
+    /// (`is_other_checkout_state`, `is_turn_checkpoint_ref`, `objects/`, or
+    /// `logs/`).
+    ///
+    /// Such events cannot affect this worktree's `git status` and must neither
+    /// bump `PollSkip` nor enter the debounce loop. Events with `Flag::Rescan`,
+    /// no paths, or any path under the worktree root or own `git_dir` always
+    /// return `false` so `PollSkip::event()` runs unconditionally before any
+    /// `.gitignore` or worktree-path filtering.
+    fn is_ignorable_common_dir_event(&self, event: &Event) -> bool {
+        if self.internal_roots.len() < 2 || event.need_rescan() || event.paths.is_empty() {
+            return false;
+        }
+        let git_dir = &self.internal_roots[0];
+        let common_dir = &self.internal_roots[1];
+        if git_dir == common_dir {
+            return false;
+        }
+        let root_canonical = self.root_canonical.as_deref();
+        event.paths.iter().all(|path| {
+            if path.components().any(|c| matches!(c, Component::ParentDir)) {
+                return false;
+            }
+            if is_worktree_root(path, &self.root, root_canonical)
+                || path.starts_with(&self.root)
+                || root_canonical.is_some_and(|root| path.starts_with(root))
+                || path.starts_with(git_dir)
+            {
+                return false;
+            }
+            let Ok(relative) = path.strip_prefix(common_dir) else {
+                return false;
+            };
+            let Some(first) = relative.components().next() else {
+                // `path == common_dir` itself: cannot tell which child changed.
+                return false;
+            };
+            let first_str = first.as_os_str().to_str();
+            matches!(first_str, Some("objects" | "logs"))
+                || is_other_checkout_state(path, &self.internal_roots)
+                || is_turn_checkpoint_ref(path, &self.internal_roots)
+        })
+    }
+
     /// Whether `res` is handed to the debounce loop. Runs on the backend's
     /// thread: it spawns nothing and takes only the rule set's read lock.
     pub(crate) fn admit(&self, res: &Result<Event, notify::Error>) -> bool {
         if !self.recursive {
             return true;
         }
+        let Ok(event) = res else {
+            self.skip.event();
+            return true;
+        };
+        if self.is_ignorable_common_dir_event(event) {
+            return false;
+        }
         // Whatever this is, the poll may not skip on the strength of a read
         // that began before it. Nothing below may influence that.
         self.skip.event();
-        let Ok(event) = res else {
-            return true;
-        };
         let rules = Arc::clone(&self.rules.read().unwrap_or_else(PoisonError::into_inner));
         #[cfg(test)]
         self.examined.fetch_add(
@@ -504,5 +557,131 @@ mod tests {
         assert!(!filter.admit(&write(root.join("gen/.gitignore"))));
         assert!(!filter.admit(&write(root.join("node_modules/pkg/.gitignore"))));
         assert!(filter.admit(&write(root.join("src/.gitignore"))));
+    }
+
+    fn linked_filter() -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        Arc<EventFilter>,
+    ) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let common = base.join("main/.git");
+        let git_dir = common.join("worktrees/quiet");
+        let work_root = base.join("quiet-wt");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&work_root).unwrap();
+        let filter = EventFilter::new(
+            Some(&work_root),
+            vec![git_dir.clone(), common.clone()],
+            RecursiveMode::Recursive,
+        );
+        (temp, work_root, git_dir, common, filter)
+    }
+
+    #[test]
+    fn linked_worktree_suppresses_poll_skip_for_unrelated_common_dir_events() {
+        let (_temp, _work_root, _git_dir, common, filter) = linked_filter();
+        let suppressed_paths = [
+            ("sibling index", common.join("worktrees/sibling/index")),
+            (
+                "sibling index.lock",
+                common.join("worktrees/sibling/index.lock"),
+            ),
+            ("sibling reflog", common.join("worktrees/sibling/logs/HEAD")),
+            ("main checkout index", common.join("index")),
+            ("main checkout index.lock", common.join("index.lock")),
+            ("main checkout HEAD", common.join("HEAD")),
+            ("main checkout HEAD.lock", common.join("HEAD.lock")),
+            ("common loose object", common.join("objects/ab/cdef012345")),
+            (
+                "common pack object",
+                common.join("objects/pack/pack-1234.pack"),
+            ),
+            ("common reflog", common.join("logs/refs/heads/main")),
+            (
+                "turn checkpoint ref",
+                common.join("refs/gitpulse/turns/0123456789abcdef/0001"),
+            ),
+            (
+                "turn checkpoint ref lock",
+                common.join("refs/gitpulse/turns/0123456789abcdef/0001.lock"),
+            ),
+        ];
+
+        for (label, path) in suppressed_paths {
+            let before = filter.skip().epoch_now();
+            assert!(!filter.admit(&write(path)), "{label} must not be forwarded");
+            assert_eq!(
+                filter.skip().epoch_now(),
+                before,
+                "{label} must leave quiet linked worktree PollSkip epoch unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn linked_worktree_bumps_poll_skip_for_shared_state_and_local_events() {
+        let (_temp, work_root, git_dir, common, filter) = linked_filter();
+        with_rules(&filter, &["gen"]);
+
+        let rescan = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        let mixed = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+            .add_path(common.join("objects/ab/cdef"))
+            .add_path(common.join("refs/heads/main"));
+
+        let cases: Vec<(&str, Result<Event, notify::Error>, bool)> = vec![
+            ("common config", write(common.join("config")), true),
+            (
+                "common info/exclude",
+                write(common.join("info/exclude")),
+                true,
+            ),
+            (
+                "common packed-refs",
+                write(common.join("packed-refs")),
+                true,
+            ),
+            (
+                "active branch ref",
+                write(common.join("refs/heads/main")),
+                true,
+            ),
+            (
+                "gitpulse ops ref",
+                write(common.join("refs/gitpulse/ops/1")),
+                true,
+            ),
+            ("common dir itself", write(common.clone()), false),
+            ("own git_dir index", write(git_dir.join("index")), true),
+            (
+                "own git_dir index.lock",
+                write(git_dir.join("index.lock")),
+                false,
+            ),
+            (
+                "worktree ignored dir (must still bump PollSkip)",
+                write(work_root.join("gen/out.o")),
+                false,
+            ),
+            ("worktree file", write(work_root.join("src/lib.rs")), true),
+            ("worktree root", write(work_root.clone()), true),
+            ("mixed object + ref", Ok(mixed), true),
+            ("Flag::Rescan", Ok(rescan), true),
+            ("backend error", Err(notify::Error::generic("lost")), true),
+            ("path-less event", Ok(Event::new(EventKind::Other)), true),
+        ];
+
+        for (label, event, expected_admit) in cases {
+            let before = filter.skip().epoch_now();
+            assert_eq!(filter.admit(&event), expected_admit, "{label}: admit");
+            assert_eq!(
+                filter.skip().epoch_now(),
+                before + 1,
+                "{label}: must bump PollSkip epoch"
+            );
+        }
     }
 }
