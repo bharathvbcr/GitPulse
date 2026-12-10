@@ -104,13 +104,8 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version-file: package.json
-
-      - name: Install Frontend Dependencies
-        run: bun install --frozen-lockfile
+      - name: Setup Bun and Install Frontend Dependencies
+        uses: ./.github/actions/setup-bun-cached
 
       - name: Frontend Coverage (Vitest + v8)
         run: bun run coverage
@@ -129,15 +124,23 @@ jobs:
           path: coverage/lcov.info
           if-no-files-found: error
 
+      - name: Install Core Package Dependencies (waylode-core)
+        uses: ./.github/actions/setup-bun-cached
+        with:
+          working-directory: packages/waylode-core
+
       - name: Core Package Typecheck & Tests (waylode-core)
         run: |
-          bun install --frozen-lockfile --cwd packages/waylode-core
           bun --cwd packages/waylode-core typecheck
           bun --cwd packages/waylode-core test
 
+      - name: Install Mobile App Dependencies (apps/mobile)
+        uses: ./.github/actions/setup-bun-cached
+        with:
+          working-directory: apps/mobile
+
       - name: Mobile App Typecheck & Tests (apps/mobile)
         run: |
-          bun install --frozen-lockfile --cwd apps/mobile
           bun --cwd apps/mobile typecheck
           bun --cwd apps/mobile test
 
@@ -190,46 +193,10 @@ jobs:
       # as in Manvi's own Windows release, and its policy decisions use Go's
       # fnmatch either way. Go's version is the one Manvi's go.mod names. Cached
       # on the SHA and saved as soon as it runs, as devmap is.
-      - name: Check out Manvi at MANVI_REV
-        shell: bash
-        run: |
-          set -euo pipefail
-          src="$RUNNER_TEMP/manvi-src/Manvi"
-          git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
-          git -C "$src" checkout --quiet "$MANVI_REV"
-
-      - name: Setup Go for Manvi
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      - name: Setup Manvi
+        uses: ./.github/actions/setup-manvi
         with:
-          go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
-          cache: false
-
-      - name: Cache manvi
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
-
-      - name: Install manvi
-        shell: bash
-        run: |
-          set -euo pipefail
-          root="$HOME/.cache/gitpulse-ci/manvi"
-          exe=manvi
-          if [ "$RUNNER_OS" = Windows ]; then exe=manvi.exe; fi
-          if [ ! -x "$root/bin/$exe" ]; then
-            src="$RUNNER_TEMP/manvi-src/Manvi"
-            bash "$src/scripts/fetch-modules.sh"
-            CGO_ENABLED=0 go -C "$src/manvi" build -trimpath -o "$root/bin/$exe" ./cmd/manvi
-          fi
-          echo "$root/bin" >> "$GITHUB_PATH"
-          "$root/bin/$exe" --version
-
-      - name: Keep the manvi build
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
+          manvi-rev: ${{ env.MANVI_REV }}
 
       - name: Generate Rust Coverage (LCOV + summary)
         run: |

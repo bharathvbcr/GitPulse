@@ -1,0 +1,53 @@
+name: Setup Bun (Cached)
+description: Set up Bun from package.json, restore the Bun install cache, run bun install --frozen-lockfile, and save the cache on a miss.
+
+inputs:
+  working-directory:
+    description: Working directory in which to run bun install.
+    required: false
+    default: '.'
+  ignore-scripts:
+    description: Pass --ignore-scripts to bun install when set to 'true'.
+    required: false
+    default: 'false'
+  save-cache:
+    description: Save ~/.bun/install/cache on a cache miss when set to 'true'.
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      with:
+        bun-version-file: package.json
+
+    - name: Restore Bun cache
+      id: bun-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.bun/install/cache
+        key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+        restore-keys: |
+          bun-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Install dependencies
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        IGNORE_SCRIPTS: ${{ inputs.ignore-scripts }}
+      run: |
+        set -euo pipefail
+        if [ "$IGNORE_SCRIPTS" = "true" ]; then
+          bun install --frozen-lockfile --ignore-scripts
+        else
+          bun install --frozen-lockfile
+        fi
+
+    - name: Save Bun cache
+      if: ${{ steps.bun-cache.outputs.cache-hit != 'true' && inputs.save-cache == 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.bun/install/cache
+        key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}

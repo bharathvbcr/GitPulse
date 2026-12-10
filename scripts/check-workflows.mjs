@@ -60,6 +60,28 @@ export function workflowFiles(dir) {
 }
 
 /**
+ * Local composite action files under `actionsDir` (`<name>/action.{yml,yaml}`),
+ * sorted by relative path. Missing directories return empty rather than throwing.
+ *
+ * @param {string} actionsDir
+ * @returns {string[]}
+ */
+export function actionFiles(actionsDir) {
+  if (!existsSync(actionsDir)) return [];
+  /** @type {string[]} */
+  const found = [];
+  for (const entry of readdirSync(actionsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!entry.isDirectory()) continue;
+    for (const filename of ["action.yml", "action.yaml"]) {
+      if (existsSync(path.join(actionsDir, entry.name, filename))) {
+        found.push(`${entry.name}/${filename}`);
+      }
+    }
+  }
+  return found;
+}
+
+/**
  * True when `yaml` declares a workflow-level `permissions:` map (before `jobs:`).
  * Job-only permissions leave the rest of the file on GitHub's default token,
  * which is the hole `actions/missing-workflow-permissions` reports.
@@ -372,25 +394,31 @@ export function pipedDownloads(yaml) {
 }
 
 /**
- * Every rule over every workflow in `dir`, one line per finding.
+ * Every rule over every workflow in `dir` and every local composite action in
+ * `actionsDir` (defaulting to the sibling `actions` directory), one line per finding.
  *
  * @param {string} dir
+ * @param {string} [actionsDir]
  * @returns {string[]}
  */
-export function workflowPolicyFindings(dir) {
-  return workflowFiles(dir).flatMap((name) => {
-    const text = readFileSync(path.join(dir, name), "utf8");
-    return [
-      ...pipedDownloads(text).map((line) => `${name}: runs a download without checking it (${line})`),
-      ...unpinnedActions(text).map((ref) => `${name}: ${ref} is not pinned to a 40-character commit SHA`),
-      ...checkoutsPersistingCredentials(text).map(
-        (index) => `${name}: checkout #${index + 1} does not set persist-credentials: false`,
-      ),
-      ...installActionsWithoutTool(text).map(
-        (index) => `${name}: taiki-e/install-action #${index + 1} names no tool, so it installs nothing`,
-      ),
-    ];
-  });
+export function workflowPolicyFindings(dir, actionsDir = path.resolve(dir, "..", "actions")) {
+  /** @param {string} label @param {string} text */
+  const audit = (label, text) => [
+    ...pipedDownloads(text).map((line) => `${label}: runs a download without checking it (${line})`),
+    ...unpinnedActions(text).map((ref) => `${label}: ${ref} is not pinned to a 40-character commit SHA`),
+    ...checkoutsPersistingCredentials(text).map(
+      (index) => `${label}: checkout #${index + 1} does not set persist-credentials: false`,
+    ),
+    ...installActionsWithoutTool(text).map(
+      (index) => `${label}: taiki-e/install-action #${index + 1} names no tool, so it installs nothing`,
+    ),
+  ];
+  return [
+    ...workflowFiles(dir).flatMap((name) => audit(name, readFileSync(path.join(dir, name), "utf8"))),
+    ...actionFiles(actionsDir).flatMap((rel) =>
+      audit(`actions/${rel}`, readFileSync(path.join(actionsDir, rel), "utf8")),
+    ),
+  ];
 }
 
 // ---------------------------------------------------------------------------

@@ -311,8 +311,19 @@ it("supports hosted runners without an external devmap CLI and reports that abse
 
 it("pins third-party actions to the commit their tag resolved to", () => {
   const uses = [...workflow.matchAll(/^\s*uses:\s+(\S+)/gm)].map((match) => match[1]);
-  const floating = uses.filter((use) => !/@[0-9a-f]{40}$/.test(use));
+  const floating = uses.filter((use) => !use.startsWith("./.github/actions/") && !/@[0-9a-f]{40}$/.test(use));
   expect(floating).toEqual([]);
+  // Every third-party action invoked inside referenced local composite actions must also pin a 40-char SHA.
+  const localActions = [...new Set(uses.filter((use) => use.startsWith("./.github/actions/")))];
+  expect(localActions.length).toBeGreaterThan(0);
+  const actionTexts = localActions.map((ref) =>
+    readFileSync(new URL(`../${ref.slice(2)}/action.yml`, import.meta.url), "utf8"),
+  );
+  for (const [i, text] of actionTexts.entries()) {
+    const innerUses = [...text.matchAll(/^\s*uses:\s+(\S+)/gm)].map((match) => match[1]);
+    expect(innerUses.filter((use) => !/@[0-9a-f]{40}$/.test(use)), localActions[i]).toEqual([]);
+  }
+  const combined = [workflow, ...actionTexts].join("\n");
   for (const pin of [
     // The stable branch's head. That branch's action.yml defaults `toolchain`
     // to stable, so the pin freezes the action's code and keeps its behaviour.
@@ -325,7 +336,7 @@ it("pins third-party actions to the commit their tag resolved to", () => {
     "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2",
     "anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
   ]) {
-    expect(workflow).toContain(`uses: ${pin}`);
+    expect(combined).toContain(`uses: ${pin}`);
   }
 });
 
@@ -342,12 +353,20 @@ it("does not run dependency scripts in compile jobs and splits contents:write in
   const release = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  publish:"));
   expect(release).toContain("contents: read");
   expect(release).not.toContain("contents: write");
-  expect(release).toContain("run: bun install --frozen-lockfile --ignore-scripts");
-  expect(release).not.toContain("run: bun install --frozen-lockfile\n");
+  expect(release).not.toContain("run: bun install");
+  const bunCalls = release.split("uses: ./.github/actions/setup-bun-cached").slice(1);
+  expect(bunCalls).toHaveLength(4);
+  for (const call of bunCalls) {
+    const block = call.split("\n      - ")[0];
+    expect(block).toContain("ignore-scripts: true");
+  }
+  const setupBunAction = readFileSync(new URL("../.github/actions/setup-bun-cached/action.yml", import.meta.url), "utf8");
+  expect(setupBunAction).toContain("bun install --frozen-lockfile --ignore-scripts");
 
   const publish = workflow.slice(workflow.indexOf("\n  publish:"), workflow.indexOf("\n  attest:"));
   expect(publish).toContain("contents: write");
   expect(publish).not.toContain("bun install");
+  expect(publish).not.toContain("setup-bun-cached");
 });
 
 it("fails the release when any platform leg fails rather than publishing a partial draft", () => {
@@ -506,7 +525,7 @@ it("gives the tests job headroom for the serial Rust suite and installs pinned d
   expect(preflight).toContain("run: bun run test:tz");
   const installDevmap = preflight.indexOf("- name: Install devmap");
   const strictSchema = preflight.indexOf("run: bun run check:vendor-schema\n");
-  const installManvi = preflight.indexOf("- name: Install manvi");
+  const installManvi = preflight.indexOf("uses: ./.github/actions/setup-manvi");
   const rustTests = preflight.indexOf("- name: Rust Unit & Integration Tests");
   expect(installDevmap).toBeGreaterThan(-1);
   expect(strictSchema).toBeGreaterThan(installDevmap);
@@ -620,15 +639,27 @@ it("gives the tests job at least 150 minutes, more than 25% over the longest run
   expect(limit).toBeLessThanOrEqual(360);
 });
 
-it("never lets a manual dispatch write the Rust cache from a tagged commit it built", () => {
+it("never lets a manual dispatch write caches from a tagged commit it built", () => {
   // A workflow_dispatch run belongs to the default branch's cache scope, so a cache saved
   // while building an arbitrary tag would be restored by CI on main (CodeQL
   // actions/cache-poisoning/poisonable-step). Only a tag push, scoped to its own ref, saves.
-  const steps = workflow.split("uses: Swatinem/rust-cache@").slice(1);
-  expect(steps.length).toBeGreaterThanOrEqual(2);
-  for (const step of steps) {
+  const rustCaches = workflow.split("uses: Swatinem/rust-cache@").slice(1);
+  expect(rustCaches.length).toBeGreaterThanOrEqual(2);
+  for (const step of rustCaches) {
     const block = step.split("\n      - name:")[0];
     expect(block).toContain("save-if: ${{ github.event_name == 'push' }}");
+  }
+  const bunCaches = workflow.split("uses: ./.github/actions/setup-bun-cached").slice(1);
+  expect(bunCaches).toHaveLength(6);
+  for (const step of bunCaches) {
+    const block = step.split("\n      - ")[0];
+    expect(block).toContain("save-cache: ${{ github.event_name == 'push' }}");
+  }
+  const manviCaches = workflow.split("uses: ./.github/actions/setup-manvi").slice(1);
+  expect(manviCaches).toHaveLength(1);
+  for (const step of manviCaches) {
+    const block = step.split("\n      - ")[0];
+    expect(block).toContain("save-cache: ${{ github.event_name == 'push' }}");
   }
 });
 
