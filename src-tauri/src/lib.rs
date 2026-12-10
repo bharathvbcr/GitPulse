@@ -972,6 +972,8 @@ pub fn run() {
             mavi::cmd_mavi_interrupt,
             mavi::cmd_mavi_steer,
             mavi::cmd_mavi_set_mode,
+            mavi::cmd_mavi_set_model,
+            mavi::cmd_mavi_set_effort,
             mavi::cmd_mavi_stop,
             mavi::cmd_mavi_rate_limit_resume,
             mavi::cmd_mavi_rate_limit_cancel,

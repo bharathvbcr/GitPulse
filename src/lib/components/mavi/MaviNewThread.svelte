@@ -58,7 +58,7 @@
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { agentDefaults, agentDefaultsStore, saveAgentDefaults } from "../../stores/agentDefaultsStore";
-  import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
+  import { EFFORT_LEVELS, effectiveMode, modelChoiceOf, type EffortLevel } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
   import { queryWorkspaceFiles } from "../../files/workspaceTreeClient";
@@ -129,6 +129,23 @@
       return "";
     }
   }
+  /** Reasoning effort applies to Claude Code only; other harnesses start with the CLI default. */
+  function seededEffortFor(id: string): EffortLevel | "" {
+    if (id !== "claude") return "";
+    try {
+      return modelChoiceOf(agentDefaults().defaults, "claude").effort ?? "";
+    } catch {
+      return "";
+    }
+  }
+
+  const EFFORT_SHORT_LABELS: Record<EffortLevel, string> = {
+    low: "Low",
+    medium: "Med",
+    high: "High",
+    xhigh: "XHigh",
+    max: "Max",
+  };
 
   let defaultClaudeModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "claude").model ?? "");
   let defaultCodexModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "codex").model ?? "");
@@ -219,6 +236,9 @@
   }
   let model = $state(
     untrack(() => initialModel ?? seededModelFor(initialAgent ?? maviPrefs.defaultAgent)),
+  );
+  let effort = $state<EffortLevel | "">(
+    untrack(() => seededEffortFor(initialAgent ?? maviPrefs.defaultAgent)),
   );
   let applyAgyModelAsDefault = $state(true);
   let message = $state(untrack(() => prefill));
@@ -536,6 +556,7 @@
     harnessId = opt.agent;
     const next = findHarness(opt.agent, maviStore.harnesses);
     model = opt.model ?? seededModelFor(next.id);
+    effort = seededEffortFor(next.id);
     if (!next.capabilities.supportsSsh || next.terminalFallback) {
       where = "local";
     }
@@ -577,6 +598,7 @@
     agentChosen = true;
     harnessId = nextId;
     model = seededModelFor(next.id);
+    effort = seededEffortFor(next.id);
     if (!next.capabilities.supportsSsh || next.terminalFallback) {
       where = "local";
     }
@@ -810,6 +832,7 @@
         mode,
         acknowledged: mode === "bypass" ? acknowledged : false,
         model: model.trim() || undefined,
+        effort: agent === "claude" && effort ? effort : undefined,
         firstMessage: finalMessage,
         attachments: supportsAttachments && attachments.length > 0 ? [...attachments] : undefined,
       });
@@ -970,6 +993,9 @@
             {/if}
             <span class="font-medium text-textPrimary">{selectedAgentLabel}</span>
             <span class="text-textMuted font-mono truncate">{model.trim() || "Default"}</span>
+            {#if agent === "claude" && effort}
+              <span class="text-textMuted">· {EFFORT_SHORT_LABELS[effort]}</span>
+            {/if}
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
           </button>
 
@@ -1138,6 +1164,43 @@
                       </button>
                     {/if}
                   </div>
+
+                  {#if agent === "claude"}
+                    <div class="flex flex-col gap-1.5 pt-1">
+                      <span class="gp-label px-1">Reasoning effort</span>
+                      <div
+                        class="gp-segmented w-full"
+                        data-size="sm"
+                        role="group"
+                        aria-label="Reasoning effort"
+                        data-testid="mavi-start-effort-selector"
+                      >
+                        <button
+                          type="button"
+                          class="gp-seg-btn flex-1 px-1 text-micro"
+                          data-active={effort === ""}
+                          aria-pressed={effort === ""}
+                          title="CLI default reasoning effort"
+                          onclick={() => (effort = "")}
+                        >
+                          Auto
+                        </button>
+                        {#each EFFORT_LEVELS as level (level)}
+                          <button
+                            type="button"
+                            class="gp-seg-btn flex-1 px-1 text-micro"
+                            data-active={effort === level}
+                            aria-pressed={effort === level}
+                            data-effort={level}
+                            title={`Reasoning effort: ${level}`}
+                            onclick={() => (effort = level)}
+                          >
+                            {EFFORT_SHORT_LABELS[level]}
+                          </button>
+                        {/each}
+                      </div>
+                    </div>
+                  {/if}
 
                   <p class="mavi-cap-footer text-micro text-textMuted leading-snug pt-1.5">
                     {harnessCapabilitySummary(activeHarness)}

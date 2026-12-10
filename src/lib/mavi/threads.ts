@@ -8,7 +8,7 @@
  * agent's view of the person's files, and Claude Code keeps the real
  * transcript. A resumed thread says so instead of pretending to remember.
  */
-import { isPermissionMode } from "../terminal/agentDefaults";
+import { isEffortLevel, isPermissionMode, type EffortLevel } from "../terminal/agentDefaults";
 import { resolveThreadHarnessMeta } from "./harnesses";
 import type { MaviBackend, MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
 
@@ -31,6 +31,7 @@ export interface ThreadRecord {
   model: string | null;
   /** Registry harness id (`claude`, `codex`, `agy`, or `acp:<id>`). */
   harnessId?: string;
+  effort?: EffortLevel | null;
   conversationId: string | null;
   readonly createdAt: number;
   lastActivityAt: number;
@@ -125,6 +126,7 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         mode: typeof r.mode === "string" && isPermissionMode(r.mode) ? r.mode : "ask",
         model: typeof r.model === "string" ? r.model : null,
         harnessId: harness.harnessId,
+        ...(isEffortLevel(r.effort) ? { effort: r.effort } : {}),
         conversationId: isValidConversationId(r.conversationId, backend) ? r.conversationId : null,
         createdAt: typeof r.createdAt === "number" ? r.createdAt : 0,
         lastActivityAt: typeof r.lastActivityAt === "number" ? r.lastActivityAt : 0,

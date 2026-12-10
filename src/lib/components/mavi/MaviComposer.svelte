@@ -36,7 +36,8 @@
   import type { MaviDefaultAgent } from "../../mavi/prefs.svelte";
   import { findHarness } from "../../mavi/harnesses";
   import { maviStore } from "../../mavi/store.svelte";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import type { MaviAttachmentDraft, MaviBackend } from "../../mavi/types";
+  import type { EffortLevel } from "../../terminal/agentDefaults";
   import {
     applyTriggerReplacement,
     buildAgentModelOptions,
@@ -50,7 +51,9 @@
   } from "../../mavi/composerTriggers";
   import { createTriggerComboboxIds, triggerComboboxAttrs } from "../../mavi/triggerCombobox";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
+  import MaviEffortPicker from "./MaviEffortPicker.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
+  import MaviModelPicker from "./MaviModelPicker.svelte";
   import MaviTriggerMenu from "./MaviTriggerMenu.svelte";
 
   let {
@@ -69,10 +72,16 @@
     onDropPaths,
     onDropFiles,
     mode = "ask",
+    model = null,
+    effort = null,
+    backend = "claude",
+    perTurnEffortActive = null,
     remote = false,
     supportsAttachments = true,
     modeSwitchDisabledReason = null,
     onChangeMode,
+    onChangeModel,
+    onChangeEffort,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
     textSize = "md",
@@ -107,6 +116,10 @@
     onDropPaths?: (paths: readonly string[]) => Promise<void>;
     onDropFiles?: (files: FileList | readonly File[]) => Promise<void>;
     mode?: MaviModeId;
+    model?: string | null;
+    effort?: EffortLevel | null;
+    backend?: MaviBackend;
+    perTurnEffortActive?: boolean | null;
     /** The thread runs over ssh, so the mode pill offers only the remote modes. */
     remote?: boolean;
     /** False when the active backend does not accept file/image attachments. */
@@ -114,6 +127,8 @@
     /** Set when the active harness does not support live mode switching. */
     modeSwitchDisabledReason?: string | null;
     onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
+    onChangeModel?: (model: string | null) => Promise<void>;
+    onChangeEffort?: (effort: EffortLevel) => Promise<void>;
     placeholder?: string;
     sendKey?: "enter" | "mod_enter";
     textSize?: "sm" | "md" | "lg";
@@ -128,7 +143,7 @@
     onSteerQueue?: (index: number) => Promise<void>;
     onReviewApproval: () => void;
     onSlashAction?: (actionId: string) => void;
-    onPickAgentModel?: (agent: MaviDefaultAgent, model: string | null) => void;
+    onPickAgentModel?: (agent: MaviDefaultAgent, model: string | null) => void | Promise<void>;
     onConfirmHandoff?: () => void;
     onDismissHandoff?: () => void;
   } = $props();
@@ -147,6 +162,16 @@
   let editingIndex = $state<number | null>(null);
   let editingText = $state("");
   let steeringIndex = $state<number | null>(null);
+  let changingModel = $state(false);
+  let changingEffort = $state(false);
+  let nonClaudeBackend = $derived(backend !== "claude");
+  let effortDisabledReason = $derived.by(() => {
+    if (nonClaudeBackend) return "Live reasoning effort switching is available for Claude threads only.";
+    if (perTurnEffortActive === false) {
+      return "This Claude Code build does not support live reasoning effort switching.";
+    }
+    return undefined;
+  });
   let field: HTMLTextAreaElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
   let dragDepth = 0;
@@ -370,7 +395,10 @@
   function handleSelectAgentModel(opt: AgentModelOption) {
     if (onPickAgentModel) {
       void applyReplacement("");
-      onPickAgentModel(opt.agent, opt.model);
+      error = null;
+      void Promise.resolve(onPickAgentModel(opt.agent, opt.model)).catch((e) => {
+        error = e instanceof Error ? e.message : String(e);
+      });
     } else {
       const mention = `&${opt.agent}${opt.model ? `:${opt.model}` : ""} `;
       void applyReplacement(mention);
@@ -572,6 +600,32 @@
       error = describeError(e, "mavi");
     } finally {
       changingMode = false;
+    }
+  }
+
+  async function handleChangeModel(next: string | null) {
+    if (!onChangeModel || changingModel) return;
+    changingModel = true;
+    error = null;
+    try {
+      await onChangeModel(next);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      changingModel = false;
+    }
+  }
+
+  async function handleChangeEffort(next: EffortLevel) {
+    if (!onChangeEffort || changingEffort) return;
+    changingEffort = true;
+    error = null;
+    try {
+      await onChangeEffort(next);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      changingEffort = false;
     }
   }
 
@@ -918,6 +972,28 @@
               busy={changingMode}
               testId="mavi-composer-mode-pill"
               onSelect={handleChangeMode}
+            />
+          {/if}
+          {#if onChangeModel}
+            <MaviModelPicker
+              {model}
+              place="above"
+              disabled={disabled || nonClaudeBackend}
+              disabledReason={nonClaudeBackend ? "Live model switching is available for Claude threads only." : undefined}
+              busy={changingModel}
+              testId="mavi-composer-model-pill"
+              onSelect={handleChangeModel}
+            />
+          {/if}
+          {#if onChangeEffort}
+            <MaviEffortPicker
+              {effort}
+              place="above"
+              disabled={disabled || nonClaudeBackend || perTurnEffortActive === false}
+              disabledReason={effortDisabledReason}
+              busy={changingEffort}
+              testId="mavi-composer-effort-pill"
+              onSelect={handleChangeEffort}
             />
           {/if}
           <div class="flex items-center gap-0.5 shrink-0">

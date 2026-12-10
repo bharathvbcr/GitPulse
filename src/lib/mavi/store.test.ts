@@ -35,6 +35,12 @@ const host = vi.hoisted(() => {
     setModeError: null as Error | null,
     statusError: null as Error | null,
     eventsUnlistens: 0,
+    models: new Map<string, string | null>(),
+    setModels: [] as { id: string; model: string | null }[],
+    setModelError: null as Error | null,
+    efforts: new Map<string, string | null>(),
+    setEfforts: [] as { id: string; effort: string }[],
+    setEffortError: null as Error | null,
   };
   return state;
 });
@@ -55,7 +61,7 @@ vi.mock("./client", () => ({
   },
   maviClient: {
     list: vi.fn(async () => host.live),
-    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string; backend?: string }) => {
+    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; model?: string; effort?: string; resume?: string; backend?: string }) => {
       const err = host.startError?.(request);
       if (err) throw err;
       host.started.push(request);
@@ -63,17 +69,26 @@ vi.mock("./client", () => ({
       const id = `s${host.nextId}`;
       host.modes.set(id, request.mode);
       if (request.backend) host.backends.set(id, request.backend);
+      host.models.set(id, request.model ?? null);
+      host.efforts.set(id, request.effort ?? null);
       const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
       return summary(id, {
         backend: request.backend ?? "claude",
         target,
         mode: request.mode,
+        model: request.model ?? null,
+        effort: request.effort ?? null,
         conversation_id: request.resume ?? null,
       });
     }),
     events: vi.fn(async (id: string) => ({
       entries: host.replays.get(id)?.entries ?? [],
-      summary: summary(id, { mode: host.modes.get(id) ?? "ask", backend: host.backends.get(id) ?? "claude" }),
+      summary: summary(id, {
+        mode: host.modes.get(id) ?? "ask",
+        backend: host.backends.get(id) ?? "claude",
+        model: host.models.get(id) ?? null,
+        effort: host.efforts.get(id) ?? null,
+      }),
     })),
     cachedEvents: vi.fn(async (threadKey: string) => host.cached.get(threadKey) ?? []),
     forgetCache: vi.fn(async (threadKey: string) => {
@@ -91,6 +106,18 @@ vi.mock("./client", () => ({
       host.setModes.push({ id, mode, acknowledged });
       host.modes.set(id, mode);
       return summary(id, { mode, phase: "idle" });
+    }),
+    setModel: vi.fn(async (id: string, model: string | null) => {
+      if (host.setModelError) throw host.setModelError;
+      host.setModels.push({ id, model });
+      host.models.set(id, model);
+      return summary(id, { mode: host.modes.get(id) ?? "ask", model, effort: host.efforts.get(id) ?? null, phase: "idle" });
+    }),
+    setEffort: vi.fn(async (id: string, effort: string) => {
+      if (host.setEffortError) throw host.setEffortError;
+      host.setEfforts.push({ id, effort });
+      host.efforts.set(id, effort);
+      return summary(id, { mode: host.modes.get(id) ?? "ask", model: host.models.get(id) ?? null, effort, phase: "idle" });
     }),
     interrupt: vi.fn(async () => {}),
     resumeRateLimit: vi.fn(async (id: string) => summary(id, { phase: "working", rate_limit: null })),
@@ -144,6 +171,8 @@ function summary(id: string, extra: Record<string, unknown> = {}): MaviSummary {
     target: { kind: "local", root: "/repo" },
     mode: "ask",
     model: null,
+    effort: null,
+    per_turn_effort_active: true,
     phase: "ready",
     conversation_id: null,
     pending: 0,
@@ -208,6 +237,12 @@ beforeEach(() => {
   host.setModeError = null;
   host.statusError = null;
   host.eventsUnlistens = 0;
+  host.models.clear();
+  host.setModels = [];
+  host.setModelError = null;
+  host.efforts.clear();
+  host.setEfforts = [];
+  host.setEffortError = null;
 });
 
 afterEach(() => {
@@ -1183,6 +1218,46 @@ describe("maviStore panes and shared context", () => {
     host.status!(summary("s1", { phase: "idle", last_activity_ms: 99 }));
     await vi.waitFor(() => expect(host.sent.at(-1)).toEqual({ id: "s1", text: "follow-up while paused" }));
     expect(store.queues[key]).toEqual([]);
+  });
+
+  it("starts with effort, switches model and effort live, and replays both on resume", async () => {
+    const store = await freshStore();
+    const key = await store.create({
+      target: local,
+      mode: "ask",
+      model: "opus",
+      effort: "high",
+      firstMessage: "Audit retries",
+    });
+    expect(host.started.at(-1)).toMatchObject({ model: "opus", effort: "high" });
+    expect(store.record(key)).toMatchObject({ model: "opus", effort: "high" });
+
+    await store.setModel(key, "sonnet");
+    expect(host.setModels).toEqual([{ id: "s1", model: "sonnet" }]);
+    expect(store.record(key)?.model).toBe("sonnet");
+    expect(store.summaries["s1"]?.model).toBe("sonnet");
+
+    await store.setEffort(key, "max");
+    expect(host.setEfforts).toEqual([{ id: "s1", effort: "max" }]);
+    expect(store.record(key)?.effort).toBe("max");
+    expect(store.summaries["s1"]?.effort).toBe("max");
+
+    // Refusals reject to the caller and leave the record unchanged.
+    host.setEffortError = new Error("Effort switching is unavailable.");
+    await expect(store.setEffort(key, "low")).rejects.toThrow("unavailable");
+    expect(store.record(key)?.effort).toBe("max");
+    host.setEffortError = null;
+
+    // Ending the session and resuming replays the latest confirmed model & effort.
+    host.status!(summary("s1", { phase: "ended", model: "sonnet", effort: "max", conversation_id: "c-9" }));
+    await store.setModel(key, "haiku");
+    await store.setEffort(key, "medium");
+    expect(host.setModels).toHaveLength(1);
+    expect(host.setEfforts).toHaveLength(1);
+    expect(store.record(key)).toMatchObject({ model: "haiku", effort: "medium" });
+
+    await store.resume(key);
+    expect(host.started.at(-1)).toMatchObject({ resume: "c-9", model: "haiku", effort: "medium" });
   });
 });
 

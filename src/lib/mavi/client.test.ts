@@ -25,7 +25,7 @@ beforeEach(() => {
 
 describe("maviClient", () => {
   it("sends every command under its cmd_mavi_ name with the host's argument names", async () => {
-    const request = { repoPath: "/r", mode: "ask" as const };
+    const request = { repoPath: "/r", mode: "ask" as const, effort: "high" as const };
     const attachment = { path: "/r/a.png", name: "a.png", kind: "image" as const, mimeType: "image/png", sizeBytes: 42 };
     await maviClient.start(request);
     await maviClient.send("s", "hi");
@@ -37,6 +37,9 @@ describe("maviClient", () => {
     await maviClient.answer("s", "r2", "deny", "no");
     await maviClient.setMode("s", "edit");
     await maviClient.setMode("s", "bypass", true);
+    await maviClient.setModel("s", "sonnet");
+    await maviClient.setModel("s", null);
+    await maviClient.setEffort("s", "high");
     await maviClient.interrupt("s");
     await maviClient.resumeRateLimit("s");
     await maviClient.cancelRateLimit("s");
@@ -68,6 +71,9 @@ describe("maviClient", () => {
       ["cmd_mavi_answer", { id: "s", requestId: "r2", decision: "deny", message: "no" }],
       ["cmd_mavi_set_mode", { id: "s", mode: "edit", acknowledged: false }],
       ["cmd_mavi_set_mode", { id: "s", mode: "bypass", acknowledged: true }],
+      ["cmd_mavi_set_model", { id: "s", model: "sonnet" }],
+      ["cmd_mavi_set_model", { id: "s", model: null }],
+      ["cmd_mavi_set_effort", { id: "s", effort: "high" }],
       ["cmd_mavi_interrupt", { id: "s" }],
       ["cmd_mavi_rate_limit_resume", { id: "s" }],
       ["cmd_mavi_rate_limit_cancel", { id: "s" }],

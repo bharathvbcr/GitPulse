@@ -72,6 +72,7 @@
   import { STATUS_LABEL, backendLabel, statusTone, targetLabel } from "../../mavi/threads";
   import { maviPrefs, type MaviDefaultAgent } from "../../mavi/prefs.svelte";
   import { formatUsd } from "../../insights/spendHud";
+  import { isEffortLevel } from "../../terminal/agentDefaults";
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
@@ -313,7 +314,17 @@
     }
   }
 
-  function handlePickAgentModel(nextAgent: MaviDefaultAgent, nextModel: string | null) {
+  function handlePickAgentModel(nextAgent: MaviDefaultAgent, nextModel: string | null): void | Promise<void> {
+    const isLiveClaude = Boolean(
+      record &&
+        summary &&
+        summary.phase !== "ended" &&
+        (summary.backend ?? record.backend ?? "claude") === "claude",
+    );
+    if (nextAgent === "claude" && isLiveClaude && record) {
+      pendingHandoff = null;
+      return maviStore.setModel(record.key, nextModel);
+    }
     pendingHandoff = { agent: nextAgent, model: nextModel };
   }
 
@@ -956,10 +967,16 @@
             onDropPaths={(paths) => attachPathsToThread(record.key, paths)}
             onDropFiles={(files) => attachBrowserFilesToThread(record.key, files)}
             mode={record.mode as MaviModeId}
+            model={summary?.model ?? record.model}
+            effort={isEffortLevel(summary?.effort) ? summary.effort : (record.effort ?? null)}
+            backend={summary?.backend ?? record.backend ?? "claude"}
+            perTurnEffortActive={summary?.per_turn_effort_active ?? null}
             remote={record.target.kind === "ssh"}
             supportsAttachments={maviStore.capabilitiesFor(record.backend, record.launcherId)?.supports_attachments ?? true}
             modeSwitchDisabledReason={liveModeSwitchDisabledReason}
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
+            onChangeModel={(next) => maviStore.setModel(record.key, next)}
+            onChangeEffort={(next) => maviStore.setEffort(record.key, next)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
             repoPath={root ?? $currentRepoPath}
