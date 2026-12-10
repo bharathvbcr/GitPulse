@@ -77,6 +77,10 @@ const MAX_ATTEMPTS: u8 = 3;
 /// Run pages read per sweep, 200 runs each, newest first.
 const MAX_PAGES: usize = 3;
 const SWEEP_PERIOD: Duration = Duration::from_secs(5);
+/// Relaxed sweep cadence when the app is hibernated and no repositories or
+/// retry items are being watched; wakes immediately on unhibernate, profile
+/// mutation, or host shutdown.
+const HIBERNATED_SWEEP_PERIOD: Duration = Duration::from_secs(60);
 const ATTEMPT_PREFIX: &str = "refs/heads/gitpulse/";
 
 /// A run the watcher is following: where it works and what CI should say about it.
@@ -308,6 +312,12 @@ const FEATURE_ID: &str = "bg:ci-watch";
 const TURNED_OFF: &str = "turned off in Settings → Features; CI results are not being watched";
 
 impl Watcher {
+    /// Whether this watcher is currently tracking any repositories with
+    /// attempt branches or pending CI result retries.
+    pub(crate) fn has_watched_runs(&self) -> bool {
+        !self.repos.is_empty() || !self.retry.is_empty()
+    }
+
     /// Why CI results cannot currently be trusted to arrive, or `None`. A
     /// repository the user has not trusted is a choice and is not a fault;
     /// `gh` missing, signed out or failing, and a trust store that cannot be
@@ -1051,6 +1061,17 @@ pub(crate) fn watcher_store<'a>(
     held.as_ref().map(|(store, _)| store)
 }
 
+/// Returns the wait interval between CI watch sweeps.
+/// Preserves [`SWEEP_PERIOD`] whenever the app is active or watched CI runs
+/// exist; stretches to [`HIBERNATED_SWEEP_PERIOD`] when hibernated and idle.
+pub(crate) fn sweep_wait(hibernated: bool, has_watched_runs: bool) -> Duration {
+    if hibernated && !has_watched_runs {
+        HIBERNATED_SWEEP_PERIOD
+    } else {
+        SWEEP_PERIOD
+    }
+}
+
 /// Start the watcher thread. A thread that fails to start costs automatic CI
 /// news only: the Remote panel still shows runs.
 pub(crate) fn install(host: WorkbenchState) {
@@ -1061,13 +1082,24 @@ pub(crate) fn install(host: WorkbenchState) {
         // `gh`, and the board's reads must not queue behind that.
         let mut held: Option<(Store, super::store_probe::FileId)> = None;
         while host.check_open().is_ok() {
+            let seen = crate::sysload::sampler::wake_generation();
+            if host.check_open().is_err() {
+                break;
+            }
             let enabled = crate::tool_config::feature_enabled(FEATURE_ID);
             let open = watcher_store(&host, &mut held);
             let report = watcher.tick(enabled, open, &backend);
             if let Some(report) = report.filter(|report| *report != Report::default()) {
                 log::info!(target: "workbench", "ci watch: {report:?}");
             }
-            std::thread::sleep(SWEEP_PERIOD);
+            if host.check_open().is_err() {
+                break;
+            }
+            let wait = sweep_wait(
+                crate::sysload::sampler::is_app_hibernated(),
+                enabled && watcher.has_watched_runs(),
+            );
+            crate::sysload::sampler::wait_for_wake(seen, wait);
         }
     }) {
         log::warn!(target: "workbench", "ci watch did not start: {error}");
@@ -1128,5 +1160,40 @@ mod watcher_store_tests {
             assert!(watcher_store(&host, &mut held).is_none());
             assert!(held.is_none());
         }
+    }
+
+    #[test]
+    fn sweep_wait_stretches_when_hibernated_idle_and_keeps_cadence_when_watching() {
+        assert_eq!(sweep_wait(false, false), SWEEP_PERIOD);
+        assert_eq!(sweep_wait(false, true), SWEEP_PERIOD);
+        assert_eq!(sweep_wait(true, true), SWEEP_PERIOD);
+        assert_eq!(sweep_wait(true, false), HIBERNATED_SWEEP_PERIOD);
+        assert!(HIBERNATED_SWEEP_PERIOD > SWEEP_PERIOD);
+    }
+
+    #[test]
+    fn ci_watch_exits_promptly_on_host_shutdown_while_hibernated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workbench.sqlite");
+        let host = WorkbenchState::for_profile(&path);
+        let thread_host = host.clone();
+        let handle = std::thread::spawn(move || {
+            while thread_host.check_open().is_ok() {
+                let seen = crate::sysload::sampler::wake_generation();
+                if thread_host.check_open().is_err() {
+                    break;
+                }
+                let wait = sweep_wait(true, false);
+                crate::sysload::sampler::wait_for_wake(seen, wait);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        let started = Instant::now();
+        host.shutdown();
+        handle.join().expect("ci watch loop exits cleanly");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown must wake hibernated ci_watch promptly"
+        );
     }
 }

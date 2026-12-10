@@ -224,6 +224,7 @@ impl ExecProbe {
     /// bounded by [`DEADLINE`].
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Release);
+        super::sampler::notify_wake();
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
             let _ = thread.join();
@@ -252,31 +253,65 @@ fn probe_program() -> Option<std::path::PathBuf> {
 }
 
 /// Starts the probe on its own supervised thread, or `None` when this
-/// platform has no program to start. The first probe runs at once.
-pub fn start() -> Option<ExecProbe> {
+/// platform has no program to start. The first probe runs at once unless
+/// host-load sampling is disabled or the app is hibernated and idle.
+pub fn start(dir: std::path::PathBuf) -> Option<ExecProbe> {
     let program = probe_program()?;
+    start_with(
+        CADENCE,
+        || crate::tool_config::host_load_settings().enabled,
+        move || {
+            super::sampler::is_app_hibernated() && !super::sampler::active_agent_work_present(&dir)
+        },
+        move || {
+            use crate::engine::process::ExecProbeRun;
+            match crate::engine::process::time_exec_probe(&program, DEADLINE) {
+                ExecProbeRun::Ran(took) => Outcome::Sample(took),
+                ExecProbeRun::DeadlineHit => Outcome::Sample(DEADLINE),
+                ExecProbeRun::Failed => Outcome::Failed,
+            }
+        },
+    )
+}
+
+pub(super) fn start_with<E, H, R>(
+    cadence: Duration,
+    enabled: E,
+    hibernated_idle: H,
+    mut run_probe: R,
+) -> Option<ExecProbe>
+where
+    E: Fn() -> bool + Send + 'static,
+    H: Fn() -> bool + Send + 'static,
+    R: FnMut() -> Outcome + Send + 'static,
+{
     let window = Arc::new(Mutex::new(Window::default()));
     let stop = Arc::new(AtomicBool::new(false));
     let (body_window, body_stop) = (window.clone(), stop.clone());
     let thread = crate::supervisor::spawn_service(SUBSYSTEM, move || {
         while !body_stop.load(Ordering::Acquire) {
-            let began = Instant::now();
-            probe_once(&body_window, &Instant::now, &mut || {
-                use crate::engine::process::ExecProbeRun;
-                match crate::engine::process::time_exec_probe(&program, DEADLINE) {
-                    ExecProbeRun::Ran(took) => Outcome::Sample(took),
-                    ExecProbeRun::DeadlineHit => Outcome::Sample(DEADLINE),
-                    ExecProbeRun::Failed => Outcome::Failed,
+            let seen = super::sampler::wake_generation();
+            if !enabled() || hibernated_idle() {
+                if !body_stop.load(Ordering::Acquire) {
+                    super::sampler::wait_for_wake_indefinite(seen);
                 }
-            });
-            // Parked rather than slept so a stop wakes it; spurious wakeups
-            // just re-check the clock.
+                continue;
+            }
+            let began = Instant::now();
+            probe_once(&body_window, &Instant::now, &mut run_probe);
+            // Wait on the shared wake signal so hibernation, disabling, or
+            // stop wakes the thread immediately; spurious or unrelated wakes
+            // re-check the clock and keep the cadence intact.
             while !body_stop.load(Ordering::Acquire) {
-                let left = CADENCE.saturating_sub(began.elapsed());
+                let seen = super::sampler::wake_generation();
+                if !enabled() || hibernated_idle() {
+                    break;
+                }
+                let left = cadence.saturating_sub(began.elapsed());
                 if left.is_zero() {
                     break;
                 }
-                std::thread::park_timeout(left);
+                super::sampler::wait_for_wake(seen, left);
             }
         }
     })

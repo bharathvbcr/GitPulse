@@ -73,6 +73,12 @@ pub(crate) const WAITER_STALE: Duration = Duration::from_secs(10);
 pub(crate) const HEARTBEAT: Duration = Duration::from_secs(2);
 /// How often a waiter looks for a message. A directory read, not a busy loop.
 pub(crate) const POLL: Duration = Duration::from_millis(250);
+/// Longest poll interval during sustained idle before waking to re-stat
+/// metadata; kept well below [`HEARTBEAT`] and [`WAITER_STALE`].
+pub(crate) const MAX_POLL: Duration = Duration::from_secs(1);
+/// Racy-window guard for directory and `.epochs` `mtime` metadata fast paths,
+/// matching `RACY` in `workbench::external_changes`.
+const METADATA_RACY: Duration = Duration::from_secs(2);
 /// Why a wait that ended with only refused envelopes pending says it was declined.
 const PAUSED_AT_HOP_LIMIT: &str =
     "pending peer message paused at hop limit; leaving unclaimed for manual review";
@@ -2247,6 +2253,32 @@ impl Mailbox {
     where
         F: Fn(&EnvelopeProvenance) -> bool,
     {
+        self.wait_with_cap_racy(
+            session,
+            limit,
+            pool,
+            pool_cap,
+            METADATA_RACY,
+            #[cfg(test)]
+            None,
+            accept,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wait_with_cap_racy<F>(
+        &self,
+        session: &str,
+        limit: Duration,
+        pool: WaitPool,
+        pool_cap: usize,
+        racy_window: Duration,
+        #[cfg(test)] stats: Option<&WaitPollStats>,
+        accept: F,
+    ) -> Result<EnvelopeWait, MailboxError>
+    where
+        F: Fn(&EnvelopeProvenance) -> bool,
+    {
         let started = Instant::now();
         let key = session_key(session)?;
         let dir = self.ensure_session(&key, SystemTime::now())?;
@@ -2255,19 +2287,66 @@ impl Mailbox {
             Err(MailboxError::Full(why)) => return Ok(EnvelopeWait::Declined(why)),
             Err(other) => return Err(other),
         };
+        let epoch_path = (!waiter.session_uuid.is_empty())
+            .then(|| self.root.join(".epochs").join(&waiter.session_uuid));
         let mut last_beat = Instant::now();
+        let mut poll_interval = POLL;
+        let mut last_seen: Option<(Option<MetadataStamp>, Option<MetadataStamp>, SystemTime)> =
+            None;
+        let mut last_refused = false;
         loop {
-            if let Some(reason) = waiter.displaced_reason()? {
-                return Ok(EnvelopeWait::Declined(reason));
-            }
-            // One lock acquisition both claims the first acceptable envelope (skipping any
-            // `accept` refuses, such as a peer message at its hop limit) and notes whether a
-            // refused one is pending, so the two cannot disagree.
-            let (mut claimed, refused) =
-                self.claim_batch_reporting_refused(&key, 1, SystemTime::now(), &accept)?;
-            if let Some(envelope) = claimed.pop() {
-                return Ok(EnvelopeWait::Message(envelope));
-            }
+            let cur_dir = metadata_stamp(&dir);
+            let cur_epoch = epoch_path.as_deref().and_then(metadata_stamp);
+            let metadata_unchanged = match last_seen {
+                Some((prev_dir, prev_epoch, checked_at)) => {
+                    cur_dir.is_some()
+                        && cur_dir == prev_dir
+                        && cur_epoch == prev_epoch
+                        && !stamp_is_racy(cur_dir, checked_at, racy_window)
+                        && !stamp_is_racy(cur_epoch, checked_at, racy_window)
+                }
+                None => false,
+            };
+
+            let refused = if metadata_unchanged {
+                #[cfg(test)]
+                if let Some(stats) = stats {
+                    stats
+                        .fast_skips
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                last_refused
+            } else {
+                #[cfg(test)]
+                if let Some(stats) = stats {
+                    stats
+                        .full_checks
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if last_seen.is_some() {
+                    poll_interval = POLL;
+                }
+                if let Some(reason) = waiter.displaced_reason()? {
+                    return Ok(EnvelopeWait::Declined(reason));
+                }
+                // One lock acquisition both claims the first acceptable envelope (skipping any
+                // `accept` refuses, such as a peer message at its hop limit) and notes whether a
+                // refused one is pending, so the two cannot disagree.
+                let now_sys = SystemTime::now();
+                let (mut claimed, refused) =
+                    self.claim_batch_reporting_refused(&key, 1, now_sys, &accept)?;
+                if let Some(envelope) = claimed.pop() {
+                    return Ok(EnvelopeWait::Message(envelope));
+                }
+                last_seen = Some((
+                    metadata_stamp(&dir),
+                    epoch_path.as_deref().and_then(metadata_stamp),
+                    now_sys,
+                ));
+                last_refused = refused;
+                refused
+            };
+
             let spent = started.elapsed();
             if spent >= limit {
                 // Refused envelopes do not end the wait early (an acceptable one may still
@@ -2281,10 +2360,73 @@ impl Mailbox {
             if last_beat.elapsed() >= HEARTBEAT {
                 waiter.beat();
                 last_beat = Instant::now();
+                #[cfg(test)]
+                if let Some(stats) = stats {
+                    stats
+                        .heartbeats
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
-            std::thread::sleep(POLL.min(limit - spent));
+            let next_beat = HEARTBEAT
+                .saturating_sub(last_beat.elapsed())
+                .max(Duration::from_millis(1));
+            let sleep_for = poll_interval.min(limit - spent).min(next_beat);
+            #[cfg(test)]
+            if let Some(stats) = stats {
+                let ms = u64::try_from(poll_interval.as_millis()).unwrap_or(u64::MAX);
+                stats
+                    .max_poll_ms
+                    .fetch_max(ms, std::sync::atomic::Ordering::Relaxed);
+            }
+            std::thread::sleep(sleep_for);
+            poll_interval = poll_interval.saturating_mul(2).min(MAX_POLL);
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct MetadataStamp {
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn metadata_stamp(path: &Path) -> Option<MetadataStamp> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    let dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    Some(MetadataStamp {
+        #[cfg(unix)]
+        dev_ino,
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
+fn stamp_is_racy(stamp: Option<MetadataStamp>, looked_at: SystemTime, racy: Duration) -> bool {
+    let Some(stamp) = stamp else {
+        return false;
+    };
+    if racy.is_zero() {
+        return false;
+    }
+    match stamp.modified {
+        None => true,
+        Some(at) => looked_at.duration_since(at).map_or(true, |age| age < racy),
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct WaitPollStats {
+    full_checks: std::sync::atomic::AtomicUsize,
+    fast_skips: std::sync::atomic::AtomicUsize,
+    heartbeats: std::sync::atomic::AtomicUsize,
+    max_poll_ms: std::sync::atomic::AtomicU64,
 }
 
 /// Renames one pending `p-*` file to its `c-*` name. `Ok(false)` means the file

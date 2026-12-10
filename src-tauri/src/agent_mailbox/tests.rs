@@ -2210,3 +2210,103 @@ fn teammate_peer_agent_never_promotes_to_human_and_respects_peer_overflow_and_ma
         .iter()
         .any(|c| c.claim.text.contains("waylode_agent_inbox")));
 }
+
+#[test]
+fn unchanged_session_dir_skips_scans_and_caps_backoff_while_keeping_heartbeats() {
+    let (_dir, mailbox) = mailbox();
+    let stats = WaitPollStats::default();
+    let res = mailbox
+        .wait_with_cap_racy(
+            SESSION,
+            Duration::from_millis(2_400),
+            WaitPool::Hosted,
+            MAX_WAITERS_HOSTED,
+            Duration::ZERO,
+            Some(&stats),
+            |_| true,
+        )
+        .unwrap();
+    assert!(matches!(res, EnvelopeWait::TimedOut), "got {res:?}");
+    assert_eq!(
+        stats.full_checks.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "unchanged session dir should only run one full scan/lock pass"
+    );
+    assert!(
+        stats.fast_skips.load(std::sync::atomic::Ordering::Relaxed) >= 2,
+        "quiet iterations must hit the metadata fast path"
+    );
+    assert!(
+        stats.heartbeats.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+        "heartbeat must fire within 2.4 s"
+    );
+    let max_poll = stats.max_poll_ms.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        max_poll >= 500 && max_poll <= MAX_POLL.as_millis() as u64,
+        "adaptive backoff must step up and stay within MAX_POLL (1000 ms), got {max_poll}"
+    );
+}
+
+#[test]
+fn metadata_fast_path_wakes_on_incoming_message_and_turn_epoch_bump() {
+    let (_dir, mailbox) = mailbox();
+
+    // 1. Incoming message deposited while waiter is on the fast path.
+    let sender_mb = mailbox.clone();
+    let sender = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(350));
+        sender_mb
+            .deposit(SESSION, "fast-msg", "wake up", SystemTime::now())
+            .unwrap();
+    });
+    let stats = WaitPollStats::default();
+    let started = Instant::now();
+    let res = mailbox
+        .wait_with_cap_racy(
+            SESSION,
+            Duration::from_secs(5),
+            WaitPool::Hosted,
+            MAX_WAITERS_HOSTED,
+            Duration::ZERO,
+            Some(&stats),
+            |_| true,
+        )
+        .unwrap();
+    sender.join().unwrap();
+    match res {
+        EnvelopeWait::Message(env) => assert_eq!(env.claim.text, "wake up"),
+        other => panic!("expected Message, got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "incoming message must wake waiter promptly"
+    );
+
+    // 2. Turn-epoch bump displaces waiter promptly while on the fast path.
+    let bumper_mb = mailbox.clone();
+    let bumper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(350));
+        bumper_mb.bump_turn_epoch(SESSION).unwrap();
+    });
+    let started = Instant::now();
+    let res = mailbox
+        .wait_with_cap_racy(
+            SESSION,
+            Duration::from_secs(5),
+            WaitPool::Hosted,
+            MAX_WAITERS_HOSTED,
+            Duration::ZERO,
+            Some(&stats),
+            |_| true,
+        )
+        .unwrap();
+    bumper.join().unwrap();
+    assert!(
+        matches!(res, EnvelopeWait::Declined(ref msg) if msg.contains("newer turn")),
+        "expected displacement on turn epoch bump, got {res:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "turn epoch bump must displace waiter promptly"
+    );
+}
