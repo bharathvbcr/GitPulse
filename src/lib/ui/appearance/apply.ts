@@ -379,7 +379,11 @@ export interface AppearanceContext {
   readonly nativeMaterial: boolean;
   /** The reader's own wallpaper; only read while `backdrop` is `custom`. */
   readonly customBackdrop?: CustomBackdrop;
-  /** Ordered theme layers from enabled Tier 1+ Mods (lowest to highest priority). */
+  /**
+   * Reserved for a future mod manifest version. `waylode-mod/1` intentionally
+   * rejects `"themes"` in `UNSUPPORTED_MANIFEST_KEYS` (`src-tauri/src/mods/schema.rs`),
+   * so `installAppearance` does not wire mod themes yet.
+   */
   readonly modThemes?: readonly GitPulseTheme[];
 }
 
