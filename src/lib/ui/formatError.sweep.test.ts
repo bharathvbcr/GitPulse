@@ -34,6 +34,18 @@ const SWEPT_FILES = [
   "../components/ReflogViewer.svelte",
   "../components/BranchList.svelte",
   "../desktop/nativeShell.ts",
+  "../components/mavi/MaviAgentsTable.svelte",
+  "../components/mavi/MaviApproval.svelte",
+  "../components/mavi/MaviChanges.svelte",
+  "../components/mavi/MaviChildTabs.svelte",
+  "../components/mavi/MaviComposer.svelte",
+  "../components/mavi/MaviModePicker.svelte",
+  "../components/mavi/MaviNewThread.svelte",
+  "../components/mavi/MaviPane.svelte",
+  "../components/mavi/MaviQuestion.svelte",
+  "../components/mavi/MaviView.svelte",
+  "../mavi/handoff.ts",
+  "../mavi/store.svelte.ts",
 ];
 
 // Matches String(err), String(reason), String(error), String(e) — the

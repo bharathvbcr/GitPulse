@@ -20,6 +20,7 @@
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { requestReveal } from "../../files/revealRequests";
   import { openInPreferredEditor, reportEditorFailure } from "../../desktop/openInEditor";
+  import { formatError } from "../../ui/formatError";
 
   let {
     thread,
@@ -71,16 +72,18 @@
     return `${sessionId ?? ""}:${change.path}:${change.turns[change.turns.length - 1] ?? 0}`;
   }
 
-  async function loadPatch(change: FileChange) {
+  async function loadPatch(change: FileChange, force = false) {
     const key = patchKey(change);
-    if (!sessionId || fetched[key] !== undefined) return;
+    if (!sessionId) return;
+    if (!force && fetched[key] !== undefined) return;
+    if (fetched[key] === "loading") return;
     fetched[key] = "loading";
     try {
       const diff = await maviClient.fileDiff(sessionId, change.path);
       const parsed = parsePatch(diff.patch);
       fetched[key] = { ...parsed, truncated: diff.truncated };
     } catch (e) {
-      fetched[key] = { error: e instanceof Error ? e.message : String(e) };
+      fetched[key] = { error: formatError(e, "mavi") };
     }
   }
 
@@ -260,7 +263,15 @@
                 {#if patch === "loading" || patch === undefined}
                   <p class="text-meta text-textMuted">Reading the change…</p>
                 {:else if "error" in patch}
-                  <p class="text-meta text-danger" role="alert">{patch.error}</p>
+                  <div class="flex items-center gap-2 text-meta text-danger" role="alert">
+                    <span class="min-w-0 flex-1">{patch.error}</span>
+                    <button
+                      type="button"
+                      class="gp-btn shrink-0"
+                      data-size="sm"
+                      onclick={() => void loadPatch(change, true)}
+                    >Try again</button>
+                  </div>
                 {:else if patch.binary}
                   <p class="text-meta text-textMuted">A binary file changed.</p>
                 {:else if patch.hunks.length === 0}

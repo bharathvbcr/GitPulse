@@ -875,4 +875,20 @@ describe("maviStore panes and shared context", () => {
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
   });
+
+  it("formats object-shaped IPC rejections instead of '[object Object]' and clears them via clearError", async () => {
+    const store = await freshStore();
+    host.sendError = { code: "EPIPE", message: "host pipe closed" } as unknown as Error;
+    const key = await store.create({ target: local, mode: "ask", firstMessage: "hello" });
+    expect(store.errors[key]).toBe("host pipe closed");
+
+    host.sendError = { code: "EHOSTDOWN", retryable: true } as unknown as Error;
+    const key2 = await store.create({ target: { kind: "ssh", host: "box", dir: "~" }, mode: "ask", firstMessage: "ping" });
+    expect(store.errors[key2]).toBe('{"code":"EHOSTDOWN","retryable":true}');
+    expect(store.errors[key2]).not.toContain("[object Object]");
+
+    store.clearError(key);
+    expect(store.errors[key]).toBeUndefined();
+    expect(store.errors[key2]).toBe('{"code":"EHOSTDOWN","retryable":true}');
+  });
 });
