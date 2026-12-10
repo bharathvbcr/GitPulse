@@ -597,7 +597,7 @@ export function parseCodeintelStatus(
     source_freshness =
       typeof legacy === "boolean"
         ? { fresh: legacy }
-        : unverifiedSourceFreshness("status did not report source_freshness");
+        : unverifiedSourceFreshness("status did not report source freshness");
   }
   return {
     available: value.available,

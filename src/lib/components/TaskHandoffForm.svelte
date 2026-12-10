@@ -713,7 +713,7 @@
         data-active={settings.kind === "mavi"}
         aria-pressed={settings.kind === "mavi"}
         disabled={locked}
-        title="Launch a tracked local Mavi thread with base branch, custom branch, and idle worktree selection."
+        title="Open a tracked local Mavi thread with base branch, custom branch, and idle worktree selection."
         onclick={() => choose({ kind: "mavi" })}
       >Mavi</button>
     </div>

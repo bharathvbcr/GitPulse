@@ -156,7 +156,7 @@ function loadWithheldImage(image: Element, report?: (message: string) => void): 
       image.removeAttribute("tabindex");
     })
     .catch((error) => {
-      report?.(describeError(error, "Could not load remote image."));
+      report?.(describeError(error, "Couldn't load remote image."));
     });
 }
 

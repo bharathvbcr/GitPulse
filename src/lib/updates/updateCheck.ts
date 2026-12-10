@@ -244,7 +244,7 @@ export function describeInstallGuidance(result: UpdateCheck): InstallGuidance | 
           ? `Download ${asset} from GitHub Releases, verify its SHA-256 checksum, and run it to upgrade in place.`
           : "Download the matching Windows installer (.msi or -setup.exe) from GitHub Releases, verify its SHA-256 checksum, and run it to upgrade in place.",
         warning:
-          "Waylode could not determine whether this installation used the .msi package or the -setup.exe installer. Choose the same package format as your current installation to avoid duplicate Waylode entries in Installed Apps.",
+          "Waylode couldn't determine whether this installation used the .msi package or the -setup.exe installer. Choose the same package format as your current installation to avoid duplicate Waylode entries in Installed Apps.",
       };
     case "dev_build":
       return {
