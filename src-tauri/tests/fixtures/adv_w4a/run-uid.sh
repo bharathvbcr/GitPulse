@@ -39,9 +39,16 @@ echo "ready lines: $(grep -c '^R ' "$L/sink.log") of $n"
 echo "--- credentials as the kernel reports them"
 while read -r label pid; do
   printf '%s pid %s: %s | dir owner %s | environ owner %s\n' "$label" "$pid" \
-    "$(grep '^Uid:' /proc/$pid/status | tr '\t' ' ')" "$(stat -c %u /proc/$pid)" "$(stat -c %u /proc/$pid/environ)"
+    "$(grep '^Uid:' "/proc/$pid/status" | tr '\t' ' ')" "$(stat -c %u "/proc/$pid")" "$(stat -c %u "/proc/$pid/environ")"
 done < "$L/pids"
-BIN=$(ls -t /target/debug/deps/adv_w4a_signal_guard-* | grep -v '\.d$' | head -1)
+BIN=""
+for candidate in /target/debug/deps/adv_w4a_signal_guard-*; do
+  [[ "$candidate" == *.d ]] && continue
+  [[ -x "$candidate" ]] || continue
+  if [[ -z "$BIN" || "$candidate" -nt "$BIN" ]]; then
+    BIN="$candidate"
+  fi
+done
 echo "--- as 1001 (the ordinary hook)"
 setpriv --reuid=1001 --regid=1001 --clear-groups env ADV_UID_LAB="$L" "$BIN" the_kill_rule --ignored --nocapture --test-threads=1
 echo "--- as root (the hook run as root)"

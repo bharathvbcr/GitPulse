@@ -91,6 +91,22 @@ jobs:
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
         run: ./actionlint -color
 
+      - name: Install shellcheck
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL -o "$tmp_dir/shellcheck-v0.12.0.linux.x86_64.tar.gz" https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.gz
+          echo "11b3672390576d2dc9d7172d52d51a90f917100b07e0f840a1a96bcc6bc9294e  $tmp_dir/shellcheck-v0.12.0.linux.x86_64.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp_dir/shellcheck-v0.12.0.linux.x86_64.tar.gz" -C "$tmp_dir" shellcheck-v0.12.0/shellcheck
+          sudo install -m 0755 "$tmp_dir/shellcheck-v0.12.0/shellcheck" /usr/local/bin/shellcheck
+        shell: bash
+
+      - name: Shell Script Lint
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: bun run check:shell
+
       # Every check below is independent: each needs only the checkout and the
       # toolchain, never the step before it. Without `!cancelled()` the first
       # failure hides all of them, so a red build reports one problem per push
