@@ -219,13 +219,26 @@ impl PtydHandoffCoordinator {
         max_bytes: usize,
         timeout: Duration,
     ) -> Result<ControlPlaneEvent, String> {
+        self.fetch_transcript_snapshot_for_run(session_key, None, max_bytes, timeout)
+    }
+
+    /// Reads bounded scrollback for `session_key` bound to an optional `expected_run_id`
+    /// so reused terminal IDs cannot serve stale transcript data from a prior run.
+    #[cfg(unix)]
+    pub fn fetch_transcript_snapshot_for_run(
+        &self,
+        session_key: &str,
+        expected_run_id: Option<String>,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<ControlPlaneEvent, String> {
         let clamped_max = max_bytes.clamp(1, MAX_TRANSCRIPT_TAIL_BYTES);
         let val = self.send_ptyd_request(
             Request::Transcript {
                 session: session_key.to_string(),
                 max_bytes: clamped_max,
                 redact: false,
-                run_id: None,
+                run_id: expected_run_id,
             },
             &[],
             timeout,

@@ -343,10 +343,22 @@ describe("Wire schema parity across ControlPlaneClient and NoiseRelayTransport",
       createRawSocket: () => fakeWs,
     });
 
+    const waitForCondition = async (predicate: () => boolean, label: string) => {
+      for (let i = 0; i < 100; i += 1) {
+        if (predicate()) return;
+        await new Promise((r) => setImmediate(r));
+      }
+      throw new Error(`Timed out waiting for ${label}`);
+    };
+
     const tunnel = transport.connectEncrypted("/v1/tunnel/ws?role=client");
-    await new Promise((r) => setTimeout(r, 10));
+    let opened = false;
+    tunnel.onopen = () => {
+      opened = true;
+    };
+    await waitForCondition(() => fakeWs.onopen !== null, "raw socket onopen");
     fakeWs.onopen?.();
-    await new Promise((r) => setTimeout(r, 10));
+    await waitForCondition(() => rawSent.length >= 1, "noise_ik_init frame");
     // Complete Noise IK handshake
     fakeWs.onmessage?.({
       data: JSON.stringify({
@@ -355,7 +367,7 @@ describe("Wire schema parity across ControlPlaneClient and NoiseRelayTransport",
         handshake_resp_b64: "bXNnMg==",
       }),
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await waitForCondition(() => opened, "encrypted tunnel open");
     rawSent.length = 0;
 
     const ptyTypes = [
@@ -369,7 +381,7 @@ describe("Wire schema parity across ControlPlaneClient and NoiseRelayTransport",
     for (const type of ptyTypes) {
       tunnel.sendEncryptedEvent({ type, session_key: "term-1" });
     }
-    await new Promise((r) => setTimeout(r, 20));
+    await waitForCondition(() => rawSent.length >= ptyTypes.length, "all outbound PTY frames");
 
     expect(rawSent).toHaveLength(ptyTypes.length);
     for (const raw of rawSent) {

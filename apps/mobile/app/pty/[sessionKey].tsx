@@ -28,6 +28,9 @@ type PendingTerminalWrite =
  * - WebView stays strictly quarantined (`originWhitelist={["about:blank"]}`, `allowFileAccess={false}`,
  *   `allowUniversalAccessFromFileURLs={false}`, `default-src 'none'`).
  */
+const MAX_PENDING_WRITES = 256;
+const MAX_PENDING_B64_CHARS = 512 * 1024;
+
 export default function PtyDrawerScreen() {
   const { sessionKey } = useLocalSearchParams<{ sessionKey: string }>();
   const decodedKey = sessionKey ? decodeURIComponent(sessionKey) : "";
@@ -35,7 +38,6 @@ export default function PtyDrawerScreen() {
     state,
     deviceKeys,
     client,
-    subscribePtySession,
     unlockPtySession,
     sendPtyInput,
     sendPtyResize,
@@ -45,11 +47,14 @@ export default function PtyDrawerScreen() {
   // `WebViewProps & P`, which collapses to `never` for the default; `unknown` is the identity.
   const webViewRef = useRef<WebView<unknown>>(null);
   const webViewReadyRef = useRef(false);
+  const hasHydratedSnapshotRef = useRef(false);
   const pendingWritesRef = useRef<PendingTerminalWrite[]>([]);
+  const pendingCharsRef = useRef(0);
 
   const [biometricAttestedAtMs, setBiometricAttestedAtMs] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [stepUpError, setStepUpError] = useState<string | null>(null);
+  const [scrollbackTruncated, setScrollbackTruncated] = useState(false);
 
   const quarantinedHtml = useMemo(() => buildQuarantinedXtermHtml(), []);
   const grant = state.ptyGrants[decodedKey];
@@ -77,8 +82,18 @@ export default function PtyDrawerScreen() {
       if (item.kind === "snapshot") {
         // Snapshot supersedes earlier queued chunks.
         pendingWritesRef.current = [item];
+        pendingCharsRef.current = item.dataB64.length;
       } else {
         pendingWritesRef.current.push(item);
+        pendingCharsRef.current += item.dataB64.length;
+        while (
+          pendingWritesRef.current.length > MAX_PENDING_WRITES ||
+          pendingCharsRef.current > MAX_PENDING_B64_CHARS
+        ) {
+          const dropped = pendingWritesRef.current.shift();
+          if (!dropped) break;
+          pendingCharsRef.current = Math.max(0, pendingCharsRef.current - dropped.dataB64.length);
+        }
       }
       return;
     }
@@ -94,23 +109,30 @@ export default function PtyDrawerScreen() {
     };
   }, []);
 
-  // Hydrate bounded initial scrollback (`pty_snapshot`) and stream live `pty_output`
+  // Hydrate bounded initial scrollback (`pty_snapshot`) and stream live `pty_output`.
+  // Depend only on stable `client` and `decodedKey` so control-plane state updates
+  // never re-subscribe or reset terminal scrollback.
   useEffect(() => {
     if (!decodedKey) return;
+    hasHydratedSnapshotRef.current = false;
+    setScrollbackTruncated(false);
     const unsubSnapshot = client.subscribePtySnapshot((key, snapshot) => {
       if (key !== decodedKey) return;
+      if (hasHydratedSnapshotRef.current) return;
+      hasHydratedSnapshotRef.current = true;
+      setScrollbackTruncated(Boolean(snapshot.truncated));
       enqueueOrWrite({ kind: "snapshot", dataB64: snapshot.data_b64 });
     });
     const unsubOutput = client.subscribePtyOutput((key, dataB64) => {
       if (key !== decodedKey) return;
       enqueueOrWrite({ kind: "chunk", dataB64 });
     });
-    subscribePtySession(decodedKey);
+    client.subscribePtySession(decodedKey);
     return () => {
       unsubSnapshot();
       unsubOutput();
     };
-  }, [client, decodedKey, subscribePtySession]);
+  }, [client, decodedKey]);
 
   const handleWebViewMessage = (event: WebViewMessageEvent) => {
     let msg: { type?: string; cols?: number; rows?: number };
@@ -128,6 +150,7 @@ export default function PtyDrawerScreen() {
       webViewReadyRef.current = true;
       const queued = pendingWritesRef.current;
       pendingWritesRef.current = [];
+      pendingCharsRef.current = 0;
       for (const item of queued) {
         dispatchWriteToWebView(item);
       }
@@ -151,15 +174,19 @@ export default function PtyDrawerScreen() {
       `Unlock time-boxed PTY input for ${decodedKey}`,
     );
     if (result.ok && result.attested_at_ms) {
-      if (result.signed_decision) {
-        try {
-          unlockPtySession(decodedKey, result.signed_decision);
-        } catch (err) {
-          setStepUpError(
-            err instanceof Error ? err.message : "Failed to send PTY unlock frame.",
-          );
-          return;
-        }
+      if (!result.signed_decision) {
+        setStepUpError(
+          "Hardware-signed step-up decision unavailable; session remains read-only.",
+        );
+        return;
+      }
+      try {
+        unlockPtySession(decodedKey, result.signed_decision);
+      } catch (err) {
+        setStepUpError(
+          err instanceof Error ? err.message : "Failed to send PTY unlock frame.",
+        );
+        return;
       }
       setBiometricAttestedAtMs(result.attested_at_ms);
     } else {
@@ -216,6 +243,14 @@ export default function PtyDrawerScreen() {
         <View style={styles.errorBar}>
           <Text style={styles.error} numberOfLines={2}>
             {stepUpError}
+          </Text>
+        </View>
+      )}
+
+      {scrollbackTruncated && (
+        <View style={styles.truncatedBar}>
+          <Text style={styles.truncatedText} numberOfLines={1}>
+            Showing most recent output — earlier scrollback truncated
           </Text>
         </View>
       )}
@@ -301,5 +336,13 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.xs,
   },
   error: { color: colors.danger, fontSize: 12 },
+  truncatedBar: {
+    backgroundColor: colors.surfaceElevated,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 3,
+  },
+  truncatedText: { color: colors.textMuted, fontSize: 11 },
   webview: { flex: 1, backgroundColor: "#020617" },
 });

@@ -570,11 +570,22 @@ impl PtyInputGate {
         }
         drop(nonces);
 
+        let active_consent_ids: HashSet<String> = {
+            let guard = self
+                .consents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .iter()
+                .filter(|(_, c)| now_secs < c.expires_at)
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
         let mut unlocked = self
             .unlocked_sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        unlocked.retain(|_, w| now_secs < w.expires_at);
+        unlocked.retain(|k, w| now_secs < w.expires_at && active_consent_ids.contains(k));
         while unlocked.len() >= MAX_PTY_CONSENTS {
             let Some(oldest_key) = unlocked
                 .iter()
