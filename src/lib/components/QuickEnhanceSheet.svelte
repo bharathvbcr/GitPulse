@@ -42,7 +42,8 @@
   let confirming = false;
   let error = $state("");
   let showEmpty = $state(false);
-  let title = $state("");
+  /** The draft title the suggestion edits; not `title`, which the Dialog title snippet below claims. */
+  let draftTitle = $state("");
   let description = $state("");
   let lockedFields = $state<LockableField[]>([]);
   let disposed = false;
@@ -55,7 +56,7 @@
       const loaded = await bounded(getTask(taskId));
       if (!disposed) {
         task = loaded;
-        title = loaded.title;
+        draftTitle = loaded.title;
         description = loaded.description;
         lockedFields = [...(loaded.locked_fields ?? [])];
       }
@@ -139,13 +140,13 @@
         <TaskManviAssist
           {task}
           {startRequest}
-          bind:title
+          bind:title={draftTitle}
           bind:description
           bind:lockedFields
           repositoryIds={task.repository_ids}
           disabled={loading}
           quick
-          onApplied={(saved) => { task = saved; title = saved.title; description = saved.description; lockedFields = [...(saved.locked_fields ?? [])]; onApplied(saved); }}
+          onApplied={(saved) => { task = saved; draftTitle = saved.title; description = saved.description; lockedFields = [...(saved.locked_fields ?? [])]; onApplied(saved); }}
           onBusy={(value) => { busy = value; }}
           onEditing={(value) => { editing = value; }}
         />
