@@ -77,6 +77,7 @@
   import { backdropFade, backdropFadeOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
+  import { portal as portalAction, type PortalTarget } from "../dom/portal";
 
   /**
    * The one dialog and sheet shell (design language section 9): a scrim, a
@@ -106,6 +107,9 @@
     dismissable = true,
     onclose,
     initialFocus,
+    portal = false,
+    layer = LAYERS.MODAL,
+    testId,
   }: {
     open?: boolean;
     /** Plain text, or a snippet for a title with an icon. */
@@ -121,7 +125,30 @@
     onclose?: () => void;
     /** Preferred element to focus on open; the first focusable otherwise. */
     initialFocus?: () => HTMLElement | null;
+    /** Relocate the scrim to `document.body` (or a selector/element) to escape `contain: paint`. */
+    portal?: boolean | PortalTarget;
+    /** Stacking tier from `LAYERS` (defaults to `LAYERS.MODAL`). */
+    layer?: number;
+    /** Optional `data-testid` placed on the dialog card. */
+    testId?: string;
   } = $props();
+
+  function maybePortal(node: HTMLElement, target: boolean | PortalTarget) {
+    let active = target ? portalAction(node, target === true ? "body" : target) : null;
+    return {
+      update(next: boolean | PortalTarget) {
+        if (next && !active) active = portalAction(node, next === true ? "body" : next);
+        else if (next && active) active.update(next === true ? "body" : next);
+        else if (!next && active) {
+          active.destroy();
+          active = null;
+        }
+      },
+      destroy() {
+        active?.destroy();
+      },
+    };
+  }
 
   const uid = $props.id();
   const titleId = `dialog-title-${uid}`;
@@ -180,6 +207,7 @@
        key handler), so a key handler here would be a second, unreachable path. -->
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div
+    use:maybePortal={portal}
     role="presentation"
     data-dialog-scrim
     onpointerdown={onScrimPointerDown}
@@ -191,7 +219,7 @@
         ? 'justify-start'
         : 'justify-end'
       : 'items-center justify-center p-4'}"
-    style="z-index: {LAYERS.MODAL};"
+    style="z-index: {layer};"
   >
     {#if sheet}
       <div
@@ -200,6 +228,7 @@
         aria-labelledby={titleId}
         tabindex="-1"
         data-dialog-size={size}
+        data-testid={testId}
         use:trapped
         onkeydown={onKeydown}
         in:sheetSlide|global={{ edge }}
@@ -216,6 +245,7 @@
         aria-labelledby={titleId}
         tabindex="-1"
         data-dialog-size={size}
+        data-testid={testId}
         use:trapped
         onkeydown={onKeydown}
         in:scale|global={cardScale()}

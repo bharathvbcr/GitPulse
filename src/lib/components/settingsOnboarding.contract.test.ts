@@ -54,8 +54,8 @@ describe("Settings and Shortcuts Escape handling (SO-8)", () => {
   const shortcuts = read("ShortcutsModal.svelte");
 
   it("both dialogs ignore an IME Escape", () => {
-    expect(settings).toContain("isDialogEscape(e) && onClose?.()");
-    expect(shortcuts).toContain("isDialogEscape(e) && close()");
+    expect(settings).toContain("use:modalDialog");
+    expect(shortcuts).toContain("use:modalDialog");
     expect(settings).not.toContain('e.key === "Escape" && onClose');
     expect(shortcuts).not.toContain('e.key === "Escape" && close');
   });

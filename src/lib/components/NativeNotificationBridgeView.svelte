@@ -8,6 +8,7 @@
   import { fade, scale } from "svelte/transition";
   import { backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
+  import { modalDialog } from "../ui/modalDialog";
   import Logo from "./Logo.svelte";
   import type { Attention, NotificationDelivery, Repository, Task, WorkspaceCard } from "../workbench/client";
   let {
@@ -78,7 +79,7 @@
 </script>
 
 {#if current}
-  <div class="native-activation gp-card gp-glass shadow-float" style:z-index={LAYERS.MODAL} role="dialog" aria-modal="true" aria-label="Notification review" tabindex="-1" use:trapFocus in:scale={cardScale()} out:scale={cardScaleOut()}>
+  <div class="native-activation gp-card gp-glass shadow-float" style:z-index={LAYERS.MODAL} role="dialog" aria-modal="true" aria-label="Notification review" tabindex="-1" use:trapFocus use:modalDialog={{ onClose: () => void close(), busy, dismissOnScrim: false }} in:scale={cardScale()} out:scale={cardScaleOut()}>
     <div class="receipt"><div class="receipt-head"><span class="receipt-logo" aria-hidden="true"><Logo size={20} variant="badge" /></span><strong>{notice?.title || "Waylode activity"}</strong></div><p>{notice?.target_status === "current" ? "Opened from a desktop notification. Review and task acceptance remain your decision." : notice ? `This notification’s target is ${notice.target_status.replaceAll("_", " ")}. Available task details show the current saved version.` : "Resolving the saved notification…"}</p>{#if error}<p role="alert">{error}</p>{/if}{#if !task}<button type="button" class="gp-btn" onclick={close} disabled={busy}>Close notification</button>{/if}</div>
     {#if Editor && task}<Editor value={task} {repositories} {workspaces} onSaved={(value) => { task = value; }} onClose={() => { void close(); }} />{/if}
   </div>

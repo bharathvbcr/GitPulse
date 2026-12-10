@@ -87,7 +87,8 @@
     type VisibleGroup,
   } from "../ui/settingsGroups";
   import { hostPlatform } from "../stores/platformStore";
-  import { escapeClearsSearch, isDialogEscape } from "../keyboard/dialogEscape";
+  import { escapeClearsSearch } from "../keyboard/dialogEscape";
+  import { modalDialog } from "../ui/modalDialog";
   import {
     describeLaunchAtLogin,
     readLaunchAtLogin,
@@ -937,15 +938,16 @@
     aria-modal="true"
     aria-labelledby="settings-modal-title"
     tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && onClose?.()}
-    onkeydown={(e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
-        e.preventDefault();
-        searchInputEl?.focus();
-        searchInputEl?.select();
-        return;
-      }
-      return isDialogEscape(e) && onClose?.();
+    use:modalDialog={{
+      onClose,
+      beforeKeydown: (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+          e.preventDefault();
+          searchInputEl?.focus();
+          searchInputEl?.select();
+          return true;
+        }
+      },
     }}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}

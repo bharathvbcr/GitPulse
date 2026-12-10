@@ -1,18 +1,10 @@
 <script lang="ts">
   import { untrack } from "svelte";
+  import Dialog from "./Dialog.svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { guardedDismiss } from "./modalGuard";
   import { graphStore } from "../stores/graphStore";
-  import { fade, scale } from "svelte/transition";
-  import {
-    backdropFade,
-    backdropFadeOut,
-    cardScale,
-    cardScaleOut,
-  } from "../ui/transitions";
   import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, shouldReseed, type RebaseStep } from "../rebase/planner";
-  import { trapFocus } from "../ui/focusTrap";
-  import { LAYERS } from "../ui/layers";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { reportPanelError } from "../diagnostics/report";
   import { describeFailure } from "../ui/copy/describeFailure";
@@ -129,143 +121,126 @@
   }
 </script>
 
-{#if isOpen}
-  <div
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="rebase-modal-title"
-    tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && requestClose()}
-    onkeydown={(e) => e.key === "Escape" && requestClose()}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
-    style="z-index: {LAYERS.MODAL}"
-  >
-    <!-- Modal Card -->
-    <div
-      use:trapFocus
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      class="w-full max-w-xl gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
-    >
-      <div class="p-4 flex items-center justify-between">
-        <h2 id="rebase-modal-title" class="flex items-center gap-2 text-sm font-semibold text-textPrimary">
-          <GitMerge size={16} class="text-accent" />
-          <span>Interactive rebase</span>
-        </h2>
-        <div class="flex items-center gap-2">
-          <label for="rebase-onto" class="gp-label font-mono">Onto</label>
+<Dialog open={isOpen} size="lg" dismissable={!isExecuting} onclose={requestClose}>
+  {#snippet title()}
+    <span class="flex items-center gap-2">
+      <GitMerge size={16} class="text-accent shrink-0" />
+      <span>Interactive rebase</span>
+    </span>
+  {/snippet}
+
+  <div class="space-y-3">
+    <div class="flex items-center justify-end gap-2">
+      <label for="rebase-onto" class="gp-label font-mono">Onto</label>
+      <input
+        id="rebase-onto"
+        type="text"
+        bind:value={ontoBranch}
+        disabled={isExecuting}
+        class="gp-field w-36! font-mono"
+      />
+    </div>
+
+    {#if !planCurrent || planProblem || errorMsg}
+      <div class="flex flex-col gap-2">
+        {#if !planCurrent}
+          <p role="alert" class="gp-notice" data-tone="warn">Repository changed. Close and reopen this plan before rebasing.</p>
+        {/if}
+        {#if planProblem}
+          <p role="alert" class="gp-notice" data-tone="warn">{planProblem}</p>
+        {/if}
+        {#if errorMsg}
+          <div role="alert" class="gp-notice" data-tone="danger">
+            <AlertCircle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
+            <span class="min-w-0 flex-1 break-words">{errorMsg}</span>
+          </div>
+        {/if}
+      </div>
+    {/if}
+
+    <div bind:this={listEl}>
+    <div class="space-y-2 max-h-80 overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>
+      {#each items as commit}
+        {@const idx = items.indexOf(commit)}
+        <!-- Justified: Alt+ArrowUp/ArrowDown on the row (focused programmatically
+             after a move, tabindex -1) is a shortcut for the row's own Move up /
+             Move down buttons, which stay the keyboard route. -->
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <div
+          class="flex items-center gap-2 p-2.5 bg-background rounded-xl text-xs"
+          role="group"
+          aria-label="Rebase commit {commit.id.substring(0, 8)}"
+          data-rebase-id={commit.id}
+          tabindex="-1"
+          onkeydown={(e) => {
+            if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+              e.preventDefault();
+              e.stopPropagation();
+              reorderCommit(idx, e.key === "ArrowUp" ? -1 : 1);
+            }
+          }}
+        >
+          <div class="flex flex-col gap-0.5 shrink-0">
+            <button
+              type="button"
+              class="gp-icon-btn"
+              data-size="sm"
+              aria-label="Move commit {commit.id.substring(0, 8)} up"
+              title="Move up (Alt+↑)"
+              disabled={isExecuting || idx <= 0}
+              onclick={() => reorderCommit(idx, -1)}
+            >
+              <ArrowUp size={11} />
+            </button>
+            <button
+              type="button"
+              class="gp-icon-btn"
+              data-size="sm"
+              aria-label="Move commit {commit.id.substring(0, 8)} down"
+              title="Move down (Alt+↓)"
+              disabled={isExecuting || idx >= items.length - 1}
+              onclick={() => reorderCommit(idx, 1)}
+            >
+              <ArrowDown size={11} />
+            </button>
+          </div>
+          <span class="font-mono text-accent w-20 truncate" title={commit.id}>{commit.id.substring(0, 8)}</span>
+          <select
+            bind:value={commit.action}
+            onchange={() => (planDirty = true)}
+            aria-label="Action for {commit.id.substring(0, 8)}"
+            class="gp-select"
+          >
+            <option value="Pick">pick</option>
+            <option value="Squash">squash</option>
+            <option value="Fixup">fixup</option>
+            <option value="Reword">reword</option>
+            <option value="Drop">drop</option>
+          </select>
           <input
-            id="rebase-onto"
             type="text"
-            bind:value={ontoBranch}
-            class="gp-field w-28! font-mono"
+            bind:value={commit.summary}
+            oninput={() => (planDirty = true)}
+            aria-label="Summary for {commit.id.substring(0, 8)}"
+            class="gp-field min-w-0 flex-1"
           />
         </div>
-      </div>
-
-      {#if !planCurrent || planProblem || errorMsg}
-        <div class="flex flex-col gap-2 px-4 pb-1">
-          {#if !planCurrent}
-            <p role="alert" class="gp-notice" data-tone="warn">Repository changed. Close and reopen this plan before rebasing.</p>
-          {/if}
-          {#if planProblem}
-            <p role="alert" class="gp-notice" data-tone="warn">{planProblem}</p>
-          {/if}
-          {#if errorMsg}
-            <div class="gp-notice" data-tone="danger">
-              <AlertCircle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
-              <span class="min-w-0 flex-1 break-words">{errorMsg}</span>
-            </div>
-          {/if}
-        </div>
-      {/if}
-
-      <div bind:this={listEl}>
-      <div class="p-4 space-y-2 max-h-80 overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>
-        {#each items as commit}
-          {@const idx = items.indexOf(commit)}
-          <!-- Justified: Alt+ArrowUp/ArrowDown on the row (focused programmatically
-               after a move, tabindex -1) is a shortcut for the row's own Move up /
-               Move down buttons, which stay the keyboard route. -->
-          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-          <div
-            class="flex items-center gap-2 p-2.5 bg-background rounded-xl text-xs"
-            role="group"
-            aria-label="Rebase commit {commit.id.substring(0, 8)}"
-            data-rebase-id={commit.id}
-            tabindex="-1"
-            onkeydown={(e) => {
-              if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
-                e.preventDefault();
-                e.stopPropagation();
-                reorderCommit(idx, e.key === "ArrowUp" ? -1 : 1);
-              }
-            }}
-          >
-            <div class="flex flex-col gap-0.5 shrink-0">
-              <button
-                type="button"
-                class="gp-icon-btn"
-                data-size="sm"
-                aria-label="Move commit {commit.id.substring(0, 8)} up"
-                title="Move up (Alt+↑)"
-                disabled={isExecuting || idx <= 0}
-                onclick={() => reorderCommit(idx, -1)}
-              >
-                <ArrowUp size={11} />
-              </button>
-              <button
-                type="button"
-                class="gp-icon-btn"
-                data-size="sm"
-                aria-label="Move commit {commit.id.substring(0, 8)} down"
-                title="Move down (Alt+↓)"
-                disabled={isExecuting || idx >= items.length - 1}
-                onclick={() => reorderCommit(idx, 1)}
-              >
-                <ArrowDown size={11} />
-              </button>
-            </div>
-            <span class="font-mono text-accent w-20 truncate" title={commit.id}>{commit.id.substring(0, 8)}</span>
-            <select
-              bind:value={commit.action}
-              onchange={() => (planDirty = true)}
-              aria-label="Action for {commit.id.substring(0, 8)}"
-              class="gp-select"
-            >
-              <option value="Pick">pick</option>
-              <option value="Squash">squash</option>
-              <option value="Fixup">fixup</option>
-              <option value="Reword">reword</option>
-              <option value="Drop">drop</option>
-            </select>
-            <input
-              type="text"
-              bind:value={commit.summary}
-              oninput={() => (planDirty = true)}
-              aria-label="Summary for {commit.id.substring(0, 8)}"
-              class="gp-field min-w-0 flex-1"
-            />
-          </div>
-        {/each}
-      </div>
-      </div>
-
-      <div class="p-4 bg-surfaceHover/30 flex justify-end gap-2">
-        <button type="button" onclick={requestClose} disabled={isExecuting} class="gp-btn" data-variant="secondary">Cancel</button>
-        <button
-          type="button"
-          onclick={executeRebase}
-          disabled={isExecuting || items.length === 0 || !planCurrent || planProblem !== null}
-          class="gp-btn"
-          data-variant="primary"
-        >
-          <Check size={14} />
-          <span>{isExecuting ? "Rebasing…" : "Start rebase"}</span>
-        </button>
-      </div>
+      {/each}
+    </div>
     </div>
   </div>
-{/if}
+
+  {#snippet footer()}
+    <button type="button" onclick={requestClose} disabled={isExecuting} class="gp-btn" data-variant="secondary">Cancel</button>
+    <button
+      type="button"
+      onclick={executeRebase}
+      disabled={isExecuting || items.length === 0 || !planCurrent || planProblem !== null}
+      class="gp-btn"
+      data-variant="primary"
+    >
+      <Check size={14} />
+      <span>{isExecuting ? "Rebasing…" : "Start rebase"}</span>
+    </button>
+  {/snippet}
+</Dialog>
