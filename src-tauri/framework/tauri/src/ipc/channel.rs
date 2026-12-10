@@ -34,8 +34,26 @@ const CHANNEL_ID_HEADER_NAME: &str = "Tauri-Channel-Id";
 /// Maximum size a JSON we should send directly without going through the fetch process
 // 8192 byte JSON payload runs roughly 2x faster through eval than through fetch on WebView2 v135
 const MAX_JSON_DIRECT_EXECUTE_THRESHOLD: usize = 8192;
-// 1024 byte payload runs  roughly 30% faster through eval than through fetch on macOS
-const MAX_RAW_DIRECT_EXECUTE_THRESHOLD: usize = 1024;
+/// Default raw payload byte threshold below which [`JavaScriptChannelId::channel_on`]
+/// and [`Channel::from_callback_fn`] deliver via `webview.eval` instead of the fetch queue.
+// 1024 byte payload runs roughly 30% faster through eval than through fetch on macOS
+pub const DEFAULT_RAW_DIRECT_EXECUTE_THRESHOLD: usize = 1024;
+
+static MAX_RAW_DIRECT_EXECUTE_THRESHOLD: AtomicUsize =
+  AtomicUsize::new(DEFAULT_RAW_DIRECT_EXECUTE_THRESHOLD);
+
+/// Returns the current raw payload byte threshold below which channel frames
+/// are delivered directly via `webview.eval` instead of the fetch queue.
+pub fn raw_direct_execute_threshold() -> usize {
+  MAX_RAW_DIRECT_EXECUTE_THRESHOLD.load(Ordering::Relaxed)
+}
+
+/// Updates the raw payload byte threshold for direct `webview.eval` delivery,
+/// returning the previous threshold. Setting `0` forces all raw frames through
+/// the fetch path; setting `usize::MAX` forces all raw frames through `eval`.
+pub fn set_raw_direct_execute_threshold(bytes: usize) -> usize {
+  MAX_RAW_DIRECT_EXECUTE_THRESHOLD.swap(bytes, Ordering::Relaxed)
+}
 
 static CHANNEL_COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -299,7 +317,7 @@ impl JavaScriptChannelId {
               format!("{{ message: {json_string}, index: {current_index} }}"),
             ))?;
           }
-          InvokeResponseBody::Raw(bytes) if bytes.len() < MAX_RAW_DIRECT_EXECUTE_THRESHOLD => {
+          InvokeResponseBody::Raw(bytes) if bytes.len() < raw_direct_execute_threshold() => {
             let bytes_as_json_array = serde_json::to_string(&bytes)?;
             webview.eval(format_raw_js(callback_id, format!("{{ message: new Uint8Array({bytes_as_json_array}).buffer, index: {current_index} }}")))?;
           }
@@ -418,7 +436,7 @@ impl<TSend> Channel<TSend> {
           {
             webview.eval(format_raw_js(callback_id, json_string))?;
           }
-          InvokeResponseBody::Raw(bytes) if bytes.len() < MAX_RAW_DIRECT_EXECUTE_THRESHOLD => {
+          InvokeResponseBody::Raw(bytes) if bytes.len() < raw_direct_execute_threshold() => {
             let bytes_as_json_array = serde_json::to_string(&bytes)?;
             webview.eval(format_raw_js(
               callback_id,
@@ -578,7 +596,7 @@ mod tests {
         .get(label)
         .map_or(0, |q| q.entries.len())
     };
-    let large = || InvokeResponseBody::Raw(vec![0; MAX_RAW_DIRECT_EXECUTE_THRESHOLD]);
+    let large = || InvokeResponseBody::Raw(vec![0; raw_direct_execute_threshold().max(1)]);
     let open = || {
       crate::WebviewWindowBuilder::new(&app, "main", crate::WebviewUrl::default())
         .build()
@@ -605,5 +623,43 @@ mod tests {
     assert_eq!(queued("main"), 0);
     new_channel.send(large()).unwrap();
     assert_eq!(queued("main"), 1);
+  }
+
+  #[test]
+  fn raw_direct_execute_threshold_can_toggle_eval_versus_fetch() {
+    use crate::test::{mock_builder, mock_context, noop_assets};
+
+    let prev = set_raw_direct_execute_threshold(0);
+    let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+    let queue = app.state::<ChannelDataIpcQueue>().inner().clone();
+    let queued = |label: &str| {
+      queue
+        .0
+        .lock()
+        .unwrap()
+        .get(label)
+        .map_or(0, |q| q.entries.len())
+    };
+    let window = crate::WebviewWindowBuilder::new(&app, "main", crate::WebviewUrl::default())
+      .build()
+      .unwrap();
+    let channel = JavaScriptChannelId::from_str("__CHANNEL__:7")
+      .unwrap()
+      .channel_on::<_, InvokeResponseBody>(window.webview.clone());
+
+    // With threshold = 0, even a 64-byte frame goes through the fetch queue.
+    channel.send(InvokeResponseBody::Raw(vec![42; 64])).unwrap();
+    assert_eq!(queued("main"), 1);
+
+    // With threshold = 256, a 64-byte frame takes the direct eval path (not queued).
+    set_raw_direct_execute_threshold(256);
+    channel.send(InvokeResponseBody::Raw(vec![42; 64])).unwrap();
+    assert_eq!(queued("main"), 1);
+
+    // A 256-byte frame at threshold = 256 takes the fetch queue.
+    channel.send(InvokeResponseBody::Raw(vec![42; 256])).unwrap();
+    assert_eq!(queued("main"), 2);
+
+    set_raw_direct_execute_threshold(prev);
   }
 }

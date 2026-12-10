@@ -56,10 +56,38 @@ pub struct OutputSink {
     answers_queries: bool,
 }
 
+/// Returns the active raw-frame byte threshold below which Tauri's channel
+/// delivers via `webview.eval` instead of the fetch queue.
+#[cfg(feature = "gui")]
+pub fn raw_channel_eval_threshold() -> usize {
+    tauri::ipc::raw_direct_execute_threshold()
+}
+
+/// Overrides Tauri's raw-frame `eval` versus `fetch` threshold at runtime
+/// (for tests and J2 benchmarks), returning the previous threshold.
+#[cfg(feature = "gui")]
+pub fn set_raw_channel_eval_threshold(bytes: usize) -> usize {
+    tauri::ipc::set_raw_direct_execute_threshold(bytes)
+}
+
 impl OutputSink {
     /// The page's channel, which is how a view receives output.
     #[cfg(feature = "gui")]
     pub fn channel(channel: OutputChannel) -> Self {
+        Self::channel_with_eval_threshold(channel, None)
+    }
+
+    /// Like [`Self::channel`], with an optional runtime override for Tauri's
+    /// raw-frame `eval` versus `fetch` threshold so tests and benchmarks can
+    /// toggle delivery paths without recompiling.
+    #[cfg(feature = "gui")]
+    pub fn channel_with_eval_threshold(
+        channel: OutputChannel,
+        threshold_bytes: Option<usize>,
+    ) -> Self {
+        if let Some(bytes) = threshold_bytes {
+            set_raw_channel_eval_threshold(bytes);
+        }
         Self {
             send: Arc::new(move |_, frame| {
                 let body = match frame {
@@ -215,5 +243,33 @@ mod tests {
     fn a_failing_channel_reports_instead_of_pretending_to_have_delivered() {
         let sink = OutputSink::channel(Channel::new(|_| Err(tauri::Error::WebviewNotFound)));
         assert!(sink.bytes("s", b"x").is_err());
+    }
+
+    #[test]
+    fn channel_with_eval_threshold_updates_runtime_threshold_and_preserves_order() {
+        let original = raw_channel_eval_threshold();
+        let log: Arc<Mutex<Vec<InvokeResponseBody>>> = Arc::default();
+        let into = log.clone();
+        let sink = OutputSink::channel_with_eval_threshold(
+            Channel::new(move |body| {
+                into.lock().unwrap().push(body);
+                Ok(())
+            }),
+            Some(256),
+        );
+        assert_eq!(raw_channel_eval_threshold(), 256);
+
+        sink.bytes("term-1", b"first").unwrap();
+        sink.bytes("term-1", b"second").unwrap();
+        sink.end("term-1").unwrap();
+
+        let frames = log.lock().unwrap();
+        assert_eq!(frames.len(), 3);
+        assert!(matches!(&frames[0], InvokeResponseBody::Raw(b) if b == b"first"));
+        assert!(matches!(&frames[1], InvokeResponseBody::Raw(b) if b == b"second"));
+        assert!(matches!(&frames[2], InvokeResponseBody::Json(j) if j == END_OF_OUTPUT));
+
+        set_raw_channel_eval_threshold(original);
+        assert_eq!(raw_channel_eval_threshold(), original);
     }
 }
