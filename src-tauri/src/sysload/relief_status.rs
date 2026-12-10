@@ -94,7 +94,7 @@
 //! file Unreadable, which is loud, not silent.
 
 use serde::{Deserialize, Serialize};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 /// The file's name, beside `host-load.v1`.
@@ -374,35 +374,18 @@ pub fn default_dir() -> Option<PathBuf> {
 /// sees the old file or the new one and never half of either, and never one
 /// another user can read.
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a record needs a directory"))?;
-    std::fs::create_dir_all(dir)?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a record needs a name"))?;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let temporary = dir.join(format!(".{name}.{}.{nanos}.tmp", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    if path.file_name().and_then(|n| n.to_str()).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a record needs a name",
+        ));
     }
-    let result = (|| {
-        let mut file = options.open(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+    crate::atomic_file::write_private_atomic(
+        path,
+        bytes,
+        crate::atomic_file::PrivateWriteOptions::DURABLE,
+    )
+    .map_err(io::Error::from)
 }
 
 /// Writes `status` atomically and privately (see the module doc).

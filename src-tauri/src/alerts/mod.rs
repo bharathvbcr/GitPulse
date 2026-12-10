@@ -55,7 +55,6 @@ pub const STATE_SNAPSHOT_NAME: &str = "agent-session-state.json";
 const STATE_SNAPSHOT_VERSION: u32 = 1;
 const SNAPSHOT_WRITE_GAP: Duration = Duration::from_millis(100);
 const MAX_SNAPSHOT_BYTES: u64 = 256 * 1024;
-static SNAPSHOT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Default location of [`STATE_SNAPSHOT_NAME`] in GitPulse's config directory.
 pub fn default_state_snapshot_path() -> Option<PathBuf> {
@@ -1092,41 +1091,40 @@ fn snapshot_of(
 }
 
 fn write_state_snapshot_atomic(path: &Path, snapshot: &HubStateSnapshot) -> Result<(), String> {
-    let parent = path
+    use crate::atomic_file::{AtomicWriteError, PrivateWriteOptions};
+
+    if path
         .parent()
-        .ok_or_else(|| format!("snapshot path {} has no parent directory", path.display()))?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("snapshot path {} has no file name", path.display()))?;
-    std::fs::create_dir_all(parent)
-        .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+        .filter(|p| !p.as_os_str().is_empty())
+        .is_none()
+    {
+        return Err(format!(
+            "snapshot path {} has no parent directory",
+            path.display()
+        ));
+    }
+    if path.file_name().and_then(|n| n.to_str()).is_none() {
+        return Err(format!("snapshot path {} has no file name", path.display()));
+    }
     let bytes = serde_json::to_vec(snapshot)
         .map_err(|e| format!("could not encode session snapshot: {e}"))?;
-    let seq = SNAPSHOT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let write_res = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut file = opts.open(&tmp)?;
-        file.write_all(&bytes)?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("could not write {}: {e}", tmp.display()));
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("could not install {}: {e}", path.display()));
-    }
-    Ok(())
+    crate::atomic_file::write_private_atomic(path, &bytes, PrivateWriteOptions::EPHEMERAL).map_err(
+        |err| match err {
+            AtomicWriteError::MissingParent { path } => {
+                format!("snapshot path {} has no parent directory", path.display())
+            }
+            AtomicWriteError::CreateDir { path, source } => {
+                format!("could not create {}: {source}", path.display())
+            }
+            AtomicWriteError::OpenTemp { path, source }
+            | AtomicWriteError::WriteOrSync { path, source } => {
+                format!("could not write {}: {source}", path.display())
+            }
+            AtomicWriteError::Rename { to, source, .. } => {
+                format!("could not install {}: {source}", to.display())
+            }
+        },
+    )
 }
 
 /// Reads the live hook-derived session-state snapshot written by the app's

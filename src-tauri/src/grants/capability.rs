@@ -143,35 +143,38 @@ fn write_grants_atomic(repo_root: &Path, grants: &[CapabilityGrant]) -> Result<(
 
     let body = serde_json::to_string_pretty(grants)
         .map_err(|e| format!("failed to serialize capability grants: {e}"))?;
-    let seq = GRANT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(
-        ".capability-grants.tmp-{}-{seq}",
-        std::process::id()
-    ));
-
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| format!("failed to open temp grants file {}: {e}", tmp.display()))?;
-        f.write_all(body.as_bytes())
-            .and_then(|()| f.sync_all())
-            .map_err(|e| format!("failed to write temp grants file {}: {e}", tmp.display()))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&tmp, body.as_bytes())
-            .map_err(|e| format!("failed to write temp grants file {}: {e}", tmp.display()))?;
-    }
-
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("failed to commit capability grants {}: {e}", path.display())
+    let options = crate::atomic_file::PrivateWriteOptions {
+        create_parent_dir: false,
+        ..crate::atomic_file::PrivateWriteOptions::DURABLE
+    };
+    crate::atomic_file::write_private_atomic(&path, body.as_bytes(), options).map_err(|err| {
+        use crate::atomic_file::AtomicWriteError;
+        match err {
+            AtomicWriteError::MissingParent { path } => {
+                format!("capability grants path {} has no parent", path.display())
+            }
+            AtomicWriteError::CreateDir { path, source } => {
+                format!("failed to create {}: {source}", path.display())
+            }
+            AtomicWriteError::OpenTemp { path, source } => {
+                format!(
+                    "failed to open temp grants file {}: {source}",
+                    path.display()
+                )
+            }
+            AtomicWriteError::WriteOrSync { path, source } => {
+                format!(
+                    "failed to write temp grants file {}: {source}",
+                    path.display()
+                )
+            }
+            AtomicWriteError::Rename { to, source, .. } => {
+                format!(
+                    "failed to commit capability grants {}: {source}",
+                    to.display()
+                )
+            }
+        }
     })
 }
 

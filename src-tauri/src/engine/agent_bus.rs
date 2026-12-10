@@ -1273,52 +1273,22 @@ fn sweep_stale_lane_temps(lanes_dir: &Path) {
 
 /// Non-fsynced atomic write-and-rename for ephemeral heartbeat registries (`peers.json`).
 fn write_ephemeral_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_atomic_0600_inner(path, bytes, false)
+    crate::atomic_file::write_private_atomic(
+        path,
+        bytes,
+        crate::atomic_file::PrivateWriteOptions::EPHEMERAL,
+    )
+    .map_err(std::io::Error::from)
 }
 
 /// Fsynced `0600` atomic write-and-rename for durable coordination state (`handoffs.json`, `receipts.json`).
 fn write_durable_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_atomic_0600_inner(path, bytes, true)
-}
-
-fn write_atomic_0600_inner(path: &Path, bytes: &[u8], fsync: bool) -> std::io::Result<()> {
-    use std::io::Write;
-    static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let Some(parent) = path.parent() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "state path has no parent",
-        ));
-    };
-    fs::create_dir_all(parent)?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("state");
-    let seq = NEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_path = parent.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = options.open(&tmp_path)?;
-        file.write_all(bytes)?;
-        if fsync {
-            file.sync_all()?;
-        }
-        drop(file);
-        fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_result
+    crate::atomic_file::write_private_atomic(
+        path,
+        bytes,
+        crate::atomic_file::PrivateWriteOptions::DURABLE,
+    )
+    .map_err(std::io::Error::from)
 }
 
 fn with_bus_lock<T>(
