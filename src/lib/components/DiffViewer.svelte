@@ -691,6 +691,29 @@
   $effect(() => () => impactGuard?.cancel());
 
   let allLines = $derived(parseCache.parse($repoStore.selectedDiff));
+  // Secret findings from the backend (`dc_redact::find_secret` per raw diff line).
+  // Mapped by `AnnotatedDiffLine` object identity so expanding context lines
+  // never shifts a badge onto the wrong row, and `DiffPayload.text` stays
+  // unmodified so hunk/line staging remains active.
+  let secretFindings = $derived($repoStore.selectedDiffSecretFindings);
+  let secretFindingsTotal = $derived(
+    $repoStore.selectedDiffSecretFindingsTotal || secretFindings.length,
+  );
+  let secretRuleByLine = $derived.by(() => {
+    const map = new Map<AnnotatedDiffLine, string>();
+    for (const finding of secretFindings) {
+      const line = allLines[finding.line_index];
+      if (line) map.set(line, finding.rule);
+    }
+    return map;
+  });
+  let secretRulesSummary = $derived.by(() => {
+    const unique: string[] = [];
+    for (const finding of secretFindings) {
+      if (!unique.includes(finding.rule)) unique.push(finding.rule);
+    }
+    return unique.join(", ");
+  });
   // Two independent cuts, one meaning. The backend caps what it reads at its
   // payload budget; this view caps what it renders. Either one makes the rows
   // on screen a prefix, and every consequence — the notice, the staging
@@ -3221,6 +3244,20 @@
     </div>
   {/if}
 
+  {#if secretFindingsTotal > 0 && !showingImage && !showEmpty && !pending && !diffError}
+    <div
+      class="gp-notice flex shrink-0 items-center gap-2 font-sans"
+      data-tone="danger"
+      data-testid="diff-secret-warning-banner"
+      role="alert"
+    >
+      <AlertTriangle size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
+      <span>
+        Secret scan flagged {secretFindingsTotal} {secretFindingsTotal === 1 ? "line" : "lines"}{secretRulesSummary ? ` (${secretRulesSummary})` : ""}. Remove credentials before committing or sending to AI.{secretFindingsTotal > secretFindings.length ? ` Showing first ${secretFindings.length} line badges.` : ""}
+      </span>
+    </div>
+  {/if}
+
   {#if truncatedSource}
     <div class="gp-notice flex shrink-0 items-center gap-2 font-sans" data-tone="warn" role="status">
       <TriangleAlert size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
@@ -3731,6 +3768,7 @@
 
 {#snippet unifiedLine(line: AnnotatedDiffLine, index: number)}
   {@const selected = selectedLines.has(index)}
+  {@const secretRule = secretRuleByLine.get(line)}
   {@const tint =
     line.type === "add"
       ? "bg-ok/15"
@@ -3744,7 +3782,9 @@
   <div
     class="group/diffrow flex w-full {wrapping ? 'items-start' : 'items-center'} {tint} {selected
       ? 'ring-1 ring-inset ring-accent/60'
-      : ''} {line.type === 'add' ? 'hover:bg-ok/25' : line.type === 'del' ? 'hover:bg-danger/25' : 'hover:bg-surfaceHover/40'}"
+      : secretRule
+        ? 'ring-1 ring-inset ring-danger/60'
+        : ''} {line.type === 'add' ? 'hover:bg-ok/25' : line.type === 'del' ? 'hover:bg-danger/25' : 'hover:bg-surfaceHover/40'}"
     style={wrapping ? `min-height: ${ROW_HEIGHT}px` : `height: ${ROW_HEIGHT}px`}
     role="presentation"
     onpointerdown={(e) => onLinePointerDown(index, e)}
@@ -3803,6 +3843,16 @@
               : 'text-transparent'}"
           >{line.type === "add" ? "+" : line.type === "del" ? "-" : " "}</span
         >
+        {#if secretRule}
+          <span
+            class="inline-flex shrink-0 items-center gap-0.5 rounded bg-danger/20 px-1 font-sans text-micro font-semibold text-danger"
+            data-testid="diff-secret-badge"
+            title={`Secret detected: ${secretRule}`}
+          >
+            <AlertTriangle size={10} class="shrink-0" />
+            <span>{secretRule}</span>
+          </span>
+        {/if}
       </span>
     </span>
 
@@ -3925,6 +3975,7 @@
   side: "old" | "new",
 )}
   {@const selected = index >= 0 && selectedLines.has(index)}
+  {@const secretRule = line ? secretRuleByLine.get(line) : undefined}
   <!-- No sticky gutter here, deliberately: both columns share one horizontal
        scrollbar (which is what keeps the two sides aligned), and two gutters
        pinned to the same scrollport edge would stack on top of each other.
@@ -3940,7 +3991,9 @@
   <div
     class="group/diffrow flex min-w-0 flex-1 {wrapping ? 'items-start' : 'items-center'} {tint} {selected
       ? 'ring-1 ring-inset ring-accent/60'
-      : ''}"
+      : secretRule
+        ? 'ring-1 ring-inset ring-danger/60'
+        : ''}"
     role="presentation"
     onpointerdown={(e) => index >= 0 && onLinePointerDown(index, e)}
     onpointerenter={() => index >= 0 && onLinePointerEnter(index)}
@@ -3989,6 +4042,16 @@
             : 'text-transparent'}"
         >{line?.type === "add" ? "+" : line?.type === "del" ? "-" : " "}</span
       >
+      {#if secretRule}
+        <span
+          class="inline-flex shrink-0 items-center gap-0.5 rounded bg-danger/20 px-1 font-sans text-micro font-semibold text-danger"
+          data-testid="diff-secret-badge"
+          title={`Secret detected: ${secretRule}`}
+        >
+          <AlertTriangle size={10} class="shrink-0" />
+          <span>{secretRule}</span>
+        </span>
+      {/if}
     </span>
     {#if line}
       <span

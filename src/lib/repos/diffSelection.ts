@@ -113,6 +113,8 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
       selectedDiff: null,
       selectedDiffTruncated: false,
       selectedDiffTruncationReason: null,
+      selectedDiffSecretFindings: [],
+      selectedDiffSecretFindingsTotal: 0,
       selectedDiffError: formatError(err),
       selectedDiffPending: false,
     }));
@@ -175,6 +177,9 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
           selectedDiff: diff.text,
           selectedDiffTruncated: diff.truncated,
           selectedDiffTruncationReason: diff.truncation_reason ?? null,
+          selectedDiffSecretFindings: diff.secret_findings ?? [],
+          selectedDiffSecretFindingsTotal:
+            diff.secret_findings_total ?? diff.secret_findings?.length ?? 0,
           selectedDiffPending: false,
           selectedDiffError: null,
           ...(spec.worktree ? { selectedIgnoreWhitespace: ignoreWhitespace } : {}),

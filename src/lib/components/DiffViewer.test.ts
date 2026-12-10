@@ -216,4 +216,45 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain('event.key === "F12"');
     expect(source).toContain("pendingDiffGdPrefix");
   });
+
+  it("renders a top leak-warning banner and inline gutter badges from secret_findings without blocking hunk/line staging", () => {
+    // Banner and inline gutter badges exist in both unified and split layouts.
+    expect(source).toContain('data-testid="diff-secret-warning-banner"');
+    expect(source).toContain('data-tone="danger"');
+    expect(source).toContain("selectedDiffSecretFindings");
+    expect(source).toContain("selectedDiffSecretFindingsTotal");
+    expect(source.split('data-testid="diff-secret-badge"').length - 1).toBe(2);
+
+    // Mapping secret findings by AnnotatedDiffLine object identity keeps badges
+    // attached to the exact diff line even when context expansion inserts rows.
+    const raw = [
+      "diff --git a/cfg.env b/cfg.env",
+      "--- a/cfg.env",
+      "+++ b/cfg.env",
+      "@@ -2,2 +2,3 @@",
+      " SAFE=1",
+      "+TOKEN=placeholder",
+      " DONE=1",
+    ].join("\n");
+    const base = parseUnifiedDiff(raw);
+    const finding = { line_index: 5, rule: "github personal access token" };
+    const flaggedLine = base[finding.line_index];
+    expect(flaggedLine.content).toBe("+TOKEN=placeholder");
+
+    const expanded = expandDiffLinesWithContext(
+      base,
+      "cfg.env",
+      new Map([["cfg.env", ["LINE1", "SAFE=1", "TOKEN=placeholder", "DONE=1"]]]),
+      new Map([["cfg.env\u00000", 1]]),
+      new Map(),
+    );
+    expect(expanded.lines).toContain(flaggedLine);
+
+    // DiffPayload.text is never mutated and stagingBlocked stays independent of secret findings.
+    expect(source).toContain("let stagingBlocked = $derived(truncatedSource || whitespaceView);");
+    const hunkHdrIdx = base.findIndex((l) => l.type === "hdr" && l.content.startsWith("@@"));
+    const patch = buildFilePatchForHunk(base, "cfg.env", hunkHdrIdx);
+    expect(patch).not.toBeNull();
+    expect(patch!.hunks[0].lines.some((l) => l.content === "TOKEN=placeholder")).toBe(true);
+  });
 });

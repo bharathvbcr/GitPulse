@@ -213,6 +213,38 @@ pub struct BlameLine {
     pub previous_path: Option<String>,
 }
 
+/// One line in [`DiffPayload::text`] that matched `dc_redact::find_secret`.
+///
+/// Deliberately carries only the 0-based line index and matched rule name —
+/// never the credential value or raw line content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretFinding {
+    /// 0-based line index in `DiffPayload::text` (split on `\n`).
+    pub line_index: usize,
+    /// The `dc_redact` rule name that matched, e.g. `"github personal access token"`.
+    pub rule: String,
+}
+
+/// Scans `text` line-by-line with `dc_redact::find_secret`, returning at most
+/// [`crate::leak_scan::MAX_REPORTED_HITS`] findings alongside the total match count.
+pub(crate) fn scan_diff_secrets(text: &str) -> (Vec<SecretFinding>, usize) {
+    let mut findings = Vec::new();
+    let mut total = 0usize;
+    for (line_index, raw_line) in text.split('\n').enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some(found) = dc_redact::find_secret(line) {
+            total += 1;
+            if findings.len() < crate::leak_scan::MAX_REPORTED_HITS {
+                findings.push(SecretFinding {
+                    line_index,
+                    rule: found.name.to_string(),
+                });
+            }
+        }
+    }
+    (findings, total)
+}
+
 /// Diff text plus whether it was cut at [`budget::MAX_DIFF_BYTES`].
 ///
 /// A bare `String` could not say that what it carries is a prefix, so a
@@ -230,6 +262,15 @@ pub struct DiffPayload {
     /// "larger than we read in one go" and "we could not read it to the end"
     /// are different facts, and the banner used to assert the first for both.
     pub truncation_reason: Option<String>,
+    /// Lines in `text` that matched `dc_redact::find_secret`, capped at
+    /// [`crate::leak_scan::MAX_REPORTED_HITS`]. `text` itself is never mutated
+    /// so hunk and line staging operate on exact Git diff bytes.
+    #[serde(default)]
+    pub secret_findings: Vec<SecretFinding>,
+    /// Total number of lines in `text` that matched `dc_redact::find_secret`
+    /// (may exceed `secret_findings.len()` when capped).
+    #[serde(default)]
+    pub secret_findings_total: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1606,11 +1647,14 @@ impl GitReader {
     /// than the rows on screen imply.
     pub fn diff_payload(text: String) -> DiffPayload {
         let (text, truncated) = budget::truncate_at_line_boundary(text, budget::MAX_DIFF_BYTES);
+        let (secret_findings, secret_findings_total) = scan_diff_secrets(&text);
         DiffPayload {
             text,
             truncated,
             truncation_reason: truncated
                 .then(|| Incomplete::OverCap(budget::MAX_DIFF_BYTES).describe()),
+            secret_findings,
+            secret_findings_total,
         }
     }
 
@@ -1655,10 +1699,14 @@ impl GitReader {
             // The drain stopped at a byte offset, so the last row is a
             // fragment (and, past a multi-byte character, a replacement char).
             // Drop it rather than render half a hunk line as a whole one.
+            let text = budget::drop_partial_last_line(text);
+            let (secret_findings, secret_findings_total) = scan_diff_secrets(&text);
             return Ok(DiffPayload {
-                text: budget::drop_partial_last_line(text),
+                text,
                 truncated: true,
                 truncation_reason: Some(reason.describe()),
+                secret_findings,
+                secret_findings_total,
             });
         }
         Ok(Self::diff_payload(text))
@@ -7360,6 +7408,7 @@ fn keep_payload_under(raw: DiffPayload, path: &str) -> Option<DiffPayload> {
         .is_some_and(|section| section_is_under(section, path, &dir));
     let text = kept.concat();
     let truncated = raw.truncated && (tail_kept || !has_section_at(&text, path));
+    let (secret_findings, secret_findings_total) = scan_diff_secrets(&text);
     Some(DiffPayload {
         text,
         truncated,
@@ -7368,6 +7417,8 @@ fn keep_payload_under(raw: DiffPayload, path: &str) -> Option<DiffPayload> {
         } else {
             None
         },
+        secret_findings,
+        secret_findings_total,
     })
 }
 
@@ -10870,6 +10921,8 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             text: patch.to_string(),
             truncated: false,
             truncation_reason: None,
+            secret_findings: Vec::new(),
+            secret_findings_total: 0,
         };
         keep_payload_under(whole, path).map_or_else(String::new, |kept| kept.text)
     }
@@ -18416,6 +18469,8 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
             text: "diff --git a/x b/x\n".to_string(),
             truncated: false,
             truncation_reason: None,
+            secret_findings: Vec::new(),
+            secret_findings_total: 0,
         };
         let marked = GitReader::note_pairing_list_cut(
             whole.clone(),
@@ -18468,6 +18523,8 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
             text,
             truncated: true,
             truncation_reason: Some("exceeded 8 MB".into()),
+            secret_findings: Vec::new(),
+            secret_findings_total: 0,
         };
         // Cut inside another file before the request: nothing to show.
         assert!(keep_payload_under(cut(sec("a.txt")), "z.txt").is_none());
@@ -18492,6 +18549,8 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
                 text: String::new(),
                 truncated: false,
                 truncation_reason: None,
+                secret_findings: Vec::new(),
+                secret_findings_total: 0,
             },
             Some("exceeded 4 MB".into()),
             PatchSource::Commit("abc"),
@@ -18506,6 +18565,8 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
                 text: String::new(),
                 truncated: false,
                 truncation_reason: None,
+                secret_findings: Vec::new(),
+                secret_findings_total: 0,
             },
             Some("exceeded 4 MB".into()),
             PatchSource::Between {
@@ -20398,5 +20459,92 @@ mod relocated_cli_cycle_tests {
     ] {
         assert!(!head_is_unborn(dir.path(), err), "{err}");
     }
+    }
+
+    fn synthesized_test_pat() -> String {
+        format!("ghp_{}", "1234567890abcdefghijklmnopqrstuvwxyz")
+    }
+
+    #[test]
+    fn diff_payload_annotates_secret_lines_without_modifying_text() {
+        let secret = synthesized_test_pat();
+        let raw = format!(
+            "diff --git a/cfg.env b/cfg.env\n\
+             --- a/cfg.env\n\
+             +++ b/cfg.env\n\
+             @@ -1,2 +1,3 @@\n\
+              SAFE=1\n\
+             +TOKEN={secret}\n\
+              DONE=1\n"
+        );
+        let payload = GitReader::diff_payload(raw.clone());
+        assert_eq!(payload.text, raw, "DiffPayload.text must stay unmodified");
+        assert_eq!(payload.secret_findings_total, 1);
+        assert_eq!(
+            payload.secret_findings,
+            vec![SecretFinding {
+                line_index: 5,
+                rule: "github personal access token".to_string(),
+            }]
+        );
+        // Never leak matched credential bytes into serialized findings.
+        let json = serde_json::to_string(&payload.secret_findings).unwrap();
+        assert!(!json.contains(&secret));
+    }
+
+    #[test]
+    fn diff_payload_caps_secret_findings_at_max_reported_hits_and_tracks_total() {
+        let secret = synthesized_test_pat();
+        let total_secret_lines = crate::leak_scan::MAX_REPORTED_HITS + 15;
+        let mut raw = String::from("diff --git a/many.env b/many.env\n@@ -0,0 +1,215 @@\n");
+        for i in 0..total_secret_lines {
+            raw.push_str(&format!("+KEY_{i}={secret}\n"));
+        }
+        let payload = GitReader::diff_payload(raw.clone());
+        assert_eq!(payload.text, raw);
+        assert_eq!(
+            payload.secret_findings.len(),
+            crate::leak_scan::MAX_REPORTED_HITS
+        );
+        assert_eq!(payload.secret_findings_total, total_secret_lines);
+        assert_eq!(payload.secret_findings[0].line_index, 2);
+        assert_eq!(
+            payload.secret_findings[crate::leak_scan::MAX_REPORTED_HITS - 1].line_index,
+            2 + crate::leak_scan::MAX_REPORTED_HITS - 1
+        );
+    }
+
+    #[test]
+    fn get_file_diff_populates_secret_findings_with_accurate_line_indices() {
+        let dir = tempfile::TempDir::new().unwrap();
+        git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        git_in(dir.path(), &["config", "user.name", "Test"]);
+        git_in(dir.path(), &["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.path().join("app.env"), "APP_ENV=dev\n").unwrap();
+        git_in(dir.path(), &["add", "app.env"]);
+        git_in(dir.path(), &["commit", "-q", "-m", "init"]);
+
+        let secret = synthesized_test_pat();
+        std::fs::write(
+            dir.path().join("app.env"),
+            format!("APP_ENV=dev\nAPI_TOKEN={secret}\n"),
+        )
+        .unwrap();
+
+        let repo_path = dir.path().to_string_lossy().to_string();
+        let payload = GitReader::get_file_diff(&repo_path, "app.env", false, false)
+            .expect("get_file_diff succeeds");
+        assert!(payload.text.contains(&secret), "raw diff text is preserved");
+        assert_eq!(payload.secret_findings_total, 1);
+        assert_eq!(payload.secret_findings.len(), 1);
+        let finding = &payload.secret_findings[0];
+        assert_eq!(finding.rule, "github personal access token");
+        let lines: Vec<&str> = payload.text.split('\n').collect();
+        assert!(
+            lines[finding.line_index].contains(&secret),
+            "line_index {} did not point at the secret line: {:?}",
+            finding.line_index,
+            lines.get(finding.line_index)
+        );
     }
 }
