@@ -55,3 +55,27 @@ fn the_default_is_not_written_and_an_enabled_value_round_trips() {
     let back: ToolConfig = serde_json::from_str(&text).unwrap();
     assert!(back.turn_checkpoints.enabled);
 }
+
+#[test]
+fn set_turn_checkpoint_settings_persists_to_tools_json_without_changing_schema() {
+    with_temp_config(|path| {
+        assert!(!turn_checkpoint_settings().enabled, "off by default");
+
+        set_turn_checkpoint_settings(TurnCheckpointSettings { enabled: true }).unwrap();
+        invalidate_cache();
+        assert!(turn_checkpoint_settings().enabled);
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(stored["turn_checkpoints"]["enabled"], true);
+
+        set_turn_checkpoint_settings(TurnCheckpointSettings { enabled: false }).unwrap();
+        invalidate_cache();
+        assert!(!turn_checkpoint_settings().enabled);
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert!(
+            stored.get("turn_checkpoints").is_none(),
+            "the default (off) is omitted from tools.json"
+        );
+    });
+}

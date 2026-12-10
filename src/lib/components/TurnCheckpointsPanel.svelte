@@ -1,18 +1,41 @@
 <script lang="ts">
-  import { ArrowLeft, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
+  import { onMount } from "svelte";
+  import {
+    AlertTriangle,
+    ArrowLeft,
+    Filter,
+    History,
+    RefreshCw,
+    RotateCcw,
+    ShieldAlert,
+    X,
+  } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
+  import { formatError } from "../ui/formatError";
   import { shortHash } from "../format";
+  import { repoStore } from "../stores/repoStore";
+  import {
+    loadTurnCheckpointSettings,
+    setTurnCheckpointsEnabled,
+    turnCheckpointsStore,
+  } from "../stores/turnCheckpointsStore";
+  import Checkbox from "./Checkbox.svelte";
+  import Toggle from "./Toggle.svelte";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
   import {
     diffTurnCheckpoint,
     filterTurnCheckpoints,
     formatOmissionSummary,
     formatRelativeTurnTime,
+    isDirtyWorktreeError,
     listTurnCheckpoints,
+    restoreTurnCheckpoint,
     totalOmittedFiles,
+    undoTurnCheckpointRestore,
     type TurnCheckpointDiff,
     type TurnCheckpointList,
+    type TurnCheckpointRestore,
     type TurnCheckpointSummary,
   } from "../diff/turnCheckpoints";
 
@@ -33,9 +56,24 @@
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
 
+  let toggleBusy = $state(false);
+  let toggleError = $state<string | null>(null);
+
+  let confirmRestoreOpen = $state(false);
+  let restoring = $state(false);
+  let restoreError = $state<string | null>(null);
+  let dirtyRefusal = $state(false);
+  let forceOverwrite = $state(false);
+
+  let lastRestore = $state<TurnCheckpointRestore | null>(null);
+  let undoing = $state(false);
+  let undoError = $state<string | null>(null);
+  let undoNotice = $state<string | null>(null);
+
   let listGuard: AsyncGuard | null = null;
   let diffGuard: AsyncGuard | null = null;
 
+  const captureEnabled = $derived($turnCheckpointsStore.enabled);
   const filtered = $derived(filterTurnCheckpoints(listData?.entries ?? [], query));
 
   function previousIdFor(turnId: string): string | null {
@@ -46,6 +84,89 @@
   }
 
   const previousTurnId = $derived(selected ? previousIdFor(selected.id) : null);
+
+  function resetRestoreConfirm() {
+    confirmRestoreOpen = false;
+    restoreError = null;
+    dirtyRefusal = false;
+    forceOverwrite = false;
+  }
+
+  async function toggleCapture(next: boolean) {
+    if (next === captureEnabled || toggleBusy) return;
+    toggleBusy = true;
+    toggleError = null;
+    try {
+      await setTurnCheckpointsEnabled(next);
+    } catch (err) {
+      toggleError = formatError(err, "turn-checkpoints");
+    } finally {
+      toggleBusy = false;
+    }
+  }
+
+  function openRestoreConfirm() {
+    if (!selected || restoring) return;
+    confirmRestoreOpen = true;
+    restoreError = null;
+    dirtyRefusal = false;
+    forceOverwrite = false;
+  }
+
+  function cancelRestoreConfirm() {
+    if (restoring) return;
+    resetRestoreConfirm();
+  }
+
+  async function confirmRestore() {
+    if (!repoPath || !selected || restoring) return;
+    const targetRepo = repoPath;
+    const checkpointRef = selected.ref_name;
+    restoring = true;
+    restoreError = null;
+    undoNotice = null;
+    undoError = null;
+    try {
+      const result = await restoreTurnCheckpoint(targetRepo, checkpointRef, {
+        force: forceOverwrite,
+      });
+      if (repoPath !== targetRepo) return;
+      lastRestore = result;
+      resetRestoreConfirm();
+      await repoStore.refresh(targetRepo);
+      void refresh();
+    } catch (err) {
+      if (repoPath !== targetRepo) return;
+      const message = formatError(err, "turn-checkpoints");
+      restoreError = message;
+      if (isDirtyWorktreeError(message)) {
+        dirtyRefusal = true;
+      }
+    } finally {
+      restoring = false;
+    }
+  }
+
+  async function handleUndoRestore() {
+    if (!repoPath || !lastRestore || undoing) return;
+    const targetRepo = repoPath;
+    const seq = lastRestore.op_snapshot_seq;
+    undoing = true;
+    undoError = null;
+    try {
+      const outcome = await undoTurnCheckpointRestore(targetRepo, seq);
+      if (repoPath !== targetRepo) return;
+      lastRestore = null;
+      undoNotice = `Undid restore using op snapshot #${outcome.seq}.`;
+      await repoStore.refresh(targetRepo);
+      void refresh();
+    } catch (err) {
+      if (repoPath !== targetRepo) return;
+      undoError = formatError(err, "turn-checkpoints");
+    } finally {
+      undoing = false;
+    }
+  }
 
   async function refresh() {
     if (!repoPath) {
@@ -64,6 +185,7 @@
         if (selected && !next.entries.some((entry) => entry.id === selected?.id)) {
           selected = null;
           diffData = null;
+          resetRestoreConfirm();
         }
       }
     } catch (err) {
@@ -104,6 +226,7 @@
     againstPrevious = hasPrev;
     diffData = null;
     diffError = null;
+    resetRestoreConfirm();
     if (!hasPrev && entry.parent === null) {
       diffLoading = false;
       return;
@@ -116,6 +239,7 @@
     selected = null;
     diffData = null;
     diffError = null;
+    resetRestoreConfirm();
   }
 
   function setCompareMode(comparePrev: boolean) {
@@ -123,10 +247,17 @@
     void loadDiffForSelected(comparePrev);
   }
 
+  onMount(() => {
+    void loadTurnCheckpointSettings();
+  });
+
   $effect(() => {
     void repoPath;
     backToList();
     listData = null;
+    lastRestore = null;
+    undoError = null;
+    undoNotice = null;
     void refresh();
     return () => {
       listGuard?.cancel();
@@ -140,7 +271,11 @@
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        backToList();
+        if (confirmRestoreOpen) {
+          cancelRestoreConfirm();
+        } else {
+          backToList();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
@@ -149,6 +284,92 @@
 </script>
 
 <div class="flex flex-1 flex-col min-h-0 overflow-hidden text-meta">
+  <div
+    class="shrink-0 bg-background/40 px-2.5 py-1.5 space-y-1"
+    data-testid="turn-checkpoints-capture-row"
+  >
+    <div class="flex items-center justify-between gap-2">
+      <span class="text-micro font-medium text-textMuted">Capture turn checkpoints</span>
+      <Toggle
+        ariaLabel="Capture turn checkpoints"
+        checked={captureEnabled}
+        disabled={toggleBusy}
+        onchange={(next) => void toggleCapture(next)}
+      />
+    </div>
+    {#if toggleError}
+      <div class="text-micro text-danger" role="alert" data-testid="turn-checkpoints-toggle-error">
+        {toggleError}
+      </div>
+    {/if}
+  </div>
+
+  {#if lastRestore}
+    <div
+      class="shrink-0 mx-2 mt-2 rounded border border-ok/35 bg-ok/10 px-2 py-1.5 text-micro space-y-1.5"
+      role="status"
+      data-testid="turn-restore-banner"
+    >
+      <div class="flex items-start justify-between gap-1.5">
+        <div class="min-w-0">
+          <div class="font-medium text-textPrimary">
+            Restored {shortHash(lastRestore.commit)}
+            {#if lastRestore.branch}on <span class="font-mono">{lastRestore.branch}</span>{/if}
+          </div>
+          <div class="font-mono text-textMuted">
+            Op snapshot #{lastRestore.op_snapshot_seq}
+          </div>
+        </div>
+        <button
+          type="button"
+          class="gp-icon-btn shrink-0"
+          aria-label="Dismiss restore banner"
+          onclick={() => {
+            lastRestore = null;
+            undoError = null;
+          }}
+        >
+          <X size={11} />
+        </button>
+      </div>
+      {#if undoError}
+        <div class="flex items-start gap-1 text-danger" role="alert" data-testid="turn-undo-error">
+          <AlertTriangle size={12} class="shrink-0 mt-px" />
+          <span>{undoError}</span>
+        </div>
+      {/if}
+      <div class="flex items-center justify-end">
+        <button
+          type="button"
+          class="gp-btn text-micro!"
+          data-size="sm"
+          disabled={undoing}
+          onclick={() => void handleUndoRestore()}
+          data-testid="turn-undo-restore-btn"
+        >
+          <RotateCcw size={11} />
+          <span>{undoing ? "Undoing…" : "Undo restore"}</span>
+        </button>
+      </div>
+    </div>
+  {:else if undoNotice}
+    <div
+      class="shrink-0 mx-2 mt-2 rounded border border-border/65 bg-background/60 px-2 py-1.5 text-micro flex items-center justify-between gap-1.5"
+      role="status"
+      data-testid="turn-undo-notice"
+    >
+      <span class="text-textMuted">{undoNotice}</span>
+      <button
+        type="button"
+        class="gp-icon-btn shrink-0"
+        aria-label="Dismiss undo notice"
+        onclick={() => (undoNotice = null)}
+      >
+        <X size={11} />
+      </button>
+    </div>
+  {/if}
+
   {#if !repoPath}
     <div class="p-3 text-textMuted text-micro">Open a repository to inspect agent turn checkpoints.</div>
   {:else if selected}
@@ -164,6 +385,17 @@
           {shortHash(selected.commit)}
         {/if}
       </span>
+      <button
+        type="button"
+        class="gp-btn shrink-0 text-micro!"
+        data-variant="primary"
+        data-size="sm"
+        disabled={restoring}
+        onclick={openRestoreConfirm}
+        data-testid="turn-restore-btn"
+      >
+        Restore turn
+      </button>
     </div>
 
     <div class="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
@@ -205,6 +437,60 @@
           >
             Since HEAD
           </button>
+        </div>
+      {/if}
+
+      {#if confirmRestoreOpen}
+        <div
+          class="rounded border border-warn/35 bg-warn/10 p-2 space-y-2 text-micro"
+          data-testid="turn-restore-confirm"
+        >
+          <p class="text-textPrimary leading-snug">
+            Tracked files and index will revert to this turn. HEAD stays attached to
+            {selected.branch ? ` ${selected.branch}` : " the current branch"}.
+          </p>
+          {#if restoreError}
+            <div
+              class="flex items-start gap-1.5 text-warn leading-snug"
+              role="alert"
+              data-testid="turn-restore-error"
+            >
+              <AlertTriangle size={13} class="shrink-0 mt-px" />
+              <span>{restoreError}</span>
+            </div>
+          {/if}
+          {#if dirtyRefusal}
+            <Checkbox
+              label="Overwrite uncommitted changes"
+              checked={forceOverwrite}
+              disabled={restoring}
+              testId="turn-restore-force"
+              onchange={(next) => (forceOverwrite = next)}
+            />
+          {/if}
+          <div class="flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-size="sm"
+              disabled={restoring}
+              onclick={cancelRestoreConfirm}
+              data-testid="turn-restore-cancel"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-variant="primary"
+              data-size="sm"
+              disabled={restoring || (dirtyRefusal && !forceOverwrite)}
+              onclick={() => void confirmRestore()}
+              data-testid="turn-restore-confirm-btn"
+            >
+              {restoring ? "Restoring…" : "Confirm restore"}
+            </button>
+          </div>
         </div>
       {/if}
 
@@ -276,8 +562,15 @@
       {:else if filtered.length === 0}
         <div class="flex flex-col items-center justify-center gap-1.5 p-4 text-center text-micro text-textMuted">
           <History size={16} />
-          <span>{listData?.entries.length ? "No turns match filter." : "No turn checkpoints recorded yet."}</span>
-          <span class="opacity-75">Agent turn snapshots appear under <code>refs/gitpulse/turns/</code>.</span>
+          {#if listData?.entries.length}
+            <span>No turns match filter.</span>
+          {:else if !captureEnabled}
+            <span>Turn checkpoint capture is off.</span>
+            <span class="opacity-75">Turn on Capture turn checkpoints above to record agent turns under <code>refs/gitpulse/turns/</code>.</span>
+          {:else}
+            <span>No turn checkpoints recorded yet.</span>
+            <span class="opacity-75">Agent turn snapshots appear under <code>refs/gitpulse/turns/</code>.</span>
+          {/if}
         </div>
       {:else}
         {#each filtered as entry (entry.id)}

@@ -11,9 +11,13 @@ import {
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointSettings,
+  isDirtyWorktreeError,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
+  saveTurnCheckpointSettings,
   totalOmittedFiles,
+  undoTurnCheckpointRestore,
   type Omissions,
   type TurnCheckpointSummary,
 } from "./turnCheckpoints";
@@ -81,9 +85,94 @@ describe("turnCheckpoints IPC wrappers", () => {
       ],
     ]);
   });
+
+  it("calls turn checkpoint settings get and save commands with exact parameter names", async () => {
+    invoke.mockClear();
+    await getTurnCheckpointSettings();
+    await saveTurnCheckpointSettings({ enabled: true });
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_turn_checkpoint_settings"],
+      ["cmd_turn_checkpoint_settings_save", { settings: { enabled: true } }],
+    ]);
+  });
+
+  it("undoes a turn checkpoint restore using expected_refs from cmd_list_op_snapshots", async () => {
+    invoke.mockReset();
+    invoke
+      .mockResolvedValueOnce({
+        entries: [
+          {
+            seq: 17,
+            op_ref: "refs/gitpulse/ops/17",
+            snapshot_oid: "snap17",
+            created_at: 1_700_000_000,
+            command: "turn_checkpoint.restore",
+            head_ref: "refs/heads/main",
+            head_oid: "aaaa1111",
+            stash_oid: null,
+            refs: [
+              {
+                refname: "refs/heads/main",
+                recorded_oid: "aaaa1111",
+                current_oid: "aaaa1111",
+                moved: false,
+              },
+            ],
+          },
+        ],
+        total: 1,
+        truncated: false,
+      })
+      .mockResolvedValueOnce({
+        policy: { verdict: "clean" },
+        output: {
+          seq: 17,
+          op_ref: "refs/gitpulse/ops/17",
+          restored_refs: 1,
+          head_before: "aaaa1111",
+          head_after: "aaaa1111",
+        },
+      });
+
+    const outcome = await undoTurnCheckpointRestore("/tmp/repo", 17);
+    expect(outcome.seq).toBe(17);
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_list_op_snapshots", { repoPath: "/tmp/repo", limit: 60 }],
+      [
+        "cmd_undo_op_snapshot",
+        {
+          repoPath: "/tmp/repo",
+          plan: {
+            seq: 17,
+            expected_refs: [{ refname: "refs/heads/main", expected_oid: "aaaa1111" }],
+            confirm_dirty: true,
+          },
+        },
+      ],
+    ]);
+  });
+
+  it("rejects undo when the recorded op snapshot is missing", async () => {
+    invoke.mockReset();
+    invoke.mockResolvedValueOnce({ entries: [], total: 0, truncated: false });
+    await expect(undoTurnCheckpointRestore("/tmp/repo", 99)).rejects.toThrow(
+      "Op snapshot #99 is no longer available.",
+    );
+  });
 });
 
 describe("turnCheckpoints helpers", () => {
+  it("detects dirty working-tree refusal messages", () => {
+    expect(
+      isDirtyWorktreeError(
+        "working tree has uncommitted changes; pass force=true to overwrite them",
+      ),
+    ).toBe(true);
+    expect(
+      isDirtyWorktreeError("working tree became dirty before restore; pass force=true to overwrite"),
+    ).toBe(true);
+    expect(isDirtyWorktreeError("cannot restore while a rebase is in progress")).toBe(false);
+  });
   it("counts and formats guardrail omissions", () => {
     const omissions = baseOmissions({
       untracked_found: 5,
