@@ -26,11 +26,27 @@ const SCHEMA_RS = path.join(
   "src",
   "schema.rs",
 );
+const EXTRACT_RS = path.join(
+  REPO,
+  "src-tauri",
+  "vendored",
+  "devmap-extract",
+  "src",
+  "cache.rs",
+);
+const LEASE_RS = path.join(
+  REPO,
+  "src-tauri",
+  "vendored",
+  "devmap-query",
+  "src",
+  "stacked.rs",
+);
 
 function usage() {
   return formatUsage({
     name: "check-vendor-schema",
-    summary: "Pin vendored CURRENT_SCHEMA_VERSION against the installed devmap CLI.",
+    summary: "Pin vendored store, extract, and stack-lease schemas against the installed devmap CLI.",
     flags: [
       { flag: "--allow-missing-cli", description: "Pass when `devmap` is not installed (CI without the CLI)" },
       { flag: "--json", description: "Machine-readable output" },
@@ -50,6 +66,31 @@ export function readVendoredSchema() {
     throw new Error(`CURRENT_SCHEMA_VERSION not found in ${SCHEMA_RS}`);
   }
   return Number(match[1]);
+}
+
+export function readVendoredSchemas() {
+  const store = readVendoredSchema();
+  if (!existsSync(EXTRACT_RS)) {
+    throw new Error(`missing ${EXTRACT_RS}; run bun run vendor`);
+  }
+  const extractText = readFileSync(EXTRACT_RS, "utf8");
+  const extractMatch = /pub const EXTRACTION_SCHEMA_VERSION:\s*&(?:'static\s+)?str\s*=\s*"(\d+)"/.exec(extractText);
+  if (!extractMatch) {
+    throw new Error(`EXTRACTION_SCHEMA_VERSION not found in ${EXTRACT_RS}`);
+  }
+  if (!existsSync(LEASE_RS)) {
+    throw new Error(`missing ${LEASE_RS}; run bun run vendor`);
+  }
+  const leaseText = readFileSync(LEASE_RS, "utf8");
+  const leaseMatch = /pub const STACK_FORMAT_VERSION:\s*u32\s*=\s*(\d+)/.exec(leaseText);
+  if (!leaseMatch) {
+    throw new Error(`STACK_FORMAT_VERSION not found in ${LEASE_RS}`);
+  }
+  return {
+    store,
+    extract: Number(extractMatch[1]),
+    lease: Number(leaseMatch[1]),
+  };
 }
 
 /**
@@ -152,21 +193,26 @@ export function main(argv = process.argv.slice(2)) {
     return 2;
   }
 
-  let vendored;
+  let vendoredSchemas;
   try {
-    vendored = readVendoredSchema();
+    vendoredSchemas = readVendoredSchemas();
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     if (asJson) console.log(JSON.stringify({ ok: false, error: msg }));
     else console.error(`FAIL: ${msg}`);
     return 2;
   }
+  const vendored = vendoredSchemas.store;
 
   const cli = readCliSchema();
+  /** @type {string[]} */
+  const mismatches = [];
   const result = {
     ok: false,
     vendored,
+    vendoredSchemas,
     cli,
+    mismatches,
   };
 
   if (!cli.available) {
@@ -181,15 +227,29 @@ export function main(argv = process.argv.slice(2)) {
     return result.ok ? 0 : 1;
   }
 
-  result.ok = cli.expected === vendored;
+  if (cli.expected !== vendoredSchemas.store) {
+    mismatches.push(`store schema: vendored ${vendoredSchemas.store} != CLI ${cli.expected}`);
+  }
+  if (cli.extract === null || cli.extract === undefined) {
+    mismatches.push(`extract schema: unverifiable (devmap --version omitted \`extract schema N\`, vendored ${vendoredSchemas.extract})`);
+  } else if (cli.extract !== vendoredSchemas.extract) {
+    mismatches.push(`extract schema: vendored ${vendoredSchemas.extract} != CLI ${cli.extract}`);
+  }
+  if (cli.lease === null || cli.lease === undefined) {
+    mismatches.push(`stack lease format: unverifiable (devmap --version omitted \`stack lease format N\`, vendored ${vendoredSchemas.lease})`);
+  } else if (cli.lease !== vendoredSchemas.lease) {
+    mismatches.push(`stack lease format: vendored ${vendoredSchemas.lease} != CLI ${cli.lease}`);
+  }
+
+  result.ok = mismatches.length === 0;
   if (asJson) {
     console.log(JSON.stringify(result));
   } else if (result.ok) {
-    console.log(`OK: vendored schema ${vendored} matches CLI (${cli.versionLine})`);
-  } else {
-    console.error(
-      `FAIL: vendored schema ${vendored} != CLI expected ${cli.expected} (${cli.versionLine})`,
+    console.log(
+      `OK: vendored schemas (store ${vendoredSchemas.store}, extract ${vendoredSchemas.extract}, lease ${vendoredSchemas.lease}) match CLI (${cli.versionLine})`,
     );
+  } else {
+    console.error(`FAIL: ${mismatches.join("; ")} (${cli.versionLine})`);
     console.error("Re-vendor from DevCouncil: GITPULSE_DEVCOUNCIL_ROOT=… bun run vendor");
   }
   return result.ok ? 0 : 1;

@@ -10,6 +10,9 @@ import {
   SCHEMAS,
   SERVE_CONTRACT,
   contractRow,
+  dcgrepReading,
+  dcstoreReading,
+  dcverifyReading,
   devmapReading,
   gitpulseToolNames,
   jarvisPin,
@@ -28,8 +31,36 @@ import {
   upstreamToolNames,
 } from "./check-schema-parity.mjs";
 
-const owner = { store: 27, dcStore: 9, workbench: 13, extract: 94, lease: 2 };
-const ALL = ["store", "dcStore", "workbench", "extract", "lease"] as const;
+const owner = {
+  store: 27,
+  minReader: 25,
+  codeGraph: 2,
+  resolutionEpoch: 9,
+  dcStore: 9,
+  workbench: 13,
+  extract: 94,
+  lease: 2,
+  dcVerify: 1,
+  dcEvidence: 1,
+  dcGrep: 1,
+  dcGrepCache: 4,
+  dcGrepLexical: 4,
+};
+const ALL = [
+  "store",
+  "dcStore",
+  "workbench",
+  "extract",
+  "lease",
+  "minReader",
+  "codeGraph",
+  "resolutionEpoch",
+  "dcVerify",
+  "dcEvidence",
+  "dcGrep",
+  "dcGrepCache",
+  "dcGrepLexical",
+] as const;
 
 const tempDirs: string[] = [];
 afterAll(() => {
@@ -72,23 +103,35 @@ function git(cwd: string, ...args: string[]): string {
 }
 
 /** An executable that answers `--version` with this line and refuses every other argument. */
-function fakeDevmap(versionLine: string): string {
-  const dir = mkdtempSync(path.join(tmpdir(), "gitpulse-fake-devmap-"));
+function fakeBin(name: string, versionLine: string): string {
+  const dir = mkdtempSync(path.join(tmpdir(), `gitpulse-fake-${name}-`));
   tempDirs.push(dir);
-  const bin = path.join(dir, "devmap");
-  writeFileSync(bin, `#!/bin/sh\n[ "$1" = "--version" ] && { echo '${versionLine}'; exit 0; }\nexit 1\n`);
+  const bin = path.join(dir, name);
+  writeFileSync(bin, `#!/bin/sh\n[ "$1" = "--version" ] && { printf '%s\\n' '${versionLine}'; exit 0; }\nexit 1\n`);
   chmodSync(bin, 0o755);
   return bin;
 }
 
-/** Writes DevCouncil's three schema files at these numbers under `rust/`. */
-function writeOwner(root: string, schemas: { store: number; dcStore: number; workbench: number; extract: number; lease?: number }) {
+function fakeDevmap(versionLine: string): string {
+  return fakeBin("devmap", versionLine);
+}
+
+/** Writes DevCouncil's schema files at these numbers under `rust/`. */
+function writeOwner(root: string, schemas: Partial<typeof owner> & { store: number; dcStore: number; workbench: number; extract: number }) {
+  const merged = { ...owner, ...schemas };
   const files: Record<string, string> = {
-    [SCHEMAS.store.file]: `pub const CURRENT_SCHEMA_VERSION: i32 = ${schemas.store};\npub const MIN_READER_SCHEMA_VERSION: i32 = 25;\n`,
-    [SCHEMAS.dcStore.file]: `pub const SCHEMA_VERSION: u32 = ${schemas.dcStore};\n`,
-    [SCHEMAS.workbench.file]: `pub const WORKBENCH_SCHEMA: i64 = ${schemas.workbench};\n`,
-    [SCHEMAS.extract.file]: `pub const EXTRACTION_SCHEMA_VERSION: &str = "${schemas.extract}";\n`,
-    [SCHEMAS.lease.file]: `pub const STACK_FORMAT_VERSION: u32 = ${schemas.lease ?? owner.lease};\n`,
+    [SCHEMAS.store.file]: `pub const CURRENT_SCHEMA_VERSION: i32 = ${merged.store};\npub const MIN_READER_SCHEMA_VERSION: i32 = ${merged.minReader};\n`,
+    [SCHEMAS.codeGraph.file]: `pub const CODE_GRAPH_SCHEMA_VERSION: u32 = ${merged.codeGraph};\n`,
+    [SCHEMAS.resolutionEpoch.file]: `pub const RESOLUTION_REUSE_EPOCH: &str = "${merged.resolutionEpoch}";\n`,
+    [SCHEMAS.dcStore.file]: `pub const SCHEMA_VERSION: u32 = ${merged.dcStore};\n`,
+    [SCHEMAS.workbench.file]: `pub const WORKBENCH_SCHEMA: i64 = ${merged.workbench};\n`,
+    [SCHEMAS.extract.file]: `pub const EXTRACTION_SCHEMA_VERSION: &str = "${merged.extract}";\n`,
+    [SCHEMAS.lease.file]: `pub const STACK_FORMAT_VERSION: u32 = ${merged.lease};\n`,
+    [SCHEMAS.dcVerify.file]: `pub const SCHEMA_VERSION: u32 = ${merged.dcVerify};\n`,
+    [SCHEMAS.dcEvidence.file]: `pub const SCHEMA_VERSION: u32 = ${merged.dcEvidence};\n`,
+    [SCHEMAS.dcGrep.file]: `pub const SCHEMA_VERSION: u32 = ${merged.dcGrep};\n`,
+    [SCHEMAS.dcGrepCache.file]: `pub const CACHE_SCHEMA: u32 = ${merged.dcGrepCache};\n`,
+    [SCHEMAS.dcGrepLexical.file]: `pub const SCHEMA: u32 = ${merged.dcGrepLexical};\n`,
   };
   for (const [file, text] of Object.entries(files)) {
     const full = path.join(root, "rust", file);
@@ -153,7 +196,17 @@ describe("rustConstant", () => {
     const read = (file: string) =>
       file === SCHEMAS.extract.file
         ? 'pub const EXTRACTION_SCHEMA_VERSION: &str = "94a";'
-        : "pub const CURRENT_SCHEMA_VERSION: i32 = 1;\npub const SCHEMA_VERSION: u32 = 1;\npub const WORKBENCH_SCHEMA: i64 = 1;";
+        : [
+            "pub const CURRENT_SCHEMA_VERSION: i32 = 1;",
+            "pub const MIN_READER_SCHEMA_VERSION: i32 = 1;",
+            "pub const CODE_GRAPH_SCHEMA_VERSION: u32 = 1;",
+            'pub const RESOLUTION_REUSE_EPOCH: &str = "1";',
+            "pub const SCHEMA_VERSION: u32 = 1;",
+            "pub const WORKBENCH_SCHEMA: i64 = 1;",
+            "pub const STACK_FORMAT_VERSION: u32 = 1;",
+            "pub const CACHE_SCHEMA: u32 = 1;",
+            "pub const SCHEMA: u32 = 1;",
+          ].join("\n");
     expect(() => readSchemas(read)).toThrow(/EXTRACTION_SCHEMA_VERSION not found/);
   });
 
@@ -352,7 +405,14 @@ describe("pins", () => {
     git(root, "add", "-A");
     git(root, "commit", "-q", "-m", "early");
     const early = git(root, "rev-parse", "HEAD");
-    expect(schemasAt(root, early)).toEqual({ store: 23, dcStore: 9, extract: 94, lease: 2 });
+    expect(schemasAt(root, early)).toEqual({
+      ...owner,
+      store: 23,
+      dcStore: 9,
+      extract: 94,
+      lease: 2,
+      workbench: undefined,
+    });
     const row = judge(owner, { reader: "Jarvis pin", keys: [...ALL], schemas: schemasAt(root, early) });
     expect(row.verdict).toBe("stale");
   }, PIN_TEST_TIMEOUT_MS);
@@ -515,39 +575,160 @@ pub const TOOL_NAMES: &[&str] = &[
 });
 
 describe("protocolManifestReading and legacy server mismatch detection", () => {
-  it("checks DevCouncil protocols/schema-versions/v1.json including EXTRACTION_SCHEMA_VERSION", () => {
+  const fullManifest = (overrides: Record<string, unknown> = {}) => ({
+    devmap_store: {
+      current_schema_version: owner.store,
+      min_reader_schema_version: owner.minReader,
+    },
+    dc_store: { schema_version: owner.dcStore, workbench_schema: owner.workbench },
+    devmap_formats: {
+      extraction_schema_version: String(owner.extract),
+      code_graph_schema_version: owner.codeGraph,
+      resolution_reuse_epoch: String(owner.resolutionEpoch),
+      stack_lease_format: owner.lease,
+    },
+    dc_verify: { schema_version: owner.dcVerify },
+    dc_evidence: { schema_version: owner.dcEvidence },
+    dc_grep: {
+      schema_version: owner.dcGrep,
+      cache_schema: owner.dcGrepCache,
+      lexical_schema: owner.dcGrepLexical,
+    },
+    ...overrides,
+  });
+
+  it("checks DevCouncil protocols/schema-versions/v1.json across all tracked constants", () => {
     const root = mkdtempSync(path.join(tmpdir(), "waylode-proto-v1-"));
     tempDirs.push(root);
     const v1 = path.join(root, "protocols", "schema-versions", "v1.json");
     mkdirSync(path.dirname(v1), { recursive: true });
-    writeFileSync(
-      v1,
-      JSON.stringify({
-        devmap_store: { current_schema_version: owner.store },
-        dc_store: { schema_version: owner.dcStore, workbench_schema: owner.workbench },
-        devmap_formats: {
-          extraction_schema_version: String(owner.extract),
-          stack_lease_format: owner.lease,
-        },
-      }),
-    );
+    writeFileSync(v1, JSON.stringify(fullManifest()));
     expect(judge(owner, protocolManifestReading(root)).verdict).toBe("match");
 
-    // Stale EXTRACTION_SCHEMA_VERSION (e.g. 99 vs 102) fails closed as stale.
+    // Stale EXTRACTION_SCHEMA_VERSION (e.g. 91 vs 94) fails closed as stale.
     writeFileSync(
       v1,
-      JSON.stringify({
-        devmap_store: { current_schema_version: owner.store },
-        dc_store: { schema_version: owner.dcStore, workbench_schema: owner.workbench },
-        devmap_formats: {
-          extraction_schema_version: "91",
-          stack_lease_format: owner.lease,
-        },
-      }),
+      JSON.stringify(
+        fullManifest({
+          devmap_formats: {
+            extraction_schema_version: "91",
+            code_graph_schema_version: owner.codeGraph,
+            resolution_reuse_epoch: String(owner.resolutionEpoch),
+            stack_lease_format: owner.lease,
+          },
+        }),
+      ),
     );
     const stale = judge(owner, protocolManifestReading(root));
     expect(stale.verdict).toBe("stale");
     expect(stale.detail).toContain("devmap-extract 91, DevCouncil writes 94");
+
+    // Stale dc_verify, dc_evidence, and dc_grep constants fail closed as stale.
+    writeFileSync(
+      v1,
+      JSON.stringify(
+        fullManifest({
+          dc_verify: { schema_version: owner.dcVerify + 1 },
+          dc_evidence: { schema_version: owner.dcEvidence + 1 },
+          dc_grep: {
+            schema_version: owner.dcGrep + 1,
+            cache_schema: owner.dcGrepCache - 1,
+            lexical_schema: owner.dcGrepLexical - 1,
+          },
+        }),
+      ),
+    );
+    const staleTools = judge(owner, protocolManifestReading(root));
+    expect(staleTools.verdict).toBe("stale");
+    expect(staleTools.detail).toContain("dc-verify");
+    expect(staleTools.detail).toContain("dc-evidence");
+    expect(staleTools.detail).toContain("dc-grep");
+    expect(staleTools.detail).toContain("dc-grep cache");
+    expect(staleTools.detail).toContain("dc-grep lexical");
+  });
+
+  it.skipIf(process.platform === "win32")("probes dcstore, dcverify, and dcgrep --version JSON payloads", () => {
+    // Absent binaries report absent.
+    expect(judge(owner, dcstoreReading(null)).verdict).toBe("absent");
+    expect(judge(owner, dcverifyReading(null)).verdict).toBe("absent");
+    expect(judge(owner, dcgrepReading(null)).verdict).toBe("absent");
+
+    // dcstore: match, schema_version mismatch, and missing schema_version (unverifiable).
+    const okStore = fakeBin(
+      "dcstore",
+      JSON.stringify({ ok: true, id: "dcstore", component: "dc-store", version: "0.2.5", schema_version: owner.dcStore, workbench_schema: owner.workbench }),
+    );
+    expect(judge(owner, dcstoreReading(okStore)).verdict).toBe("match");
+
+    const staleStore = fakeBin(
+      "dcstore",
+      JSON.stringify({ ok: true, id: "dcstore", component: "dc-store", version: "0.2.5", schema_version: owner.dcStore - 1, workbench_schema: owner.workbench }),
+    );
+    const staleStoreRow = judge(owner, dcstoreReading(staleStore));
+    expect(staleStoreRow.verdict).toBe("stale");
+    expect(staleStoreRow.detail).toContain(`dc-store ${owner.dcStore - 1}, DevCouncil writes ${owner.dcStore}`);
+
+    const oldStore = fakeBin(
+      "dcstore",
+      JSON.stringify({ ok: true, id: "dcstore", component: "dc-store", version: "0.2.4", workbench_schema: owner.workbench }),
+    );
+    const oldStoreRow = judge(owner, dcstoreReading(oldStore));
+    expect(oldStoreRow.verdict).toBe("unverifiable");
+    expect(oldStoreRow.detail).toContain("does not report dc-store");
+
+    // dcverify: match, mismatch, and missing schema_version (unverifiable).
+    const okVerify = fakeBin(
+      "dcverify",
+      JSON.stringify({ ok: true, id: "dcverify", component: "dc-verify", version: "0.2.5", schema_version: owner.dcVerify }),
+    );
+    expect(judge(owner, dcverifyReading(okVerify)).verdict).toBe("match");
+
+    const staleVerify = fakeBin(
+      "dcverify",
+      JSON.stringify({ ok: true, id: "dcverify", component: "dc-verify", version: "0.2.5", schema_version: owner.dcVerify + 1 }),
+    );
+    const staleVerifyRow = judge(owner, dcverifyReading(staleVerify));
+    expect(staleVerifyRow.verdict).toBe("stale");
+    expect(staleVerifyRow.detail).toContain(`dc-verify ${owner.dcVerify + 1}, DevCouncil writes ${owner.dcVerify}`);
+
+    const oldVerify = fakeBin(
+      "dcverify",
+      JSON.stringify({ ok: true, id: "dcverify", component: "dc-verify", version: "0.2.4" }),
+    );
+    const oldVerifyRow = judge(owner, dcverifyReading(oldVerify));
+    expect(oldVerifyRow.verdict).toBe("unverifiable");
+    expect(oldVerifyRow.detail).toContain("does not report dc-verify");
+
+    // dcgrep: match, schema_version mismatch, cache_schema mismatch, and missing schema_version.
+    const okGrep = fakeBin(
+      "dcgrep",
+      JSON.stringify({ ok: true, id: "dcgrep", component: "dc-grep", version: "0.2.5", schema_version: owner.dcGrep, cache_schema: owner.dcGrepCache }),
+    );
+    expect(judge(owner, dcgrepReading(okGrep)).verdict).toBe("match");
+
+    const staleGrep = fakeBin(
+      "dcgrep",
+      JSON.stringify({ ok: true, id: "dcgrep", component: "dc-grep", version: "0.2.5", schema_version: owner.dcGrep + 1, cache_schema: owner.dcGrepCache }),
+    );
+    const staleGrepRow = judge(owner, dcgrepReading(staleGrep));
+    expect(staleGrepRow.verdict).toBe("stale");
+    expect(staleGrepRow.detail).toContain(`dc-grep ${owner.dcGrep + 1}, DevCouncil writes ${owner.dcGrep}`);
+
+    const staleGrepCache = fakeBin(
+      "dcgrep",
+      JSON.stringify({ ok: true, id: "dcgrep", component: "dc-grep", version: "0.2.5", schema_version: owner.dcGrep, cache_schema: owner.dcGrepCache - 1 }),
+    );
+    const staleGrepCacheRow = judge(owner, dcgrepReading(staleGrepCache));
+    expect(staleGrepCacheRow.verdict).toBe("stale");
+    expect(staleGrepCacheRow.detail).toContain(`dc-grep cache ${owner.dcGrepCache - 1}, DevCouncil writes ${owner.dcGrepCache}`);
+
+    const oldGrep = fakeBin(
+      "dcgrep",
+      JSON.stringify({ ok: true, id: "dcgrep", component: "dc-grep", version: "0.2.4" }),
+    );
+    const oldGrepRow = judge(owner, dcgrepReading(oldGrep));
+    expect(oldGrepRow.verdict).toBe("unverifiable");
+    expect(oldGrepRow.detail).toContain("does not report dc-grep");
   });
 
   it.skipIf(process.platform === "win32")(
