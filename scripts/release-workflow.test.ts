@@ -374,22 +374,23 @@ it("opens the bundled installers in verify, with the tools the runner image alre
   const finalize = verify.indexOf("node scripts/release-state.mjs finalize");
   expect(finalize).toBeGreaterThan(0);
   // finalize refuses to run without a download directory, so it must be set
-  // in the same step; and ten minutes was sized before seven downloads.
+  // in the same step; and thirty minutes fits eleven downloads plus extraction.
   const step = verify.slice(verify.lastIndexOf("      - name:", finalize), finalize);
   expect(step).toContain("RELEASE_DOWNLOAD_DIR: ${{ runner.temp }}/bundles");
-  expect(verify).toContain("timeout-minutes: 25");
+  expect(verify).toContain("timeout-minutes: 30");
   expect(verify).not.toContain("timeout-minutes: 10");
-  // 7-Zip opens MSI and NSIS; it ships on the image (p7zip-full pulls in
-  // 7zip), so nothing is installed and a missing tool fails by name.
+  // 7-Zip, rpm2cpio, cpio, and unsquashfs ship on the runner image, so nothing
+  // is installed and a missing tool fails by name.
   expect(verify).not.toMatch(/apt-get|apt install|msitools/);
   // One `command -v` per tool: `command -v a b` exits 0 when only one is found.
-  expect(verify.slice(0, finalize)).toMatch(/command -v 7z\n\s+command -v gh\n/);
-  expect(verify).toContain("The dmg, both rpms and both AppImages are not opened.");
+  expect(verify.slice(0, finalize)).toMatch(/command -v 7z\n\s+command -v gh\n\s+command -v rpm2cpio\n\s+command -v cpio\n\s+command -v unsquashfs\n/);
+  expect(verify).toContain("Eleven installers were downloaded, matched to GitHub's SHA-256 and SHA256SUMS.txt, and opened: the macOS app archive, both debs, both rpms, both AppImages, both MSIs and both NSIS installers");
   // A beta ships no rpm (scripts/check-release-assets.mjs bundleArgs), and the
   // summary says so rather than claiming twelve installers and two rpms.
   expect(verify).toContain('if [[ "$RELEASE_TAG" == *-beta.* ]]; then');
   expect(verify).toContain("All ten installers (a beta ships no .rpm)");
-  expect(verify).toContain("The dmg and both AppImages are not opened.");
+  expect(verify).toContain("Nine installers were downloaded, matched to GitHub's SHA-256 and SHA256SUMS.txt, and opened: the macOS app archive, both debs, both AppImages, both MSIs and both NSIS installers");
+  expect(verify).toContain("The dmg was mounted and signature-verified natively in macos-bundle.");
   // The names it requires come from Cargo.toml, not from this workflow.
   expect(verify).not.toContain("waylode-hook");
   expect(stateScript).toContain('declaredBinaryNames(readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml")');
@@ -591,7 +592,13 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   expect(bundle).toContain('*) echo "::error::$file is not universal ($archs)."; exit 1 ;;');
   expect(bundle).toContain("bun tauri bundle --target universal-apple-darwin");
   expect(bundle).not.toContain("tauri build");
-  expect(bundle).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");
+  expect(bundle).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal --verify-signature");
+  expect(bundle).toContain("- name: Inspect macOS Universal DMG Bundle");
+  expect(bundle).toContain('hdiutil attach -nobrowse -readonly -mountpoint "$mount_dir" "$dmg"');
+  expect(bundle).toContain('node scripts/check-release-assets.mjs --app "$mount_dir/Waylode.app" --universal --verify-signature');
+  expect(bundle).toContain("trap cleanup EXIT");
+  expect(bundle).toContain('hdiutil detach "$mount_dir"');
+  expect(bundle.indexOf("- name: Inspect macOS Universal DMG Bundle")).toBeLessThan(bundle.indexOf("- name: Stage Release Installers"));
   expect(bundle).toContain("node scripts/check-ptyd-release.mjs --binary src-tauri/target/universal-apple-darwin/release/waylode-ptyd");
   // The names are read from the upload steps, and each download asks for what
   // the job before it uploaded. Only the bundle job's artifact matches what
@@ -640,7 +647,7 @@ it("verifies per-leg installer names, macOS app bundle integrity, release waylod
   expect(release).toContain("cache-on-failure: true");
   expect(job("macos-arch")).toContain("cache-on-failure: true");
   expect(release).toContain("node scripts/check-release-assets.mjs --bundles");
-  expect(job("macos-bundle")).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");
+  expect(job("macos-bundle")).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal --verify-signature");
   expect(release).toContain("node scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd");
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
   expect(verify).toContain("needs.preflight.result");

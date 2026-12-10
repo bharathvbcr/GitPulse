@@ -104,10 +104,11 @@ export function isPermanentDownloadFailure(detail, errorCode) {
 }
 
 /**
- * One deadline for the whole bundle check (seven downloads plus every 7z
- * call). Each call gets min(its own cap, what is left), so the check refuses by
- * name instead of the job being killed. release.yml's verify job has
- * `timeout-minutes: 25` (1500 s), and around this check the job spends, at
+ * One deadline for the whole bundle check (eleven downloads on stable — or
+ * nine on a beta — plus every 7z, rpm2cpio/cpio, and unsquashfs call). Each
+ * call gets min(its own cap, what is left), so the check refuses by name
+ * instead of the job being killed. release.yml's verify job has
+ * `timeout-minutes: 30` (1800 s), and around this check the job spends, at
  * worst:
  *   3 min  checkout, setup-node and the tool check;
  *   10 min the ten bounded `gh`/`git` calls finalize makes outside the check,
@@ -115,13 +116,13 @@ export function isPermanentDownloadFailure(detail, errorCode) {
  *          checks (each a `git rev-parse` and a `git ls-remote`) and four
  *          GitHub API calls (the draft read, the read before the PATCH, the
  *          PATCH and the confirming read).
- * 10 min + 3 min + 10 min = 23 min, which leaves 2 min of margin inside 25.
+ * 15 min + 3 min + 10 min = 28 min, which leaves 2 min of margin inside 30.
  * Hashing and gunzip are CPU work of a few seconds and are not drawn from it.
  * release-workflow.test.ts counts those calls by running finalize against a
  * fake runner and re-derives this sum from the workflow file, so adding a
  * call fails it until the budget or this comment is revisited.
  */
-export const BUNDLE_CHECK_BUDGET_MS = 10 * 60 * 1000;
+export const BUNDLE_CHECK_BUDGET_MS = 15 * 60 * 1000;
 
 /**
  * @typedef {{id: number, name: string, size: number, digest: string}} DraftAsset
