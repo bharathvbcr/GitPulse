@@ -158,6 +158,9 @@ dc-redact = { path = "vendored/dc-redact" }
 # Test-path classification shared with DevCouncil (`dc_glob::test_paths::is_test_path`
 # against `protocols/test-paths/v1.json`), used by commit-brief role tallying.
 dc-glob = { path = "vendored/dc-glob" }
+# Repository content search wire types and vendored CLI implementation shared
+# with DevCouncil's `dcgrep` boundary (`engine::dcgrep`).
+dc-grep = { path = "vendored/dc-grep" }
 
 # DevCouncil's dc-store owns the storage schemas (`SCHEMA_VERSION`,
 # `WORKBENCH_SCHEMA`); Manvi's `work.*` ops are a client of it, not its owner.
@@ -397,6 +400,12 @@ harness = false
 [[test]]
 name = "native_quit_guard"
 required-features = ["gui"]
+harness = false
+
+# Vendored `dcgrep` CLI shim used by `engine::dcgrep` live and parity tests so
+# they execute unconditionally in CI without external `cargo install` steps.
+[[test]]
+name = "dcgrep_shim"
 harness = false
 
 # Wall-clock measurement, not a pass/fail gate. `test = false` keeps it out of

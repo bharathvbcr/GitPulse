@@ -52,6 +52,38 @@
       }
     },
     {
+      "name": "dc-grep",
+      "origin": {
+        "repo": "devcouncil",
+        "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
+        "path": "rust/dc-grep",
+        "commit": "de005a06ba454e30266fb75ef59123c80dbacf2c"
+      },
+      "omitted": [
+        "tests/",
+        "[dev-dependencies]"
+      ],
+      "rewrites": [
+        "package.version = \"0.2.5\"",
+        "package.license = \"MIT OR Apache-2.0\"",
+        "package.rust-version = \"1.100\"",
+        "inlined [lints] from the workspace"
+      ],
+      "files": {
+        "Cargo.toml": "0360053654f8df5242431191b19f4f6b2b8eb80af1bc0262e1622e4a31288cd1",
+        "src/bin/dcgrep.rs": "0bd9e4357da6c18d7239b5f312249e2b42cc9675e9c70af8777c1a9479778cbe",
+        "src/cli.rs": "c07e5e37857ad6f739ae07ce1d9f8555ebf164ec0ef29e1be682993631007e6e",
+        "src/git.rs": "d3a7e0a821ec969f3bb1a0ed0ca4b40dec0b13e7eca59a5e92cf845b4ecd5625",
+        "src/index.rs": "91ad7ee7d886124f58a6df7cd46594da0b6a055e6b01385cf449c80138182192",
+        "src/lexical/ingest.rs": "d765532cb8f8b937736a992b19d42710ec456cc96cc59fee24e67eacdf7dcfe4",
+        "src/lexical/store.rs": "71430fa83f64dfe8042fd6002b2ba56f6464ba58afc5ee91af274ddcbf7b5a56",
+        "src/lexical/token.rs": "76cb5b307fa757213fc55c050f5fe2c3e31073b64259bebadf28be5b27093ecc",
+        "src/lexical/wordpiece.rs": "48fc79aa016e339843b53830c5dc2c5e4461240f60ba673d63704d4855e1036e",
+        "src/lexical.rs": "db6dd4921eb2e59f5ca8276a22703db6f08c0f5163aeed11eaceb9d66cfb56ec",
+        "src/lib.rs": "1824d2843d7326b1b141b64137c4bdded84d23eb77f8be15ca34fd253bd817db"
+      }
+    },
+    {
       "name": "dc-proc",
       "origin": {
         "repo": "devcouncil",

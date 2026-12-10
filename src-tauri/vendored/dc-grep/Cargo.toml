@@ -1,0 +1,79 @@
+[package]
+name = "dc-grep"
+version = "0.2.5"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Repository search with ripgrep matching and verified tgrep candidate indexing"
+rust-version = "1.100"
+
+# These are ripgrep's own libraries — the same crates BurntSushi/ripgrep builds
+# its binary from — rather than a shell-out to an `rg` on PATH.
+#
+# The reason is the one the analysis plane exists for. A tool the harness
+# execs by name is a tool whose presence, version and defaults are the host's
+# to decide: `rg` 13 does not take the flags `rg` 15 does, a `--type` alias
+# added upstream changes a result set, and a machine without it turns a core
+# read-only tool into an error at the exact moment an agent is trying to orient.
+# Linking the engine makes the search behaviour a property of this repository's
+# lockfile, which is what "deterministic" has meant on this side of the
+# boundary since dc-verify.
+#
+# The audit surface this buys is 22 crates, all from the ripgrep and rust-lang
+# trees; `cargo tree -e normal -p dc-grep` prints it.
+[dependencies]
+dc-proc = { path = "../dc-proc" }
+grep-regex = "0.1.14"
+grep-searcher = "0.1.17"
+ignore = "0.4.33"
+
+# Pin the reviewed upstream implementation, including precise file-version
+# evidence. The CLI/server is not required; candidate planning and postings
+# stay in-process, and ripgrep remains the final matcher.
+tgrep-core = { git = "https://github.com/microsoft/tgrep", rev = "241128bd1976189f4851e4b7e572cf8bcea57fd8" }
+
+# serde is here and hand-rolled JSON is not, unlike dcstore and dcverify.
+# Those two emit values they generate themselves — gate names, severities,
+# paths from a diff. This binary emits arbitrary bytes out of arbitrary files
+# in the repository under search, which is the input a hand-written escaper
+# gets wrong: one unescaped control byte from a fixture file and the Go client
+# reads "unparseable output" for a search that ran perfectly.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# The query side of a learned ranking has to split a query exactly the way the
+# model's Python tokeniser split the documents, and BERT's uncased pipeline is
+# defined in terms of Unicode operations rather than approximations of them:
+# NFC, then per word NFD with every `Mn` mark dropped, with control/format
+# (`C*`), space-separator (`Zs`) and punctuation (`P*`) decided by general
+# category. Rust's standard library carries none of that.
+#
+# This was a hand-written transliteration table and a list of punctuation
+# ranges, which is a different algorithm wearing the same name: it turned `ł`
+# into `l` and `ß` into `s` where the reference keeps both, and did not treat
+# `§` as punctuation. Measured against the real tokeniser over a sweep of every
+# plausible codepoint, 1754 of 7904 cases disagreed — 22%, and over 95% inside
+# Latin Extended Additional. ASCII and CJK ideographs were already exact, which
+# is why a curated corpus had reported 0.3%.
+#
+# Both crates are from the Rust Unicode working group, Apache-2.0/MIT.
+# `unicode-properties` has no dependencies; `unicode-normalization` adds
+# `tinyvec` alone. Three crates on a binary that already links 86.
+unicode-normalization = "0.1"
+unicode-properties = "0.1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+
+[package.metadata.dist]
+dist = false
+
+# Already in the tree — grep-searcher pulls it through memmap2 — so naming it
+# directly costs nothing new to audit and buys the two open(2) flags below
+# from the platform rather than from memory. Spelling O_NOFOLLOW out per
+# architecture was the alternative, and a value that is right on x86_64 and
+# wrong on sparc would not fail loudly: it would mean some *other* flag.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
