@@ -150,6 +150,14 @@ RUN set -eux; \
     command -v devmap; \
     devmap --version
 
+# Build pinned `dcgrep` CLI into /usr/local/bin matching ci.yml/coverage.yml's
+# DEVMAP_REV so live File Explorer content-search tests run inside Podman.
+RUN set -eux; \
+    cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "${DEVMAP_REV}" dc-grep --locked -j 4 --root /usr/local; \
+    rm -rf /opt/rust/cargo/registry/cache /opt/rust/cargo/registry/src /opt/rust/cargo/git; \
+    command -v dcgrep; \
+    dcgrep health
+
 # Build pinned `manvi` CLI into /usr/local/bin matching ci.yml/release.yml's
 # MANVI_REV (CGO_ENABLED=0) so MANVI gate tests run against the real binary.
 RUN set -eux; \

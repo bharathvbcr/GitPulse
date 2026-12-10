@@ -509,6 +509,10 @@ pub(crate) mod hermetic {
             "opt-in suite switches and test-only probes",
         ),
         (
+            "WAYLODE_REQUIRE_",
+            "CI strictness switches that fail instead of skip",
+        ),
+        (
             "WAYLODE_DEVMAP_BIN",
             "the devmap build under test (`cli_e2e` zero-copy tests); read by the test itself",
         ),
