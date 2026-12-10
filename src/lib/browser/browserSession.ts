@@ -162,6 +162,7 @@ export type PageEvent =
   | { id: string; kind: "title"; title: string }
   | { id: string; kind: "refused"; url: string }
   | { id: string; kind: "unreachable"; url: string }
+  | { id: string; kind: "csp_violation"; directive: string; blocked_uri: string }
   | { id: string; kind: "terminated" };
 
 export type HistoryStep = "back" | "forward" | "reload";
@@ -249,6 +250,13 @@ export function parsePageEvent(payload: unknown): PageEvent | null {
       const title = text(raw.title);
       return title === null ? null : { id, kind: "title", title };
     }
+    case "csp_violation": {
+      const directive = text(raw.directive);
+      const blocked_uri = text(raw.blocked_uri);
+      return directive === null || blocked_uri === null
+        ? null
+        : { id, kind: "csp_violation", directive, blocked_uri };
+    }
     case "terminated":
       return { id, kind: "terminated" };
     default:
@@ -301,6 +309,46 @@ export function isLoopbackUrl(raw: string): boolean {
   if (url.protocol !== "http:" && url.protocol !== "https:") return false;
   const host = url.hostname.toLowerCase();
   return host === "localhost" || host === "[::1]" || /^127(\.\d{1,3}){3}$/.test(host);
+}
+
+const GATEWAY_PATH_PREFIX = "/__waylode_gw/";
+
+function decodeBase64Url(input: string): string | null {
+  if (!/^[A-Za-z0-9_-]+$/.test(input)) return null;
+  const padded = input.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (input.length % 4)) % 4);
+  try {
+    if (typeof atob === "function") return atob(padded);
+    if (typeof Buffer !== "undefined") return Buffer.from(padded, "base64").toString("utf8");
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Translates an internal loopback CSP gateway URL
+ * (`http://127.0.0.1:<port>/__waylode_gw/<token>/<base64url(origin)>/...`)
+ * back to the user-visible loopback URL. Non-gateway URLs are returned as-is.
+ */
+export function unwrapGatewayUrl(raw: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return raw;
+  }
+  if (parsed.protocol !== "http:" || parsed.hostname !== "127.0.0.1") return raw;
+  if (!parsed.pathname.startsWith(GATEWAY_PATH_PREFIX)) return raw;
+  const afterPrefix = parsed.pathname.slice(GATEWAY_PATH_PREFIX.length);
+  const firstSlash = afterPrefix.indexOf("/");
+  if (firstSlash <= 0) return raw;
+  const afterToken = afterPrefix.slice(firstSlash + 1);
+  const secondSlash = afterToken.indexOf("/");
+  const encodedOrigin = secondSlash === -1 ? afterToken : afterToken.slice(0, secondSlash);
+  const restPath = secondSlash === -1 ? "/" : afterToken.slice(secondSlash);
+  const origin = decodeBase64Url(encodedOrigin);
+  if (!origin || !isLoopbackUrl(origin)) return raw;
+  return `${origin.replace(/\/+$/, "")}${restPath}${parsed.search}${parsed.hash}`;
 }
 
 /** What the address bar offers before anything has been typed. */

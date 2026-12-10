@@ -180,6 +180,150 @@ mod mac {
         let (status, content) = match (method, path) {
             ("GET", "/main") => ("200 OK", page("main")),
             ("GET", "/child") => ("200 OK", page("child")),
+            ("GET", "/csp-test") => {
+                // Deliberately include an overly-permissive upstream CSP header
+                // so the test proves the gateway strips it and injects its own
+                // strict loopback-only CSP.
+                let html = r#"<!doctype html><html><meta charset=utf-8><title>csp-test</title><script>
+(async () => {
+  const violations = [];
+  window.addEventListener('securitypolicyviolation', (e) => {
+    violations.push({ directive: e.effectiveDirective || e.violatedDirective, blocked: e.blockedURI });
+  });
+  const r = { who: 'csp-test' };
+  // 1. Local fetch should succeed.
+  try {
+    const res = await fetch('/local-ok.json');
+    const data = await res.json();
+    r.localFetch = data && data.ok === true;
+  } catch (e) { r.localFetch = false; }
+  // 2. Local script should succeed.
+  r.localScript = await new Promise((resolve) => {
+    const s = document.createElement('script');
+    s.src = '/local-ok.js';
+    s.onload = () => resolve(window.__localScriptOk === true);
+    s.onerror = () => resolve(false);
+    document.head.appendChild(s);
+  });
+  // 3. Local WebSocket through the gateway should succeed.
+  r.localWs = await new Promise((resolve) => {
+    try {
+      const ws = new WebSocket('ws://' + location.host + '/ws-echo');
+      const timer = setTimeout(() => { try { ws.close(); } catch (_) {} resolve('timeout'); }, 4000);
+      ws.onopen = () => ws.send('hello-hmr');
+      ws.onmessage = (ev) => { clearTimeout(timer); ws.close(); resolve(String(ev.data)); };
+      ws.onerror = () => { clearTimeout(timer); resolve('error'); };
+    } catch (e) { resolve('throw:' + e); }
+  });
+  // 4. External fetch, XHR, WebSocket, img, script, stylesheet must be blocked by CSP.
+  try {
+    await fetch('https://example.com/blocked-fetch');
+    r.extFetchBlocked = false;
+  } catch (_) { r.extFetchBlocked = true; }
+  r.extXhrBlocked = await new Promise((resolve) => {
+    try {
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', 'https://example.com/blocked-xhr');
+      xhr.onload = () => resolve(false);
+      xhr.onerror = () => resolve(true);
+      xhr.send();
+    } catch (_) { resolve(true); }
+  });
+  r.extWsBlocked = await new Promise((resolve) => {
+    try {
+      const ws = new WebSocket('wss://example.com/blocked-ws');
+      const timer = setTimeout(() => { try { ws.close(); } catch (_) {} resolve(true); }, 2000);
+      ws.onopen = () => { clearTimeout(timer); ws.close(); resolve(false); };
+      ws.onerror = () => { clearTimeout(timer); resolve(true); };
+    } catch (_) { resolve(true); }
+  });
+  r.extImgBlocked = await new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(false);
+    img.onerror = () => resolve(true);
+    img.src = 'https://example.com/blocked.png';
+  });
+  r.extScriptBlocked = await new Promise((resolve) => {
+    const s = document.createElement('script');
+    s.onload = () => resolve(false);
+    s.onerror = () => resolve(true);
+    s.src = 'https://example.com/blocked.js';
+    document.head.appendChild(s);
+  });
+  r.extStyleBlocked = await new Promise((resolve) => {
+    const l = document.createElement('link');
+    l.rel = 'stylesheet';
+    l.onload = () => resolve(false);
+    l.onerror = () => resolve(true);
+    l.href = 'https://example.com/blocked.css';
+    document.head.appendChild(l);
+  });
+  await new Promise((done) => setTimeout(done, 150));
+  r.violations = violations;
+  await fetch('/report', { method: 'POST', body: JSON.stringify(r) });
+})();
+</script></html>"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: default-src * https://example.com\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                return;
+            }
+            ("GET", "/local-ok.js") => {
+                let js = "window.__localScriptOk = true;";
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{js}",
+                    js.len()
+                );
+                return;
+            }
+            ("GET", "/local-ok.json") => {
+                let json = r#"{"ok":true}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                    json.len()
+                );
+                return;
+            }
+            ("GET", "/ws-echo") => {
+                if let Some(key) = head.lines().find_map(|line| {
+                    let (n, v) = line.split_once(':')?;
+                    n.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_owned())
+                }) {
+                    let accept = ws_accept_key(&key);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    let _ = stream.flush();
+                    // Read one client-masked short text frame and echo it unmasked.
+                    let mut hdr = [0u8; 2];
+                    if stream.read_exact(&mut hdr).is_ok() {
+                        let masked = (hdr[1] & 0x80) != 0;
+                        let len = (hdr[1] & 0x7f) as usize;
+                        if masked && len < 126 {
+                            let mut mask = [0u8; 4];
+                            let mut data = vec![0u8; len];
+                            if stream.read_exact(&mut mask).is_ok()
+                                && stream.read_exact(&mut data).is_ok()
+                            {
+                                for (i, b) in data.iter_mut().enumerate() {
+                                    *b ^= mask[i % 4];
+                                }
+                                let _ = stream.write_all(&[0x81, len as u8]);
+                                let _ = stream.write_all(&data);
+                                let _ = stream.flush();
+                            }
+                        }
+                    }
+                    return;
+                }
+                ("400 Bad Request", String::new())
+            }
             ("POST", "/report") => {
                 let _ = reports.send(String::from_utf8_lossy(&body).into_owned());
                 ("204 No Content", String::new())
@@ -192,6 +336,67 @@ mod mac {
              Content-Length: {}\r\nConnection: close\r\n\r\n{content}",
             content.len()
         );
+    }
+
+    /// Computes RFC 6455 `Sec-WebSocket-Accept` from `Sec-WebSocket-Key`.
+    fn ws_accept_key(key: &str) -> String {
+        use base64::Engine as _;
+        const MAGIC: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+        let mut msg = Vec::with_capacity(key.len() + MAGIC.len());
+        msg.extend_from_slice(key.as_bytes());
+        msg.extend_from_slice(MAGIC.as_bytes());
+        // Minimal SHA-1 (RFC 3174) for the test WebSocket handshake.
+        let bit_len = (msg.len() as u64) * 8;
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+        for chunk in msg.chunks_exact(64) {
+            let mut w = [0u32; 80];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    chunk[4 * i],
+                    chunk[4 * i + 1],
+                    chunk[4 * i + 2],
+                    chunk[4 * i + 3],
+                ]);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                    20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                    _ => (b ^ c ^ d, 0xCA62C1D6u32),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+        let mut digest = [0u8; 20];
+        for (i, word) in h.iter().enumerate() {
+            digest[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        base64::engine::general_purpose::STANDARD.encode(digest)
     }
 
     fn report(from: &Receiver<String>, who: &str) -> Result<Value, String> {
@@ -949,6 +1154,75 @@ mod mac {
                 format!("browse: the page did not start listening: {e}"),
             ),
         }
+        // 12. CSP reverse-proxy gateway enforcement: opening via cmd_browser_open
+        //     routes the pane through the loopback gateway, strips upstream CSP,
+        //     injects a strict loopback-only CSP, blocks external fetch/XHR/WS/
+        //     img/script/stylesheet loads while allowing local assets and local
+        //     WebSockets, and reports the original loopback URL in loaded events.
+        let csp_url = format!("http://127.0.0.1:{other_port}/csp-test");
+        let csp_script = format!(
+            r#"(async () => {{
+  const inv = window.__TAURI_INTERNALS__.invoke;
+  const events = [];
+  const handler = window.__TAURI_INTERNALS__.transformCallback((e) => events.push(e.payload));
+  await inv('plugin:event|listen', {{ event: 'browser-pane', target: {{ kind: 'Any' }}, handler }});
+  await inv('cmd_browser_open', {{ id: 'tab-csp', url: '{csp_url}', bounds: {{ x: 10, y: 10, width: 240, height: 180 }} }});
+  for (let waited = 0; waited < 10000 && !events.some((e) => e.id === 'tab-csp' && e.kind === 'loaded'); waited += 50) {{
+    await new Promise((done) => setTimeout(done, 50));
+  }}
+  await fetch('/report', {{ method: 'POST', body: JSON.stringify({{ who: 'csp-ipc', events }}) }});
+}})()"#
+        );
+        let csp_sent = on_main(app, move |app| {
+            let main = app.get_webview_window("main").expect("main window");
+            main.eval(csp_script).map_err(|e| e.to_string())
+        });
+        match csp_sent.and_then(|()| report(other_reports, "csp-test")) {
+            Ok(r) => {
+                check.fact(format!("csp gateway probe: {r}"));
+                check.that(
+                    r["localFetch"] == true && r["localScript"] == true,
+                    "csp: local loopback fetch and script succeed through the gateway",
+                );
+                check.that(
+                    r["localWs"] == "hello-hmr",
+                    format!(
+                        "csp: local WebSocket upgrade succeeds through the gateway (got {})",
+                        r["localWs"]
+                    ),
+                );
+                check.that(
+                    r["extFetchBlocked"] == true
+                        && r["extXhrBlocked"] == true
+                        && r["extWsBlocked"] == true
+                        && r["extImgBlocked"] == true
+                        && r["extScriptBlocked"] == true
+                        && r["extStyleBlocked"] == true,
+                    format!("csp: external fetch, XHR, WebSocket, img, script, and stylesheet are all blocked ({r})"),
+                );
+                check.that(
+                    r["violations"].as_array().is_some_and(|v| !v.is_empty()),
+                    "csp: browser CSP engine emitted securitypolicyviolation events",
+                );
+            }
+            Err(e) => check.that(false, format!("csp gateway probe: {e}")),
+        }
+        match report(main_reports, "csp-ipc") {
+            Ok(r) => {
+                let events = r["events"].as_array().cloned().unwrap_or_default();
+                check.that(
+                    events.iter().any(|e| {
+                        e["id"] == "tab-csp"
+                            && e["kind"] == "loaded"
+                            && e["url"] == csp_url.as_str()
+                    }),
+                    format!("csp: loaded event reports target loopback URL rather than gateway port ({events:?})"),
+                );
+            }
+            Err(e) => check.that(false, format!("csp-ipc events: {e}")),
+        }
+        let _ = on_main(app, |_| browser::close("tab-csp"));
+
         check
     }
 

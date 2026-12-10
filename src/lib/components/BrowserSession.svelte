@@ -38,6 +38,7 @@
   import {
     browserIpc,
     cropSnapshotToElementBase64,
+    isLoopbackUrl,
     isOccluded,
     lastAddress,
     normalizeAddress,
@@ -49,6 +50,7 @@
     samplePoints,
     toWindowPoints,
     unreachableMessage,
+    unwrapGatewayUrl,
     pageEventsReady,
     type BrowserElementPick,
     type BrowserSnapshotPreview,
@@ -269,24 +271,28 @@
 
   function onPage(event: PageEvent) {
     switch (event.kind) {
-      case "loading":
+      case "loading": {
+        const displayUrl = unwrapGatewayUrl(event.url);
         terminated = false;
         unreachable = false;
         loading = true;
         error = null;
-        if (!editing) address = event.url;
-        if (event.url !== "about:blank") onUrl?.(event.url);
+        if (!editing) address = displayUrl;
+        if (displayUrl !== "about:blank") onUrl?.(displayUrl);
         break;
-      case "loaded":
+      }
+      case "loaded": {
+        const displayUrl = unwrapGatewayUrl(event.url);
         terminated = false;
         unreachable = false;
         loading = false;
-        if (!editing) address = event.url;
-        if (event.url !== "about:blank") {
-          rememberAddress(event.url);
-          onUrl?.(event.url);
+        if (!editing) address = displayUrl;
+        if (displayUrl !== "about:blank") {
+          rememberAddress(displayUrl);
+          onUrl?.(displayUrl);
         }
         break;
+      }
       case "title":
         if (event.title.trim()) onTitle?.(event.title);
         break;
@@ -299,6 +305,9 @@
         loading = false;
         unreachable = true;
         error = unreachableMessage(event.url);
+        break;
+      case "csp_violation":
+        error = `Blocked external resource (${event.directive}): ${event.blocked_uri.slice(0, 200)}`;
         break;
       case "terminated":
         loading = false;
@@ -432,8 +441,14 @@
 
   /** The address bar's address in the system browser, for what this session cannot do. */
   async function openOutside() {
-    const url = normalizeAddress(address);
-    if (!url) return;
+    const normalized = normalizeAddress(address);
+    if (!normalized) return;
+    const url = unwrapGatewayUrl(normalized);
+    if (!isLoopbackUrl(url)) {
+      error = `Blocked ${url.slice(0, 200)}: only local development server URLs can be opened from a browser session.`;
+      return;
+    }
+    error = null;
     try {
       await openExternal(url);
     } catch (cause) {

@@ -224,11 +224,12 @@ mod imp {
         unreachable: Option<PaneEvent>,
     ) -> Result<(), String> {
         report(&app, unreachable);
+        let gateway_url = browser::gateway::global()?.register_url(&id, &url, Some(sink(&app)))?;
         on_main_thread(app, move |app| {
             let window = app
                 .get_webview_window("main")
                 .ok_or("the main window is not open")?;
-            browser::open(&window, &id, &url, bounds, Some(sink(app))).map_err(text)
+            browser::open(&window, &id, &gateway_url, bounds, Some(sink(app))).map_err(text)
         })
         .await
     }
@@ -251,8 +252,9 @@ mod imp {
         unreachable: Option<PaneEvent>,
     ) -> Result<(), String> {
         report(&app, unreachable);
+        let gateway_url = browser::gateway::global()?.register_url(&id, &url, Some(sink(&app)))?;
         on_main_thread(app, move |_| {
-            browser::with_webview(&id, |webview| webview.load_url(&url))
+            browser::with_webview(&id, |webview| webview.load_url(&gateway_url))
                 .map_err(text)?
                 .map_err(|e| format!("the page could not be loaded: {e}"))
         })
@@ -338,6 +340,39 @@ mod imp {
         .map_err(|e| e.message)
     }
 
+    fn translate_node_urls(session_id: &str, node: &mut browser::BrowserElementNode) {
+        if !node.frame_url.is_empty() {
+            node.frame_url = browser::gateway::display_url(Some(session_id), &node.frame_url);
+        }
+    }
+
+    fn translate_pick_urls(session_id: &str, pick: &mut browser::BrowserElementPick) {
+        if !pick.url.is_empty() {
+            pick.url = browser::gateway::display_url(Some(session_id), &pick.url);
+        }
+        if !pick.frame_url.is_empty() {
+            pick.frame_url = browser::gateway::display_url(Some(session_id), &pick.frame_url);
+        }
+        for node in pick
+            .ancestors
+            .iter_mut()
+            .chain(pick.stack.iter_mut())
+            .chain(pick.children.iter_mut())
+            .chain(pick.matches.iter_mut())
+        {
+            translate_node_urls(session_id, node);
+        }
+        if let Some(node) = pick.prev_sibling.as_mut() {
+            translate_node_urls(session_id, node);
+        }
+        if let Some(node) = pick.next_sibling.as_mut() {
+            translate_node_urls(session_id, node);
+        }
+        if let Some(node) = pick.interactive_ancestor.as_mut() {
+            translate_node_urls(session_id, node);
+        }
+    }
+
     pub async fn inspect_point(
         app: AppHandle,
         id: String,
@@ -346,9 +381,10 @@ mod imp {
         options: browser::InspectPointOptions,
     ) -> Result<browser::BrowserElementPick, String> {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
+        let pane_id = id.clone();
         on_main_thread(app, move |_| {
             browser::inspect_point(
-                &id,
+                &pane_id,
                 norm_x,
                 norm_y,
                 &options,
@@ -364,7 +400,9 @@ mod imp {
             let raw = receiver
                 .recv_timeout(std::time::Duration::from_secs(5))
                 .map_err(|e| format!("browser element inspection timed out: {e}"))??;
-            Ok(browser::parse_evaluated_element_pick(&raw)?)
+            let mut pick = browser::parse_evaluated_element_pick(&raw)?;
+            translate_pick_urls(&id, &mut pick);
+            Ok(pick)
         })
         .await
         .map_err(|e| e.message)

@@ -39,8 +39,9 @@
 //! - Loopback only: `http`/`https` to `localhost`, `127.0.0.0/8` or `::1`, and
 //!   `about:blank`. wry asks the navigation handler for every frame's
 //!   navigations, so a remote iframe is refused too, and the refusal is
-//!   reported to the session. Subresources (`fetch`, images) are not
-//!   navigations and are not filtered here.
+//!   reported to the session. Subresources (`fetch`, `XMLHttpRequest`,
+//!   `WebSocket`, scripts, styles, images, fonts, media, forms) are restricted
+//!   to loopback origins by the local CSP reverse-proxy gateway (`gateway.rs`).
 //! - No new windows, no downloads.
 //! - A non-persistent data store per pane, so a page on the app's own dev
 //!   origin does not share GitPulse's localStorage or cookies.
@@ -55,6 +56,7 @@
 
 #[cfg(feature = "gui")]
 pub mod commands;
+pub mod gateway;
 pub mod local_servers;
 pub mod policy;
 
@@ -64,8 +66,11 @@ mod pane;
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub use pane::{
     close, close_all, inspect_point, is_open, open, open_count, set_bounds, set_visible,
-    snapshot_png, with_webview, EventSink,
+    snapshot_png, with_webview,
 };
+
+/// Where a pane (or its CSP gateway) reports what its page did.
+pub type EventSink = std::sync::Arc<dyn Fn(PaneEvent) + Send + Sync>;
 
 use serde::{Deserialize, Serialize};
 
@@ -2016,6 +2021,12 @@ pub enum PageEvent {
     /// Checked before the load (`local_servers::loopback_answers`): wry
     /// reports no failed navigation, so a refused one is otherwise silent.
     Unreachable { url: String },
+    /// A subresource or connection was blocked by the gateway-injected
+    /// loopback-only Content Security Policy and reported to `report-uri`.
+    CspViolation {
+        directive: String,
+        blocked_uri: String,
+    },
 }
 
 /// The event telling pane `id` that nothing answers at `url`, or `None` when

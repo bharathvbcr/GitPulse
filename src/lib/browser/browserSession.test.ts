@@ -16,6 +16,7 @@ const {
   browserIpc,
   computeElementCropBox,
   formatPickedElementReference,
+  isLoopbackUrl,
   isOccluded,
   lastAddress,
   normalizeAddress,
@@ -28,6 +29,7 @@ const {
   samplePoints,
   toWindowPoints,
   unreachableMessage,
+  unwrapGatewayUrl,
 } = await import("./browserSession");
 
 describe("page events from the backend", () => {
@@ -373,5 +375,58 @@ describe("termination event and local server discovery", () => {
       ["cmd_browser_discover_local_servers", { repoPath: "/tmp/repo" }],
       ["cmd_browser_discover_local_servers", { repoPath: null }],
     ]);
+  });
+});
+
+describe("CSP violation events and gateway URL translation", () => {
+  it("parses csp_violation page events and rejects malformed ones", () => {
+    expect(
+      parsePageEvent({
+        id: "t1",
+        kind: "csp_violation",
+        directive: "connect-src",
+        blocked_uri: "https://api.example.com/v1",
+      }),
+    ).toEqual({
+      id: "t1",
+      kind: "csp_violation",
+      directive: "connect-src",
+      blocked_uri: "https://api.example.com/v1",
+    });
+    expect(parsePageEvent({ id: "t1", kind: "csp_violation", directive: "connect-src" })).toBeNull();
+    expect(parsePageEvent({ id: "t1", kind: "csp_violation", blocked_uri: "https://example.com" })).toBeNull();
+  });
+
+  it("checks loopback URLs accurately", () => {
+    expect(isLoopbackUrl("http://localhost:5173/app")).toBe(true);
+    expect(isLoopbackUrl("https://localhost/")).toBe(true);
+    expect(isLoopbackUrl("http://127.0.0.1:8080/")).toBe(true);
+    expect(isLoopbackUrl("http://127.1.2.3:3000/")).toBe(true);
+    expect(isLoopbackUrl("http://[::1]:4000/")).toBe(true);
+    expect(isLoopbackUrl("https://example.com/")).toBe(false);
+    expect(isLoopbackUrl("http://localhost.evil.com/")).toBe(false);
+    expect(isLoopbackUrl("javascript:alert(1)")).toBe(false);
+    expect(isLoopbackUrl("file:///etc/passwd")).toBe(false);
+  });
+
+  it("unwraps internal gateway URLs back to their original loopback URL", () => {
+    const b64Localhost = Buffer.from("http://localhost:5173", "utf8").toString("base64url");
+    expect(
+      unwrapGatewayUrl(`http://127.0.0.1:54321/__waylode_gw/deadbeef/${b64Localhost}/app?x=1#top`),
+    ).toBe("http://localhost:5173/app?x=1#top");
+
+    const b64Ipv6 = Buffer.from("http://[::1]:4000", "utf8").toString("base64url");
+    expect(
+      unwrapGatewayUrl(`http://127.0.0.1:54321/__waylode_gw/deadbeef/${b64Ipv6}/`),
+    ).toBe("http://[::1]:4000/");
+
+    // Non-loopback encoded origin inside gateway path is not unwrapped to a remote URL.
+    const b64Evil = Buffer.from("https://evil.example.com", "utf8").toString("base64url");
+    const evilGw = `http://127.0.0.1:54321/__waylode_gw/deadbeef/${b64Evil}/phish`;
+    expect(unwrapGatewayUrl(evilGw)).toBe(evilGw);
+
+    // Regular URLs pass through unchanged.
+    expect(unwrapGatewayUrl("http://localhost:3000/")).toBe("http://localhost:3000/");
+    expect(unwrapGatewayUrl("https://example.com/")).toBe("https://example.com/");
   });
 });
