@@ -68,6 +68,15 @@ export async function runBootSequence(
   await guarded("pending-open", async () => {
     pending = await deps.takePendingOpen();
   });
+
+  // Registered before workspace-restore so watcher events emitted while
+  // parallel tab restoration acquires watches are never dropped.
+  await guarded("repo-changed-listen", async () => {
+    deps.track(
+      await deps.listenRepoChanged((path, change) => deps.handleRepoChanged(path, change)),
+    );
+  });
+
   await guarded("workspace-restore", async () => {
     // Safe mode skips the saved tabs and terminals, which are the likeliest
     // thing to crash again. A check that fails is reported, not read as "no
@@ -88,12 +97,5 @@ export async function runBootSequence(
 
   await guarded("recent-menu", async () => {
     await deps.syncRecentMenu(recentPaths);
-  });
-
-  // Registered last but reached even when every earlier step threw.
-  await guarded("repo-changed-listen", async () => {
-    deps.track(
-      await deps.listenRepoChanged((path, change) => deps.handleRepoChanged(path, change)),
-    );
   });
 }

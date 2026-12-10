@@ -96,10 +96,11 @@
   import DropOverlay from "./lib/components/DropOverlay.svelte";
   import {
     dismissFirstRun,
+    ensureToolsStatus,
+    needsFirstRunToolProbe,
     onboardingStore,
     openSetupWizard,
     refreshToolConfig,
-    refreshToolsStatus,
   } from "./lib/tools/onboardingStore";
 
   const showFirstRunCard = onboardingStore.showFirstRunCard;
@@ -852,8 +853,12 @@
     const openToolsSetup = () => openSetupWizard("devmap", "explain");
     window.addEventListener("gitpulse:setup-tools", openToolsSetup);
     track(() => window.removeEventListener("gitpulse:setup-tools", openToolsSetup));
-    void refreshToolsStatus();
-    void refreshToolConfig();
+    void refreshToolConfig().then((view) => {
+      if (listeners.disposed) return;
+      if (needsFirstRunToolProbe(view)) {
+        void ensureToolsStatus();
+      }
+    });
 
     let appBracketPrefix: "[" | "]" | null = null;
     let appBracketTimer: ReturnType<typeof setTimeout> | null = null;
