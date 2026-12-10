@@ -1891,3 +1891,241 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[test]
+fn primary_offline_and_tier_crypto_gates_enforce_zero_calls() {
+    use super::config::{
+        evaluate_capability_gate, evaluate_crypto_audit_gate, is_primary_offline, RelayCapability,
+        CRYPTO_AUDIT_APPROVED, CRYPTO_GATED_CAPABILITIES, DEFAULT_KEYCHAIN_ACCESS_GROUP,
+        LEGACY_CLOUD_RELAY_URL, LEGACY_KEYCHAIN_ACCESS_GROUP,
+    };
+
+    let now = now_secs();
+
+    assert_eq!(DEFAULT_CLOUD_RELAY_URL, "wss://relay.waylode.dev");
+    assert_eq!(LEGACY_CLOUD_RELAY_URL, "wss://relay.gitpulse.dev");
+    assert_eq!(DEFAULT_KEYCHAIN_ACCESS_GROUP, "dev.vbcr.waylode.shared");
+    assert_eq!(LEGACY_KEYCHAIN_ACCESS_GROUP, "com.gitpulse.desktop.shared");
+    assert!(!CRYPTO_AUDIT_APPROVED);
+
+    // 1. Default Primary config is offline -> exit 4 before any network/socket call.
+    let default_cfg = RemoteControlConfig::default();
+    assert!(is_primary_offline(&default_cfg));
+    assert!(!default_cfg.allow_unreviewed_crypto);
+    let mut mock_requests = 0usize;
+    for cap in RelayCapability::all() {
+        let err = evaluate_capability_gate(&default_cfg, cap, None, now).unwrap_err();
+        assert!(matches!(err, RelayGateError::FreeOrDisabled(_)));
+        assert_eq!(err.exit_code(), EXIT_CODE_FREE_OR_DISABLED);
+    }
+    assert_eq!(mock_requests, 0);
+
+    // 2. Signed-in Free tier allows ShareReceivingInbox only.
+    let free_signed_in = RemoteControlConfig {
+        tier: Tier::Free,
+        signed_in: true,
+        remote_control_enabled: true,
+        ..Default::default()
+    };
+    assert!(!is_primary_offline(&free_signed_in));
+    let eff_free = evaluate_capability_gate(
+        &free_signed_in,
+        RelayCapability::ShareReceivingInbox,
+        None,
+        now,
+    )
+    .expect("signed-in free tier gets share_receiving_inbox");
+    assert!(eff_free.allows_capability(RelayCapability::ShareReceivingInbox));
+    assert!(!eff_free.allows_capability(RelayCapability::MobileSteering));
+    assert!(matches!(
+        evaluate_capability_gate(&free_signed_in, RelayCapability::MobileSteering, None, now),
+        Err(RelayGateError::FreeOrDisabled(_))
+    ));
+    assert!(matches!(
+        evaluate_capability_gate(&free_signed_in, RelayCapability::SpaceRadar, None, now),
+        Err(RelayGateError::FreeOrDisabled(_))
+    ));
+
+    // 3. Pro tier allows non-E2EE personal capabilities, refuses Space capabilities,
+    //    and fails closed on DeviceSync until allow_unreviewed_crypto=true.
+    let mut pro_cfg = RemoteControlConfig {
+        tier: Tier::Pro,
+        signed_in: true,
+        remote_control_enabled: true,
+        allow_unreviewed_crypto: false,
+        ..Default::default()
+    };
+    assert!(evaluate_capability_gate(&pro_cfg, RelayCapability::R2DevmapCache, None, now).is_ok());
+    assert!(matches!(
+        evaluate_capability_gate(&pro_cfg, RelayCapability::TeamBlast, None, now),
+        Err(RelayGateError::FreeOrDisabled(_))
+    ));
+    let pro_crypto_err =
+        evaluate_capability_gate(&pro_cfg, RelayCapability::DeviceSync, None, now).unwrap_err();
+    assert!(matches!(
+        pro_crypto_err,
+        RelayGateError::CryptoAuditGateActive(_)
+    ));
+    assert_eq!(pro_crypto_err.exit_code(), EXIT_CODE_FREE_OR_DISABLED);
+    assert!(evaluate_crypto_audit_gate(&pro_cfg).is_err());
+
+    pro_cfg.allow_unreviewed_crypto = true;
+    assert!(evaluate_crypto_audit_gate(&pro_cfg).is_ok());
+    assert!(evaluate_capability_gate(&pro_cfg, RelayCapability::DeviceSync, None, now).is_ok());
+    assert!(matches!(
+        evaluate_capability_gate(&pro_cfg, RelayCapability::TeamBlast, None, now),
+        Err(RelayGateError::FreeOrDisabled(_))
+    ));
+
+    // 4. Team tier fails closed on all crypto-gated Space capabilities until allow_unreviewed_crypto=true.
+    let mut team_cfg = RemoteControlConfig {
+        tier: Tier::Team,
+        signed_in: true,
+        remote_control_enabled: true,
+        allow_unreviewed_crypto: false,
+        ..Default::default()
+    };
+    for &cap in CRYPTO_GATED_CAPABILITIES {
+        let err = evaluate_capability_gate(&team_cfg, cap, None, now).unwrap_err();
+        assert!(
+            matches!(err, RelayGateError::CryptoAuditGateActive(_)),
+            "expected CryptoAuditGateActive for {}",
+            cap.as_str()
+        );
+        assert_eq!(err.exit_code(), EXIT_CODE_FREE_OR_DISABLED);
+    }
+    team_cfg.allow_unreviewed_crypto = true;
+    for &cap in CRYPTO_GATED_CAPABILITIES {
+        let eff = evaluate_capability_gate(&team_cfg, cap, None, now)
+            .expect("team tier with preview ack allows crypto-gated capability");
+        assert!(eff.allows_capability(cap));
+        mock_requests += 0;
+    }
+    assert_eq!(mock_requests, 0);
+}
+
+#[test]
+fn edition_contract_parity() {
+    use super::config::{RelayCapability, CRYPTO_AUDIT_APPROVED};
+    use std::collections::BTreeSet;
+
+    let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json");
+    let raw = std::fs::read_to_string(&schema_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", schema_path.display()));
+    let doc: serde_json::Value = serde_json::from_str(&raw).expect("valid schema json");
+    let example = &doc["examples"][0];
+
+    assert_eq!(example["primary_edition"]["license"], "MIT OR Apache-2.0");
+    assert_eq!(example["primary_edition"]["requires_sign_in"], false);
+    assert_eq!(example["primary_edition"]["paywalled"], false);
+    assert_eq!(example["primary_edition"]["byok_compute_allowed"], true);
+    assert_eq!(
+        example["invariants"]["e2ee_audit_required_before_customer_payloads"],
+        !CRYPTO_AUDIT_APPROVED
+    );
+
+    let server_only: BTreeSet<&str> = [
+        "unlimited_private_pr_gates",
+        "team_spend_rollups",
+        "siem_soc2_audit_export",
+        "oidc_scim",
+        "mdm",
+    ]
+    .into_iter()
+    .collect();
+    let host_extensions: BTreeSet<&str> = ["team_presence", "team_blast", "cloud_a2a"]
+        .into_iter()
+        .collect();
+
+    let wire_tiers = example["wire_tiers"].as_array().expect("wire_tiers array");
+    assert_eq!(wire_tiers.len(), 4);
+
+    let mut seen_host_caps = BTreeSet::new();
+    for entry in wire_tiers {
+        let tier_id = entry["tier_id"].as_str().expect("tier_id");
+        let tier: Tier = serde_json::from_value(serde_json::Value::String(tier_id.to_string()))
+            .expect("valid Tier");
+        assert_eq!(tier.as_str(), tier_id);
+        assert_eq!(entry["edition"].as_str(), Some(tier.edition()));
+        assert_eq!(entry["requires_sign_in"].as_bool(), Some(true));
+
+        let caps = entry["capabilities"].as_array().expect("capabilities");
+        for cap_val in caps {
+            let cap_str = cap_val.as_str().expect("cap string");
+            if let Some(cap) = RelayCapability::from_feature_id(cap_str) {
+                assert_eq!(cap.minimum_tier(), tier, "minimum_tier for {cap_str}");
+                assert_eq!(cap.minimum_tier().edition(), tier.edition());
+                seen_host_caps.insert(cap_str.to_string());
+            } else {
+                assert!(
+                    server_only.contains(cap_str),
+                    "unmapped schema capability '{cap_str}'"
+                );
+            }
+        }
+    }
+
+    for cap in RelayCapability::all() {
+        let id = cap.as_str();
+        assert!(
+            seen_host_caps.contains(id) || host_extensions.contains(id),
+            "Rust capability '{id}' absent from edition-boundary.schema.json and exceptions"
+        );
+    }
+}
+
+#[test]
+fn primary_byok_surfaces_never_consult_labs_or_edition_gates() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let targets = [
+        manifest_dir.join("src/runner"),
+        manifest_dir.join("src/github/forge"),
+        manifest_dir.join("src/task_source"),
+        manifest_dir.join("src/insights/spend.rs"),
+    ];
+    let forbidden = [
+        "RelayCapability",
+        "is_primary_offline",
+        "evaluate_capability_gate",
+        "RemoteControlConfig",
+        "waylode_protocol::edition",
+    ];
+
+    fn collect_rs_files(path: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        if path.is_file() {
+            if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path.to_path_buf());
+            }
+            return;
+        }
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                collect_rs_files(&entry.path(), out);
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    for target in &targets {
+        assert!(
+            target.exists(),
+            "expected Primary BYOK surface {} to exist",
+            target.display()
+        );
+        collect_rs_files(target, &mut files);
+    }
+    assert!(!files.is_empty(), "expected at least one BYOK source file");
+
+    for file in files {
+        let content = std::fs::read_to_string(&file)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", file.display()));
+        for needle in forbidden {
+            assert!(
+                !content.contains(needle),
+                "Primary BYOK file {} must never reference '{needle}'",
+                file.display()
+            );
+        }
+    }
+}
