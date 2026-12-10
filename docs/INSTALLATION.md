@@ -365,7 +365,27 @@ bundler has no separate RPM version override; `.rpm` installers ship on stable
 
 ## Verifying downloads
 
-Every release attaches `Waylode_<version>_SHA256SUMS.txt` listing the SHA-256
+### Build provenance and SBOM attestations (recommended)
+
+Every release publishes cryptographic SLSA Build Provenance v1 and signed SBOM
+attestations through GitHub Attestations (Sigstore). With the
+[GitHub CLI](https://cli.github.com/) (`gh`), verify that a downloaded installer
+was produced by the official release workflow:
+
+```sh
+gh attestation verify Waylode_<version>_<installer> --repo bharathvbcr/GitPulse
+```
+
+To verify the attached SPDX or CycloneDX SBOM attestation for the same installer:
+
+```sh
+gh attestation verify Waylode_<version>_<installer> --repo bharathvbcr/GitPulse --predicate-type https://spdx.dev/Document
+gh attestation verify Waylode_<version>_<installer> --repo bharathvbcr/GitPulse --predicate-type https://cyclonedx.org/bom
+```
+
+### Offline SHA-256 checksums
+
+Every release also attaches `Waylode_<version>_SHA256SUMS.txt` listing the SHA-256
 digest of every installer and SBOM. Download the checksums file beside your
 installer and verify before opening:
 
