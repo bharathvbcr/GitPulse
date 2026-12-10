@@ -5,7 +5,7 @@
   import { toneLabel } from "../../health/format";
   import { roleTextClass, roleTone } from "./tone";
   import { healthSectionDomId } from "../../health/sections";
-  import type { HealthSummary } from "../../health/summary";
+  import type { HealthFacet, HealthSummary } from "../../health/summary";
 
   /**
    * The verdict, at the top of the scroll.
@@ -40,6 +40,13 @@
     rendered: ReadonlySet<string>;
   } = $props();
 
+  const repoFacets = $derived(
+    summary.facets.filter((facet) => (facet.group ?? "repository") === "repository"),
+  );
+  const runtimeFacets = $derived(
+    summary.facets.filter((facet) => facet.group === "runtime"),
+  );
+
   function jump(id: string) {
     const target = document.getElementById(healthSectionDomId(id));
     if (!target) return;
@@ -49,6 +56,36 @@
     target.focus({ preventScroll: true });
   }
 </script>
+
+{#snippet facetChip(facet: HealthFacet)}
+  <li>
+    {#if rendered.has(facet.id)}
+      <button
+        type="button"
+        onclick={() => jump(facet.id)}
+        class="gp-chip cursor-pointer hover:brightness-125 focus-visible:outline-2 focus-visible:outline-accent"
+        data-kind="label"
+        data-tone={roleTone(facet.tone)}
+        title={facet.caveat ?? `${facet.label}: ${facet.value}`}
+      >
+        <span class="font-medium">{facet.label}</span>
+        <span class="opacity-80">{facet.value}</span>
+        <span class="sr-only">— {toneLabel(facet.tone)}. Jump to section.</span>
+      </button>
+    {:else}
+      <span
+        class="gp-chip"
+        data-kind="label"
+        data-tone={roleTone(facet.tone)}
+        title={facet.caveat ?? `${facet.label}: ${facet.value}`}
+      >
+        <span class="font-medium">{facet.label}</span>
+        <span class="opacity-80">{facet.value}</span>
+        <span class="sr-only">— {toneLabel(facet.tone)}.</span>
+      </span>
+    {/if}
+  </li>
+{/snippet}
 
 <!-- The verdict is a notice: its tone is the summary's tone, and `unknown` is
      drawn dashed by the notice itself, so a verdict that could not be
@@ -68,37 +105,28 @@
     </p>
   </div>
 
-  <ul class="flex flex-wrap gap-1.5" aria-label="Health summary by area">
-    {#each summary.facets as facet (facet.id)}
-      <li>
-        {#if rendered.has(facet.id)}
-          <button
-            type="button"
-            onclick={() => jump(facet.id)}
-            class="gp-chip cursor-pointer hover:brightness-125 focus-visible:outline-2 focus-visible:outline-accent"
-            data-kind="label"
-            data-tone={roleTone(facet.tone)}
-            title={facet.caveat ?? `${facet.label}: ${facet.value}`}
-          >
-            <span class="font-medium">{facet.label}</span>
-            <span class="opacity-80">{facet.value}</span>
-            <span class="sr-only">— {toneLabel(facet.tone)}. Jump to section.</span>
-          </button>
-        {:else}
-          <span
-            class="gp-chip"
-            data-kind="label"
-            data-tone={roleTone(facet.tone)}
-            title={facet.caveat ?? `${facet.label}: ${facet.value}`}
-          >
-            <span class="font-medium">{facet.label}</span>
-            <span class="opacity-80">{facet.value}</span>
-            <span class="sr-only">— {toneLabel(facet.tone)}.</span>
-          </span>
-        {/if}
-      </li>
-    {/each}
-  </ul>
+  <div class="space-y-1.5" aria-label="Health summary by area">
+    {#if repoFacets.length > 0}
+      <div class="flex flex-wrap items-center gap-x-2 gap-y-1.5" data-health-facet-group="repository">
+        <span class="text-micro text-textMuted font-medium shrink-0">Repository</span>
+        <ul class="flex flex-wrap gap-1.5" aria-label="Repository health summary">
+          {#each repoFacets as facet (facet.id)}
+            {@render facetChip(facet)}
+          {/each}
+        </ul>
+      </div>
+    {/if}
+    {#if runtimeFacets.length > 0}
+      <div class="flex flex-wrap items-center gap-x-2 gap-y-1.5" data-health-facet-group="runtime">
+        <span class="text-micro text-textMuted font-medium shrink-0">Agent &amp; host</span>
+        <ul class="flex flex-wrap gap-1.5" aria-label="Agent and host health summary">
+          {#each runtimeFacets as facet (facet.id)}
+            {@render facetChip(facet)}
+          {/each}
+        </ul>
+      </div>
+    {/if}
+  </div>
 
   {#if summary.caveats.length > 0}
     <details class="group" data-health-caveats>

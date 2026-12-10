@@ -6,6 +6,7 @@ import {
   worstTone,
   type HealthSummaryInput,
   type HealthTone,
+  type TerminalIncidentsSummaryInput,
 } from "./summary";
 import type {
   CodeScanningReport,
@@ -14,6 +15,12 @@ import type {
 } from "./types";
 import type { CodeintelStatus } from "../codeintel/types";
 import type { SecretsReport } from "../secrets/types";
+import type { ReliefOutcome, ReliefStatus } from "./hostRelief";
+import type { ManviStewardStatus } from "../steward/types";
+import type { HostLoadStatus } from "../stores/hostLoadStore";
+import type { SessionLedgerStoreState } from "../terminal/sessionLedger";
+import { hostLoadStatusFixture } from "../../../harness/hostLoadFixture";
+import { EMPTY_MANVI_STEWARD_STATUS } from "../stores/stewardStore";
 
 /** A complete in-process scan that Kingfisher corroborated with nothing: the only clear secrets input. */
 function cleanSecrets(overrides: Partial<SecretsReport> = {}): SecretsReport {
@@ -96,6 +103,63 @@ const graph: CodeintelStatus = {
   total_edges: 30,
 };
 
+function cleanTerminalIncidents(
+  overrides: Partial<TerminalIncidentsSummaryInput> = {},
+): TerminalIncidentsSummaryInput {
+  return {
+    incidents: [],
+    loaded: true,
+    error: null,
+    ...overrides,
+  };
+}
+
+function cleanSessionLedger(
+  overrides: Partial<SessionLedgerStoreState> = {},
+): SessionLedgerStoreState {
+  return {
+    offers: [],
+    reopenable_count: 0,
+    unreadable_count: 0,
+    reconcile_pending: false,
+    error: null,
+    ...overrides,
+  };
+}
+
+function cleanHostLoad(overrides: Partial<HostLoadStatus> = {}): HostLoadStatus {
+  return {
+    ...hostLoadStatusFixture(),
+    ...overrides,
+  };
+}
+
+function cleanReliefStatus(overrides: Partial<ReliefStatus> = {}): ReliefStatus {
+  return {
+    version: 1,
+    written_at_ms: 1_760_000_000_000,
+    writer_pid: 4321,
+    writer_start_us: 1_760_000_000_000_000,
+    mode: "act",
+    rung: "none",
+    binding: null,
+    slowed: 0,
+    would_slow: 0,
+    frozen: [],
+    last_action: null,
+    failures: [],
+    cap_hits: 0,
+    ...overrides,
+  };
+}
+
+function cleanSteward(overrides: Partial<ManviStewardStatus> = {}): ManviStewardStatus {
+  return {
+    ...EMPTY_MANVI_STEWARD_STATUS,
+    ...overrides,
+  };
+}
+
 /** Everything established and clean: the one input that may claim an all-clear. */
 function cleanInput(overrides: Partial<HealthSummaryInput> = {}): HealthSummaryInput {
   return {
@@ -112,6 +176,11 @@ function cleanInput(overrides: Partial<HealthSummaryInput> = {}): HealthSummaryI
       walkIncomplete: null,
     },
     secrets: cleanSecrets(),
+    terminalIncidents: cleanTerminalIncidents(),
+    sessionLedger: cleanSessionLedger(),
+    hostLoad: cleanHostLoad(),
+    steward: cleanSteward(),
+    hostRelief: { state: "fresh", status: cleanReliefStatus() },
     ...overrides,
   };
 }
@@ -155,6 +224,14 @@ describe("summarizeHealth — the all-clear is earned, never assumed", () => {
     ["the clean secrets scan was never corroborated by Kingfisher", { secrets: cleanSecrets({ second_opinion: { state: "not_run" } }) }],
     ["Kingfisher was not installed to corroborate a clean secrets scan", { secrets: cleanSecrets({ second_opinion: { state: "not_installed" } }) }],
     ["Kingfisher's second opinion was unavailable", { secrets: cleanSecrets({ second_opinion: { state: "unavailable", reason: "kingfisher output was truncated" } }) }],
+    ["terminal incidents have not loaded yet", { terminalIncidents: cleanTerminalIncidents({ loaded: false }) }],
+    ["terminal incidents failed to load", { terminalIncidents: cleanTerminalIncidents({ error: "Couldn't read terminal incidents." }) }],
+    ["the session ledger has not finished reconciling", { sessionLedger: cleanSessionLedger({ reconcile_pending: true }) }],
+    ["host load has not been read yet", { hostLoad: null }],
+    ["the host-load sensor is stale", { hostLoad: cleanHostLoad({ sensor: { state: "stale_old", age_ms: 90_000, level: null, enabled: true, reason: null } }) }],
+    ["memory protection status has not been read yet", { hostRelief: null }],
+    ["memory protection status is stale", { hostRelief: { state: "stale", status: cleanReliefStatus(), age_ms: 45_000, cause: "age" } }],
+    ["memory protection status is unreadable", { hostRelief: { state: "unreadable", reason: "invalid JSON" } }],
   ])("refuses an all-clear when %s", (_why, override) => {
     const summary = summarizeHealth(cleanInput(override));
     expect(summary.clearClaimable).toBe(false);
@@ -486,5 +563,360 @@ describe("summarizeHealth — every facet has a jump target", () => {
       if (f.tone === "clear") continue;
       expect(f.caveat, `facet ${f.id} is not clear and says nothing`).toBeTruthy();
     }
+  });
+});
+
+describe("summarizeHealth — terminal-incidents runtime facet", () => {
+  it("reports clear when incidents are loaded, empty, and ledger is reconciled with no rows", () => {
+    const f = facet(cleanInput(), "terminal-incidents");
+    expect(f).toMatchObject({
+      id: "terminal-incidents",
+      label: "Terminal incidents",
+      value: "none",
+      tone: "clear",
+      group: "runtime",
+    });
+    expect(f.caveat).toBeUndefined();
+  });
+
+  it("scores killed terminal sessions as critical and blocks all-clear", () => {
+    const summary = summarizeHealth(
+      cleanInput({
+        terminalIncidents: cleanTerminalIncidents({
+          incidents: [
+            {
+              id: "inc-1",
+              signal: "Terminated: 15",
+              at_ms: 1_760_000_000_000,
+              session_ids: ["t1", "t2"],
+              sender: { pid: 991, name: "pkill" },
+              sender_note: "sent by pkill",
+            },
+          ],
+        }),
+      }),
+    );
+    const f = summary.facets.find((item) => item.id === "terminal-incidents")!;
+    expect(f.tone).toBe("critical");
+    expect(f.value).toBe("1 incident");
+    expect(f.caveat).toContain("2 sessions ended from outside Waylode");
+    expect(summary.tone).toBe("critical");
+    expect(summary.clearClaimable).toBe(false);
+    expect(summary.headline).toContain("Action needed:");
+  });
+
+  it("scores corrupt unreadable ledger rows and pending recovery offers as warn", () => {
+    const unreadable = summarizeHealth(
+      cleanInput({
+        sessionLedger: cleanSessionLedger({
+          offers: [
+            {
+              row_id: "corrupt-1",
+              terminal_id: null,
+              launcher: "unreadable",
+              native_id: null,
+              repo_path: "",
+              start_dir: null,
+              cwd: "",
+              mode: null,
+              started_at: 0,
+              ended_at: null,
+              end_state: "unreadable",
+              signal: null,
+              resumable: false,
+              reason: "unreadable",
+              last_error: null,
+            },
+          ],
+          unreadable_count: 1,
+        }),
+      }),
+    );
+    const fUnreadable = unreadable.facets.find((item) => item.id === "terminal-incidents")!;
+    expect(fUnreadable.tone).toBe("warn");
+    expect(fUnreadable.value).toBe("1 unreadable");
+    expect(unreadable.tone).toBe("warn");
+    expect(unreadable.clearClaimable).toBe(false);
+
+    const reopenable = summarizeHealth(
+      cleanInput({
+        sessionLedger: cleanSessionLedger({
+          offers: [
+            {
+              row_id: "row-1",
+              terminal_id: "t1",
+              launcher: "claude",
+              native_id: "abc",
+              repo_path: "/work/repo",
+              start_dir: null,
+              cwd: "/work/repo",
+              mode: "edit",
+              started_at: 1000,
+              ended_at: 2000,
+              end_state: "lost",
+              signal: null,
+              resumable: true,
+              reason: null,
+              last_error: null,
+            },
+          ],
+          reopenable_count: 1,
+        }),
+      }),
+    );
+    const fReopen = reopenable.facets.find((item) => item.id === "terminal-incidents")!;
+    expect(fReopen.tone).toBe("warn");
+    expect(fReopen.value).toBe("1 to reopen");
+    expect(reopenable.clearClaimable).toBe(false);
+  });
+
+  it("scores loading, load errors, and unreconciled ledgers as unknown", () => {
+    expect(
+      facet(cleanInput({ terminalIncidents: cleanTerminalIncidents({ loaded: false }) }), "terminal-incidents"),
+    ).toMatchObject({ tone: "unknown", value: "loading" });
+
+    const errored = facet(
+      cleanInput({ terminalIncidents: cleanTerminalIncidents({ error: "IPC failed" }) }),
+      "terminal-incidents",
+    );
+    expect(errored.tone).toBe("unknown");
+    expect(errored.value).toBe("unavailable");
+    expect(errored.caveat).toContain("IPC failed");
+
+    const unreconciled = facet(
+      cleanInput({ sessionLedger: cleanSessionLedger({ reconcile_pending: true }) }),
+      "terminal-incidents",
+    );
+    expect(unreconciled.tone).toBe("unknown");
+    expect(unreconciled.value).toBe("reconciling");
+  });
+});
+
+describe("summarizeHealth — host-load runtime facet", () => {
+  it("reports clear when host load, steward, and memory protection are calm", () => {
+    const f = facet(cleanInput(), "host-load");
+    expect(f).toMatchObject({
+      id: "host-load",
+      label: "Host & agents",
+      value: "calm",
+      tone: "clear",
+      group: "runtime",
+    });
+    expect(f.caveat).toBeUndefined();
+
+    // Absent relief status (supervisor off/unpublished) is also calm when host load is healthy.
+    const absentRelief = summarizeHealth(cleanInput({ hostRelief: { state: "absent" } }));
+    expect(absentRelief.clearClaimable).toBe(true);
+    expect(absentRelief.facets.find((item) => item.id === "host-load")?.tone).toBe("clear");
+  });
+
+  it("scores critical runtime failures (governor refusals, steward throttling, paused builds, severe disk fill, critical pressure) as critical", () => {
+    const baseHost = cleanHostLoad();
+    const refusing = summarizeHealth(
+      cleanInput({
+        hostLoad: {
+          ...baseHost,
+          governor: {
+            ...baseHost.governor,
+            verdict: {
+              ...baseHost.governor.verdict,
+              admit: false,
+              tier: "severe",
+              reason: "pressure",
+              binding: "swap",
+              message: "swap is nearly full",
+            },
+          },
+        },
+      }),
+    );
+    expect(refusing.tone).toBe("critical");
+    expect(refusing.clearClaimable).toBe(false);
+    expect(refusing.facets.find((item) => item.id === "host-load")).toMatchObject({
+      tone: "critical",
+      value: "refusing launches",
+    });
+
+    const throttled = summarizeHealth(
+      cleanInput({
+        steward: cleanSteward({ critical_throttle_active: true, throttled_count: 3 }),
+      }),
+    );
+    expect(throttled.tone).toBe("critical");
+    expect(throttled.clearClaimable).toBe(false);
+    expect(throttled.facets.find((item) => item.id === "host-load")).toMatchObject({
+      tone: "critical",
+      value: "3 throttled",
+    });
+
+    const paused: ReliefOutcome = {
+      state: "fresh",
+      status: cleanReliefStatus({
+        rung: "freeze",
+        binding: "memory_pressure",
+        frozen: [
+          {
+            pid: 555,
+            start_us: 1000,
+            agent_root_pid: 400,
+            terminal_session_id: "term-1",
+            repo_path: "/work/repo",
+            command: "cargo test",
+            footprint_bytes: 2_000_000_000,
+            since_ms: 1_760_000_000_000,
+            advised_only: false,
+          },
+        ],
+      }),
+    };
+    const pausedSummary = summarizeHealth(cleanInput({ hostRelief: paused }));
+    expect(pausedSummary.tone).toBe("critical");
+    expect(pausedSummary.clearClaimable).toBe(false);
+    expect(pausedSummary.facets.find((item) => item.id === "host-load")).toMatchObject({
+      tone: "critical",
+      value: "1 paused",
+    });
+
+    const diskFill = summarizeHealth(
+      cleanInput({
+        hostLoad: {
+          ...baseHost,
+          governor: {
+            ...baseHost.governor,
+            disk_fill: {
+              rate_bytes_per_min: 3 * 2 ** 30,
+              eta_min: 4,
+              free_bytes: 18 * 2 ** 30,
+              floor_bytes: 10 * 2 ** 30,
+              tier: "severe",
+            },
+          },
+        },
+      }),
+    );
+    expect(diskFill.tone).toBe("critical");
+    expect(diskFill.facets.find((item) => item.id === "host-load")?.value).toBe("disk filling");
+  });
+
+  it("scores warning runtime states (memory warning, memguard warnings, orphans, relief failures) as warn", () => {
+    const baseHost = cleanHostLoad();
+    const memWarn = facet(
+      cleanInput({
+        hostLoad: {
+          ...baseHost,
+          pressure: "warn",
+          sensor: { ...baseHost.sensor, level: "warn" },
+        },
+      }),
+      "host-load",
+    );
+    expect(memWarn).toMatchObject({ tone: "warn", value: "memory warning" });
+
+    const memguardWarn = facet(
+      cleanInput({
+        hostLoad: {
+          ...baseHost,
+          snapshot: baseHost.snapshot ? { ...baseHost.snapshot, memguard_warn: true } : null,
+        },
+      }),
+      "host-load",
+    );
+    expect(memguardWarn).toMatchObject({ tone: "warn", value: "memguard warning" });
+
+    const orphans = facet(
+      cleanInput({
+        hostLoad: {
+          ...baseHost,
+          snapshot: baseHost.snapshot ? { ...baseHost.snapshot, orphans: 2 } : null,
+        },
+      }),
+      "host-load",
+    );
+    expect(orphans).toMatchObject({ tone: "warn", value: "2 orphans" });
+
+    const reliefFail = facet(
+      cleanInput({
+        hostRelief: {
+          state: "fresh",
+          status: cleanReliefStatus({
+            failures: [{ at_ms: 1_760_000_000_000, pid: 900, what: "EPERM" }],
+          }),
+        },
+      }),
+      "host-load",
+    );
+    expect(reliefFail).toMatchObject({ tone: "warn", value: "relief failure" });
+    expect(reliefFail.caveat).toContain("Couldn't pause or resume".toLowerCase().replace("couldn't", "couldn't"));
+  });
+
+  it("scores missing/stale/unreadable sensors and process table errors as unknown", () => {
+    const baseHost = cleanHostLoad();
+    const procErr = facet(
+      cleanInput({
+        hostLoad: {
+          ...baseHost,
+          procs: {
+            ok: false,
+            error: "sysctl denied",
+            processes: 0,
+            other_users: 0,
+            unreadable: 0,
+            claude: { launched: 0, observed: 0 },
+            codex: { launched: 0, observed: 0 },
+            other: { launched: 0, observed: 0 },
+            sessions: [],
+            sessions_truncated: false,
+            trees: [],
+            launched_footprint: { status: "unavailable", value: "failed" },
+            observed_footprint: { status: "unavailable", value: "failed" },
+            foreign_top: [],
+            largest_foreign: { status: "unavailable", value: "failed" },
+            launched_write_rate: { status: "unavailable", value: "failed" },
+            max_tree_write_rate: { status: "unavailable", value: "failed" },
+            memguard: {
+              present: false,
+              pid: null,
+              start_us: null,
+              exec: null,
+              flags: [],
+              log_path: { status: "unavailable", value: "failed" },
+              heartbeat_age_s: { status: "unavailable", value: "failed" },
+              heartbeat_interval_s: null,
+              warn: false,
+              warnings: [],
+            },
+            orphans: [],
+          },
+        },
+      }),
+      "host-load",
+    );
+    expect(procErr.tone).toBe("unknown");
+    expect(procErr.value).toBe("process table error");
+    expect(procErr.caveat).toContain("sysctl denied");
+
+    const staleRelief = facet(
+      cleanInput({
+        hostRelief: {
+          state: "stale",
+          status: cleanReliefStatus(),
+          age_ms: 60_000,
+          cause: "writer_gone",
+        },
+      }),
+      "host-load",
+    );
+    expect(staleRelief.tone).toBe("unknown");
+    expect(staleRelief.value).toBe("relief stale");
+
+    const unreadableRelief = facet(
+      cleanInput({
+        hostRelief: { state: "unreadable", reason: "truncated file" },
+      }),
+      "host-load",
+    );
+    expect(unreadableRelief.tone).toBe("unknown");
+    expect(unreadableRelief.value).toBe("relief unreadable");
+    expect(unreadableRelief.caveat).toContain("truncated file");
   });
 });

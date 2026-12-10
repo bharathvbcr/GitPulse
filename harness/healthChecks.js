@@ -134,7 +134,10 @@ export async function runHealthChecks(ctx) {
     button("Fix with Manvi").click();
     await until(() => !!section("plan") && has(section("plan"), "Rescan health"));
     repoStore.setTerminalOpen(false);
-    button("Terminal").click(); await tick();
+    [...section("plan").querySelectorAll("button")]
+      .find(node => node.textContent.trim() === "Terminal")
+      .click();
+    await tick();
     check("the plan opens the terminal beside it, not instead of it", () =>
       get(repoStore).terminalOpen === true && !!section("plan") && has(section("plan"), "Run all steps"));
     const scansBeforeRescan = scanCalls(REPO);
