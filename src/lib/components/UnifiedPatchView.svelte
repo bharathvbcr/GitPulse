@@ -1,7 +1,14 @@
 <script lang="ts">
+  import { tick, untrack } from "svelte";
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+
+  export interface PatchFocusAnchor {
+    filePath: string;
+    lineNumber: number;
+    seq: number;
+  }
 
   interface Props {
     patch: string;
@@ -11,6 +18,7 @@
     emptyMessage?: string;
     defaultExpandLimit?: number;
     comments?: readonly ReviewComment[];
+    focusAnchor?: PatchFocusAnchor | null;
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
   }
@@ -23,9 +31,12 @@
     emptyMessage = "No textual changes in this diff.",
     defaultExpandLimit = 6,
     comments = [],
+    focusAnchor = null,
     onAddComment,
     onRemoveComment,
   }: Props = $props();
+
+  let rootEl = $state<HTMLDivElement | null>(null);
 
   let draftAnchor = $state<{
     filePath: string;
@@ -109,6 +120,48 @@
     fileFilter = "";
   });
 
+  let lastFocusSeq = -1;
+  $effect(() => {
+    const anchor = focusAnchor;
+    if (!anchor || anchor.seq === lastFocusSeq) return;
+    const matchIndex = files.findIndex(
+      (f) => f.path === anchor.filePath || f.oldPath === anchor.filePath,
+    );
+    if (matchIndex < 0) return;
+    lastFocusSeq = anchor.seq;
+    const matchKey = `${matchIndex}:${files[matchIndex].path}`;
+    fileFilter = "";
+    const prevExpanded = untrack(() => expandedMap);
+    expandedMap = { ...prevExpanded, [matchKey]: true };
+    // Ensure line limit covers the targeted line if it sits past the initial chunk.
+    const prevLimits = untrack(() => lineLimits);
+    let offset = 0;
+    for (const hunk of files[matchIndex].hunks) {
+      for (const line of hunk.lines) {
+        offset += 1;
+        const n = line.newLine ?? line.oldLine ?? 0;
+        if (n === anchor.lineNumber && offset > (prevLimits[matchKey] ?? MAX_LINES_PER_FILE)) {
+          lineLimits = {
+            ...prevLimits,
+            [matchKey]: Math.min(MAX_RENDERED_LINES_PER_FILE, offset + 40),
+          };
+          break;
+        }
+      }
+    }
+    void tick().then(() => {
+      if (!rootEl) return;
+      const escapedFile = anchor.filePath.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      const target =
+        rootEl.querySelector(
+          `[data-patch-file="${escapedFile}"] [data-patch-line="${anchor.lineNumber}"]`,
+        ) ?? rootEl.querySelector(`[data-patch-file="${escapedFile}"]`);
+      if (target && typeof target.scrollIntoView === "function") {
+        target.scrollIntoView({ block: "center" });
+      }
+    });
+  });
+
   function isExpanded(key: string): boolean {
     if (key in expandedMap) return expandedMap[key];
     const sep = key.indexOf(":");
@@ -142,7 +195,7 @@
   }
 </script>
 
-<div class="space-y-2 text-meta">
+<div bind:this={rootEl} class="space-y-2 text-meta">
   {#if redacted || truncated}
     <div class="flex flex-wrap items-center gap-2 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro text-text">
       {#if redacted}
@@ -201,7 +254,7 @@
     <div class="space-y-1.5">
       {#each indexedFiles as { file, key } (key)}
         {@const open = isExpanded(key)}
-        <div class="rounded border border-border bg-background overflow-hidden">
+        <div class="rounded border border-border bg-background overflow-hidden" data-patch-file={file.path}>
           <button
             type="button"
             class="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left hover:bg-background/80 transition-colors"
@@ -267,14 +320,18 @@
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const isFocused = Boolean(focusAnchor && focusAnchor.filePath === file.path && focusAnchor.lineNumber === lineNum)}
                       <div
-                        class="group flex items-stretch whitespace-pre {line.kind === 'add'
-                          ? 'bg-ok/10 text-text'
-                          : line.kind === 'del'
-                            ? 'bg-danger/10 text-text'
-                            : line.kind === 'meta'
-                              ? 'text-textMuted italic'
-                              : 'text-textMuted'}"
+                        data-patch-line={lineNum > 0 ? lineNum : undefined}
+                        class="group flex items-stretch whitespace-pre {isFocused
+                          ? 'bg-accent/15 ring-1 ring-accent/65 text-text'
+                          : line.kind === 'add'
+                            ? 'bg-ok/10 text-text'
+                            : line.kind === 'del'
+                              ? 'bg-danger/10 text-text'
+                              : line.kind === 'meta'
+                                ? 'text-textMuted italic'
+                                : 'text-textMuted'}"
                       >
                         {#if onAddComment && lineNum > 0 && line.kind !== "meta"}
                           <button

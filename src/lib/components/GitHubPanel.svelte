@@ -50,6 +50,13 @@
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
+  import CiPlaybooksStrip from "./github/CiPlaybooksStrip.svelte";
+  import { composeMaviThread } from "../mavi/navigate";
+  import {
+    describePlaybookSkipReason,
+    formatTriggerBudget,
+    isOverridableGuardrail,
+  } from "../github/ciPlaybooks";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
   import OutgoingCommitReview from "./OutgoingCommitReview.svelte";
@@ -64,6 +71,10 @@
     WorkflowInfo,
     WorkflowRunInfo,
     CiLocalReport,
+    CiFixLaneLaunchResult,
+    CiFixLaneLaunchSpec,
+    FramedCiLogSnippet,
+    RunPlaybookEvaluation,
   } from "../github/types";
   import {
     canCancelRun,
@@ -206,6 +217,13 @@
   let actionNotice = $state<string | null>(null);
   /** The pull request whose detail (view, review, merge) is open, if any. */
   let expandedPr = $state<number | null>(null);
+  let expandedPrTab = $state<"overview" | "triage" | "files">("overview");
+  let runEvaluations = $state<Record<number, RunPlaybookEvaluation>>({});
+  let runLogSnippets = $state<Record<number, FramedCiLogSnippet>>({});
+  let evaluatingRunId = $state<number | null>(null);
+  let loadingLogRunId = $state<number | null>(null);
+  let launchingSpecId = $state<string | null>(null);
+  const autoLaunchedTasks = new Set<string>();
   let creatingPr = $state(false);
   const currentBranch = $derived($repoStore.branches.find((b) => b.is_current)?.name ?? null);
   let actionError = $state<string | null>(null);
@@ -361,6 +379,21 @@
               ? `${wentRed[0].label} — ${wentRed[0].stateLabel}`
               : `${wentRed.length} runs failed`;
         }
+        if (report.playbook_evaluations && report.playbook_evaluations.length > 0) {
+          const nextEvals = { ...runEvaluations };
+          for (const entry of report.playbook_evaluations) {
+            nextEvals[entry.run_id] = entry;
+            if (
+              entry.auto_launch &&
+              entry.evaluation.decision === "trigger" &&
+              !autoLaunchedTasks.has(entry.evaluation.task_id)
+            ) {
+              autoLaunchedTasks.add(entry.evaluation.task_id);
+              void launchPlaybookFix(entry.evaluation, "worktree");
+            }
+          }
+          runEvaluations = nextEvals;
+        }
       }
       // `checked: false` is a failed poll even though the call resolved: the
       // report carries its own error rather than rejecting.
@@ -382,6 +415,8 @@
     const repo = $currentRepoPath;
     liveRuns = null;
     failureNotice = null;
+    runEvaluations = {};
+    runLogSnippets = {};
     liveState = { kind: "idle", reason: "" };
     if (!repo) return;
     const driver = createLivePoll({
@@ -855,6 +890,79 @@
     }
   }
 
+  async function evaluateRunPlaybook(run: WorkflowRunInfo, forceOverride = false) {
+    const repo = $repoStore.currentPath;
+    if (!repo || evaluatingRunId !== null) return;
+    evaluatingRunId = run.id;
+    actionError = null;
+    try {
+      const result = await invoke<RunPlaybookEvaluation>("cmd_github_ci_playbook_evaluate", {
+        repoPath: repo,
+        runId: run.id,
+        workflowName: run.name,
+        checkName: run.title || run.name,
+        branch: run.head_branch,
+        headSha: run.head_sha,
+        conclusion: run.conclusion || "failure",
+        runUrl: run.url,
+        forceOverride,
+      });
+      runEvaluations = { ...runEvaluations, [run.id]: result };
+    } catch (err) {
+      actionError = `Couldn't evaluate CI playbook for ${run.name}. ${formatError(err)}`;
+    } finally {
+      evaluatingRunId = null;
+    }
+  }
+
+  async function fetchRunFailedLog(run: WorkflowRunInfo) {
+    const repo = $repoStore.currentPath;
+    if (!repo || loadingLogRunId !== null) return;
+    loadingLogRunId = run.id;
+    actionError = null;
+    try {
+      const snippet = await invoke<FramedCiLogSnippet>("cmd_github_run_failed_log", {
+        repoPath: repo,
+        runId: run.id,
+      });
+      runLogSnippets = { ...runLogSnippets, [run.id]: snippet };
+    } catch (err) {
+      actionError = `Couldn't fetch failed log for ${run.name}. ${formatError(err)}`;
+    } finally {
+      loadingLogRunId = null;
+    }
+  }
+
+  async function launchPlaybookFix(spec: CiFixLaneLaunchSpec, target: "worktree" | "mavi") {
+    const repo = $repoStore.currentPath;
+    if (!repo || launchingSpecId !== null) return;
+    launchingSpecId = spec.task_id;
+    actionError = null;
+    try {
+      const result = await invoke<Guarded<CiFixLaneLaunchResult>>("cmd_github_ci_playbook_launch", {
+        repoPath: repo,
+        spec,
+        target,
+      });
+      if (target === "mavi") {
+        composeMaviThread(result.output.prompt);
+        actionNotice = withVerdict(
+          `Opened Mavi composer for ${result.output.task_title}.`,
+          result.policy,
+        );
+      } else {
+        actionNotice = withVerdict(
+          `Created fix worktree on branch ${result.output.branch}${result.output.worktree_path ? ` (${result.output.worktree_path})` : ""}.`,
+          result.policy,
+        );
+      }
+    } catch (err) {
+      actionError = `Couldn't launch CI fix for ${spec.playbook_id}. ${formatError(err)}`;
+    } finally {
+      launchingSpecId = null;
+    }
+  }
+
   async function rerunRun(run: WorkflowRunInfo) {
     const repo = $repoStore.currentPath;
     if (!repo || busyRunAction || triggering) return;
@@ -1306,7 +1414,27 @@
                     <div class="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onclick={() => (expandedPr = expandedPr === pr.number ? null : pr.number)}
+                        onclick={() => {
+                          expandedPr = pr.number;
+                          expandedPrTab = "triage";
+                        }}
+                        class="gp-btn"
+                        data-size="sm"
+                        data-testid={`pr-row-triage-${pr.number}`}
+                        title={`Triage blockers on pull request #${pr.number}`}
+                      >
+                        Triage
+                      </button>
+                      <button
+                        type="button"
+                        onclick={() => {
+                          if (expandedPr === pr.number) {
+                            expandedPr = null;
+                          } else {
+                            expandedPrTab = "overview";
+                            expandedPr = pr.number;
+                          }
+                        }}
                         class="gp-icon-btn hover:text-accent"
                         aria-expanded={expandedPr === pr.number}
                         title={expandedPr === pr.number ? "Hide details" : "Details, review and merge"}
@@ -1351,6 +1479,7 @@
                       number={pr.number}
                       slug="{ctx.owner}/{ctx.repo}"
                       locked={prActionsLocked}
+                      initialTab={expandedPrTab}
                       onChanged={(message) => void reloadThenNotice(message)}
                       onCheckedOut={(message) => void checkedOutInPlace(message)}
                       onWorktreeOpened={(message) => openedInWorktree(message)}
@@ -1584,6 +1713,7 @@
             counts them. The filter case already has its own empty state, with
             an action to clear the filter, so let that one speak alone.
           -->
+          <CiPlaybooksStrip />
           {#if visibleRuns.length > 0}
             <div class="mb-2 min-w-0">
               <DeliveryTimeline
@@ -1616,57 +1746,160 @@
           {:else}
             <div class={compactRunRows ? "space-y-1" : "space-y-2"}>
               {#each previewedRuns as run (run.id)}
-                <div class="{compactRunRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
-                  <div class="min-w-0">
-                    <div class="flex items-center gap-2 text-textPrimary font-medium {compactRunRows ? 'text-sm leading-tight' : ''}">
-                      <Play size={14} class="text-accent shrink-0" />
-                      <span class="truncate">{run.title || run.name}</span>
+                {@const runEval = runEvaluations[run.id]}
+                {@const runLog = runLogSnippets[run.id]}
+                <div class="{compactRunRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card space-y-2 transition-colors hover:border-accent/35">
+                  <div class="flex items-start justify-between gap-3">
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-2 text-textPrimary font-medium {compactRunRows ? 'text-sm leading-tight' : ''}">
+                        <Play size={14} class="text-accent shrink-0" />
+                        <span class="truncate">{run.title || run.name}</span>
+                      </div>
+                      <div class="{compactRunRows ? 'mt-0 leading-tight' : 'mt-1'} text-meta text-textMuted font-mono">
+                        {run.name}
+                        {#if run.head_branch}
+                          · {run.head_branch}
+                        {/if}
+                        {#if relativeAge(run.created_at, clockTick)}
+                          · {relativeAge(run.created_at, clockTick)}
+                        {/if}
+                        <span class="{ciClass(runLabel(run))} ml-2">{runLabel(run)}</span>
+                      </div>
                     </div>
-                    <div class="{compactRunRows ? 'mt-0 leading-tight' : 'mt-1'} text-meta text-textMuted font-mono">
-                      {run.name}
-                      {#if run.head_branch}
-                        · {run.head_branch}
+                    <div class="flex items-center gap-1 shrink-0">
+                      {#if run.outcome === "failed"}
+                        <button
+                          type="button"
+                          onclick={() => void evaluateRunPlaybook(run, false)}
+                          disabled={evaluatingRunId !== null}
+                          class="gp-btn"
+                          data-size="sm"
+                          data-testid={`run-evaluate-playbook-${run.id}`}
+                        >
+                          {evaluatingRunId === run.id ? "Checking…" : "Playbook"}
+                        </button>
+                        <button
+                          type="button"
+                          onclick={() => void fetchRunFailedLog(run)}
+                          disabled={loadingLogRunId !== null}
+                          class="gp-btn"
+                          data-size="sm"
+                          data-testid={`run-failed-log-${run.id}`}
+                        >
+                          {loadingLogRunId === run.id ? "Loading…" : "Failed log"}
+                        </button>
                       {/if}
-                      {#if relativeAge(run.created_at, clockTick)}
-                        · {relativeAge(run.created_at, clockTick)}
+                      {#if canCancelRun(run)}
+                        <button
+                          type="button"
+                          onclick={() => void cancelRun(run)}
+                          disabled={busyRunAction !== null || triggering}
+                          class="gp-icon-btn" data-tone="danger"
+                          title={busyRunAction === `cancel:${run.id}` ? "Canceling…" : "Cancel run"}
+                          aria-label={busyRunAction === `cancel:${run.id}` ? `Canceling run ${run.title || run.name}` : `Cancel run ${run.title || run.name}`}
+                        >
+                          <Square size={13} />
+                        </button>
+                      {:else if canRerunRun(run)}
+                        <button
+                          type="button"
+                          onclick={() => void rerunRun(run)}
+                          disabled={busyRunAction !== null || triggering}
+                          class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
+                          title={busyRunAction === `rerun:${run.id}` ? "Re-running…" : "Re-run workflow"}
+                          aria-label={busyRunAction === `rerun:${run.id}` ? `Re-running run ${run.title || run.name}` : `Re-run workflow ${run.title || run.name}`}
+                        >
+                          <RotateCcw size={13} />
+                        </button>
                       {/if}
-                      <span class="{ciClass(runLabel(run))} ml-2">{runLabel(run)}</span>
+                      <button
+                        type="button"
+                        onclick={() => openExternal(run.url)}
+                        class="gp-icon-btn"
+                        title="Open workflow run"
+                        aria-label={`Open workflow run ${run.title || run.name}`}
+                      >
+                        <ExternalLink size={14} />
+                      </button>
                     </div>
                   </div>
-                  <div class="flex items-center gap-1 shrink-0">
-                    {#if canCancelRun(run)}
-                      <button
-                        type="button"
-                        onclick={() => void cancelRun(run)}
-                        disabled={busyRunAction !== null || triggering}
-                        class="gp-icon-btn" data-tone="danger"
-                        title={busyRunAction === `cancel:${run.id}` ? "Canceling…" : "Cancel run"}
-                        aria-label={busyRunAction === `cancel:${run.id}` ? `Canceling run ${run.title || run.name}` : `Cancel run ${run.title || run.name}`}
+                  {#if runEval}
+                    {#if runEval.evaluation.decision === "trigger"}
+                      {@const spec = runEval.evaluation}
+                      <div
+                        class="rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-micro"
+                        data-testid={`run-playbook-trigger-${run.id}`}
                       >
-                        <Square size={13} />
-                      </button>
-                    {:else if canRerunRun(run)}
-                      <button
-                        type="button"
-                        onclick={() => void rerunRun(run)}
-                        disabled={busyRunAction !== null || triggering}
-                        class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={busyRunAction === `rerun:${run.id}` ? "Re-running…" : "Re-run workflow"}
-                        aria-label={busyRunAction === `rerun:${run.id}` ? `Re-running run ${run.title || run.name}` : `Re-run workflow ${run.title || run.name}`}
+                        <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span class="gp-chip" data-tone="accent">{spec.playbook_id}</span>
+                          <span class="font-mono text-textMuted">{formatTriggerBudget(spec)}</span>
+                          {#if spec.snippet.redacted_secrets > 0}
+                            <span class="gp-chip" data-tone="neutral">{spec.snippet.redacted_secrets} redacted</span>
+                          {/if}
+                        </div>
+                        <div class="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-variant="primary"
+                            data-size="sm"
+                            disabled={launchingSpecId !== null}
+                            onclick={() => void launchPlaybookFix(spec, "worktree")}
+                          >
+                            {launchingSpecId === spec.task_id ? "Opening…" : "Open fix worktree"}
+                          </button>
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-size="sm"
+                            disabled={launchingSpecId !== null}
+                            onclick={() => void launchPlaybookFix(spec, "mavi")}
+                          >
+                            Send to Mavi
+                          </button>
+                        </div>
+                      </div>
+                    {:else}
+                      {@const reason = runEval.evaluation}
+                      <div
+                        class="rounded-lg border border-warn/35 bg-warn/10 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-micro"
+                        data-testid={`run-playbook-skip-${run.id}`}
                       >
-                        <RotateCcw size={13} />
-                      </button>
+                        <span class="text-textPrimary">{describePlaybookSkipReason(reason)}</span>
+                        {#if isOverridableGuardrail(reason)}
+                          <button
+                            type="button"
+                            class="gp-btn shrink-0"
+                            data-size="sm"
+                            disabled={evaluatingRunId !== null}
+                            onclick={() => void evaluateRunPlaybook(run, true)}
+                          >
+                            Override &amp; evaluate
+                          </button>
+                        {/if}
+                      </div>
                     {/if}
-                    <button
-                      type="button"
-                      onclick={() => openExternal(run.url)}
-                      class="gp-icon-btn"
-                      title="Open workflow run"
-                      aria-label={`Open workflow run ${run.title || run.name}`}
-                    >
-                      <ExternalLink size={14} />
-                    </button>
-                  </div>
+                  {/if}
+                  {#if runLog}
+                    <div class="rounded-lg border border-edge bg-background/80 p-2 space-y-1.5 text-micro" data-testid={`run-log-preview-${run.id}`}>
+                      <div class="flex items-center justify-between gap-2 text-textMuted font-mono">
+                        <span>
+                          {runLog.kept_lines} lines
+                          {#if runLog.redacted_secrets > 0}· {runLog.redacted_secrets} redacted{/if}
+                          {#if runLog.truncated}· truncated{/if}
+                        </span>
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          onclick={() => composeMaviThread(`Diagnose failing workflow ${run.name} (${run.head_branch}):\n\n${runLog.framed_text}`)}
+                        >
+                          Send log to Mavi
+                        </button>
+                      </div>
+                      <pre class="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-micro text-textPrimary/90">{runLog.framed_text}</pre>
+                    </div>
+                  {/if}
                 </div>
               {/each}
             </div>

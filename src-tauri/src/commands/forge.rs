@@ -58,6 +58,7 @@ pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsRepo
         truncated: false,
         error: Some(e),
         went_red: Vec::new(),
+        playbook_evaluations: Vec::new(),
     })
 }
 
@@ -198,6 +199,34 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Fetches pull request review threads via `gh api graphql` with body
+/// sanitization and secret redaction.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_review_threads(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestReviewThreadsReport, IpcError> {
+    off_thread(move || crate::github::fetch_pr_review_threads(&repo_path, number)).await
+}
+
+/// Resolves one GitHub pull request review thread via GraphQL behind the policy `guard`.
+#[tauri::command(async)]
+pub async fn cmd_github_resolve_review_thread(
+    repo_path: String,
+    thread_id: String,
+) -> Result<Guarded<bool>, IpcError> {
+    off_thread(move || {
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let argv = crate::github::resolve_review_thread_argv(&remote, &thread_id)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::github::resolve_review_thread(&repo_path, &argv)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.
@@ -292,6 +321,149 @@ pub async fn cmd_github_cancel_run(
         let policy = guard(&repo_path, &refs)?;
         let output = crate::github::actions::cancel_workflow_run(&repo_path, &remote, run_id)?;
         Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Fetches failed workflow run logs (`gh run view <run_id> --log-failed`),
+/// scrubbed and framed with untrusted CI log delimiters.
+#[tauri::command(async)]
+pub async fn cmd_github_run_failed_log(
+    repo_path: String,
+    run_id: u64,
+) -> Result<crate::github::ci_watch_playbook::FramedCiLogSnippet, IpcError> {
+    off_thread(move || crate::github::actions::fetch_run_failed_log(&repo_path, run_id)).await
+}
+
+/// Lists persisted CI auto-fix playbooks and per-(repo, branch, playbook, check) retry history.
+#[tauri::command(async)]
+pub async fn cmd_github_ci_playbooks_list(
+) -> Result<crate::github::ci_watch_playbook::CiPlaybookState, IpcError> {
+    off_thread(move || {
+        crate::github::ci_watch_playbook::load_playbook_state().map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Persists configured CI auto-fix playbooks while preserving retry history.
+#[tauri::command(async)]
+pub async fn cmd_github_ci_playbooks_save(
+    playbooks: Vec<crate::github::ci_watch_playbook::CiAutoFixPlaybook>,
+) -> Result<crate::github::ci_watch_playbook::CiPlaybookState, IpcError> {
+    off_thread(move || {
+        crate::github::ci_watch_playbook::save_playbooks(playbooks).map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Fetches failed logs (best-effort) and evaluates a failed workflow run against
+/// persisted CI playbooks, persisting retry state on trigger.
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_github_ci_playbook_evaluate(
+    repo_path: String,
+    run_id: u64,
+    workflow_name: String,
+    check_name: String,
+    branch: String,
+    head_sha: String,
+    conclusion: String,
+    run_url: String,
+    force_override: Option<bool>,
+) -> Result<crate::github::ci_watch_playbook::RunPlaybookEvaluation, IpcError> {
+    off_thread(move || {
+        let raw_log = match discover_github_remote(&repo_path)? {
+            Some(remote) => {
+                crate::github::actions::fetch_run_failed_log_raw(&repo_path, &remote, run_id)
+                    .unwrap_or_default()
+            }
+            None => String::new(),
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let event = crate::github::ci_watch_playbook::CiFailureEvent {
+            repo_path: repo_path.clone(),
+            run_id,
+            workflow_name,
+            check_name,
+            branch,
+            head_sha,
+            conclusion,
+            outcome: crate::github::outcome::RunOutcome::Failed,
+            run_url,
+            raw_log,
+            observed_at_secs: now,
+        };
+        crate::github::ci_watch_playbook::evaluate_and_persist(
+            &event,
+            force_override.unwrap_or(false),
+        )
+        .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Launches a `CiFixLaneLaunchSpec` into a new linked worktree (behind the policy
+/// `guard`) or prepares a Mavi thread payload.
+#[tauri::command(async)]
+pub async fn cmd_github_ci_playbook_launch(
+    repo_path: String,
+    spec: crate::github::ci_watch_playbook::CiFixLaneLaunchSpec,
+    target: String,
+) -> Result<Guarded<crate::github::ci_watch_playbook::CiFixLaneLaunchResult>, IpcError> {
+    off_thread(move || {
+        let mode = target.trim().to_ascii_lowercase();
+        if mode == "mavi" {
+            let policy = guard(&repo_path, &["git", "rev-parse", "--verify", "HEAD"])?;
+            return Ok(Guarded {
+                policy,
+                output: crate::github::ci_watch_playbook::CiFixLaneLaunchResult {
+                    launched: true,
+                    target: "mavi".to_string(),
+                    worktree_path: None,
+                    branch: spec.branch,
+                    prompt: spec.prompt,
+                    task_title: spec.task_title,
+                },
+            });
+        }
+        let (wt_path, fix_branch) =
+            crate::github::ci_watch_playbook::fix_lane_worktree_target(&repo_path, &spec);
+        let start_point = if !spec.base_sha.trim().is_empty() {
+            Some(spec.base_sha.as_str())
+        } else if !spec.branch.trim().is_empty() {
+            Some(spec.branch.as_str())
+        } else {
+            None
+        };
+        let argv = crate::engine::worktree::add_worktree_argv(
+            &wt_path,
+            Some(&fix_branch),
+            start_point,
+            false,
+        );
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let created = crate::engine::worktree::add_worktree(
+            &repo_path,
+            &wt_path,
+            Some(&fix_branch),
+            start_point,
+            false,
+        )?;
+        Ok(Guarded {
+            policy,
+            output: crate::github::ci_watch_playbook::CiFixLaneLaunchResult {
+                launched: true,
+                target: "worktree".to_string(),
+                worktree_path: Some(created),
+                branch: fix_branch,
+                prompt: spec.prompt,
+                task_title: spec.task_title,
+            },
+        })
     })
     .await
 }

@@ -209,6 +209,9 @@ pub struct GitHubRunsReport {
     /// `checked` is what says which.
     #[serde(default)]
     pub went_red: Vec<WorkflowRunInfo>,
+    /// CI playbook evaluations produced for runs in `went_red` during this poll.
+    #[serde(default)]
+    pub playbook_evaluations: Vec<ci_watch_playbook::RunPlaybookEvaluation>,
 }
 
 impl GitHubRunsReport {
@@ -224,6 +227,7 @@ impl GitHubRunsReport {
             truncated: false,
             error: Some(error),
             went_red: Vec::new(),
+            playbook_evaluations: Vec::new(),
         }
     }
 }
@@ -237,6 +241,12 @@ impl GitHubRunsReport {
 pub fn load_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
     let (mut report, requested_at) = fetch_workflow_runs_report(repo_path);
     report.went_red = outcome::went_red(&report, requested_at);
+    if !report.went_red.is_empty() {
+        if let Ok(Some(remote)) = discover_github_remote(repo_path) {
+            report.playbook_evaluations =
+                ci_watch_playbook::evaluate_went_red_runs(repo_path, &remote, &report.went_red);
+        }
+    }
     report
 }
 
@@ -288,6 +298,7 @@ fn request_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
             truncated,
             error: None,
             went_red: Vec::new(),
+            playbook_evaluations: Vec::new(),
         },
         Err(error) => GitHubRunsReport::unavailable(true, Some(&remote), error.into_message()),
     }
@@ -2795,6 +2806,17 @@ pub fn execute_outbox_update_issue(
     }
 }
 
+/// One status check or CheckRun entry extracted from `gh pr view --json statusCheckRollup`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCheck {
+    pub name: String,
+    pub status: String,
+    pub conclusion: String,
+    pub state: String,
+    pub details_url: String,
+    pub workflow_name: String,
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2823,6 +2845,9 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    /// Per-check details preserved from `statusCheckRollup`.
+    #[serde(default)]
+    pub checks: Vec<PullRequestCheck>,
 }
 
 /// How much of a pull request's description the detail view carries.
@@ -2874,6 +2899,63 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
     ]
 }
 
+fn parse_status_checks(value: &Option<Value>) -> Vec<PullRequestCheck> {
+    let Some(v) = value else {
+        return Vec::new();
+    };
+    let items: Vec<&Value> = match v {
+        Value::Array(arr) => arr.iter().collect(),
+        other => vec![other],
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let name = item
+            .get("name")
+            .or_else(|| item.get("context"))
+            .and_then(|s| s.as_str())
+            .map(sanitize_gh_title)
+            .unwrap_or_default();
+        if name.trim().is_empty() {
+            continue;
+        }
+        let status = item
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let conclusion = item
+            .get("conclusion")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let state = item
+            .get("state")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let details_url = item
+            .get("detailsUrl")
+            .or_else(|| item.get("targetUrl"))
+            .and_then(|s| s.as_str())
+            .map(sanitize_gh_title)
+            .unwrap_or_default();
+        let workflow_name = item
+            .get("workflowName")
+            .and_then(|s| s.as_str())
+            .map(sanitize_gh_title)
+            .unwrap_or_default();
+        out.push(PullRequestCheck {
+            name,
+            status,
+            conclusion,
+            state,
+            details_url,
+            workflow_name,
+        });
+    }
+    out
+}
+
 fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     let pr: GhPullRequestDetail = serde_json::from_slice(stdout)
         .map_err(|e| format!("could not parse gh pull-request detail: {e}"))?;
@@ -2888,6 +2970,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     } else {
         clean_body
     };
+    let checks = parse_status_checks(&pr.status_check_rollup);
     Ok(PullRequestDetail {
         number: pr.number,
         title: sanitize_gh_title(&pr.title),
@@ -2907,7 +2990,266 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
+        checks,
     })
+}
+
+/// One comment inside a GitHub pull request review thread (sanitized & secret-redacted).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestReviewComment {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+    pub url: String,
+}
+
+/// One GitHub pull request review thread returned by GraphQL `reviewThreads`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestReviewThread {
+    pub id: String,
+    pub is_resolved: bool,
+    pub is_outdated: bool,
+    pub path: String,
+    pub line: Option<u64>,
+    pub original_line: Option<u64>,
+    pub diff_side: String,
+    pub comments: Vec<PullRequestReviewComment>,
+}
+
+/// Report of GraphQL review threads for one pull request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestReviewThreadsReport {
+    pub number: u64,
+    pub threads: Vec<PullRequestReviewThread>,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
+/// Sanitizes bidi/control characters and scrubs secrets from an inbound PR review comment body.
+pub fn sanitize_and_redact_review_body(raw: &str) -> String {
+    let clean = sanitize_gh_body(raw);
+    let report = dc_redact::redact_secrets_report(&clean);
+    crate::ledger::redact::text(&report.text)
+}
+
+/// Parses a `gh api graphql` response for `pullRequest(number: N).reviewThreads`.
+pub fn parse_pr_review_threads(
+    number: u64,
+    stdout: &[u8],
+) -> Result<PullRequestReviewThreadsReport, String> {
+    let root: Value = serde_json::from_slice(stdout)
+        .map_err(|e| format!("could not parse gh graphql reviewThreads response: {e}"))?;
+    if let Some(errors) = root.get("errors").and_then(|e| e.as_array()) {
+        if !errors.is_empty() {
+            let msg = errors
+                .iter()
+                .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(if msg.is_empty() {
+                "GitHub GraphQL returned an error".to_string()
+            } else {
+                bounded_error(msg)
+            });
+        }
+    }
+    let conn = root
+        .pointer("/data/repository/pullRequest/reviewThreads")
+        .ok_or_else(|| "Missing reviewThreads in GraphQL response".to_string())?;
+    let truncated = conn
+        .pointer("/pageInfo/hasNextPage")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let nodes = conn
+        .get("nodes")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut threads = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let Some(id) = node.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let is_resolved = node
+            .get("isResolved")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let is_outdated = node
+            .get("isOutdated")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let path = node
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(sanitize_gh_title)
+            .unwrap_or_default();
+        let line = node.get("line").and_then(|v| v.as_u64());
+        let original_line = node.get("originalLine").and_then(|v| v.as_u64());
+        let diff_side = node
+            .get("diffSide")
+            .and_then(|v| v.as_str())
+            .unwrap_or("RIGHT")
+            .to_string();
+        let comment_nodes = node
+            .pointer("/comments/nodes")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut comments = Vec::with_capacity(comment_nodes.len());
+        for c in comment_nodes {
+            let cid = c
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let author = c
+                .pointer("/author/login")
+                .and_then(|v| v.as_str())
+                .map(sanitize_gh_title)
+                .unwrap_or_else(|| "ghost".to_string());
+            let body = c
+                .get("body")
+                .and_then(|v| v.as_str())
+                .map(sanitize_and_redact_review_body)
+                .unwrap_or_default();
+            let created_at = c
+                .get("createdAt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let url = c
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(sanitize_gh_title)
+                .unwrap_or_default();
+            comments.push(PullRequestReviewComment {
+                id: cid,
+                author,
+                body,
+                created_at,
+                url,
+            });
+        }
+        threads.push(PullRequestReviewThread {
+            id: sanitize_gh_title(id),
+            is_resolved,
+            is_outdated,
+            path,
+            line,
+            original_line,
+            diff_side,
+            comments,
+        });
+    }
+    Ok(PullRequestReviewThreadsReport {
+        number,
+        threads,
+        truncated,
+        error: None,
+    })
+}
+
+/// Fetches pull request review threads via `gh api graphql`, sanitizing and
+/// redacting every comment body before returning it to the UI or agents.
+pub fn fetch_pr_review_threads(
+    repo_path: &str,
+    number: u64,
+) -> Result<PullRequestReviewThreadsReport, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let query = format!(
+        "query($owner: String!, $name: String!) {{ \
+           repository(owner: $owner, name: $name) {{ \
+             pullRequest(number: {number}) {{ \
+               reviewThreads(first: 100) {{ \
+                 pageInfo {{ hasNextPage }} \
+                 nodes {{ \
+                   id isResolved isOutdated path line originalLine diffSide \
+                   comments(first: 20) {{ \
+                     nodes {{ id author {{ login }} body createdAt url }} \
+                   }} \
+                 }} \
+               }} \
+             }} \
+           }} \
+         }}"
+    );
+    let output = capture_gh_graphql(&remote, &query, Duration::from_secs(45))?;
+    if !output.success {
+        let err = crate::engine::process::byte_tail(&output.stderr, MAX_GH_ERROR_BYTES);
+        return Err(if err.is_empty() {
+            format!("gh graphql exited {}", output.status_code).into()
+        } else {
+            err.trim().to_string().into()
+        });
+    }
+    parse_pr_review_threads(number, &output.stdout).map_err(CommandError::from)
+}
+
+/// Validates a GitHub GraphQL node id for a review thread.
+pub fn validate_review_thread_id(thread_id: &str) -> Result<String, String> {
+    let trimmed = thread_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err("Review thread id must be 1..=256 characters".into());
+    }
+    if trimmed.starts_with('-')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '=' | '+'))
+    {
+        return Err("Review thread id contains invalid characters".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Exact argv for resolving one GitHub review thread via `gh api graphql`.
+pub fn resolve_review_thread_argv(
+    remote: &GitHubRepoRef,
+    thread_id: &str,
+) -> Result<Vec<String>, String> {
+    let thread_id = validate_review_thread_id(thread_id)?;
+    let mutation = "mutation($threadId: ID!) { resolveReviewThread(input: {threadId: $threadId}) { thread { id isResolved } } }";
+    let mut args = vec![
+        "gh".to_string(),
+        "api".to_string(),
+        "graphql".to_string(),
+        "-f".to_string(),
+        format!("threadId={thread_id}"),
+        "-f".to_string(),
+        format!("query={mutation}"),
+    ];
+    args.extend(api_host_flags(remote));
+    Ok(args)
+}
+
+/// Executes a judged `resolveReviewThread` GraphQL mutation and returns whether
+/// GitHub reported `isResolved == true`.
+pub fn resolve_review_thread(repo_path: &str, argv: &[String]) -> Result<bool, CommandError> {
+    let stdout = actions::run_gh_in(repo_path, argv)?;
+    let root: Value = serde_json::from_str(&stdout)
+        .map_err(|e| format!("could not parse resolveReviewThread response: {e}"))?;
+    if let Some(errors) = root.get("errors").and_then(|e| e.as_array()) {
+        if !errors.is_empty() {
+            let msg = errors
+                .iter()
+                .filter_map(|e| e.get("message").and_then(|m| m.as_str()))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(bounded_error(msg).into());
+        }
+    }
+    Ok(root
+        .pointer("/data/resolveReviewThread/thread/isResolved")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true))
 }
 
 /// Reads one pull request with `gh pr view`. Read-only, like the listings.
@@ -6430,5 +6772,109 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn parse_pr_view_preserves_per_check_details_from_status_check_rollup() {
+        let payload = serde_json::json!({
+            "number": 42,
+            "title": "Fix triage",
+            "state": "OPEN",
+            "url": "https://github.com/acme/repo/pull/42",
+            "isDraft": false,
+            "author": { "login": "ada" },
+            "headRefName": "feat/triage",
+            "baseRefName": "main",
+            "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "body": "PR description",
+            "additions": 10,
+            "deletions": 2,
+            "changedFiles": 1,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "BLOCKED",
+            "reviewDecision": "CHANGES_REQUESTED",
+            "statusCheckRollup": [
+                {
+                    "name": "cargo test",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/acme/repo/actions/runs/55",
+                    "workflowName": "CI"
+                },
+                {
+                    "context": "lint/eslint",
+                    "state": "SUCCESS",
+                    "targetUrl": "https://ci.example.com/1"
+                }
+            ]
+        });
+        let detail = parse_pr_view(&serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert_eq!(detail.ci_status, "failure");
+        assert_eq!(detail.checks.len(), 2);
+        assert_eq!(detail.checks[0].name, "cargo test");
+        assert_eq!(detail.checks[0].conclusion, "FAILURE");
+        assert_eq!(detail.checks[0].workflow_name, "CI");
+        assert_eq!(detail.checks[1].name, "lint/eslint");
+        assert_eq!(detail.checks[1].state, "SUCCESS");
+    }
+
+    #[test]
+    fn parse_pr_review_threads_sanitizes_bidi_and_redacts_secrets() {
+        let ghp = format!("{}_{}", "ghp", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let payload = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "reviewThreads": {
+                            "pageInfo": { "hasNextPage": false },
+                            "nodes": [
+                                {
+                                    "id": "PRRT_kwDOAA1",
+                                    "isResolved": false,
+                                    "isOutdated": false,
+                                    "path": "src/auth.ts",
+                                    "line": 42,
+                                    "originalLine": 42,
+                                    "diffSide": "RIGHT",
+                                    "comments": {
+                                        "nodes": [
+                                            {
+                                                "id": "PRRC_1",
+                                                "author": { "login": "reviewer" },
+                                                "body": format!("Remove \u{202E}secret token={ghp}"),
+                                                "createdAt": "2026-12-01T00:00:00Z",
+                                                "url": "https://github.com/acme/repo/pull/42#discussion_r1"
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let report = parse_pr_review_threads(42, &serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert_eq!(report.number, 42);
+        assert!(!report.truncated);
+        assert_eq!(report.threads.len(), 1);
+        let body = &report.threads[0].comments[0].body;
+        assert!(!body.contains('\u{202E}'));
+        assert!(!body.contains(&ghp));
+    }
+
+    #[test]
+    fn resolve_review_thread_argv_validates_id_and_pins_host() {
+        let ghes = GitHubRepoRef {
+            host: "acme.ghe.com".into(),
+            owner: "acme".into(),
+            name: "repo".into(),
+        };
+        let argv = resolve_review_thread_argv(&ghes, "PRRT_kwDOAA1").unwrap();
+        assert_eq!(argv[0], "gh");
+        assert!(argv.contains(&"threadId=PRRT_kwDOAA1".to_string()));
+        assert!(argv.contains(&"--hostname".to_string()));
+        assert!(resolve_review_thread_argv(&ghes, "-bad").is_err());
+        assert!(resolve_review_thread_argv(&ghes, "").is_err());
     }
 }
