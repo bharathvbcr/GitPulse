@@ -264,16 +264,59 @@ fn locate(spec: &Spec<'_>) -> Option<String> {
     host_located(spec.id, host_choice.as_deref())
 }
 
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub(crate) fn find_in_app_bin_dir(name: &str) -> Option<String> {
+    let dir = super::release::app_bin_dir_path().ok()?;
+    let candidate = dir.join(super::release::binary_filename(name));
+    if is_executable_file(&candidate) {
+        Some(candidate.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
 /// Where the Manvi host finds `id`: the path its override variable names, as
-/// given, or a bare name there or `id` itself looked up — the same rule
-/// Manvi's own resolution follows, so the binary probed is the one it runs.
+/// given, or a bare name there or `id` itself looked up in Waylode's
+/// `app_bin_dir()` first and then on `PATH`.
 fn host_located(id: &str, host_choice: Option<&std::ffi::OsStr>) -> Option<String> {
     match host_choice {
         Some(choice) if std::path::Path::new(choice).components().count() > 1 => {
             Some(choice.to_string_lossy().into_owned())
         }
-        Some(choice) => process::find_external_tool(&choice.to_string_lossy()),
-        None => process::find_external_tool(id),
+        Some(choice) => {
+            let name = choice.to_string_lossy();
+            find_in_app_bin_dir(&name).or_else(|| process::find_external_tool(&name))
+        }
+        None => find_in_app_bin_dir(id).or_else(|| process::find_external_tool(id)),
+    }
+}
+
+/// Resolve and probe a catalogued component by id, returning its path only
+/// when it is installed and passes its identity / schema checks.
+pub(crate) fn verified_component_binary(id: &str) -> Option<String> {
+    let spec = catalogue().into_iter().find(|spec| spec.id == id)?;
+    let status = probe(&spec);
+    if status.installed {
+        status.path
+    } else {
+        None
     }
 }
 
@@ -282,13 +325,7 @@ fn host_located(id: &str, host_choice: Option<&std::ffi::OsStr>) -> Option<Strin
 /// its identity, and that it opens the workbench schema GitPulse's vendored
 /// store opens. `None` when no such binary is installed.
 pub(crate) fn verified_store_binary() -> Option<String> {
-    let spec = catalogue().into_iter().find(|spec| spec.id == "dcstore")?;
-    let status = probe(&spec);
-    if status.installed {
-        status.path
-    } else {
-        None
-    }
+    verified_component_binary("dcstore")
 }
 
 fn probe(spec: &Spec<'_>) -> ComponentStatus {
@@ -1002,6 +1039,41 @@ mod tests {
             .find(|spec| spec.id == "dcstore")
             .unwrap();
         assert_eq!(store.host_env, Some("MANVI_STORE_BINARY"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_located_resolves_suite_binaries_from_app_bin_dir_without_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let _lock = crate::harness::sidecar::test_serial();
+        let _cfg_env = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg_path = dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&_cfg_env)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_path)
+            .set("PATH", "")
+            .remove("MANVI_STORE_BINARY")
+            .remove("MANVI_VERIFY_BINARY")
+            .remove("MANVI_GREP_BINARY")
+            .remove("WAYLODE_DCGREP_BIN")
+            .remove("GITPULSE_DCGREP_BIN")
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let bin_dir = super::super::release::app_bin_dir().unwrap();
+        for id in ["dcstore", "dcverify", "dcgrep"] {
+            let bin = bin_dir.join(id);
+            std::fs::write(&bin, "#!/bin/sh\necho ok\n").unwrap();
+            let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin, perms).unwrap();
+
+            let spec = catalogue().into_iter().find(|s| s.id == id).unwrap();
+            assert_eq!(
+                locate(&spec).as_deref(),
+                Some(bin.to_string_lossy().as_ref()),
+                "{id} in app_bin_dir() must resolve even when PATH is empty"
+            );
+        }
     }
 
     /// The catalogue's own spec for `id`, probed at a known path with canned

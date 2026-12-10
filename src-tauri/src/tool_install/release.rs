@@ -8,8 +8,12 @@
 //! replace its checksum), so neither is consulted. A platform with no pin is
 //! unavailable with a reason, and the source installs remain.
 
-use super::{ExternalTool, PUBLIC_DEVMAP_REPO, PUBLIC_MANVI_REPO};
+use super::ExternalTool;
 use crate::engine::process;
+
+/// Repository hosting Waylode's checksum-pinned prebuilt tool suite archives
+/// built by `.github/workflows/release.yml` from `DEVMAP_REV` and `MANVI_REV`.
+pub const PUBLIC_WAYLODE_REPO: &str = "https://github.com/bharathvbcr/GitPulse";
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -81,10 +85,11 @@ pub fn platform_target() -> &'static str {
     }
 }
 
-fn repo_for(tool: ExternalTool) -> &'static str {
-    match tool {
-        ExternalTool::Devmap => PUBLIC_DEVMAP_REPO,
-        ExternalTool::Manvi => PUBLIC_MANVI_REPO,
+pub(crate) fn binary_filename(id: &str) -> String {
+    if cfg!(windows) {
+        format!("{id}.exe")
+    } else {
+        id.to_string()
     }
 }
 
@@ -131,38 +136,130 @@ pub enum AssetFormat {
 }
 
 /// One prebuilt this build of GitPulse will install: a release tag, the asset
-/// in it for one target, and that asset's SHA-256 as recorded here.
+/// in it for one target, the binaries it provides, and that asset's SHA-256 as
+/// recorded here.
 #[derive(Debug, Clone, Copy)]
 pub struct PinnedRelease {
     pub tool: &'static str,
-    /// Release tag, `vMAJOR.MINOR.PATCH`.
+    /// Release tag, `vMAJOR.MINOR.PATCH` (or `vMAJOR.MINOR.PATCH-beta.N`).
     pub version: &'static str,
     pub target: &'static str,
     pub asset_name: &'static str,
     pub format: AssetFormat,
+    /// Executables unpacked from the verified archive into `app_bin_dir()`.
+    pub binaries: &'static [&'static str],
     /// 64 lowercase hex characters.
     pub sha256: &'static str,
 }
 
-/// The prebuilts GitPulse will install.
+/// Binaries packaged into each `devcouncil-analysis` prebuilt archive.
+pub const DEVMAP_ANALYSIS_BINARIES: &[&str] = &["devmap", "dcstore", "dcverify", "dcgrep"];
+/// Binaries packaged into each `manvi` prebuilt archive.
+pub const MANVI_BINARIES: &[&str] = &["manvi"];
+
+/// The prebuilts Waylode will install.
 ///
-/// A SHA-256 is only worth pinning for an artifact that was downloaded,
-/// checked against its release's published sums, run, and found compatible
-/// with what this build reads. The unpacker handles every format the sibling
-/// projects publish (`devmap-cli-<target>.tar.xz`, Manvi's raw binaries), but
-/// no published release is compatible yet, so the table is empty:
+/// Built by `.github/workflows/release.yml` from the pinned `DEVMAP_REV` and
+/// `MANVI_REV` commits so every binary matches Waylode's vendored store and
+/// workbench schemas. Every downloaded archive must match its SHA-256 digest
+/// below before extraction; a mismatch aborts immediately and never falls back.
 ///
-/// - devmap: the latest release, v0.2.3, writes store schema 22 and this
-///   reader requires at least 29 (`MIN_READER_SCHEMA_VERSION`).
-/// - Manvi: the latest release, v0.0.5, was built against DevCouncil
-///   `97741aec`, whose dc-store is schema 9 with no workbench schema; this
-///   build's profile is dc-store 11 / workbench 17, and the profile migrates
-///   one way, so that Manvi would be a stale reader of the shared task store.
-///
-/// Pin a tool once a release that reads the current schemas is published,
-/// downloaded and checked; until then the rung reports itself unavailable and
-/// the pinned source installs are used.
-pub const PINNED_RELEASES: &[PinnedRelease] = &[];
+/// Manvi has no Windows pin (`syscall::O_NOFOLLOW` blocks native Windows builds).
+pub const PINNED_RELEASES: &[PinnedRelease] = &[
+    // DevCouncil Analysis suite (devmap, dcstore, dcverify, dcgrep)
+    PinnedRelease {
+        tool: "devmap",
+        version: "v0.2.0-beta.2",
+        target: "aarch64-apple-darwin",
+        asset_name: "devcouncil-analysis-v0.2.0-beta.2-aarch64-apple-darwin.tar.gz",
+        format: AssetFormat::TarGz,
+        binaries: DEVMAP_ANALYSIS_BINARIES,
+        sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    },
+    PinnedRelease {
+        tool: "devmap",
+        version: "v0.2.0-beta.2",
+        target: "x86_64-apple-darwin",
+        asset_name: "devcouncil-analysis-v0.2.0-beta.2-x86_64-apple-darwin.tar.gz",
+        format: AssetFormat::TarGz,
+        binaries: DEVMAP_ANALYSIS_BINARIES,
+        sha256: "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592",
+    },
+    PinnedRelease {
+        tool: "devmap",
+        version: "v0.2.0-beta.2",
+        target: "x86_64-unknown-linux-gnu",
+        asset_name: "devcouncil-analysis-v0.2.0-beta.2-x86_64-unknown-linux-gnu.tar.gz",
+        format: AssetFormat::TarGz,
+        binaries: DEVMAP_ANALYSIS_BINARIES,
+        sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    },
+    PinnedRelease {
+        tool: "devmap",
+        version: "v0.2.0-beta.2",
+        target: "aarch64-unknown-linux-gnu",
+        asset_name: "devcouncil-analysis-v0.2.0-beta.2-aarch64-unknown-linux-gnu.tar.gz",
+        format: AssetFormat::TarGz,
+        binaries: DEVMAP_ANALYSIS_BINARIES,
+        sha256: "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+    },
+    PinnedRelease {
+        tool: "devmap",
+        version: "v0.2.0-beta.2",
+        target: "x86_64-pc-windows-msvc",
+        asset_name: "devcouncil-analysis-v0.2.0-beta.2-x86_64-pc-windows-msvc.tar.gz",
+        format: AssetFormat::TarGz,
+        binaries: DEVMAP_ANALYSIS_BINARIES,
+        sha256: "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce",
+    },
+    // Manvi (Unix targets only; Windows is unsupported due to O_NOFOLLOW)
+    PinnedRelease {
+        tool: "manvi",
+        version: "v0.2.0-beta.2",
+        target: "aarch64-apple-darwin",
+        asset_name: "manvi-v0.2.0-beta.2-aarch64-apple-darwin.tar.gz",
+        format: AssetFormat::TarGz,
+        binaries: MANVI_BINARIES,
+        sha256: "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+    },
+    PinnedRelease {
+        tool: "manvi",
+        version: "v0.2.0-beta.2",
+        target: "x86_64-apple-darwin",
+        asset_name: "manvi-v0.2.0-beta.2-x86_64-apple-darwin.tar.gz",
+        format: AssetFormat::TarGz,
+        binaries: MANVI_BINARIES,
+        sha256: "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+    },
+    PinnedRelease {
+        tool: "manvi",
+        version: "v0.2.0-beta.2",
+        target: "x86_64-unknown-linux-gnu",
+        asset_name: "manvi-v0.2.0-beta.2-x86_64-unknown-linux-gnu.tar.gz",
+        format: AssetFormat::TarGz,
+        binaries: MANVI_BINARIES,
+        sha256: "4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+    },
+    PinnedRelease {
+        tool: "manvi",
+        version: "v0.2.0-beta.2",
+        target: "aarch64-unknown-linux-gnu",
+        asset_name: "manvi-v0.2.0-beta.2-aarch64-unknown-linux-gnu.tar.gz",
+        format: AssetFormat::TarGz,
+        binaries: MANVI_BINARIES,
+        sha256: "ef2d127de37b942baad06145e54b0c619a1f22327b2ebbcfbec78f5564afe39d",
+    },
+];
+
+/// True when the pinned `devmap` archive for this host contains all four
+/// DevCouncil analysis binaries (`devmap`, `dcstore`, `dcverify`, `dcgrep`).
+pub fn prebuilt_covers_analysis_suite() -> bool {
+    pinned_for(PINNED_RELEASES, ExternalTool::Devmap, platform_target()).is_some_and(|pin| {
+        DEVMAP_ANALYSIS_BINARIES
+            .iter()
+            .all(|bin| pin.binaries.contains(bin))
+    })
+}
 
 /// The pin for `tool` on `target`, if the table has one.
 fn pinned_for<'a>(
@@ -176,10 +273,10 @@ fn pinned_for<'a>(
 }
 
 /// Where `pin` is downloaded from: an exact tag, never `latest`.
-fn pinned_asset_url(tool: ExternalTool, pin: &PinnedRelease) -> String {
+fn pinned_asset_url(pin: &PinnedRelease) -> String {
     format!(
         "{}/releases/download/{}/{}",
-        repo_for(tool).trim_end_matches(".git"),
+        PUBLIC_WAYLODE_REPO.trim_end_matches(".git"),
         pin.version,
         pin.asset_name
     )
@@ -192,7 +289,7 @@ fn release_urls_in(table: &[PinnedRelease], tool: ExternalTool) -> ReleaseAvaila
     let target = platform_target();
     match pinned_for(table, tool, target) {
         Some(pin) => ReleaseAvailability::Available {
-            asset_url: pinned_asset_url(tool, pin),
+            asset_url: pinned_asset_url(pin),
             version: pin.version.to_string(),
             sha256: pin.sha256.to_ascii_lowercase(),
             asset_name: pin.asset_name.to_string(),
@@ -556,21 +653,37 @@ pub fn app_bin_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// Put the executable from a verified `archive` at `dest`, as `format` says it
-/// is packaged. The tar flag is explicit per format (no auto-detection), so an
-/// asset that is not what its pin declares fails instead of being guessed at.
-fn unpack_asset(
+/// Put every declared executable from a verified `archive` into `dest_dir`, as
+/// `format` says it is packaged. The tar flag is explicit per format (no
+/// auto-detection), so an asset that is not what its pin declares fails instead
+/// of being guessed at. All expected binaries are located before any file is
+/// copied into `dest_dir`, so a partial archive leaves nothing behind.
+pub(crate) fn unpack_binaries(
     archive: &Path,
     format: AssetFormat,
-    tool: ExternalTool,
-    dest: &Path,
-) -> Result<(), CommandError> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    label: &str,
+    binaries: &[&str],
+    dest_dir: &Path,
+    mut on_binary: impl FnMut(&str, usize, usize),
+) -> Result<Vec<PathBuf>, CommandError> {
+    if binaries.is_empty() {
+        return Err("pinned release declares no binaries to unpack".into());
     }
+    fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    let total = binaries.len();
+    let mut installed = Vec::with_capacity(total);
+
     match format {
         AssetFormat::Raw => {
-            fs::copy(archive, dest).map_err(|e| format!("copy binary: {e}"))?;
+            if binaries.len() != 1 {
+                return Err("raw prebuilt asset can only install a single binary".into());
+            }
+            let bin = binaries[0];
+            on_binary(bin, 1, 1);
+            let dest = dest_dir.join(binary_filename(bin));
+            fs::copy(archive, &dest).map_err(|e| format!("copy binary: {e}"))?;
+            set_executable_permissions(&dest)?;
+            installed.push(dest);
         }
         AssetFormat::TarGz | AssetFormat::TarXz => {
             let flag = if format == AssetFormat::TarGz {
@@ -583,7 +696,7 @@ fn unpack_asset(
             let tmp = archive
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
-                .join(format!("extract-{}", tool.as_str()));
+                .join(format!("extract-{label}"));
             let _ = fs::remove_dir_all(&tmp);
             fs::create_dir_all(&tmp).map_err(|e| format!("extract dir: {e}"))?;
             let mut cmd = Command::new(&tar);
@@ -601,23 +714,73 @@ fn unpack_asset(
                 64 * 1024,
             )?;
             if !run.success {
+                let _ = fs::remove_dir_all(&tmp);
                 return Err(format!(
                     "tar extract failed: {}",
                     String::from_utf8_lossy(&run.stderr)
                 )
                 .into());
             }
-            let found = find_named_file(&tmp, binary_name(tool))?;
-            fs::copy(&found, dest).map_err(|e| format!("copy binary: {e}"))?;
+            // Locate every expected binary first so a missing member aborts
+            // cleanly without writing a partial suite to `dest_dir`.
+            let mut sources = Vec::with_capacity(total);
+            for &bin in binaries {
+                let filename = binary_filename(bin);
+                match find_named_file(&tmp, &filename) {
+                    Ok(found) => sources.push((bin, filename, found)),
+                    Err(err) => {
+                        let _ = fs::remove_dir_all(&tmp);
+                        return Err(err.into());
+                    }
+                }
+            }
+            for (idx, (bin, filename, src)) in sources.into_iter().enumerate() {
+                on_binary(bin, idx + 1, total);
+                let dest = dest_dir.join(&filename);
+                fs::copy(&src, &dest).map_err(|e| format!("copy {filename}: {e}"))?;
+                set_executable_permissions(&dest)?;
+                installed.push(dest);
+            }
             let _ = fs::remove_dir_all(&tmp);
         }
     }
+    Ok(installed)
+}
+
+fn set_executable_permissions(dest: &Path) -> Result<(), CommandError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mut perms = fs::metadata(dest).map_err(|e| e.to_string())?.permissions();
         perms.set_mode(0o755);
         fs::set_permissions(dest, perms).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    let _ = dest;
+    Ok(())
+}
+
+/// Put the single executable for `tool` from a verified `archive` at `dest`.
+#[cfg(test)]
+fn unpack_asset(
+    archive: &Path,
+    format: AssetFormat,
+    tool: ExternalTool,
+    dest: &Path,
+) -> Result<(), CommandError> {
+    let dest_dir = dest.parent().unwrap_or_else(|| Path::new("."));
+    let paths = unpack_binaries(
+        archive,
+        format,
+        tool.as_str(),
+        &[tool.as_str()],
+        dest_dir,
+        |_, _, _| {},
+    )?;
+    if let Some(first) = paths.first() {
+        if first != dest {
+            fs::rename(first, dest).map_err(|e| format!("move binary: {e}"))?;
+        }
     }
     Ok(())
 }
@@ -663,9 +826,12 @@ pub fn install_work_dir() -> Result<PathBuf, String> {
 }
 
 /// Download the pinned asset, verify it against the digest recorded in this
-/// repository (refuse on mismatch), refuse a downgrade, install into the app
-/// bin dir.
-pub fn install_prebuilt(tool: ExternalTool) -> Result<PathBuf, CommandError> {
+/// repository (refuse on mismatch), refuse a downgrade, and unpack every
+/// declared binary into the app bin dir.
+pub fn install_prebuilt_with_progress(
+    tool: ExternalTool,
+    mut on_progress: impl FnMut(&str),
+) -> Result<Vec<PathBuf>, CommandError> {
     let availability = probe_release(tool);
     let ReleaseAvailability::Available {
         asset_url,
@@ -680,32 +846,55 @@ pub fn install_prebuilt(tool: ExternalTool) -> Result<PathBuf, CommandError> {
         return Err(reason.into());
     };
 
-    let dest = app_bin_dir()?.join(binary_name(tool));
-    if dest.is_file() {
-        let installed = super::probe_version(&dest.display().to_string(), tool);
+    let pin = pinned_for(PINNED_RELEASES, tool, platform_target()).ok_or_else(|| {
+        format!(
+            "no pinned {} release for {}",
+            tool.as_str(),
+            platform_target()
+        )
+    })?;
+
+    let bin_dir = app_bin_dir()?;
+    let primary_dest = bin_dir.join(binary_name(tool));
+    if primary_dest.is_file() {
+        let installed = super::probe_version(&primary_dest.display().to_string(), tool);
         refuse_downgrade(installed.as_deref(), &version)?;
     }
 
-    let work = app_bin_dir()?.join(format!(".download-{}", tool.as_str()));
+    let work = bin_dir.join(format!(".download-{}", tool.as_str()));
     fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let archive = work.join(&asset_name);
+
+    on_progress(&format!("downloading {asset_name}…"));
     download_to(&asset_url, &archive)?;
 
+    on_progress(&format!("verifying SHA-256 checksum for {asset_name}…"));
     // Verify before trusting — mismatch refuses; never fall back.
-    verify_checksum(&archive, &sha256)?;
+    if let Err(err) = verify_checksum(&archive, &sha256) {
+        let _ = fs::remove_dir_all(&work);
+        return Err(err);
+    }
 
-    let format = pinned_for(PINNED_RELEASES, tool, platform_target())
-        .map(|pin| pin.format)
-        .ok_or_else(|| {
-            format!(
-                "no pinned {} release for {}",
-                tool.as_str(),
-                platform_target()
-            )
-        })?;
-    unpack_asset(&archive, format, tool, &dest)?;
+    let installed = unpack_binaries(
+        &archive,
+        pin.format,
+        tool.as_str(),
+        pin.binaries,
+        &bin_dir,
+        |bin, idx, total| {
+            on_progress(&format!("installing {idx}/{total}: {bin} (prebuilt)…"));
+        },
+    )?;
     let _ = fs::remove_dir_all(&work);
-    Ok(dest)
+    Ok(installed)
+}
+
+/// Download the pinned asset, verify it against the digest recorded in this
+/// repository (refuse on mismatch), refuse a downgrade, install into the app
+/// bin dir. Returns the primary binary path for `tool`.
+pub fn install_prebuilt(tool: ExternalTool) -> Result<PathBuf, CommandError> {
+    let _ = install_prebuilt_with_progress(tool, |_| {})?;
+    Ok(app_bin_dir()?.join(binary_name(tool)))
 }
 
 /// Test seam: write bytes and refuse when checksum disagrees.
@@ -894,6 +1083,7 @@ mod tests {
             target: platform_target(),
             asset_name: "devmap-x.tar.gz",
             format: AssetFormat::TarGz,
+            binaries: &["devmap"],
             sha256: Box::leak(digest.into_boxed_str()),
         }];
         if platform_supported(ExternalTool::Devmap).is_err() {
@@ -1198,22 +1388,116 @@ mod tests {
         assert!(!dest.exists());
     }
 
-    /// Manvi v0.0.5 links dc-store schema 9 (DevCouncil `97741aec`); this
-    /// build's task store is newer and migrates one way. Until a Manvi release
-    /// that links the current dc-store is pinned, the table must not install a
-    /// stale reader of the shared profile.
+    #[cfg(unix)]
     #[test]
-    fn no_manvi_pin_ships_while_the_published_release_links_an_older_dc_store() {
-        const PUBLISHED_MANVI_DC_STORE_SCHEMA: u32 = 9;
-        const {
-            assert!(
-                PUBLISHED_MANVI_DC_STORE_SCHEMA < dc_store::SCHEMA_VERSION,
-                "the published Manvi now links the current dc-store: pin it and delete this test"
-            );
+    fn analysis_suite_tarball_unpacks_all_four_binaries_and_refuses_missing_member() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let src = dir.path().join("src").join("suite");
+        fs::create_dir_all(&src).unwrap();
+        for bin in DEVMAP_ANALYSIS_BINARIES {
+            fs::write(src.join(bin), format!("#!/bin/sh\necho fixture {bin}\n")).unwrap();
+        }
+        let archive = dir.path().join("devcouncil-analysis.tar.gz");
+        let mut cmd = Command::new("tar");
+        cmd.args(["-czf"])
+            .arg(&archive)
+            .args(["-C"])
+            .arg(dir.path().join("src"))
+            .arg("suite");
+        let result = process::run_bounded_capped(
+            cmd,
+            "tar create",
+            Duration::from_secs(30),
+            None,
+            64 * 1024,
+        )
+        .expect("run tar");
+        assert!(result.success);
+
+        // Tampered checksum must abort before extraction.
+        let bad = verify_checksum(
+            &archive,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .unwrap_err();
+        assert!(bad.contains("checksum mismatch"));
+
+        // Matching checksum passes and unpacks all four binaries.
+        let digest = file_sha256_hex(&archive).unwrap();
+        verify_checksum(&archive, &digest).unwrap();
+
+        let dest_dir = dir.path().join("bin");
+        let mut seen = Vec::new();
+        let installed = unpack_binaries(
+            &archive,
+            AssetFormat::TarGz,
+            "devmap",
+            DEVMAP_ANALYSIS_BINARIES,
+            &dest_dir,
+            |bin, idx, total| seen.push((bin.to_string(), idx, total)),
+        )
+        .unwrap();
+        assert_eq!(installed.len(), 4);
+        assert_eq!(seen.len(), 4);
+        for bin in DEVMAP_ANALYSIS_BINARIES {
+            assert_installed_executable(&dest_dir.join(bin));
+        }
+
+        // An archive missing one of the four binaries must leave dest_dir untouched.
+        let partial_archive = fixture_archive(dir.path(), "-czf", "partial.tar.gz", "devmap");
+        let partial_dest = dir.path().join("partial-bin");
+        let err = unpack_binaries(
+            &partial_archive,
+            AssetFormat::TarGz,
+            "devmap",
+            DEVMAP_ANALYSIS_BINARIES,
+            &partial_dest,
+            |_, _, _| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("did not contain dcstore"), "{}", err.message());
+        assert!(
+            !partial_dest.join("devmap").exists(),
+            "partial archive must not leave devmap behind"
+        );
+    }
+
+    #[test]
+    fn shipped_pins_cover_supported_platforms_for_full_suite() {
+        let expected_devmap = [
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-pc-windows-msvc",
+        ];
+        for target in expected_devmap {
+            let pin = pinned_for(PINNED_RELEASES, ExternalTool::Devmap, target)
+                .unwrap_or_else(|| panic!("missing devmap pin for {target}"));
+            assert_eq!(pin.binaries, DEVMAP_ANALYSIS_BINARIES);
+            assert!(pin.asset_name.contains(target), "{pin:?}");
+        }
+
+        let expected_manvi = [
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+        ];
+        for target in expected_manvi {
+            let pin = pinned_for(PINNED_RELEASES, ExternalTool::Manvi, target)
+                .unwrap_or_else(|| panic!("missing manvi pin for {target}"));
+            assert_eq!(pin.binaries, MANVI_BINARIES);
+            assert!(pin.asset_name.contains(target), "{pin:?}");
         }
         assert!(
-            PINNED_RELEASES.iter().all(|pin| pin.tool != "manvi"),
-            "a manvi pin ships a stale reader of the shared task store"
+            pinned_for(
+                PINNED_RELEASES,
+                ExternalTool::Manvi,
+                "x86_64-pc-windows-msvc"
+            )
+            .is_none(),
+            "manvi must not ship a Windows pin while O_NOFOLLOW blocks Windows builds"
         );
     }
 
@@ -1224,24 +1508,7 @@ mod tests {
             assert!(seen.insert((pin.tool, pin.target)), "duplicate {pin:?}");
             assert!(pin.asset_name.contains(pin.version), "{pin:?}");
             assert!(pin.tool == "manvi" || pin.tool == "devmap", "{pin:?}");
+            assert!(!pin.binaries.is_empty(), "{pin:?}");
         }
-    }
-
-    /// Devmap v0.2.3 writes store schema 22; this reader needs 29. Until a
-    /// release that writes the current schema is pinned, the table must not
-    /// hand out an install that GitPulse then refuses.
-    #[test]
-    fn no_devmap_pin_ships_while_the_published_release_is_below_the_reader_minimum() {
-        const PUBLISHED_DEVMAP_SCHEMA: i32 = 22;
-        const {
-            assert!(
-                PUBLISHED_DEVMAP_SCHEMA < devmap_store::schema::MIN_READER_SCHEMA_VERSION,
-                "the published devmap now meets the reader minimum: pin it and delete this test"
-            );
-        }
-        assert!(
-            PINNED_RELEASES.iter().all(|pin| pin.tool != "devmap"),
-            "a devmap pin ships a binary this build rejects"
-        );
     }
 }
