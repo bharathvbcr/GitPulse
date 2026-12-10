@@ -16,11 +16,13 @@ import {
   getProvisionStatus,
   getRunnerStatus,
   grantRunnerApproval,
+  isValidHostCaLineFormat,
   isValidHostPublicKeyFormat,
   listRunnerApprovals,
   parseBudgetCapCents,
   parseHourlyEstimateCents,
   parseWholeNumber,
+  preflightRunnerAlias,
   probeFindings,
   probeNotice,
   tokenSavedLabel,
@@ -52,25 +54,50 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     invokeMock.mockReset();
   });
 
-  it("validates pinned host public key format and formatting helpers", () => {
+  it("validates pinned host public key format (2-token & 3-token), host CA lines, and formatting helpers", () => {
+    // 2-token host public keys
     expect(isValidHostPublicKeyFormat("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
+    expect(isValidHostPublicKeyFormat("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey root@devbox")).toBe(true);
     expect(isValidHostPublicKeyFormat("ecdsa-sha2-nistp256 AAAAE2VjZHNh")).toBe(true);
+    // 3-token host public keys (known_hosts / ssh-keyscan format)
+    expect(isValidHostPublicKeyFormat("10.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
+    expect(isValidHostPublicKeyFormat("[dev.example]:2222 ecdsa-sha2-nistp256 AAAAE2VjZHNh comment")).toBe(true);
+    // Rejections including certificate types and @cert-authority lines
     expect(isValidHostPublicKeyFormat("")).toBe(false);
     expect(isValidHostPublicKeyFormat("ssh-ed25519")).toBe(false);
     expect(isValidHostPublicKeyFormat("rsa-only AAA\nBBB")).toBe(false);
+    expect(isValidHostPublicKeyFormat("ssh-ed25519-cert-v01@openssh.com AAAAC3Nza")).toBe(false);
+    expect(isValidHostPublicKeyFormat("10.0.0.1 ssh-ed25519-cert-v01@openssh.com AAAAC3Nza")).toBe(false);
+    expect(isValidHostPublicKeyFormat("@cert-authority devbox ssh-ed25519 AAAAC3Nza")).toBe(false);
+    expect(isValidHostPublicKeyFormat("@cert-authority ssh-ed25519 AAAAC3Nza")).toBe(false);
+
+    // Literal-host @cert-authority lines
+    expect(isValidHostCaLineFormat("@cert-authority devbox ssh-ed25519 AAAAC3Nza")).toBe(true);
+    expect(isValidHostCaLineFormat("@cert-authority [dev.example]:2222 ecdsa-sha2-nistp256 AAAAE2VjZHNh ca-comment")).toBe(true);
+    expect(isValidHostCaLineFormat("@cert-authority *.example.com ssh-ed25519 AAAAC3Nza")).toBe(false);
+    expect(isValidHostCaLineFormat("@cert-authority a.example,b.example ssh-ed25519 AAAAC3Nza")).toBe(false);
+    expect(isValidHostCaLineFormat("@cert-authority !devbox ssh-ed25519 AAAAC3Nza")).toBe(false);
+    expect(isValidHostCaLineFormat("@cert-authority |1|hash ssh-ed25519 AAAAC3Nza")).toBe(false);
+    expect(isValidHostCaLineFormat("@cert-authority devbox ssh-ed25519-cert-v01@openssh.com AAAAC3Nza")).toBe(false);
+    expect(isValidHostCaLineFormat("cert-authority devbox ssh-ed25519 AAAAC3Nza")).toBe(false);
+    expect(isValidHostCaLineFormat("@cert-authority devbox ssh-ed25519")).toBe(false);
+
     expect(formatCentsUsd(0)).toBe("$0.00");
     expect(formatCentsUsd(2550)).toBe("$25.50");
     expect(formatRunnerBytes(null)).toBe("unknown");
     expect(formatRunnerBytes(2 * 1024 ** 3)).toBe("2.0 GiB");
   });
 
-  it("invokes status, list, add, probe, and remove with exact Rust param names", async () => {
+  it("invokes status, list, preflight, add, probe, and remove with exact Rust param names", async () => {
     invokeMock.mockResolvedValue({});
     await getRunnerStatus();
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_status");
 
     await listRunners();
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_list");
+
+    await preflightRunnerAlias(" devbox ");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_preflight_alias", { alias: "devbox" });
 
     await addRunner(" devbox ", " Dev Box ", " ssh-ed25519 AAAAC3Nza ");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_add", {

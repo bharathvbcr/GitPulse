@@ -97,6 +97,18 @@ pub struct RunnerView {
     pub sessions: usize,
 }
 
+/// Advisory local preflight of an `~/.ssh/config` host alias (`cmd_runner_preflight_alias`).
+///
+/// Computed strictly from local `ssh -G` and `ssh-keygen -F` calls — never opens
+/// a network connection, runs `ssh-keyscan`, or writes to `known_hosts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunnerAliasPreflight {
+    pub host: String,
+    pub port: String,
+    pub known_hosts_present: bool,
+    pub scan_blocked_reason: Option<String>,
+}
+
 /// One tracked session on a runner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RunnerSession {
