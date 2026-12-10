@@ -62,6 +62,7 @@
   } from "./lib/views/commitFilter";
   import { activeSectionFor } from "./lib/views/viewRegistry";
   import { isImeComposition } from "./lib/keyboard/imeGuard";
+  import { requestTerminalDockFocus } from "./lib/terminal/dockFocus";
   import { sectionForChord } from "./lib/views/viewShortcuts";
   import { featureStore } from "./lib/features/featureStore";
   import { elementHidden, featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
@@ -1105,7 +1106,9 @@
           case "dock.toggle":
             if ($repoStore.currentPath) {
               e.preventDefault();
+              const opening = !$repoStore.terminalOpen;
               repoStore.toggleTerminal();
+              if (opening) requestTerminalDockFocus();
               return;
             }
             break;

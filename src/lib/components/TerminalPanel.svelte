@@ -93,6 +93,8 @@
   import { tokenizeCommand } from "../terminal/tokenize";
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
+  import { terminalFocusShortcuts } from "../keyboard/terminalFocus";
+  import { consumeTerminalDockFocus, terminalDockFocusRequest } from "../terminal/dockFocus";
   import { copyText } from "../desktop/clipboard";
   import { openPopoutWindow } from "../windowing/popout";
   import { describeError } from "../ui/copy/describeFailure";
@@ -1951,13 +1953,13 @@
   function selectAgentRow(id: string) {
     selectTab(id);
     setSection("shell");
-    void tick().then(() => revealTab(id));
+    void tick().then(() => revealTab(id, "reveal", { focus: true }));
   }
   function launchAgent(kind: SessionKind) {
     const created = newTab(kind);
     if (!created) return;
     setSection("shell");
-    void tick().then(() => revealTab(created));
+    void tick().then(() => revealTab(created, "reveal", { focus: true }));
   }
   function goToAgentSession(key: string) {
     const session = $terminalSessions.find((candidate) => candidate.key === key);
@@ -2891,6 +2893,11 @@
     const createdId = newTab(launcher);
     if (!createdId) return false;
     if (dir) tabState = setTabStartDir(tabState, createdId, dir);
+    void tick().then(() => {
+      if (visible && mode === "shell" && activeId === createdId) {
+        revealTab(createdId, "reveal", { focus: true });
+      }
+    });
     return true;
   }
 
@@ -3060,7 +3067,7 @@
         reveal() {
           showShell();
           selectTab(createdId);
-          void tick().then(() => revealTab(createdId));
+          void tick().then(() => revealTab(createdId, "reveal", { focus: true }));
         },
       });
       claimed.complete(createdId ? undefined : capacityTitleFor(claimed.launcher));
@@ -4224,10 +4231,41 @@
     sessions[preferred.id]?.insertText(formatted, { focus: true });
   }
 
+  let terminalFocused = $state(false);
+  let tabMovesFocus = $state(false);
+  const focusShortcuts = $derived(terminalFocusShortcuts($hostPlatform.os, $interfaceStore.keymapOverrides));
+
+  /** Moves keyboard focus out of the terminal to the active tab button (or dock resize separator) without closing the dock. */
+  function exitTerminalFocus() {
+    terminalFocused = false;
+    const activeTabBtn =
+      (activeId ? tabScroller?.querySelector<HTMLButtonElement>(`[id="terminal-tab-${activeId}"]`) : null) ??
+      tabScroller?.querySelector<HTMLButtonElement>('[role="tab"]');
+    if (activeTabBtn && activeTabBtn.getClientRects().length > 0) {
+      activeTabBtn.focus({ preventScroll: true });
+      return;
+    }
+    const separator = tabScroller?.closest("[data-terminal-dock]")?.querySelector<HTMLElement>('[role="separator"]') ??
+      document.querySelector<HTMLElement>('[data-terminal-dock] [role="separator"]');
+    separator?.focus({ preventScroll: true });
+  }
+
+  $effect(() => {
+    const token = $terminalDockFocusRequest;
+    if (!visible || mode !== "shell" || !activeId) return;
+    if (!consumeTerminalDockFocus(token)) return;
+    const id = activeId;
+    void tick().then(() => {
+      if (visible && mode === "shell" && activeId === id) {
+        revealTab(id, "reveal", { focus: true });
+      }
+    });
+  });
+
   /** Brings a tab's session forward: the terminal's grid, the browser's page, or the file viewer. */
-  function revealTab(id: string, cause: ResizeCause = "reveal") {
+  function revealTab(id: string, cause: ResizeCause = "reveal", options: { focus?: boolean } = {}) {
     const session = sessions[id];
-    if (session) session.reveal(cause);
+    if (session) session.reveal(cause, options);
     else (browsers[id] ?? filePanes[id])?.reveal();
   }
 
@@ -4269,7 +4307,10 @@
             activeId,
             splitAction === "focus-next-pane" ? 1 : -1,
           );
-          if (nextPane) selectTab(nextPane);
+          if (nextPane) {
+            selectTab(nextPane);
+            void tick().then(() => revealTab(nextPane, "reveal", { focus: true }));
+          }
         }
       } else if (splitAction === "focus-next-group" || splitAction === "focus-prev-group") {
         const nextGroup = cycleSplitGroup(
@@ -4280,7 +4321,7 @@
         if (nextGroup) {
           zoomedPaneId = null;
           selectTab(nextGroup.targetPaneId);
-          void tick().then(() => revealTab(nextGroup.targetPaneId));
+          void tick().then(() => revealTab(nextGroup.targetPaneId, "reveal", { focus: true }));
         }
       } else if (splitAction.startsWith("focus-pane-")) {
         const slot = Number.parseInt(splitAction.slice("focus-pane-".length), 10);
@@ -4288,6 +4329,7 @@
         if (targetPane) {
           if (zoomedPaneId && zoomedPaneId !== targetPane) zoomedPaneId = null;
           selectTab(targetPane);
+          void tick().then(() => revealTab(targetPane, "reveal", { focus: true }));
         }
       } else if (
         splitAction === "focus-left" ||
@@ -4298,7 +4340,10 @@
         if (zoomedPaneId) zoomedPaneId = null;
         const dir = splitAction.slice("focus-".length) as "left" | "right" | "up" | "down";
         const neighbor = activeId ? adjacentPane(splitRoot, activeId, dir) : null;
-        if (neighbor) selectTab(neighbor);
+        if (neighbor) {
+          selectTab(neighbor);
+          void tick().then(() => revealTab(neighbor, "reveal", { focus: true }));
+        }
       }
       return true;
     }
@@ -4311,7 +4356,10 @@
     else if (chord === "close" && tabState.activeId) void requestClose(tabState.activeId);
     else if (chord === "next" || chord === "prev") {
       const next = cycleTab(tabState, chord === "next" ? 1 : -1).activeId;
-      if (next) selectTab(next);
+      if (next) {
+        selectTab(next);
+        void tick().then(() => revealTab(next, "reveal", { focus: true }));
+      }
     }
     return true;
   }
@@ -4328,7 +4376,7 @@
       closeChrome();
       event.preventDefault(); event.stopPropagation();
       if (sessionsWereOpen) restoreFocusTo(sessionListTrigger);
-      else if (activeId) revealTab(activeId);
+      else if (activeId) revealTab(activeId, "reveal", { focus: true });
       return;
     }
     if (handleSectionChord(event)) return;
@@ -4772,7 +4820,7 @@
     showShell();
     zoomedPaneId = null;
     selectTab(targetId);
-    void tick().then(() => revealTab(targetId));
+    void tick().then(() => revealTab(targetId, "reveal", { focus: true }));
   }
 
   function revealHiddenSplitUrgent() {
@@ -4780,9 +4828,9 @@
     zoomedPaneId = null;
     if (urgentId && tabState.tabs.some((tab) => tab.id === urgentId)) {
       selectTab(urgentId);
-      void tick().then(() => revealTab(urgentId));
+      void tick().then(() => revealTab(urgentId, "reveal", { focus: true }));
     } else if (activeId) {
-      void tick().then(() => revealTab(activeId));
+      void tick().then(() => revealTab(activeId, "reveal", { focus: true }));
     }
   }
 
@@ -4840,7 +4888,7 @@
       if (surface === "tab") {
         tabScroller?.querySelector<HTMLButtonElement>(`[id="terminal-tab-${id}"]`)?.focus();
       } else {
-        revealTab(id);
+        revealTab(id, "reveal", { focus: true });
       }
     });
   }
@@ -5195,7 +5243,7 @@
     }
     tabState = setTabInitialCommand(tabState, createdId, cleaned);
     showShell();
-    void tick().then(() => revealTab(createdId));
+    void tick().then(() => revealTab(createdId, "reveal", { focus: true }));
   }
 
   function openConsoleSnippetSplit(title: string, content: string): boolean {
@@ -5264,7 +5312,7 @@
       : null}
     onReturnToShell={() => {
       setSection("shell");
-      if (activeId) void tick().then(() => revealTab(activeId));
+      if (activeId) void tick().then(() => revealTab(activeId, "reveal", { focus: true }));
     }}
     findDisabled={!activeId || !repoPath || activeIsNonTerminal}
     onFind={() => activeId && sessions[activeId]?.openFind()}
@@ -5289,6 +5337,9 @@
     {onClose}
     bind:overflowEl={sessionListTrigger}
     bind:menuOpen={dockMenuOpen}
+    {terminalFocused}
+    {tabMovesFocus}
+    {focusShortcuts}
   />
   <!-- Header popovers float over the panes instead of pushing them down: a row inserted above
        the grid changes the grid's height, and every height change is a PTY resize (SIGWINCH),
@@ -5707,6 +5758,7 @@
                 return;
               }
               selectTab(tab.id);
+              void tick().then(() => revealTab(tab.id, "reveal", { focus: true }));
             }}
             ondblclick={() => startInlineRename(tab.id, "tab")}
             onkeydown={handleTabKey}
@@ -8244,6 +8296,13 @@
               onscreen={paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })}
               onTitle={(title) => (tabState = setTabTitle(tabState, tab.id, title))}
               onChord={handleChord}
+              onExitFocus={exitTerminalFocus}
+              onFocusChange={(focused) => {
+                if (focused) terminalFocused = true;
+                else if (tab.id === tabState.activeId) terminalFocused = false;
+              }}
+              {tabMovesFocus}
+              onTabMovesFocusChange={(enabled) => (tabMovesFocus = enabled)}
               onOpenFileSplit={(path, line, column, fallbackPath, extra) =>
                 Boolean(
                   openFileSplitFor(path, line, column, {
@@ -8263,7 +8322,7 @@
               onRunInNewShell={(cmd, sub) => void runCommandInNewSplitShell(tab.id, cmd, sub)}
               onAgentStatus={(st) => { tabAgentStatuses = { ...tabAgentStatuses, [tab.id]: st }; }}
               onPtyInput={(data, binary) => handlePanePtyInput(tab.id, data, binary)}
-              revealSelf={() => { showShell(); selectTab(tab.id); void tick().then(() => revealTab(tab.id)); }}
+              revealSelf={() => { showShell(); selectTab(tab.id); void tick().then(() => revealTab(tab.id, "reveal", { focus: true })); }}
               confirmCloseSelf={() => confirmClose(tab.id)}
               title={effectiveSessionTitle(tab, effectiveAgentStatuses[tab.id])}
               userNamed={Boolean(tab.userNamed)}

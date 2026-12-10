@@ -330,7 +330,7 @@
   import { settleKill, type KillOutcome } from "../terminal/killOrigin";
   import { CONTEXT_READ_MS, terminalDeadline } from "../terminal/inputQueue";
   import { foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
-  import { isEditingElsewhere } from "../keyboard/terminalFocus";
+  import { isEditingElsewhere, resolveTerminalFocusEscapeAction, terminalFocusShortcuts } from "../keyboard/terminalFocus";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
   import AgentComposer from "./AgentComposer.svelte";
@@ -527,6 +527,10 @@
     parentSessionId = null,
     childAlias = null,
     onGridChange = () => {},
+    onExitFocus,
+    onFocusChange,
+    tabMovesFocus = false,
+    onTabMovesFocusChange,
   }: {
     /** The repository tab hosting this session: its slot, its Sessions row, its close. */
     repoPath: string;
@@ -554,6 +558,14 @@
     childAlias?: string | null;
     /** The grid or the cell size changed: what a pane next to this one would hold is worth asking again. */
     onGridChange?: () => void;
+    /** Moves focus out of the terminal to the dock tab strip (or resize separator) without closing the dock. */
+    onExitFocus?: () => void;
+    /** Reports when xterm's helper textarea gains or loses keyboard focus. */
+    onFocusChange?: (focused: boolean) => void;
+    /** When true, Tab and Shift+Tab pass through xterm to move browser focus naturally (WCAG G21). */
+    tabMovesFocus?: boolean;
+    /** Called when the user toggles Tab-moves-focus mode via keyboard shortcut (default Ctrl+M). */
+    onTabMovesFocusChange?: (enabled: boolean) => void;
     active: boolean;
     /**
      * Whether the user can actually see this session right now — the selected
@@ -1701,6 +1713,26 @@
     // falls through to the shell untouched.
     created.attachCustomKeyEventHandler((event) => {
       if (event.type !== "keydown") return true;
+      const escapeAction = resolveTerminalFocusEscapeAction(event, {
+        tabMovesFocus: effectiveTabMovesFocus,
+        os: $hostPlatform.os,
+        keymapOverrides: $interfaceStore.keymapOverrides,
+      });
+      if (escapeAction === "toggle-tab-focus") {
+        event.preventDefault();
+        event.stopPropagation();
+        toggleTabMovesFocus();
+        return false;
+      }
+      if (escapeAction === "exit-focus") {
+        event.preventDefault();
+        event.stopPropagation();
+        exitTerminalFocus();
+        return false;
+      }
+      if (escapeAction === "passthrough-tab") {
+        return false;
+      }
       if (handleViewChord(event)) return false;
       return !onChord(event);
     });
@@ -2402,8 +2434,38 @@
   const linkedRunId = $derived(taskRunId ?? resume?.runId ?? null);
   const startingLabel = $derived(`Starting ${launcherLabel(launcher)}…`);
   const endedLabel = $derived(resumeOffer ? "This session was ended by a signal." : "This session ended.");
+  const focusHelpId = $derived(`terminal-focus-help-${tabId}`);
+  const focusShortcuts = $derived(terminalFocusShortcuts($hostPlatform.os, $interfaceStore.keymapOverrides));
+  const focusHelpText = $derived(
+    `Terminal input. Press ${focusShortcuts.exitFocus} to move focus to the terminal tab bar, ${focusShortcuts.toggleTabFocus} to toggle Tab key focus navigation, or ${focusShortcuts.toggleDock} to hide the terminal dock.`,
+  );
+  let localTabMovesFocus = $state(false);
+  const effectiveTabMovesFocus = $derived(onTabMovesFocusChange ? tabMovesFocus : localTabMovesFocus);
+  let focusModeAnnouncement = $state("");
   /** What the always-mounted live region says: spawning wins, as it does in the status row. */
-  const statusAnnouncement = $derived(spawning ? startingLabel : !error && exited ? endedLabel : "");
+  const statusAnnouncement = $derived(spawning ? startingLabel : !error && exited ? endedLabel : focusModeAnnouncement);
+
+  function toggleTabMovesFocus() {
+    const next = !effectiveTabMovesFocus;
+    if (onTabMovesFocusChange) onTabMovesFocusChange(next);
+    else localTabMovesFocus = next;
+    focusModeAnnouncement = next
+      ? `Tab moves focus enabled. Press Tab or Shift+Tab to leave the terminal, or ${focusShortcuts.toggleTabFocus} to send Tab to the shell.`
+      : `Tab moves focus disabled. Tab now goes to the terminal.`;
+  }
+
+  function exitTerminalFocus() {
+    term?.textarea?.blur();
+    if (onExitFocus) {
+      onExitFocus();
+      return;
+    }
+    const dock = container?.closest("[data-terminal-dock]");
+    const fallback =
+      dock?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]') ??
+      dock?.querySelector<HTMLElement>('[role="separator"]');
+    fallback?.focus({ preventScroll: true });
+  }
 
   /** Opens the task this tab's attempt belongs to, where a new attempt starts. */
   async function openOwnTask() {
@@ -2745,7 +2807,7 @@
   /** `reveal` is deciding the renderer and fits right after; a swap inside it must not fit first. */
   let revealingGpu = false;
 
-  export function reveal(cause: ResizeCause = "reveal") {
+  export function reveal(cause: ResizeCause = "reveal", options: { focus?: boolean } = {}) {
     // Decide the renderer first, then measure: a pane shown after its GPU hold
     // ran out would otherwise be fitted at DOM metrics and again, a frame later,
     // at WebGL's, which is two PTY resizes and two repaints of a full-screen
@@ -2765,6 +2827,7 @@
     // once: the box has its real size by then, and the observer's own fit for
     // the same change finds the grid already right.
     fits.settle(undefined, cause);
+    if (!options.focus) return;
     // The grid has no PTY behind it while the bypass prompt waits, so every
     // way back to this tab (Escape out of a menu, "View agent session", a
     // notification) lands on the prompt's safer answer instead.
@@ -2963,9 +3026,14 @@
 
   const hardenedHelpers = new WeakSet<HTMLTextAreaElement>();
   function hardenHelper(textarea: HTMLTextAreaElement) {
-    if (hardenedHelpers.has(textarea)) return;
-    applyHelperTextareaHardening(textarea);
-    hardenedHelpers.add(textarea);
+    if (!hardenedHelpers.has(textarea)) {
+      applyHelperTextareaHardening(textarea);
+      hardenedHelpers.add(textarea);
+    }
+    const existing = textarea.getAttribute("aria-describedby")?.split(/\s+/).filter(Boolean) ?? [];
+    if (!existing.includes(focusHelpId)) {
+      textarea.setAttribute("aria-describedby", [...existing, focusHelpId].join(" "));
+    }
   }
 
   onMount(() => {
@@ -2980,8 +3048,20 @@
     // After xterm's own keydown (a capture listener on the same textarea,
     // registered later, runs after it): what xterm actually did, not a guess.
     const onXtermKeydown = (event: Event) => eraseGuard.observe(event.defaultPrevented);
+    let helperHasFocus = false;
+    const onHelperFocus = () => {
+      helperHasFocus = true;
+      onFocusChange?.(true);
+    };
     // No keyup arrives for a key held while focus leaves.
-    const onHelperBlur = () => eraseGuard.reset();
+    // Defer parent focus state update via microtask because browsers can fire
+    // synchronous blur events while Svelte is removing a focused textarea.
+    const onHelperBlur = () => {
+      eraseGuard.reset();
+      if (!helperHasFocus) return;
+      helperHasFocus = false;
+      queueMicrotask(() => onFocusChange?.(false));
+    };
     let observedHelper: HTMLTextAreaElement | null = null;
     /**
      * The canvas reports a lost context the moment it happens. The addon's own
@@ -3236,8 +3316,10 @@
       });
       const helper = t?.textarea ?? null;
       if (helper) {
+        hardenHelper(helper);
         observedHelper = helper;
         helper.addEventListener("keydown", onXtermKeydown, true);
+        helper.addEventListener("focus", onHelperFocus);
         helper.addEventListener("blur", onHelperBlur);
       }
       stopResize = observeResize(host, () => {
@@ -3311,8 +3393,13 @@
         host.removeEventListener("contextmenu", onViewportContextMenu);
       }
       observedHelper?.removeEventListener("keydown", onXtermKeydown, true);
+      observedHelper?.removeEventListener("focus", onHelperFocus);
       observedHelper?.removeEventListener("blur", onHelperBlur);
       observedHelper = null;
+      if (helperHasFocus) {
+        helperHasFocus = false;
+        queueMicrotask(() => onFocusChange?.(false));
+      }
       for (const timer of armTimers) clearTimeout(timer);
       armTimers.clear();
       unlistenPeerInbox?.();
@@ -3904,6 +3991,7 @@
        a status inserted together with its words is mostly left unread. The
        visible row below is hidden from assistive technology to match. -->
   <span class="sr-only" role="status" aria-live="polite" data-terminal-announcer>{statusAnnouncement}</span>
+  <span id={focusHelpId} class="sr-only" data-terminal-focus-help>{focusHelpText}</span>
   <div class="flex-1 min-h-0 relative p-2">
     <!-- `isolate`: xterm stacks its own layers with z-indexes (WebGL's
          full-size link canvas is z-index 2). Contained here, none of them can

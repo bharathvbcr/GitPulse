@@ -121,10 +121,16 @@ describe("rebinding is judged in one place", () => {
     }
     expect(byId["zen.toggle"].chord).toBe("⌥⇧Z");
     expect(byId["view.work"].overridden).toBe(true);
-    // No resolved binding is a bare key or Escape.
+    // No resolved binding is a bare key or an unshifted Escape override.
     for (const b of resolved) {
       const parsed = parseChord(b.chord, "macos");
-      expect(parsed && parsed.key !== "esc").toBe(true);
+      expect(parsed).not.toBeNull();
+      if (b.id === "terminal.exitFocus") {
+        expect(parsed?.key).toBe("esc");
+        expect(parsed?.shift).toBe(true);
+      } else {
+        expect(parsed?.key !== "esc").toBe(true);
+      }
     }
   });
 
@@ -217,6 +223,19 @@ describe("built-in defaults keep the leniency the app always had", () => {
     expect(hits("palette.open", ev("k", { ctrlKey: true }))).toBe(true);
     expect(hits("palette.open", ev("K", { metaKey: true, shiftKey: true }))).toBe(true);
     expect(hits("shortcuts.open", ev("/", { ctrlKey: true }))).toBe(true);
+  });
+
+  it("registers terminal.toggleTabFocus (Ctrl+M) and terminal.exitFocus (Shift+Escape) and allows rebinding Ctrl+M", () => {
+    expect(hits("terminal.toggleTabFocus", ev("m", { ctrlKey: true }))).toBe(true);
+    expect(hits("terminal.exitFocus", ev("Escape", { shiftKey: true }))).toBe(true);
+    expect(hits("terminal.exitFocus", ev("Escape", {}))).toBe(false);
+
+    const rebound = resolveKeymap({ "terminal.toggleTabFocus": "Ctrl+Shift+M" }, "linux");
+    const toggle = rebound.find((b) => b.id === "terminal.toggleTabFocus");
+    expect(toggle?.overridden).toBe(true);
+    expect(toggle?.chord).toBe("Ctrl+Shift+M");
+    expect(eventMatchesBinding(ev("M", { ctrlKey: true, shiftKey: true }), toggle!, "linux")).toBe(true);
+    expect(eventMatchesBinding(ev("m", { ctrlKey: true }), toggle!, "linux")).toBe(false);
   });
 
   it("toggles the dock with Ctrl and any Shift, but not with Alt or Cmd", () => {
