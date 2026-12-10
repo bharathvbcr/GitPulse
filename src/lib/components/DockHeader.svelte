@@ -9,7 +9,7 @@
    * piece of state it keeps is whether its own menu is open (bindable, so the
    * panel can close it with the other chrome).
    */
-  import { tick } from "svelte";
+  import { tick, type Snippet } from "svelte";
   import {
     Bot,
     ChevronDown,
@@ -97,6 +97,7 @@
     onFindSession?: () => void;
     expanded?: boolean;
     onToggleExpanded?: () => void;
+    dockResizeAction?: Snippet;
     onPopout?: () => void;
     onClose?: () => void;
     /** The ⋯ button: the panel restores focus here when the session list closes. */
@@ -147,6 +148,7 @@
     onFindSession,
     expanded = false,
     onToggleExpanded,
+    dockResizeAction,
     onPopout,
     onClose,
     overflowEl = $bindable(null),
@@ -426,6 +428,9 @@
       >
         {#if expanded}<Minimize2 size={13} />{:else}<Maximize2 size={13} />{/if}
       </button>
+    {/if}
+    {#if dockResizeAction}
+      {@render dockResizeAction()}
     {/if}
     {#if onClose}
       <button

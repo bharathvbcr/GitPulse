@@ -1,5 +1,9 @@
 <script lang="ts">
-  import { tick, untrack, type Snippet } from "svelte";
+  import { getContext, tick, untrack, type Snippet } from "svelte";
+  import {
+    FILE_TREE_COLUMN_RESIZE_KEY,
+    type FileTreeColumnResizeContext,
+  } from "../../files/fileTreeColumnContext";
   import { densityStore } from "../../stores/densityStore";
   import { rowHeight } from "../../ui/density";
   import { currentRepoPath, repoStore, type FileStatus } from "../../stores/repoStore";
@@ -148,6 +152,8 @@
     /** A host row (the shared "Open in" control) drawn on its own line above the filter. */
     toolbarRow?: Snippet;
   } = $props();
+
+  const columnResizeAction = getContext<FileTreeColumnResizeContext | undefined>(FILE_TREE_COLUMN_RESIZE_KEY);
 
   const EMPTY_STATUSES: readonly FileStatus[] = [];
   const baseRepoPath = $derived(repoPath ?? $currentRepoPath);
@@ -1543,9 +1549,14 @@
       >
         <SlidersHorizontal size={13} />
       </button>
-      {#if headerActions}
+      {#if headerActions || columnResizeAction}
         <span class="mx-0.5 h-4 w-px bg-edge shrink-0" aria-hidden="true"></span>
-        {@render headerActions()}
+        {#if columnResizeAction}
+          {@render columnResizeAction()}
+        {/if}
+        {#if headerActions}
+          {@render headerActions()}
+        {/if}
       {/if}
     </div>
       </div>

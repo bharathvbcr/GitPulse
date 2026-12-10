@@ -373,3 +373,41 @@ describe("typeAheadIndex", () => {
     expect(typeAheadIndex(items, "b", -99)).toBe(0);
   });
 });
+
+describe("single-step reorder items (Move up / Move down)", () => {
+  it("exposes Move up and Move down for a single card and disables them at boundaries", () => {
+    const mid = taskMenuItems({ cards: [card()], canMoveUp: true, canMoveDown: true });
+    expect(mid.find((item) => item.id === "move-up")).toMatchObject({
+      label: "Move up",
+      action: { kind: "moveUp" },
+      disabled: false,
+    });
+    expect(mid.find((item) => item.id === "move-down")).toMatchObject({
+      label: "Move down",
+      action: { kind: "moveDown" },
+      disabled: false,
+    });
+
+    const top = taskMenuItems({ cards: [card()], canMoveUp: false, canMoveDown: true });
+    expect(top.find((item) => item.id === "move-up")?.disabled).toBe(true);
+    expect(top.find((item) => item.id === "move-down")?.disabled).toBe(false);
+
+    const bottom = taskMenuItems({ cards: [card()], canMoveUp: true, canMoveDown: false });
+    expect(bottom.find((item) => item.id === "move-up")?.disabled).toBe(false);
+    expect(bottom.find((item) => item.id === "move-down")?.disabled).toBe(true);
+  });
+
+  it("disables Move up and Move down when reorderLocked or busy is true, and omits them for multi-card selection", () => {
+    const locked = taskMenuItems({ cards: [card()], canMoveUp: true, canMoveDown: true, reorderLocked: true });
+    expect(locked.find((item) => item.id === "move-up")?.disabled).toBe(true);
+    expect(locked.find((item) => item.id === "move-down")?.disabled).toBe(true);
+
+    const busy = taskMenuItems({ cards: [card()], canMoveUp: true, canMoveDown: true, busy: true });
+    expect(busy.find((item) => item.id === "move-up")?.disabled).toBe(true);
+    expect(busy.find((item) => item.id === "move-down")?.disabled).toBe(true);
+
+    const multi = taskMenuItems({ cards: [card({ id: "a" }), card({ id: "b" })] });
+    expect(multi.find((item) => item.id === "move-up")).toBeUndefined();
+    expect(multi.find((item) => item.id === "move-down")).toBeUndefined();
+  });
+});

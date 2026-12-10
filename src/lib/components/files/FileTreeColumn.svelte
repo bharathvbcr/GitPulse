@@ -1,10 +1,11 @@
 <script lang="ts">
-  import type { Snippet } from "svelte";
+  import { onDestroy, setContext, type Snippet } from "svelte";
   import type { Attachment } from "svelte/attachments";
-  import { onDestroy } from "svelte";
   import { get } from "svelte/store";
   import { observeResize } from "../../dom/observeResize";
   import { LAYERS } from "../../ui/layers";
+  import PaneResizeMenu from "../PaneResizeMenu.svelte";
+  import { FILE_TREE_COLUMN_RESIZE_KEY } from "../../files/fileTreeColumnContext";
   import {
     FILE_TREE_DEFAULT_WIDTH,
     FILE_TREE_MIN_WIDTH,
@@ -128,7 +129,27 @@
     if (!dragMoved) return;
     fileTreeColumn.setWidth(get(fileTreeColumn), lastPaneWidth, lastReserve);
   });
+
+  setContext(FILE_TREE_COLUMN_RESIZE_KEY, columnResizeMenu);
 </script>
+
+{#snippet columnResizeMenu()}
+  <PaneResizeMenu
+    label="Resize file tree"
+    value={displayed}
+    min={FILE_TREE_MIN_WIDTH}
+    max={maxWidth}
+    defaultValue={FILE_TREE_DEFAULT_WIDTH}
+    step={FILE_TREE_RESIZE_STEP}
+    orientation="horizontal"
+    align="end"
+    testid="file-tree-column-resize-menu"
+    onChange={(next) => {
+      rememberPane();
+      fileTreeColumn.setWidth(next, paneWidth, reserve);
+    }}
+  />
+{/snippet}
 
 <!-- Explorer mounts this; Blame renders beside it in the editor pane and
      owns no tree. The width lives in `fileTreeColumn`, so it persists. -->

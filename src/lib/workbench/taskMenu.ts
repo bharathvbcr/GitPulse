@@ -16,6 +16,8 @@ export type TaskMenuIcon =
   | "id"
   | "brief"
   | "move"
+  | "moveUp"
+  | "moveDown"
   | "priority"
   | "due"
   | "owner"
@@ -50,6 +52,8 @@ export type TaskMenuAction =
   | { kind: "copyBrief" }
   | { kind: "copyAgent" }
   | { kind: "move"; status: TaskStatus }
+  | { kind: "moveUp" }
+  | { kind: "moveDown" }
   | { kind: "priority"; priority: 0 | 1 | 2 | 3 }
   | { kind: "due"; choice: TaskDueChoice }
   | { kind: "owner"; owner: string | null }
@@ -328,6 +332,12 @@ export function taskMenuItems(options: {
   canHandoff?: boolean;
   /** False while no repository is registered, so there is no remote to file on. */
   canFileIssue?: boolean;
+  /** True when the single card can move up one slot in its column. */
+  canMoveUp?: boolean;
+  /** True when the single card can move down one slot in its column. */
+  canMoveDown?: boolean;
+  /** True when the board sort locks manual column reordering. */
+  reorderLocked?: boolean;
 }): TaskMenuItem[] {
   const cards = options.cards.filter((card) => isTaskId(card.id) && isRevision(card.revision));
   const busy = options.busy === true;
@@ -417,12 +427,31 @@ export function taskMenuItems(options: {
     items.push({ id: "copy-brief", label: "Saved brief", action: { kind: "copyBrief" }, icon: "brief", group: "copy", disabled: busy });
   }
 
+  if (single) {
+    const locked = options.reorderLocked === true;
+    items.push({
+      id: "move-up",
+      label: "Move up",
+      action: { kind: "moveUp" },
+      icon: "moveUp",
+      separatorBefore: true,
+      disabled: busy || locked || options.canMoveUp === false,
+    });
+    items.push({
+      id: "move-down",
+      label: "Move down",
+      action: { kind: "moveDown" },
+      icon: "moveDown",
+      disabled: busy || locked || options.canMoveDown === false,
+    });
+  }
+
   items.push({
     id: "move-menu",
     label: "Move to…",
     action: { kind: "submenu", submenu: "move" },
     icon: "move",
-    separatorBefore: true,
+    separatorBefore: !single,
     disabled: busy,
   });
   for (const status of STATUSES) {

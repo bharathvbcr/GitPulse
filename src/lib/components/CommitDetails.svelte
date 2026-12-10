@@ -50,6 +50,7 @@
   // `import type` is erased, so this pulls in no store at runtime.
   import type { SelectedCommitDetails as CommitDetailsPayload } from "../stores/graphStore";
   import FreshnessBadge from "./FreshnessBadge.svelte";
+  import PaneResizeMenu from "./PaneResizeMenu.svelte";
   import type { ProvenanceFreshness } from "../provenance/types";
   import { interfaceStore } from "../stores/interfaceStore";
   import { observeResize } from "../dom/observeResize";
@@ -515,6 +516,18 @@
         >
           <Bug size={13} /> Suspects since
         </button>
+        <PaneResizeMenu
+          label="Resize the commit details pane"
+          value={paneHeight}
+          min={COMMIT_PANE_BOUNDS.min}
+          max={paneCeiling}
+          defaultValue={COMMIT_PANE_BOUNDS.fallback}
+          step={COMMIT_PANE_RESIZE_STEP}
+          orientation="vertical"
+          align="end"
+          testid="commit-details-resize-menu"
+          onChange={(next) => interfaceStore.setCommitPaneHeight(next)}
+        />
       </div>
     </div>
 

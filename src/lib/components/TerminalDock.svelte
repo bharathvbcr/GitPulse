@@ -59,8 +59,10 @@
   import { listFolderFiles } from "../files/repoListing";
   import { worktreeSetupNotices } from "../branches/types";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
+  import PaneResizeMenu from "./PaneResizeMenu.svelte";
   import {
     TERMINAL_DOCK_BOUNDS,
+    TERMINAL_DOCK_DEFAULT_HEIGHT,
     TERMINAL_DOCK_MAX_HEIGHT,
     TERMINAL_DOCK_MIN_HEIGHT,
     TERMINAL_DOCK_RESIZE_STEP,
@@ -575,11 +577,32 @@
         : ''}"
     ></div>
 
+    {#snippet dockResizeAction()}
+      {#if overlay || $interfaceStore.terminalDockPosition !== "right"}
+        <PaneResizeMenu
+          label="Resize the dock"
+          value={height}
+          min={TERMINAL_DOCK_MIN_HEIGHT}
+          max={heightCeiling}
+          defaultValue={TERMINAL_DOCK_DEFAULT_HEIGHT}
+          step={TERMINAL_DOCK_RESIZE_STEP}
+          orientation="vertical"
+          align="end"
+          testid="terminal-dock-resize-menu"
+          onChange={(next) => {
+            if (expanded) expanded = false;
+            interfaceStore.setTerminalDockHeight(clampTerminalDockHeight(next));
+          }}
+        />
+      {/if}
+    {/snippet}
+
     {#if hostedTabs.length === 0}
     <div class="h-7 shrink-0 px-2.5 flex items-center gap-2 select-none">
       <PanelBottom size={12} class="text-accent shrink-0" />
       <span class="text-meta font-medium text-textPrimary">Dock</span>
       <div class="flex-1"></div>
+      {@render dockResizeAction()}
       <button
         type="button"
         onclick={onClose}
@@ -613,6 +636,7 @@
               onToggleExpanded: () => (expanded = !expanded),
               dockMode: overlay ? "overlay" : "docked",
               onToggleDockMode: () => panelModes.toggle("dock"),
+              dockResizeAction,
               onGoToSession: goToSession,
               onOpenInCodeView: openInCodeView,
               onOpenExternalInCodeView: openExternalInCodeView,

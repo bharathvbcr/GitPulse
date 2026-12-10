@@ -11,7 +11,7 @@
    * whose patch against HEAD is read only when opened. Nothing here claims a
    * shell or editor change was the agent's.
    */
-  import { untrack } from "svelte";
+  import { untrack, type Snippet } from "svelte";
   import { FileCodeCorner, FilePlusCorner, FileMinusCorner, ShieldQuestionMark, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
   import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
@@ -30,6 +30,7 @@
     focus = $bindable(null),
     turn = $bindable(null),
     onHide,
+    headerActions,
   }: {
     thread: ThreadState;
     root: string | null;
@@ -39,6 +40,7 @@
     /** The turn shown; null follows the newest turn that changed anything. */
     turn?: number | null;
     onHide: () => void;
+    headerActions?: Snippet;
   } = $props();
 
   let wholeThread = $state(false);
@@ -180,6 +182,9 @@
       <button class="gp-seg-btn" data-active={!wholeThread} onclick={() => (wholeThread = false)}>Turn</button>
       <button class="gp-seg-btn" data-active={wholeThread} onclick={() => (wholeThread = true)}>Thread</button>
     </div>
+    {#if headerActions}
+      {@render headerActions()}
+    {/if}
     <button class="gp-icon-btn" aria-label="Hide changes" title="Hide changes" onclick={onHide}>
       <PanelRightClose size={14} aria-hidden="true" />
     </button>

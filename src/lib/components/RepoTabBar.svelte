@@ -2193,8 +2193,34 @@
         }}
       />
       <span class="gp-menu-sep" aria-hidden="true"></span>
-      <!-- One step left or right is Ctrl+Shift+←/→, the palette, or a drag;
-           only the jumps to either end live here. -->
+      <!-- Single-step moves pair with Move to start/end so single-pointer
+           users can reorder tabs without dragging or chorded shortcuts. -->
+      <button
+        role="menuitem"
+        class="gp-menu-item {canMoveLeft ? '' : 'opacity-40 pointer-events-none'}"
+        aria-disabled={!canMoveLeft}
+        onclick={() => {
+          if (!canMoveLeft) return;
+          moveFocusedTabBy(tab.id, -1);
+          closeMenu();
+        }}
+      >
+        <ChevronRight size={12} class="shrink-0 rotate-180 text-textMuted" />
+        <span>Move left</span>
+      </button>
+      <button
+        role="menuitem"
+        class="gp-menu-item {canMoveRight ? '' : 'opacity-40 pointer-events-none'}"
+        aria-disabled={!canMoveRight}
+        onclick={() => {
+          if (!canMoveRight) return;
+          moveFocusedTabBy(tab.id, 1);
+          closeMenu();
+        }}
+      >
+        <ChevronRight size={12} class="shrink-0 text-textMuted" />
+        <span>Move right</span>
+      </button>
       <button
         role="menuitem"
         class="gp-menu-item {canMoveLeft ? '' : 'opacity-40 pointer-events-none'}"

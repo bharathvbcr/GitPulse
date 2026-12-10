@@ -2,7 +2,7 @@
   import { composeMaviThread, showMaviThread } from "../mavi/navigate";
   import { continueInMavi } from "../mavi/handoff";
   import { MAVI_MODES } from "../mavi/client";
-  import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack, type Snippet } from "svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
   import { accessibleName } from "../ui/accessibleName";
@@ -105,6 +105,11 @@
   import TerminalFilePane from "./TerminalFilePane.svelte";
   import ExplorerRail from "./files/ExplorerRail.svelte";
   import DockHeader from "./DockHeader.svelte";
+  import PaneResizeMenu from "./PaneResizeMenu.svelte";
+  import {
+    findSplitPaneResizeInfo,
+    splitBranchRatioForPanePercent,
+  } from "../terminal/splitPaneResize";
   import DockAgentsSection, { type DockAgentRow } from "./DockAgentsSection.svelte";
   import DockConsoleSection, { type ConsoleExecutionEntry } from "./DockConsoleSection.svelte";
   import {
@@ -324,6 +329,7 @@
     onToggleExpanded,
     dockMode = "docked",
     onToggleDockMode,
+    dockResizeAction,
     onGoToSession,
     onOpenInCodeView,
     onOpenExternalInCodeView,
@@ -342,6 +348,7 @@
     /** Whether the dock floats over the view or takes its own row; the dock owns the choice. */
     dockMode?: "docked" | "overlay";
     onToggleDockMode?: () => void;
+    dockResizeAction?: Snippet;
     /**
      * Brings a session from the cross-repository Sessions list on screen,
      * switching repository tabs when it lives in another one.
@@ -5352,6 +5359,7 @@
     onFindSession={() => (sessionSearchOpen ? closeChrome() : openSessionSearch())}
     {expanded}
     {onToggleExpanded}
+    {dockResizeAction}
     onPopout={() => void openPopoutWindow("terminal", repoPath)}
     {onClose}
     bind:overflowEl={sessionListTrigger}
@@ -7827,6 +7835,18 @@
                     <Maximize2 size={12} />
                   </button>
                 {/if}
+                <PaneResizeMenu
+                  label="Resize file explorer sidebar"
+                  value={explorerSidebarWidth}
+                  min={TERMINAL_EXPLORER_WIDTH_MIN}
+                  max={TERMINAL_EXPLORER_WIDTH_MAX}
+                  defaultValue={TERMINAL_EXPLORER_WIDTH_DEFAULT}
+                  step={24}
+                  orientation="horizontal"
+                  align="end"
+                  testid="terminal-explorer-resize-menu"
+                  onChange={(next) => terminalExplorerSidebar.setWidth(next)}
+                />
                 <button
                   type="button"
                   class="gp-icon-btn"
@@ -8200,6 +8220,41 @@
                   <span class="split-pane-active-marker gp-chip shrink-0" data-tone="accent" data-testid="terminal-split-active-badge">
                     Active
                   </span>
+                {/if}
+                {#if splitRoot && zoomedPaneId !== tab.id}
+                  {@const splitResize = findSplitPaneResizeInfo(splitRoot, tab.id)}
+                  {#if splitResize}
+                    <PaneResizeMenu
+                      label={splitResize.direction === "row"
+                        ? `Resize ${tabLabel(tab)} pane width`
+                        : `Resize ${tabLabel(tab)} pane height`}
+                      value={Math.round(splitResize.paneFraction * 100)}
+                      min={15}
+                      max={85}
+                      defaultValue={50}
+                      compactValue={35}
+                      wideValue={65}
+                      step={5}
+                      unit="%"
+                      orientation={splitResize.direction === "row" ? "horizontal" : "vertical"}
+                      align="end"
+                      testid="terminal-split-resize-menu"
+                      onChange={(next) => {
+                        if (!splitRoot) return;
+                        setActiveSplitTree(
+                          resizeBranch(
+                            splitRoot,
+                            splitResize.branchId,
+                            splitBranchRatioForPanePercent(splitResize.side, next),
+                          ),
+                        );
+                      }}
+                      onReset={() => {
+                        if (!splitRoot) return;
+                        setActiveSplitTree(equalizeSplits(splitRoot, splitResize.branchId));
+                      }}
+                    />
+                  {/if}
                 {/if}
                 <button
                   type="button"

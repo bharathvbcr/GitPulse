@@ -61,6 +61,7 @@
   import VirtualList from "./VirtualList.svelte";
   import LazyView from "./LazyView.svelte";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
+  import PaneResizeMenu from "./PaneResizeMenu.svelte";
   import { panelId, tabId } from "../dom/tablist";
   import { formatPathParts } from "../files/formatPath";
   import { hasUnstagedChanges, statusForSide, summarizeStatuses, uniqueRowKeys } from "../files/fileStatus";
@@ -596,6 +597,18 @@
         </span>
       </div>
       <div class="flex items-center shrink-0">
+        <PaneResizeMenu
+          label="Resize sidebar"
+          value={$layoutStore.width}
+          min={SIDEBAR_MIN_WIDTH}
+          max={SIDEBAR_MAX_WIDTH}
+          defaultValue={SIDEBAR_DEFAULT_WIDTH}
+          step={SIDEBAR_RESIZE_STEP}
+          orientation="horizontal"
+          align="end"
+          testid="sidebar-resize-menu"
+          onChange={(next) => layoutStore.setWidth(next)}
+        />
         <button
           type="button"
           onclick={toggleMode}
