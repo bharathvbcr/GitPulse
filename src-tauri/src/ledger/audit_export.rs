@@ -6,6 +6,11 @@
 //! - Re-redacts every exported string field through [`crate::ledger::redact::text`]
 //!   before formatting JSON, CSV, NDJSON, OCSF, or CEF.
 //! - Includes per-event SHA-256 hash chain proofs (`chain_seq`, `prev_sha256`, `row_sha256`).
+//! - Neutralizes leading CSV formula characters (`=`, `+`, `-`, `@`, `\t`, `\r`, `\n`)
+//!   to prevent spreadsheet formula injection.
+//! - Paired with [`crate::commands::export::ExportKind::AuditExport`] and
+//!   [`crate::commands::export::ExportKind::AuditExportCsv`] so the webview never
+//!   picks an arbitrary filesystem write path.
 
 use crate::ipc_error::CommandError;
 use crate::ledger::{
