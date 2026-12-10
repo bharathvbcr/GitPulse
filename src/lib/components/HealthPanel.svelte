@@ -145,7 +145,7 @@
   } from "../terminal/runResult";
   import { reportPanelError } from "../diagnostics/report";
   import { getCodeintelStatus, getDeadSymbols } from "../codeintel/client";
-  import type { CodeintelDeadSymbol, CodeintelStatus } from "../codeintel/types";
+  import { unverifiedSourceFreshness, type CodeintelDeadSymbol, type CodeintelStatus } from "../codeintel/types";
   import Skeleton from "./Skeleton.svelte";
   import MissingToolNotice from "./MissingToolNotice.svelte";
 
@@ -821,6 +821,7 @@
               available: false,
               db_path: "",
               reason: codegraphReadError,
+              source_freshness: unverifiedSourceFreshness("the code graph status could not be read"),
             };
       if (deps.status === "fulfilled") {
         healthCache.set(repoPath, {
@@ -843,7 +844,12 @@
       deadSymbolsIncomplete = null;
       deadSymbolsReason = formatError(err);
       codegraphReadError = formatError(err);
-      codegraph = { available: false, db_path: "", reason: codegraphReadError };
+      codegraph = {
+        available: false,
+        db_path: "",
+        reason: codegraphReadError,
+        source_freshness: unverifiedSourceFreshness("the code graph status could not be read"),
+      };
     } finally {
       if (guard.isLive()) loading = false;
     }

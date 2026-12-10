@@ -54,7 +54,7 @@ function snapshot(items: WorktreeSummary[], agentsOk: boolean, agentsTruncated: 
           unscanned_worktrees: collision === "partial" ? 1 : 0, failed_worktrees: 0, truncated: false, shared_worktree_files: 0, shared_worktrees: [], sessions_ok: true, sessions_error: "", items: [],
         },
     ledger: ledgerStatus({ recording: true, path: "", dropped: 0, error: "", error_code: "" }),
-    codeintel: { available: false, db_path: "" },
+    codeintel: { available: false, db_path: "", source_freshness: { fresh: null } },
   };
 }
 

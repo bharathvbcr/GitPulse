@@ -64,7 +64,7 @@ export function snapshot(fields: Partial<InsightsSnapshot> = {}): InsightsSnapsh
       shared_worktree_files: 0, shared_worktrees: [], sessions_ok: true, sessions_error: "",
     },
     ledger: ledgerStatus({ recording: true, path: "", dropped: 0, error: "", error_code: "" }),
-    codeintel: { available: false, db_path: "" },
+    codeintel: { available: false, db_path: "", source_freshness: { fresh: null } },
     ...fields,
     worktrees,
   };

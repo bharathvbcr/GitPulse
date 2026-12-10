@@ -97,6 +97,7 @@ const graph: CodeintelStatus = {
   total_files: 10,
   total_symbols: 20,
   total_edges: 30,
+  source_freshness: { fresh: true },
 };
 
 /** Everything established and clean: the one input that may claim an all-clear. */

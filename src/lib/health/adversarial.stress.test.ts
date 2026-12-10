@@ -448,7 +448,14 @@ describe("coverage gaps stay total on hostile issue lists", () => {
  * numbers, and saturation.
  */
 describe("the verdict stays total and stays honest", () => {
-  const graph = { available: true, db_path: "/x", total_files: 1, total_symbols: 1, total_edges: 1 };
+  const graph = {
+    available: true,
+    db_path: "/x",
+    total_files: 1,
+    total_symbols: 1,
+    total_edges: 1,
+    source_freshness: { fresh: true },
+  };
   const liveDeadCode = {
     available: true,
     reason: null,
@@ -540,7 +547,7 @@ describe("the verdict stays total and stays honest", () => {
       { available: false, cli_present: false, is_github_remote: true, slug: "o/r", alerts: [], truncated: false, error: "no gh" },
       { available: true, cli_present: true, is_github_remote: true, slug: "o/r", alerts: [{ severity: "low" }], truncated: false, error: null },
     ];
-    const graphs = [graph, null, { available: false, db_path: "", reason: "none" }];
+    const graphs = [graph, null, { available: false, db_path: "", reason: "none", source_freshness: { fresh: null } }];
     const deads = [
       liveDeadCode,
       { ...liveDeadCode, available: false, reason: "budget" },
