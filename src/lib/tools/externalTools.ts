@@ -157,8 +157,15 @@ export interface LadderAssessment {
  * Only a *present* devmap notifies: if it is still missing nothing has
  * changed, and re-running initialization on every probe would be pure cost.
  */
-export async function getExternalToolsStatus(): Promise<ToolsStatus> {
-  const status = await invoke<ToolsStatus>("cmd_external_tools_status");
+export async function getExternalToolsStatus(options?: {
+  forceRefresh?: boolean;
+}): Promise<ToolsStatus> {
+  const status =
+    options?.forceRefresh === undefined
+      ? await invoke<ToolsStatus>("cmd_external_tools_status")
+      : await invoke<ToolsStatus>("cmd_external_tools_status", {
+          forceRefresh: options.forceRefresh,
+        });
   if (status?.devmap?.installed) autoInit.onToolsChanged();
   return status;
 }

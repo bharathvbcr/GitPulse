@@ -7,6 +7,7 @@ import type { OperationState, RepoOperation } from "./operation";
 import type { createSessionBook } from "./sessionBook";
 import { parseStashList, type StashEntry } from "./stash";
 import type {
+  BatchResolveItem,
   BranchStatsReport,
   FileStatus,
   RepoSession,
@@ -223,6 +224,22 @@ export function createHydrationController(deps: HydrationDeps) {
 
   async function resolvePath(path: string): Promise<ResolvedRepo> {
     return invokeFn<ResolvedRepo>("cmd_resolve_repo", { repoPath: path });
+  }
+
+  /**
+   * Resolves a list of repository paths in one batched IPC call, preserving
+   * input order. Returns `null` only when the backend returns a non-array
+   * payload (e.g. legacy test mocks that do not implement the batch command).
+   */
+  async function resolvePathsBatch(
+    paths: readonly string[],
+  ): Promise<BatchResolveItem[] | null> {
+    if (paths.length === 0) return [];
+    const results = await invokeFn<BatchResolveItem[] | undefined>(
+      "cmd_resolve_repos_batch",
+      { repoPaths: [...paths] },
+    );
+    return Array.isArray(results) ? results : null;
   }
 
   function resolvedFields(id: string, resolved: ResolvedRepo) {
@@ -701,6 +718,7 @@ export function createHydrationController(deps: HydrationDeps) {
     loadMetadataFacet,
     loadSnapshot,
     resolvePath,
+    resolvePathsBatch,
     resolvedFields,
     withCarriedChurn,
     learnFamily,

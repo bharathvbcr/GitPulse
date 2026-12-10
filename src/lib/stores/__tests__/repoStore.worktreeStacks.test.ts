@@ -24,13 +24,30 @@ function commonDirFor(path: string): string {
 }
 
 function makeInvoke(overrides: Partial<Record<string, InvokeFn>> = {}): InvokeFn {
-  return async (cmd, args) => {
+  const invokeFn: InvokeFn = async (cmd, args) => {
     const override = overrides[cmd];
     if (override) return override(cmd, args);
     const path = String(args?.repoPath ?? "");
     switch (cmd) {
       case "cmd_resolve_repo":
         return { path, name: path.split("/").pop(), is_bare: false, common_dir: commonDirFor(path) } as never;
+      case "cmd_resolve_repos_batch": {
+        const paths = (args?.repoPaths as string[] | undefined) ?? [];
+        return Promise.all(
+          paths.map(async (itemPath) => {
+            try {
+              const resolved = await invokeFn("cmd_resolve_repo", { repoPath: itemPath });
+              return { path: itemPath, resolved };
+            } catch (err) {
+              const ipc =
+                err instanceof IpcError
+                  ? { kind: err.kind, message: err.message, detail: err.detail }
+                  : { kind: "unclassified", message: err instanceof Error ? err.message : String(err) };
+              return { path: itemPath, error: ipc };
+            }
+          }),
+        ) as never;
+      }
       case "cmd_list_branches":
       case "cmd_get_status":
         return [] as never;
@@ -51,6 +68,7 @@ function makeInvoke(overrides: Partial<Record<string, InvokeFn>> = {}): InvokeFn
         throw new Error(`unexpected command ${cmd}`);
     }
   };
+  return invokeFn;
 }
 
 function makeStore(invoke: InvokeFn = makeInvoke()) {

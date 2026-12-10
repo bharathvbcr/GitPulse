@@ -96,10 +96,9 @@
   import DropOverlay from "./lib/components/DropOverlay.svelte";
   import {
     dismissFirstRun,
+    initToolsOnLaunch,
     onboardingStore,
     openSetupWizard,
-    refreshToolConfig,
-    refreshToolsStatus,
   } from "./lib/tools/onboardingStore";
 
   const showFirstRunCard = onboardingStore.showFirstRunCard;
@@ -852,8 +851,7 @@
     const openToolsSetup = () => openSetupWizard("devmap", "explain");
     window.addEventListener("gitpulse:setup-tools", openToolsSetup);
     track(() => window.removeEventListener("gitpulse:setup-tools", openToolsSetup));
-    void refreshToolsStatus();
-    void refreshToolConfig();
+    void initToolsOnLaunch();
 
     let appBracketPrefix: "[" | "]" | null = null;
     let appBracketTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1378,11 +1376,19 @@
         routeRepoChange(repo, polled, blocked, { ...fileDerivedTargets, repoState: () => {} });
       }),
     );
+    let resolveMainReady!: () => void;
+    const mainReadyPromise = new Promise<void>((resolve) => {
+      resolveMainReady = resolve;
+    });
+    const releaseBackgroundHydration = () => {
+      if (!listeners.disposed) resolveMainReady();
+    };
     const bootPromise = runBootSequence(
       {
         subscribeNativeShell,
         takePendingOpen,
-        restoreWorkspace: () => repoStore.restoreWorkspace(),
+        restoreWorkspace: () =>
+          repoStore.restoreWorkspace({ deferBackgroundUntil: mainReadyPromise }),
         safeMode: async () => (await crashDeps.safeMode()).active,
         openRepo: openFromExternal,
         syncRecentMenu: () => syncRecentMenu([...get(repoStore).recentRepos]),
@@ -1485,9 +1491,15 @@
         .catch((error) => {
           clearWakeSkeletonHint();
           diagnostics.warn("boot:main-ready", error);
+        })
+        .finally(() => {
+          releaseBackgroundHydration();
         });
     } else {
       clearWakeSkeletonHint();
+      void bootPromise.finally(() => {
+        releaseBackgroundHydration();
+      });
     }
 
     // GitHub Dependabot / code scanning at repository open. Detached from
