@@ -1,13 +1,39 @@
-import type { CoverageReport, FileCoverageSummary } from "./types";
+import type { CoverageGateEvaluation, CoverageReport, FileCoverageSummary } from "./types";
 
-export type CoverageFilter = "all" | "missed" | "below80";
+export type CoverageFilter = "all" | "missed" | "below80" | "failing_gate";
 export type CoverageSort = "path" | "missed" | "coverage";
 export interface MissedBlock { start: number; end: number }
 
-export function filterCoverageFiles(files: readonly FileCoverageSummary[], query: string, language: string, filter: CoverageFilter, sort: CoverageSort): FileCoverageSummary[] {
+export function filterCoverageFiles(
+  files: readonly FileCoverageSummary[],
+  query: string,
+  language: string,
+  filter: CoverageFilter,
+  sort: CoverageSort,
+  gateEvaluation?: CoverageGateEvaluation | null,
+  fallbackThreshold = 80,
+): FileCoverageSummary[] {
   const needle = query.trim().toLowerCase();
-  return files.filter(file => file.path.toLowerCase().includes(needle) && (!language || file.language === language)
-    && (filter === "all" || (file.lines_found > 0 && (filter === "missed" ? file.lines_hit < file.lines_found : file.percentage < 80))))
+  const gateByPath =
+    filter === "failing_gate" && gateEvaluation && gateEvaluation.files.length > 0
+      ? new Map(gateEvaluation.files.map((entry) => [entry.path, entry]))
+      : null;
+  const threshold = Number.isFinite(fallbackThreshold) ? Math.min(100, Math.max(0, fallbackThreshold)) : 80;
+  return files.filter((file) => {
+    if (!file.path.toLowerCase().includes(needle)) return false;
+    if (language && file.language !== language) return false;
+    if (filter === "all") return true;
+    if (file.lines_found <= 0) return false;
+    if (filter === "missed") return file.lines_hit < file.lines_found;
+    if (filter === "failing_gate") {
+      if (gateByPath) {
+        const fileGate = gateByPath.get(file.path);
+        return fileGate ? !fileGate.passed : false;
+      }
+      return file.percentage + 1e-9 < threshold;
+    }
+    return file.percentage < 80;
+  })
     .sort((a, b) => {
       if (sort !== "path") {
         const unmeasured = Number(a.lines_found <= 0) - Number(b.lines_found <= 0);

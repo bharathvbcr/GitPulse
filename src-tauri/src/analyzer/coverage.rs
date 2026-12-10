@@ -172,7 +172,7 @@ pub struct CoverageTotals {
 }
 
 impl CoverageTotals {
-    fn from_counts(found: usize, hit: usize) -> Self {
+    pub(crate) fn from_counts(found: usize, hit: usize) -> Self {
         let percentage = if found == 0 {
             0.0
         } else {
@@ -301,6 +301,59 @@ pub struct CoverageScanLimit {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoveragePolicyRule {
+    pub scope: String,
+    pub target: String,
+    pub min_lines: f64,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoverageFamilyGate {
+    pub family: String,
+    pub label: String,
+    pub actual: f64,
+    pub required: f64,
+    pub delta: f64,
+    pub passed: bool,
+    pub measured: bool,
+    pub lines_found: usize,
+    pub lines_hit: usize,
+    pub failing_files: usize,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoverageFileGate {
+    pub path: String,
+    pub family: String,
+    pub actual: f64,
+    pub required: f64,
+    pub delta: f64,
+    pub passed: bool,
+    pub rule_scope: String,
+    pub rule_target: String,
+}
+
+/// Structured coverage gate evaluation derived from `.waylode/coverage-policy.json`
+/// or statically discovered test/floor configs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoverageGateEvaluation {
+    pub source_kind: String,
+    pub sources: Vec<String>,
+    pub notice: Option<String>,
+    pub overall_required: Option<f64>,
+    pub overall_delta: Option<f64>,
+    pub overall_passed: Option<bool>,
+    pub passed: bool,
+    pub failing_family_count: usize,
+    pub failing_file_count: usize,
+    pub rules: Vec<CoveragePolicyRule>,
+    pub families: Vec<CoverageFamilyGate>,
+    pub files: Vec<CoverageFileGate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CoverageReport {
     pub families: Vec<CoverageFamilyStatus>,
     /// Per-language rollup of the merged file data (the language split).
@@ -328,6 +381,11 @@ pub struct CoverageReport {
     /// means partial coverage, so it is never left implicit.
     #[serde(default)]
     pub go_modules_partial: bool,
+    /// Per-family and path-scoped coverage gate evaluation against repository
+    /// policy or discovered test configs. `serde(default)` keeps older cached
+    /// reports loadable.
+    #[serde(default)]
+    pub gate_evaluation: Option<CoverageGateEvaluation>,
 }
 
 /// Aggregated coverage for one detected language across every artifact that
@@ -539,19 +597,27 @@ impl CoverageScanner {
         let mut detected = detect_families(&repo)?;
         let mut families = std::mem::take(&mut detected.families);
         if families.is_empty() {
+            let empty_overall = CoverageTotals::default();
+            let gate_evaluation = Some(crate::analyzer::coverage_policy::evaluate_coverage_gates(
+                &repo,
+                &[],
+                &[],
+                &empty_overall,
+            ));
             return Ok((
                 CoverageReport {
                     families: Vec::new(),
                     languages: Vec::new(),
                     artifacts: Vec::new(),
                     files: Vec::new(),
-                    overall: CoverageTotals::default(),
+                    overall: empty_overall,
                     // An empty report from a cut listing is "unknown", not a
                     // clean "nothing to scan".
                     truncated: detected.listing_partial,
                     limit_notices: Vec::new(),
                     go_modules: Vec::new(),
                     go_modules_partial: false,
+                    gate_evaluation,
                 },
                 Arc::new(HashMap::new()),
             ));
@@ -658,6 +724,15 @@ impl CoverageScanner {
                 &mut report.families,
                 CoverageCommandLayout::from_scan(&detected),
             );
+            // Policy files and test configs can also change without touching
+            // LCOV artifacts, so re-evaluate gates on every cache hit.
+            report.gate_evaluation =
+                Some(crate::analyzer::coverage_policy::evaluate_coverage_gates(
+                    &repo,
+                    &report.families,
+                    &report.files,
+                    &report.overall,
+                ));
             return Ok((report, maps));
         }
 
@@ -918,6 +993,13 @@ impl CoverageScanner {
                 (Vec::new(), false)
             };
 
+        let gate_evaluation = Some(crate::analyzer::coverage_policy::evaluate_coverage_gates(
+            &repo,
+            &family_list,
+            &files,
+            &overall,
+        ));
+
         let report = CoverageReport {
             families: family_list,
             languages,
@@ -928,6 +1010,7 @@ impl CoverageScanner {
             limit_notices,
             go_modules,
             go_modules_partial,
+            gate_evaluation,
         };
 
         // A scan the deadline cut is a sample of what the artifacts hold;
