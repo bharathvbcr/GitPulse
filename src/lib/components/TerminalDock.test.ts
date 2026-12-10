@@ -67,6 +67,12 @@ describe("TerminalDock", () => {
   it("routes isolated agent worktree creation through repoStore.addWorktree with the panel's MutationTarget", () => {
     expect(source).toContain("repoStore.addWorktree(");
     expect(source).toContain("addAgentWorktree({ tabId: tab.id, path: tab.path }, targetPath, newBranch)");
+    const fn = source.slice(
+      source.indexOf("async function addAgentWorktree("),
+      source.indexOf("let host:"),
+    );
+    expect(fn).toContain("runHooks: true");
+    expect(fn).toContain('notifyWorktreeSetupNotices(outcome.output ?? {}, "create"');
   });
 
   it("routes cross-repo and browse-folder Code-view navigation through onOpenExternalInCodeView", () => {

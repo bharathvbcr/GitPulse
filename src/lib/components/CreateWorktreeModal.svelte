@@ -78,12 +78,15 @@
   let zeroCopyDevmap = $state(false);
   let sparsePathsInput = $state("");
   // Repository hooks run shell commands from a file the working tree
-  // controls, so they are off until asked for and, even then, run only when the
-  // exact file text was approved here.
+  // controls, so they default on only when the exact file text was already
+  // approved here; otherwise they stay off until asked for and approved.
   let runHooks = $state(false);
   let hooksPreview = $state<WorktreeHooksPreview | null>(null);
   let hooksError = $state<string | null>(null);
   let hooksBusy = $state(false);
+  // Set once the user clicks the hooks checkbox, so an opening preview read
+  // that resolves afterwards never overrides that choice.
+  let hooksTouched = false;
   let hooksEditing = $state(false);
   let hooksDraft = $state<WorktreeHooksConfig>(emptyHooksConfig());
   // Conductor / Cursor worktree scripts found in the repository, offered for a
@@ -123,6 +126,7 @@
       hooksPreview = null;
       hooksError = null;
       hooksBusy = false;
+      hooksTouched = false;
       hooksEditing = false;
       hooksDraft = emptyHooksConfig();
       competitorCandidates = [];
@@ -144,6 +148,10 @@
   $effect(() => {
     if (isOpen) {
       untrack(() => void detectCompetitorHooks());
+      // Default the hooks checkbox to whether this repository's hooks file is
+      // already approved; the backend still runs only approved exact content.
+      hooksTouched = false;
+      untrack(() => void readHooksPreview(true));
     }
   });
 
@@ -285,7 +293,7 @@
     newPath = suggestWorktreePath($currentRepoPath, newBranch, parentDir);
   }
 
-  async function readHooksPreview() {
+  async function readHooksPreview(initializeRunHooks = false) {
     const repo = $repoStore.currentPath;
     // A tab switch ends this read's claim on the consent state: its finally
     // must not clear the busy flag of whatever the next repository started.
@@ -293,19 +301,22 @@
     const seq = ++hooksPreviewSeq;
     hooksPreview = null;
     hooksError = null;
-    if (!repo || !runHooks) {
+    if (!repo || (!initializeRunHooks && !runHooks)) {
       if (tabScope.isCurrent(epoch)) hooksBusy = false;
       return;
     }
     hooksBusy = true;
     try {
       const preview = await invoke<WorktreeHooksPreview | null>("cmd_preview_worktree_hooks", { repoPath: repo });
-      if (seq === hooksPreviewSeq && $repoStore.currentPath === repo && runHooks) {
+      if (seq === hooksPreviewSeq && $repoStore.currentPath === repo && (runHooks || initializeRunHooks)) {
         hooksPreview = preview;
         if (!hooksEditing) hooksDraft = cloneHooksConfig(preview?.config);
+        if (initializeRunHooks && !hooksTouched) {
+          runHooks = Boolean(preview?.approved);
+        }
       }
     } catch (err: unknown) {
-      if (seq === hooksPreviewSeq && $repoStore.currentPath === repo && runHooks) {
+      if (seq === hooksPreviewSeq && $repoStore.currentPath === repo && (runHooks || initializeRunHooks)) {
         hooksError = reportPanelError("worktrees", err);
       }
     } finally {
@@ -591,6 +602,7 @@
                 checked={runHooks}
                 disabled={isCreating}
                 onchange={(next) => {
+                  hooksTouched = true;
                   runHooks = next;
                   if (!next) hooksEditing = false;
                   void readHooksPreview();
@@ -624,7 +636,7 @@
                     <p>Reading the hooks file…</p>
                   {:else if !hooksPreview && !hooksError}
                     <div class="flex items-center justify-between gap-2">
-                      <p>This repository has no hooks file.</p>
+                      <p>This repository has no hooks file. Add <code class="font-mono">.waylode/hooks.json</code> to configure setup or teardown hooks.</p>
                       <button
                         type="button"
                         class="gp-btn shrink-0"

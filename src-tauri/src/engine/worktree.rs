@@ -7999,11 +7999,14 @@ pub fn remove_worktree_with(
             .into());
     }
     // Run approved `pre_remove` hooks while the checkout still exists and before
-    // quiescing DevMap or taking the repository mutation lock.
-    let (hook_notice, hook_error) = if Path::new(&target_plain).is_dir() {
-        let target_branch = worktree_entries
-            .iter()
-            .find(|entry| lane_identity(Path::new(&entry.path)) == target_identity)
+    // quiescing DevMap or taking the repository mutation lock. Only a listed
+    // linked worktree gets them: repository hooks never run in an unrelated
+    // directory the removal is about to refuse.
+    let target_entry = worktree_entries
+        .iter()
+        .find(|entry| lane_identity(Path::new(&entry.path)) == target_identity);
+    let (hook_notice, hook_error) = if target_entry.is_some() && Path::new(&target_plain).is_dir() {
+        let target_branch = target_entry
             .and_then(|entry| entry.branch.as_deref())
             .unwrap_or("");
         let root_worktree_path = worktree_entries

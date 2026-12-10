@@ -1119,6 +1119,7 @@ mod tests {
 post_create = ["echo post_create_done"]
 pre_merge = ["echo pre_merge_done"]
 post_merge = []
+pre_remove = ["echo pre_remove_done"]
 "#;
         fs::write(dot_gitpulse.join("hooks.toml"), toml_content).unwrap();
 
@@ -1126,6 +1127,91 @@ post_merge = []
         assert_eq!(loaded.post_create, vec!["echo post_create_done"]);
         assert_eq!(loaded.pre_merge, vec!["echo pre_merge_done"]);
         assert!(loaded.post_merge.is_empty());
+        assert_eq!(loaded.pre_remove, vec!["echo pre_remove_done"]);
+        assert_eq!(
+            loaded.commands("pre_remove").unwrap(),
+            &["echo pre_remove_done".to_string()]
+        );
+    }
+
+    #[test]
+    fn pre_remove_parses_from_enveloped_and_flat_json() {
+        let enveloped =
+            parse_json_hooks(r#"{"worktree":{"pre_remove":["docker compose down"]}}"#).unwrap();
+        assert_eq!(enveloped.pre_remove, vec!["docker compose down"]);
+        let flat = parse_json_hooks(r#"{"pre_remove":["rm -rf .tmp"]}"#).unwrap();
+        assert_eq!(flat.pre_remove, vec!["rm -rf .tmp"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_remove_enforces_approval_and_command_gate() {
+        let repo = crate::test_support::git_repo();
+        let store = tempdir().unwrap();
+        let content = r#"{"worktree":{"pre_remove":["touch teardown.marker","rm -rf forbidden"]}}"#;
+        write_hooks(repo.path(), "hooks.json", content);
+
+        // Unapproved: skips and executes zero commands.
+        let skipped = run_repo_hooks_with(
+            store.path(),
+            repo.path(),
+            repo.path(),
+            "pre_remove",
+            &[],
+            &allow,
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+        assert!(skipped.results.is_empty());
+        assert!(skipped
+            .skipped
+            .as_deref()
+            .is_some_and(|msg| msg.contains("pre_remove") && msg.contains("not been approved")));
+        assert!(!repo.path().join("teardown.marker").exists());
+
+        // Approved, but command gate refuses the second command: neither runs.
+        approve_in(store.path(), repo.path(), content).unwrap();
+        let gate = |_: &str, argv: &[&str]| -> Result<(), String> {
+            if argv[2].starts_with("rm") {
+                Err("refused by policy".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        let refused = run_repo_hooks_with(
+            store.path(),
+            repo.path(),
+            repo.path(),
+            "pre_remove",
+            &[],
+            &gate,
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("pre_remove") && refused.contains("refused"),
+            "{refused}",
+            refused = refused.message()
+        );
+        assert!(!repo.path().join("teardown.marker").exists());
+
+        // Approved with an allowed command: executes in the target directory.
+        let safe = r#"{"worktree":{"pre_remove":["touch teardown.marker"]}}"#;
+        write_hooks(repo.path(), "hooks.json", safe);
+        approve_in(store.path(), repo.path(), safe).unwrap();
+        let ran = run_repo_hooks_with(
+            store.path(),
+            repo.path(),
+            repo.path(),
+            "pre_remove",
+            &[],
+            &allow,
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!(ran.results.len(), 1);
+        assert!(ran.skipped.is_none());
+        assert!(repo.path().join("teardown.marker").exists());
     }
 
     #[test]

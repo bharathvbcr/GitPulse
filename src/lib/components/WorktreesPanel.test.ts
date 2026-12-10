@@ -375,6 +375,14 @@ describe("the hooks consent belongs to the repository it was read for", () => {
     }
     expect(createModalSource).toContain("if (tabScope.isCurrent(epoch)) await readHooksPreview();");
   });
+
+  it("reads the hooks preview when opening the create modal, defaults runHooks to approved, and names .waylode/hooks.json when absent", () => {
+    expect(createModalSource).toContain("untrack(() => void readHooksPreview(true));");
+    expect(createModalSource).toContain("runHooks = Boolean(preview?.approved);");
+    expect(createModalSource).toContain("if (initializeRunHooks && !hooksTouched) {");
+    expect(createModalSource).toContain("hooksTouched = true;");
+    expect(createModalSource).toContain("This repository has no hooks file. Add <code class=\"font-mono\">.waylode/hooks.json</code>");
+  });
 });
 
 describe("a task state that could not be read is not an unbound worktree", () => {
