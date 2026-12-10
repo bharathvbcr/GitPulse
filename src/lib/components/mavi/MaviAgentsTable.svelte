@@ -11,6 +11,7 @@
   import { composeMaviThread, showMaviThread } from "../../mavi/navigate";
   import { statusTone, type ThreadStatus } from "../../mavi/threads";
   import { toastStore } from "../../stores/toastStore";
+  import { formatError } from "../../ui/formatError";
   import RepoLogo from "../RepoLogo.svelte";
 
   let {
@@ -33,7 +34,7 @@
     try {
       await maviStore.stop(row.key);
     } catch (error) {
-      toastStore.warning(`Couldn't end “${row.title}”: ${error instanceof Error ? error.message : String(error)}`);
+      toastStore.warning(`Couldn't end “${row.title}”: ${formatError(error, "mavi")}`);
     }
   }
 </script>

@@ -61,6 +61,7 @@
   import { displayName, isCaseInsensitiveFs, sameRepo } from "../../repos/paths";
   import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
+  import { formatError } from "../../ui/formatError";
   import { popupEnter } from "../../ui/headerMotion";
   import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
   import { shortcutTextLabel } from "../../ui/platformCopy";
@@ -464,7 +465,7 @@
     try {
       probe = await maviClient.sshProbe(host.trim(), dir.trim());
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = formatError(e, "mavi");
     } finally {
       probing = false;
     }
@@ -519,7 +520,7 @@
         skipped,
       );
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't attach files: ${formatError(e, "mavi")}`);
     }
   }
 
@@ -528,7 +529,7 @@
       const drafts = await readBrowserFiles(files);
       mergeIncomingAttachments(drafts);
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't attach files: ${formatError(e, "mavi")}`);
     }
   }
 
@@ -539,7 +540,7 @@
         if (picked.length === 0) return;
         mergeIncomingAttachments(picked.map((info) => attachmentDraftFromInfo(info, $currentRepoPath)));
       } catch (e) {
-        toastStore.warning(`Couldn't pick files: ${e instanceof Error ? e.message : String(e)}`);
+        toastStore.warning(`Couldn't pick files: ${formatError(e, "mavi")}`);
       }
     } else {
       fileInputEl?.click();
@@ -666,7 +667,7 @@
       });
       onStarted(key);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = formatError(e, "mavi");
     } finally {
       starting = false;
     }

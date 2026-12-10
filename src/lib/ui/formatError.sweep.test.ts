@@ -33,6 +33,18 @@ const SWEPT_FILES = [
   "../components/CommitComposer.svelte",
   "../components/ReflogViewer.svelte",
   "../components/BranchList.svelte",
+  "../components/mavi/MaviPane.svelte",
+  "../components/mavi/MaviNewThread.svelte",
+  "../components/mavi/MaviComposer.svelte",
+  "../components/mavi/MaviView.svelte",
+  "../components/mavi/MaviChanges.svelte",
+  "../components/mavi/MaviApproval.svelte",
+  "../components/mavi/MaviQuestion.svelte",
+  "../components/mavi/MaviAgentsTable.svelte",
+  "../components/mavi/MaviChildTabs.svelte",
+  "../components/mavi/MaviModePicker.svelte",
+  "../components/settings/ModsSettingsSection.svelte",
+  "../components/settings/ProfilesSettingsSection.svelte",
   "../desktop/nativeShell.ts",
 ];
 

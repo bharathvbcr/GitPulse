@@ -13,6 +13,7 @@
   import { untrack } from "svelte";
   import { describeError } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
+  import ErrorNotice from "./ErrorNotice.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
@@ -1071,7 +1072,14 @@
       {#if runHooks}
         <div class="rounded-xl bg-surface p-1.5 text-micro text-textMuted" data-testid="worktree-hooks-consent">
           {#if hooksError}
-            <p class="text-danger">{hooksError}</p>
+            <ErrorNotice
+              message={hooksError}
+              compact
+              retrying={hooksBusy}
+              onRetry={() => void readHooksPreview()}
+              onDismiss={() => (hooksError = null)}
+              testId="worktrees-hooks-error"
+            />
           {:else if hooksBusy && !hooksPreview}
             <p>Reading the hooks file…</p>
           {:else if !hooksPreview}
@@ -1102,7 +1110,15 @@
   {/if}
 
   {#if error}
-    <div class="gp-notice mx-1 mb-1" data-tone="danger" title={error}>{error}</div>
+    <div class="mx-1 mb-1">
+      <ErrorNotice
+        message={error}
+        retrying={isLoading}
+        onRetry={() => void load()}
+        onDismiss={() => (error = null)}
+        testId="worktrees-panel-error"
+      />
+    </div>
   {/if}
 
   {#if dirtyQueue.length > 0 || eligibleLand.length > 0}
