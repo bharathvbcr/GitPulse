@@ -516,7 +516,7 @@ function parseArgs(argv) {
         options.rustPath = path.resolve(value);
         break;
       case "--crate":
-        if (!(value in CRATE_PROFILES)) {
+        if (!Object.hasOwn(CRATE_PROFILES, value)) {
           throw new Error(
             `unknown crate ${JSON.stringify(value)} (expected one of: rust, worktree, gate-proxy, vt, waylode-worktree, waylode-gate-proxy, waylode-vt)`,
           );

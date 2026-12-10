@@ -289,13 +289,6 @@ describe("check:workflows", () => {
       fileURLToPath(new URL("../.github/workflows/coverage.yml", import.meta.url)),
       "utf8",
     );
-    for (const manifest of [
-      "crates/waylode-worktree/Cargo.toml",
-      "crates/waylode-gate-proxy/Cargo.toml",
-      "src-tauri/crates/waylode-vt/Cargo.toml",
-    ]) {
-      expect(coverage, `coverage.yml missing ${manifest}`).toContain(manifest);
-    }
     const lcovLines = coverage
       .split("\n")
       .filter((line) => line.includes("cargo llvm-cov") && line.includes("--lcov"));
@@ -313,11 +306,41 @@ describe("check:workflows", () => {
       expect(line).toContain("--branch");
       expect(line).toContain("--no-run");
     }
+
+    // Link each crate's manifest directly to the llvm-cov invocations.
+    for (const manifestArg of [
+      "--manifest-path src-tauri/Cargo.toml",
+      "--manifest-path crates/waylode-worktree/Cargo.toml",
+      '--manifest-path "$CRATE_MANIFEST"',
+    ]) {
+      expect(
+        lcovLines.some((line) => line.includes(manifestArg)),
+        `coverage.yml missing --lcov invocation for ${manifestArg}`,
+      ).toBe(true);
+      expect(
+        summaryLines.some((line) => line.includes(manifestArg)),
+        `coverage.yml missing --summary-only invocation for ${manifestArg}`,
+      ).toBe(true);
+    }
+
+    // Verify companion matrix axis and crate-to-manifest/artifact case mappings.
     expect(coverage).toContain("name: Companion Crate Coverage (${{ matrix.crate }})");
     expect(coverage).toMatch(/crate:\s*\[waylode-gate-proxy,\s*waylode-vt\]/);
-    for (const artifact of ["rust-lcov", "worktree-lcov", "gate-proxy-lcov", "vt-lcov"]) {
-      expect(coverage, `coverage.yml missing artifact ${artifact}`).toContain(artifact);
-    }
+    expect(coverage).toMatch(
+      /waylode-gate-proxy\)[\s\S]*?CRATE_MANIFEST=crates\/waylode-gate-proxy\/Cargo\.toml[\s\S]*?CRATE_ARTIFACT=gate-proxy-lcov[\s\S]*?;;/,
+    );
+    expect(coverage).toMatch(
+      /waylode-vt\)[\s\S]*?CRATE_MANIFEST=src-tauri\/crates\/waylode-vt\/Cargo\.toml[\s\S]*?CRATE_ARTIFACT=vt-lcov[\s\S]*?;;/,
+    );
+
+    // Verify every distinct LCOV artifact is actually uploaded by actions/upload-artifact.
+    const uploadNames = [...coverage.matchAll(/uses:\s*actions\/upload-artifact@[^\n]+\n\s+with:\n\s+name:\s*([^\n]+)/g)].map(
+      (match) => match[1].trim(),
+    );
+    expect(uploadNames).toContain("rust-lcov");
+    expect(uploadNames).toContain("worktree-lcov");
+    expect(uploadNames).toContain("${{ env.CRATE_ARTIFACT }}");
+
     expect(coverage).not.toMatch(/--rust-lines(?:=|\s+)0(?:\.0+)?(?:\s|$)/);
     expect(coverage).not.toContain("--allow-zero-floor");
   });

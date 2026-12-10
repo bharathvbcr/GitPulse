@@ -295,9 +295,9 @@ describe("coverage floor contract", () => {
 
   it("defines non-zero default line floors for worktree, gateProxy, and vt alongside rust", () => {
     expect(DEFAULT_THRESHOLDS.rust.lines).toBe(80);
-    expect(DEFAULT_THRESHOLDS.worktree.lines).toBeGreaterThan(0);
-    expect(DEFAULT_THRESHOLDS.gateProxy.lines).toBeGreaterThan(0);
-    expect(DEFAULT_THRESHOLDS.vt.lines).toBeGreaterThan(0);
+    expect(DEFAULT_THRESHOLDS.worktree.lines).toBe(70);
+    expect(DEFAULT_THRESHOLDS.gateProxy.lines).toBe(90);
+    expect(DEFAULT_THRESHOLDS.vt.lines).toBe(95);
   });
 
   it("validates a single Rust LCOV report in --rust-only mode without reading coverage/lcov.info", async () => {
@@ -321,9 +321,9 @@ describe("coverage floor contract", () => {
     tempDirs.push(root);
 
     const cases: Array<{ crateName: string; floor: number; file: string }> = [
-      { crateName: "waylode-worktree", floor: DEFAULT_THRESHOLDS.worktree.lines, file: "worktree-lcov.info" },
-      { crateName: "waylode-gate-proxy", floor: DEFAULT_THRESHOLDS.gateProxy.lines, file: "waylode-gate-proxy-lcov.info" },
-      { crateName: "waylode-vt", floor: DEFAULT_THRESHOLDS.vt.lines, file: "waylode-vt-lcov.info" },
+      { crateName: "waylode-worktree", floor: 70, file: "worktree-lcov.info" },
+      { crateName: "waylode-gate-proxy", floor: 90, file: "waylode-gate-proxy-lcov.info" },
+      { crateName: "waylode-vt", floor: 95, file: "waylode-vt-lcov.info" },
     ];
 
     for (const { crateName, floor, file } of cases) {
@@ -365,6 +365,10 @@ describe("coverage floor contract", () => {
     const unknown = await runScript(["--rust-only", "--crate", "nonexistent-crate"]);
     expect(unknown.code).toBe(2);
     expect(unknown.output).toMatch(/unknown crate "nonexistent-crate"/);
+
+    const inherited = await runScript(["--rust-only", "--crate", "constructor"]);
+    expect(inherited.code).toBe(2);
+    expect(inherited.output).toMatch(/unknown crate "constructor"/);
   });
 
   it("rejects --rust-lines 0 unless --allow-zero-floor is explicitly passed", async () => {
