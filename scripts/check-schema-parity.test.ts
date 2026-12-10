@@ -7,9 +7,12 @@ import { afterAll, describe, expect, it } from "vitest";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 import { readCliSchema } from "./check-vendor-schema.mjs";
 import {
+  DEVMAP_MCP_CONTRACT,
   SCHEMAS,
   SERVE_CONTRACT,
   contractRow,
+  devmapMcpContractRow,
+  devmapMcpContractRowAt,
   devmapReading,
   gitpulseToolNames,
   jarvisPin,
@@ -511,6 +514,39 @@ pub const TOOL_NAMES: &[&str] = &[
   });
   it("is unverifiable when the file at the rev has no TOOLS table", () => {
     expect(toolNamesRowAt("/nowhere", REV, shown("fn x() {}")).verdict).toBe("unverifiable");
+  });
+});
+
+describe("devmap MCP contract row", () => {
+  const REV = "b".repeat(40);
+  const shown = (stdout: string) => ((..._a: unknown[]) => ({ status: 0, stdout, stderr: "" }) as never) as never;
+  const realContract = readFileSync(fileURLToPath(new URL(`../${DEVMAP_MCP_CONTRACT}`, import.meta.url)), "utf8");
+
+  it("matches when GitPulse's vendored contract equals DevCouncil's byte for byte", () => {
+    const row = devmapMcpContractRowAt("/nowhere", REV, shown(realContract));
+    expect(row.verdict).toBe("match");
+    expect(row.detail).toContain(REV.slice(0, 8));
+  });
+
+  it("is stale when GitPulse's vendored contract differs from DevCouncil's", () => {
+    const row = devmapMcpContractRowAt("/nowhere", REV, shown(`${realContract}\n`));
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("differs from");
+    expect(summarize([row]).ok).toBe(false);
+  });
+
+  it("is unverifiable when the local vendored contract is missing", () => {
+    const row = devmapMcpContractRow(null, { text: "{}", label: "DevCouncil@abcd1234" });
+    expect(row.verdict).toBe("unverifiable");
+    expect(row.detail).toContain("missing");
+  });
+
+  it("is unverifiable when the vendored rev is null or git show fails", () => {
+    expect(devmapMcpContractRowAt("/nowhere", null, shown(realContract)).verdict).toBe("unverifiable");
+    const fail = ((..._a: unknown[]) => ({ status: 128, stdout: "", stderr: "fatal: path not found" }) as never) as never;
+    const row = devmapMcpContractRowAt("/nowhere", REV, fail);
+    expect(row.verdict).toBe("unverifiable");
+    expect(row.detail).toContain("path not found");
   });
 });
 

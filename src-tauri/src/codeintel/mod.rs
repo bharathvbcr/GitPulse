@@ -269,6 +269,27 @@ pub struct CodeintelStatus {
     pub total_symbols: Option<u32>,
     pub total_edges: Option<u32>,
     pub reason: Option<String>,
+    /// Upstream `devmap_status` parity fields (see `contracts/devmap.mcp.schema.json`).
+    #[serde(default)]
+    pub node_count: usize,
+    #[serde(default)]
+    pub edge_count: usize,
+    #[serde(default)]
+    pub degraded_reason: Option<String>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub delta: Option<serde_json::Value>,
+    #[serde(default)]
+    pub quarantined_count: usize,
+    #[serde(default)]
+    pub coverage_gaps: serde_json::Value,
+    #[serde(default)]
+    pub edge_resolution_source: Option<String>,
+    #[serde(default)]
+    pub edge_confidence_mismatches: Option<usize>,
+    #[serde(default)]
+    pub resolution_rate: Option<serde_json::Value>,
 }
 
 /// Locates the code intelligence SQLite database for a repository.
@@ -1138,6 +1159,83 @@ pub fn finish_cancellable_query(token: Option<&str>) {
     }
 }
 
+fn empty_coverage_gap_sample() -> serde_json::Value {
+    serde_json::json!({
+        "total": 0,
+        "shown": 0,
+        "truncated": false,
+        "paths": [],
+    })
+}
+
+fn empty_coverage_gaps_json() -> serde_json::Value {
+    serde_json::json!({
+        "discovery_refused": empty_coverage_gap_sample(),
+        "parse_failed": empty_coverage_gap_sample(),
+        "pattern_recovered": empty_coverage_gap_sample(),
+        "call_blind": empty_coverage_gap_sample(),
+        "import_blind": empty_coverage_gap_sample(),
+        "not_parsed": empty_coverage_gap_sample(),
+        "partial_parse": empty_coverage_gap_sample(),
+        "resolution_budget": empty_coverage_gap_sample(),
+        "over_limit": empty_coverage_gap_sample(),
+        "excluded_by_policy": empty_coverage_gap_sample(),
+    })
+}
+
+fn coverage_gaps_json(status: &devmap_store::StoreStatus) -> serde_json::Value {
+    let sample = |gap: &devmap_store::CoverageGapSample| {
+        serde_json::json!({
+            "total": gap.total,
+            "shown": gap.shown.len(),
+            "truncated": gap.truncated(),
+            "paths": gap.shown.iter().map(|row| serde_json::json!({
+                "path": row.path,
+                "reason": row.reason,
+            })).collect::<Vec<_>>(),
+        })
+    };
+    let over_limit = {
+        let gap = &status.coverage_gaps.over_limit;
+        serde_json::json!({
+            "total": gap.total,
+            "shown": gap.shown.len(),
+            "truncated": gap.truncated(),
+            "paths": gap.shown.iter().map(|row| {
+                let sizes = devmap_extract::DiscoverySkipReason::parse_over_limit(&row.reason);
+                serde_json::json!({
+                    "path": row.path,
+                    "reason": row.reason,
+                    "bytes": sizes.map(|(bytes, _)| bytes),
+                    "limit": sizes.map(|(_, limit)| limit),
+                })
+            }).collect::<Vec<_>>(),
+        })
+    };
+    serde_json::json!({
+        "discovery_refused": sample(&status.coverage_gaps.discovery_refused),
+        "parse_failed": sample(&status.coverage_gaps.parse_failed),
+        "pattern_recovered": sample(&status.coverage_gaps.pattern_recovered),
+        "call_blind": sample(&status.coverage_gaps.call_blind),
+        "import_blind": sample(&status.coverage_gaps.import_blind),
+        "not_parsed": sample(&status.coverage_gaps.not_parsed),
+        "partial_parse": sample(&status.coverage_gaps.partial_parse),
+        "resolution_budget": sample(&status.coverage_gaps.resolution_budget),
+        "over_limit": over_limit,
+        "excluded_by_policy": sample(&status.coverage_gaps.excluded_by_policy),
+    })
+}
+
+fn source_delta_json(delta: &devmap_store::SourceTreeDelta) -> serde_json::Value {
+    serde_json::json!({
+        "added": delta.added,
+        "changed": delta.changed,
+        "removed": delta.removed,
+        "skipped_over_limit": delta.over_limit,
+        "sample_paths": delta.sample_paths,
+    })
+}
+
 /// An unavailable status, carrying the path we looked at and why we stopped.
 fn status_unavailable(db_path: String, reason: String) -> CodeintelStatus {
     CodeintelStatus {
@@ -1152,7 +1250,17 @@ fn status_unavailable(db_path: String, reason: String) -> CodeintelStatus {
         total_files: None,
         total_symbols: None,
         total_edges: None,
+        degraded_reason: Some(reason.clone()),
         reason: Some(reason),
+        node_count: 0,
+        edge_count: 0,
+        head_sha: None,
+        delta: None,
+        quarantined_count: 0,
+        coverage_gaps: empty_coverage_gaps_json(),
+        edge_resolution_source: None,
+        edge_confidence_mismatches: None,
+        resolution_rate: None,
     }
 }
 
@@ -1231,10 +1339,27 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 );
             };
 
+            let edge_resolution_source = store
+                .latest_edge_resolution_source()
+                .ok()
+                .flatten()
+                .map(|source| source.label().to_string());
+            let edge_confidence_mismatches = store.edge_confidence_mismatches().ok().flatten();
+            let resolution_rate = store
+                .latest_resolution_rate()
+                .ok()
+                .flatten()
+                .and_then(|rate| serde_json::to_value(rate).ok());
+            let freshness_reason = summary.freshness_reason();
+            let degraded_reason = summary
+                .degraded_reason
+                .clone()
+                .or_else(|| freshness_reason.clone());
+
             CodeintelStatus {
                 available: true,
                 is_fresh: Some(summary.is_fresh()),
-                freshness_reason: summary.freshness_reason(),
+                freshness_reason,
                 source_freshness: summary.source_freshness,
                 analyzer_freshness: summary.analyzer_freshness,
                 pending_count: Some(summary.pending_count),
@@ -1244,6 +1369,16 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 total_symbols: u32::try_from(summary.node_count).ok(),
                 total_edges: u32::try_from(summary.edge_count).ok(),
                 reason: None,
+                node_count: summary.node_count,
+                edge_count: summary.edge_count,
+                degraded_reason,
+                head_sha: summary.head_sha.clone(),
+                delta: summary.source_delta.as_ref().map(source_delta_json),
+                quarantined_count: summary.quarantined_count,
+                coverage_gaps: coverage_gaps_json(&summary),
+                edge_resolution_source,
+                edge_confidence_mismatches,
+                resolution_rate,
             }
         }
         OpenedRepoStore::Stacked {
@@ -1270,6 +1405,20 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 && summary.analyzer_freshness == Some(true)
                 && wt_fresh == Some(true)
                 && combined_reason.is_none();
+            let edge_resolution_source = store
+                .latest_edge_resolution_source()
+                .ok()
+                .flatten()
+                .map(|source| source.label().to_string());
+            let edge_confidence_mismatches = store.edge_confidence_mismatches().ok().flatten();
+            let resolution_rate = store
+                .latest_resolution_rate()
+                .ok()
+                .flatten()
+                .and_then(|rate| serde_json::to_value(rate).ok());
+            let degraded_reason = combined_reason
+                .clone()
+                .or_else(|| summary.degraded_reason.clone());
 
             CodeintelStatus {
                 available: true,
@@ -1284,6 +1433,16 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 total_symbols: u32::try_from(summary.node_count).ok(),
                 total_edges: u32::try_from(summary.edge_count).ok(),
                 reason: None,
+                node_count: summary.node_count,
+                edge_count: summary.edge_count,
+                degraded_reason,
+                head_sha: summary.head_sha.clone(),
+                delta: summary.source_delta.as_ref().map(source_delta_json),
+                quarantined_count: summary.quarantined_count,
+                coverage_gaps: coverage_gaps_json(&summary),
+                edge_resolution_source,
+                edge_confidence_mismatches,
+                resolution_rate,
             }
         }
     }
@@ -1336,6 +1495,8 @@ pub struct NameQueryOptions {
     /// callees, as the standalone `devmap mcp` tool does. The app's panel
     /// reads the identities alone.
     pub neighborhood: bool,
+    /// `search` only: rank by name similarity instead of FTS prefix matching.
+    pub semantic: bool,
 }
 
 impl NameQueryOptions {
@@ -1597,14 +1758,30 @@ pub fn search_with(
     };
     let hit_ctx = WorktreeHitContext::load(&opened);
     let engine = StoreQueryEngine::new(&opened.store).with_stacked(opened.stacked.as_ref());
-    let req = Request {
-        query: query.to_string(),
-        token_budget: token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET),
-        min_confidence: 0.0,
-        max_depth: 10,
+    let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
+    let search_result = if options.semantic {
+        let scope = match filter
+            .as_ref()
+            .map(|f| f.symbol_scope())
+            .transpose()
+            .map_err(|e| e.to_string())
+        {
+            Ok(scope) => scope.flatten(),
+            Err(e) => return CodeintelResponse::unavailable(e),
+        };
+        let kinds = filter.as_ref().map(|f| f.kinds()).unwrap_or(&[]);
+        engine.search_semantic_filtered(query, budget, scope.as_ref(), kinds)
+    } else {
+        let req = Request {
+            query: query.to_string(),
+            token_budget: budget,
+            min_confidence: 0.0,
+            max_depth: 10,
+        };
+        engine.search_filtered(req, filter.as_ref())
     };
 
-    match engine.search_filtered(req, filter.as_ref()) {
+    match search_result {
         Ok(res) => {
             let mut out = from_engine(res, |hit| {
                 let mut source_span = hit.source_span;
@@ -2034,6 +2211,30 @@ pub fn trace_between(
     )
 }
 
+/// Forward call paths from one symbol, narrowed to a named resolution rung.
+pub fn trace_from_at_rung(
+    repo_path: &str,
+    from: &str,
+    token_budget: Option<u32>,
+    min_rung: Option<&str>,
+    bounds: WalkBounds,
+    cancel: Option<Cancel>,
+) -> CodeintelResponse<CodeintelEdge> {
+    at_rung_query(
+        AtRungQuery {
+            repo_path,
+            label: "from",
+            query: from,
+            token_budget,
+            min_rung,
+            bounds,
+            cancel,
+            failure: "Trace computation failed",
+        },
+        |engine, req, rung| engine.trace_at_rung(req, rung),
+    )
+}
+
 /// Trace narrowed to a named resolution rung.
 pub fn trace_between_at_rung(
     repo_path: &str,
@@ -2051,10 +2252,16 @@ pub fn trace_between_at_rung(
         Ok(r) => r,
         Err(e) => return CodeintelResponse::unavailable(e),
     };
-    let (min_confidence, max_depth) = match bounds.resolve() {
+    let (mut min_confidence, max_depth) = match bounds.resolve() {
         Ok(b) => b,
         Err(e) => return CodeintelResponse::unavailable(e),
     };
+    if let Some(r) = rung {
+        let floor = r.floor_millis() as f32 / 1000.0;
+        if floor > min_confidence {
+            min_confidence = floor;
+        }
+    }
     let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
         Ok(pair) => pair,
         Err(e) => return CodeintelResponse::unavailable(e.into_message()),
@@ -2280,6 +2487,23 @@ pub fn impact_layered_with_cancel(
     token_budget: Option<u32>,
     cancel: Option<Cancel>,
 ) -> CodeintelLayeredImpact {
+    impact_layered_with_bounds(
+        repo_path,
+        target,
+        token_budget,
+        WalkBounds::default(),
+        cancel,
+    )
+}
+
+/// Layered impact with explicit walk bounds and optional cancel token.
+pub fn impact_layered_with_bounds(
+    repo_path: &str,
+    target: &str,
+    token_budget: Option<u32>,
+    bounds: WalkBounds,
+    cancel: Option<Cancel>,
+) -> CodeintelLayeredImpact {
     if let Err(e) = require_argument("target", target) {
         return CodeintelLayeredImpact {
             available: false,
@@ -2293,6 +2517,22 @@ pub fn impact_layered_with_cancel(
             },
         };
     }
+    let (min_confidence, max_depth) = match bounds.resolve() {
+        Ok(b) => b,
+        Err(e) => {
+            return CodeintelLayeredImpact {
+                available: false,
+                reason: Some(e.clone()),
+                edges: CodeintelResponse::unavailable(e.clone()),
+                blast_radius: CodeintelBlastRadius {
+                    seeds: Vec::new(),
+                    unmatched_targets: vec![target.to_string()],
+                    layers: CodeintelResponse::unavailable(e),
+                    total_impacted: 0,
+                },
+            }
+        }
+    };
     let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
         Ok(pair) => pair,
         Err(e) => {
@@ -2316,8 +2556,8 @@ pub fn impact_layered_with_cancel(
     let req = Request {
         query: target.to_string(),
         token_budget: token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET),
-        min_confidence: 0.0,
-        max_depth: 10,
+        min_confidence,
+        max_depth,
     };
     match engine.impact_layered(req) {
         Ok(layered) => {
@@ -3327,6 +3567,33 @@ pub struct CodeintelClones {
 
 /// Duplicate-code groups with coverage honesty.
 pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
+    clones_with(repo_path, token_budget, None, None, None)
+}
+
+/// Duplicate-code groups filtered by optional `kind`, `min_nodes`, and `path`.
+pub fn clones_with(
+    repo_path: &str,
+    token_budget: Option<u32>,
+    kind: Option<&str>,
+    min_nodes: Option<u32>,
+    path: Option<&str>,
+) -> CodeintelClones {
+    let wanted = match kind {
+        None => None,
+        Some(raw) => match devmap_query::parse_clone_kind(raw) {
+            Some(parsed) => Some(parsed),
+            None => {
+                let msg = format!("unknown clone kind '{raw}': expected 'exact' or 'structural'");
+                return CodeintelClones {
+                    available: false,
+                    reason: Some(msg.clone()),
+                    groups: CodeintelResponse::unavailable(msg),
+                    signed_symbols: 0,
+                    unsigned_symbols: 0,
+                };
+            }
+        },
+    };
     let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
         Ok(s) => s,
         Err(e) => {
@@ -3341,7 +3608,7 @@ pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
     };
     let engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
-    match engine.clones(budget, None, 0, None) {
+    match engine.clones(budget, wanted, min_nodes.unwrap_or(0), path) {
         Ok(report) => {
             let groups = from_engine(report.groups, |g| CodeintelCloneGroup {
                 size: g.members.len(),

@@ -51,6 +51,7 @@ impl Violation {
 const SUPPORTED_KEYWORDS: &[&str] = &[
     "type",
     "description",
+    "default",
     "properties",
     "required",
     "additionalProperties",
@@ -432,14 +433,17 @@ pub enum Spec {
         desc: &'static str,
         min: i64,
         max: u64,
+        default: Option<i64>,
     },
     Num {
         desc: &'static str,
         min: f64,
         max: f64,
+        default: Option<f64>,
     },
     Bool {
         desc: &'static str,
+        default: Option<bool>,
     },
     StrArray {
         desc: &'static str,
@@ -503,11 +507,53 @@ impl Spec {
     }
 
     pub const fn int(desc: &'static str, min: i64, max: u64) -> Self {
-        Self::Int { desc, min, max }
+        Self::Int {
+            desc,
+            min,
+            max,
+            default: None,
+        }
+    }
+
+    pub const fn int_default(desc: &'static str, min: i64, max: u64, default: i64) -> Self {
+        Self::Int {
+            desc,
+            min,
+            max,
+            default: Some(default),
+        }
+    }
+
+    pub const fn num(desc: &'static str, min: f64, max: f64) -> Self {
+        Self::Num {
+            desc,
+            min,
+            max,
+            default: None,
+        }
+    }
+
+    pub const fn num_default(desc: &'static str, min: f64, max: f64, default: f64) -> Self {
+        Self::Num {
+            desc,
+            min,
+            max,
+            default: Some(default),
+        }
     }
 
     pub const fn flag(desc: &'static str) -> Self {
-        Self::Bool { desc }
+        Self::Bool {
+            desc,
+            default: None,
+        }
+    }
+
+    pub const fn flag_default(desc: &'static str, default: bool) -> Self {
+        Self::Bool {
+            desc,
+            default: Some(default),
+        }
     }
 
     pub const fn one_of(desc: &'static str, values: &'static [&'static str]) -> Self {
@@ -539,19 +585,47 @@ impl Spec {
                 "maxLength": ENUM_MAX_LEN,
                 "description": desc
             }),
-            Self::Int { desc, min, max } => json!({
-                "type": "integer",
-                "description": desc,
-                "minimum": min,
-                "maximum": max
-            }),
-            Self::Num { desc, min, max } => json!({
-                "type": "number",
-                "description": desc,
-                "minimum": min,
-                "maximum": max
-            }),
-            Self::Bool { desc } => json!({ "type": "boolean", "description": desc }),
+            Self::Int {
+                desc,
+                min,
+                max,
+                default,
+            } => {
+                let mut schema = json!({
+                    "type": "integer",
+                    "description": desc,
+                    "minimum": min,
+                    "maximum": max
+                });
+                if let Some(value) = default {
+                    schema["default"] = json!(value);
+                }
+                schema
+            }
+            Self::Num {
+                desc,
+                min,
+                max,
+                default,
+            } => {
+                let mut schema = json!({
+                    "type": "number",
+                    "description": desc,
+                    "minimum": min,
+                    "maximum": max
+                });
+                if let Some(value) = default {
+                    schema["default"] = json!(value);
+                }
+                schema
+            }
+            Self::Bool { desc, default } => {
+                let mut schema = json!({ "type": "boolean", "description": desc });
+                if let Some(value) = default {
+                    schema["default"] = json!(value);
+                }
+                schema
+            }
             Self::StrArray {
                 desc,
                 min_items,
@@ -1181,10 +1255,28 @@ mod tests {
     fn unsupported_keywords_are_reported_rather_than_ignored() {
         let found = unsupported_keywords(&json!({
             "type": "object",
-            "properties": { "a": { "type": "string", "pattern": "^x" } },
+            "properties": {
+                "a": { "type": "string", "pattern": "^x", "default": "x" }
+            },
             "oneOf": []
         }));
         assert_eq!(found, vec!["oneOf", "properties.a.pattern"]);
+    }
+
+    #[test]
+    fn default_keyword_is_supported_without_weakening_validation() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "budget": { "type": "integer", "minimum": 1, "maximum": 100_000, "default": 2000 },
+                "semantic": { "type": "boolean", "default": false }
+            },
+            "additionalProperties": false
+        });
+        assert!(unsupported_keywords(&schema).is_empty());
+        assert!(validate(&json!({}), &schema).is_empty());
+        assert!(!validate(&json!({ "budget": 100_001 }), &schema).is_empty());
+        assert!(!validate(&json!({ "unknown": true }), &schema).is_empty());
     }
 
     #[test]
@@ -1263,7 +1355,7 @@ mod tests {
             level: Option<u8> = Spec::int("How high", 0, 3),
             offset: Option<i64> = Spec::int("Where", 0, i64::MAX.unsigned_abs()),
             width: Option<usize> = Spec::int("How wide", 1, 64),
-            ratio: Option<f32> = Spec::Num { desc: "A ratio", min: 0.0, max: 1.0 },
+            ratio: Option<f32> = Spec::num("A ratio", 0.0, 1.0),
             label: Option<String> = Spec::bytes("A label", 1, 6),
             tags: Option<Vec<String>> = Spec::bytes_array("Tags", 2, 3),
             on: Option<bool> = Spec::flag("Whether"),
