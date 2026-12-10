@@ -307,8 +307,22 @@ pub async fn cmd_github_pr_diff(
     repo_path: String,
     number: u64,
     remote_name: Option<String>,
+    head_oid: Option<String>,
+    cache: tauri::State<'_, crate::github::diff_cache::PrDiffIndexCache>,
 ) -> Result<crate::github::PullRequestDiff, IpcError> {
+    let cache = cache.inner().clone();
     off_thread(move || {
+        // GitHub diffs stream through the bounded index cache (keyed by head
+        // OID); other forges read the whole diff through the forge registry.
+        let named = crate::github::forge::resolve_forge_remote(&repo_path, remote_name.as_deref())?;
+        if named.repo.kind == crate::github::forge::ForgeKind::GitHub {
+            return crate::github::fetch_pull_request_diff_cached(
+                &repo_path,
+                number,
+                head_oid.as_deref(),
+                &cache,
+            );
+        }
         crate::github::forge::ForgeRegistry::new().fetch_pull_request_diff(
             &repo_path,
             number,
@@ -412,7 +426,9 @@ pub async fn cmd_github_pr_action(
     repo_path: String,
     action: crate::github::PrAction,
     remote_name: Option<String>,
+    cache: tauri::State<'_, crate::github::diff_cache::PrDiffIndexCache>,
 ) -> Result<Guarded<String>, IpcError> {
+    let cache = cache.inner().clone();
     off_thread(move || {
         if let Ok(named) =
             crate::github::forge::resolve_forge_remote(&repo_path, remote_name.as_deref())
@@ -435,6 +451,10 @@ pub async fn cmd_github_pr_action(
             crate::github::PrAction::Create { .. } => GitReader::current_branch(&repo_path)?,
             _ => None,
         };
+        let evict_number = match &action {
+            crate::github::PrAction::Merge { number, .. } => Some(*number),
+            _ => None,
+        };
         let (argv, stdin_json) =
             crate::github::pr_action_request(&remote, &action, head.as_deref())?;
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -444,6 +464,9 @@ pub async fn cmd_github_pr_action(
             &argv,
             stdin_json.as_deref().map(str::as_bytes),
         )?;
+        if let Some(number) = evict_number {
+            cache.evict_pr(&repo_path, number);
+        }
         Ok(Guarded { policy, output })
     })
     .await

@@ -25,6 +25,8 @@ import { findMatches, hasUnboundedNesting, matchLabel } from "../text/lineSearch
 import { detectLanguageFromPath } from "../files/syntaxHighlight";
 import type { RailEntry } from "./fileRail";
 import { wallClockBudget } from "../testing/wallClock";
+import { computeDiffDocument, type DiffWorkerRequest, type DiffWorkerResponse } from "./diffWorker";
+import { DiffRequestCancelledError, DiffWorkerClient, type WorkerLike } from "./diffWorkerClient";
 
 /** Nested-quantifier search patterns, kept out of this file so CodeQL does not treat them as a regex. */
 function nestedQuantifierSearchPatterns(): string[] {
@@ -815,6 +817,44 @@ describe("performance bounds", () => {
       }
       const elapsed = performance.now() - started;
       expectWithinBudget(elapsed, 250, "VariableHeightIndex: 300k rows");
+    },
+    STRESS_TIMEOUT_MS,
+  );
+
+  it(
+    "completes worker RPC round-trips with monotonic cancellation on rapid switches",
+    async () => {
+      const rawLarge = randomDiff(401, 60, 15, 40);
+      const mockWorker: WorkerLike = {
+        onmessage: null,
+        onerror: null,
+        postMessage(req: DiffWorkerRequest) {
+          queueMicrotask(() => {
+            if (!mockWorker.onmessage) return;
+            const res: DiffWorkerResponse = {
+              id: req.id,
+              kind: "parseDiff",
+              ok: true,
+              result: computeDiffDocument(req.raw, req.maxLines),
+            };
+            mockWorker.onmessage({ data: res } as MessageEvent<DiffWorkerResponse>);
+          });
+        },
+        terminate() {},
+      };
+      const client = new DiffWorkerClient({ createWorker: () => mockWorker });
+      const started = performance.now();
+
+      const stale = client.parseDiff(rawLarge, 300_000);
+      client.cancel(stale.id);
+      const latest = client.parseDiff(rawLarge, 300_000);
+
+      await expect(stale.promise).rejects.toBeInstanceOf(DiffRequestCancelledError);
+      const doc = await latest.promise;
+      expect(doc.outline.files).toHaveLength(60);
+      expect(doc.lines.length).toBeGreaterThan(30_000);
+      expectWithinBudget(performance.now() - started, 600, "worker round-trip: 30k+ lines");
+      client.dispose();
     },
     STRESS_TIMEOUT_MS,
   );

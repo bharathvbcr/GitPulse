@@ -480,6 +480,7 @@ pub fn run() {
         .manage(singleflight::IpcSingleFlight::default())
         .manage(mavi::MaviState::default())
         .manage(mods::ModsState::load_default())
+        .manage(crate::github::diff_cache::PrDiffIndexCache::default())
         .setup(|app| {
             use tauri::Manager as _;
             // On Windows/Linux, `tauri_plugin_single_instance` establishes

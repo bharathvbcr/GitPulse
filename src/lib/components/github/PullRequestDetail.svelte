@@ -476,9 +476,12 @@
     try {
       // The Files tab pages files (and may hold only some patches), so the
       // pre-review reads the whole pull request diff once, on demand.
+      // The head OID keys the backend's streamed diff cache, so re-running the
+      // pre-review on an unchanged head does not re-download the diff.
+      const headOid = detail?.head_oid || undefined;
       const full = await invoke<PullRequestDiff>(
         "cmd_github_pr_diff",
-        remoteName ? { repoPath, number, remoteName } : { repoPath, number },
+        remoteName ? { repoPath, number, remoteName, headOid } : { repoPath, number, headOid },
       );
       const res = await harnessStore.preReview(repoPath, {
         kind: "raw_patch",

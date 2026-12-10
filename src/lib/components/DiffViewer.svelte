@@ -1,8 +1,5 @@
 <script lang="ts" module>
-  // One cache per app: re-parses only when selectedDiff's string identity
-  // changes, so unrelated store publications cost O(1) and the exact parsed
-  // row objects survive (keeping memoized word-diff segments attached).
-  import { createParseCache, type AnnotatedDiffLine } from "../diff/wordDiff";
+  import { type AnnotatedDiffLine } from "../diff/wordDiff";
   import { gitHeaderSides, parseHeaderPath, stripSidePrefix } from "../diff/gitPaths";
   import { parseHunkHeaderNumbers } from "../diff/patchBuilder";
   import { hostPlatform } from "../stores/platformStore";
@@ -24,8 +21,6 @@
   import { rowHeight, scaledRowHeight } from "../ui/density";
   import { extendVisibleLabel } from "../ui/accessibleLabel";
   import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
-
-  const parseCache = createParseCache();
 
   /**
    * Composed spans, memoized per parsed line.
@@ -156,6 +151,11 @@
   import { askConfirm } from "../stores/modalStore";
   import LanguageLogo from "./LanguageLogo.svelte";
   import VirtualList from "./VirtualList.svelte";
+  import { computeDiffDocument, type ParsedDiffDocument } from "../diff/diffWorker";
+  import {
+    DiffRequestCancelledError,
+    getSharedDiffWorkerClient,
+  } from "../diff/diffWorkerClient";
   import {
     annotateAround as annotateWordDiffAround,
     emptyDiffCopy,
@@ -705,7 +705,68 @@
 
   $effect(() => () => impactGuard?.cancel());
 
-  let allLines = $derived(parseCache.parse($repoStore.selectedDiff));
+  const EMPTY_PARSED_DOC: ParsedDiffDocument = {
+    allLineCount: 0,
+    cutByRenderer: false,
+    lines: [],
+    outline: { files: [], additions: 0, deletions: 0, headerless: false },
+    splitModel: { rows: [], lineToRow: new Int32Array(0) },
+    unifiedTones: new Uint8Array(0),
+    splitToneList: new Uint8Array(0),
+    contentLineCount: 0,
+    gutterDigits: 3,
+  };
+
+  const diffWorkerClient = getSharedDiffWorkerClient();
+  let rawSelectedDiff = $derived($repoStore.selectedDiff);
+  let workerParsedDoc = $state<ParsedDiffDocument>(EMPTY_PARSED_DOC);
+  let activeDiffParseId: number | null = null;
+
+  // Synchronous fallback for test/SSR environments without Web Workers.
+  let syncParsedDoc = $derived(
+    typeof Worker !== "undefined"
+      ? null
+      : rawSelectedDiff
+        ? computeDiffDocument(rawSelectedDiff, MAX_RENDER_LINES)
+        : EMPTY_PARSED_DOC,
+  );
+
+  $effect(() => {
+    const raw = rawSelectedDiff;
+    if (typeof Worker === "undefined") return;
+    if (activeDiffParseId !== null) {
+      diffWorkerClient.cancel(activeDiffParseId);
+      activeDiffParseId = null;
+    }
+    if (!raw) {
+      workerParsedDoc = EMPTY_PARSED_DOC;
+      return;
+    }
+    const { id, promise } = diffWorkerClient.parseDiff(raw, MAX_RENDER_LINES);
+    activeDiffParseId = id;
+    promise
+      .then((doc) => {
+        if (activeDiffParseId === id) {
+          workerParsedDoc = doc;
+          activeDiffParseId = null;
+        }
+      })
+      .catch((err) => {
+        if (err instanceof DiffRequestCancelledError) return;
+        if (activeDiffParseId === id) {
+          workerParsedDoc = computeDiffDocument(raw, MAX_RENDER_LINES);
+          activeDiffParseId = null;
+        }
+      });
+    return () => {
+      if (activeDiffParseId === id) {
+        diffWorkerClient.cancel(id);
+        activeDiffParseId = null;
+      }
+    };
+  });
+
+  let parsedDoc = $derived(syncParsedDoc ?? workerParsedDoc);
   // Secret findings from the backend (`dc_redact::find_secret` per raw diff line).
   // Mapped by `AnnotatedDiffLine` object identity so expanding context lines
   // never shifts a badge onto the wrong row, and `DiffPayload.text` stays
@@ -717,7 +778,7 @@
   let secretRuleByLine = $derived.by(() => {
     const map = new Map<AnnotatedDiffLine, string>();
     for (const finding of secretFindings) {
-      const line = allLines[finding.line_index];
+      const line = parsedDoc.lines[finding.line_index];
       if (line) map.set(line, finding.rule);
     }
     return map;
@@ -738,7 +799,7 @@
   let backendCutReason = $derived(
     $repoStore.selectedDiffTruncationReason ?? "is incomplete",
   );
-  let cutByRenderer = $derived(allLines.length > MAX_RENDER_LINES);
+  let cutByRenderer = $derived(parsedDoc.cutByRenderer);
   let truncatedSource = $derived(cutByBackend || cutByRenderer);
   /**
    * Whitespace mode reads `git diff -w`, which leaves out whitespace-only edits
@@ -758,14 +819,14 @@
         ? "Partial data — the diff is truncated, so staging would silently stage less than this hunk shows"
         : undefined,
   );
-  let baseLines = $derived(cutByRenderer ? allLines.slice(0, MAX_RENDER_LINES) : allLines);
+  let baseLines = $derived(parsedDoc.lines);
   let fileContextCache = $state<Map<string, readonly string[]>>(new Map());
   let expandedAbove = $state<Map<string, number>>(new Map());
   let expandedBelow = $state<Map<string, number>>(new Map());
   let expandingHunkKey = $state<string | null>(null);
 
   $effect(() => {
-    void allLines;
+    void baseLines;
     void isStaged;
     void currentCommitId;
     void $repoStore.selectionKind;
@@ -778,6 +839,7 @@
     });
   });
 
+  let hasContextExpansion = $derived(expandedAbove.size > 0 || expandedBelow.size > 0);
   let expandedDiff = $derived(
     expandDiffLinesWithContext(baseLines, currentFilePath, fileContextCache, expandedAbove, expandedBelow),
   );
@@ -786,11 +848,13 @@
   // "N lines" stat means what a diff reader expects it to mean (and an empty
   // parse — no rows at all — reaches the EmptyState branch).
   let contentLineCount = $derived(
-    lines.reduce(
-      (count, line) =>
-        line.type === "add" || line.type === "del" || line.type === "ctx" ? count + 1 : count,
-      0
-    )
+    hasContextExpansion
+      ? lines.reduce(
+          (count, line) =>
+            line.type === "add" || line.type === "del" || line.type === "ctx" ? count + 1 : count,
+          0
+        )
+      : parsedDoc.contentLineCount,
   );
 
   /**
@@ -801,7 +865,7 @@
    * reader had clicked — its name, its language icon, its line count — above
    * a body showing something else entirely.
    */
-  const outline = $derived(buildOutline(lines));
+  const outline = $derived(hasContextExpansion ? buildOutline(lines) : parsedDoc.outline);
   const languagePath = $derived(outlineLanguagePath(outline, $repoStore.selectedFilePath));
 
   /**
@@ -835,11 +899,11 @@
   const singleSection = $derived(outline.files.length === 1 && !outline.headerless ? outline.files[0] : null);
   const activeViewedPath = $derived(singleSection?.path ?? currentFilePath);
 
-  const splitModel = $derived(buildSplitRows(lines));
+  const splitModel = $derived(hasContextExpansion ? buildSplitRows(lines) : parsedDoc.splitModel);
   const splitRows = $derived(splitModel.rows);
 
-  const unifiedTones = $derived(lineTones(lines));
-  const splitToneList = $derived(splitTones(splitModel));
+  const unifiedTones = $derived(hasContextExpansion ? lineTones(lines) : parsedDoc.unifiedTones);
+  const splitToneList = $derived(hasContextExpansion ? splitTones(splitModel) : parsedDoc.splitToneList);
   const tones = $derived(viewMode === "split" ? splitToneList : unifiedTones);
   const renderedRowCount = $derived(viewMode === "split" ? splitRows.length : lines.length);
 
@@ -848,6 +912,7 @@
    * rather than to a guess. A 40px column silently clipped six-digit numbers.
    */
   const gutterDigits = $derived.by(() => {
+    if (!hasContextExpansion) return parsedDoc.gutterDigits;
     let max = 0;
     for (const line of lines) {
       if (line.oldNo && line.oldNo > max) max = line.oldNo;
