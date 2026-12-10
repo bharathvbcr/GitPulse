@@ -20,6 +20,7 @@
   import BrandMark from "../BrandMark.svelte";
   import ListPreviewToggle from "../ListPreviewToggle.svelte";
   import HealthTable from "./HealthTable.svelte";
+  import HostLoadAgentSlots from "./HostLoadAgentSlots.svelte";
   import HostLoadLeases from "./HostLoadLeases.svelte";
   import {
     admitAnyway,
@@ -453,6 +454,8 @@
         <p class="text-textMuted" data-testid="host-load-terminate-outcome">{outcome}</p>
       {/if}
     {/if}
+
+    <HostLoadAgentSlots />
 
     <HostLoadLeases />
 

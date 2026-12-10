@@ -307,6 +307,7 @@ export type Reason =
   | "pressure"
   | "launch_gate_off"
   | "session_cap"
+  | "slot_queued"
   | "sensor_unavailable"
   | "switched_off"
   | "not_governed";
@@ -681,6 +682,19 @@ export interface HostLoadIdle {
   park_after_s: number;
 }
 
+/** `tool_config::AgentSlotMode`: what Waylode does when an agent launch hits the slot cap or Severe pressure. */
+export type AgentSlotMode = "queue" | "refuse" | "off";
+
+/** `tool_config::HostLoadSessions`: adaptive agent slot cap, auto-park preference, and high-water ceilings. */
+export interface HostLoadSessions {
+  mode: AgentSlotMode;
+  slots: number | null;
+  auto_park_idle: boolean;
+  warn_at: number;
+  refuse_at: number;
+  elevated_refuse_above: number;
+}
+
 export interface HostLoadSettings {
   enabled: boolean;
   /** Whether severe pressure refuses agent launches (`host_load.govern_launches`). */
@@ -690,6 +704,8 @@ export interface HostLoadSettings {
   thresholds: Thresholds;
   leases: HostLoadLeases;
   idle: HostLoadIdle;
+  /** Adaptive agent slot cap and idle auto-parking policy (`host_load_sessions`). */
+  sessions: HostLoadSessions;
   /**
    * Which resource profile sizes GitPulse's caches. Stored as the top-level
    * `host_load_profile`, never inside `host_load`.
@@ -718,6 +734,23 @@ export const DEFAULT_LEASES: HostLoadLeases = {
 
 /** Mirrors `HostLoadIdle::default` in Rust. */
 export const DEFAULT_IDLE: HostLoadIdle = { idle_after_s: 900, park_after_s: 3600 };
+
+/** Mirrors `HostLoadSessions::default` in Rust: Queue mode, auto slots, auto-park OFF. */
+export const DEFAULT_SESSIONS: HostLoadSessions = {
+  mode: "queue",
+  slots: null,
+  auto_park_idle: false,
+  warn_at: 36,
+  refuse_at: 48,
+  elevated_refuse_above: 24,
+};
+
+/** Mirrors `ProfileTier::default_agent_slots` in Rust. */
+export function defaultAgentSlotsForTier(tier: ProfileTier | null | undefined): number {
+  if (tier === "compact") return 2;
+  if (tier === "roomy") return 6;
+  return 4;
+}
 
 /**
  * Mirrors `Thresholds::default` in Rust. Provisional: each default was set
@@ -754,6 +787,10 @@ export function thresholdsAreDefault(thresholds: Thresholds): boolean {
 
 /** The event the app's sampler emits after every tick. */
 export const HOST_LOAD_PULSE_EVENT = "host-load-pulse";
+/** Error code returned by `prepare_task_run` when a launch should enter the FIFO slot waitlist. */
+export const SLOT_QUEUED_CODE = "slot_queued";
+/** Event emitted when a waitlisted agent launch is promoted to an open slot. */
+export const AGENT_SLOT_PROMOTED_EVENT = "agent-slot-promoted";
 
 /** Whether a pulse represents an enabled, governing sensor reading (`fresh` or `stale_recent`). */
 export function isLiveHostLoadPulse(pulse: HostLoadPulse): boolean {
@@ -1106,6 +1143,141 @@ export function loadIdleReport(): Promise<IdleReport | null> {
   return invoke<IdleReport>("cmd_host_load_idle");
 }
 
+/** `sysload::waitlist::WaitlistEnqueueRequest`. */
+export interface WaitlistEnqueueRequest {
+  task_id: string | null;
+  task_title: string;
+  repo_path: string;
+  repo_name: string;
+  provider: string;
+  reason?: string | null;
+}
+
+/** `sysload::waitlist::WaitlistTicket`. */
+export interface WaitlistTicket {
+  id: string;
+  position: number;
+  total_waiting: number;
+  active_sessions: number;
+  configured_slots: number;
+  available_slots: number;
+  reason: string;
+}
+
+/** `sysload::waitlist::WaitlistItem`. */
+export interface WaitlistItem {
+  id: string;
+  position: number;
+  task_id: string | null;
+  task_title: string;
+  repo_path: string;
+  repo_name: string;
+  provider: string;
+  waiting_ms: number;
+  reason: string;
+}
+
+/** `sysload::waitlist::AgentSlotSession`. */
+export interface AgentSlotSession {
+  slot_index: number;
+  kind: AgentKind;
+  pid: number;
+  start_us: number;
+  cwd: string | null;
+  directory_name: string;
+  footprint: Reading<number>;
+  terminal_session: string | null;
+  launched_by_waylode: boolean;
+  state: "active" | "idle" | "unknown";
+  idle_since_ms: number | null;
+  parkable: boolean;
+  park_blocked: string | null;
+}
+
+/** `sysload::waitlist::AgentSlotStatus`. */
+export interface AgentSlotStatus {
+  mode: AgentSlotMode;
+  configured_slots: number;
+  profile_default_slots: number;
+  available_slots: number;
+  active_sessions: number;
+  tier: Tier;
+  severe_paused: boolean;
+  auto_park_idle: boolean;
+  waitlist_cap: number;
+  waitlist_expiry_s: number;
+  total_footprint_bytes: number;
+  sessions: AgentSlotSession[];
+  parkable_idle: AgentSlotSession[];
+  waitlist: WaitlistItem[];
+}
+
+/** `sysload::waitlist::WaitlistEnqueueResult`. */
+export interface WaitlistEnqueueResult {
+  ticket: WaitlistTicket;
+  promoted_immediately: boolean;
+  status: AgentSlotStatus;
+}
+
+/** `sysload::waitlist::PromotedLaunch`. */
+export interface PromotedLaunch {
+  id: string;
+  task_id: string | null;
+  repo_path: string;
+  provider: string;
+  overridden: boolean;
+}
+
+const agentSlotStatusStore = writable<AgentSlotStatus | null>(null);
+export const agentSlotStatus: Readable<AgentSlotStatus | null> = {
+  subscribe: agentSlotStatusStore.subscribe,
+};
+
+/** Reads the unified agent slot capacity, active/idle sessions, and FIFO waitlist. */
+export async function loadAgentSlotStatus(): Promise<AgentSlotStatus | null> {
+  if (!isTauri()) return null;
+  const status = await invoke<AgentSlotStatus>("cmd_host_load_agent_slots");
+  agentSlotStatusStore.set(status);
+  return status;
+}
+
+/** Enqueues a launch onto the backend FIFO slot waitlist. */
+export async function enqueueAgentSlotWaitlist(
+  request: WaitlistEnqueueRequest,
+): Promise<WaitlistEnqueueResult> {
+  const result = await invoke<WaitlistEnqueueResult>("cmd_host_load_waitlist_enqueue", { request });
+  agentSlotStatusStore.set(result.status);
+  return result;
+}
+
+/** Cancels a pending launch from the backend FIFO slot waitlist. */
+export async function cancelAgentSlotWaitlist(id: string): Promise<AgentSlotStatus> {
+  const status = await invoke<AgentSlotStatus>("cmd_host_load_waitlist_cancel", { id });
+  agentSlotStatusStore.set(status);
+  return status;
+}
+
+/**
+ * Human-confirmed "Admit anyway" for one waitlisted launch. Opens a native
+ * confirmation dialog, grants an override, and promotes that waitlist entry.
+ */
+export async function admitWaitlistAnyway(id: string): Promise<string> {
+  const message = await invoke<string>("cmd_host_load_waitlist_admit_anyway", { id });
+  refreshAfterChange();
+  void loadAgentSlotStatus().catch(() => undefined);
+  return message;
+}
+
+/** Subscribes to `"agent-slot-promoted"` events from the backend waitlist. */
+export async function listenAgentSlotPromoted(
+  handler: (promoted: PromotedLaunch) => void,
+): Promise<UnlistenFn | null> {
+  if (!isTauri()) return null;
+  return listen<PromotedLaunch>(AGENT_SLOT_PROMOTED_EVENT, (event) => {
+    handler(event.payload);
+  });
+}
+
 /**
  * A person's "Park" on one idle session. The backend checks it again, asks in a
  * native dialog that page script cannot answer, and checks once more; a No or
@@ -1114,6 +1286,7 @@ export function loadIdleReport(): Promise<IdleReport | null> {
 export async function parkSession(terminalSession: string): Promise<string> {
   const message = await invoke<string>("cmd_host_load_park", { sessionId: terminalSession });
   refreshAfterChange();
+  void loadAgentSlotStatus().catch(() => undefined);
   return message;
 }
 
@@ -1125,6 +1298,7 @@ export const DEFAULT_HOST_LOAD_SETTINGS: HostLoadSettings = {
   thresholds: DEFAULT_THRESHOLDS,
   leases: DEFAULT_LEASES,
   idle: DEFAULT_IDLE,
+  sessions: DEFAULT_SESSIONS,
   profile: "auto",
   supervisor: "act",
   supervisor_terminate: false,
@@ -1236,4 +1410,5 @@ export function resetHostLoadForTests(): void {
   statusStore.set(null);
   historyStore.set([]);
   settingsStore.set(null);
+  agentSlotStatusStore.set(null);
 }

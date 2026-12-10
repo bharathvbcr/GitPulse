@@ -856,12 +856,16 @@ fn critical_report() -> GovernorReport {
 }
 
 fn launch(report: &GovernorReport, sessions: u32, token: &mut bool) -> Result<Admitted, Refused> {
+    let caps = HostLoadSessions {
+        mode: crate::tool_config::AgentSlotMode::Off,
+        ..HostLoadSessions::default()
+    };
     admit_with_sessions(
         Site::CheckoutProbe,
         "/repo",
         report,
         &SessionReading::Count(sessions),
-        &HostLoadSessions::default(),
+        &caps,
         &mut |_, _| std::mem::take(token),
     )
 }
@@ -1165,4 +1169,97 @@ fn stored_session_caps_keep_defaults_for_what_is_missing_or_unusable() {
     let crossed =
         HostLoadSessions::from_stored(serde_json::json!({"warn_at": 90, "refuse_at": 40}));
     assert!(crossed.warn_at <= crossed.refuse_at, "{crossed:?}");
+    let slot_cfg = HostLoadSessions::from_stored(serde_json::json!({
+        "mode": "refuse",
+        "slots": 6,
+        "auto_park_idle": true
+    }));
+    assert_eq!(slot_cfg.mode, crate::tool_config::AgentSlotMode::Refuse);
+    assert_eq!(slot_cfg.slots, Some(6));
+    assert!(slot_cfg.auto_park_idle);
+}
+
+#[test]
+fn agent_slot_cap_queues_or_refuses_and_scales_with_tier() {
+    use crate::tool_config::AgentSlotMode;
+
+    let queue_caps = HostLoadSessions {
+        mode: AgentSlotMode::Queue,
+        slots: Some(4),
+        ..HostLoadSessions::default()
+    };
+    // Clear tier: full cap (4 slots). 3 active admits; 4 active queues.
+    let clear = clear_report();
+    assert!(admit_with_sessions(
+        Site::PtySpawn,
+        "/repo",
+        &clear,
+        &SessionReading::Count(3),
+        &queue_caps,
+        &mut |_, _| false,
+    )
+    .is_ok());
+    let queued = admit_with_sessions(
+        Site::PtySpawn,
+        "/repo",
+        &clear,
+        &SessionReading::Count(4),
+        &queue_caps,
+        &mut |_, _| false,
+    )
+    .unwrap_err();
+    assert_eq!(queued.verdict.reason, Reason::SlotQueued);
+    assert!(queued.message().contains("4 of 4"));
+
+    // Elevated tier: halved cap (2 slots). 1 active admits; 2 active queues.
+    let elevated = elevated_report();
+    assert!(admit_with_sessions(
+        Site::PtySpawn,
+        "/repo",
+        &elevated,
+        &SessionReading::Count(1),
+        &queue_caps,
+        &mut |_, _| false,
+    )
+    .is_ok());
+    let elevated_queued = admit_with_sessions(
+        Site::PtySpawn,
+        "/repo",
+        &elevated,
+        &SessionReading::Count(2),
+        &queue_caps,
+        &mut |_, _| false,
+    )
+    .unwrap_err();
+    assert_eq!(elevated_queued.verdict.reason, Reason::SlotQueued);
+    assert!(elevated_queued.message().contains("halved"));
+
+    // Severe tier: 0 slots -> queues in Queue mode, refuses in Refuse mode.
+    let severe = critical_report();
+    let severe_queued = admit_with_sessions(
+        Site::PtySpawn,
+        "/repo",
+        &severe,
+        &SessionReading::Count(0),
+        &queue_caps,
+        &mut |_, _| false,
+    )
+    .unwrap_err();
+    assert_eq!(severe_queued.verdict.reason, Reason::SlotQueued);
+
+    let refuse_caps = HostLoadSessions {
+        mode: AgentSlotMode::Refuse,
+        slots: Some(4),
+        ..HostLoadSessions::default()
+    };
+    let refused = admit_with_sessions(
+        Site::PtySpawn,
+        "/repo",
+        &clear,
+        &SessionReading::Count(4),
+        &refuse_caps,
+        &mut |_, _| false,
+    )
+    .unwrap_err();
+    assert_eq!(refused.verdict.reason, Reason::SessionCap);
 }
