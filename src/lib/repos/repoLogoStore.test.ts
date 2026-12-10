@@ -161,10 +161,11 @@ describe("createRepoLogoStore", () => {
   it("is single-flight per repository and bounded across repositories", async () => {
     let inFlight = 0;
     let peak = 0;
+    const releases: (() => void)[] = [];
     const list = vi.fn(async () => {
       inFlight++;
       peak = Math.max(peak, inFlight);
-      await new Promise((resolve) => setTimeout(resolve, 5));
+      await new Promise<void>((release) => releases.push(release));
       inFlight--;
       return [] as string[];
     });
@@ -172,23 +173,32 @@ describe("createRepoLogoStore", () => {
     store.request(target);
     store.request(target);
     for (let i = 0; i < 5; i++) store.request({ key: `path:/r${i}`, repoPath: `/r${i}` });
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await flush();
+    while (releases.length > 0) {
+      releases.shift()?.();
+      await flush();
+    }
     expect(list).toHaveBeenCalledTimes(6);
     expect(peak).toBe(2);
   });
 
   it("puts a priority request ahead of the queue", async () => {
     const order: string[] = [];
+    const releases: (() => void)[] = [];
     const list = vi.fn(async (repoPath: string) => {
       order.push(repoPath);
-      await new Promise((resolve) => setTimeout(resolve, 2));
+      await new Promise<void>((release) => releases.push(release));
       return [] as string[];
     });
     const store = createRepoLogoStore({ list, blob: vi.fn(), storage: null, concurrency: 1 });
     store.request({ key: "a", repoPath: "/a" });
     store.request({ key: "b", repoPath: "/b" });
     store.request({ key: "c", repoPath: "/c" }, { priority: true });
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await flush();
+    while (releases.length > 0) {
+      releases.shift()?.();
+      await flush();
+    }
     expect(order).toEqual(["/a", "/c", "/b"]);
   });
 

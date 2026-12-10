@@ -946,7 +946,7 @@
       e.preventDefault();
       const trigger = (e.currentTarget as HTMLElement | null)
         ?.closest<HTMLElement>("[data-stack-shell]")
-        ?.querySelector<HTMLElement>("[data-stack-switch]");
+        ?.querySelector<HTMLElement>("[data-stack-switch]") ?? (e.currentTarget as HTMLElement | null);
       const box = trigger?.getBoundingClientRect();
       closeMenu();
       stackMenuOpener = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
