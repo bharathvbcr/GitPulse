@@ -262,7 +262,7 @@ fn support_is_what_the_installed_manvi_says_about_serving_and_is_remembered_per_
         tmp.path(),
         "new",
         &format!(
-            "echo ask >> {}\necho 'manvi serve --listen /abs/serve.sock'",
+            "echo ask >> {}\necho '{{\"name\":\"manvi\",\"serve_capabilities\":{{\"socket_listen\":true}}}}'",
             counter.display()
         ),
     );
@@ -274,15 +274,27 @@ fn support_is_what_the_installed_manvi_says_about_serving_and_is_remembered_per_
         "the second answer comes from memory"
     );
 
-    let old = fake_manvi(tmp.path(), "old", "echo 'manvi serve [--posture host]'");
+    let old = fake_manvi(tmp.path(), "old", "echo '{\"name\":\"manvi\"}'");
     match probe_support(&old) {
         Support::Unsupported(why) => assert!(why.contains("cannot serve on a socket"), "{why}"),
         other => panic!("{other:?}"),
     }
 
-    // A binary that cannot be asked is unknown, not unsupported, and is asked again.
+    let disabled = fake_manvi(
+        tmp.path(),
+        "disabled",
+        "echo '{\"name\":\"manvi\",\"serve_capabilities\":{\"socket_listen\":false}}'",
+    );
+    match probe_support(&disabled) {
+        Support::Unsupported(why) => assert!(why.contains("cannot serve on a socket"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+
+    // A binary that cannot be asked or returns non-JSON is unknown, not unsupported, and is asked again.
     let broken = fake_manvi(tmp.path(), "broken", "exit 3");
     assert!(matches!(probe_support(&broken), Support::Unknown(_)));
+    let bad_json = fake_manvi(tmp.path(), "bad-json", "echo 'not json'");
+    assert!(matches!(probe_support(&bad_json), Support::Unknown(_)));
     assert!(matches!(
         probe_support(&tmp.path().join("missing").display().to_string()),
         Support::Unknown(_)

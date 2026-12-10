@@ -68,7 +68,7 @@ const START_DEADLINE: Duration = Duration::from_secs(10);
 const CONNECT_POLL: Duration = Duration::from_millis(50);
 /// The most a record file is read from: it is a handful of short fields.
 const MAX_RECORD_BYTES: u64 = 16 * 1024;
-/// How long a probe of `manvi serve --help` may take. `cmd_terminal_backend`
+/// How long a probe of `manvi version --json` may take. `cmd_terminal_backend`
 /// asks it on a first read, so the quit question and Settings wait at most this
 /// long; a probe that runs out is `Unknown` and asked again, never remembered.
 const PROBE_DEADLINE: Duration = Duration::from_secs(3);
@@ -165,10 +165,10 @@ pub(crate) enum Support {
     Unknown(String),
 }
 
-/// Asks `binary` whether it serves on a socket: its own usage text for
-/// `serve` names `--listen` when it does, and a Manvi that predates the mode
-/// refuses the flag and says so. Reading usage starts nothing and creates
-/// nothing, which is why this is the probe and not a trial `--listen`.
+/// Asks `binary` whether it serves on a socket via its structured
+/// `manvi version --json` capability flags (`serve_capabilities.socket_listen`).
+/// Reading version metadata starts nothing and creates nothing, which is why
+/// this is the probe and not a trial `--listen`.
 ///
 /// The verdict is remembered per binary file (path, size, modification time),
 /// so Settings and the quit question do not run it again, and an upgrade is
@@ -186,7 +186,7 @@ pub(crate) fn probe_support(binary: &str) -> Support {
             return known.clone();
         }
     }
-    let verdict = ask_usage(binary);
+    let verdict = ask_capabilities(binary);
     // An unanswered question is asked again next time, not remembered.
     if let (Some(key), false) = (key, matches!(verdict, Support::Unknown(_))) {
         crate::supervisor::lock_or_recover(cache).insert(key, verdict.clone());
@@ -195,17 +195,13 @@ pub(crate) fn probe_support(binary: &str) -> Support {
 }
 
 #[cfg(unix)]
-fn ask_usage(binary: &str) -> Support {
-    let usage = match super::sidecar::serve_usage(binary, PROBE_DEADLINE) {
-        Ok(usage) => usage,
-        Err(why) => return Support::Unknown(why),
-    };
-    if usage.contains("--listen") {
-        Support::Supported
-    } else {
-        Support::Unsupported(format!(
+fn ask_capabilities(binary: &str) -> Support {
+    match super::sidecar::probe_serve_capabilities(binary, PROBE_DEADLINE) {
+        Ok(Some(caps)) if caps.socket_listen => Support::Supported,
+        Ok(_) => Support::Unsupported(format!(
             "the installed Manvi (`{binary}`) cannot serve on a socket; update Manvi"
-        ))
+        )),
+        Err(why) => Support::Unknown(why),
     }
 }
 

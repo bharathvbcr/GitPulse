@@ -1,0 +1,637 @@
+{
+  "version": 1,
+  "protocol": 1,
+  "description": "Black-box NDJSON wire conformance suite for `manvi serve`. Exercises hello, all 8 always operations, representative optional operations, envelope correlation, unknown-field tolerance, and wire error codes against a live `manvi serve` process.",
+  "cases": [
+    {
+      "name": "hello-negotiation",
+      "category": "always",
+      "op": "hello",
+      "requests": [
+        {
+          "id": "conf-hello-1",
+          "op": "hello",
+          "params": {
+            "protocol": 1,
+            "host": "conformance-suite"
+          }
+        }
+      ],
+      "expect": [
+        {
+          "id": "conf-hello-1",
+          "ok": true,
+          "result_schema_op": "hello",
+          "result_equals": {
+            "protocol": 1
+          },
+          "result_has_fields": [
+            "ops",
+            "posture",
+            "op_limits",
+            "capabilities"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "hello-protocol-mismatch",
+      "category": "errors",
+      "op": "hello",
+      "negative_params": true,
+      "requests": [
+        {
+          "id": "conf-hello-bad-proto",
+          "op": "hello",
+          "params": {
+            "protocol": 999
+          }
+        }
+      ],
+      "expect": [
+        {
+          "id": "conf-hello-bad-proto",
+          "ok": false,
+          "error_code": "E_BAD_REQUEST"
+        }
+      ]
+    },
+    {
+      "name": "policy-check-file-valid",
+      "category": "always",
+      "op": "policy.check.file",
+      "requests": [
+        {
+          "id": "conf-file-1",
+          "op": "policy.check.file",
+          "params": {
+            "root": "{{TEMP_ROOT}}",
+            "path": "src/example.go",
+            "op": "modify"
+          }
+        }
+      ],
+      "expect": [
+        {
+          "id": "conf-file-1",
+          "ok": true,
+          "result_schema_op": "policy.check.file",
+          "result_has_fields": [
+            "action",
+            "severity",
+            "reason"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "policy-check-file-missing-root",
+      "category": "errors",
+      "op": "policy.check.file",
+      "negative_params": true,
+      "requests": [
+        {
+          "id": "conf-file-bad",
+          "op": "policy.check.file",
+          "params": {
+            "path": "src/example.go"
+          }
+        }
+      ],
+      "expect": [
+        {
+          "id": "conf-file-bad",
+          "ok": false,
+          "error_code": "E_BAD_REQUEST"
+        }
+      ]
+    },
+    {
+      "name": "policy-check-command-valid",
+      "category": "always",
+      "op": "policy.check.command",
+      "requests": [
+        {
+          "id": "conf-cmd-1",
+          "op": "policy.check.command",
+          "params": {
+            "command": "echo hello",
+            "root": "{{TEMP_ROOT}}"
+          }
+        }
+      ],
+      "expect": [
+        {
+          "id": "conf-cmd-1",
+          "ok": true,
+          "result_schema_op": "policy.check.command",
+          "result_has_fields": [
+            "action",
+            "severity",
+            "reason"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "capability-probe-declared",
+      "category": "always",
+      "op": "capability.probe",
+      "requests": [
+        {
+          "id": "conf-probe-1",
+          "op": "capability.probe",
+          "params": {
+            "model": "conformance-model",
+            "declared_context_window": 8192,
+            "trust_declared": true,
+            "assume_model_served": true
+          }
+        }
+      ],
+      "expect": [
+        {
+          "id": "conf-probe-1",
+          "ok": true,
+          "result_schema_op": "capability.probe",
+          "result_equals": {
+            "model": "conformance-model",
+            "context_window": 8192,
+            "source": "declared",
+            "discovered": false
+          }
+        }
+      ]
+    },
+    {
+      "name": "capability-probe-missing-model",
+      "category": "errors",
+      "op": "capability.probe",
+      "negative_params": true,
+      "requests": [
+        {
+          "id": "conf-probe-bad",
+          "op": "capability.probe",
+          "params": {
+            "trust_declared": true
+          }
+        }
+      ],
+      "expect": [
+        {
+          "id": "conf-probe-bad",
+          "ok": false,
+          "error_code": "E_BAD_REQUEST"
+        }
+      ]
+    },
+    {
+      "name": "local-scan-bounded",
+      "category": "always",
+      "op": "local.scan",
+      "requests": [
+        {
+          "id": "conf-scan-1",
+          "op": "local.scan",
+          "params": {
+            "endpoints": [
+              "http://127.0.0.1:1"
+            ],
+            "timeout_ms": 50
+          }
+        }
+      ],
+      "expect": [
+        {
+          "id": "conf-scan-1",
+          "ok": true,
+          "result_schema_op": "local.scan",
+          "result_has_fields": [
+            "servers",
+            "scanned",
+            "capabilities"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "chat-prepare-valid",
+      "category": "always",
+      "op": "chat.prepare",
+      "requests": [
+        {
+          "id": "conf-chat-prep-1",
+          "op": "chat.prepare",
+          "params": {
+            "session_id": "conf-session-1",
+            "context_window": 8192,
+            "messages": [
+              {
+                "role": "user",
+                "text": "hello from conformance suite"
+              }
+            ]
+          }
+        }
+      ],
+      "expect": [
+        {
+          "id": "conf-chat-prep-1",
+          "ok": true,
+          "result_schema_op": "chat.prepare",
+          "result_has_fields": [
+            "before_tokens",
+            "after_tokens",
+            "threshold_tokens",
+            "target_tokens",
+            "steps"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "chat-prepare-negative-window",
+      "category": "errors",
+      "op": "chat.prepare",
+      "negative_params": true,
+      "requests": [
+        {
+          "id": "conf-chat-prep-bad",
+          "op": "chat.prepare",
+          "params": {
+            "session_id": "conf-session-1",
+            "context_window": -1,
+            "messages": []
+          }
+        }
+      ],
+      "expect": [
+        {
+          "id": "conf-chat-prep-bad",
+          "ok": false,
+          "error_code": "E_BAD_REQUEST"
+        }
+      ]
+    },
+    {
+      "name": "chat-settle-valid",
+      "category": "always",
+      "op": "chat.settle",
+      "requests": [
+        {
+          "id": "conf-chat-settle-1",
+          "op": "chat.settle",
+          "params": {
+            "content": "Here is the final answer."
+          }
+        }
+      ],
+      "expect": [
+        {
+          "id": "conf-chat-settle-1",
+          "ok": true,
+          "result_schema_op": "chat.settle",
+          "result_equals": {
+            "text": "Here is the final answer."
+          }
+        }
+      ]
+    },
+    {
+      "name": "chat-forget-valid",
+      "category": "always",
+      "op": "chat.forget",
+      "requests": [
+        {
+          "id": "conf-chat-forget-1",
+          "op": "chat.forget",
+          "params": {
+            "session_id": "conf-session-1"
+          }
+        }
+      ],
+      "expect": [
+        {
+          "id": "conf-chat-forget-1",
+          "ok": true,
+          "result_schema_op": "chat.forget",
+          "result_equals": {
+            "forgotten": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "chat-forget-missing-session-id",
+      "category": "errors",
+      "op": "chat.forget",
+      "negative_params": true,
+      "requests": [
+        {
+          "id": "conf-chat-forget-bad",
+          "op": "chat.forget",
+          "params": {}
+        }
+      ],
+      "expect": [
+        {
+          "id": "conf-chat-forget-bad",
+          "ok": false,
+          "error_code": "E_BAD_REQUEST"
+        }
+      ]
+    },
+    {
+      "name": "envelope-correlation-batch",
+      "category": "envelope",
+      "op": "hello",
+      "requests": [
+        {
+          "id": "corr-alpha",
+          "op": "hello",
+          "params": {
+            "protocol": 1
+          }
+        },
+        {
+          "id": "corr-beta",
+          "op": "chat.settle",
+          "params": {
+            "content": "ok"
+          }
+        },
+        {
+          "id": "corr-gamma",
+          "op": "chat.forget",
+          "params": {
+            "session_id": "corr-sess"
+          }
+        }
+      ],
+      "expect": [
+        {
+          "id": "corr-alpha",
+          "ok": true,
+          "result_schema_op": "hello"
+        },
+        {
+          "id": "corr-beta",
+          "ok": true,
+          "result_schema_op": "chat.settle"
+        },
+        {
+          "id": "corr-gamma",
+          "ok": true,
+          "result_schema_op": "chat.forget"
+        }
+      ]
+    },
+    {
+      "name": "envelope-empty-id-refused",
+      "category": "envelope",
+      "op": "hello",
+      "negative_params": true,
+      "requests": [
+        {
+          "id": "",
+          "op": "hello",
+          "params": {
+            "protocol": 1
+          }
+        }
+      ],
+      "expect": [
+        {
+          "id": "",
+          "ok": false,
+          "error_code": "E_BAD_REQUEST"
+        }
+      ]
+    },
+    {
+      "name": "unknown-fields-ignored",
+      "category": "compatibility",
+      "op": "hello",
+      "requests": [
+        {
+          "id": "conf-unknown-1",
+          "op": "hello",
+          "params": {
+            "protocol": 1,
+            "future_host_capability": true
+          }
+        },
+        {
+          "id": "conf-unknown-2",
+          "op": "policy.check.file",
+          "params": {
+            "root": "{{TEMP_ROOT}}",
+            "path": "README.md",
+            "future_field": "ignored-by-protocol-1"
+          }
+        }
+      ],
+      "expect": [
+        {
+          "id": "conf-unknown-1",
+          "ok": true,
+          "result_schema_op": "hello"
+        },
+        {
+          "id": "conf-unknown-2",
+          "ok": true,
+          "result_schema_op": "policy.check.file"
+        }
+      ]
+    },
+    {
+      "name": "malformed-line-preserves-session",
+      "category": "errors",
+      "op": "hello",
+      "raw_lines": [
+        "{not valid json",
+        "{\"id\":\"conf-after-bad\",\"op\":\"hello\",\"params\":{\"protocol\":1}}"
+      ],
+      "expect": [
+        {
+          "id": "",
+          "ok": false,
+          "error_code": "E_BAD_REQUEST"
+        },
+        {
+          "id": "conf-after-bad",
+          "ok": true,
+          "result_schema_op": "hello"
+        }
+      ]
+    },
+    {
+      "name": "unknown-op-refused",
+      "category": "errors",
+      "op": "conformance.nonexistent.op",
+      "negative_params": true,
+      "requests": [
+        {
+          "id": "conf-unknown-op",
+          "op": "conformance.nonexistent.op",
+          "params": {}
+        }
+      ],
+      "expect": [
+        {
+          "id": "conf-unknown-op",
+          "ok": false,
+          "error_code": "E_BAD_REQUEST"
+        }
+      ]
+    },
+    {
+      "name": "optional-serve-status",
+      "category": "optional",
+      "op": "serve.status",
+      "requires_op": "serve.status",
+      "requests": [
+        {
+          "id": "conf-opt-status",
+          "op": "serve.status",
+          "params": {}
+        }
+      ],
+      "expect": [
+        {
+          "id": "conf-opt-status",
+          "ok": true,
+          "result_schema_op": "serve.status",
+          "result_has_fields": [
+            "protocol",
+            "owner_id",
+            "process_id",
+            "controller",
+            "jobs",
+            "idle_exit_ms"
+          ]
+        }
+      ],
+      "expect_when_absent": [
+        {
+          "id": "conf-opt-status",
+          "ok": false,
+          "error_code": "E_BAD_REQUEST"
+        }
+      ]
+    },
+    {
+      "name": "optional-devmap-status-bad-root",
+      "category": "optional",
+      "op": "devmap.status",
+      "requires_op": "devmap.status",
+      "requests": [
+        {
+          "id": "conf-opt-devmap",
+          "op": "devmap.status",
+          "params": {
+            "root": "relative/not-a-root"
+          }
+        }
+      ],
+      "expect": [
+        {
+          "id": "conf-opt-devmap",
+          "ok": false,
+          "error_code": "E_BAD_ROOT"
+        }
+      ],
+      "expect_when_absent": [
+        {
+          "id": "conf-opt-devmap",
+          "ok": false,
+          "error_code": "E_BAD_REQUEST"
+        }
+      ]
+    },
+    {
+      "name": "optional-harness-resolve-inline",
+      "category": "optional",
+      "op": "harness.resolve",
+      "requires_op": "harness.resolve",
+      "requests": [
+        {
+          "id": "conf-opt-harness",
+          "op": "harness.resolve",
+          "params": {
+            "session_id": "conf-harness-1",
+            "provider": "openai",
+            "spec": {
+              "kind": "inline",
+              "inline": {
+                "name": "conformance",
+                "sections": [
+                  {
+                    "name": "house-rules",
+                    "order": 70,
+                    "text": "Be concise."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ],
+      "expect": [
+        {
+          "id": "conf-opt-harness",
+          "ok": true,
+          "result_schema_op": "harness.resolve",
+          "result_has_fields": [
+            "sections",
+            "digest"
+          ]
+        }
+      ],
+      "expect_when_absent": [
+        {
+          "id": "conf-opt-harness",
+          "ok": false,
+          "error_code": "E_BAD_REQUEST"
+        }
+      ]
+    },
+    {
+      "name": "optional-work-items-list",
+      "category": "optional",
+      "op": "work.items.list",
+      "requires_op": "work.items.list",
+      "requests": [
+        {
+          "id": "conf-opt-work-list",
+          "op": "work.items.list",
+          "params": {
+            "limit": 10
+          }
+        }
+      ],
+      "expect": [
+        {
+          "id": "conf-opt-work-list",
+          "ok": true,
+          "result_schema_op": "work.items.list",
+          "result_has_fields": [
+            "ok",
+            "items",
+            "total",
+            "shown",
+            "has_more",
+            "next_cursor"
+          ]
+        }
+      ],
+      "expect_when_absent": [
+        {
+          "id": "conf-opt-work-list",
+          "ok": false,
+          "error_code": "E_BAD_REQUEST"
+        }
+      ]
+    }
+  ]
+}
