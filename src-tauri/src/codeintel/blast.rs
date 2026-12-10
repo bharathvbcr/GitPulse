@@ -697,4 +697,57 @@ mod tests {
             tombstoned.impacted
         );
     }
+
+    #[test]
+    fn depth_limited_blast_report_populates_walk_incomplete_and_refusals() {
+        let (_sandbox, repo, c1, _c2) = super::super::tests::depth_chain_regress_fixture();
+        let repo_str = repo.to_str().unwrap();
+
+        let shallow = blast_report(repo_str, Some(&c1), None, Some(1));
+        assert!(shallow.response.available, "{:?}", shallow.response.reason);
+        assert!(
+            !shallow.complete,
+            "depth-1 blast on 4-hop chain must be incomplete"
+        );
+        assert!(
+            shallow.response.walk_incomplete.is_some(),
+            "depth-1 blast must populate response.walk_incomplete"
+        );
+        let shallow_scope = shallow.scope.as_ref().expect("scope present");
+        assert!(
+            !shallow_scope.refusals.is_empty(),
+            "depth-1 blast must populate scope.refusals"
+        );
+        assert!(
+            !shallow.modules.is_empty()
+                && shallow
+                    .modules
+                    .iter()
+                    .all(|m| m.test_signal == "unavailable"),
+            "depth-1 blast must mark module test_signal as unavailable: {:?}",
+            shallow.modules
+        );
+
+        let full = blast_report(repo_str, Some(&c1), None, Some(6));
+        assert!(full.response.available, "{:?}", full.response.reason);
+        assert!(full.complete, "depth-6 blast should exhaust 4-hop chain");
+        assert!(
+            full.response.walk_incomplete.is_none(),
+            "complete blast must not set walk_incomplete: {:?}",
+            full.response.walk_incomplete
+        );
+        let full_scope = full.scope.as_ref().expect("scope present");
+        assert!(
+            full_scope.refusals.is_empty(),
+            "complete blast must have empty refusals: {:?}",
+            full_scope.refusals
+        );
+        assert!(
+            full.affected_tests
+                .iter()
+                .any(|t| t.path == "tests/chain_test.rs"),
+            "complete blast should find tests/chain_test.rs: {:?}",
+            full.affected_tests
+        );
+    }
 }

@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 
 use dc_regress::history::HistoryRefusal;
 use dc_regress::{AffectedTestFile, BlobIdentity, BlobReader, CodeGraph, ConeEntry, GraphSymbol};
-use devmap_query::model::Request;
+use devmap_query::model::{Request, ResolutionAvailability, Response};
 use devmap_query::{StackedStore, StoreQueryEngine};
 use devmap_store::Store;
 
@@ -301,6 +301,15 @@ fn fold_band(nodes: &[String], distance: u32, nearest: &mut HashMap<String, (Str
     }
 }
 
+/// Whether a `devmap-query` response is incomplete: budget-truncated, stopped
+/// early by a walk cap or parse gap, or answered without an available index
+/// resolution.
+fn response_incomplete<T>(response: &Response<T>) -> bool {
+    response.truncated
+        || response.walk_incomplete.is_some()
+        || response.resolution != ResolutionAvailability::Available
+}
+
 impl CodeGraph for StoreGraph<'_> {
     fn blob_reader(&self) -> Option<&BlobReader> {
         Some(&self.blobs)
@@ -372,9 +381,9 @@ impl CodeGraph for StoreGraph<'_> {
             }
         }
 
-        // A truncated edge set means the walk is a lower bound, and so is every
-        // suspect list built on it.
-        (entries, traced.truncated)
+        // A truncated, early-stopped, or unavailable walk is a lower bound, and
+        // so is every suspect list built on it.
+        (entries, response_incomplete(&traced))
     }
 
     fn impacted(&self, seeds: &[String], depth: u32) -> (Vec<ConeEntry>, bool) {
@@ -411,7 +420,9 @@ impl CodeGraph for StoreGraph<'_> {
             if !layered.blast_radius.unmatched_targets.is_empty() {
                 incomplete = true;
             }
-            if layered.blast_radius.layers.truncated || layered.edges.truncated {
+            if response_incomplete(&layered.blast_radius.layers)
+                || response_incomplete(&layered.edges)
+            {
                 incomplete = true;
             }
             for layer in &layered.blast_radius.layers.items {
@@ -464,7 +475,12 @@ impl CodeGraph for StoreGraph<'_> {
                 incomplete = true;
                 continue;
             };
-            if report.tests.truncated || report.blast_radius.layers.truncated {
+            if !report.blast_radius.unmatched_targets.is_empty() {
+                incomplete = true;
+            }
+            if response_incomplete(&report.tests)
+                || response_incomplete(&report.blast_radius.layers)
+            {
                 incomplete = true;
             }
             for test in &report.tests.items {
@@ -909,6 +925,297 @@ mod tests {
 
             drop(graph);
             drop(stacked);
+            let _ = remove_readonly_tree(&root);
+        }
+
+        fn setup_chain_fixture(
+            tag: &str,
+            inject_parse_failure: bool,
+        ) -> (PathBuf, PathBuf, String, String, Store) {
+            let root = temp_dir(tag);
+            let repo = root.join("repo");
+            fs::create_dir_all(repo.join("src")).unwrap();
+            fs::create_dir_all(repo.join("tests")).unwrap();
+
+            fs::write(
+                repo.join("src/leaf.rs"),
+                "pub fn leaf(x: i32) -> i32 {\n    x + 1\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                repo.join("src/hop1.rs"),
+                "use crate::leaf::leaf;\npub fn hop1(x: i32) -> i32 {\n    leaf(x) + 1\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                repo.join("src/hop2.rs"),
+                "use crate::hop1::hop1;\npub fn hop2(x: i32) -> i32 {\n    hop1(x) + 1\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                repo.join("src/top.rs"),
+                "use crate::hop2::hop2;\npub fn entry_fn(x: i32) -> i32 {\n    hop2(x) + 1\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                repo.join("src/chain_test.rs"),
+                "use crate::top::entry_fn;\n#[test]\nfn test_entry() {\n    let _ = entry_fn(1);\n}\n",
+            )
+            .unwrap();
+            if inject_parse_failure {
+                fs::write(repo.join("src/broken.rs"), "pub fn broken() {}\n").unwrap();
+            }
+
+            git(&repo, &["init", "-b", "main"]);
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "-m", "initial"]);
+            let c1 = git(&repo, &["rev-parse", "HEAD"]);
+
+            // Commit c2 edits `leaf` so blast and suspects have a real commit diff.
+            fs::write(
+                repo.join("src/leaf.rs"),
+                "pub fn leaf(x: i32) -> i32 {\n    x + 100\n}\n",
+            )
+            .unwrap();
+            git(&repo, &["add", "src/leaf.rs"]);
+            git(&repo, &["commit", "-m", "edit leaf"]);
+            let c2 = git(&repo, &["rev-parse", "HEAD"]);
+
+            let db_path = repo.join(".devmap/codeintel/devmap.sqlite");
+            fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let store = Store::open(&db_path).unwrap();
+            let canon = repo.canonicalize().unwrap();
+            store.bind_repo_root(&canon).unwrap();
+
+            let mut rels = vec![
+                "src/leaf.rs",
+                "src/hop1.rs",
+                "src/hop2.rs",
+                "src/top.rs",
+                "src/chain_test.rs",
+            ];
+            if inject_parse_failure {
+                rels.push("src/broken.rs");
+            }
+            let mut exts: Vec<_> = rels
+                .iter()
+                .map(|rel| {
+                    devmap_extract::extract_file(rel, &fs::read_to_string(repo.join(rel)).unwrap())
+                })
+                .collect();
+            if inject_parse_failure {
+                let broken = exts
+                    .iter_mut()
+                    .find(|e| e.file_path == "src/broken.rs")
+                    .unwrap();
+                broken.parse_outcome = devmap_extract::model::ParseOutcome::Failed {
+                    reason: "simulated parse failure".to_string(),
+                };
+            }
+            let mut resolver = devmap_resolve::Resolver::new();
+            resolver.index_extractions(&exts);
+            let res = resolver.resolve_all(&exts).unwrap();
+            let analysis = devmap_analyze::analyze(&exts, &res);
+            let head = git(&repo, &["rev-parse", "HEAD"]);
+            store
+                .save_generation_with_metadata(
+                    &exts,
+                    &res,
+                    &analysis,
+                    GenerationWriteOpts::default(),
+                    &head,
+                )
+                .unwrap();
+            let _ = store.write_latest_csr_sidecar().unwrap();
+
+            (root, repo, c1, c2, store)
+        }
+
+        #[test]
+        fn response_incomplete_detects_truncated_walk_incomplete_and_unavailable_resolution() {
+            use crate::response_incomplete;
+            use devmap_query::model::{ResolutionAvailability, Response, SourceFreshness};
+
+            let clean = Response::<()> {
+                source_freshness: SourceFreshness::unverified("test"),
+                items: Vec::new(),
+                shown: 0,
+                hidden: 0,
+                total: 0,
+                truncated: false,
+                tokens_used: 0,
+                resolution: ResolutionAvailability::Available,
+                walk_incomplete: None,
+                note: None,
+                rungs: None,
+                dead_clusters: None,
+                dead_clusters_truncated: 0,
+                dead_clusters_incomplete: None,
+                excluded: None,
+                unresolved_namesakes: None,
+                scope: None,
+            };
+            assert!(!response_incomplete(&clean));
+
+            let mut truncated = clean.clone();
+            truncated.truncated = true;
+            assert!(response_incomplete(&truncated));
+
+            let mut walk_capped = clean.clone();
+            walk_capped.walk_incomplete = Some("stopped at max_depth=1".to_string());
+            assert!(response_incomplete(&walk_capped));
+
+            let mut unavailable = clean;
+            unavailable.resolution = ResolutionAvailability::Unavailable {
+                reason: "no persisted generation is available".to_string(),
+            };
+            assert!(response_incomplete(&unavailable));
+        }
+
+        #[test]
+        fn depth_limited_walks_report_incomplete_and_exhausted_walks_report_complete() {
+            let (root, repo, c1, c2, store) = setup_chain_fixture("depth-limit", false);
+            let graph = StoreGraph::new(&store, &repo).unwrap();
+
+            // Depth 1 stops before exhausting the 4-hop chain (leaf -> hop1 -> hop2 -> entry_fn -> test).
+            let (_, cone_incomplete) = graph.cone("src/top.rs::entry_fn", 1);
+            assert!(
+                cone_incomplete,
+                "depth-1 cone on a 4-hop chain must report incomplete"
+            );
+
+            let (_, impacted_incomplete) = graph.impacted(&["src/leaf.rs::leaf".to_string()], 1);
+            assert!(
+                impacted_incomplete,
+                "depth-1 impacted walk on a 4-hop chain must report incomplete"
+            );
+
+            let (_, tests_incomplete) = graph.affected_tests(&["src/leaf.rs::leaf".to_string()], 1);
+            assert!(
+                tests_incomplete,
+                "depth-1 affected_tests walk on a 4-hop chain must report incomplete"
+            );
+
+            // End-to-end blast at depth 1 reports complete: false, ImpactIncomplete,
+            // AffectedTestsIncomplete, and TestSignal::Unavailable on affected modules.
+            let blast_shallow = dc_regress::blast(&repo, &graph, &c1, &c2, 1);
+            assert!(!blast_shallow.complete, "{blast_shallow:?}");
+            assert!(
+                blast_shallow
+                    .unavailable
+                    .iter()
+                    .any(|u| matches!(u, Unavailable::ImpactIncomplete { .. })),
+                "expected ImpactIncomplete in {:?}",
+                blast_shallow.unavailable
+            );
+            assert!(
+                blast_shallow
+                    .unavailable
+                    .iter()
+                    .any(|u| matches!(u, Unavailable::AffectedTestsIncomplete { .. })),
+                "expected AffectedTestsIncomplete in {:?}",
+                blast_shallow.unavailable
+            );
+            assert!(
+                !blast_shallow.modules.is_empty()
+                    && blast_shallow
+                        .modules
+                        .iter()
+                        .all(|m| m.test_signal == dc_regress::TestSignal::Unavailable),
+                "expected module test_signal=Unavailable when affected_tests is incomplete: {:?}",
+                blast_shallow.modules
+            );
+
+            // End-to-end suspects at depth 1 reports complete: false and ConeIncomplete.
+            let suspects_shallow = dc_regress::suspects(&repo, &graph, "entry_fn", &c1, &c2, 1);
+            assert!(!suspects_shallow.complete, "{suspects_shallow:?}");
+            assert!(
+                suspects_shallow
+                    .unavailable
+                    .iter()
+                    .any(|u| matches!(u, Unavailable::ConeIncomplete { .. })),
+                "expected ConeIncomplete in {:?}",
+                suspects_shallow.unavailable
+            );
+
+            // Sufficient depth exhausts the chain and reports complete: true with no refusals.
+            let (_, cone_full_incomplete) = graph.cone("src/top.rs::entry_fn", 6);
+            assert!(!cone_full_incomplete);
+            let (_, impacted_full_incomplete) =
+                graph.impacted(&["src/leaf.rs::leaf".to_string()], 6);
+            assert!(!impacted_full_incomplete);
+            let (tests_full, tests_full_incomplete) =
+                graph.affected_tests(&["src/leaf.rs::leaf".to_string()], 6);
+            assert!(!tests_full_incomplete);
+            assert!(tests_full.iter().any(|t| t.path == "src/chain_test.rs"));
+
+            let blast_full = dc_regress::blast(&repo, &graph, &c1, &c2, 6);
+            assert!(blast_full.complete, "{:?}", blast_full.unavailable);
+            assert!(
+                blast_full.unavailable.is_empty(),
+                "{:?}",
+                blast_full.unavailable
+            );
+
+            let suspects_full = dc_regress::suspects(&repo, &graph, "entry_fn", &c1, &c2, 6);
+            assert!(suspects_full.complete, "{:?}", suspects_full.unavailable);
+            assert!(
+                suspects_full.unavailable.is_empty(),
+                "{:?}",
+                suspects_full.unavailable
+            );
+            assert!(suspects_full.suspects.iter().any(|s| s.commit == c2));
+
+            drop(graph);
+            drop(store);
+            let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn parse_gap_walk_incomplete_propagates_through_cone_impacted_and_affected_tests() {
+            let (root, repo, _c1, _c2, store) = setup_chain_fixture("parse-gap", true);
+            let graph = StoreGraph::new(&store, &repo).unwrap();
+
+            // Even with depth large enough to exhaust the call chain, a persisted parse failure
+            // causes devmap-query to set walk_incomplete, which StoreGraph must propagate.
+            let (_, cone_incomplete) = graph.cone("src/top.rs::entry_fn", 6);
+            assert!(
+                cone_incomplete,
+                "parse failure in generation must make cone report incomplete"
+            );
+
+            let (_, impacted_incomplete) = graph.impacted(&["src/leaf.rs::leaf".to_string()], 6);
+            assert!(
+                impacted_incomplete,
+                "parse failure in generation must make impacted report incomplete"
+            );
+
+            let (_, tests_incomplete) = graph.affected_tests(&["src/leaf.rs::leaf".to_string()], 6);
+            assert!(
+                tests_incomplete,
+                "parse failure in generation must make affected_tests report incomplete"
+            );
+
+            drop(graph);
+            drop(store);
+            let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn unmatched_target_in_affected_tests_reports_incomplete() {
+            let (root, repo, _c1, _c2, store) = setup_chain_fixture("unmatched-tests", false);
+            let graph = StoreGraph::new(&store, &repo).unwrap();
+
+            let (tests, incomplete) =
+                graph.affected_tests(&["src/does_not_exist.rs::ghost".to_string()], 6);
+            assert!(tests.is_empty());
+            assert!(
+                incomplete,
+                "unmatched target in affected_tests must report incomplete"
+            );
+
+            drop(graph);
+            drop(store);
             let _ = remove_readonly_tree(&root);
         }
     }

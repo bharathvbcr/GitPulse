@@ -5983,4 +5983,179 @@ pub(crate) mod tests {
 
         (sandbox, anchor, lane, c1, c2, devmap)
     }
+
+    pub(crate) fn depth_chain_regress_fixture() -> (tempfile::TempDir, PathBuf, String, String) {
+        let sandbox = tempfile::tempdir().expect("sandbox");
+        let repo = sandbox.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+
+        let leaf_v1 = "pub fn leaf(x: i32) -> i32 {\n    x + 1\n}\n";
+        let leaf_v2 = "pub fn leaf(x: i32) -> i32 {\n    x + 100\n}\n";
+        let hop1_src = "use crate::leaf::leaf;\npub fn hop1(x: i32) -> i32 {\n    leaf(x) + 1\n}\n";
+        let hop2_src = "use crate::hop1::hop1;\npub fn hop2(x: i32) -> i32 {\n    hop1(x) + 1\n}\n";
+        let top_src =
+            "use crate::hop2::hop2;\npub fn entry_fn(x: i32) -> i32 {\n    hop2(x) + 1\n}\n";
+        let test_src =
+            "use crate::top::entry_fn;\n#[test]\nfn test_entry() {\n    let _ = entry_fn(1);\n}\n";
+
+        std::fs::write(repo.join("src/leaf.rs"), leaf_v1).unwrap();
+        std::fs::write(repo.join("src/hop1.rs"), hop1_src).unwrap();
+        std::fs::write(repo.join("src/hop2.rs"), hop2_src).unwrap();
+        std::fs::write(repo.join("src/top.rs"), top_src).unwrap();
+        std::fs::write(repo.join("tests/chain_test.rs"), test_src).unwrap();
+
+        let git = |cwd: &Path, args: &[&str]| -> String {
+            let mut command = std::process::Command::new("git");
+            command
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=f@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(cwd);
+            crate::test_support::pin_git(&mut command);
+            let output = command.output_locked().expect("spawn git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "initial"]);
+        let c1 = git(&repo, &["rev-parse", "HEAD"]);
+
+        std::fs::write(repo.join("src/leaf.rs"), leaf_v2).unwrap();
+        git(&repo, &["add", "src/leaf.rs"]);
+        git(&repo, &["commit", "-q", "-m", "edit leaf"]);
+        let c2 = git(&repo, &["rev-parse", "HEAD"]);
+        crate::test_support::trust_repo(&repo);
+
+        let canon_repo = repo.canonicalize().unwrap();
+        let store = open_fixture_store(&repo);
+        store.bind_repo_root(&canon_repo).unwrap();
+        drop(store);
+
+        let conn = rusqlite::Connection::open(map_path(&repo)).unwrap();
+        let files: [(&str, &str, &str, &str); 5] = [
+            ("src/leaf.rs", "leaf", "src/leaf.rs::leaf", leaf_v2),
+            ("src/hop1.rs", "hop1", "src/hop1.rs::hop1", hop1_src),
+            ("src/hop2.rs", "hop2", "src/hop2.rs::hop2", hop2_src),
+            ("src/top.rs", "entry_fn", "src/top.rs::entry_fn", top_src),
+            (
+                "tests/chain_test.rs",
+                "test_entry",
+                "tests/chain_test.rs::test_entry",
+                test_src,
+            ),
+        ];
+        for (id, (path, _, _, _)) in (1i64..).zip(files) {
+            conn.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, path))
+                .unwrap();
+        }
+        let analysis = r#"{"total_files":5,"total_symbols":5,"total_edges":4,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}"#;
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (1, 0.0, ?1, ?2, ?3)",
+            (&c2, analysis, canon_repo.to_string_lossy().as_ref()),
+        )
+        .unwrap();
+        let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+        crate::test_support::stamp_current_resolver_epoch(&conn);
+        for (id, (path, sym, qname, src)) in (1i64..).zip(files) {
+            let content_hash = devmap_extract::source_identity(src) as i64;
+            let span_end = src.len() as i64;
+            let engine_json =
+                serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+                    grammar: "rust".to_string(),
+                    grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+                })
+                .unwrap();
+            let extraction_json = serde_json::json!({
+                "file_path": path,
+                "language": "rust",
+                "content_hash": content_hash as u64,
+                "parse_outcome": "Clean",
+                "symbols": [{
+                    "name": sym,
+                    "qualified_name": qname,
+                    "kind": "Function",
+                    "span": { "start_byte": 0, "end_byte": span_end as usize },
+                    "is_exported": true
+                }],
+                "imports": [],
+                "calls": []
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO file_payloads
+                   (payload_id, file_id, content_hash, language,
+                    parse_outcome_json, engine_json, extraction_json,
+                    entry_wiring_json, grammar_version, analyzer_version)
+                 VALUES (?1, ?1, ?2, 'rust', '\"Clean\"', ?3, ?4, '[]', ?5, ?6)",
+                (
+                    id,
+                    content_hash,
+                    &engine_json,
+                    &extraction_json,
+                    &grammar_ver,
+                    &analyzer_ver,
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+                 VALUES (?1, ?1, 1, NULL)",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO payload_nodes
+                   (payload_id, ord_in_file, name, qualified_name, kind,
+                    span_start, span_end, is_exported)
+                 VALUES (?1, 0, ?2, ?3, 'Function', 0, ?4, 1)",
+                (id, sym, qname, span_end),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO nodes_fts (rowid, name, qualified_name, path)
+                 VALUES (?1, ?2, ?3, ?4)",
+                (id << 24, sym, qname, path),
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO edge_rows
+               (edge_id, source_file_id, target_file_id,
+                source_symbol, target_symbol, edge_kind, confidence,
+                valid_from, valid_to)
+             VALUES (0, 2, 1, 'src/hop1.rs::hop1', 'src/leaf.rs::leaf', 'Calls', 0.95, 1, NULL),
+                    (1, 3, 2, 'src/hop2.rs::hop2', 'src/hop1.rs::hop1', 'Calls', 0.95, 1, NULL),
+                    (2, 4, 3, 'src/top.rs::entry_fn', 'src/hop2.rs::hop2', 'Calls', 0.95, 1, NULL),
+                    (3, 5, 4, 'tests/chain_test.rs::test_entry', 'src/top.rs::entry_fn', 'Calls', 0.95, 1, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO build_history
+               (generation_id, built_at, head_sha, files, symbols, edges,
+                dead_confident, dead_ambiguous, parse_failed, languages_covered,
+                build_ms, db_bytes)
+             VALUES (1, 0.0, ?1, 5, 5, 4, 0, 0, 0, 1, NULL, 0)",
+            [&c2],
+        )
+        .unwrap();
+        drop(conn);
+
+        let _csr = open_repo_csr_graph(canon_repo.to_str().unwrap()).unwrap();
+        (sandbox, repo, c1, c2)
+    }
 }
