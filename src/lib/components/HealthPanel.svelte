@@ -48,6 +48,7 @@
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { invoke } from "../ipc/invoke";
+  import MarkdownBody from "./MarkdownBody.svelte";
   import {
     activeScanBackoff,
     clearScanFailure,
@@ -1663,7 +1664,7 @@
                   {/each}
                 </div>
               {:else}
-                <div class="whitespace-pre-wrap leading-relaxed text-textSecondary">{plan.text}</div>
+                <MarkdownBody source={plan.text} class="leading-relaxed text-textSecondary select-text" />
               {/if}
 
               <div class="pt-2 flex items-center justify-between gap-2 text-textMuted text-meta">

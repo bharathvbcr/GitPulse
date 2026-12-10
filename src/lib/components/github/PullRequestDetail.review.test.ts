@@ -84,4 +84,15 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
   });
+
+  it("renders PR description via MarkdownBody while preserving truncation notice and empty state", () => {
+    const prSource = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(prSource).toContain('import MarkdownBody from "../MarkdownBody.svelte";');
+    expect(prSource).toContain(
+      '<MarkdownBody source={detail.body} class="max-h-48 overflow-auto text-textPrimary/90 font-sans leading-relaxed select-text" />',
+    );
+    expect(prSource).not.toContain("{detail.body}</div>");
+    expect(prSource).toContain("{#if detail.body_truncated}");
+    expect(prSource).toContain("No description.");
+  });
 });

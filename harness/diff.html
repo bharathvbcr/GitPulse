@@ -106,6 +106,7 @@ const unavailableImpact={source_freshness:{fresh:null,reason:"fixture"},availabl
 const impactTokens=[];
 fixtures.cmd_codeintel_impact_at_rung=async a=>{impactTokens.push({target:a.target,token:a.cancelToken});return impactAnswers[a.target]?impactAnswers[a.target](a):unavailableImpact;};
 fixtures.cmd_codeintel_cancel=a=>{cancels.push(a.cancelToken);return true;};
+fixtures.cmd_markdown_render=a=>({html:`<p>${String(a.text??"").replace(/[<>&]/g,c=>({"<":"&lt;",">":"&gt;","&":"&amp;"}[c]))}</p>`,headings:[],frontmatter:[],omittedBytes:0});
 const blobs={};
 fixtures.cmd_get_file_blob=async a=>{blobCalls.push({path:a.filePath,commitId:a.commitId});const b=blobs[a.filePath]??{};if(b.delay)await new Promise(r=>setTimeout(r,b.delay));
  // `failNew` / `failOld` throw for that side only: the working-tree read has no commit, the old read names HEAD or a parent.

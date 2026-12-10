@@ -288,6 +288,7 @@
   import { openPopoutWindow } from "../windowing/popout";
   import LazyMount from "./LazyMount.svelte";
   import FindField from "./FindField.svelte";
+  import MarkdownBody from "./MarkdownBody.svelte";
   import { pageSearchScope, registerPageSearch } from "../search/pageSearch.svelte";
   // Only an image diff reaches this pane; it does not belong in the chunk
   // every launch parses.
@@ -3188,7 +3189,7 @@
             <div class="font-mono text-micro text-accent">
               {comment.filePath}:{comment.startLine}{comment.endLine > comment.startLine ? `-${comment.endLine}` : ""}
             </div>
-            <p class="mt-0.5 text-meta text-textPrimary whitespace-pre-wrap break-words">{comment.note}</p>
+            <MarkdownBody source={comment.note} class="mt-0.5 text-meta text-textPrimary break-words select-text" />
           </div>
           <button
             type="button"
