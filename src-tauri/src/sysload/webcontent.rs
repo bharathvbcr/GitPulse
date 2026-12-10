@@ -24,7 +24,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 /// Executable-path marker of a WebKit content process.
-#[cfg(any(target_os = "macos", test))]
 pub(crate) const MARKER: &str = "com.apple.WebKit.WebContent";
 /// Samples kept: 20 x 5 s is the last 100 s.
 #[cfg(any(target_os = "macos", test))]
@@ -41,7 +40,6 @@ pub(crate) const SAMPLE_EVERY: Duration = Duration::from_secs(5);
 pub(crate) const MAX_DUMP_LINES: usize = 40;
 
 /// One content process at one sample. `None` where the OS would not say.
-#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ProcSample {
     pub pid: i32,
@@ -211,7 +209,7 @@ pub(crate) fn snapshot() -> Ring {
 
 /// Content processes among `pids`, each read with `usage`. A process `usage`
 /// cannot read is kept as a sample with `None` readings, never dropped.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 pub(crate) fn collect(
     pids: &[i32],
     path_of: impl Fn(i32) -> Option<String>,
@@ -232,25 +230,23 @@ pub(crate) fn collect(
         .collect()
 }
 
-/// Reads every WebContent process now and adds the sample to the ring.
+/// Records WebContent process samples derived from [`super::procscan::Scanner::scan`].
 #[cfg(target_os = "macos")]
-pub(crate) fn sample_now() {
-    let sample = super::procscan::all_pids().map(|pids| {
-        collect(
-            &pids,
-            super::procscan::exec_path_of,
-            super::procscan::footprint_cpu_of,
-        )
-    });
-    let mut ring = ring();
-    match sample {
-        Ok(procs) => ring.record(Instant::now(), procs),
-        Err(reason) => ring.record_failure(reason),
-    }
+pub(crate) fn record_samples(procs: Vec<ProcSample>) {
+    ring().record(Instant::now(), procs);
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn sample_now() {}
+pub(crate) fn record_samples(_procs: Vec<ProcSample>) {}
+
+/// Records a failed process-table scan in the WebContent ring.
+#[cfg(target_os = "macos")]
+pub(crate) fn record_failure(reason: String) {
+    ring().record_failure(reason);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn record_failure(_reason: String) {}
 
 #[cfg(test)]
 mod tests {
@@ -390,7 +386,13 @@ mod tests {
             let ring = ring();
             (ring.taken, ring.failed)
         };
-        sample_now();
+        let mut scanner = super::super::procscan::Scanner::os();
+        let view = scanner.scan(&super::super::procscan::ScanContext::here());
+        if view.ok {
+            record_samples(scanner.webcontent_samples());
+        } else if let Some(err) = view.error {
+            record_failure(err);
+        }
         let ring = ring();
         assert_eq!(
             (ring.taken + ring.failed),

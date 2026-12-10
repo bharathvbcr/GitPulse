@@ -214,3 +214,67 @@ fn the_latency_serializes_with_its_median_count_and_flag() {
         serde_json::json!({ "median_ms": 1360, "n": 12, "slow": true })
     );
 }
+
+#[test]
+fn exec_probe_parks_with_zero_spawns_when_disabled_or_idle_and_wakes_immediately() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let enabled = Arc::new(AtomicBool::new(true));
+    let idle = Arc::new(AtomicBool::new(true));
+    let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let spawns_body = spawns.clone();
+
+    let probe = start_with(
+        enabled.clone(),
+        idle.clone(),
+        wake.clone(),
+        Duration::from_secs(15),
+        move || {
+            spawns_body.fetch_add(1, Ordering::SeqCst);
+            Outcome::Sample(Duration::from_millis(5))
+        },
+    )
+    .expect("probe started");
+
+    // Idle from start: zero spawns.
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        spawns.load(Ordering::SeqCst),
+        0,
+        "exec-probe must spawn zero children while idle"
+    );
+
+    // Wake into active foreground: spawns immediately.
+    let wake_start = Instant::now();
+    idle.store(false, Ordering::Release);
+    {
+        let (lock, cvar) = &*wake;
+        let mut gen = lock.lock().unwrap();
+        *gen = gen.wrapping_add(1);
+        cvar.notify_all();
+    }
+    assert!(
+        crate::test_support::wait_until(Duration::from_secs(2), || {
+            spawns.load(Ordering::SeqCst) == 1
+        }),
+        "exec-probe did not wake on foreground resume"
+    );
+    assert!(
+        wake_start.elapsed() < Duration::from_secs(1),
+        "exec-probe wake took {:?}",
+        wake_start.elapsed()
+    );
+
+    // Disable and stop: stops promptly.
+    enabled.store(false, Ordering::Release);
+    let stop_start = Instant::now();
+    probe.stop();
+    assert!(
+        stop_start.elapsed() < Duration::from_millis(500),
+        "exec-probe stop took {:?}",
+        stop_start.elapsed()
+    );
+    assert_eq!(spawns.load(Ordering::SeqCst), 1);
+}

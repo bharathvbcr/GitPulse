@@ -1272,6 +1272,55 @@ impl Scanner {
         view
     }
 
+    /// Extracts WebContent process samples from the most recent [`Scanner::scan`],
+    /// reusing the already-enumerated process table instead of running a second
+    /// full-PID `proc_pidpath` sweep.
+    pub(crate) fn webcontent_samples(&self) -> Vec<super::webcontent::ProcSample> {
+        let mut out = Vec::new();
+        for fact in &self.facts {
+            if fact.pid <= 0 {
+                continue;
+            }
+            let is_webcontent = fact
+                .ident
+                .exec
+                .as_deref()
+                .is_some_and(|path| path.contains(super::webcontent::MARKER))
+                || fact.ident.name.contains(super::webcontent::MARKER)
+                || {
+                    #[cfg(target_os = "macos")]
+                    {
+                        fact.ident.exec.is_none()
+                            && fact.ident.name.starts_with("com.apple.WebKi")
+                            && exec_path_of(fact.pid)
+                                .is_some_and(|path| path.contains(super::webcontent::MARKER))
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        false
+                    }
+                };
+            if is_webcontent {
+                #[cfg(target_os = "macos")]
+                let (footprint, cpu_ns) = match (fact.footprint.value(), fact.cpu_ns.value()) {
+                    (None, None) => match footprint_cpu_of(fact.pid) {
+                        Some((f, c)) => (Some(f), Some(c)),
+                        None => (None, None),
+                    },
+                    pair => pair,
+                };
+                #[cfg(not(target_os = "macos"))]
+                let (footprint, cpu_ns) = (fact.footprint.value(), fact.cpu_ns.value());
+                out.push(super::webcontent::ProcSample {
+                    pid: fact.pid,
+                    footprint,
+                    cpu_ns,
+                });
+            }
+        }
+        out
+    }
+
     fn parent_of(&self, i: usize) -> Option<usize> {
         let f = &self.facts[i];
         if f.ppid <= 0 || f.ppid == f.pid {
@@ -10417,6 +10466,94 @@ pub(crate) mod tests {
                 &|pid| recycled.get(&pid).is_some_and(|(_, class)| class.is_some()),
             ),
             None
+        );
+    }
+
+    #[test]
+    fn scanner_webcontent_samples_reuses_scan_facts() {
+        struct StaticSource(Vec<ProcFacts>);
+        impl ProcSource for StaticSource {
+            fn read(&mut self, out: &mut Vec<ProcFacts>) -> Result<(), String> {
+                *out = self.0.clone();
+                Ok(())
+            }
+            fn cwd(&self, _pid: i32) -> Option<PathBuf> {
+                None
+            }
+            fn fd_path(&self, _pid: i32, _fd: i32) -> Reading<String> {
+                Reading::Unavailable(Why::Unsupported)
+            }
+            fn me_uid(&self) -> u32 {
+                501
+            }
+        }
+
+        let source = StaticSource(vec![
+            ProcFacts {
+                pid: 100,
+                ppid: 1,
+                uid: 501,
+                start_us: 1,
+                ident: Arc::new(Identity::new(
+                    "zsh".into(),
+                    Some("/bin/zsh".into()),
+                    Vec::new(),
+                    None,
+                )),
+                footprint: Reading::Value(10),
+                written: Reading::Value(0),
+                cpu_ns: Reading::Value(20),
+            },
+            ProcFacts {
+                pid: 200,
+                ppid: 1,
+                uid: 501,
+                start_us: 2,
+                ident: Arc::new(Identity::new(
+                    "WebContent".into(),
+                    Some("/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent".into()),
+                    Vec::new(),
+                    None,
+                )),
+                footprint: Reading::Value(512 << 20),
+                written: Reading::Value(0),
+                cpu_ns: Reading::Value(4_000_000_000),
+            },
+            ProcFacts {
+                pid: 300,
+                ppid: 1,
+                uid: 501,
+                start_us: 3,
+                ident: Arc::new(Identity::new(
+                    "com.apple.WebKit.WebContent".into(),
+                    None,
+                    Vec::new(),
+                    None,
+                )),
+                footprint: Reading::Value(256 << 20),
+                written: Reading::Value(0),
+                cpu_ns: Reading::Unavailable(Why::Unreadable),
+            },
+        ]);
+
+        let mut scanner = Scanner::new(Box::new(source));
+        let view = scanner.scan(&ScanContext::here());
+        assert!(view.ok);
+        let samples = scanner.webcontent_samples();
+        assert_eq!(
+            samples,
+            vec![
+                crate::sysload::webcontent::ProcSample {
+                    pid: 200,
+                    footprint: Some(512 << 20),
+                    cpu_ns: Some(4_000_000_000),
+                },
+                crate::sysload::webcontent::ProcSample {
+                    pid: 300,
+                    footprint: Some(256 << 20),
+                    cpu_ns: None,
+                },
+            ]
         );
     }
 }

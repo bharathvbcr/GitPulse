@@ -57,7 +57,7 @@ use super::disk::LowDisk;
 use super::thresholds::{DiskFill, Readings, Thresholds};
 use super::{Level, Platform, SensorReport, SensorState, Snapshot};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Consecutive samples at or above a tier before it is entered.
@@ -1600,11 +1600,38 @@ fn join_warning(first: Option<String>, second: String) -> Option<String> {
     })
 }
 
-/// The governor the app's sampler feeds, registered once by `start_app`.
-static APP_GOVERNOR: OnceLock<Arc<Mutex<Governor>>> = OnceLock::new();
+/// The governor the app's sampler feeds, registered by `start_app` and cleared
+/// on `StopHandle::stop`.
+static APP_GOVERNOR: std::sync::RwLock<Option<Arc<Mutex<Governor>>>> = std::sync::RwLock::new(None);
+
+fn app_governor() -> Option<Arc<Mutex<Governor>>> {
+    APP_GOVERNOR
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
 
 pub(super) fn register_app(governor: Arc<Mutex<Governor>>) -> bool {
-    APP_GOVERNOR.set(governor).is_ok()
+    let mut slot = APP_GOVERNOR
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_some() {
+        return false;
+    }
+    *slot = Some(governor);
+    true
+}
+
+pub(super) fn unregister_app(governor: &Arc<Mutex<Governor>>) {
+    let mut slot = APP_GOVERNOR
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, governor))
+    {
+        *slot = None;
+    }
 }
 
 #[cfg(test)]
@@ -1697,7 +1724,7 @@ fn governed_report() -> GovernorReport {
     if let Some(report) = INJECTED.with(|slot| slot.borrow().as_ref().map(|(_, g)| g.report(now))) {
         return report;
     }
-    match APP_GOVERNOR.get() {
+    match app_governor() {
         Some(governor) => governor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1722,7 +1749,7 @@ fn shed_now() -> Shed {
     }
     // A process with no governor (the MCP server, the daemon, a hook) sheds
     // nothing, and says so without building a report for every spawn.
-    APP_GOVERNOR.get().map_or_else(Shed::default, |governor| {
+    app_governor().map_or_else(Shed::default, |governor| {
         governor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1741,7 +1768,7 @@ pub fn exec_latency() -> Option<super::exec_probe::ExecLatency> {
     {
         return latency;
     }
-    APP_GOVERNOR.get().and_then(|governor| {
+    app_governor().and_then(|governor| {
         governor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1796,7 +1823,7 @@ fn in_process_governor(ask: fn(&Governor, Instant) -> bool) -> bool {
     if let Some(answer) = INJECTED.with(|slot| slot.borrow().as_ref().map(|(_, g)| ask(g, now))) {
         return answer;
     }
-    APP_GOVERNOR.get().is_some_and(|governor| {
+    app_governor().is_some_and(|governor| {
         ask(
             &governor
                 .lock()
@@ -1810,7 +1837,7 @@ fn in_process_governor(ask: fn(&Governor, Instant) -> bool) -> bool {
 /// Tauri command behind a native confirmation calls this; there is no agent
 /// path to it.
 pub fn grant_override() -> Result<(), String> {
-    let Some(governor) = APP_GOVERNOR.get() else {
+    let Some(governor) = app_governor() else {
         return Err("the load governor is not running in this process".to_string());
     };
     governor
@@ -1981,7 +2008,7 @@ pub fn admit_with_sessions(
 /// The app governor's [`Governor::take_session_override`]. No governor in this
 /// process means no override.
 fn take_session_override(site: Site, repo: &str) -> bool {
-    APP_GOVERNOR.get().is_some_and(|governor| {
+    app_governor().is_some_and(|governor| {
         governor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1992,7 +2019,7 @@ fn take_session_override(site: Site, repo: &str) -> bool {
 /// A person's "Admit anyway" for the session cap: the next launch passes. Only
 /// [`admit_anyway`], behind a native confirmation, calls this.
 pub fn grant_session_override() -> Result<(), String> {
-    let Some(governor) = APP_GOVERNOR.get() else {
+    let Some(governor) = app_governor() else {
         return Err("the load governor is not running in this process".to_string());
     };
     governor

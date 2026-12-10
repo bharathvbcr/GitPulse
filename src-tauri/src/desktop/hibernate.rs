@@ -927,6 +927,8 @@ pub fn complete_hibernated_transition<R: Runtime>(app: &AppHandle<R>) {
         return;
     }
     crate::workbench::external_changes::note_main_window_on_screen(false);
+    crate::sysload::set_main_window_visible(false);
+    crate::sysload::set_main_window_focused(false);
     crate::sysload::sampler::set_app_hibernated(true);
 
     let trim_app = app.clone();
@@ -1033,6 +1035,7 @@ pub fn main_ready<R: Runtime>(app: &AppHandle<R>) -> WakePayload {
         .unwrap_or_default();
     crate::sysload::sampler::set_app_hibernated(false);
     crate::workbench::external_changes::note_main_window_on_screen(on_screen);
+    crate::sysload::set_main_window_visible(on_screen);
 
     if !drained.is_empty() {
         let replay_app = app.clone();
