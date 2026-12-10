@@ -11,15 +11,13 @@
 
 use super::model::{AwakeSession, SESSION_SCHEMA_VERSION};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SESSION_FILE_NAME: &str = "session.json";
 const MAX_SESSION_BYTES: u64 = 1024 * 1024;
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
@@ -184,52 +182,30 @@ pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), StoreError> {
         }
     }
 
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("state");
-    let tmp = parent.join(format!(".{name}.tmp.{pid}.{seq}"));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| StoreError::Io(format!("create {}: {e}", tmp.display())))?;
-
-    let write_res = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(StoreError::Io(format!("write {}: {err}", tmp.display())));
-    }
-
-    if let Err(err) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(StoreError::Io(format!(
-            "rename {} -> {}: {err}",
-            tmp.display(),
-            target.display()
-        )));
-    }
-
-    // Best-effort parent directory sync so the directory entry survives power loss.
-    if let Ok(dir_handle) = File::open(parent) {
-        let _ = dir_handle.sync_all();
-    }
-    Ok(())
+    let options = crate::atomic_file::PrivateWriteOptions {
+        create_parent_dir: false,
+        ..crate::atomic_file::PrivateWriteOptions::DURABLE
+    };
+    crate::atomic_file::write_private_atomic(target, bytes, options).map_err(|err| {
+        use crate::atomic_file::AtomicWriteError;
+        match err {
+            AtomicWriteError::MissingParent { path } => {
+                StoreError::Io(format!("{} has no parent", path.display()))
+            }
+            AtomicWriteError::CreateDir { path, source }
+            | AtomicWriteError::OpenTemp { path, source } => {
+                StoreError::Io(format!("create {}: {source}", path.display()))
+            }
+            AtomicWriteError::WriteOrSync { path, source } => {
+                StoreError::Io(format!("write {}: {source}", path.display()))
+            }
+            AtomicWriteError::Rename { from, to, source } => StoreError::Io(format!(
+                "rename {} -> {}: {source}",
+                from.display(),
+                to.display()
+            )),
+        }
+    })
 }
 
 /// Loads `session.json` from `awake_dir`.
