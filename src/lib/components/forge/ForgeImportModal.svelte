@@ -18,6 +18,7 @@
   import type { GitHubContext } from "../../github/types";
   import { newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
+  import { harnessStore } from "../../stores/harnessStore";
   import { LAYERS } from "../../ui/layers";
   import { trapFocus } from "../../ui/focusTrap";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
@@ -136,13 +137,20 @@
 
   async function handlePostNote(event: SubmitEvent) {
     event.preventDefault();
+    const repoPath = $currentRepoPath;
+    if (!repoPath) {
+      error = "Open a repository with a GitLab or Bitbucket remote before posting a note.";
+      return;
+    }
     const ref = currentForgeRef();
     if (!ref || selectedPrNumber === null || !noteBody.trim()) return;
     busy = true;
     error = null;
     notice = null;
     try {
-      const receipt = await postForgeNote(ref, selectedPrNumber, noteBody.trim());
+      const guarded = await postForgeNote(repoPath, selectedPrNumber, noteBody.trim());
+      harnessStore.recordVerdict(guarded.policy, repoPath);
+      const receipt = guarded.output;
       lastReceipt = receipt;
       noteBody = "";
       notice = `Posted note #${receipt.id} on ${forgePrNoun(ref.kind)} !${selectedPrNumber}.`;

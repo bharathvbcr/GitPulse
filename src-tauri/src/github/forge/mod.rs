@@ -12,17 +12,24 @@ pub mod trackers;
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::github::{
     is_github_host, outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo,
+    BIDI_OVERRIDE_CHARS,
 };
 use crate::ipc_error::CommandError;
+use crate::task_source::{is_private_or_loopback_v4, is_private_or_reserved_v6};
 use http::{header, HeaderValue, Method};
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 use zeroize::Zeroizing;
 
 /// Hard response cap for forge and tracker JSON API calls (512 KiB).
 pub(crate) const MAX_FORGE_RESPONSE_BYTES: usize = 512 * 1024;
+/// Maximum byte length for outbound forge notes/comments (64 KiB, matching GitHub).
+const MAX_FORGE_NOTE_BYTES: usize = 64 * 1024;
 /// Request timeout for forge/tracker API calls.
 pub(crate) const FORGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const FORGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -495,48 +502,116 @@ pub fn validate_https_api_base(raw_url: &str) -> Result<Url, CommandError> {
     Ok(parsed)
 }
 
+/// Validates an outbound forge note/comment body: non-empty, at most 64 KiB,
+/// no control characters other than markdown whitespace (`\n`, `\r`, `\t`),
+/// no Unicode bidirectional overrides, and no detected secrets.
+pub(crate) fn validate_forge_note_body<'a>(
+    subject: &str,
+    body: &'a str,
+) -> Result<&'a str, CommandError> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err(CommandError::from(format!(
+            "{subject} body cannot be empty"
+        )));
+    }
+    if body.len() > MAX_FORGE_NOTE_BYTES {
+        return Err(CommandError::from(format!(
+            "{subject} body exceeds the 64 KiB limit"
+        )));
+    }
+    if let Some(ctrl) = body
+        .chars()
+        .find(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(CommandError::from(format!(
+            "{subject} body must not contain control characters (found U+{:04X})",
+            ctrl as u32
+        )));
+    }
+    if let Some(bidi) = body.chars().find(|c| BIDI_OVERRIDE_CHARS.contains(c)) {
+        return Err(CommandError::from(format!(
+            "{subject} body must not contain the bidirectional override U+{:04X}",
+            bidi as u32
+        )));
+    }
+    if dc_redact::contains_secret(trimmed) {
+        return Err(CommandError::from(format!(
+            "{subject} body appears to contain a secret or credential and was blocked"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Builds a canonical argv representation for posting a note/comment on a
+/// non-GitHub forge PR/MR so the Manvi write gate can judge the target action.
+pub(crate) fn forge_post_note_argv(
+    repo: &ForgeRepoRef,
+    pr_number: u64,
+) -> Result<Vec<String>, CommandError> {
+    if pr_number == 0 {
+        return Err(CommandError::from(
+            "Pull/merge request number must be greater than zero",
+        ));
+    }
+    if !is_valid_forge_host(&repo.host) {
+        return Err(CommandError::from(format!(
+            "Invalid forge host '{}'",
+            repo.host
+        )));
+    }
+    let repo_target = format!("{}/{}", repo.host, repo.full_path);
+    match repo.kind {
+        ForgeKind::GitLab => Ok(vec![
+            "glab".to_string(),
+            "mr".to_string(),
+            "note".to_string(),
+            pr_number.to_string(),
+            "--repo".to_string(),
+            repo_target,
+        ]),
+        ForgeKind::Bitbucket => Ok(vec![
+            "bitbucket".to_string(),
+            "pr".to_string(),
+            "comment".to_string(),
+            pr_number.to_string(),
+            "--repo".to_string(),
+            repo_target,
+        ]),
+        ForgeKind::GitHub => Err(CommandError::plain(
+            "Use GitHub CLI actions for GitHub pull requests.",
+        )),
+    }
+}
+
+pub(crate) fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_or_loopback_v4(v4),
+        IpAddr::V6(v6) => is_private_or_reserved_v6(v6),
+    }
+}
+
 fn is_disallowed_ssrf_host(host: &str) -> bool {
-    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    if lower == "localhost"
+    let lower = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")
-        || (lower.ends_with(".internal") && lower.contains("metadata"))
-        || lower == "metadata.google.internal"
+        || lower == "internal"
+        || lower.ends_with(".internal")
     {
         return true;
     }
     if let Ok(ip) = lower.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => is_disallowed_ipv4(v4),
-            IpAddr::V6(v6) => is_disallowed_ipv6(v6),
-        };
+        return is_disallowed_ip(ip);
     }
     false
 }
 
-fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 0b0100_0000)
-}
-
-fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_disallowed_ipv4(v4);
-    }
-    let seg0 = ip.segments()[0];
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (seg0 & 0xfe00) == 0xfc00
-        || (seg0 & 0xffc0) == 0xfe80
-}
-
-fn is_valid_forge_host(host: &str) -> bool {
+pub(crate) fn is_valid_forge_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= MAX_COMPONENT_LEN
         && !host.starts_with('-')
@@ -547,7 +622,7 @@ fn is_valid_forge_host(host: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
 }
 
-fn is_valid_forge_segment(seg: &str) -> bool {
+pub(crate) fn is_valid_forge_segment(seg: &str) -> bool {
     !seg.is_empty()
         && seg.len() <= MAX_COMPONENT_LEN
         && !seg.starts_with('-')
@@ -557,6 +632,26 @@ fn is_valid_forge_segment(seg: &str) -> bool {
         && seg
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Returns true when `host` is a canonical cloud endpoint for `service` and may
+/// safely fall back to ambient process environment tokens.
+pub(crate) fn is_canonical_forge_or_tracker_host(service: &str, host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    match service {
+        gitlab::GITLAB_KEYCHAIN_SERVICE => lower == "gitlab.com",
+        bitbucket::BITBUCKET_KEYCHAIN_SERVICE => {
+            lower == "bitbucket.org" || lower == "api.bitbucket.org"
+        }
+        trackers::LINEAR_KEYCHAIN_SERVICE => lower == "linear" || lower == "api.linear.app",
+        trackers::JIRA_KEYCHAIN_SERVICE => {
+            lower.ends_with(".atlassian.net") && lower.len() > ".atlassian.net".len()
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn validate_forge_token(raw: &str) -> Result<&str, String> {
@@ -574,16 +669,24 @@ pub(crate) fn validate_forge_token(raw: &str) -> Result<&str, String> {
 }
 
 /// Looks up a forge or tracker token via the OS Keychain first (non-interactive, zero GUI prompts),
-/// then falls back to the supplied environment variable names.
+/// then falls back to the supplied environment variable names **only** when the target host is a
+/// canonical cloud host or an explicitly trusted/locally discovered remote.
 pub(crate) fn lookup_forge_token(
     service: &str,
     account: &str,
     env_vars: &[&str],
+    allow_env_for_trusted_remote: bool,
 ) -> Option<Zeroizing<String>> {
     if let Ok(Some(secret)) = keychain::load_non_interactive(service, account) {
         if validate_forge_token(&secret).is_ok() {
             return Some(Zeroizing::new(secret.trim().to_string()));
         }
+    }
+
+    let allow_env =
+        allow_env_for_trusted_remote || is_canonical_forge_or_tracker_host(service, account);
+    if !allow_env {
+        return None;
     }
 
     for var in env_vars {
@@ -610,6 +713,7 @@ pub(crate) fn forge_http_request(
     headers: &[(&str, &str, bool)],
     json_body: Option<&serde_json::Value>,
 ) -> Result<ForgeHttpResponse, CommandError> {
+    let url = validate_https_api_base(url.as_str())?;
     let client = forge_http_client()?;
 
     let mut req = client
@@ -664,13 +768,95 @@ pub(crate) fn forge_http_request(
     }
 }
 
-/// The forge HTTP client: no redirects, no proxy, bounded timeouts, and the relay's rustls
-/// config. A TLS config reqwest cannot use is an error here, not a silent fallback.
+type LookupFuture = Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, std::io::Error>> + Send>>;
+type LookupFn = Arc<dyn Fn(String) -> LookupFuture + Send + Sync>;
+
+/// Custom `reqwest::dns::Resolve` that validates every resolved IP against private,
+/// loopback, and reserved ranges and returns the validated addresses directly to
+/// `reqwest` so the connection is pinned to those IPs (preventing DNS rebinding).
+struct SsrfSafeResolver {
+    lookup: LookupFn,
+}
+
+impl SsrfSafeResolver {
+    fn system() -> Self {
+        Self {
+            lookup: Arc::new(|host: String| {
+                Box::pin(async move {
+                    let addrs = tokio::net::lookup_host((host.as_str(), 0)).await?;
+                    Ok(addrs.collect())
+                })
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Result<Vec<SocketAddr>, std::io::Error> + Send + Sync + 'static,
+    {
+        let lookup = Arc::new(lookup);
+        Self {
+            lookup: Arc::new(move |host: String| {
+                let lookup = Arc::clone(&lookup);
+                Box::pin(async move { lookup(&host) })
+            }),
+        }
+    }
+
+    async fn resolve_and_validate(
+        host: String,
+        lookup: LookupFn,
+    ) -> Result<Vec<SocketAddr>, std::io::Error> {
+        if is_disallowed_ssrf_host(&host) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Refusing private, loopback, or internal host '{host}'"),
+            ));
+        }
+        let addrs = lookup(host.clone()).await?;
+        if addrs.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("DNS resolution returned no addresses for '{host}'"),
+            ));
+        }
+        for addr in &addrs {
+            if is_disallowed_ip(addr.ip()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Refusing private, loopback, or reserved resolved IP {} for '{host}'",
+                        addr.ip()
+                    ),
+                ));
+            }
+        }
+        Ok(addrs)
+    }
+}
+
+impl reqwest::dns::Resolve for SsrfSafeResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        let lookup = Arc::clone(&self.lookup);
+        Box::pin(async move {
+            let addrs = Self::resolve_and_validate(host, lookup).await?;
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// The forge HTTP client: no redirects, no proxy, bounded timeouts, DNS-aware SSRF
+/// validation with pinned resolved addresses, and the relay's rustls config.
+/// A TLS config reqwest cannot use is an error here, not a silent fallback.
 fn forge_http_client() -> Result<reqwest::Client, CommandError> {
     let tls = crate::remote::tunnel::relay_tls_client_config()
         .map_err(|e| CommandError::from(format!("Cannot set up TLS for forge requests: {e}")))?;
     reqwest::Client::builder()
         .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
+        .dns_resolver(Arc::new(SsrfSafeResolver::system()))
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -764,5 +950,175 @@ origin\thttps://github.com/attacker/fake.git (push)
         assert!(validate_https_api_base("https://localhost/api/v4").is_err());
         assert!(validate_https_api_base("https://[::1]/api/v4").is_err());
         assert!(validate_https_api_base("https://user:pass@gitlab.com/api/v4").is_err());
+        // Additional reserved ranges & all `.internal` hosts
+        assert!(validate_https_api_base("https://198.18.0.1/api/v4").is_err());
+        assert!(validate_https_api_base("https://240.0.0.1/api/v4").is_err());
+        assert!(validate_https_api_base("https://service.corp.internal/api/v4").is_err());
+        assert!(validate_https_api_base("https://[64:ff9b::10.0.0.1]/api/v4").is_err());
+        assert!(validate_https_api_base("https://[2002:0a00:0001::1]/api/v4").is_err());
+        assert!(validate_https_api_base("https://[::ffff:0:127.0.0.1]/api/v4").is_err());
+        assert!(validate_https_api_base("https://[2001:0000::1]/api/v4").is_err());
+    }
+
+    #[test]
+    fn dns_ssrf_resolver_blocks_private_and_reserved_resolved_ips_and_pins_public_ips() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+
+        let blocked_cases: &[&str] = &[
+            "127.0.0.1:0",
+            "10.0.0.8:0",
+            "169.254.169.254:0",
+            "100.64.0.1:0",
+            "198.18.0.1:0",
+            "240.0.0.1:0",
+            "[::1]:0",
+            "[::ffff:127.0.0.1]:0",
+            "[::ffff:0:10.0.0.1]:0",
+            "[64:ff9b::10.0.0.1]:0",
+            "[2002:0a00:0001::1]:0",
+            "[2001:0000::1]:0",
+        ];
+
+        for addr_str in blocked_cases {
+            let addr: SocketAddr = addr_str.parse().expect("valid test socket addr");
+            let resolver = SsrfSafeResolver::with_lookup(move |_| Ok(vec![addr]));
+            let res = rt.block_on(SsrfSafeResolver::resolve_and_validate(
+                "rebind.example.com".to_string(),
+                Arc::clone(&resolver.lookup),
+            ));
+            assert!(
+                res.is_err(),
+                "resolver must block resolved address {addr_str}"
+            );
+        }
+
+        // Mixed public + private resolution must be rejected as a whole.
+        let public_addr: SocketAddr = "93.184.216.34:0".parse().unwrap();
+        let private_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mixed_resolver =
+            SsrfSafeResolver::with_lookup(move |_| Ok(vec![public_addr, private_addr]));
+        assert!(rt
+            .block_on(SsrfSafeResolver::resolve_and_validate(
+                "mixed.example.com".to_string(),
+                Arc::clone(&mixed_resolver.lookup),
+            ))
+            .is_err());
+
+        // Public IP resolution succeeds and returns the exact pinned address.
+        let ok_resolver = SsrfSafeResolver::with_lookup(move |_| Ok(vec![public_addr]));
+        let resolved = rt
+            .block_on(SsrfSafeResolver::resolve_and_validate(
+                "gitlab.example.com".to_string(),
+                Arc::clone(&ok_resolver.lookup),
+            ))
+            .expect("public IP must resolve");
+        assert_eq!(resolved, vec![public_addr]);
+    }
+
+    #[test]
+    fn forge_note_validator_enforces_size_control_bidi_and_secret_rules() {
+        assert_eq!(
+            validate_forge_note_body("Forge note", "  LGTM!\n\tReady to merge.  ").unwrap(),
+            "LGTM!\n\tReady to merge."
+        );
+        assert!(validate_forge_note_body("Forge note", "   ").is_err());
+        assert!(validate_forge_note_body("Forge note", &"a".repeat(64 * 1024 + 1)).is_err());
+        assert!(validate_forge_note_body("Forge note", "bad\u{0000}nul").is_err());
+        assert!(validate_forge_note_body("Forge note", "bad\u{001b}esc").is_err());
+        assert!(validate_forge_note_body("Forge note", "sneaky\u{202E}bidi").is_err());
+        let fake_secret = format!("{}{}", "ghp_", "1234567890abcdefghijklmnopqrstuvwxyz");
+        assert!(validate_forge_note_body("Forge note", &format!("token={fake_secret}")).is_err());
+    }
+
+    #[test]
+    fn token_lookup_scopes_env_fallback_to_canonical_or_trusted_hosts() {
+        let env_var = "WAYLODE_TEST_SCOPED_FORGE_TOKEN";
+        std::env::set_var(env_var, "scoped-test-token-value");
+
+        // Canonical cloud hosts allow ambient env fallback.
+        let gitlab_cloud = lookup_forge_token(
+            gitlab::GITLAB_KEYCHAIN_SERVICE,
+            "gitlab.com",
+            &[env_var],
+            false,
+        );
+        assert_eq!(
+            gitlab_cloud.as_deref().map(String::as_str),
+            Some("scoped-test-token-value")
+        );
+
+        let jira_cloud = lookup_forge_token(
+            trackers::JIRA_KEYCHAIN_SERVICE,
+            "acme.atlassian.net",
+            &[env_var],
+            false,
+        );
+        assert_eq!(
+            jira_cloud.as_deref().map(String::as_str),
+            Some("scoped-test-token-value")
+        );
+
+        // Arbitrary caller-supplied hosts must NOT receive ambient env tokens.
+        let attacker_gitlab = lookup_forge_token(
+            gitlab::GITLAB_KEYCHAIN_SERVICE,
+            "attacker.example.com",
+            &[env_var],
+            false,
+        );
+        assert!(attacker_gitlab.is_none());
+
+        let attacker_jira = lookup_forge_token(
+            trackers::JIRA_KEYCHAIN_SERVICE,
+            "jira.attacker.example",
+            &[env_var],
+            false,
+        );
+        assert!(attacker_jira.is_none());
+
+        // Locally discovered / trusted self-hosted remotes are allowed when opted in.
+        let trusted_self_hosted = lookup_forge_token(
+            gitlab::GITLAB_KEYCHAIN_SERVICE,
+            "git.corp.example",
+            &[env_var],
+            true,
+        );
+        assert_eq!(
+            trusted_self_hosted.as_deref().map(String::as_str),
+            Some("scoped-test-token-value")
+        );
+
+        std::env::remove_var(env_var);
+    }
+
+    #[test]
+    fn forge_post_note_argv_validates_kind_pr_number_and_host() {
+        let gl = ForgeRepoRef {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.com".to_string(),
+            owner: "acme".to_string(),
+            name: "app".to_string(),
+            full_path: "acme/app".to_string(),
+        };
+        assert_eq!(
+            forge_post_note_argv(&gl, 42).unwrap(),
+            vec!["glab", "mr", "note", "42", "--repo", "gitlab.com/acme/app"]
+        );
+        assert!(forge_post_note_argv(&gl, 0).is_err());
+
+        let bad_host = ForgeRepoRef {
+            host: "gitlab.com:8443".to_string(),
+            ..gl.clone()
+        };
+        assert!(forge_post_note_argv(&bad_host, 42).is_err());
+
+        let gh = ForgeRepoRef {
+            kind: ForgeKind::GitHub,
+            host: "github.com".to_string(),
+            ..gl
+        };
+        assert!(forge_post_note_argv(&gh, 42).is_err());
     }
 }

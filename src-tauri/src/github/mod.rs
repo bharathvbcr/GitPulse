@@ -2199,7 +2199,7 @@ pub fn checkout_pull_request(
 /// Unicode bidirectional-override characters: in titles, labels, and bodies
 /// they can visually reorder rendered text around them, so `#12 fixed` or
 /// reviewed code snippets can read as something they are not.
-const BIDI_OVERRIDE_CHARS: &[char] = &[
+pub(crate) const BIDI_OVERRIDE_CHARS: &[char] = &[
     '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}',
     '\u{2069}',
 ];

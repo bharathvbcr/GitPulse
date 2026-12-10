@@ -1,5 +1,6 @@
 import { invoke } from "../ipc/invoke";
 import type { GitHubContext } from "../github/types";
+import type { Guarded } from "../stores/harnessStore";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
@@ -70,12 +71,12 @@ export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
 }
 
 export function postForgeNote(
-  repo: ForgeRepoRef,
+  repoPath: string,
   prNumber: number,
   body: string,
-): Promise<ForgeNoteReceipt> {
-  return invoke<ForgeNoteReceipt>("cmd_forge_post_note", {
-    repo,
+): Promise<Guarded<ForgeNoteReceipt>> {
+  return invoke<Guarded<ForgeNoteReceipt>>("cmd_forge_post_note", {
+    repoPath,
     prNumber,
     body,
   });

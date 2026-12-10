@@ -4,8 +4,9 @@
 //! (`com.gitpulse.desktop.forge.bitbucket`) with `BITBUCKET_TOKEN` / `BITBUCKET_APP_PASSWORD` fallback.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, is_valid_forge_segment, lookup_forge_token, validate_forge_note_body,
+    validate_https_api_base, ForgeIssue, ForgeKind, ForgeNoteReceipt, ForgePipelineRun,
+    ForgeProvider, ForgePullRequest, ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
 use base64::Engine;
@@ -27,14 +28,37 @@ pub struct BitbucketDiffStatEntry {
 
 /// Bitbucket 2.0 REST [`ForgeProvider`] implementation.
 #[derive(Debug, Default, Clone)]
-pub struct BitbucketProvider;
+pub struct BitbucketProvider {
+    trusted_remote: bool,
+}
 
 impl BitbucketProvider {
     pub fn new() -> Self {
-        Self
+        Self {
+            trusted_remote: false,
+        }
+    }
+
+    /// Creates a provider for a repository discovered from local Git remotes.
+    pub fn for_discovered_remote() -> Self {
+        Self {
+            trusted_remote: true,
+        }
     }
 
     pub fn repo_endpoint(repo: &ForgeRepoRef, suffix: &str) -> Result<Url, CommandError> {
+        if !is_valid_forge_segment(&repo.owner) {
+            return Err(CommandError::from(format!(
+                "Invalid Bitbucket owner segment '{}'",
+                repo.owner
+            )));
+        }
+        if !is_valid_forge_segment(&repo.name) {
+            return Err(CommandError::from(format!(
+                "Invalid Bitbucket repository segment '{}'",
+                repo.name
+            )));
+        }
         let raw = format!(
             "https://api.bitbucket.org/2.0/repositories/{}/{}/{suffix}",
             repo.owner, repo.name
@@ -44,8 +68,13 @@ impl BitbucketProvider {
 
     /// Formats either `Bearer <token>` or `Basic <base64(user:app_password)>` when the stored
     /// credential is in `username:app_password` form.
-    fn auth_header_value(host: &str) -> Option<String> {
-        let raw = lookup_forge_token(BITBUCKET_KEYCHAIN_SERVICE, host, BITBUCKET_TOKEN_ENVS)?;
+    fn auth_header_value(&self, host: &str) -> Option<String> {
+        let raw = lookup_forge_token(
+            BITBUCKET_KEYCHAIN_SERVICE,
+            host,
+            BITBUCKET_TOKEN_ENVS,
+            self.trusted_remote,
+        )?;
         if raw.contains(':') {
             let encoded = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
             Some(format!("Basic {encoded}"))
@@ -56,7 +85,7 @@ impl BitbucketProvider {
 
     fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
         let url = Self::repo_endpoint(repo, suffix)?;
-        let auth = Self::auth_header_value(&repo.host);
+        let auth = self.auth_header_value(&repo.host);
         let mut headers = Vec::new();
         if let Some(ref value) = auth {
             headers.push(("Authorization", value.as_str(), true));
@@ -119,16 +148,18 @@ impl ForgeProvider for BitbucketProvider {
         pr_number: u64,
         body: &str,
     ) -> Result<ForgeNoteReceipt, CommandError> {
-        let trimmed = body.trim();
-        if trimmed.is_empty() {
-            return Err(CommandError::from("Bitbucket comment body cannot be empty"));
+        let trimmed = validate_forge_note_body("Bitbucket comment", body)?;
+        if dc_redact::contains_secret(trimmed) {
+            return Err(CommandError::from(
+                "Bitbucket comment body appears to contain a secret or credential and was blocked",
+            ));
         }
-        let auth = Self::auth_header_value(&repo.host).ok_or_else(|| {
+        let url = Self::repo_endpoint(repo, &format!("pullrequests/{pr_number}/comments"))?;
+        let auth = self.auth_header_value(&repo.host).ok_or_else(|| {
             CommandError::from(
                 "Posting a Bitbucket comment requires a token in Keychain or BITBUCKET_TOKEN",
             )
         })?;
-        let url = Self::repo_endpoint(repo, &format!("pullrequests/{pr_number}/comments"))?;
         let payload = serde_json::json!({ "content": { "raw": trimmed } });
         let headers = [("Authorization", auth.as_str(), true)];
         let resp = forge_http_request(Method::POST, url, &headers, Some(&payload))?;
@@ -513,5 +544,56 @@ mod tests {
         .unwrap();
         assert_eq!(comment.id, "77");
         assert_eq!(comment.body, "Looks solid");
+    }
+
+    #[test]
+    fn rejects_invalid_bitbucket_segments_and_unsafe_note_payloads() {
+        let valid = ForgeRepoRef {
+            kind: ForgeKind::Bitbucket,
+            host: "bitbucket.org".to_string(),
+            owner: "acme".to_string(),
+            name: "app".to_string(),
+            full_path: "acme/app".to_string(),
+        };
+        assert!(BitbucketProvider::repo_endpoint(&valid, "pullrequests").is_ok());
+
+        for (owner, name) in [
+            ("../other", "app"),
+            ("acme/extra", "app"),
+            ("-acme", "app"),
+            ("acme", ".."),
+            ("acme", "app?x=1"),
+            ("", "app"),
+        ] {
+            let bad = ForgeRepoRef {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                ..valid.clone()
+            };
+            assert!(
+                BitbucketProvider::repo_endpoint(&bad, "pullrequests").is_err(),
+                "invalid segment pair ({owner:?}, {name:?}) must be rejected"
+            );
+        }
+
+        let provider = BitbucketProvider::new();
+        let fake_secret = format!("{}{}", "ghp_", "1234567890abcdefghijklmnopqrstuvwxyz");
+        let secret_err = provider
+            .post_note(&valid, 5, &format!("leaked {fake_secret}"))
+            .unwrap_err()
+            .into_message();
+        assert!(
+            secret_err.contains("secret"),
+            "expected secret rejection, got: {secret_err}"
+        );
+
+        let bidi_err = provider
+            .post_note(&valid, 5, "comment \u{2066}bidi")
+            .unwrap_err()
+            .into_message();
+        assert!(
+            bidi_err.contains("bidirectional"),
+            "expected bidi rejection, got: {bidi_err}"
+        );
     }
 }
