@@ -364,9 +364,26 @@ describe("createTaskFromIssue and batchCreateTasksFromIssues", () => {
     expect(task.title).toBe("[#42] Race condition in watcher sync loop");
     expect(task.primary_repository_id).toBe("repo-abc");
     expect(invoke).toHaveBeenCalledWith("cmd_workbench_register_repository", expect.any(Object));
+    const linkCall = vi.mocked(invoke).mock.calls.find(
+      ([cmd, args]) => cmd === "cmd_workbench_request" && (args as { method: string }).method === "github_sync.link",
+    );
+    expect(linkCall).toBeDefined();
+    const linkInput = JSON.parse((linkCall![1] as { input: string }).input);
+    expect(linkInput).toMatchObject({
+      task_id: task.id,
+      repo_slug: "bharathvbcr/GitPulse",
+      issue_number: 42,
+      issue_url: "https://github.com/bharathvbcr/GitPulse/issues/42",
+      outbound_opt_in: false,
+    });
+    expect(linkInput.last_seen).toMatchObject({
+      title: "Race condition in watcher sync loop",
+      state: "open",
+      labels: ["bug", "priority:high"],
+    });
   });
 
-  it("skips issues that already have tasks during batch creation", async () => {
+  it("skips issues that already have tasks during batch creation and links each created task", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === "cmd_workbench_register_repository") {
         return JSON.stringify({
@@ -420,9 +437,9 @@ describe("createTaskFromIssue and batchCreateTasksFromIssues", () => {
     };
 
     const issues: IssueInfo[] = [
-      sampleIssue({ number: 10, title: "Already imported" }),
-      sampleIssue({ number: 11, title: "New issue 11" }),
-      sampleIssue({ number: 12, title: "New issue 12" }),
+      sampleIssue({ number: 10, title: "Already imported", url: "https://github.com/bharathvbcr/GitPulse/issues/10" }),
+      sampleIssue({ number: 11, title: "New issue 11", url: "https://github.com/bharathvbcr/GitPulse/issues/11" }),
+      sampleIssue({ number: 12, title: "New issue 12", url: "https://github.com/bharathvbcr/GitPulse/issues/12" }),
     ];
 
     const result = await batchCreateTasksFromIssues(issues, "/path/to/repo", [existingCard]);
@@ -431,6 +448,20 @@ describe("createTaskFromIssue and batchCreateTasksFromIssues", () => {
     expect(result.created).toHaveLength(2);
     expect(result.created[0].title).toBe("[#11] New issue 11");
     expect(result.created[1].title).toBe("[#12] New issue 12");
+    const linkCalls = vi.mocked(invoke).mock.calls.filter(
+      ([cmd, args]) => cmd === "cmd_workbench_request" && (args as { method: string }).method === "github_sync.link",
+    );
+    expect(linkCalls).toHaveLength(2);
+    expect(JSON.parse((linkCalls[0][1] as { input: string }).input)).toMatchObject({
+      task_id: result.created[0].id,
+      repo_slug: "bharathvbcr/GitPulse",
+      issue_number: 11,
+    });
+    expect(JSON.parse((linkCalls[1][1] as { input: string }).input)).toMatchObject({
+      task_id: result.created[1].id,
+      repo_slug: "bharathvbcr/GitPulse",
+      issue_number: 12,
+    });
   });
 });
 
