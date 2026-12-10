@@ -102,4 +102,15 @@ describe("update check privacy contract", () => {
       expect(curlHeadBody, `curl HEAD args must not carry ${leak}`).not.toContain(leak);
     }
   });
+
+  it("keeps Primary release-check zero-telemetry promises aligned with PRIVACY.md and TELEMETRY.md", () => {
+    const privacy = readFileSync(new URL("../PRIVACY.md", import.meta.url), "utf8");
+    const telemetry = readFileSync(new URL("../TELEMETRY.md", import.meta.url), "utf8");
+    expect(privacy).toContain("Release Update Check");
+    expect(privacy).toContain("No user tokens, repository paths, or hardware telemetry are ever sent");
+    expect(privacy).toContain("Opt-In Metered Labs Compute");
+    expect(telemetry).toContain("Opt-In Release Check");
+    expect(telemetry).toContain("No user tokens, repository paths, or hardware telemetry are ever sent");
+    expect(telemetry).toContain("Opt-In Metered Labs Compute");
+  });
 });
