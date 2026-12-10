@@ -16,7 +16,7 @@ use crate::engine::turn_checkpoint;
 use crate::idle_trim::trim_sqlite_connection;
 use crate::ipc_error::{CommandError, IpcError};
 use crate::ledger::{self, EventQuery};
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -422,54 +422,6 @@ pub async fn cmd_transcript_fts_search(
         search_repo_provenance(&repo_str, &query, lim).map_err(CommandError::plain)
     })
     .await
-}
-
-/// Helper used by `open_with_flags(READ_ONLY)` callers if needed.
-#[allow(dead_code)]
-pub fn search_readonly_if_exists(
-    repo_path: &str,
-    query: &str,
-    limit: usize,
-) -> Result<Vec<TranscriptFtsHit>, String> {
-    let db = fts_db_path(repo_path);
-    if !db.exists() {
-        return Ok(Vec::new());
-    }
-    let Some(match_expr) = build_fts5_match_query(query) else {
-        return Ok(Vec::new());
-    };
-    let conn = Connection::open_with_flags(
-        &db,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| format!("open {}: {e}", db.display()))?;
-    let capped = limit.clamp(1, MAX_FTS_LIMIT);
-    let mut stmt = conn
-        .prepare(
-            "SELECT doc_id, source_kind, session_id, NULLIF(file_path, ''), timestamp,
-                    snippet(provenance_fts, 5, '[', ']', '…', 20),
-                    -bm25(provenance_fts, 0.0, 1.0, 1.5, 3.0, 0.0, 2.0) AS rank_score
-             FROM provenance_fts
-             WHERE provenance_fts MATCH ?1
-             ORDER BY rank_score DESC, timestamp DESC
-             LIMIT ?2",
-        )
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params![match_expr, capped as i64], |row| {
-            Ok(TranscriptFtsHit {
-                doc_id: row.get(0)?,
-                source_kind: row.get(1)?,
-                session_id: row.get(2)?,
-                file_path: row.get(3)?,
-                timestamp: row.get(4)?,
-                snippet: row.get(5)?,
-                score: row.get(6)?,
-            })
-        })
-        .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
