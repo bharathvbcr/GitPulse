@@ -991,7 +991,16 @@ impl GitWriter {
     }
 
     /// Stages many files in a bounded number of git processes and reports each
-    /// file's own outcome, in the order given.
+    /// file's own outcome, in the order given, judging every planned
+    /// `git add -- :(literal)<path>...` chunk through `judge` before running
+    /// git.
+    ///
+    /// Why this takes `judge`: callers that stage user- or agent-supplied paths
+    /// must route the full literal-pathspec argv through the policy gate before
+    /// any `git add` process runs. A policy refusal from `judge` fails the
+    /// batch closed immediately — it never triggers `.gitignore` filtering or
+    /// binary-halving retries that could stage allowed siblings or re-invoke
+    /// staging on sub-batches — and aborts any remaining batches.
     ///
     /// One `git add` (paths on stdin, literal pathspecs) per
     /// [`STAGE_BATCH_PATHS`] files (plus one per 128 files whose names are not
@@ -1015,19 +1024,43 @@ impl GitWriter {
     /// applied when a later one fails; the error says so. A lock held by
     /// someone else is not a per-file fault, so it is never halved: the whole
     /// group reports it after one bounded retry.
+    pub fn stage_files_attributed_with<J, V>(
+        repo_path: &str,
+        files: &[String],
+        mut judge: J,
+    ) -> Vec<Result<(), CommandError>>
+    where
+        J: FnMut(&[&str]) -> Result<V, CommandError>,
+    {
+        let mut outcomes: Vec<Result<(), CommandError>> = vec![Ok(()); files.len()];
+        let mut split_budget = STAGE_SPLIT_BUDGET;
+        let mut offset = 0;
+        while offset < files.len() {
+            let end = (offset + STAGE_BATCH_PATHS).min(files.len());
+            if let Some(denial) = Self::stage_group(
+                repo_path,
+                &files[offset..end],
+                &mut outcomes[offset..end],
+                &mut split_budget,
+                &mut judge,
+            ) {
+                for outcome in &mut outcomes[end..] {
+                    *outcome = Err(denial.clone());
+                }
+                break;
+            }
+            offset = end;
+        }
+        outcomes
+    }
+
+    /// Test-only ungated wrapper around [`Self::stage_files_attributed_with`].
+    #[cfg(test)]
     pub fn stage_files_attributed(
         repo_path: &str,
         files: &[String],
     ) -> Vec<Result<(), CommandError>> {
-        let mut outcomes: Vec<Result<(), CommandError>> = vec![Ok(()); files.len()];
-        let mut split_budget = STAGE_SPLIT_BUDGET;
-        for (batch, slots) in files
-            .chunks(STAGE_BATCH_PATHS)
-            .zip(outcomes.chunks_mut(STAGE_BATCH_PATHS))
-        {
-            Self::stage_group(repo_path, batch, slots, &mut split_budget);
-        }
-        outcomes
+        Self::stage_files_attributed_with(repo_path, files, |_| Ok(()))
     }
 
     /// Which of `files` git would refuse to add because a `.gitignore` rule
@@ -1052,20 +1085,39 @@ impl GitWriter {
         }
     }
 
-    fn stage_group(
+    fn stage_group<J, V>(
         repo_path: &str,
         files: &[String],
         outcomes: &mut [Result<(), CommandError>],
         split_budget: &mut usize,
-    ) {
+        judge: &mut J,
+    ) -> Option<CommandError>
+    where
+        J: FnMut(&[&str]) -> Result<V, CommandError>,
+    {
         if files.is_empty() {
-            return;
+            return None;
         }
-        let error = match Self::change_index_with(repo_path, files, IndexAction::Stage, |_| Ok(()))
-        {
-            Ok(_) => return,
-            Err(error) => error,
-        };
+        let mut gate_denied = false;
+        let error =
+            match Self::change_index_with(repo_path, files, IndexAction::Stage, |argv| match judge(
+                argv,
+            ) {
+                Ok(verdict) => Ok(verdict),
+                Err(err) => {
+                    gate_denied = true;
+                    Err(err)
+                }
+            }) {
+                Ok(_) => return None,
+                Err(error) => error,
+            };
+        if gate_denied {
+            for outcome in outcomes {
+                *outcome = Err(error.clone());
+            }
+            return Some(error);
+        }
         // `git add` exits 1 for an ignored path yet stages every other path in
         // the set, so a batch that failed is not always untouched. Ignored
         // paths are named exactly, outside the halving budget, and the rest are
@@ -1087,20 +1139,27 @@ impl GitWriter {
                     }
                 }
                 let mut rest_outcomes = vec![Ok(()); rest.len()];
-                Self::stage_group(repo_path, &rest, &mut rest_outcomes, split_budget);
+                let denial =
+                    Self::stage_group(repo_path, &rest, &mut rest_outcomes, split_budget, judge);
                 for (slot, outcome) in rest_slots.into_iter().zip(rest_outcomes) {
                     outcomes[slot] = outcome;
                 }
-                return;
+                return denial;
             }
         }
         if files.len() > 1 && !is_transient_git_lock_error(error.message()) && *split_budget > 0 {
             *split_budget -= 1;
             let (left_files, right_files) = files.split_at(files.len() / 2);
             let (left, right) = outcomes.split_at_mut(left_files.len());
-            Self::stage_group(repo_path, left_files, left, split_budget);
-            Self::stage_group(repo_path, right_files, right, split_budget);
-            return;
+            if let Some(denial) =
+                Self::stage_group(repo_path, left_files, left, split_budget, judge)
+            {
+                for outcome in right {
+                    *outcome = Err(denial.clone());
+                }
+                return Some(denial);
+            }
+            return Self::stage_group(repo_path, right_files, right, split_budget, judge);
         }
         let error = if files.len() > 1 {
             error.wrap(|error| {
@@ -1115,6 +1174,7 @@ impl GitWriter {
         for outcome in outcomes {
             *outcome = Err(error.clone());
         }
+        None
     }
 
     pub fn unstage_file(repo_path: &str, file_path: &str) -> Result<(), CommandError> {
@@ -11675,6 +11735,61 @@ mod tests {
         assert_outcomes_match_index(&dir, &files, &outcomes);
         assert!(outcomes[2].is_err() && outcomes[4].is_err(), "{outcomes:?}");
         assert_eq!(outcomes.iter().filter(|o| o.is_ok()).count(), 5);
+    }
+
+    /// A policy refusal from `judge` must fail closed before running `git add`
+    /// and must never halve the batch to stage allowed siblings.
+    #[test]
+    fn stage_files_attributed_with_fails_closed_on_gate_denial_without_halving() {
+        let dir = init_repo_with_commit();
+        let path = repo_path(&dir);
+        std::fs::write(dir.path().join("allowed.txt"), "ok\n").unwrap();
+        std::fs::write(dir.path().join("restricted.txt"), "secret\n").unwrap();
+        let files = vec!["allowed.txt".to_string(), "restricted.txt".to_string()];
+
+        let mut seen_argvs: Vec<Vec<String>> = Vec::new();
+        let (outcomes, labels) = crate::engine::process::spawn_labels_during(|| {
+            GitWriter::stage_files_attributed_with(&path, &files, |argv| {
+                seen_argvs.push(argv.iter().map(|s| (*s).to_string()).collect());
+                if argv.iter().any(|arg| arg.contains("restricted.txt")) {
+                    return Err(CommandError::from("policy denied: restricted.txt"));
+                }
+                Ok(())
+            })
+        });
+
+        assert_eq!(
+            seen_argvs.len(),
+            1,
+            "gate denial must not halve/retry sub-batches: {seen_argvs:?}"
+        );
+        assert_eq!(
+            seen_argvs[0],
+            vec![
+                "git",
+                "add",
+                "--",
+                ":(literal)allowed.txt",
+                ":(literal)restricted.txt"
+            ]
+        );
+        assert_eq!(
+            adds(&labels),
+            0,
+            "no git add process may spawn after gate denial: {labels:?}"
+        );
+        assert!(
+            outcomes.iter().all(|o| {
+                o.as_ref()
+                    .is_err_and(|e| e.message().contains("policy denied: restricted.txt"))
+            }),
+            "every slot must carry the gate denial: {outcomes:?}"
+        );
+        assert!(
+            staged_names(&dir).is_empty(),
+            "neither allowed nor restricted file may be staged: {:?}",
+            staged_names(&dir)
+        );
     }
 
     /// An error from a mixed selection says what was applied: the plain paths
