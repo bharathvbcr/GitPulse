@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
-import { modStore } from "./modStore";
+import { isModsDeltaEvent, modStore } from "./modStore";
 import { modsFailureMessage } from "./failure";
+import type { ModsDeltaEvent } from "./types";
 
 /*
  * The mods side of startup, loaded after the first paint (App.svelte) so the
@@ -11,11 +12,17 @@ import { modsFailureMessage } from "./failure";
 
 type Report = (message: string) => void;
 
-/** Reads the mods, follows Settings → Features, and re-reads when the app says they changed. */
+/** Reads the mods, follows Settings → Features, and applies delta updates when the app says they changed. */
 export function startMods(track: (dispose: () => void) => void, report: Report): void {
   void modStore.refresh();
   track(modStore.followFeatures());
-  listen("waylode:mods-changed", () => void modStore.refresh()).then(
+  listen<ModsDeltaEvent>("waylode:mods-changed", (event) => {
+    if (isModsDeltaEvent(event?.payload)) {
+      void modStore.applyDelta(event.payload);
+    } else {
+      void modStore.refresh();
+    }
+  }).then(
     (unlisten) => track(unlisten),
     (error) => report(modsFailureMessage("watch for changes to your mods", error)),
   );

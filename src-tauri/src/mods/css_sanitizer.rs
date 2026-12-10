@@ -1,9 +1,18 @@
+use cssparser::{ParseError, Parser, Token};
+
 pub const MAX_MOD_CSS_BYTES: usize = 64 * 1024;
+pub const MAX_SANITIZED_CSS_BYTES: usize = 64 * 1024;
+pub const MAX_MOD_CSS_RULES: usize = 256;
+pub const MAX_SELECTOR_COST: usize = 16;
+pub const MAX_COMBINATOR_DEPTH: usize = 3;
+pub const MAX_MOD_SELECTOR_COST: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CssSanitizeResult {
     pub css: String,
     pub warnings: Vec<String>,
+    pub rule_count: usize,
+    pub total_selector_cost: usize,
 }
 
 /// Index just past the string literal that opens at `bytes[start]` (a quote).
@@ -156,107 +165,342 @@ const NTH_FUNCTIONS: &[&str] = &[
     "nth-last-of-type",
 ];
 
-/// Why a selector may not be written by a mod, or None. Every selector that
-/// passes is then prefixed with the moddable root unconditionally, so what is
-/// refused here is whatever could still escape the prefix or reach a recovery
-/// door (Settings, the command palette, the alert strip, a dialog).
-fn selector_refusal(sel: &str) -> Option<String> {
+const COST_SIMPLE_SELECTOR: usize = 1;
+const COST_DESCENDANT_COMBINATOR: usize = 3;
+const COST_EXPLICIT_COMBINATOR: usize = 2;
+const COST_ATTRIBUTE_SELECTOR: usize = 4;
+const COST_NTH_PSEUDO: usize = 4;
+const COST_PSEUDO: usize = 1;
+
+/// Validates an attribute selector's inner `[ ... ]` tokens using `cssparser`.
+/// Substring and prefix attribute matches (`*=`, `^=`, `$=`, `~=`, `|=`) are
+/// refused; only attribute presence (`[attr]`) or exact `=` match (`[attr=val]`)
+/// are allowed.
+fn validate_attribute_block(parser: &mut Parser<'_>) -> Result<(), String> {
+    let mut saw_name = false;
+    let mut saw_eq = false;
+    let mut saw_value = false;
+
+    while !parser.is_exhausted() {
+        let tok = parser
+            .next()
+            .map_err(|_| "malformed attribute selector".to_string())?;
+        match tok {
+            Token::Ident(name) => {
+                let lower = name.to_ascii_lowercase();
+                if PROTECTED_SELECTOR_TOKENS.iter().any(|p| lower.contains(p)) {
+                    return Err(
+                        "targets a protected root, dialog, palette, settings or alert surface"
+                            .into(),
+                    );
+                }
+                if !saw_name {
+                    saw_name = true;
+                } else if saw_eq && !saw_value {
+                    saw_value = true;
+                } else {
+                    return Err("malformed attribute selector".into());
+                }
+            }
+            Token::Delim('=') => {
+                if !saw_name || saw_eq {
+                    return Err("malformed attribute selector".into());
+                }
+                saw_eq = true;
+            }
+            Token::SubstringMatch => {
+                return Err("the attribute operator *= is not allowed".into());
+            }
+            Token::PrefixMatch => {
+                return Err("the attribute operator ^= is not allowed".into());
+            }
+            Token::SuffixMatch => {
+                return Err("the attribute operator $= is not allowed".into());
+            }
+            Token::IncludeMatch => {
+                return Err("the attribute operator ~= is not allowed".into());
+            }
+            Token::DashMatch => {
+                return Err("the attribute operator |= is not allowed".into());
+            }
+            _ => return Err("unsupported token in attribute selector".into()),
+        }
+    }
+
+    if !saw_name || (saw_eq && !saw_value) {
+        return Err("malformed attribute selector".into());
+    }
+    Ok(())
+}
+
+/// Parses and scores a single selector with `cssparser`. Returns the selector's
+/// matching cost, or a refusal reason if the selector violates security guards,
+/// uses a universal `*` selector, exceeds `MAX_COMBINATOR_DEPTH`, or exceeds
+/// `MAX_SELECTOR_COST`.
+pub fn analyze_selector(sel: &str) -> Result<usize, String> {
     if sel.contains('"') || sel.contains('\'') || sel.contains('\\') || sel.contains('/') {
-        return Some("quotes, escapes and comments are not allowed in a selector".into());
+        return Err("quotes, escapes and comments are not allowed in a selector".into());
     }
     if sel.contains('{') || sel.contains('}') || sel.contains(';') || sel.contains('@') {
-        return Some("a selector may not contain { } ; or @".into());
+        return Err("a selector may not contain { } ; or @".into());
     }
+
     let lower = normalized_for_inspection(sel);
     let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.starts_with(['>', '+', '~', '|']) {
-        return Some("a selector may not start with a combinator".into());
-    }
-    if compact.starts_with('*') {
-        return Some("a selector may not start with *".into());
-    }
-    for token in compact.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
-        if matches!(token, "html" | "body" | "head") {
-            return Some(format!("a selector may not name <{token}>"));
-        }
-    }
-    // Substring and prefix attribute matches could aim at a protected surface
-    // without naming it (`[class*=sett]`); only exact `=` matches remain.
-    for operator in ["*=", "^=", "$=", "~=", "|="] {
-        if compact.contains(operator) {
-            return Some(format!("the attribute operator {operator} is not allowed"));
-        }
-    }
-    // Pseudo-elements: only ::before, ::after, ::placeholder and ::selection.
-    // Vendor ones (::-webkit-*, ::-moz-*) reach into native widgets, and the
-    // single-colon legacy spellings are refused so the guard below has one
-    // shape to place.
-    if compact.contains(":-") {
-        return Some("vendor-prefixed pseudo-classes and elements are not allowed".into());
-    }
-    for legacy in [":before", ":after", ":first-line", ":first-letter"] {
-        for (at, _) in compact.match_indices(legacy) {
-            if !compact[..at].ends_with(':') {
-                return Some(format!("{legacy} is not allowed; write the :: form"));
-            }
-        }
-    }
-    for (at, _) in compact.match_indices("::") {
-        let name: String = compact[at + 2..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .collect();
-        if !matches!(
-            name.as_str(),
-            "before" | "after" | "placeholder" | "selection"
-        ) {
-            return Some(format!("the pseudo-element ::{name} is not allowed"));
-        }
-    }
-    for pseudo in FORBIDDEN_PSEUDOS {
-        if compact.contains(pseudo) {
-            return Some(format!("{pseudo}(…) is not allowed in a selector"));
-        }
-    }
     for token in PROTECTED_SELECTOR_TOKENS {
         if compact.contains(token) {
-            return Some(
+            return Err(
                 "targets a protected root, dialog, palette, settings or alert surface".into(),
             );
         }
     }
-    // Parentheses are allowed only for the structural :nth-*(an+b) functions.
-    let chars: Vec<char> = compact.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '(' => {
-                let before: String = chars[..i].iter().collect();
-                let name = before
-                    .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
-                    .next()
-                    .unwrap_or("");
-                let Some(close) = chars[i..].iter().position(|c| *c == ')') else {
-                    return Some("unbalanced parenthesis in selector".into());
-                };
-                let inner: String = chars[i + 1..i + close].iter().collect();
-                let ok = NTH_FUNCTIONS.contains(&name)
-                    && !inner.is_empty()
-                    && inner
-                        .chars()
-                        .all(|c| c.is_ascii_digit() || "n+-".contains(c))
-                    || NTH_FUNCTIONS.contains(&name) && matches!(inner.as_str(), "odd" | "even");
-                if !ok {
-                    return Some("only :nth-*(an+b) may take arguments in a selector".into());
-                }
-                i += close;
+
+    let mut parser = Parser::new(sel);
+
+    let mut cost: usize = 0;
+    let mut combinator_depth: usize = 0;
+    let mut has_any_compound = false;
+    let mut saw_whitespace_since_compound = false;
+    let mut pending_combinator: Option<char> = None;
+
+    let account_combinator = |has_any: &mut bool,
+                              saw_ws: &mut bool,
+                              pending: &mut Option<char>,
+                              depth: &mut usize,
+                              total_cost: &mut usize|
+     -> Result<(), String> {
+        if *has_any {
+            if pending.is_some() {
+                *pending = None;
+                *saw_ws = false;
+            } else if *saw_ws {
+                *depth += 1;
+                *total_cost += COST_DESCENDANT_COMBINATOR;
+                *saw_ws = false;
             }
-            ')' => return Some("unbalanced parenthesis in selector".into()),
-            _ => {}
         }
-        i += 1;
+        *has_any = true;
+        Ok(())
+    };
+
+    while !parser.is_exhausted() {
+        let tok = match parser.next_including_whitespace() {
+            Ok(t) => t.clone(),
+            Err(_) => break,
+        };
+        match tok {
+            Token::WhiteSpace(_) => {
+                if has_any_compound && pending_combinator.is_none() {
+                    saw_whitespace_since_compound = true;
+                }
+            }
+            Token::Delim('*') => {
+                return Err("universal selector '*' is not allowed".into());
+            }
+            Token::Delim('|') => {
+                return Err("namespace combinator '|' is not allowed".into());
+            }
+            Token::Delim(c @ ('>' | '+' | '~')) => {
+                if !has_any_compound {
+                    return Err("a selector may not start with a combinator".into());
+                }
+                if pending_combinator.is_some() {
+                    return Err("consecutive combinators are not allowed in a selector".into());
+                }
+                pending_combinator = Some(c);
+                saw_whitespace_since_compound = false;
+                combinator_depth += 1;
+                cost += COST_EXPLICIT_COMBINATOR;
+            }
+            Token::Delim('.') => {
+                account_combinator(
+                    &mut has_any_compound,
+                    &mut saw_whitespace_since_compound,
+                    &mut pending_combinator,
+                    &mut combinator_depth,
+                    &mut cost,
+                )?;
+                match parser.next_including_whitespace() {
+                    Ok(Token::Ident(class_name)) => {
+                        let lower_name = class_name.to_ascii_lowercase();
+                        if matches!(lower_name.as_str(), "html" | "body" | "head") {
+                            return Err(format!("a selector may not name <{lower_name}>"));
+                        }
+                        cost += COST_SIMPLE_SELECTOR;
+                    }
+                    _ => return Err("expected class name after '.'".into()),
+                }
+            }
+            Token::Ident(ident) => {
+                let lower_name = ident.to_ascii_lowercase();
+                if matches!(lower_name.as_str(), "html" | "body" | "head") {
+                    return Err(format!("a selector may not name <{lower_name}>"));
+                }
+                account_combinator(
+                    &mut has_any_compound,
+                    &mut saw_whitespace_since_compound,
+                    &mut pending_combinator,
+                    &mut combinator_depth,
+                    &mut cost,
+                )?;
+                cost += COST_SIMPLE_SELECTOR;
+            }
+            Token::IDHash(id) | Token::Hash(id) => {
+                let lower_id = id.to_ascii_lowercase();
+                if matches!(lower_id.as_str(), "html" | "body" | "head") {
+                    return Err(format!("a selector may not name <{lower_id}>"));
+                }
+                account_combinator(
+                    &mut has_any_compound,
+                    &mut saw_whitespace_since_compound,
+                    &mut pending_combinator,
+                    &mut combinator_depth,
+                    &mut cost,
+                )?;
+                cost += COST_SIMPLE_SELECTOR;
+            }
+            Token::SquareBracketBlock => {
+                account_combinator(
+                    &mut has_any_compound,
+                    &mut saw_whitespace_since_compound,
+                    &mut pending_combinator,
+                    &mut combinator_depth,
+                    &mut cost,
+                )?;
+                let attr_res: Result<(), ParseError<String>> =
+                    parser.parse_nested_block(|nested| {
+                        validate_attribute_block(nested).map_err(ParseError::custom)
+                    });
+                if let Err(err) = attr_res {
+                    return Err(match err.kind {
+                        cssparser::ParseErrorKind::Custom(msg) => msg,
+                        _ => "malformed attribute selector".into(),
+                    });
+                }
+                cost += COST_ATTRIBUTE_SELECTOR;
+            }
+            Token::Colon => {
+                account_combinator(
+                    &mut has_any_compound,
+                    &mut saw_whitespace_since_compound,
+                    &mut pending_combinator,
+                    &mut combinator_depth,
+                    &mut cost,
+                )?;
+                let next_tok = parser
+                    .next_including_whitespace()
+                    .map_err(|_| "expected pseudo-class or pseudo-element after ':'".to_string())?
+                    .clone();
+                match next_tok {
+                    Token::Colon => {
+                        let pe_tok = parser
+                            .next_including_whitespace()
+                            .map_err(|_| "expected pseudo-element name after '::'".to_string())?
+                            .clone();
+                        match pe_tok {
+                            Token::Ident(name) => {
+                                let lower_name = name.to_ascii_lowercase();
+                                if lower_name.starts_with('-') {
+                                    return Err(
+                                        "vendor-prefixed pseudo-classes and elements are not allowed"
+                                            .into(),
+                                    );
+                                }
+                                if !matches!(
+                                    lower_name.as_str(),
+                                    "before" | "after" | "placeholder" | "selection"
+                                ) {
+                                    return Err(format!(
+                                        "the pseudo-element ::{lower_name} is not allowed"
+                                    ));
+                                }
+                                cost += COST_PSEUDO;
+                            }
+                            Token::Function(name) => {
+                                let lower_name = name.to_ascii_lowercase();
+                                return Err(format!(
+                                    "the pseudo-element ::{lower_name} is not allowed"
+                                ));
+                            }
+                            _ => return Err("malformed pseudo-element".into()),
+                        }
+                    }
+                    Token::Ident(name) => {
+                        let lower_name = name.to_ascii_lowercase();
+                        if lower_name.starts_with('-') {
+                            return Err(
+                                "vendor-prefixed pseudo-classes and elements are not allowed"
+                                    .into(),
+                            );
+                        }
+                        if matches!(
+                            lower_name.as_str(),
+                            "before" | "after" | "first-line" | "first-letter"
+                        ) {
+                            return Err(format!(":{lower_name} is not allowed; write the :: form"));
+                        }
+                        let with_colon = format!(":{lower_name}");
+                        if FORBIDDEN_PSEUDOS.contains(&with_colon.as_str()) {
+                            return Err(format!("{with_colon}(…) is not allowed in a selector"));
+                        }
+                        cost += COST_PSEUDO;
+                    }
+                    Token::Function(name) => {
+                        let lower_name = name.to_ascii_lowercase();
+                        if lower_name.starts_with('-') {
+                            return Err(
+                                "vendor-prefixed pseudo-classes and elements are not allowed"
+                                    .into(),
+                            );
+                        }
+                        let with_colon = format!(":{lower_name}");
+                        if FORBIDDEN_PSEUDOS.contains(&with_colon.as_str()) {
+                            return Err(format!("{with_colon}(…) is not allowed in a selector"));
+                        }
+                        if !NTH_FUNCTIONS.contains(&lower_name.as_str()) {
+                            return Err("only :nth-*(an+b) may take arguments in a selector".into());
+                        }
+                        let nth_res: Result<(), ParseError<()>> =
+                            parser.parse_nested_block(|nested| {
+                                cssparser::parse_nth(nested)?;
+                                nested.expect_exhausted()?;
+                                Ok(())
+                            });
+                        if nth_res.is_err() {
+                            return Err("only :nth-*(an+b) may take arguments in a selector".into());
+                        }
+                        cost += COST_NTH_PSEUDO;
+                    }
+                    _ => return Err("malformed pseudo-class".into()),
+                }
+            }
+            Token::Comma => {
+                return Err("unexpected comma inside single selector".into());
+            }
+            _ => {
+                return Err("unsupported token in selector".into());
+            }
+        }
     }
-    None
+
+    if !has_any_compound {
+        return Err("empty selector".into());
+    }
+    if pending_combinator.is_some() {
+        return Err("a selector may not end with a combinator".into());
+    }
+    if combinator_depth > MAX_COMBINATOR_DEPTH {
+        return Err(format!(
+            "combinator depth {combinator_depth} exceeds maximum of {MAX_COMBINATOR_DEPTH}"
+        ));
+    }
+    if cost > MAX_SELECTOR_COST {
+        return Err(format!(
+            "selector cost {cost} exceeds maximum of {MAX_SELECTOR_COST}"
+        ));
+    }
+
+    Ok(cost)
 }
 
 /// Appends a guard so the selector's subject is never a recovery door
@@ -270,16 +514,54 @@ fn guard_protected(selector: &str) -> String {
     }
 }
 
-fn scope_selector_list(selectors: &str) -> Result<String, String> {
+/// Splits a selector list on top-level commas (outside `(...)` and `[...]`).
+fn split_selector_list(selectors: &str) -> Result<Vec<&str>, String> {
+    let mut parts = Vec::new();
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut start = 0;
+    for (i, ch) in selectors.char_indices() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => {
+                paren_depth = paren_depth
+                    .checked_sub(1)
+                    .ok_or_else(|| "unbalanced parenthesis in selector".to_string())?;
+            }
+            '[' => bracket_depth += 1,
+            ']' => {
+                bracket_depth = bracket_depth
+                    .checked_sub(1)
+                    .ok_or_else(|| "unbalanced bracket in selector".to_string())?;
+            }
+            ',' if paren_depth == 0 && bracket_depth == 0 => {
+                parts.push(&selectors[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if paren_depth != 0 {
+        return Err("unbalanced parenthesis in selector".into());
+    }
+    if bracket_depth != 0 {
+        return Err("unbalanced bracket in selector".into());
+    }
+    parts.push(&selectors[start..]);
+    Ok(parts)
+}
+
+fn scope_selector_list(selectors: &str) -> Result<(String, usize), String> {
     let mut scoped = Vec::new();
-    for part in selectors.split(',') {
+    let mut total_cost = 0usize;
+    for part in split_selector_list(selectors)? {
         let trimmed = part.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(reason) = selector_refusal(trimmed) {
-            return Err(format!("Selector '{trimmed}' refused: {reason}"));
-        }
+        let cost = analyze_selector(trimmed)
+            .map_err(|reason| format!("Selector '{trimmed}' refused: {reason}"))?;
+        total_cost = total_cost.saturating_add(cost);
         scoped.push(format!(
             "[data-waylode-moddable=\"true\"] {}",
             guard_protected(trimmed)
@@ -288,7 +570,7 @@ fn scope_selector_list(selectors: &str) -> Result<String, String> {
     if scoped.is_empty() {
         return Err("Empty selector list".into());
     }
-    Ok(scoped.join(", "))
+    Ok((scoped.join(", "), total_cost))
 }
 
 /// Splits declarations on \`;\` outside strings. A string holding \`;\`, and a
@@ -1098,7 +1380,22 @@ fn scan_block_end(css: &str, start: usize) -> Result<usize, String> {
     Err("Unbalanced '{' in mod CSS".into())
 }
 
-fn sanitize_blocks(css: &str, warnings: &mut Vec<String>, depth: usize) -> Result<String, String> {
+#[derive(Default)]
+struct SanitizeBudget {
+    rule_count: usize,
+    total_selector_cost: usize,
+    output_bytes: usize,
+    warned_rule_cap: bool,
+    warned_cost_cap: bool,
+    warned_byte_cap: bool,
+}
+
+fn sanitize_blocks(
+    css: &str,
+    warnings: &mut Vec<String>,
+    depth: usize,
+    budget: &mut SanitizeBudget,
+) -> Result<String, String> {
     let mut out = String::new();
     let bytes = css.as_bytes();
     let mut i = 0;
@@ -1144,12 +1441,26 @@ fn sanitize_blocks(css: &str, warnings: &mut Vec<String>, depth: usize) -> Resul
                 if depth + 1 > MAX_AT_RULE_DEPTH {
                     return Err("@media/@supports are nested too deeply".into());
                 }
-                let inner_sanitized = sanitize_blocks(inner, warnings, depth + 1)?;
+                let wrapper_overhead = prelude.len() + " {\n}\n".len();
+                if budget.output_bytes + wrapper_overhead > MAX_SANITIZED_CSS_BYTES {
+                    if !budget.warned_byte_cap {
+                        warnings.push(format!(
+                            "Sanitized CSS output exceeded {} byte budget; remaining rules dropped",
+                            MAX_SANITIZED_CSS_BYTES
+                        ));
+                        budget.warned_byte_cap = true;
+                    }
+                    continue;
+                }
+                budget.output_bytes += wrapper_overhead;
+                let inner_sanitized = sanitize_blocks(inner, warnings, depth + 1, budget)?;
                 if !inner_sanitized.trim().is_empty() {
                     out.push_str(prelude);
                     out.push_str(" {\n");
                     out.push_str(&inner_sanitized);
                     out.push_str("}\n");
+                } else {
+                    budget.output_bytes = budget.output_bytes.saturating_sub(wrapper_overhead);
                 }
             } else {
                 warnings.push(format!("Blocked at-rule '{prelude}'"));
@@ -1158,13 +1469,42 @@ fn sanitize_blocks(css: &str, warnings: &mut Vec<String>, depth: usize) -> Resul
         }
 
         match scope_selector_list(prelude) {
-            Ok(scoped_sel) => {
+            Ok((scoped_sel, sel_cost)) => {
                 let decls = sanitize_declarations(inner, warnings)?;
                 if !decls.is_empty() {
-                    out.push_str(&scoped_sel);
-                    out.push_str(" { ");
-                    out.push_str(&decls);
-                    out.push_str(" }\n");
+                    if budget.rule_count + 1 > MAX_MOD_CSS_RULES {
+                        if !budget.warned_rule_cap {
+                            warnings.push(format!(
+                                "Mod CSS exceeded maximum of {MAX_MOD_CSS_RULES} rules; remaining rules dropped"
+                            ));
+                            budget.warned_rule_cap = true;
+                        }
+                        continue;
+                    }
+                    if budget.total_selector_cost.saturating_add(sel_cost) > MAX_MOD_SELECTOR_COST {
+                        if !budget.warned_cost_cap {
+                            warnings.push(format!(
+                                "Mod CSS exceeded total selector cost budget ({MAX_MOD_SELECTOR_COST}); remaining rules dropped"
+                            ));
+                            budget.warned_cost_cap = true;
+                        }
+                        continue;
+                    }
+                    let rule_text = format!("{scoped_sel} {{ {decls} }}\n");
+                    if budget.output_bytes + rule_text.len() > MAX_SANITIZED_CSS_BYTES {
+                        if !budget.warned_byte_cap {
+                            warnings.push(format!(
+                                "Sanitized CSS output exceeded {} byte budget; remaining rules dropped",
+                                MAX_SANITIZED_CSS_BYTES
+                            ));
+                            budget.warned_byte_cap = true;
+                        }
+                        continue;
+                    }
+                    budget.rule_count += 1;
+                    budget.total_selector_cost += sel_cost;
+                    budget.output_bytes += rule_text.len();
+                    out.push_str(&rule_text);
                 }
             }
             Err(reason) => warnings.push(reason),
@@ -1187,8 +1527,14 @@ pub fn sanitize_mod_css(raw: &str) -> Result<CssSanitizeResult, String> {
         return Err(reason.into());
     }
     let mut warnings = Vec::new();
-    let css = sanitize_blocks(&no_comments, &mut warnings, 0)?;
-    Ok(CssSanitizeResult { css, warnings })
+    let mut budget = SanitizeBudget::default();
+    let css = sanitize_blocks(&no_comments, &mut warnings, 0, &mut budget)?;
+    Ok(CssSanitizeResult {
+        css,
+        warnings,
+        rule_count: budget.rule_count,
+        total_selector_cost: budget.total_selector_cost,
+    })
 }
 
 #[cfg(test)]
@@ -1733,5 +2079,130 @@ mod tests {
         ] {
             assert!(sanitize_mod_css(bad).unwrap().css.is_empty(), "{bad}");
         }
+    }
+
+    // ---- AST selector cost scoring and per-mod budgets -------------------
+
+    #[test]
+    fn ast_parser_blocks_universal_selector_anywhere_including_descendants() {
+        for bad in [
+            "* { color: red }",
+            "div * { color: red }",
+            ".gp-card > * { color: red }",
+            ".gp-card + * { color: red }",
+            ".gp-card ~ * { color: red }",
+            ".gp-card * .x { color: red }",
+        ] {
+            let res = sanitize_mod_css(bad).unwrap();
+            assert!(
+                res.css.is_empty(),
+                "kept universal selector: {bad} -> {}",
+                res.css
+            );
+            assert!(
+                res.warnings
+                    .iter()
+                    .any(|w| w.contains("universal selector '*'")),
+                "missing universal warning for {bad}: {:?}",
+                res.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn ast_parser_scores_selector_cost_and_blocks_deep_combinator_chains() {
+        // Simple class selector: cost 1
+        assert_eq!(analyze_selector(".gp-card").unwrap(), 1);
+        // Descendant combinator: .gp-card (1) + descendant (3) + span (1) = 5
+        assert_eq!(analyze_selector(".gp-card span").unwrap(), 5);
+        // Child combinator: .gp-card (1) + child (2) + span (1) = 4
+        assert_eq!(analyze_selector(".gp-card > span").unwrap(), 4);
+        // Attribute selector: .gp-card (1) + [data-size=sm] (4) = 5
+        assert_eq!(analyze_selector(".gp-card[data-size=sm]").unwrap(), 5);
+        // :nth-child: .gp-card (1) + :nth-child(2n+1) (4) = 5
+        assert_eq!(analyze_selector(".gp-card:nth-child(2n+1)").unwrap(), 5);
+        // :nth-child with `of` selector list is rejected
+        assert!(analyze_selector(".gp-card:nth-child(2n+1 of .other)").is_err());
+
+        // Deep combinator chain (depth 4 > MAX_COMBINATOR_DEPTH 3) is blocked.
+        let deep = sanitize_mod_css(".a .b .c .d .e { color: red }").unwrap();
+        assert!(deep.css.is_empty());
+        assert!(
+            deep.warnings.iter().any(|w| w.contains("combinator depth")),
+            "{:?}",
+            deep.warnings
+        );
+
+        let deep_child = sanitize_mod_css(".a > .b > .c > .d > .e { color: red }").unwrap();
+        assert!(deep_child.css.is_empty());
+
+        // Expensive selector exceeding MAX_SELECTOR_COST (16) even at depth <= 3:
+        // .a[data-x=a][data-y=b] .b[data-z=c]:nth-child(2n+1)
+        // = 1 + 4 + 4 + 3 + 1 + 4 + 4 = 21 > 16
+        let expensive =
+            sanitize_mod_css(".a[data-x=a][data-y=b] .b[data-z=c]:nth-child(2n+1) { color: red }")
+                .unwrap();
+        assert!(expensive.css.is_empty());
+        assert!(
+            expensive
+                .warnings
+                .iter()
+                .any(|w| w.contains("selector cost")),
+            "{:?}",
+            expensive.warnings
+        );
+    }
+
+    #[test]
+    fn enforces_rule_count_cap_and_reports_warning() {
+        let input = ".gp-card { color: red }\n".repeat(MAX_MOD_CSS_RULES + 50);
+        let res = sanitize_mod_css(&input).unwrap();
+        assert_eq!(res.rule_count, MAX_MOD_CSS_RULES);
+        assert!(
+            res.warnings
+                .iter()
+                .any(|w| w.contains(&format!("maximum of {MAX_MOD_CSS_RULES} rules"))),
+            "{:?}",
+            res.warnings
+        );
+    }
+
+    #[test]
+    fn enforces_per_mod_selector_cost_budget() {
+        // Each rule has cost: .a[data-x=a] .b[data-y=b] = 1 + 4 + 3 + 1 + 4 = 13 <= 16.
+        // 100 rules * 13 = 1300 > MAX_MOD_SELECTOR_COST (1024).
+        let input = ".a[data-x=a] .b[data-y=b] { color: red }\n".repeat(100);
+        let res = sanitize_mod_css(&input).unwrap();
+        assert!(res.total_selector_cost <= MAX_MOD_SELECTOR_COST);
+        assert_eq!(res.rule_count, MAX_MOD_SELECTOR_COST / 13);
+        assert!(
+            res.warnings
+                .iter()
+                .any(|w| w.contains("selector cost budget")),
+            "{:?}",
+            res.warnings
+        );
+    }
+
+    #[test]
+    fn enforces_sanitized_output_byte_budget() {
+        // Each comma-separated selector adds 89 bytes of scoping/guard overhead,
+        // so raw input under 64 KiB can easily expand past MAX_SANITIZED_CSS_BYTES.
+        // A rule with 12 short selectors `.a, .b, ...` expands to ~1200 bytes.
+        let rule = ".a,.b,.c,.d,.e,.f,.g,.h,.i,.j,.k,.l { color: red }\n";
+        let input = rule.repeat(80);
+        assert!(input.len() < MAX_MOD_CSS_BYTES);
+        let res = sanitize_mod_css(&input).unwrap();
+        assert!(
+            res.css.len() <= MAX_SANITIZED_CSS_BYTES,
+            "sanitized output {} exceeded cap {}",
+            res.css.len(),
+            MAX_SANITIZED_CSS_BYTES
+        );
+        assert!(
+            res.warnings.iter().any(|w| w.contains("byte budget")),
+            "{:?}",
+            res.warnings
+        );
     }
 }

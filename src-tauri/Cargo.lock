@@ -6926,6 +6926,7 @@ dependencies = [
  "async-channel",
  "base64 0.23.1",
  "block2",
+ "cssparser",
  "dc-glob",
  "dc-redact",
  "dc-regress",
