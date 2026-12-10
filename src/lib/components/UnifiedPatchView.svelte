@@ -1,6 +1,13 @@
 <script lang="ts">
-  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
-  import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
+  import { tick } from "svelte";
+  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Pencil, Trash2 } from "@lucide/svelte";
+  import {
+    buildUnifiedRangeAnchor,
+    splitUnifiedPatch,
+    type UnifiedFileStatus,
+    type UnifiedLinePosition,
+    type UnifiedPatchFile,
+  } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
 
   interface Props {
@@ -12,6 +19,7 @@
     defaultExpandLimit?: number;
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
+    onUpdateComment?: (id: string, note: string) => void;
     onRemoveComment?: (id: string) => void;
   }
 
@@ -24,24 +32,81 @@
     defaultExpandLimit = 6,
     comments = [],
     onAddComment,
+    onUpdateComment,
     onRemoveComment,
   }: Props = $props();
 
+  let rootEl = $state<HTMLElement>();
+
   let draftAnchor = $state<{
+    fileKey: string;
     filePath: string;
-    lineNumber: number;
+    startLine: number;
+    endLine: number;
     side: ReviewCommentSide;
     snippet: string;
+    startPos: UnifiedLinePosition;
+    endPos: UnifiedLinePosition;
     rowKey: string;
   } | null>(null);
   let draftNote = $state("");
+  let lastClickedLine = $state<{
+    fileKey: string;
+    pos: UnifiedLinePosition;
+  } | null>(null);
+
+  let editingCommentId = $state<string | null>(null);
+  let editingCommentNote = $state("");
+  let highlightedRowKey = $state<string | null>(null);
+  let highlightTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function openLineAnchor(
+    file: UnifiedPatchFile,
+    fileKey: string,
+    hunkIdx: number,
+    lineIdx: number,
+    shiftKey: boolean,
+  ) {
+    if (!onAddComment) return;
+    const currentPos: UnifiedLinePosition = { hunkIdx, lineIdx };
+    const fromPos =
+      shiftKey && lastClickedLine?.fileKey === fileKey
+        ? lastClickedLine.pos
+        : currentPos;
+    const anchor = buildUnifiedRangeAnchor(file, fromPos, currentPos);
+    if (!anchor) return;
+    if (!shiftKey || lastClickedLine?.fileKey !== fileKey) {
+      lastClickedLine = { fileKey, pos: currentPos };
+    }
+    draftAnchor = {
+      fileKey,
+      filePath: anchor.filePath,
+      startLine: anchor.startLine,
+      endLine: anchor.endLine,
+      side: anchor.side,
+      snippet: anchor.snippet,
+      startPos: anchor.startPos,
+      endPos: anchor.endPos,
+      rowKey: `${fileKey}:${anchor.endPos.hunkIdx}:${anchor.endPos.lineIdx}`,
+    };
+    draftNote = "";
+  }
+
+  function isInDraftRange(fileKey: string, hunkIdx: number, lineIdx: number): boolean {
+    if (!draftAnchor || draftAnchor.fileKey !== fileKey) return false;
+    const { startPos, endPos } = draftAnchor;
+    if (hunkIdx < startPos.hunkIdx || hunkIdx > endPos.hunkIdx) return false;
+    if (hunkIdx === startPos.hunkIdx && lineIdx < startPos.lineIdx) return false;
+    if (hunkIdx === endPos.hunkIdx && lineIdx > endPos.lineIdx) return false;
+    return true;
+  }
 
   function submitDraftComment() {
     if (!draftAnchor || !onAddComment || !draftNote.trim()) return;
     onAddComment({
       filePath: draftAnchor.filePath,
-      startLine: draftAnchor.lineNumber,
-      endLine: draftAnchor.lineNumber,
+      startLine: draftAnchor.startLine,
+      endLine: draftAnchor.endLine,
       side: draftAnchor.side,
       snippet: draftAnchor.snippet,
       note: draftNote.trim(),
@@ -50,14 +115,118 @@
     draftNote = "";
   }
 
-  function commentsForLine(filePath: string, lineNumber: number, side: ReviewCommentSide): ReviewComment[] {
+  function startInlineEdit(comment: ReviewComment) {
+    editingCommentId = comment.id;
+    editingCommentNote = comment.note;
+  }
+
+  function cancelInlineEdit() {
+    editingCommentId = null;
+    editingCommentNote = "";
+  }
+
+  function saveInlineEdit() {
+    if (!editingCommentId || !onUpdateComment) return;
+    const trimmed = editingCommentNote.trim();
+    if (!trimmed) return;
+    onUpdateComment(editingCommentId, trimmed);
+    editingCommentId = null;
+    editingCommentNote = "";
+  }
+
+  function commentsAnchoredAtLine(filePath: string, lineNumber: number, side: ReviewCommentSide): ReviewComment[] {
     return comments.filter(
+      (c) => c.filePath === filePath && c.side === side && lineNumber === c.endLine,
+    );
+  }
+
+  function lineHasCommentRange(filePath: string, lineNumber: number, side: ReviewCommentSide): boolean {
+    return comments.some(
       (c) => c.filePath === filePath && c.side === side && lineNumber >= c.startLine && lineNumber <= c.endLine,
     );
   }
 
   function fileCommentCount(filePath: string): number {
     return comments.filter((c) => c.filePath === filePath).length;
+  }
+
+  /**
+   * Expands the target file (and line limit if needed) and scrolls the anchored
+   * diff row into view. Used by `PullRequestDetail` when clicking a comment in
+   * `ReviewCommentsDrawer`.
+   */
+  export async function jumpToComment(
+    comment: Pick<ReviewComment, "filePath" | "startLine" | "side">,
+  ): Promise<void> {
+    const fileIdx = files.findIndex((f) => f.path === comment.filePath);
+    if (fileIdx < 0) return;
+    const file = files[fileIdx];
+    const key = `${fileIdx}:${file.path}`;
+
+    if (fileFilter.trim() && !file.path.toLowerCase().includes(fileFilter.trim().toLowerCase())) {
+      fileFilter = "";
+    }
+    expandedMap = { ...expandedMap, [key]: true };
+
+    let targetRowKey: string | null = null;
+    let fallbackRowKey: string | null = null;
+    let targetFlatIdx = 0;
+    let flatIdx = 0;
+
+    for (let h = 0; h < file.hunks.length; h += 1) {
+      const hunk = file.hunks[h];
+      for (let l = 0; l < hunk.lines.length; l += 1) {
+        const line = hunk.lines[l];
+        const side: ReviewCommentSide =
+          line.kind === "del" ? "old" : line.kind === "add" ? "new" : "ctx";
+        const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0);
+        if (lineNum === comment.startLine) {
+          const candidateKey = `${key}:${h}:${l}`;
+          if (side === comment.side) {
+            targetRowKey = candidateKey;
+            targetFlatIdx = flatIdx;
+            break;
+          }
+          if (!fallbackRowKey) {
+            fallbackRowKey = candidateKey;
+            targetFlatIdx = flatIdx;
+          }
+        }
+        flatIdx += 1;
+      }
+      if (targetRowKey) break;
+    }
+
+    const chosenRowKey = targetRowKey ?? fallbackRowKey;
+    if (chosenRowKey) {
+      const currentLimit = lineLimits[key] ?? MAX_LINES_PER_FILE;
+      if (targetFlatIdx >= currentLimit) {
+        lineLimits = {
+          ...lineLimits,
+          [key]: Math.min(MAX_RENDERED_LINES_PER_FILE, targetFlatIdx + 50),
+        };
+      }
+    }
+
+    await tick();
+    const container = rootEl;
+    if (!container) return;
+
+    const targetEl = chosenRowKey
+      ? container.querySelector<HTMLElement>(`[data-patch-row-key="${CSS.escape(chosenRowKey)}"]`)
+      : null;
+    const fileEl = container.querySelector<HTMLElement>(`[data-patch-file-key="${CSS.escape(key)}"]`);
+    const scrollTarget = targetEl ?? fileEl;
+    scrollTarget?.scrollIntoView({ behavior: "smooth", block: "center" });
+
+    if (chosenRowKey) {
+      highlightedRowKey = chosenRowKey;
+      if (highlightTimer) clearTimeout(highlightTimer);
+      highlightTimer = setTimeout(() => {
+        highlightedRowKey = null;
+        highlightTimer = null;
+      }, 2200);
+    }
   }
 
   const files = $derived(splitUnifiedPatch(patch));
@@ -142,7 +311,7 @@
   }
 </script>
 
-<div class="space-y-2 text-meta">
+<div bind:this={rootEl} class="space-y-2 text-meta">
   {#if redacted || truncated}
     <div class="flex flex-wrap items-center gap-2 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro text-text">
       {#if redacted}
@@ -201,7 +370,7 @@
     <div class="space-y-1.5">
       {#each indexedFiles as { file, key } (key)}
         {@const open = isExpanded(key)}
-        <div class="rounded border border-border bg-background overflow-hidden">
+        <div class="rounded border border-border bg-background overflow-hidden" data-patch-file-key={key}>
           <button
             type="button"
             class="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left hover:bg-background/80 transition-colors"
@@ -266,70 +435,138 @@
                       {@const side = line.kind === "del" ? "old" : line.kind === "add" ? "new" : "ctx"}
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
-                      {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const lineComments = lineNum > 0 ? commentsAnchoredAtLine(file.path, lineNum, side) : []}
+                      {@const inDraftRange = isInDraftRange(key, hunkIdx, lineIdx)}
+                      {@const inSavedRange = lineNum > 0 && lineHasCommentRange(file.path, lineNum, side)}
+                      {@const isJumped = highlightedRowKey === rowKey}
                       <div
-                        class="group flex items-stretch whitespace-pre {line.kind === 'add'
-                          ? 'bg-ok/10 text-text'
-                          : line.kind === 'del'
-                            ? 'bg-danger/10 text-text'
-                            : line.kind === 'meta'
-                              ? 'text-textMuted italic'
-                              : 'text-textMuted'}"
+                        data-patch-row-key={rowKey}
+                        class="group flex items-stretch whitespace-pre {isJumped
+                          ? 'bg-accent/20 text-text'
+                          : inDraftRange
+                            ? 'bg-accent/15 text-text'
+                            : line.kind === 'add'
+                              ? 'bg-ok/10 text-text'
+                              : line.kind === 'del'
+                                ? 'bg-danger/10 text-text'
+                                : line.kind === 'meta'
+                                  ? 'text-textMuted italic'
+                                  : inSavedRange
+                                    ? 'bg-accent/5 text-text'
+                                    : 'text-textMuted'}"
                       >
                         {#if onAddComment && lineNum > 0 && line.kind !== "meta"}
                           <button
                             type="button"
                             class="w-5 shrink-0 flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15"
                             aria-label={`Comment on ${file.path}:${lineNum}`}
-                            title={`Add review comment at ${file.path}:${lineNum}`}
+                            title={`Click to comment on ${file.path}:${lineNum} (Shift-click to select range)`}
                             data-testid="unified-line-comment-btn"
-                            onclick={() => {
-                              draftAnchor = {
-                                filePath: file.path,
-                                lineNumber: lineNum,
-                                side,
-                                snippet: `${line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "} ${line.text}`,
-                                rowKey,
-                              };
-                              draftNote = "";
-                            }}
+                            onclick={(e) => openLineAnchor(file, key, hunkIdx, lineIdx, e.shiftKey)}
                           >
                             <MessageSquarePlus size={11} />
                           </button>
                         {/if}
-                        <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">{line.oldLine ?? ""}</span>
-                        <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60">{line.newLine ?? ""}</span>
+                        {#if onAddComment && lineNum > 0 && line.kind !== "meta"}
+                          <button
+                            type="button"
+                            class="w-10 shrink-0 px-1.5 text-right select-none opacity-60 hover:opacity-100 tabular-nums"
+                            tabindex={-1}
+                            title={`Select ${file.path}:${lineNum} (Shift-click for multi-line range)`}
+                            onclick={(e) => openLineAnchor(file, key, hunkIdx, lineIdx, e.shiftKey)}
+                          >
+                            {line.oldLine ?? ""}
+                          </button>
+                          <button
+                            type="button"
+                            class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60 hover:opacity-100 tabular-nums"
+                            tabindex={-1}
+                            title={`Select ${file.path}:${lineNum} (Shift-click for multi-line range)`}
+                            onclick={(e) => openLineAnchor(file, key, hunkIdx, lineIdx, e.shiftKey)}
+                          >
+                            {line.newLine ?? ""}
+                          </button>
+                        {:else}
+                          <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60 tabular-nums">{line.oldLine ?? ""}</span>
+                          <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60 tabular-nums">{line.newLine ?? ""}</span>
+                        {/if}
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
                         <span class="px-1.5 flex-1">{line.text}</span>
                       </div>
                       {#each lineComments as c (c.id)}
+                        {@const isEditingInline = editingCommentId === c.id}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
-                          <div class="min-w-0 flex-1">
+                          <div class="min-w-0 flex-1 space-y-1">
                             <span class="font-mono text-accent">{c.filePath}:{c.startLine}{c.endLine > c.startLine ? `-${c.endLine}` : ""}</span>
-                            <p class="mt-0.5 whitespace-pre-wrap break-words">{c.note}</p>
+                            {#if isEditingInline}
+                              <div class="space-y-1.5" data-testid="unified-inline-editor">
+                                <textarea
+                                  class="gp-field-multi w-full min-h-12 text-xs"
+                                  aria-label={`Edit review note for ${c.filePath}:${c.startLine}`}
+                                  bind:value={editingCommentNote}
+                                  onkeydown={(e) => {
+                                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                                      e.preventDefault();
+                                      saveInlineEdit();
+                                    } else if (e.key === "Escape") {
+                                      e.preventDefault();
+                                      cancelInlineEdit();
+                                    }
+                                  }}
+                                ></textarea>
+                                <div class="flex items-center justify-end gap-1.5">
+                                  <button type="button" class="gp-btn" data-size="sm" data-variant="ghost" onclick={cancelInlineEdit}>Cancel</button>
+                                  <button type="button" class="gp-btn" data-size="sm" data-variant="primary" disabled={!editingCommentNote.trim()} onclick={saveInlineEdit}>Save</button>
+                                </div>
+                              </div>
+                            {:else}
+                              <p class="whitespace-pre-wrap break-words">{c.note}</p>
+                            {/if}
                           </div>
-                          {#if onRemoveComment}
-                            <button
-                              type="button"
-                              class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
-                              data-size="sm"
-                              aria-label="Remove review comment"
-                              onclick={() => onRemoveComment?.(c.id)}
-                            >
-                              <Trash2 size={11} />
-                            </button>
-                          {/if}
+                          <div class="flex items-center gap-1 shrink-0">
+                            {#if onUpdateComment}
+                              <button
+                                type="button"
+                                class="gp-icon-btn text-textMuted hover:text-accent shrink-0"
+                                data-size="sm"
+                                aria-label="Edit review comment"
+                                data-testid="unified-inline-edit-btn"
+                                onclick={() => (isEditingInline ? cancelInlineEdit() : startInlineEdit(c))}
+                              >
+                                <Pencil size={11} />
+                              </button>
+                            {/if}
+                            {#if onRemoveComment}
+                              <button
+                                type="button"
+                                class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
+                                data-size="sm"
+                                aria-label="Remove review comment"
+                                onclick={() => {
+                                  if (editingCommentId === c.id) cancelInlineEdit();
+                                  onRemoveComment?.(c.id);
+                                }}
+                              >
+                                <Trash2 size={11} />
+                              </button>
+                            {/if}
+                          </div>
                         </div>
                       {/each}
                       {#if draftAnchor?.rowKey === rowKey}
                         <div class="mx-4 my-1 rounded border border-accent/35 bg-surface p-2 font-sans space-y-1.5" data-testid="unified-comment-composer">
-                          <div class="text-micro font-mono text-textMuted">
-                            Comment on {draftAnchor.filePath}:{draftAnchor.lineNumber}
+                          <div class="flex items-center justify-between gap-2 text-micro font-mono text-textMuted">
+                            <span>
+                              Comment on {draftAnchor.filePath}:{draftAnchor.startLine}{draftAnchor.endLine > draftAnchor.startLine ? `-${draftAnchor.endLine}` : ""}
+                            </span>
+                            {#if draftAnchor.startLine === draftAnchor.endLine}
+                              <span class="font-sans text-textMuted">Shift-click another line for a range</span>
+                            {/if}
                           </div>
                           <textarea
                             class="gp-field-multi w-full min-h-12 text-xs"
                             placeholder="Write review note for the agent…"
-                            aria-label={`Review note for ${draftAnchor.filePath}:${draftAnchor.lineNumber}`}
+                            aria-label={`Review note for ${draftAnchor.filePath}:${draftAnchor.startLine}${draftAnchor.endLine > draftAnchor.startLine ? `-${draftAnchor.endLine}` : ""}`}
                             bind:value={draftNote}
                             onkeydown={(e) => {
                               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
