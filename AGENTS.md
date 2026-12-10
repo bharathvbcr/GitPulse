@@ -100,6 +100,10 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Dependency audits
+
+Run `bun run check:deps` (backed by `scripts/run-dependency-audits.mjs`) to audit every tracked `bun.lock` and `Cargo.lock` discovered via `git ls-files`. It runs `bun audit` with per-lockfile ignores from `scripts/bun-audit-ignores.json` and `cargo deny --config src-tauri/deny.toml check --all-features` across every Rust manifest, collecting all failures before exiting. Prerequisite tools on `PATH`: `bun`, `cargo`, and `cargo-deny` (`cargo install --locked cargo-deny`); when `cargo-deny` or `bun` is missing locally, the script exits `2` rather than passing.
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.
