@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
+import { createAckCoalescer } from "./outputCredit";
 import { createSessionLifecycle, type SessionTransport } from "./sessionLifecycle";
 import { ProtectedSkip } from "./killOrigin";
 import { IpcError } from "../ipc/invoke";
@@ -794,6 +795,69 @@ describe("a view that goes away without Close", () => {
     expect(f.hooks.warning).toHaveBeenCalledWith(expect.stringContaining("skipped"));
     expect(f.hooks.state).not.toHaveBeenCalled();
     expect(get(f.registry)[0].status).toBe("running");
+    await f.owner.close(); f.owner.dispose(); await flush();
+  });
+
+  it("keeps keyboard input open on transient and exhausted ack failures without forcing restart", async () => {
+    const f = fixture();
+    await f.owner.start();
+    f.hooks.state.mockClear();
+
+    const ackCalls: Array<[string, number]> = [];
+    const retries: Array<() => void> = [];
+    let remainingFailures = 1;
+    const acks = createAckCoalescer(
+      async (sessionId, bytes) => {
+        ackCalls.push([sessionId, bytes]);
+        if (remainingFailures > 0) {
+          remainingFailures -= 1;
+          throw new Error("Terminal host socket reconnecting");
+        }
+      },
+      (run) => { run(); return () => {}; },
+      {
+        maxRetries: 2,
+        scheduleRetry: (retry) => {
+          retries.push(retry);
+          return () => {};
+        },
+        onError(sessionId, err) {
+          if (f.owner.isCurrent(sessionId)) {
+            f.owner.warn(`Output acknowledgement failed: ${String(err)}`);
+          }
+        },
+      },
+    );
+
+    // Transient rejection: owed bytes are re-queued and keyboard input stays active.
+    acks.add("native-a", 4096);
+    await flush();
+    expect(ackCalls).toEqual([["native-a", 4096]]);
+    expect(f.owner.write("ls\n")).toBe(true);
+    expect(f.hooks.warning).not.toHaveBeenCalled();
+    expect(f.hooks.state).not.toHaveBeenCalled();
+
+    // Retry re-sends the owed bytes and succeeds.
+    retries.shift()?.();
+    await flush();
+    expect(ackCalls).toEqual([["native-a", 4096], ["native-a", 4096]]);
+    expect(acks.owed()).toBe(0);
+    expect(f.hooks.warning).not.toHaveBeenCalled();
+
+    // Exhaust retries: non-fatal warning via hooks.warning, keyboard input still returns true.
+    remainingFailures = 10;
+    acks.add("native-a", 2048);
+    await flush();
+    while (retries.length > 0) {
+      retries.shift()?.();
+      await flush();
+    }
+    expect(f.hooks.warning).toHaveBeenCalledTimes(1);
+    expect(f.hooks.warning).toHaveBeenCalledWith(expect.stringContaining("Output acknowledgement failed"));
+    expect(f.hooks.state).not.toHaveBeenCalled();
+    expect(get(f.registry)[0].status).toBe("running");
+    expect(f.owner.write("pwd\n")).toBe(true);
+
     await f.owner.close(); f.owner.dispose(); await flush();
   });
 

@@ -311,4 +311,187 @@ describe("acknowledgement coalescing", () => {
       vi.useRealTimers();
     }
   });
+
+  async function flushMicrotasks() {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  }
+
+  function asyncHarness(
+    sendImpl: (sessionId: string, bytes: number) => Promise<void>,
+    options: { maxRetries?: number; baseRetryDelayMs?: number; maxRetryDelayMs?: number } = {},
+  ) {
+    const frames: Array<() => void> = [];
+    const retries: Array<{ delayMs: number; run: () => void; cancelled: boolean }> = [];
+    const errors: Array<[string, unknown]> = [];
+    const acks = createAckCoalescer(
+      sendImpl,
+      (flush) => {
+        frames.push(flush);
+        return () => {};
+      },
+      {
+        ...options,
+        onError: (sessionId, err) => errors.push([sessionId, err]),
+        scheduleRetry: (retry, delayMs) => {
+          const entry = { delayMs, run: retry, cancelled: false };
+          retries.push(entry);
+          return () => {
+            entry.cancelled = true;
+          };
+        },
+      },
+    );
+    const frame = () => frames.splice(0).forEach((fn) => fn());
+    const runNextRetry = () => {
+      const next = retries.shift();
+      if (next && !next.cancelled) next.run();
+      return next;
+    };
+    return { acks, frame, retries, runNextRetry, errors };
+  }
+
+  it("re-queues owed bytes on transient rejection, coalesces during backoff, and succeeds on retry", async () => {
+    const calls: Array<[string, number]> = [];
+    let failCount = 2;
+    const h = asyncHarness(async (sessionId, bytes) => {
+      calls.push([sessionId, bytes]);
+      if (failCount > 0) {
+        failCount -= 1;
+        throw new Error("Terminal host socket disconnected");
+      }
+    }, { maxRetries: 4, baseRetryDelayMs: 100, maxRetryDelayMs: 1000 });
+
+    h.acks.add("a", 4096);
+    h.frame();
+    await flushMicrotasks();
+
+    expect(calls).toEqual([["a", 4096]]);
+    expect(h.acks.owed()).toBe(4096);
+    expect(h.retries).toHaveLength(1);
+    expect(h.retries[0].delayMs).toBe(100);
+    expect(h.errors).toEqual([]);
+
+    // Additional bytes arriving during backoff coalesce into the pending retry.
+    h.acks.add("a", 1024);
+    expect(h.acks.owed()).toBe(5120);
+    h.frame();
+    await flushMicrotasks();
+    expect(calls).toHaveLength(1);
+
+    // First retry fails transiently -> exponential backoff doubles to 200ms.
+    h.runNextRetry();
+    await flushMicrotasks();
+    expect(calls).toEqual([["a", 4096], ["a", 5120]]);
+    expect(h.acks.owed()).toBe(5120);
+    expect(h.retries).toHaveLength(1);
+    expect(h.retries[0].delayMs).toBe(200);
+    expect(h.errors).toEqual([]);
+
+    // Second retry succeeds -> owed drops to 0, no error reported.
+    h.runNextRetry();
+    await flushMicrotasks();
+    expect(calls).toEqual([["a", 4096], ["a", 5120], ["a", 5120]]);
+    expect(h.acks.owed()).toBe(0);
+    expect(h.retries).toHaveLength(0);
+    expect(h.errors).toEqual([]);
+  });
+
+  it("stops retrying after bounded attempts and reports via onError", async () => {
+    const calls: Array<[string, number]> = [];
+    const h = asyncHarness(async (sessionId, bytes) => {
+      calls.push([sessionId, bytes]);
+      throw new Error("The terminal ack queue is full");
+    }, { maxRetries: 3, baseRetryDelayMs: 50, maxRetryDelayMs: 150 });
+
+    h.acks.add("a", 2048);
+    h.frame();
+    await flushMicrotasks();
+
+    const observedDelays: number[] = [];
+    while (h.retries.length > 0) {
+      const next = h.runNextRetry()!;
+      observedDelays.push(next.delayMs);
+      await flushMicrotasks();
+    }
+
+    expect(observedDelays).toEqual([50, 100, 150]);
+    expect(calls).toHaveLength(4); // 1 initial + 3 bounded retries
+    expect(h.acks.owed()).toBe(0);
+    expect(h.errors).toHaveLength(1);
+    expect(h.errors[0][0]).toBe("a");
+    expect(String(h.errors[0][1])).toContain("queue is full");
+  });
+
+  it("keeps sessionIsGone rejections silent without retrying or calling onError", async () => {
+    const calls: Array<[string, number]> = [];
+    const h = asyncHarness(async (sessionId, bytes) => {
+      calls.push([sessionId, bytes]);
+      throw new Error("Terminal session 'a' not found");
+    });
+
+    h.acks.add("a", 1024);
+    h.frame();
+    await flushMicrotasks();
+
+    expect(calls).toEqual([["a", 1024]]);
+    expect(h.acks.owed()).toBe(0);
+    expect(h.retries).toHaveLength(0);
+    expect(h.errors).toEqual([]);
+  });
+
+  it("reports invalid credit rejections immediately without retrying", async () => {
+    const calls: Array<[string, number]> = [];
+    const h = asyncHarness(async (sessionId, bytes) => {
+      calls.push([sessionId, bytes]);
+      throw new Error("Invalid terminal output acknowledgement");
+    });
+
+    h.acks.add("a", 1024);
+    h.frame();
+    await flushMicrotasks();
+
+    expect(calls).toEqual([["a", 1024]]);
+    expect(h.retries).toHaveLength(0);
+    expect(h.errors).toHaveLength(1);
+    expect(String(h.errors[0][1])).toContain("Invalid terminal output acknowledgement");
+  });
+
+  it("drops pending retries and ignores late in-flight rejections on exit or detach", async () => {
+    let rejectInFlight: ((err: Error) => void) | null = null;
+    const calls: Array<[string, number]> = [];
+    const h = asyncHarness((sessionId, bytes) => {
+      calls.push([sessionId, bytes]);
+      return new Promise<void>((_, reject) => {
+        rejectInFlight = reject;
+      });
+    });
+
+    h.acks.add("a", 4096);
+    h.frame();
+    expect(calls).toEqual([["a", 4096]]);
+
+    // Session exits while the ack is still in flight.
+    h.acks.drop("a");
+    rejectInFlight!(new Error("host disconnected"));
+    await flushMicrotasks();
+
+    expect(h.acks.owed()).toBe(0);
+    expect(h.retries).toHaveLength(0);
+    expect(h.errors).toEqual([]);
+
+    // Also verify a scheduled retry timer is cancelled when dropped.
+    const h2 = asyncHarness(async () => {
+      throw new Error("transient failure");
+    });
+    h2.acks.add("b", 512);
+    h2.frame();
+    await flushMicrotasks();
+    expect(h2.retries).toHaveLength(1);
+    h2.acks.drop("b");
+    expect(h2.retries[0].cancelled).toBe(true);
+    expect(h2.acks.owed()).toBe(0);
+    h2.runNextRetry();
+    await flushMicrotasks();
+    expect(h2.errors).toEqual([]);
+  });
 });

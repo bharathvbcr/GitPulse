@@ -531,6 +531,10 @@ export function createSessionLifecycle(options: {
       void resizeLatest();
     },
     fail,
+    /** Non-fatal notice shown in the status row without stopping keyboard input. */
+    warn(message: string) {
+      if (!disposed) hooks.warning(message);
+    },
     retitle(nextTitle: string | undefined) {
       currentTitle = nextTitle;
       slot?.retitle(nextTitle);
