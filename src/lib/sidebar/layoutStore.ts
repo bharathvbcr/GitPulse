@@ -145,6 +145,8 @@ export interface LayoutStore extends Readable<SidebarLayout> {
   setWidth(px: number): void;
   /** Drag-stream variant: updates state without persisting. */
   setWidthLive(px: number): void;
+  /** Sets the collapsed state directly and persists synchronously when changed. */
+  setCollapsed(collapsed: boolean): void;
   toggleCollapsed(): void;
   reset(): void;
 }
@@ -168,6 +170,11 @@ export function createLayoutStore(): LayoutStore {
      * with one final setWidth(current width) on gesture end to persist. */
     setWidthLive: (px: number) =>
       update((current) => ({ ...current, width: clampSidebarWidth(px) })),
+    setCollapsed: (collapsed: boolean) =>
+      update((current) => {
+        const next = Boolean(collapsed);
+        return current.collapsed === next ? current : commit({ ...current, collapsed: next });
+      }),
     toggleCollapsed: () =>
       update((current) => commit({ ...current, collapsed: !current.collapsed })),
     reset: () => update(() => commit({ ...DEFAULT_LAYOUT })),
