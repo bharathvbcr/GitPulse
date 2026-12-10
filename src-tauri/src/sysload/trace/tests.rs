@@ -66,7 +66,7 @@ fn a_full_ring_overwrites_its_oldest_records_and_never_grows() {
     let dir = tempfile::tempdir().unwrap();
     let mut writer = TraceWriter::open_with_capacity(dir.path(), 7, 4).unwrap();
     for n in 1..=10 {
-        writer.append(&rec(n)).unwrap();
+        writer.append(&rec(n), true).unwrap();
     }
     assert_eq!(
         std::fs::metadata(path(&dir)).unwrap().len() as usize,
@@ -105,8 +105,8 @@ fn an_unreadable_reading_comes_back_unreadable_and_a_real_zero_stays_zero() {
         tier: Some(Tier::Clear),
         ..blank(2)
     };
-    writer.append(&blank(1)).unwrap();
-    writer.append(&zeros).unwrap();
+    writer.append(&blank(1), true).unwrap();
+    writer.append(&zeros, true).unwrap();
     let held = read_ring(&path(&dir)).unwrap();
     assert_eq!(held[0], blank(1));
     assert_eq!(held[0].swap_used, None);
@@ -120,7 +120,7 @@ fn a_new_boot_keeps_the_old_ring_as_prev_and_replaces_an_older_prev() {
     let dir = tempfile::tempdir().unwrap();
     let prev = dir.path().join(PREV_TRACE_FILE_NAME);
     let mut first = TraceWriter::open_with_capacity(dir.path(), 1, 4).unwrap();
-    first.append(&rec(1)).unwrap();
+    first.append(&rec(1), true).unwrap();
     drop(first);
     assert!(!prev.exists());
 
@@ -131,7 +131,7 @@ fn a_new_boot_keeps_the_old_ring_as_prev_and_replaces_an_older_prev() {
         "boot 1's readings survive"
     );
     assert_eq!(read_ring(&path(&dir)).unwrap(), [], "boot 2 starts empty");
-    second.append(&rec(2)).unwrap();
+    second.append(&rec(2), true).unwrap();
     drop(second);
 
     let _third = TraceWriter::open_with_capacity(dir.path(), 3, 4).unwrap();
@@ -157,7 +157,7 @@ fn the_last_three_boots_survive_two_quick_reboots_after_a_hang() {
     let dir = tempfile::tempdir().unwrap();
     for boot in 1..=4u64 {
         let mut writer = TraceWriter::open_with_capacity(dir.path(), boot, 4).unwrap();
-        writer.append(&rec(boot)).unwrap();
+        writer.append(&rec(boot), true).unwrap();
         drop(writer);
     }
     let kept = |n: usize| read_ring(&dir.path().join(PREVIOUS_TRACE_FILE_NAMES[n])).unwrap();
@@ -189,12 +189,12 @@ fn the_last_three_boots_survive_two_quick_reboots_after_a_hang() {
 fn the_same_boot_carries_the_ring_on() {
     let dir = tempfile::tempdir().unwrap();
     let mut a = TraceWriter::open_with_capacity(dir.path(), 5, 4).unwrap();
-    a.append(&rec(1)).unwrap();
-    a.append(&rec(2)).unwrap();
+    a.append(&rec(1), true).unwrap();
+    a.append(&rec(2), true).unwrap();
     drop(a);
     let mut b = TraceWriter::open_with_capacity(dir.path(), 5, 4).unwrap();
     assert_eq!(b.next_seq(), 3);
-    b.append(&rec(3)).unwrap();
+    b.append(&rec(3), true).unwrap();
     assert_eq!(read_ring(&path(&dir)).unwrap(), [rec(1), rec(2), rec(3)]);
     assert!(!dir.path().join(PREV_TRACE_FILE_NAME).exists());
 }
@@ -206,7 +206,7 @@ fn a_torn_short_or_foreign_file_is_a_typed_error_never_decoded_and_replaced() {
     let prev = dir.path().join(PREV_TRACE_FILE_NAME);
     let mut good = TraceWriter::open_with_capacity(dir.path(), 5, 4).unwrap();
     for n in 1..=4 {
-        good.append(&rec(n)).unwrap();
+        good.append(&rec(n), true).unwrap();
     }
     drop(good);
     let whole = std::fs::read(&file).unwrap();
@@ -236,7 +236,7 @@ fn a_torn_short_or_foreign_file_is_a_typed_error_never_decoded_and_replaced() {
     for bad in [&whole[..100], &foreign[..], &damaged[..], &newer[..]] {
         std::fs::write(&file, bad).unwrap();
         let mut writer = TraceWriter::open_with_capacity(dir.path(), 5, 4).unwrap();
-        writer.append(&rec(1)).unwrap();
+        writer.append(&rec(1), true).unwrap();
         assert_eq!(read_ring(&file).unwrap(), [rec(1)]);
         assert!(!prev.exists(), "an unreadable file is not a previous boot");
     }
@@ -247,7 +247,7 @@ fn a_record_torn_by_a_crash_is_dropped_and_its_neighbours_survive() {
     let dir = tempfile::tempdir().unwrap();
     let mut writer = TraceWriter::open_with_capacity(dir.path(), 5, 4).unwrap();
     for n in 1..=3 {
-        writer.append(&rec(n)).unwrap();
+        writer.append(&rec(n), true).unwrap();
     }
     let file = path(&dir);
     let mut bytes = std::fs::read(&file).unwrap();
@@ -265,7 +265,7 @@ fn a_trace_this_user_does_not_alone_own_is_refused_and_left_alone() {
     let dir = tempfile::tempdir().unwrap();
     let file = path(&dir);
     let mut writer = TraceWriter::open_with_capacity(dir.path(), 5, 4).unwrap();
-    writer.append(&rec(1)).unwrap();
+    writer.append(&rec(1), true).unwrap();
     drop(writer);
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     let error = TraceWriter::open_with_capacity(dir.path(), 5, 4)
@@ -300,7 +300,7 @@ fn the_previous_boot_is_its_last_thirty_records_with_their_peaks() {
         let mut r = rec(n);
         r.admit = Some(n != 49);
         r.free_disk = Some(if n == 20 { 1 << 30 } else { 100 << 30 });
-        writer.append(&r).unwrap();
+        writer.append(&r, true).unwrap();
     }
     drop(writer);
     drop(TraceWriter::open_with_capacity(dir.path(), 2, 100).unwrap());
@@ -619,18 +619,24 @@ fn the_previous_boot_reports_the_drops_its_ring_recorded() {
     let dir = tempfile::tempdir().unwrap();
     {
         let mut old = TraceWriter::open(dir.path(), 7).unwrap();
-        old.append(&rec(1)).unwrap();
-        old.append(&TraceRecord {
-            dropped_before: 3,
-            dropped_total: 3,
-            ..rec(2)
-        })
+        old.append(&rec(1), true).unwrap();
+        old.append(
+            &TraceRecord {
+                dropped_before: 3,
+                dropped_total: 3,
+                ..rec(2)
+            },
+            true,
+        )
         .unwrap();
-        old.append(&TraceRecord {
-            dropped_before: 4,
-            dropped_total: 7,
-            ..rec(3)
-        })
+        old.append(
+            &TraceRecord {
+                dropped_before: 4,
+                dropped_total: 7,
+                ..rec(3)
+            },
+            true,
+        )
         .unwrap();
     }
     TraceWriter::open(dir.path(), 8).unwrap();
@@ -668,7 +674,7 @@ fn the_fill_rate_and_a_disk_filling_binding_are_in_the_trace_record() {
         ..rec(3)
     };
     for record in [&filling, &not_measured, &not_falling] {
-        writer.append(record).unwrap();
+        writer.append(record, true).unwrap();
     }
     let held = read_ring(&path(&dir)).unwrap();
     assert_eq!(held, [filling.clone(), not_measured, not_falling]);
@@ -712,4 +718,89 @@ fn an_older_build_still_validates_and_places_a_disk_filling_record() {
         decode_record(&future).unwrap().1.binding,
         Some(Binding::LowDisk)
     );
+}
+
+#[test]
+fn trace_feed_skips_sync_on_clear_and_syncs_on_elevated_severe_and_stop() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RecordingSink {
+        ring: TraceWriter,
+        events: Arc<Mutex<Vec<(Option<Tier>, bool)>>>,
+        shutdown_syncs: Arc<AtomicUsize>,
+    }
+
+    impl TraceSink for RecordingSink {
+        fn append(&mut self, record: &TraceRecord, sync: bool) -> Result<(), String> {
+            self.events.lock().unwrap().push((record.tier, sync));
+            self.ring.append(record, sync)
+        }
+
+        fn sync(&mut self) -> Result<(), String> {
+            self.shutdown_syncs.fetch_add(1, Ordering::SeqCst);
+            self.ring.sync()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let shutdown_syncs = Arc::new(AtomicUsize::new(0));
+    let events_sink = events.clone();
+    let syncs_sink = shutdown_syncs.clone();
+    let opener: TraceOpener = Arc::new(move |dir, boot_id| {
+        Ok(Box::new(RecordingSink {
+            ring: TraceWriter::open(dir, boot_id)?,
+            events: events_sink.clone(),
+            shutdown_syncs: syncs_sink.clone(),
+        }) as Box<dyn TraceSink>)
+    });
+
+    let mut feed = TraceFeed::start(opener, dir.path().to_path_buf(), 42).unwrap();
+    assert!(crate::test_support::wait_until(
+        Duration::from_secs(5),
+        || feed.take_opened()
+    ));
+
+    let clear = TraceRecord {
+        tier: Some(Tier::Clear),
+        ..rec(1)
+    };
+    let elevated = TraceRecord {
+        tier: Some(Tier::Elevated),
+        ..rec(2)
+    };
+    let severe = TraceRecord {
+        tier: Some(Tier::Severe),
+        ..rec(3)
+    };
+    let final_clear = TraceRecord {
+        tier: Some(Tier::Clear),
+        ..rec(4)
+    };
+
+    for (expected_len, record) in [(1, clear), (2, elevated), (3, severe), (4, final_clear)] {
+        assert!(feed.offer(record));
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || events.lock().unwrap().len() == expected_len
+        ));
+    }
+
+    assert!(feed.stop(STOP_WAIT));
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            (Some(Tier::Clear), false),
+            (Some(Tier::Elevated), true),
+            (Some(Tier::Severe), true),
+            (Some(Tier::Clear), false),
+        ],
+        "Clear ticks must skip sync_all while Elevated and Severe sync immediately"
+    );
+    assert_eq!(
+        shutdown_syncs.load(Ordering::SeqCst),
+        1,
+        "TraceFeed::stop must flush buffered Clear writes via sync_all()"
+    );
+    assert_eq!(read_ring(&path(&dir)).unwrap().len(), 4);
 }

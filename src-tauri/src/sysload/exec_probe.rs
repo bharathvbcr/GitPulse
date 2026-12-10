@@ -224,6 +224,7 @@ impl ExecProbe {
     /// bounded by [`DEADLINE`].
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Release);
+        super::sampler::notify_wake();
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
             let _ = thread.join();
@@ -252,31 +253,66 @@ fn probe_program() -> Option<std::path::PathBuf> {
 }
 
 /// Starts the probe on its own supervised thread, or `None` when this
-/// platform has no program to start. The first probe runs at once.
+/// platform has no program to start. The first probe runs at once unless
+/// the app is hibernated or `host_load.enabled` is false.
 pub fn start() -> Option<ExecProbe> {
     let program = probe_program()?;
+    start_with(
+        CADENCE,
+        super::sampler::is_app_hibernated,
+        || crate::tool_config::host_load_settings().enabled,
+        move || {
+            use crate::engine::process::ExecProbeRun;
+            match crate::engine::process::time_exec_probe(&program, DEADLINE) {
+                ExecProbeRun::Ran(took) => Outcome::Sample(took),
+                ExecProbeRun::DeadlineHit => Outcome::Sample(DEADLINE),
+                ExecProbeRun::Failed => Outcome::Failed,
+            }
+        },
+    )
+}
+
+fn start_with(
+    cadence: Duration,
+    is_hibernated: impl Fn() -> bool + Send + 'static,
+    is_enabled: impl Fn() -> bool + Send + 'static,
+    mut run_probe: impl FnMut() -> Outcome + Send + 'static,
+) -> Option<ExecProbe> {
     let window = Arc::new(Mutex::new(Window::default()));
     let stop = Arc::new(AtomicBool::new(false));
     let (body_window, body_stop) = (window.clone(), stop.clone());
     let thread = crate::supervisor::spawn_service(SUBSYSTEM, move || {
         while !body_stop.load(Ordering::Acquire) {
-            let began = Instant::now();
-            probe_once(&body_window, &Instant::now, &mut || {
-                use crate::engine::process::ExecProbeRun;
-                match crate::engine::process::time_exec_probe(&program, DEADLINE) {
-                    ExecProbeRun::Ran(took) => Outcome::Sample(took),
-                    ExecProbeRun::DeadlineHit => Outcome::Sample(DEADLINE),
-                    ExecProbeRun::Failed => Outcome::Failed,
+            if is_hibernated() || !is_enabled() {
+                let (lock, cvar) = super::sampler::wake_signal();
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !body_stop.load(Ordering::Acquire) && (is_hibernated() || !is_enabled()) {
+                    guard = cvar
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
-            });
-            // Parked rather than slept so a stop wakes it; spurious wakeups
-            // just re-check the clock.
+                continue;
+            }
+            let began = Instant::now();
+            probe_once(&body_window, &Instant::now, &mut run_probe);
+            let (lock, cvar) = super::sampler::wake_signal();
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             while !body_stop.load(Ordering::Acquire) {
-                let left = CADENCE.saturating_sub(began.elapsed());
+                if is_hibernated() || !is_enabled() {
+                    break;
+                }
+                let left = cadence.saturating_sub(began.elapsed());
                 if left.is_zero() {
                     break;
                 }
-                std::thread::park_timeout(left);
+                let (next_guard, _) = cvar
+                    .wait_timeout(guard, left)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
             }
         }
     })

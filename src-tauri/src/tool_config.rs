@@ -4256,7 +4256,9 @@ pub fn set_host_load_settings(next: HostLoadSettings) -> Result<(), String> {
         cfg.host_load_supervisor_terminate = next.supervisor_terminate;
         cfg.host_load = next;
         Ok(())
-    })
+    })?;
+    crate::sysload::sampler::notify_wake();
+    Ok(())
 }
 
 pub fn set_lappi_settings(next: LappiSettings) -> Result<(), String> {
