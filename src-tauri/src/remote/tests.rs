@@ -28,19 +28,19 @@ use super::ptyd_handoff::{
     HANDOFF_GRACE,
 };
 use super::revocations::{
-    issue_device_certificate, issue_revocation_list, DeviceCertificate, DeviceKind,
-    InMemoryTrustAnchor, PlatformTrustAnchor, RevocationCache, SignedRevocationList,
-    TrustAnchorProvider,
+    issue_device_certificate, issue_device_certificate_with_step_up, issue_revocation_list,
+    DeviceCertificate, DeviceKind, InMemoryTrustAnchor, PlatformTrustAnchor, RevocationCache,
+    SignedRevocationList, TrustAnchorProvider,
 };
 use super::tunnel::{
-    build_host_tunnel_url, read_remote_approval_state, run_host_tunnel_once, sign_relay_request,
-    ApprovalChannel, ApprovalDecisionKind, ApprovalTicket, ControlPlaneEvent, FrameClass,
-    HostNoiseManager, HostTunnelParams, NoiseHandshake, OuterFrame, ReconnectBackoff,
-    SignedApprovalDecision, SignedSteeringConfirm, StaticInboxSnapshotProvider,
+    build_host_tunnel_url, chunk_inbox_snapshot, read_remote_approval_state, run_host_tunnel_once,
+    sign_relay_request, ApprovalChannel, ApprovalDecisionKind, ApprovalTicket, ControlPlaneEvent,
+    FrameClass, HostNoiseManager, HostTunnelParams, NoiseHandshake, OuterFrame, ReconnectBackoff,
+    RelayWireMessage, SignedApprovalDecision, SignedSteeringConfirm, StaticInboxSnapshotProvider,
     SteeringIngressGate, SteeringIngressVerdict, TunnelSessionEnd, RECONNECT_BACKOFF_MAX,
     RECONNECT_BACKOFF_MIN, WS_CLOSE_GOING_AWAY, WS_CLOSE_REVOKED_OR_DOWNGRADED,
 };
-use super::{run_relay_mode, run_relay_with_trust_anchor};
+use super::{run_relay_mode, run_relay_mode_with_anchor, run_relay_with_trust_anchor};
 use crate::daemon_lock;
 use crate::procguard::LockedSpawn;
 use base64::Engine as _;
@@ -56,10 +56,11 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 use waylode_protocol::canonical::{hex_decode, steering_text_sha256_hex};
 use waylode_protocol::crypto::{
-    ed25519_public_from_secret, sign_approval_decision_software, sign_steering_confirm_software,
-    verify_relay_request, x25519_public_from_secret, RevocationPolicy,
+    ed25519_public_from_secret, p256_public_from_secret, sign_approval_decision_software,
+    sign_steering_confirm_software, verify_relay_request, x25519_public_from_secret,
+    RevocationPolicy,
 };
-use waylode_protocol::wire::MAX_CERT_TTL_SECS;
+use waylode_protocol::wire::{MAX_CERT_TTL_SECS, MAX_CONTROL_FRAME_BYTES};
 use waylode_protocol::ProtocolError;
 
 fn now_secs() -> i64 {
@@ -1225,7 +1226,7 @@ done
 #[test]
 fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy() {
     let now = now_secs();
-    let (_, _, mob_p256_secret, _, mob_cert, rev_cache) =
+    let (identity_seed, _, mob_p256_secret, _, mob_cert, rev_cache) =
         build_verified_mobile_fixture(now, vec![]);
 
     let deny_bridge = ManviTicketBridge::new("host-1", RemoteApprovalPolicy::Deny);
@@ -1284,9 +1285,29 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
         compute_manvi_action_sha256("/repo", "task-1", "scope.unplanned", "src/extra.rs")
     );
 
-    let make_decision = |cache_requested: bool, step_up: bool, nonce: &str| {
+    // Issue a second certificate with a dedicated biometric step-up P-256 key.
+    let step_up_p256_secret = [0x77u8; 32];
+    let step_up_p256_pub = p256_public_from_secret(&step_up_p256_secret).unwrap();
+    let (_, mob_p256_pub) = kat_p256_keypair();
+    let mob_ed_pub = ed25519_public_from_secret(&[0xB2u8; 32]);
+    let mob_x_pub = x25519_public_from_secret(&[0xC3u8; 32]);
+    let mob_cert_with_step_up = issue_device_certificate_with_step_up(
+        &identity_seed,
+        "mob-iphone-1",
+        DeviceKind::Mobile,
+        "iPhone 16 Pro",
+        &mob_ed_pub,
+        &mob_x_pub,
+        Some(&mob_p256_pub),
+        Some(&step_up_p256_pub),
+        now - 60,
+        now + 7 * 24 * 3600,
+    )
+    .unwrap();
+
+    let make_decision = |secret: &[u8; 32], cache_requested: bool, nonce: &str| {
         let signed = sign_approval_decision_software(
-            &mob_p256_secret,
+            secret,
             "mob-iphone-1",
             "host-1",
             &ticket.ticket_id,
@@ -1300,37 +1321,47 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
         ManviMobileDecision {
             signed,
             cache_requested,
-            step_up_confirmed: step_up,
         }
     };
 
     assert_eq!(
         bridge.apply_mobile_decision(
-            &make_decision(true, true, "mn-1"),
-            &mob_cert,
+            &make_decision(&step_up_p256_secret, true, "mn-1"),
+            &mob_cert_with_step_up,
             &rev_cache,
             now
         ),
         Err(ManviTicketError::CachedGrantForbidden)
     );
-    assert_eq!(
+    // Certificate without `step_up_pub_p256_b64` must fail closed under RemoteApprovalPolicy::StepUp.
+    assert!(matches!(
         bridge.apply_mobile_decision(
-            &make_decision(false, false, "mn-2"),
+            &make_decision(&mob_p256_secret, false, "mn-2"),
             &mob_cert,
             &rev_cache,
             now
         ),
-        Err(ManviTicketError::StepUpRequired)
-    );
+        Err(ManviTicketError::ProtocolVerificationFailed(_))
+    ));
+    // Valid signature from the standard `approval_pub_p256_b64` must be rejected under StepUp.
+    assert!(matches!(
+        bridge.apply_mobile_decision(
+            &make_decision(&mob_p256_secret, false, "mn-2b"),
+            &mob_cert_with_step_up,
+            &rev_cache,
+            now
+        ),
+        Err(ManviTicketError::ProtocolVerificationFailed(_))
+    ));
 
     let grant = match bridge
         .apply_mobile_decision(
-            &make_decision(false, true, "mn-3"),
-            &mob_cert,
+            &make_decision(&step_up_p256_secret, false, "mn-3"),
+            &mob_cert_with_step_up,
             &rev_cache,
             now,
         )
-        .expect("valid decision grants once")
+        .expect("valid decision signed by dedicated step-up P-256 key grants once")
     {
         ManviDecisionOutcome::Granted(g) => g,
         other => panic!("expected Granted, got {other:?}"),
@@ -1614,6 +1645,7 @@ fn host_remote_wrappers_pass_all_waylode_protocol_kat_vector_files() {
         &decision.ticket_id,
         &decision.input_sha256,
         rev_policy,
+        false,
         valid_at,
     )
     .expect("KAT approval vector must verify through waylode-protocol");
@@ -1890,4 +1922,352 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(&target), 0o600);
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)]
+async fn tunnel_revocation_push_evicts_session_and_silent_relay_fails_closed_on_staleness() {
+    let now = now_secs();
+    let (identity_seed, identity_pub, _, mob_x_secret, mob_cert, _default_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x45u8; 32];
+    let host_x_secret = [0x89u8; 32];
+
+    // Use a short staleness TTL (1 second) so the test verifies both immediate push eviction
+    // and fail-closed staleness timeout deterministically without long sleeps.
+    let mut rev_cache = RevocationCache::new(identity_pub, Duration::from_secs(1));
+    let initial_list =
+        issue_revocation_list(&identity_seed, 5, now - 5, now + 3600, vec![]).unwrap();
+    rev_cache.update(initial_list, now).unwrap();
+
+    let mut host_mgr = HostNoiseManager::new("host-mac-1", 9);
+    let _mob_session = handshake_mobile_and_host(
+        now,
+        &mut host_mgr,
+        &host_x_secret,
+        &mob_x_secret,
+        &mob_cert,
+        &rev_cache,
+    );
+    assert!(host_mgr.has_session("mob-iphone-1"));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let forged_seed = [0xF0u8; 32];
+    let forged_list = issue_revocation_list(
+        &forged_seed,
+        6,
+        now,
+        now + 3600,
+        vec!["mob-iphone-1".into()],
+    )
+    .unwrap();
+    let valid_revoke_list = issue_revocation_list(
+        &identity_seed,
+        6,
+        now,
+        now + 3600,
+        vec!["mob-iphone-1".into()],
+    )
+    .unwrap();
+
+    let mgr_arc = Arc::new(Mutex::new(host_mgr));
+    let mgr_observer = Arc::clone(&mgr_arc);
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut sink, mut src) = ws.split();
+
+        // Drain initial inbox_snapshot frame.
+        let _ = src.next().await;
+
+        // 1. Push forged RevocationUpdate -> must be ignored (session stays active).
+        let forged_wire = RelayWireMessage::RevocationUpdate(forged_list);
+        sink.send(Message::Text(
+            serde_json::to_string(&forged_wire).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            mgr_observer.lock().unwrap().has_session("mob-iphone-1"),
+            "forged RevocationUpdate must not evict active session"
+        );
+
+        // 2. Push valid signed RevocationUpdate revoking mob-iphone-1 -> evicted immediately.
+        let valid_wire = RelayWireMessage::RevocationUpdate(valid_revoke_list);
+        sink.send(Message::Text(
+            serde_json::to_string(&valid_wire).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while mgr_observer.lock().unwrap().has_session("mob-iphone-1") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "valid RevocationUpdate must evict revoked mobile session immediately"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // 3. Go silent (no more RevocationUpdate frames; server does not serve HTTP fallback).
+        // Keep socket open until host closes due to RevocationStale.
+        while let Some(Ok(_)) = src.next().await {}
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+    let snapshot_provider = StaticInboxSnapshotProvider::new(vec![]);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let params = HostTunnelParams {
+        relay_url: format!("ws://{addr}"),
+        host_device_id: "host-mac-1".into(),
+        state_dir: state_dir.path().to_path_buf(),
+        after_epoch: 9,
+        after_seq: 0,
+    };
+
+    let end = run_host_tunnel_once(
+        &params,
+        &trust,
+        &rev_arc,
+        &mgr_arc,
+        &snapshot_provider,
+        None,
+        None,
+        shutdown_rx,
+    )
+    .await;
+
+    assert!(
+        matches!(end, TunnelSessionEnd::RevocationStale),
+        "silent relay past stale_ttl must exit with RevocationStale, got {end:?}"
+    );
+    let state = read_remote_approval_state(state_dir.path()).unwrap();
+    assert!(
+        state.is_released(),
+        "RevocationStale must write ReleasedToNative: {state:?}"
+    );
+    let state_json = serde_json::to_string(&state).unwrap();
+    assert!(
+        state_json.contains("revocation_list_stale"),
+        "expected revocation_list_stale reason, got {state_json}"
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[test]
+fn broadcast_event_rejects_oversized_without_advancing_seq_and_chunks_large_inbox_snapshot() {
+    let now = now_secs();
+    let (_, _, _, mob_x_secret, mob_cert, rev_cache) = build_verified_mobile_fixture(now, vec![]);
+    let host_x_secret = [0x88u8; 32];
+
+    let mut host_mgr = HostNoiseManager::new("host-mac-1", 4);
+    let mut mob_session = handshake_mobile_and_host(
+        now,
+        &mut host_mgr,
+        &host_x_secret,
+        &mob_x_secret,
+        &mob_cert,
+        &rev_cache,
+    );
+
+    // Oversized Control frame (> 64 KiB wire) must fail BEFORE encrypting and MUST NOT advance seq.
+    let huge_event = ControlPlaneEvent::PtyOutput {
+        session_key: "sess-1".into(),
+        chunk_seq: 1,
+        data_b64: "A".repeat(MAX_CONTROL_FRAME_BYTES + 128),
+    };
+    let err = host_mgr
+        .broadcast_event(FrameClass::Control, 60, &huge_event)
+        .expect_err("oversized control frame must be rejected");
+    assert!(
+        matches!(err, ProtocolError::TooLarge { .. }),
+        "expected TooLarge, got {err:?}"
+    );
+
+    // Oversized PTY frame (> 16 KiB wire) must also fail BEFORE encrypting and MUST NOT advance seq.
+    let huge_pty = ControlPlaneEvent::PtyOutput {
+        session_key: "sess-1".into(),
+        chunk_seq: 2,
+        data_b64: "B".repeat(20 * 1024),
+    };
+    let err_pty = host_mgr
+        .broadcast_event(FrameClass::Pty, 60, &huge_pty)
+        .expect_err("oversized pty frame must be rejected");
+    assert!(matches!(err_pty, ProtocolError::TooLarge { .. }));
+
+    // Next valid frame must have seq == 1 (proving failed encryptions did not burn sequence numbers).
+    let ping_frames = host_mgr
+        .broadcast_event(
+            FrameClass::Control,
+            60,
+            &ControlPlaneEvent::Ping { ts_ms: 42 },
+        )
+        .expect("valid ping must succeed");
+    assert_eq!(ping_frames.len(), 1);
+    assert_eq!(ping_frames[0].seq, 1);
+    let pt = mob_session
+        .decrypt(
+            &base64::engine::general_purpose::STANDARD
+                .decode(&ping_frames[0].ciphertext_b64)
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(
+        serde_json::from_slice::<ControlPlaneEvent>(&pt).unwrap(),
+        ControlPlaneEvent::Ping { ts_ms: 42 }
+    ));
+
+    // Build an oversized inbox snapshot (~90 KiB JSON) with 25 large tickets and verify chunking.
+    let tickets: Vec<ApprovalTicket> = (0..25)
+        .map(|i| ApprovalTicket {
+            ticket_id: format!("tk-chunk-{i}"),
+            host_id: "host-mac-1".into(),
+            session_id: "sess-chunk".into(),
+            dedup_key: format!("sess-chunk:{i}"),
+            harness: "claude".into(),
+            channel: ApprovalChannel::PresenceGatedHook,
+            tool_name: "Bash".into(),
+            tool_input: json!({ "command": "x".repeat(3500) }),
+            cwd: "/repo".into(),
+            input_sha256: "a".repeat(64),
+            summary: Some(format!("ticket {i}")),
+            repo_label: Some("repo".into()),
+            issued_at: now,
+            expires_at: now + 1800,
+        })
+        .collect();
+
+    let raw_snapshot = ControlPlaneEvent::InboxSnapshot {
+        host_id: "host-mac-1".into(),
+        host_epoch: 4,
+        seq: 1,
+        sessions: vec![],
+        open_approvals: tickets.clone(),
+        generated_at_ms: 1_700_000_000_000,
+    };
+    assert!(
+        serde_json::to_vec(&raw_snapshot).unwrap().len() > MAX_CONTROL_FRAME_BYTES,
+        "test fixture must exceed MAX_CONTROL_FRAME_BYTES"
+    );
+
+    let chunked = chunk_inbox_snapshot(
+        "host-mac-1",
+        4,
+        1,
+        vec![],
+        tickets,
+        1_700_000_000_000,
+        MAX_CONTROL_FRAME_BYTES - 24,
+    )
+    .expect("oversized snapshot must chunk cleanly");
+    assert!(
+        chunked.len() > 1,
+        "oversized snapshot must be split into multiple frames"
+    );
+
+    let mut reconstructed_ids = Vec::new();
+    for (idx, ev) in chunked.iter().enumerate() {
+        let frames = host_mgr
+            .broadcast_event(FrameClass::Control, 60, ev)
+            .expect("each chunked frame must fit within MAX_CONTROL_FRAME_BYTES");
+        assert_eq!(frames.len(), 1);
+        let wire_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&frames[0].ciphertext_b64)
+            .unwrap();
+        assert!(wire_bytes.len() <= MAX_CONTROL_FRAME_BYTES);
+        let decrypted = mob_session.decrypt(&wire_bytes).unwrap();
+        let decoded: ControlPlaneEvent = serde_json::from_slice(&decrypted).unwrap();
+        match (idx, decoded) {
+            (0, ControlPlaneEvent::InboxSnapshot { open_approvals, .. }) => {
+                reconstructed_ids.extend(open_approvals.into_iter().map(|t| t.ticket_id));
+            }
+            (_, ControlPlaneEvent::ApprovalCreated { ticket }) => {
+                reconstructed_ids.push(ticket.ticket_id);
+            }
+            other => panic!("unexpected chunked event at idx {idx}: {other:?}"),
+        }
+    }
+    assert_eq!(reconstructed_ids.len(), 25);
+    assert_eq!(reconstructed_ids[0], "tk-chunk-0");
+    assert_eq!(reconstructed_ids[24], "tk-chunk-24");
+}
+
+#[test]
+fn enterprise_relay_mode_loads_pinned_org_key_from_trust_anchor_and_fails_closed_when_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let org_signing_key = SigningKey::from_bytes(&[0x5Au8; 32]);
+    let org_pub = org_signing_key.verifying_key().to_bytes();
+
+    let bundle = OrgPolicyBundle::sign(
+        &org_signing_key,
+        "acme-corp",
+        Some("wss://relay.acme.internal".into()),
+        RemoteApprovalPolicy::StepUp,
+        false,
+        now_secs() - 60,
+        now_secs() + 3600,
+        "k1",
+    );
+
+    let cfg = RemoteControlConfig {
+        tier: Tier::Enterprise,
+        remote_control_enabled: true,
+        relay_url: Some("wss://relay.acme.internal".into()),
+        org_policy_bundle: Some(bundle),
+        ..RemoteControlConfig::default()
+    };
+    std::fs::write(
+        dir.path().join(super::config::REMOTE_CONFIG_FILE),
+        serde_json::to_string(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Without a pinned org key in the trust anchor, Enterprise bundle MUST fail closed
+    // before acquiring any relay lock.
+    let anchor_without_org_key =
+        InMemoryTrustAnchor::unlocked([0x11u8; 32], [0x22u8; 32], [0x33u8; 32]);
+    let code_missing =
+        run_relay_mode_with_anchor(dir.path(), true, &cfg, None, &anchor_without_org_key);
+    assert_eq!(code_missing, 1);
+    assert!(relay_running(dir.path()).unwrap().is_none());
+
+    // 2. PlatformTrustAnchor with no Keychain org key must also fail closed when invoked via
+    // `run_relay_mode(..., None)` (the exact call made by `wayloded --relay`).
+    let code_platform = run_relay_mode(dir.path(), true, None);
+    assert_eq!(code_platform, 1);
+    assert!(relay_running(dir.path()).unwrap().is_none());
+
+    // 2b. A mismatched pinned org key in the trust anchor must also fail closed before locking.
+    let wrong_org_pub = SigningKey::from_bytes(&[0x99u8; 32])
+        .verifying_key()
+        .to_bytes();
+    let anchor_wrong_org_key =
+        InMemoryTrustAnchor::unlocked([0x11u8; 32], [0x22u8; 32], [0x33u8; 32])
+            .with_org_key(wrong_org_pub);
+    let code_wrong =
+        run_relay_mode_with_anchor(dir.path(), true, &cfg, None, &anchor_wrong_org_key);
+    assert_eq!(code_wrong, 1);
+    assert!(relay_running(dir.path()).unwrap().is_none());
+
+    // 3. When the trust anchor provides the pinned org key, `evaluate_relay_gate` validates
+    // the Enterprise bundle and `run_relay_mode_with_anchor` passes the gate!
+    let anchor_with_org_key =
+        InMemoryTrustAnchor::unlocked([0x11u8; 32], [0x22u8; 32], [0x33u8; 32])
+            .with_org_key(org_pub);
+    let loaded_key = anchor_with_org_key.pinned_org_key_ed25519().unwrap();
+    assert_eq!(loaded_key, Some(org_pub));
+    let org_vk = ed25519_dalek::VerifyingKey::from_bytes(&loaded_key.unwrap())
+        .expect("valid Ed25519 verifying key");
+    let gate = evaluate_relay_gate(&cfg, Some(&org_vk), now_secs())
+        .expect("Enterprise bundle with matching pinned org key must pass relay gate");
+    assert_eq!(gate.relay_url, "wss://relay.acme.internal");
+    assert_eq!(gate.remote_approval_policy, RemoteApprovalPolicy::StepUp);
 }

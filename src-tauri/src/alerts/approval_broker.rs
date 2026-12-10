@@ -387,6 +387,7 @@ impl TrustedApprovalKeyStore {
             expected_ticket_id,
             expected_input_sha256,
             policy,
+            false,
             now_sec,
         )
         .map_err(|e| map_protocol_error(e, &decision.device_id))

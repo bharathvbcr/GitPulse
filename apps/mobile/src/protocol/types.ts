@@ -223,6 +223,7 @@ export interface DeviceCertificateV2 {
   readonly ed25519_pub_b64: string;
   readonly x25519_pub_b64: string;
   readonly approval_pub_p256_b64?: string;
+  readonly step_up_pub_p256_b64?: string;
   readonly created_at: number;
   readonly expires_at: number;
   readonly identity_sig_b64: string;
@@ -242,6 +243,7 @@ export interface PairedDeviceInfo {
   readonly name: string;
   readonly kind: "desktop" | "mobile";
   readonly approval_pub_p256_b64?: string;
+  readonly step_up_pub_p256_b64?: string;
   readonly hardware_backed: boolean;
   readonly expires_at: number;
   readonly revoked: boolean;

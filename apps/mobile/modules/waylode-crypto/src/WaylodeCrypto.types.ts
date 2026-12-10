@@ -32,6 +32,8 @@ export interface DevicePublicKeys {
   readonly x25519_pub_b64: string;
   /** Uncompressed SEC1 P-256 public key (base64) enrolled in DeviceCertificate v2. */
   readonly approval_pub_p256_b64: string;
+  /** Optional dedicated biometric step-up P-256 public key (base64) enrolled in DeviceCertificate v2. */
+  readonly step_up_pub_p256_b64?: string;
   /** True if backed by iOS Secure Enclave or Android StrongBox; false if TEE fallback. */
   readonly hardware_backed: boolean;
   readonly key_storage_backend: "ios_secure_enclave" | "android_strongbox" | "android_tee";
@@ -145,6 +147,7 @@ export interface VerifyApprovalDecisionParams {
   readonly revocations_json: string;
   readonly min_revocation_version: number;
   readonly now_sec: number;
+  readonly require_step_up_key?: boolean;
 }
 
 export interface TunnelInitiatorParams {

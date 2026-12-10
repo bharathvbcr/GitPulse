@@ -86,6 +86,7 @@ pub fn verify_approval_decision(
     expected_input_sha256: &str,
     revocations_json: &str,
     min_revocation_version: u64,
+    require_step_up_key: bool,
     now_sec: i64,
 ) -> Result<ApprovalDecisionKind> {
     let decision: SignedApprovalDecision = serde_json::from_str(decision_json)
@@ -106,6 +107,7 @@ pub fn verify_approval_decision(
             list: &revocations,
             min_version: min_revocation_version,
         },
+        require_step_up_key,
         now_sec,
     )
 }

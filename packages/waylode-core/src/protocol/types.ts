@@ -295,6 +295,7 @@ export interface DeviceCertificate {
   ed25519_pub_b64: string;
   x25519_pub_b64: string;
   approval_pub_p256_b64?: string;
+  step_up_pub_p256_b64?: string;
   created_at: number;
   expires_at: number;
   identity_sig_b64: string;

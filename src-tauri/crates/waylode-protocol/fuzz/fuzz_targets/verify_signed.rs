@@ -63,6 +63,7 @@ fuzz_target!(|data: &[u8]| {
             &f.input_sha256,
             &list,
             0,
+            false,
             NOW,
         );
         if res.is_ok() {

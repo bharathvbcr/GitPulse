@@ -14,12 +14,13 @@ use waylode_protocol::canonical::{
     steering_text_sha256_hex,
 };
 use waylode_protocol::crypto::{
-    ed25519_public_from_secret, issue_device_certificate, issue_revocation_list, open_preview,
-    relay_signing_message, revocation_signing_bytes, seal_preview_with_ephemeral,
-    sign_approval_decision_software, sign_relay_request, sign_steering_confirm_software,
-    verify_approval_decision, verify_device_certificate, verify_relay_request,
-    verify_revocation_list, verify_steering_confirm, x25519_public_from_secret,
-    EpochHandshakeReplayGuard, NoiseHandshake, RevocationPolicy, REPLAY_WINDOW_SIZE,
+    ed25519_public_from_secret, issue_device_certificate, issue_device_certificate_with_step_up,
+    issue_revocation_list, open_preview, relay_signing_message, revocation_signing_bytes,
+    seal_preview_with_ephemeral, sign_approval_decision_software, sign_relay_request,
+    sign_steering_confirm_software, verify_approval_decision, verify_device_certificate,
+    verify_relay_request, verify_revocation_list, verify_steering_confirm,
+    x25519_public_from_secret, EpochHandshakeReplayGuard, NoiseHandshake, RevocationPolicy,
+    REPLAY_WINDOW_SIZE,
 };
 use waylode_protocol::uniffi_api;
 use waylode_protocol::wire::{
@@ -283,6 +284,7 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
             list: &rev_list,
             min_version: 1,
         },
+        false,
         NOW,
     )
     .expect("valid approval");
@@ -301,6 +303,7 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
         &input_hash,
         &rev_json,
         1,
+        false,
         NOW,
     )
     .expect("ffi verify");
@@ -316,6 +319,7 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
             &input_hash,
             "",
             1,
+            false,
             NOW,
         ),
         Err(ProtocolError::Json(_))
@@ -332,6 +336,7 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
             "tkt_1001",
             &input_hash,
             RevocationPolicy::NeverIssued { min_version: 0 },
+            false,
             NOW,
         )
         .unwrap(),
@@ -346,6 +351,7 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
             "tkt_1001",
             &input_hash,
             RevocationPolicy::NeverIssued { min_version: 1 },
+            false,
             NOW,
         ),
         Err(ProtocolError::RevocationRollback { got: 0, min: 1 })
@@ -366,6 +372,7 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
                 list: &rev_list,
                 min_version: 1,
             },
+            false,
             NOW,
         ),
         Err(ProtocolError::BadSignature(_))
@@ -385,6 +392,7 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
                 list: &rev_list,
                 min_version: 1,
             },
+            false,
             NOW,
         ),
         Err(ProtocolError::BindingMismatch(_))
@@ -403,6 +411,7 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
                 list: &rev_list,
                 min_version: 1,
             },
+            false,
             NOW + 120,
         ),
         Err(ProtocolError::Expired(_))
@@ -429,6 +438,7 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
                 list: &revoked_list,
                 min_version: 2,
             },
+            false,
             NOW,
         ),
         Err(ProtocolError::Revoked(_))
@@ -445,6 +455,126 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
             "tkt_1001",
             &input_hash,
             RevocationPolicy::NeverIssued { min_version: 0 },
+            false,
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+
+    // Step-up key isolation: cert without step_up_pub_p256_b64 fails closed when require_step_up_key = true.
+    assert!(matches!(
+        verify_approval_decision(
+            &decision,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "tkt_1001",
+            &input_hash,
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
+            true,
+            NOW,
+        ),
+        Err(ProtocolError::BindingMismatch(_))
+    ));
+
+    // Cert with dedicated biometric step_up_pub_p256_b64 rejects standard key signatures and
+    // accepts only signatures from the step-up P-256 key when require_step_up_key = true.
+    let step_up_secret = [0x88u8; 32];
+    let step_up_pub = p256_compressed_pub(&step_up_secret);
+    let step_up_cert = issue_device_certificate_with_step_up(
+        &IDENTITY_SEED,
+        "dev_mobile_01",
+        DeviceKind::Mobile,
+        "iPhone 17 Pro",
+        &ed25519_public_from_secret(&MOBILE_ED_SEED),
+        &x25519_public_from_secret(&MOBILE_X_SECRET),
+        Some(&p256_compressed_pub(&MOBILE_P256_SECRET)),
+        Some(&step_up_pub),
+        NOW - 60,
+        NOW + 14 * 86_400,
+    )
+    .expect("step-up cert");
+
+    // Tampering or stripping step_up_pub_p256_b64 invalidates the IdentityKey signature.
+    let mut stripped_cert = step_up_cert.clone();
+    stripped_cert.step_up_pub_p256_b64 = None;
+    assert!(matches!(
+        verify_device_certificate(
+            &stripped_cert,
+            &identity_pub,
+            RevocationPolicy::NeverIssued { min_version: 0 },
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+
+    // Standard approval key signature is rejected when require_step_up_key = true.
+    assert!(matches!(
+        verify_approval_decision(
+            &decision,
+            &step_up_cert,
+            &identity_pub,
+            "dev_host_01",
+            "tkt_1001",
+            &input_hash,
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
+            true,
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+
+    // Step-up key signature is accepted when require_step_up_key = true and rejected when false.
+    let step_up_decision = sign_approval_decision_software(
+        &step_up_secret,
+        "dev_mobile_01",
+        "dev_host_01",
+        "tkt_1001",
+        &input_hash,
+        ApprovalDecisionKind::AllowOnce,
+        "nonce_step_up",
+        NOW - 5,
+        NOW + 120,
+    )
+    .expect("step-up signed decision");
+
+    assert_eq!(
+        verify_approval_decision(
+            &step_up_decision,
+            &step_up_cert,
+            &identity_pub,
+            "dev_host_01",
+            "tkt_1001",
+            &input_hash,
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
+            true,
+            NOW,
+        )
+        .expect("step-up signature accepted"),
+        ApprovalDecisionKind::AllowOnce
+    );
+    assert!(matches!(
+        verify_approval_decision(
+            &step_up_decision,
+            &step_up_cert,
+            &identity_pub,
+            "dev_host_01",
+            "tkt_1001",
+            &input_hash,
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
+            false,
             NOW,
         ),
         Err(ProtocolError::BadSignature(_))
@@ -993,6 +1123,7 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
             "tkt_2",
             &digest,
             RevocationPolicy::NeverIssued { min_version: 0 },
+            false,
             NOW,
         ),
         Err(ProtocolError::BindingMismatch(_))

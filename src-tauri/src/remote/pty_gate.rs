@@ -475,6 +475,7 @@ impl PtyInputGate {
             &req.consent_token_id,
             &payload_sha256,
             policy,
+            false,
             now_secs,
         )
         .map_err(|e| PtyGateDenial::ProtocolVerificationFailed(e.to_string()))?;

@@ -23,8 +23,8 @@ use crate::remote::config::{probe_keychain_status, KeychainStatus};
 use std::collections::HashSet;
 use std::time::Duration;
 pub use waylode_protocol::crypto::{
-    issue_device_certificate, issue_revocation_list, verify_device_certificate,
-    verify_revocation_list, RevocationPolicy,
+    issue_device_certificate, issue_device_certificate_with_step_up, issue_revocation_list,
+    verify_device_certificate, verify_revocation_list, RevocationPolicy,
 };
 pub use waylode_protocol::wire::{DeviceCertificate, DeviceKind, SignedRevocationList};
 use waylode_protocol::ProtocolError;
@@ -41,6 +41,8 @@ pub const IDENTITY_PUB_ACCOUNT: &str = "account-identity-ed25519-pub";
 pub const HOST_ED25519_SEED_ACCOUNT: &str = "host-device-ed25519-seed";
 /// Keychain account name storing the 32-byte host static X25519 Noise IK secret.
 pub const HOST_NOISE_X25519_ACCOUNT: &str = "host-noise-static-x25519";
+/// Keychain account name storing the 32-byte pinned Enterprise org Ed25519 verifying key.
+pub const ORG_POLICY_PUB_ACCOUNT: &str = "enterprise-org-ed25519-pub";
 
 /// Errors produced when loading trust anchors from the platform Keychain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +76,11 @@ pub trait TrustAnchorProvider: Send + Sync {
     fn host_device_ed25519_seed(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError>;
     /// This host device's static X25519 secret key (32 bytes) for Noise `IK`.
     fn host_noise_static_x25519(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError>;
+    /// Optional pinned Enterprise org Ed25519 verifying key (32 bytes) used to
+    /// verify offline `OrgPolicyBundle`s. Returns `Ok(None)` when not provisioned.
+    fn pinned_org_key_ed25519(&self) -> Result<Option<[u8; 32]>, TrustAnchorError> {
+        Ok(None)
+    }
 
     /// Verifies that every required trust anchor and host secret is present and
     /// readable without prompting. Fails closed on locked/missing anchors.
@@ -144,6 +151,29 @@ impl PlatformTrustAnchor {
             ))
         }
     }
+    fn read_optional_fixed_32(
+        &self,
+        account: &str,
+    ) -> Result<Option<Zeroizing<[u8; 32]>>, TrustAnchorError> {
+        match self.keychain_status() {
+            KeychainStatus::Unlocked { .. } => {}
+            KeychainStatus::KeychainLocked { reason } => {
+                return Err(TrustAnchorError::KeychainLocked(reason));
+            }
+            KeychainStatus::Unavailable { .. } => {
+                return Ok(None);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_data_protection::read_optional_item_32(&self.access_group, &self.service, account)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = account;
+            Ok(None)
+        }
+    }
 }
 
 impl TrustAnchorProvider for PlatformTrustAnchor {
@@ -162,6 +192,12 @@ impl TrustAnchorProvider for PlatformTrustAnchor {
 
     fn host_noise_static_x25519(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
         self.read_fixed_32(HOST_NOISE_X25519_ACCOUNT)
+    }
+
+    fn pinned_org_key_ed25519(&self) -> Result<Option<[u8; 32]>, TrustAnchorError> {
+        Ok(self
+            .read_optional_fixed_32(ORG_POLICY_PUB_ACCOUNT)?
+            .map(|b| *b))
     }
 }
 
@@ -348,6 +384,20 @@ mod macos_data_protection {
             ))),
         }
     }
+
+    /// Reads an optional 32-byte key from the macOS Data Protection Keychain,
+    /// returning `Ok(None)` when the item is not provisioned (`errSecItemNotFound`).
+    pub(super) fn read_optional_item_32(
+        access_group: &str,
+        service: &str,
+        account: &str,
+    ) -> Result<Option<Zeroizing<[u8; 32]>>, TrustAnchorError> {
+        match read_item_32(access_group, service, account) {
+            Ok(key) => Ok(Some(key)),
+            Err(TrustAnchorError::Unavailable(msg)) if msg.contains("not provisioned") => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 /// Test-only in-memory trust anchor provider.
@@ -361,6 +411,7 @@ pub struct InMemoryTrustAnchor {
     pub identity_pub_ed25519: [u8; 32],
     pub host_ed25519_seed: Zeroizing<[u8; 32]>,
     pub host_noise_static_x25519: Zeroizing<[u8; 32]>,
+    pub org_pub_ed25519: Option<[u8; 32]>,
 }
 
 #[cfg(test)]
@@ -377,7 +428,13 @@ impl InMemoryTrustAnchor {
             identity_pub_ed25519,
             host_ed25519_seed: Zeroizing::new(host_ed25519_seed),
             host_noise_static_x25519: Zeroizing::new(host_noise_static_x25519),
+            org_pub_ed25519: None,
         }
+    }
+
+    pub fn with_org_key(mut self, org_pub_ed25519: [u8; 32]) -> Self {
+        self.org_pub_ed25519 = Some(org_pub_ed25519);
+        self
     }
 
     pub fn locked(reason: impl Into<String>) -> Self {
@@ -388,6 +445,7 @@ impl InMemoryTrustAnchor {
             identity_pub_ed25519: [0u8; 32],
             host_ed25519_seed: Zeroizing::new([0u8; 32]),
             host_noise_static_x25519: Zeroizing::new([0u8; 32]),
+            org_pub_ed25519: None,
         }
     }
 }
@@ -425,6 +483,18 @@ impl TrustAnchorProvider for InMemoryTrustAnchor {
     fn host_noise_static_x25519(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
         match &self.status {
             KeychainStatus::Unlocked { .. } => Ok(self.host_noise_static_x25519.clone()),
+            KeychainStatus::KeychainLocked { reason } => {
+                Err(TrustAnchorError::KeychainLocked(reason.clone()))
+            }
+            KeychainStatus::Unavailable { reason } => {
+                Err(TrustAnchorError::Unavailable(reason.clone()))
+            }
+        }
+    }
+
+    fn pinned_org_key_ed25519(&self) -> Result<Option<[u8; 32]>, TrustAnchorError> {
+        match &self.status {
+            KeychainStatus::Unlocked { .. } => Ok(self.org_pub_ed25519),
             KeychainStatus::KeychainLocked { reason } => {
                 Err(TrustAnchorError::KeychainLocked(reason.clone()))
             }
@@ -476,6 +546,10 @@ impl RevocationCache {
 
     pub fn current_version(&self) -> u64 {
         self.current_version
+    }
+
+    pub fn stale_ttl(&self) -> Duration {
+        self.stale_ttl
     }
 
     /// Ingests a freshly fetched [`SignedRevocationList`] via

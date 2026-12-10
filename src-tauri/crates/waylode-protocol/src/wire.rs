@@ -518,6 +518,11 @@ pub struct DeviceCertificate {
     /// public key for hardware-backed approval signing (REQUIRED for mobile approvers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_pub_p256_b64: Option<String>,
+    /// Optional base64-encoded SEC1 (33B compressed or 65B uncompressed) NIST P-256
+    /// public key bound to a hardware Secure Enclave / StrongBox key whose OS access
+    /// control requires fresh biometric authentication on every sign operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up_pub_p256_b64: Option<String>,
     /// Unix epoch seconds when issued.
     pub created_at: i64,
     /// Unix epoch seconds when expired (`expires_at - created_at <= 30 days`).

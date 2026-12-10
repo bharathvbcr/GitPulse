@@ -53,6 +53,9 @@ const DOMAIN_TUNNEL_PROLOGUE: &[u8] = b"gitpulse-tunnel/v1\0";
 /// Domain prefix for `DeviceCertificate` v2 IdentityKey signatures.
 const DOMAIN_DEVICE_CERT_V2: &[u8] = b"gitpulse-protocol/v2/device-cert\0";
 
+/// Extension tag appended to `cert_signed_bytes` when `step_up_pub_p256_b64` is present.
+const CERT_EXT_STEP_UP_P256: &[u8] = b"\x01step_up_p256\0";
+
 /// Domain prefix for `SignedRevocationList` IdentityKey signatures.
 pub const DOMAIN_REVOCATION_LIST: &[u8] = b"gitpulse-protocol/v1/revocation-list\0";
 
@@ -206,26 +209,34 @@ fn put_u16_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-fn cert_signed_bytes(cert: &DeviceCertificate) -> Result<Vec<u8>> {
-    let ed_pub = decode_fixed_b64::<32>(&cert.ed25519_pub_b64, "ed25519_pub_b64")?;
-    let x_pub = decode_fixed_b64::<32>(&cert.x25519_pub_b64, "x25519_pub_b64")?;
-    let p256_pub = match &cert.approval_pub_p256_b64 {
+fn decode_optional_p256_sec1(opt_b64: Option<&str>, field: &str) -> Result<Option<Vec<u8>>> {
+    match opt_b64 {
         Some(b64) => {
             let bytes = STANDARD
                 .decode(b64)
-                .map_err(|_| ProtocolError::Malformed("approval_pub_p256_b64".to_string()))?;
+                .map_err(|_| ProtocolError::Malformed(field.to_string()))?;
             if bytes.len() != 33 && bytes.len() != 65 {
-                return Err(ProtocolError::Malformed(
-                    "approval_pub_p256 must be 33-byte compressed or 65-byte uncompressed SEC1"
-                        .to_string(),
-                ));
+                return Err(ProtocolError::Malformed(format!(
+                    "{field} must be 33-byte compressed or 65-byte uncompressed SEC1"
+                )));
             }
-            Some(bytes)
+            Ok(Some(bytes))
         }
-        None => None,
-    };
+        None => Ok(None),
+    }
+}
 
-    let mut out = Vec::with_capacity(256);
+fn cert_signed_bytes(cert: &DeviceCertificate) -> Result<Vec<u8>> {
+    let ed_pub = decode_fixed_b64::<32>(&cert.ed25519_pub_b64, "ed25519_pub_b64")?;
+    let x_pub = decode_fixed_b64::<32>(&cert.x25519_pub_b64, "x25519_pub_b64")?;
+    let p256_pub = decode_optional_p256_sec1(
+        cert.approval_pub_p256_b64.as_deref(),
+        "approval_pub_p256_b64",
+    )?;
+    let step_up_p256_pub =
+        decode_optional_p256_sec1(cert.step_up_pub_p256_b64.as_deref(), "step_up_pub_p256_b64")?;
+
+    let mut out = Vec::with_capacity(320);
     out.extend_from_slice(DOMAIN_DEVICE_CERT_V2);
     out.push(cert.version);
     put_u16_bytes(&mut out, cert.device_id.as_bytes());
@@ -245,6 +256,10 @@ fn cert_signed_bytes(cert: &DeviceCertificate) -> Result<Vec<u8>> {
     }
     out.extend_from_slice(&cert.created_at.to_be_bytes());
     out.extend_from_slice(&cert.expires_at.to_be_bytes());
+    if let Some(bytes) = step_up_p256_pub {
+        out.extend_from_slice(CERT_EXT_STEP_UP_P256);
+        put_u16_bytes(&mut out, &bytes);
+    }
     Ok(out)
 }
 
@@ -258,6 +273,35 @@ pub fn issue_device_certificate(
     ed25519_pub: &[u8; 32],
     x25519_pub: &[u8; 32],
     approval_pub_p256_sec1: Option<&[u8]>,
+    created_at: i64,
+    expires_at: i64,
+) -> Result<DeviceCertificate> {
+    issue_device_certificate_with_step_up(
+        identity_ed25519_seed,
+        device_id,
+        kind,
+        name,
+        ed25519_pub,
+        x25519_pub,
+        approval_pub_p256_sec1,
+        None,
+        created_at,
+        expires_at,
+    )
+}
+
+/// Issues a short-lived (`<= 30 day`) [`DeviceCertificate`] signed by the Account `IdentityKey`,
+/// optionally binding a separate biometric-gated hardware P-256 `step_up_pub_p256_sec1` key.
+#[allow(clippy::too_many_arguments)]
+pub fn issue_device_certificate_with_step_up(
+    identity_ed25519_seed: &[u8; 32],
+    device_id: &str,
+    kind: DeviceKind,
+    name: &str,
+    ed25519_pub: &[u8; 32],
+    x25519_pub: &[u8; 32],
+    approval_pub_p256_sec1: Option<&[u8]>,
+    step_up_pub_p256_sec1: Option<&[u8]>,
     created_at: i64,
     expires_at: i64,
 ) -> Result<DeviceCertificate> {
@@ -292,6 +336,15 @@ pub fn issue_device_certificate(
         }
         None => None,
     };
+    let step_up_pub_p256_b64 = match step_up_pub_p256_sec1 {
+        Some(sec1) => {
+            P256VerifyingKey::from_sec1_bytes(sec1).map_err(|_| {
+                ProtocolError::InvalidInput("invalid SEC1 step-up P-256 public key".to_string())
+            })?;
+            Some(STANDARD.encode(sec1))
+        }
+        None => None,
+    };
 
     let mut cert = DeviceCertificate {
         version: DEVICE_CERT_VERSION,
@@ -301,6 +354,7 @@ pub fn issue_device_certificate(
         ed25519_pub_b64: STANDARD.encode(ed25519_pub),
         x25519_pub_b64: STANDARD.encode(x25519_pub),
         approval_pub_p256_b64,
+        step_up_pub_p256_b64,
         created_at,
         expires_at,
         identity_sig_b64: String::new(),
@@ -465,7 +519,9 @@ pub fn verify_revocation_list(
 /// 1. Verifies `signer_cert` chains to the Keychain-pinned `identity_pub_ed25519`, is
 ///    unexpired, within `<= 30 day` TTL, and satisfies `revocation_policy` (mandatory —
 ///    no silent `Option::None` bypass).
-/// 2. Checks `signer_cert.device_id == decision.device_id` and extracts `approval_pub_p256`.
+/// 2. Checks `signer_cert.device_id == decision.device_id` and selects either
+///    `step_up_pub_p256_b64` (when `require_step_up_key` is `true`, failing closed if absent)
+///    or `approval_pub_p256_b64` (when `false`).
 /// 3. Verifies exact binding to `(expected_host_id, expected_ticket_id, expected_input_sha256)`.
 /// 4. Enforces `decision` time validity (`issued_at <= now + skew`, `now < expires_at`).
 /// 5. Verifies the ASN.1 DER ECDSA-P256-SHA256 signature over [`approval_signing_bytes`].
@@ -478,6 +534,7 @@ pub fn verify_approval_decision(
     expected_ticket_id: &str,
     expected_input_sha256: &str,
     revocation_policy: RevocationPolicy<'_>,
+    require_step_up_key: bool,
     now_sec: i64,
 ) -> Result<ApprovalDecisionKind> {
     verify_device_certificate(
@@ -515,17 +572,27 @@ pub fn verify_approval_decision(
         return Err(ProtocolError::NotYetValid("approval decision".to_string()));
     }
 
-    let p256_b64 = signer_cert
-        .approval_pub_p256_b64
-        .as_deref()
-        .ok_or_else(|| {
+    let (p256_b64, key_field) = if require_step_up_key {
+        let key = signer_cert.step_up_pub_p256_b64.as_deref().ok_or_else(|| {
             ProtocolError::BindingMismatch(
-                "signer DeviceCertificate has no enrolled P-256 approval key".to_string(),
+                "signer DeviceCertificate has no enrolled biometric step-up P-256 key".to_string(),
             )
         })?;
+        (key, "step_up_pub_p256_b64")
+    } else {
+        let key = signer_cert
+            .approval_pub_p256_b64
+            .as_deref()
+            .ok_or_else(|| {
+                ProtocolError::BindingMismatch(
+                    "signer DeviceCertificate has no enrolled P-256 approval key".to_string(),
+                )
+            })?;
+        (key, "approval_pub_p256_b64")
+    };
     let p256_sec1 = STANDARD
         .decode(p256_b64)
-        .map_err(|_| ProtocolError::Malformed("approval_pub_p256_b64".to_string()))?;
+        .map_err(|_| ProtocolError::Malformed(key_field.to_string()))?;
     let p256_vk = P256VerifyingKey::from_sec1_bytes(&p256_sec1)
         .map_err(|_| ProtocolError::Malformed("invalid SEC1 P-256 public key".to_string()))?;
 
@@ -1516,6 +1583,17 @@ pub fn x25519_public_from_secret(secret: &[u8; 32]) -> [u8; 32] {
 /// Helper to derive an Ed25519 public key from a 32-byte secret seed.
 pub fn ed25519_public_from_secret(secret: &[u8; 32]) -> [u8; 32] {
     EdSigningKey::from_bytes(secret).verifying_key().to_bytes()
+}
+
+/// Helper to derive a compressed SEC1 P-256 public key from a 32-byte secret scalar.
+pub fn p256_public_from_secret(secret: &[u8; 32]) -> Result<Vec<u8>> {
+    let signing = p256::ecdsa::SigningKey::from_slice(secret)
+        .map_err(|e| ProtocolError::Malformed(format!("p256 secret: {e}")))?;
+    Ok(signing
+        .verifying_key()
+        .to_sec1_point(true)
+        .as_bytes()
+        .to_vec())
 }
 
 pub(crate) fn decode_fixed_b64<const N: usize>(b64: &str, field: &str) -> Result<[u8; N]> {

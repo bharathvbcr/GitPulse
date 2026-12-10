@@ -99,9 +99,6 @@ pub struct ManviMobileDecision {
     /// Must always be `false`; mobile is forbidden from caching Manvi grants.
     #[serde(default)]
     pub cache_requested: bool,
-    /// True when the mobile device performed biometric step-up verification.
-    #[serde(default)]
-    pub step_up_confirmed: bool,
 }
 
 /// Single-use, hash-bound, TTL'd Manvi override grant minted from a verified
@@ -394,23 +391,6 @@ impl ManviTicketBridge {
             );
             return Err(ManviTicketError::CachedGrantForbidden);
         }
-        if self.policy == RemoteApprovalPolicy::StepUp
-            && decision.signed.decision == ApprovalDecisionKind::AllowOnce
-            && !decision.step_up_confirmed
-        {
-            self.record_audit(
-                now_secs,
-                "decision_refused",
-                &decision.signed.ticket_id,
-                None,
-                Some(&decision.signed.device_id),
-                "",
-                &decision.signed.input_sha256,
-                "step_up_required",
-            );
-            return Err(ManviTicketError::StepUpRequired);
-        }
-
         // Peek open ticket to get expected hash & expiry before verifying signature.
         let expected_action_sha256 = {
             let guard = self
@@ -429,10 +409,12 @@ impl ManviTicketBridge {
         };
 
         // Delegate 100% of cert + mandatory RevocationPolicy::Enforced + P-256
-        // DER signature verification to `waylode-protocol`!
+        // DER signature verification to `waylode-protocol`, enforcing the
+        // separate biometric-gated `step_up_pub_p256_b64` key under StepUp policy!
         let rev_policy = revocations
             .enforced_policy(now_secs)
             .map_err(|e| ManviTicketError::ProtocolVerificationFailed(e.to_string()))?;
+        let require_step_up_key = self.policy == RemoteApprovalPolicy::StepUp;
         let verified_kind = verify_approval_decision(
             &decision.signed,
             device_cert,
@@ -441,9 +423,26 @@ impl ManviTicketBridge {
             &decision.signed.ticket_id,
             &expected_action_sha256,
             rev_policy,
+            require_step_up_key,
             now_secs,
         )
-        .map_err(|e| ManviTicketError::ProtocolVerificationFailed(e.to_string()))?;
+        .map_err(|e| {
+            self.record_audit(
+                now_secs,
+                "decision_refused",
+                &decision.signed.ticket_id,
+                None,
+                Some(&decision.signed.device_id),
+                "",
+                &decision.signed.input_sha256,
+                if require_step_up_key {
+                    "step_up_verification_failed"
+                } else {
+                    "protocol_verification_failed"
+                },
+            );
+            ManviTicketError::ProtocolVerificationFailed(e.to_string())
+        })?;
 
         // Commit nonce to prevent replays.
         {
