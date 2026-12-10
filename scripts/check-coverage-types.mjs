@@ -117,7 +117,7 @@ export const CONTRACTS = Object.freeze([
   // Installed mods (`cmd_mods_*`): the Mods pane and the consent card read the
   // content hash, size and preview, and a renamed field would make a mod look
   // approved when it is not.
-  { label: "mods", rustPath: rust("mods", "registry.rs"), tsPath: ts("mods", "types.ts"), structs: ["ModsSnapshot", "InstalledModView"] },
+  { label: "mods", rustPath: rust("mods", "registry.rs"), tsPath: ts("mods", "types.ts"), structs: ["ModsSnapshot", "InstalledModView", "SafeModeChange", "ModsDeltaEvent"] },
   { label: "attempt-review", rustPath: rust("workbench", "review.rs"), tsPath: ts("workbench", "attemptReview.ts"), structs: ["AttemptReview"] },
   { label: "verify-status", rustPath: rust("workbench", "verify_status.rs"), tsPath: ts("workbench", "verifyStatus.ts"), structs: ["PostedVerifyStatus"] },
   { label: "coverage", rustPath: DEFAULT_RUST_SOURCE, tsPath: DEFAULT_TS_SOURCE, structs: CHECKED_STRUCTS },

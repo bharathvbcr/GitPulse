@@ -61,7 +61,22 @@ export interface InstalledModView {
   readonly installDir: string;
 }
 
+export interface SafeModeChange {
+  readonly safeMode: boolean;
+  readonly safeModeReason: string | null;
+}
+
+export interface ModsDeltaEvent {
+  readonly sequence: number;
+  readonly added: InstalledModView[];
+  readonly updated: InstalledModView[];
+  readonly removed: string[];
+  readonly safeModeChanged: SafeModeChange | null;
+  readonly stateError?: string | null;
+}
+
 export interface ModsSnapshot {
+  readonly sequence: number;
   readonly safeMode: boolean;
   readonly safeModeReason: string | null;
   readonly modsDir: string;

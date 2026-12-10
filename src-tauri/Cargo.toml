@@ -132,6 +132,7 @@ ed25519-dalek = { version = "3", default-features = false, features = ["fast", "
 zeroize = "1"
 notify = "8.2"
 regex = "1.13"
+cssparser = "0.38"
 rfd = { version = "0.17", optional = true }
 portable-pty = "0.9"
 vt100 = "0.18.1"

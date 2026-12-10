@@ -3,12 +3,14 @@ import { invoke } from "../ipc/invoke";
 import { featureStore } from "../features/featureStore";
 import { slotRegistry, isSlotId, type SlotContribution, type SlotContributionNode } from "../ui/slotRegistry";
 import { formatError } from "../ui/formatError";
-import type { ModSlotNodeManifest, ModsSnapshot, ModsState } from "./types";
+import type { InstalledModView, ModSlotNodeManifest, ModsDeltaEvent, ModsSnapshot, ModsState } from "./types";
 import type { ModPaletteCommandInput } from "../palette/actionRegistry";
 
-const MOD_STYLE_ELEMENT_ID = "waylode-mod-styles";
+const LEGACY_MOD_STYLE_ELEMENT_ID = "waylode-mod-styles";
+const FALLBACK_MOD_STYLE_ATTR = "data-waylode-mod-id";
 
 const EMPTY_SNAPSHOT: ModsState = {
+  sequence: 0,
   safeMode: false,
   safeModeReason: null,
   modsDir: "",
@@ -47,29 +49,218 @@ export function featureChangeDetector(): (disabled: readonly string[]) => boolea
   };
 }
 
-function applyInjectedCss(snapshot: ModsSnapshot) {
-  if (typeof document === "undefined") return;
-  let styleEl = document.getElementById(MOD_STYLE_ELEMENT_ID) as HTMLStyleElement | null;
-  if (snapshot.safeMode) {
-    styleEl?.remove();
-    return;
+/** Runtime type guard for typed `waylode:mods-changed` delta payloads. */
+export function isModsDeltaEvent(payload: unknown): payload is ModsDeltaEvent {
+  if (!payload || typeof payload !== "object") return false;
+  const candidate = payload as Record<string, unknown>;
+  return (
+    typeof candidate.sequence === "number" &&
+    Array.isArray(candidate.added) &&
+    Array.isArray(candidate.updated) &&
+    Array.isArray(candidate.removed)
+  );
+}
+
+interface AdoptedModSheetEntry {
+  sha256: string;
+  sheet: CSSStyleSheet;
+}
+
+interface FallbackModStyleEntry {
+  sha256: string;
+  el: HTMLStyleElement;
+}
+
+const adoptedModSheets = new Map<string, AdoptedModSheetEntry>();
+const managedAdoptedSheets = new Set<CSSStyleSheet>();
+const fallbackModStyles = new Map<string, FallbackModStyleEntry>();
+
+function supportsAdoptedStyleSheets(): boolean {
+  if (typeof document === "undefined" || typeof CSSStyleSheet === "undefined") {
+    return false;
   }
-  const chunks: string[] = [];
-  for (const mod of snapshot.mods) {
-    if (mod.active && mod.sanitizedCss) {
-      chunks.push(`/* mod:${mod.manifest.id} */\n${mod.sanitizedCss}`);
+  if (!Array.isArray(document.adoptedStyleSheets)) {
+    return false;
+  }
+  try {
+    const probe = new CSSStyleSheet();
+    return typeof probe.replaceSync === "function";
+  } catch {
+    return false;
+  }
+}
+
+function clearFallbackStyles() {
+  if (typeof document !== "undefined") {
+    document.getElementById(LEGACY_MOD_STYLE_ELEMENT_ID)?.remove();
+  }
+  for (const entry of fallbackModStyles.values()) {
+    entry.el.remove();
+  }
+  fallbackModStyles.clear();
+}
+
+function clearAdoptedSheets() {
+  if (typeof document !== "undefined" && Array.isArray(document.adoptedStyleSheets)) {
+    if (managedAdoptedSheets.size > 0) {
+      document.adoptedStyleSheets = document.adoptedStyleSheets.filter(
+        (sheet) => !managedAdoptedSheets.has(sheet),
+      );
     }
   }
-  if (chunks.length === 0) {
-    styleEl?.remove();
+  adoptedModSheets.clear();
+  managedAdoptedSheets.clear();
+}
+
+function applyInjectedCssAdopted(snapshot: ModsSnapshot) {
+  if (fallbackModStyles.size > 0) {
+    clearFallbackStyles();
+  }
+  document.getElementById(LEGACY_MOD_STYLE_ELEMENT_ID)?.remove();
+
+  if (snapshot.safeMode) {
+    clearAdoptedSheets();
     return;
   }
-  if (!styleEl) {
-    styleEl = document.createElement("style");
-    styleEl.id = MOD_STYLE_ELEMENT_ID;
-    document.head.appendChild(styleEl);
+
+  const activeIds = new Set<string>();
+  const orderedSheets: CSSStyleSheet[] = [];
+  let membershipChanged = false;
+
+  for (const mod of snapshot.mods) {
+    if (!mod.active || !mod.sanitizedCss) continue;
+    const id = mod.manifest.id;
+    activeIds.add(id);
+
+    const existing = adoptedModSheets.get(id);
+    if (existing) {
+      if (existing.sha256 !== mod.contentSha256) {
+        existing.sheet.replaceSync(mod.sanitizedCss);
+        existing.sha256 = mod.contentSha256;
+      }
+      orderedSheets.push(existing.sheet);
+    } else {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(mod.sanitizedCss);
+      adoptedModSheets.set(id, { sha256: mod.contentSha256, sheet });
+      orderedSheets.push(sheet);
+      membershipChanged = true;
+    }
   }
-  styleEl.textContent = chunks.join("\n");
+
+  for (const [id] of adoptedModSheets) {
+    if (!activeIds.has(id)) {
+      adoptedModSheets.delete(id);
+      membershipChanged = true;
+    }
+  }
+
+  const currentAdopted = document.adoptedStyleSheets;
+  const currentManaged = currentAdopted.filter((sheet) => managedAdoptedSheets.has(sheet));
+  if (
+    !membershipChanged &&
+    currentManaged.length === orderedSheets.length &&
+    currentManaged.every((sheet, idx) => sheet === orderedSheets[idx])
+  ) {
+    return;
+  }
+
+  const nonModSheets = currentAdopted.filter((sheet) => !managedAdoptedSheets.has(sheet));
+  managedAdoptedSheets.clear();
+  for (const sheet of orderedSheets) {
+    managedAdoptedSheets.add(sheet);
+  }
+  document.adoptedStyleSheets = [...nonModSheets, ...orderedSheets];
+}
+
+function applyInjectedCssFallback(snapshot: ModsSnapshot) {
+  if (adoptedModSheets.size > 0 || managedAdoptedSheets.size > 0) {
+    clearAdoptedSheets();
+  }
+  document.getElementById(LEGACY_MOD_STYLE_ELEMENT_ID)?.remove();
+
+  if (snapshot.safeMode) {
+    clearFallbackStyles();
+    return;
+  }
+
+  const activeIds = new Set<string>();
+  for (const mod of snapshot.mods) {
+    if (!mod.active || !mod.sanitizedCss) continue;
+    const id = mod.manifest.id;
+    activeIds.add(id);
+
+    const existing = fallbackModStyles.get(id);
+    if (existing) {
+      if (existing.sha256 !== mod.contentSha256) {
+        existing.el.textContent = mod.sanitizedCss;
+        existing.sha256 = mod.contentSha256;
+      }
+      if (!existing.el.isConnected && document.head) {
+        document.head.appendChild(existing.el);
+      }
+    } else if (document.head) {
+      const el = document.createElement("style");
+      el.setAttribute(FALLBACK_MOD_STYLE_ATTR, id);
+      el.textContent = mod.sanitizedCss;
+      document.head.appendChild(el);
+      fallbackModStyles.set(id, { sha256: mod.contentSha256, el });
+    }
+  }
+
+  for (const [id, entry] of fallbackModStyles) {
+    if (!activeIds.has(id)) {
+      entry.el.remove();
+      fallbackModStyles.delete(id);
+    }
+  }
+}
+
+export function applyInjectedCss(snapshot: ModsSnapshot) {
+  if (typeof document === "undefined") return;
+  if (supportsAdoptedStyleSheets()) {
+    applyInjectedCssAdopted(snapshot);
+  } else {
+    applyInjectedCssFallback(snapshot);
+  }
+}
+
+/** Clears cached per-mod stylesheets (intended for test isolation). */
+export function resetModStyleSheetsForTest() {
+  clearAdoptedSheets();
+  clearFallbackStyles();
+}
+
+function mergeDeltaIntoState(current: ModsState, delta: ModsDeltaEvent): ModsState {
+  const byId = new Map<string, InstalledModView>();
+  for (const mod of current.mods) {
+    byId.set(mod.manifest.id, mod);
+  }
+  for (const removedId of delta.removed) {
+    byId.delete(removedId);
+  }
+  for (const addedMod of delta.added) {
+    byId.set(addedMod.manifest.id, addedMod);
+  }
+  for (const updatedMod of delta.updated) {
+    byId.set(updatedMod.manifest.id, updatedMod);
+  }
+
+  const mods = [...byId.values()].sort((a, b) => a.manifest.id.localeCompare(b.manifest.id));
+  const safeMode = delta.safeModeChanged ? delta.safeModeChanged.safeMode : current.safeMode;
+  const safeModeReason = delta.safeModeChanged
+    ? delta.safeModeChanged.safeModeReason
+    : current.safeModeReason;
+
+  return {
+    ...current,
+    sequence: delta.sequence,
+    safeMode,
+    safeModeReason,
+    stateError: delta.stateError ?? null,
+    error: null,
+    mods,
+  };
 }
 
 /** Converts a validated Rust manifest slot node into the UI registry shape without unsafe casts. */
@@ -161,6 +352,7 @@ function createModStore() {
   // longer the newest is dropped, so an older read never overwrites a newer one.
   const generation = createGeneration();
   let current: ModsState = EMPTY_SNAPSHOT;
+  let lastSequence: number | null = null;
 
   function adopt(snapshot: ModsState) {
     const next: ModsState = {
@@ -179,12 +371,48 @@ function createModStore() {
     return [...get(featureStore).disabled];
   }
 
-  /** Runs `call` and adopts its answer unless a newer call has started since. */
-  async function latest(call: () => Promise<ModsSnapshot>): Promise<ModsState> {
+  async function refresh(): Promise<ModsState> {
+    const token = generation.next();
+    current = { ...current, loading: true };
+    set(current);
+    try {
+      const snap = await invoke<ModsSnapshot>("cmd_mods_list", {
+        disabledFeatures: disabled(),
+      });
+      if (!generation.isCurrent(token)) return current;
+      lastSequence = typeof snap.sequence === "number" ? snap.sequence : 0;
+      return adopt({ ...snap, sequence: lastSequence });
+    } catch (error) {
+      if (!generation.isCurrent(token)) return current;
+      lastSequence = null;
+      return adopt(failClosedSnapshot(error));
+    }
+  }
+
+  async function applyDelta(delta: ModsDeltaEvent): Promise<ModsState> {
+    if (lastSequence === null || delta.sequence > lastSequence + 1) {
+      // Unhydrated or sequence gap detected: recover via full snapshot.
+      return refresh();
+    }
+    if (delta.sequence <= lastSequence) {
+      // Already applied (e.g. duplicate delivery from command return + event emit).
+      return current;
+    }
+    lastSequence = delta.sequence;
+    return adopt(mergeDeltaIntoState(current, delta));
+  }
+
+  /**
+   * Runs a delta-returning command and applies it unless superseded by a newer
+   * call. A rejected command still clears `loading` when it is the newest call,
+   * so a superseded refresh cannot leave the pane spinning.
+   */
+  async function mutate(call: () => Promise<ModsDeltaEvent>): Promise<ModsState> {
     const token = generation.next();
     try {
-      const snapshot = await call();
-      return generation.isCurrent(token) ? adopt(snapshot) : current;
+      const delta = await call();
+      if (!generation.isCurrent(token)) return current;
+      return applyDelta(delta);
     } catch (error) {
       if (generation.isCurrent(token) && current.loading) {
         current = { ...current, loading: false };
@@ -196,19 +424,8 @@ function createModStore() {
 
   return {
     subscribe,
-    async refresh(): Promise<ModsState> {
-      const token = generation.next();
-      current = { ...current, loading: true };
-      set(current);
-      try {
-        const snap = await invoke<ModsSnapshot>("cmd_mods_list", {
-          disabledFeatures: disabled(),
-        });
-        return generation.isCurrent(token) ? adopt(snap) : current;
-      } catch (error) {
-        return generation.isCurrent(token) ? adopt(failClosedSnapshot(error)) : current;
-      }
-    },
+    refresh,
+    applyDelta,
     /**
      * Re-reads the mods whenever Settings → Features changes, because whether a
      * mod is blocked by a feature it requires is decided against that list.
@@ -219,20 +436,20 @@ function createModStore() {
     ): () => void {
       const changed = featureChangeDetector();
       return source.subscribe(({ disabled: now }) => {
-        if (changed(now)) void this.refresh();
+        if (changed(now)) void refresh();
       });
     },
     install: (source: string) =>
-      latest(() =>
-        invoke<ModsSnapshot>("cmd_mods_install", { source, disabledFeatures: disabled() }),
+      mutate(() =>
+        invoke<ModsDeltaEvent>("cmd_mods_install", { source, disabledFeatures: disabled() }),
       ),
     /**
      * Turning a mod on carries the content hash the person was shown; the app
      * refuses it when the files have changed since.
      */
     setEnabled: (modId: string, enabled: boolean, expectedSha256?: string) =>
-      latest(() =>
-        invoke<ModsSnapshot>("cmd_mods_set_enabled", {
+      mutate(() =>
+        invoke<ModsDeltaEvent>("cmd_mods_set_enabled", {
           modId,
           enabled,
           expectedSha256: expectedSha256 ?? null,
@@ -240,20 +457,20 @@ function createModStore() {
         }),
       ),
     uninstall: (modId: string) =>
-      latest(() =>
-        invoke<ModsSnapshot>("cmd_mods_uninstall", { modId, disabledFeatures: disabled() }),
+      mutate(() =>
+        invoke<ModsDeltaEvent>("cmd_mods_uninstall", { modId, disabledFeatures: disabled() }),
       ),
     approveConsent: (modId: string, sha256: string) =>
-      latest(() =>
-        invoke<ModsSnapshot>("cmd_mods_approve_consent", {
+      mutate(() =>
+        invoke<ModsDeltaEvent>("cmd_mods_approve_consent", {
           modId,
           sha256,
           disabledFeatures: disabled(),
         }),
       ),
     setSafeMode: (enabled: boolean, reason?: string) =>
-      latest(() =>
-        invoke<ModsSnapshot>("cmd_mods_safe_mode", {
+      mutate(() =>
+        invoke<ModsDeltaEvent>("cmd_mods_safe_mode", {
           enabled,
           reason: reason ?? null,
           disabledFeatures: disabled(),

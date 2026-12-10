@@ -1,10 +1,38 @@
+use super::registry::ModRegistry;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Component, Path};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Runtime};
 
 pub const EVENT_MODS_CHANGED: &str = "waylode:mods-changed";
+
+/// Returns the sorted, deduplicated mod directory names touched by `event`,
+/// ignoring `state.json`, `state.json.tmp`, `state.json.bak`, and dot-prefixed
+/// entries (such as staging directories or OS metadata).
+pub fn classify_event_mod_ids(root_dir: &Path, event: &Event) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    for path in &event.paths {
+        let Ok(rel) = path.strip_prefix(root_dir) else {
+            continue;
+        };
+        let Some(Component::Normal(first)) = rel.components().next() else {
+            continue;
+        };
+        let Some(name) = first.to_str() else {
+            continue;
+        };
+        if name.starts_with('.')
+            || matches!(name, "state.json" | "state.json.tmp" | "state.json.bak")
+        {
+            continue;
+        }
+        ids.insert(name.to_string());
+    }
+    ids.into_iter().collect()
+}
 
 /// A burst of file events is one change: the first event of a burst is
 /// announced at once, and once the directory has been quiet for `quiet` the
@@ -80,11 +108,16 @@ pub struct ModWatcher {
 }
 
 impl ModWatcher {
-    pub fn start<R: Runtime>(app: AppHandle<R>, root_dir: &Path) -> Result<Self, String> {
+    pub fn start<R: Runtime>(
+        app: AppHandle<R>,
+        root_dir: &Path,
+        registry: Arc<Mutex<ModRegistry>>,
+    ) -> Result<Self, String> {
         if super::is_safe_mode() {
             return Err("Mods directory watcher disabled in Safe Mode".into());
         }
         std::fs::create_dir_all(root_dir).map_err(|e| e.to_string())?;
+        let watch_root = root_dir.to_path_buf();
         let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
         let mut watcher = notify::recommended_watcher(move |res| {
             let _ = tx.send(res);
@@ -99,25 +132,56 @@ impl ModWatcher {
         // watcher (tests/supervised_threads.rs).
         crate::supervisor::spawn_once("waylode-mod-watcher", "mod watcher", move || {
             let mut debounce = Debouncer::new(Duration::from_millis(350));
+            let mut dirty_mods: BTreeSet<String> = BTreeSet::new();
+
+            let flush_dirty = |dirty: &mut BTreeSet<String>| {
+                if dirty.is_empty() || super::is_safe_mode() {
+                    dirty.clear();
+                    return;
+                }
+                let ids: Vec<String> = std::mem::take(dirty).into_iter().collect();
+                let delta = {
+                    let mut reg = registry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    reg.sync_mod_ids(&ids, None)
+                };
+                if let Some(delta) = delta {
+                    let _ = app.emit(EVENT_MODS_CHANGED, &delta);
+                }
+            };
+
             loop {
                 let received = match debounce.wait(Instant::now()) {
                     Some(wait) => rx.recv_timeout(wait),
                     None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 };
                 let announce = match received {
-                    Ok(res) => {
-                        res.is_ok() && !super::is_safe_mode() && debounce.event(Instant::now())
+                    Ok(Ok(event)) => {
+                        if super::is_safe_mode() {
+                            false
+                        } else {
+                            let mod_ids = classify_event_mod_ids(&watch_root, &event);
+                            if mod_ids.is_empty() {
+                                // Ignore state.json, state.json.tmp, state.json.bak, and dot-files.
+                                false
+                            } else {
+                                dirty_mods.extend(mod_ids);
+                                debounce.event(Instant::now())
+                            }
+                        }
                     }
+                    Ok(Err(_)) => false,
                     Err(RecvTimeoutError::Timeout) => debounce.quiet_elapsed(Instant::now()),
                     Err(RecvTimeoutError::Disconnected) => {
-                        if debounce.flush() && !super::is_safe_mode() {
-                            let _ = app.emit(EVENT_MODS_CHANGED, ());
+                        if debounce.flush() {
+                            flush_dirty(&mut dirty_mods);
                         }
                         break;
                     }
                 };
                 if announce {
-                    let _ = app.emit(EVENT_MODS_CHANGED, ());
+                    flush_dirty(&mut dirty_mods);
                 }
             }
         })
@@ -130,11 +194,51 @@ impl ModWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use notify::EventKind;
+    use std::path::PathBuf;
 
     const QUIET: Duration = Duration::from_millis(350);
 
     fn ms(base: Instant, n: u64) -> Instant {
         base + Duration::from_millis(n)
+    }
+
+    fn event_with_paths(paths: Vec<PathBuf>) -> Event {
+        Event {
+            kind: EventKind::Any,
+            paths,
+            attrs: Default::default(),
+        }
+    }
+
+    #[test]
+    fn state_json_and_backup_writes_are_excluded_from_watcher_events() {
+        let root = Path::new("/tmp/waylode-mods");
+        let state_event = event_with_paths(vec![
+            root.join("state.json"),
+            root.join("state.json.tmp"),
+            root.join("state.json.bak"),
+            root.join(".staging-123/manifest.json"),
+        ]);
+        assert!(
+            classify_event_mod_ids(root, &state_event).is_empty(),
+            "state.json* and dot-prefixed entries must never trigger mod reloads"
+        );
+    }
+
+    #[test]
+    fn classifies_only_the_modified_mod_directories() {
+        let root = Path::new("/tmp/waylode-mods");
+        let event = event_with_paths(vec![
+            root.join("nord-theme/theme.css"),
+            root.join("nord-theme/manifest.json"),
+            root.join("state.json"),
+            root.join("compact-cards/styles/main.css"),
+        ]);
+        assert_eq!(
+            classify_event_mod_ids(root, &event),
+            vec!["compact-cards".to_string(), "nord-theme".to_string()]
+        );
     }
 
     #[test]

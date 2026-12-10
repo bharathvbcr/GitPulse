@@ -577,9 +577,13 @@ pub fn run() {
             workbench::agy_plugin::apply_from_settings();
             if !mods::is_safe_mode() {
                 if let Ok(root) = mods::mods_root_dir() {
-                    if let Ok(w) = mods::watcher::ModWatcher::start(app.handle().clone(), &root) {
-                        use tauri::Manager as _;
-                        let mods_state = app.state::<mods::ModsState>();
+                    use tauri::Manager as _;
+                    let mods_state = app.state::<mods::ModsState>();
+                    if let Ok(w) = mods::watcher::ModWatcher::start(
+                        app.handle().clone(),
+                        &root,
+                        std::sync::Arc::clone(&mods_state.registry),
+                    ) {
                         let mut guard = mods_state
                             .watcher
                             .lock()
