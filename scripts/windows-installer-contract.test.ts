@@ -86,5 +86,32 @@ describe("Windows installer upgrade continuity", () => {
     expect(clearErrors).toBeGreaterThan(initRc);
     expect(execUninst).toBeGreaterThan(clearErrors);
     expect(checkNoErrors).toBeGreaterThan(execUninst);
+
+    // Pre-install must fall back to $R0 (UninstallString) when manufacturer keys
+    // are absent, and check HKLM uninstall entries for machine-wide GitPulse installs.
+    expect(hookText).toContain("StrCpy $R3 $R0");
+    expect(hookText).toContain('\\uninstall.exe');
+    expect(hookText).toContain('HKLM "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GitPulse"');
+    expect(hookText).toContain('EnumRegKey $R4 HKLM "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall"');
+
+    // NSIS uninstall hooks must stop all auxiliary helper daemons before file removal
+    // and clean up Waylode and legacy GitPulse autostart registry keys.
+    expect(hookText).toContain("!macro NSIS_HOOK_PREUNINSTALL");
+    expect(hookText).toContain("!macro NSIS_HOOK_POSTUNINSTALL");
+    expect(hookText).toContain("wayloded.exe");
+    expect(hookText).toContain("waylode-mcp.exe");
+    expect(hookText).toContain("waylode-ptyd.exe");
+    expect(hookText).toContain(
+      'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "Waylode"',
+    );
+    expect(hookText).toContain(
+      'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run" "Waylode"',
+    );
+    expect(hookText).toContain(
+      'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "GitPulse"',
+    );
+    expect(hookText).toContain(
+      'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run" "GitPulse"',
+    );
   });
 });

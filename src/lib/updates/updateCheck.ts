@@ -228,12 +228,28 @@ export function describeInstallGuidance(result: UpdateCheck): InstallGuidance | 
         steps:
           "Beta releases omit .rpm bundles because RPM forbids hyphens in version numbers. Use the Linux AppImage from GitHub Releases to test this beta, or stay on stable for .rpm upgrades.",
       };
+    case "windows_nsis":
+      return {
+        title: "Upgrade Windows NSIS installation",
+        steps: asset
+          ? `Download ${asset} from GitHub Releases, verify its SHA-256 checksum, and run the NSIS setup executable to upgrade in place.`
+          : "Download the matching Windows -setup.exe installer from GitHub Releases, verify its SHA-256 checksum, and run it to upgrade in place.",
+      };
+    case "windows_msi":
+      return {
+        title: "Upgrade Windows MSI installation",
+        steps: asset
+          ? `Download ${asset} from GitHub Releases, verify its SHA-256 checksum, and run the .msi package to upgrade in place.`
+          : "Download the matching Windows .msi package from GitHub Releases, verify its SHA-256 checksum, and run it to upgrade in place.",
+      };
     case "windows_installer":
       return {
         title: "Upgrade on Windows",
         steps: asset
-          ? `Download ${asset} (or the matching .msi) from GitHub Releases, verify its SHA-256 checksum, and run the installer to upgrade in place.`
-          : "Download the Windows installer from GitHub Releases, verify its SHA-256 checksum, and run it to upgrade in place.",
+          ? `Download ${asset} from GitHub Releases, verify its SHA-256 checksum, and run it to upgrade in place.`
+          : "Download the matching Windows installer (.msi or -setup.exe) from GitHub Releases, verify its SHA-256 checksum, and run it to upgrade in place.",
+        warning:
+          "Waylode could not determine whether this installation used the .msi package or the -setup.exe installer. Choose the same package format as your current installation to avoid duplicate Waylode entries in Installed Apps.",
       };
     case "dev_build":
       return {

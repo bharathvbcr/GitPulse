@@ -1,13 +1,29 @@
-; NSIS pre-install hook for Waylode.
-; Cleans up a prior GitPulse NSIS (-setup.exe) installation before installing
-; Waylode so Add/Remove Programs does not retain a duplicate "GitPulse" entry.
+; NSIS install and uninstall hooks for Waylode.
+; - Pre-install stops running Waylode helper daemons, migrates legacy GitPulse
+;   autostart state, cleans up a prior GitPulse NSIS (-setup.exe) installation
+;   (via manufacturer keys or UninstallString fallback), and detects machine-wide
+;   HKLM GitPulse NSIS/MSI installations so they are surfaced safely.
+; - Pre-uninstall and post-uninstall stop running helper daemons and delete
+;   HKCU Run and StartupApproved\Run autostart values for Waylode and any
+;   leftover GitPulse registrations.
 ; Covers both pre-rename bundle identifiers:
 ;   - dev.vbcr.gitpulse     (MANUFACTURER=vbcr     -> HKCU\Software\vbcr\GitPulse)
 ;   - com.gitpulse.desktop  (MANUFACTURER=gitpulse -> HKCU\Software\gitpulse\GitPulse)
-; Preserves launch-at-login by migrating HKCU\...\Run\GitPulse -> Run\Waylode
-; before invoking the legacy uninstaller (which would otherwise delete it).
-; User profile data (%APPDATA%\GitPulse) and WebView2 data (%LOCALAPPDATA%\dev.vbcr.gitpulse)
-; are preserved for Waylode's first-run migration.
+; User profile data (%APPDATA%\GitPulse, %APPDATA%\Waylode) and WebView2 data
+; (%LOCALAPPDATA%\dev.vbcr.gitpulse) are preserved during upgrades and default uninstalls.
+
+; Stop auxiliary Waylode helper daemons so binaries can be upgraded or removed cleanly.
+!macro WAYLODE_STOP_HELPER_DAEMONS
+  Push $R0
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /T /IM wayloded.exe'
+  Pop $R0
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /T /IM waylode-mcp.exe'
+  Pop $R0
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /T /IM waylode-ptyd.exe'
+  Pop $R0
+  ClearErrors
+  Pop $R0
+!macroend
 
 !macro NSIS_HOOK_PREINSTALL
   Push $R0
@@ -20,6 +36,9 @@
   Push $R7
   Push $R8
   Push $R9
+
+  ; Stop running helper daemons before upgrading binaries.
+  !insertmacro WAYLODE_STOP_HELPER_DAEMONS
 
   ; Migrate Windows autostart BEFORE running the legacy uninstaller (which deletes Run\GitPulse).
   ; Respect Windows 10/11 StartupApproved\Run disabled state (odd first byte of REG_BINARY)
@@ -65,6 +84,24 @@
       ReadRegStr $R1 HKCU "Software\gitpulse\GitPulse" ""
     ${EndIf}
 
+    ; Fall back to deriving the legacy install directory from $R0 (UninstallString)
+    ; when both manufacturer registry keys are absent.
+    ${If} $R1 == ""
+      StrCpy $R3 $R0
+      StrCpy $R4 $R3 1
+      ${If} $R4 == '"'
+        StrCpy $R3 $R3 "" 1
+      ${EndIf}
+      StrCpy $R4 $R3 1 -1
+      ${If} $R4 == '"'
+        StrCpy $R3 $R3 -1
+      ${EndIf}
+      StrCpy $R4 $R3 "" -14
+      ${If} $R4 == "\uninstall.exe"
+        StrCpy $R1 $R3 -14
+      ${EndIf}
+    ${EndIf}
+
     ${If} $R1 != ""
       ${If} ${FileExists} "$R1\uninstall.exe"
         ; Run the legacy uninstaller silently in-place (_?= keeps ExecWait synchronous;
@@ -84,17 +121,63 @@
         StrCpy $R2 "0"
       ${EndIf}
 
-      ; Only wipe Uninstall\GitPulse when no legacy uninstaller failed in place,
-      ; so a broken uninstall never leaves orphaned binaries without an entry.
+      ; Only wipe Uninstall\GitPulse when no legacy uninstaller failed in place
+      ; and no legacy binary remains, so a broken uninstall never leaves orphaned binaries.
       ${IfNot} ${Errors}
       ${AndIf} $R2 == "0"
       ${AndIfNot} ${FileExists} "$R1\uninstall.exe"
+      ${AndIfNot} ${FileExists} "$R1\gitpulse.exe"
         DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\GitPulse"
         DeleteRegKey HKCU "Software\vbcr\GitPulse"
         DeleteRegKey /ifempty HKCU "Software\vbcr"
         DeleteRegKey HKCU "Software\gitpulse\GitPulse"
         DeleteRegKey /ifempty HKCU "Software\gitpulse"
       ${EndIf}
+    ${ElseIf} $R3 != ""
+    ${AndIf} ${FileExists} "$R3"
+      ; Non-standard UninstallString executable path: run silently and only clear
+      ; Uninstall\GitPulse if it exits cleanly with status 0 and removes itself.
+      StrCpy $R2 "1"
+      ClearErrors
+      ExecWait '"$R3" /S' $R2
+      ${IfNot} ${Errors}
+      ${AndIf} $R2 == "0"
+      ${AndIfNot} ${FileExists} "$R3"
+        DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\GitPulse"
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+
+  ; Detect machine-wide legacy GitPulse installations (NSIS or MSI) in HKLM.
+  ; A per-user NSIS installer cannot safely elevate to uninstall HKLM packages
+  ; or remove HKLM keys, so surface detected entries without silently skipping them.
+  StrCpy $R7 "0"
+  ReadRegStr $R8 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\GitPulse" "UninstallString"
+  ${If} $R8 != ""
+    StrCpy $R7 "1"
+    DetailPrint "Detected machine-wide GitPulse NSIS installation in HKLM."
+  ${Else}
+    StrCpy $R3 0
+    ${Do}
+      EnumRegKey $R4 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall" $R3
+      ${If} $R4 == ""
+        ${ExitDo}
+      ${EndIf}
+      ReadRegStr $R5 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\$R4" "DisplayName"
+      ${If} $R5 == "GitPulse"
+        ReadRegStr $R6 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\$R4" "UninstallString"
+        ${If} $R6 != ""
+          StrCpy $R7 "1"
+          DetailPrint "Detected machine-wide GitPulse installation in HKLM ($R4)."
+          ${ExitDo}
+        ${EndIf}
+      ${EndIf}
+      IntOp $R3 $R3 + 1
+    ${Loop}
+  ${EndIf}
+  ${If} $R7 == "1"
+    ${IfNot} ${Silent}
+      MessageBox MB_OK|MB_ICONINFORMATION "A machine-wide GitPulse installation was detected. To avoid duplicate entries in Installed Apps, uninstall GitPulse from Windows Settings (or run the Waylode .msi installer to upgrade an MSI installation in place)."
     ${EndIf}
   ${EndIf}
 
@@ -108,4 +191,25 @@
   Pop $R2
   Pop $R1
   Pop $R0
+!macroend
+
+; Remove Waylode and any leftover legacy GitPulse login autostart values from HKCU.
+!macro WAYLODE_CLEANUP_AUTOSTART
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Waylode"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "Waylode"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "GitPulse"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "GitPulse"
+  ClearErrors
+!macroend
+
+!macro NSIS_HOOK_PREUNINSTALL
+  ; Stop running helper daemons before file removal and clear HKCU autostart keys.
+  ; User profile data (%APPDATA%\Waylode and %APPDATA%\GitPulse) is preserved.
+  !insertmacro WAYLODE_STOP_HELPER_DAEMONS
+  !insertmacro WAYLODE_CLEANUP_AUTOSTART
+!macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  ; Ensure no Waylode or legacy GitPulse autostart entries remain after uninstall.
+  !insertmacro WAYLODE_CLEANUP_AUTOSTART
 !macroend
