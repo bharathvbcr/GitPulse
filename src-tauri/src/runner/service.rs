@@ -149,6 +149,11 @@ pub struct StartRequest<'a> {
     /// A sign-in account picked for this start, on a host that uses the Mac's
     /// sign-in; `None` uses the host's own choice.
     pub signin_account: Option<&'a str>,
+    /// Whether this start came from an interactive desktop UI action that may
+    /// prompt the person via a native confirmation dialog when approval is
+    /// missing, swept, or needs a re-ask. Non-interactive, automated, MCP, and
+    /// task-board callers must keep this `false` so launches fail closed.
+    pub interactive: bool,
 }
 
 struct Shared {
@@ -2574,6 +2579,96 @@ impl RunnerService {
         accounts.join(" and ")
     }
 
+    /// Verifies that `runner` holds a currently valid approval before a session
+    /// starts (or a task target is checked). Always sweeps expired, host-key-changed,
+    /// and target-changed approvals first, then checks the live remote folder via
+    /// `read_folder` (`folder_identity.v1.sh`) and `RemoteApproval::verdict`.
+    ///
+    /// When no approval returns `Verdict::Valid`:
+    /// - If `interactive` is `true`, prompts via `Store::grant_confirmed` through
+    ///   `self.deps().confirm` with the freshly probed `current` identity.
+    /// - If `interactive` is `false`, fails closed without invoking `confirm`.
+    fn ensure_launch_approval(
+        &self,
+        runner: &Runner,
+        current: &mut approval::Current,
+        now: i64,
+        interactive: bool,
+    ) -> Result<String, RunnerError> {
+        let store = self.approvals()?;
+        store
+            .sweep(&runner.id, now, current)
+            .map_err(Self::approval_refusal)?;
+        let records = store
+            .for_runner(&runner.id)
+            .map_err(Self::approval_refusal)?
+            .items;
+        if !interactive && records.is_empty() {
+            return Err(refuse(
+                Code::RunnerNotReady,
+                "This runner does not have a valid approval. Approve the host in the Runners panel first.",
+            )
+            .into());
+        }
+        if records.is_empty() && current.host_key_set.is_empty() {
+            return Err(refuse(
+                Code::InvalidConfig,
+                "This host has no pinned host key, so an approval could not be checked later. \
+                 Pin its host key first.",
+            )
+            .into());
+        }
+        let home = self.read_folder(runner, None)?;
+        current.remote = Some(home.clone());
+        if let Some(valid) = records
+            .iter()
+            .find(|record| record.verdict(now, current) == approval::Verdict::Valid)
+        {
+            return Ok(valid.id());
+        }
+        for record in records
+            .iter()
+            .filter(|record| record.remote_path != home.path)
+        {
+            if let Ok(stat) = self.read_folder(runner, Some(&record.remote_path)) {
+                let folder_current = approval::Current {
+                    host_key_set: current.host_key_set.clone(),
+                    resolved_target_hash: current.resolved_target_hash.clone(),
+                    remote: Some(stat),
+                };
+                if record.verdict(now, &folder_current) == approval::Verdict::Valid {
+                    return Ok(record.id());
+                }
+            }
+        }
+        if !interactive {
+            return Err(refuse(
+                Code::RunnerNotReady,
+                "This runner's approval is no longer valid and must be re-confirmed in the Runners panel.",
+            )
+            .into());
+        }
+        let tier = records
+            .iter()
+            .find(|record| record.remote_path == home.path)
+            .map(|record| record.tier)
+            .unwrap_or(Tier::Host);
+        let display = Self::approval_display(runner);
+        let granted = store
+            .grant_confirmed(
+                &GrantRequest {
+                    runner_id: &runner.id,
+                    display: &display,
+                    tier,
+                },
+                current,
+                now,
+                &*self.deps().confirm,
+            )
+            .map_err(Self::approval_refusal)?;
+        Ok(granted.id())
+    }
+
     /// The Mac's token for a start on `runner`, when the person opted that host
     /// in and the approval holds right now; `None` when they did not, and
     /// nothing is asked of the host or the Keychain then.
@@ -2600,6 +2695,7 @@ impl RunnerService {
         launcher: &str,
         requested: Option<&str>,
         current: &approval::Current,
+        interactive: bool,
     ) -> Result<Option<(mac_signin::Token, String)>, RunnerError> {
         let requested = Self::signin_account_name(requested)?;
         let not_opted_in = || -> RunnerError {
@@ -2663,6 +2759,18 @@ impl RunnerService {
             {
                 Some(record) => (Some(name), *record),
                 None => {
+                    if !interactive {
+                        return Err(refuse(
+                            Code::RunnerNotReady,
+                            format!(
+                                "This host is confirmed for {} only, and cannot prompt for {} in a \
+                                 non-interactive start.",
+                                Self::confirmed_accounts_text(&holders),
+                                mac_signin::account_text(Some(name))
+                            ),
+                        )
+                        .into());
+                    }
                     let message = format!(
                         "{}\n\nThis host is confirmed for {} only. Waylode will hand {} to \
                          the Claude agent you are starting now, and asks again the next time.\n\n{}",
@@ -2872,6 +2980,8 @@ impl RunnerService {
         let file = self.load()?;
         let runner = Self::runner_in(&file, runner_id)?;
         Self::ready_tools(runner, launcher)?;
+        let mut current = self.current_identity(runner)?;
+        self.ensure_launch_approval(runner, &mut current, self.now_ms(), false)?;
         Ok(runner.label.clone())
     }
 
@@ -3041,23 +3151,42 @@ impl RunnerService {
         };
         // The host as it is now, read once and before anything is sent (the
         // snapshot was already checked, so a refused send still opens nothing):
-        // the Mac sign-in check and the session's placement share this one
-        // reading, and a host that cannot be read, or one set to use the Mac's
-        // sign-in with no token to give it, refuses the start here with
-        // nothing left on the runner.
+        // the Mac sign-in check, local bundle preparation, launch approval
+        // gate, and the session's placement share this one reading. Any
+        // refusal or declined dialog cleans up the hidden snapshot ref here
+        // before `record_starting`, `attempt.claim`, and `send_work`.
+        let interactive = request.interactive && request.attempt.is_none();
         let settled = self
             .current_identity(&runner)
             .map_err(RunnerError::from)
-            .and_then(|current| {
-                self.mac_signin_for_start(
+            .and_then(|mut current| {
+                let mac = self.mac_signin_for_start(
                     &runner,
                     request.launcher,
                     request.signin_account,
                     &current,
-                )
-                .map(|mac| (current, mac))
+                    interactive,
+                )?;
+                let sign_in = if mac.is_some() {
+                    SignIn::MacToken
+                } else {
+                    SignIn::Host
+                };
+                let local = self.prepare_local(
+                    &repo,
+                    &tools,
+                    &sid,
+                    built.as_ref(),
+                    request.launcher,
+                    &flags,
+                    prompt.is_some(),
+                    sign_in,
+                )?;
+                let launch_approval_id =
+                    self.ensure_launch_approval(&runner, &mut current, now, interactive)?;
+                Ok((current, launch_approval_id, mac, sign_in, local))
             });
-        let (current, mac) = match settled {
+        let (current, launch_approval_id, mac, sign_in, local) = match settled {
             Ok(settled) => settled,
             Err(error) => {
                 if let Err(cleanup) = git_out(&repo, &["update-ref", "-d", &hidden]) {
@@ -3066,52 +3195,35 @@ impl RunnerService {
                 return Err(error);
             }
         };
-        let sign_in = if mac.is_some() {
-            SignIn::MacToken
-        } else {
-            SignIn::Host
-        };
         // No look at the runner counts against this session while it starts.
         let _starting = InFlight::enter(&self.shared.starting, &sid);
-        let sent = match self.prepare_local(
-            &repo,
-            &tools,
-            &sid,
-            built.as_ref(),
-            request.launcher,
-            &flags,
-            prompt.is_some(),
-            sign_in,
-        ) {
-            // The session is recorded `Starting` and then the attempt claimed,
-            // once everything is built and checked and before anything is
-            // sent: a claim the store refuses (the task changed, the checkout
-            // moved) has opened no connection, and a claimed attempt always
-            // has a session on record that reconciliation can see.
-            Ok(local) => match self
-                .record_starting(&runner.id, &session, now)
-                .map_err(RunnerError::from)
-                .and_then(|()| match request.attempt {
-                    Some(attempt) => attempt.claim(&sid).map_err(RunnerError::from),
-                    None => Ok(()),
-                }) {
-                Err(error) => Err(SendFailure::Local(error)),
-                Ok(()) => self
-                    .send_work(
-                        &local,
-                        &repo,
-                        &runner,
-                        &tools,
-                        &sid,
-                        &repo_key,
-                        &head,
-                        built.as_ref(),
-                        prompt,
-                        sign_in,
-                    )
-                    .map_err(SendFailure::Remote),
-            },
+        // The session is recorded `Starting` and then the attempt claimed,
+        // once everything is built and checked and before anything is
+        // sent: a claim the store refuses (the task changed, the checkout
+        // moved) sends nothing to the runner, and a claimed attempt always
+        // has a session on record that reconciliation can see.
+        let sent = match self
+            .record_starting(&runner.id, &session, now)
+            .map_err(RunnerError::from)
+            .and_then(|()| match request.attempt {
+                Some(attempt) => attempt.claim(&sid).map_err(RunnerError::from),
+                None => Ok(()),
+            }) {
             Err(error) => Err(SendFailure::Local(error)),
+            Ok(()) => self
+                .send_work(
+                    &local,
+                    &repo,
+                    &runner,
+                    &tools,
+                    &sid,
+                    &repo_key,
+                    &head,
+                    built.as_ref(),
+                    prompt,
+                    sign_in,
+                )
+                .map_err(SendFailure::Remote),
         };
         // The snapshot's ref only kept its objects alive while they were built
         // and uploaded; the runner has them now (or the start failed).
@@ -3186,7 +3298,7 @@ impl RunnerService {
         // The agent's pane is now waiting on the token pipe: hand the Mac's
         // sign-in over, once, to it alone. A failure closes the pipe (the agent
         // never starts signed out) and says so; the tab it opened shows it.
-        if let Some((token, approval_id)) = &mac {
+        if let Some((token, _)) = &mac {
             if let Err(error) = self.deliver_mac_signin(&runner, &sid, token) {
                 return Err(refuse(
                     Code::RemoteFailed,
@@ -3201,9 +3313,17 @@ impl RunnerService {
                 )
                 .into());
             }
-            if let Ok(store) = self.approvals() {
-                if let Err(error) = store.touch(approval_id, self.now_ms()) {
-                    log::warn!(target: "runner", "the approval's last use was not recorded: {}", error.message());
+        }
+        if let Ok(store) = self.approvals() {
+            let touched_at = self.now_ms();
+            if let Err(error) = store.touch(&launch_approval_id, touched_at) {
+                log::warn!(target: "runner", "the approval's last use was not recorded: {}", error.message());
+            }
+            if let Some((_, approval_id)) = &mac {
+                if approval_id != &launch_approval_id {
+                    if let Err(error) = store.touch(approval_id, touched_at) {
+                        log::warn!(target: "runner", "the approval's last use was not recorded: {}", error.message());
+                    }
                 }
             }
         }

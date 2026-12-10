@@ -221,6 +221,7 @@ pub async fn cmd_runner_start<R: tauri::Runtime>(
                     prompt: prompt.as_deref(),
                     attempt: None,
                     signin_account: signin_account.as_deref(),
+                    interactive: true,
                 },
                 &spawner,
             )

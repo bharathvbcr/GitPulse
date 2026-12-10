@@ -423,6 +423,7 @@ impl World {
                     acknowledged: false,
                     prompt: Some("Please add tests"),
                     attempt: None,
+                    interactive: true,
                 },
                 spawner,
             )
@@ -552,10 +553,9 @@ fn status_without_ledger(repo: &Path) -> String {
 #[cfg(unix)]
 #[test]
 fn move_work_start_bring_back_lands_in_quarantine() {
-    let w = World::new();
+    let (w, runner) = pinned_world();
     let repo = laptop();
     let r = repo.path();
-    let runner = w.add();
     let branch_refs = |r: &Path| {
         lgit(
             r,
@@ -679,10 +679,9 @@ fn move_work_start_bring_back_lands_in_quarantine() {
 #[cfg(unix)]
 #[test]
 fn unpushed_commits_and_untracked_files_arrive_uncommitted_on_the_runner() {
-    let w = World::new();
+    let (w, runner) = pinned_world();
     let repo = laptop();
     let r = repo.path();
-    let runner = w.add();
     let spawner = Recorder::new();
     let sid = w.start(r, &runner, &spawner).unwrap();
 
@@ -995,10 +994,9 @@ fn a_detached_unreferenced_head_refuses_start() {
 #[cfg(unix)]
 #[test]
 fn no_runner_ref_lands_in_refs_remotes_and_no_remote_entry_is_written() {
-    let w = World::new();
+    let (w, runner) = pinned_world();
     let repo = laptop();
     let r = repo.path();
-    let runner = w.add();
     let remotes_before = lgit(
         r,
         &[
@@ -1046,9 +1044,8 @@ fn no_runner_ref_lands_in_refs_remotes_and_no_remote_entry_is_written() {
 #[cfg(unix)]
 #[test]
 fn bypass_preapproved_and_auto_review_are_refused_on_a_runner() {
-    let w = World::new();
+    let (w, runner) = pinned_world();
     let repo = laptop();
-    let runner = w.add();
     let before = w.log().len();
     for mode in ["bypass", "preapproved", "auto_review"] {
         for acknowledged in [false, true] {
@@ -1062,6 +1059,7 @@ fn bypass_preapproved_and_auto_review_are_refused_on_a_runner() {
                     acknowledged,
                     prompt: None,
                     attempt: None,
+                    interactive: true,
                 },
                 &Recorder::new(),
             );
@@ -1085,6 +1083,7 @@ fn bypass_preapproved_and_auto_review_are_refused_on_a_runner() {
                 acknowledged: false,
                 prompt: None,
                 attempt: None,
+                interactive: true,
             },
             &Recorder::new(),
         );
@@ -1231,6 +1230,7 @@ fn assert_entry_points_refused_off_platform(w: &World, t: &Targets<'_>) {
                 acknowledged: true,
                 prompt: None,
                 attempt: None,
+                interactive: false,
             },
             &Recorder::new(),
         )),
@@ -1847,9 +1847,8 @@ fn sessions_report_liveness_and_an_unreachable_runner_is_unknown_never_ended() {
 #[cfg(unix)]
 #[test]
 fn reconnect_attaches_a_live_session_and_refuses_an_ended_one() {
-    let mut w = World::new();
+    let (mut w, runner) = pinned_world();
     let repo = laptop();
-    let runner = w.add();
     let spawner = Recorder::new();
     let sid = w.start(repo.path(), &runner, &spawner).unwrap();
     let first = spawner.last();
@@ -1890,9 +1889,8 @@ fn reconnect_attaches_a_live_session_and_refuses_an_ended_one() {
 #[cfg(unix)]
 #[test]
 fn a_start_whose_tab_cannot_open_keeps_the_prepared_session() {
-    let w = World::new();
+    let (w, runner) = pinned_world();
     let repo = laptop();
-    let runner = w.add();
     let spawner = Recorder::new();
     spawner.fail.store(true, Ordering::SeqCst);
     let error = w.start(repo.path(), &runner, &spawner).unwrap_err();
@@ -1966,9 +1964,8 @@ fn removing_an_unreachable_runner_with_open_sessions_says_it_could_not_check() {
 #[cfg(unix)]
 #[test]
 fn cleanup_refuses_while_live_asks_for_unreturned_work_and_removes_the_files() {
-    let mut w = World::new();
+    let (mut w, runner) = pinned_world();
     let repo = laptop();
-    let runner = w.add();
     let spawner = Recorder::new();
     let sid = w.start(repo.path(), &runner, &spawner).unwrap();
     let checkout = w.runner_dir("mini").join("worktrees").join(&sid);
@@ -2018,13 +2015,12 @@ fn cleanup_refuses_while_live_asks_for_unreturned_work_and_removes_the_files() {
 #[cfg(unix)]
 #[test]
 fn bring_back_refuses_when_the_runner_changed_nothing_or_the_base_is_gone() {
-    let w = World::new();
+    let (w, runner) = pinned_world();
     let repo = laptop();
     let r = repo.path();
     // Commit everything so the runner's checkout starts clean.
     git_in(r, &["add", "-A"]);
     git_in(r, &["commit", "-m", "all in"]);
-    let runner = w.add();
     let sid = w.start(r, &runner, &Recorder::new()).unwrap();
     let error = w.service.bring_back(&sid).unwrap_err();
     assert_eq!(error.code(), Some(Code::SnapshotRefused));
@@ -2069,6 +2065,7 @@ fn an_unknown_runner_or_session_is_named() {
                 acknowledged: false,
                 prompt: None,
                 attempt: None,
+                interactive: false,
             },
             &Recorder::new()
         )),
@@ -2091,9 +2088,8 @@ fn an_unknown_runner_or_session_is_named() {
 #[cfg(unix)]
 #[test]
 fn activity_reports_what_the_provisioning_seam_needs() {
-    let w = World::new();
+    let (w, runner) = pinned_world();
     let repo = laptop();
-    let runner = w.add();
     assert_eq!(w.service.activity(&runner.id).unwrap().live_sessions, 0);
     w.start(repo.path(), &runner, &Recorder::new()).unwrap();
     let activity = w.service.activity(&runner.id).unwrap();
@@ -2345,9 +2341,8 @@ fn reconnect_refuses_a_session_whose_stop_is_pending() {
 #[cfg(unix)]
 #[test]
 fn the_tab_a_reconnect_opens_cannot_run_the_agent_again() {
-    let w = World::new();
+    let (w, runner) = pinned_world();
     let repo = laptop();
-    let runner = w.add();
     let spawner = Recorder::new();
     let sid = w.start(repo.path(), &runner, &spawner).unwrap();
     let tools = w.registry().runners[0].tools.clone().unwrap();
@@ -2361,7 +2356,7 @@ fn the_tab_a_reconnect_opens_cannot_run_the_agent_again() {
         let env = SshEnv {
             ssh: w.root().join("ssh"),
             config_file: None,
-            known_hosts_file: None,
+            known_hosts_file: Some(pinned_file(&w)),
             control_dir: None,
         };
         let argv = super::ssh::batch_argv(&env, "mini", &remote).unwrap();
@@ -2392,15 +2387,14 @@ fn the_tab_a_reconnect_opens_cannot_run_the_agent_again() {
 #[cfg(unix)]
 #[test]
 fn the_first_tab_sets_the_tmux_options_on_the_runner_socket_only() {
-    let w = World::new();
+    let (w, runner) = pinned_world();
     let repo = laptop();
-    let runner = w.add();
     let sid = w.start(repo.path(), &runner, &Recorder::new()).unwrap();
     let tools = w.registry().runners[0].tools.clone().unwrap();
     let env = SshEnv {
         ssh: w.root().join("ssh"),
         config_file: None,
-        known_hosts_file: None,
+        known_hosts_file: Some(pinned_file(&w)),
         control_dir: None,
     };
     let remote = super::ssh::attach_command(&tools.tmux, &sid).unwrap();
@@ -2448,6 +2442,7 @@ fn a_signed_out_claude_runner_signs_in_first_and_every_other_state_goes_straight
         ("3", None, false),
     ] {
         let w = World::new();
+        w.host_key("mini", HOST_KEY);
         std::fs::write(w.home("mini").join(".fake-claude-auth-exit"), exit).unwrap();
         let repo = laptop();
         let runner = w.add();
@@ -2480,7 +2475,7 @@ fn a_signed_out_claude_runner_signs_in_first_and_every_other_state_goes_straight
         let env = SshEnv {
             ssh: w.root().join("ssh"),
             config_file: None,
-            known_hosts_file: None,
+            known_hosts_file: Some(pinned_file(&w)),
             control_dir: None,
         };
         let argv = super::ssh::batch_argv(
@@ -2564,14 +2559,13 @@ fn the_bundle_limit_is_one_the_transfer_can_honour() {
 #[cfg(unix)]
 #[test]
 fn a_pack_program_path_with_a_space_reaches_the_runner_as_one_word() {
-    let w = World::new();
+    let (w, runner) = pinned_world();
     let repo = laptop();
     let r = repo.path();
     // Commit everything so the runner's checkout starts clean and a bring-back
     // gets as far as the fetch.
     git_in(r, &["add", "-A"]);
     git_in(r, &["commit", "-m", "all in"]);
-    let runner = w.add();
     let dir = w.root().join("runners/mini/bin sp");
     write_exec(
         &dir.join("git-receive-pack"),
@@ -2626,9 +2620,8 @@ fn a_pack_program_path_with_a_space_reaches_the_runner_as_one_word() {
 #[cfg(unix)]
 #[test]
 fn a_failed_final_save_removes_the_checkout_it_would_have_orphaned() {
-    let w = World::new();
+    let (w, runner) = pinned_world();
     let repo = laptop();
-    let runner = w.add();
     // The runner is removed from the registry while the work is on its way to
     // it: the work arrives on a machine that no record names, and the final
     // save finds no runner to put the session on.
@@ -2649,6 +2642,7 @@ fn a_failed_final_save_removes_the_checkout_it_would_have_orphaned() {
                     acknowledged: false,
                     prompt: Some("Please add tests"),
                     attempt: None,
+                    interactive: true,
                 },
                 &Recorder::new(),
             )
@@ -2680,10 +2674,9 @@ fn a_failed_final_save_removes_the_checkout_it_would_have_orphaned() {
 #[cfg(unix)]
 #[test]
 fn a_start_sweeps_hidden_snapshot_refs_that_no_running_session_holds() {
-    let w = World::new();
+    let (w, runner) = pinned_world();
     let repo = laptop();
     let r = repo.path();
-    let runner = w.add();
     let head = lgit(r, &["rev-parse", "HEAD"]);
     let stale = "refs/gitpulse/runner/r-0123456789ab/0123456789abcdef";
     let kept_sid = "fedcba9876543210";
@@ -2719,9 +2712,8 @@ fn a_start_sweeps_hidden_snapshot_refs_that_no_running_session_holds() {
 #[cfg(unix)]
 #[test]
 fn no_gitpulse_name_reaches_ssh_from_the_tab_or_from_gits_transport() {
-    let w = World::new();
+    let (w, runner) = pinned_world();
     let repo = laptop();
-    let runner = w.add();
     let spawner = Recorder::new();
     // The push goes through git's own ssh transport.
     w.start(repo.path(), &runner, &spawner).unwrap();
@@ -3026,9 +3018,11 @@ impl super::service::AttemptLink for MockAttempt {
 #[cfg(unix)]
 #[test]
 fn attempt_link_claims_before_send_and_abandons_on_failure() {
-    let w = World::new();
+    let (w, runner) = pinned_world();
+    w.service
+        .approval_grant(&runner.id, super::approval::Tier::Host, None)
+        .expect("approved");
     let repo = laptop();
-    let runner = w.add();
 
     let attempt_ok = MockAttempt {
         run_id: "run-ok".into(),
@@ -3048,6 +3042,7 @@ fn attempt_link_claims_before_send_and_abandons_on_failure() {
                 acknowledged: false,
                 prompt: Some("Run task"),
                 attempt: Some(&attempt_ok),
+                interactive: false,
             },
             &Recorder::new(),
         )
@@ -3064,7 +3059,7 @@ fn attempt_link_claims_before_send_and_abandons_on_failure() {
         abandoned: Mutex::new(None),
         fail_claim: AtomicBool::new(true),
     };
-    let before = w.connections();
+    let before = w.log().len();
     let err = w
         .service
         .start(
@@ -3077,12 +3072,19 @@ fn attempt_link_claims_before_send_and_abandons_on_failure() {
                 acknowledged: false,
                 prompt: Some("Run task"),
                 attempt: Some(&attempt_refused),
+                interactive: false,
             },
             &Recorder::new(),
         )
         .unwrap_err();
     assert_eq!(err.code(), Some(Code::SnapshotRefused));
-    assert_eq!(w.connections(), before, "claim failure opens no connection");
+    let after_calls = &w.log()[before..];
+    assert!(
+        after_calls
+            .iter()
+            .all(|(_, cmd)| cmd.is_empty() || cmd == "sh -s -- '-'"),
+        "claim failure sends no work to the runner: {after_calls:?}"
+    );
     assert!(attempt_refused.abandoned.lock().unwrap().is_some());
 }
 
@@ -5194,4 +5196,308 @@ fn turning_the_switch_off_forgets_the_account() {
     w.start(repo.path(), &runner, &tabs).unwrap();
     assert!(tabs.finish());
     assert_eq!(token_check(&w), token_proof(FAKE_TOKEN));
+}
+
+// ---------------------------------------------------------------- launch gate & inline re-approval
+
+#[cfg(unix)]
+#[test]
+fn interactive_start_grants_on_confirm_and_touches_approval_on_success() {
+    let (w, runner) = pinned_world();
+    let repo = laptop();
+    assert!(w.service.approval_list(None).unwrap().approvals.is_empty());
+
+    // First interactive start on an unapproved host prompts natively, saves
+    // the approval, and launches the session.
+    w.yes.store(true, Ordering::SeqCst);
+    let sid = w.start(repo.path(), &runner, &Recorder::new()).unwrap();
+    assert_eq!(w.asked().len(), 1, "native confirmation dialog opened once");
+    assert!(
+        w.asked()[0]
+            .1
+            .contains("Host keys it is pinned to:\nSHA256:"),
+        "dialog shows pinned host key fingerprint: {}",
+        w.asked()[0].1
+    );
+    let listed = w.service.approval_list(None).unwrap();
+    assert_eq!(listed.approvals.len(), 1);
+    let first_last_used = listed.approvals[0].last_used_at.clone();
+    assert_eq!(w.registry().runners[0].sessions.len(), 1);
+    assert_eq!(w.registry().runners[0].sessions[0].id, sid);
+
+    // Subsequent start after time passes reuses the valid approval without
+    // prompting again and extends `last_used_at` via `Store::touch`.
+    w.advance(60_000);
+    let asked_before = w.asked().len();
+    w.start(repo.path(), &runner, &Recorder::new()).unwrap();
+    assert_eq!(
+        w.asked().len(),
+        asked_before,
+        "valid approval does not re-prompt"
+    );
+    let after = w.service.approval_list(None).unwrap();
+    assert_eq!(after.approvals.len(), 1);
+    assert_ne!(
+        after.approvals[0].last_used_at, first_last_used,
+        "Store::touch extended last_used_at on successful launch"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_start_declined_refuses_and_cleans_up_snapshot_ref() {
+    let (w, runner) = pinned_world();
+    let repo = laptop();
+    w.yes.store(false, Ordering::SeqCst);
+
+    let err = w
+        .start(repo.path(), &runner, &Recorder::new())
+        .expect_err("declined");
+    assert_eq!(err.code(), Some(Code::Declined));
+    assert_eq!(w.asked().len(), 1, "native confirmation dialog opened");
+    assert!(
+        w.service.approval_list(None).unwrap().approvals.is_empty(),
+        "declining writes no approval"
+    );
+    assert!(
+        w.registry().runners[0].sessions.is_empty(),
+        "declining leaves no session in runners.json"
+    );
+    assert!(
+        !w.runner_dir("mini").join("worktrees").exists(),
+        "declining sends no worktrees to the runner"
+    );
+    let hidden_refs = lgit(
+        repo.path(),
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/gitpulse/runner",
+        ],
+    );
+    assert!(
+        hidden_refs.trim().is_empty(),
+        "temporary hidden snapshot ref was cleaned up: {hidden_refs}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn host_key_change_sweeps_stale_approval_and_prompts_with_new_key() {
+    let (w, runner) = pinned_world();
+    w.service
+        .approval_grant(&runner.id, super::approval::Tier::Host, None)
+        .expect("initial approval");
+    let old_dialog = w.asked()[0].1.clone();
+    w.asked.lock().unwrap().clear();
+    let repo = laptop();
+
+    // Rotate the host key on the host and in pinned known_hosts.
+    w.host_key("mini", OTHER_HOST_KEY);
+    std::fs::write(pinned_file(&w), format!("mini.test {OTHER_HOST_KEY}\n")).unwrap();
+
+    // Non-interactive start fails closed without invoking confirm, sweeping the stale record.
+    let err = w
+        .service
+        .start(
+            StartRequest {
+                signin_account: None,
+                repo_path: repo_text(&repo),
+                runner_id: &runner.id,
+                launcher: "claude",
+                permission_mode: Some("edit"),
+                acknowledged: false,
+                prompt: None,
+                attempt: None,
+                interactive: false,
+            },
+            &Recorder::new(),
+        )
+        .expect_err("non-interactive refused after host key change");
+    assert_eq!(err.code(), Some(Code::RunnerNotReady));
+    assert!(w.asked().is_empty(), "non-interactive never prompts");
+    assert!(
+        w.service.approval_list(None).unwrap().approvals.is_empty(),
+        "stale approval was swept"
+    );
+
+    // Interactive start declined refuses with Code::Declined and shows the new key.
+    w.yes.store(false, Ordering::SeqCst);
+    let declined = w
+        .start(repo.path(), &runner, &Recorder::new())
+        .expect_err("declined new host key");
+    assert_eq!(declined.code(), Some(Code::Declined));
+    assert_eq!(w.asked().len(), 1);
+    assert!(
+        w.asked()[0]
+            .1
+            .contains("Host keys it is pinned to:\nSHA256:")
+            && w.asked()[0].1 != old_dialog,
+        "dialog names the new pinned host key fingerprint: {}",
+        w.asked()[0].1
+    );
+    assert!(w.registry().runners[0].sessions.is_empty());
+
+    // Interactive start confirmed writes the new approval and launches.
+    w.yes.store(true, Ordering::SeqCst);
+    w.start(repo.path(), &runner, &Recorder::new()).unwrap();
+    assert_eq!(w.service.approval_list(None).unwrap().approvals.len(), 1);
+    assert_eq!(w.registry().runners[0].sessions.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn folder_inode_change_triggers_reask_and_blocks_non_interactive_launch() {
+    let (w, runner) = pinned_world();
+    w.service
+        .approval_grant(&runner.id, super::approval::Tier::Host, None)
+        .expect("initial approval");
+    w.asked.lock().unwrap().clear();
+    let repo = laptop();
+
+    // Replace the remote home directory with a new directory (new inode) at the same path.
+    let home = w.home("mini");
+    let old_home = w.root().join("runners/mini/home.old");
+    std::fs::rename(&home, &old_home).unwrap();
+    std::fs::create_dir(&home).unwrap();
+
+    // Non-interactive start and check_target fail closed without prompting.
+    let err = w
+        .service
+        .start(
+            StartRequest {
+                signin_account: None,
+                repo_path: repo_text(&repo),
+                runner_id: &runner.id,
+                launcher: "claude",
+                permission_mode: Some("edit"),
+                acknowledged: false,
+                prompt: None,
+                attempt: None,
+                interactive: false,
+            },
+            &Recorder::new(),
+        )
+        .expect_err("non-interactive refused on Verdict::Reask");
+    assert_eq!(err.code(), Some(Code::RunnerNotReady));
+    assert_eq!(
+        code_of(w.service.check_target(&runner.id, "claude", "edit")),
+        Code::RunnerNotReady
+    );
+    assert!(w.asked().is_empty(), "non-interactive paths never prompt");
+
+    // Interactive start declined refuses with Code::Declined.
+    w.yes.store(false, Ordering::SeqCst);
+    let declined = w
+        .start(repo.path(), &runner, &Recorder::new())
+        .expect_err("declined reask");
+    assert_eq!(declined.code(), Some(Code::Declined));
+    assert_eq!(w.asked().len(), 1);
+    assert!(w.registry().runners[0].sessions.is_empty());
+
+    // Interactive start confirmed updates the approval and launches.
+    w.yes.store(true, Ordering::SeqCst);
+    w.start(repo.path(), &runner, &Recorder::new()).unwrap();
+    assert_eq!(w.registry().runners[0].sessions.len(), 1);
+
+    // Now that the approval matches the new inode, check_target succeeds without prompting.
+    w.asked.lock().unwrap().clear();
+    assert!(w.service.check_target(&runner.id, "claude", "edit").is_ok());
+    assert!(w.asked().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn non_interactive_and_attempt_starts_and_check_target_fail_closed_without_confirm() {
+    let (w, runner) = pinned_world();
+    let repo = laptop();
+    w.yes.store(true, Ordering::SeqCst);
+
+    // check_target refuses without prompting.
+    assert_eq!(
+        code_of(w.service.check_target(&runner.id, "claude", "edit")),
+        Code::RunnerNotReady
+    );
+    assert!(w.asked().is_empty());
+
+    // Non-interactive start refuses without prompting.
+    let err = w
+        .service
+        .start(
+            StartRequest {
+                signin_account: None,
+                repo_path: repo_text(&repo),
+                runner_id: &runner.id,
+                launcher: "claude",
+                permission_mode: Some("edit"),
+                acknowledged: false,
+                prompt: None,
+                attempt: None,
+                interactive: false,
+            },
+            &Recorder::new(),
+        )
+        .expect_err("non-interactive refused");
+    assert_eq!(err.code(), Some(Code::RunnerNotReady));
+    assert!(w.asked().is_empty());
+
+    // Even if interactive=true is mistakenly passed alongside an attempt,
+    // task-board attempts fail closed without prompting or claiming.
+    let attempt = MockAttempt {
+        run_id: "run-unapproved".into(),
+        claimed: Mutex::new(None),
+        abandoned: Mutex::new(None),
+        fail_claim: AtomicBool::new(false),
+    };
+    let err = w
+        .service
+        .start(
+            StartRequest {
+                signin_account: None,
+                repo_path: repo_text(&repo),
+                runner_id: &runner.id,
+                launcher: "claude",
+                permission_mode: Some("edit"),
+                acknowledged: false,
+                prompt: None,
+                attempt: Some(&attempt),
+                interactive: true,
+            },
+            &Recorder::new(),
+        )
+        .expect_err("attempt refused without approval");
+    assert_eq!(err.code(), Some(Code::RunnerNotReady));
+    assert!(w.asked().is_empty(), "attempt launch never prompts");
+    assert!(
+        attempt.claimed.lock().unwrap().is_none(),
+        "unapproved attempt is never claimed"
+    );
+    assert!(attempt.abandoned.lock().unwrap().is_some());
+    assert!(w.registry().runners[0].sessions.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn interactive_start_on_unpinned_host_is_refused_without_confirm() {
+    let w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    w.asked.lock().unwrap().clear();
+    w.yes.store(true, Ordering::SeqCst);
+
+    let err = w
+        .start(repo.path(), &runner, &Recorder::new())
+        .expect_err("unpinned host refused");
+    assert_eq!(err.code(), Some(Code::InvalidConfig));
+    assert!(w.asked().is_empty(), "unpinned host never prompts");
+    assert!(w.registry().runners[0].sessions.is_empty());
+    let hidden_refs = lgit(
+        repo.path(),
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/gitpulse/runner",
+        ],
+    );
+    assert!(hidden_refs.trim().is_empty());
 }

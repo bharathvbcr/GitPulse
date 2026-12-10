@@ -256,6 +256,7 @@
       error = formatError(err);
     } finally {
       busyId = null;
+      await refreshApprovals();
     }
   }
 

@@ -46,4 +46,13 @@ describe("RunnersPanel", () => {
     expect(source).toContain("parseHourlyEstimateCents(vmHourlyCents)");
     expect(source).not.toContain("vmHourlyCents.trim()");
   });
+
+  it("refreshes approvals after starting a runner session so granted or swept records appear", () => {
+    const startHandler = source.slice(
+      source.indexOf("async function handleStartSession"),
+      source.indexOf("async function handleReconnect"),
+    );
+    const finallyBlock = startHandler.slice(startHandler.indexOf("finally {"));
+    expect(finallyBlock).toContain("refreshApprovals()");
+  });
 });
