@@ -1,3 +1,5 @@
+import { Platform } from "react-native";
+
 export const colors = {
   bg: "#090D16",
   surface: "#111827",
@@ -35,4 +37,12 @@ export const radii = {
   md: 10,
   lg: 14,
   pill: 999,
+} as const;
+
+export const fonts = {
+  mono: Platform.select({ ios: "Menlo", android: "monospace", default: "monospace" }),
+} as const;
+
+export const touchTarget = {
+  minSize: Platform.select({ ios: 44, android: 48, default: 44 }),
 } as const;

@@ -17,7 +17,9 @@ export function SubagentTree({ subagents }: { subagents: readonly SubagentSummar
           <View style={styles.branchLine} />
           <View style={styles.body}>
             <View style={styles.titleRow}>
-              <Text style={styles.name}>{sub.label ?? sub.agent_id}</Text>
+              <Text style={styles.name} numberOfLines={1}>
+                {sub.label ?? sub.agent_id}
+              </Text>
               <Text style={styles.status}>{sub.status.toUpperCase()}</Text>
             </View>
             <Text style={styles.meta}>
@@ -64,16 +66,19 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
+    gap: spacing.sm,
   },
   name: {
     fontSize: 13,
     fontWeight: "600",
     color: colors.text,
+    flexShrink: 1,
   },
   status: {
     fontSize: 10,
     fontWeight: "700",
     color: colors.accent,
+    flexShrink: 0,
   },
   meta: {
     fontSize: 11,

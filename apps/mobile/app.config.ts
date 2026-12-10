@@ -77,6 +77,7 @@ export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): Wayl
     },
     android: {
       package: WAYLODE_ANDROID_PACKAGE,
+      softwareKeyboardLayoutMode: "resize",
       // Opus M5: Explicitly request biometric & notification permissions; NEVER USE_FULL_SCREEN_INTENT.
       permissions: [
         "android.permission.USE_BIOMETRIC",

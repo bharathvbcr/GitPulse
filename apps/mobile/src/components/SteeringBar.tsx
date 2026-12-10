@@ -6,7 +6,7 @@ import type {
   SteeringPreviewResp,
 } from "../protocol/types";
 import { useControlPlane } from "../state/ControlPlaneContext";
-import { colors, radii, spacing } from "../theme/tokens";
+import { colors, fonts, radii, spacing, touchTarget } from "../theme/tokens";
 
 function makeRequestId(): string {
   return `steer-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -96,7 +96,7 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
           onPress={handlePreview}
           disabled={!draft.trim() || busy}
         >
-          <Text style={styles.btnText}>
+          <Text style={styles.btnTextDark}>
             {busy ? "Checking route..." : "Step 1: Preview Delivery Route"}
           </Text>
         </Pressable>
@@ -120,7 +120,7 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
               <Text style={styles.btnText}>Edit</Text>
             </Pressable>
             <Pressable style={styles.confirmBtn} onPress={handleConfirm} disabled={busy}>
-              <Text style={styles.btnText}>
+              <Text style={styles.btnTextDark}>
                 {busy ? "Signing..." : "Step 2: Biometric Sign & Send"}
               </Text>
             </Pressable>
@@ -169,8 +169,11 @@ const styles = StyleSheet.create({
   primaryBtn: {
     marginTop: spacing.sm,
     backgroundColor: colors.accent,
+    minHeight: touchTarget.minSize,
+    paddingHorizontal: spacing.md,
     paddingVertical: spacing.md,
     borderRadius: radii.sm,
+    justifyContent: "center",
     alignItems: "center",
   },
   disabled: {
@@ -178,6 +181,11 @@ const styles = StyleSheet.create({
   },
   btnText: {
     color: colors.text,
+    fontWeight: "700",
+    fontSize: 14,
+  },
+  btnTextDark: {
+    color: colors.bg,
     fontWeight: "700",
     fontSize: 14,
   },
@@ -201,7 +209,7 @@ const styles = StyleSheet.create({
   },
   reqId: {
     marginTop: spacing.xs,
-    fontFamily: "Courier",
+    fontFamily: fonts.mono,
     fontSize: 11,
     color: colors.textDim,
   },
@@ -213,15 +221,21 @@ const styles = StyleSheet.create({
   cancelBtn: {
     flex: 1,
     backgroundColor: colors.border,
-    paddingVertical: spacing.sm,
+    minHeight: touchTarget.minSize,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm + 2,
     borderRadius: radii.sm,
+    justifyContent: "center",
     alignItems: "center",
   },
   confirmBtn: {
     flex: 2,
     backgroundColor: colors.success,
-    paddingVertical: spacing.sm,
+    minHeight: touchTarget.minSize,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm + 2,
     borderRadius: radii.sm,
+    justifyContent: "center",
     alignItems: "center",
   },
   receipt: {

@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useLocalSearchParams } from "expo-router";
 import { WebView } from "react-native-webview";
 import { WaylodeCrypto } from "@waylode/crypto";
 import { isPtyInputUnlocked } from "@/client/ControlPlaneClient";
 import { PtyAccessoryBar } from "@/components/PtyAccessoryBar";
 import { useControlPlane } from "@/state/ControlPlaneContext";
-import { colors, radii, spacing } from "@/theme/tokens";
+import { colors, radii, spacing, touchTarget } from "@/theme/tokens";
 
 /**
  * Quarantined xterm-compatible terminal viewport HTML.
@@ -63,6 +64,7 @@ function encodeUtf8ToBase64(input: string): string {
  */
 export default function PtyDrawerScreen() {
   const { sessionKey } = useLocalSearchParams<{ sessionKey: string }>();
+  const insets = useSafeAreaInsets();
   const decodedKey = sessionKey ? decodeURIComponent(sessionKey) : "";
   const { state, deviceKeys, client, sendPtyInput } = useControlPlane();
 
@@ -124,7 +126,16 @@ export default function PtyDrawerScreen() {
   return (
     <View style={styles.screen}>
       {/* Opus P0-7 Read-Only / Consent Status Banner */}
-      <View style={[styles.banner, inputUnlocked ? styles.bannerUnlocked : styles.bannerLocked]}>
+      <View
+        style={[
+          styles.banner,
+          inputUnlocked ? styles.bannerUnlocked : styles.bannerLocked,
+          {
+            paddingLeft: spacing.md + insets.left,
+            paddingRight: spacing.md + insets.right,
+          },
+        ]}
+      >
         <Text style={styles.bannerTitle}>
           {inputUnlocked
             ? `PTY INPUT UNLOCKED (${remainingSec}s left) • AUDITED`
@@ -148,7 +159,7 @@ export default function PtyDrawerScreen() {
             style={styles.relockBtn}
             onPress={() => setBiometricAttestedAtMs(null)}
           >
-            <Text style={styles.unlockBtnText}>Lock Back to Read-Only</Text>
+            <Text style={styles.relockBtnText}>Lock Back to Read-Only</Text>
           </Pressable>
         )}
         {stepUpError && <Text style={styles.error}>{stepUpError}</Text>}
@@ -189,18 +200,27 @@ const styles = StyleSheet.create({
   unlockBtn: {
     marginTop: spacing.sm,
     backgroundColor: colors.warning,
+    minHeight: touchTarget.minSize,
+    paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
     borderRadius: radii.sm,
+    justifyContent: "center",
     alignItems: "center",
   },
   relockBtn: {
     marginTop: spacing.sm,
     backgroundColor: colors.surfaceElevated,
+    borderWidth: 1,
+    borderColor: colors.border,
+    minHeight: touchTarget.minSize,
+    paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
     borderRadius: radii.sm,
+    justifyContent: "center",
     alignItems: "center",
   },
   unlockBtnText: { color: colors.bg, fontWeight: "800", fontSize: 13 },
+  relockBtnText: { color: colors.text, fontWeight: "800", fontSize: 13 },
   error: { color: colors.danger, fontSize: 12, marginTop: spacing.xs },
   webview: { flex: 1, backgroundColor: "#020617" },
 });
