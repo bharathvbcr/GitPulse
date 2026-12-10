@@ -40,9 +40,11 @@ describe("ProductTour scroll edge", () => {
     expect(source).toContain("Open System Settings");
   });
 
-  it("offers direct DevCouncil & Manvi quick install in the Agents & Tools walkthrough step", () => {
-    expect(source).toContain('data-testid="tour-tools-install"');
-    expect(source).toContain("runInstallStack");
-    expect(source).toContain("Install DevCouncil &amp; Manvi");
+  it("links the Agents & Tools walkthrough step to SetupWizard without duplicating install buttons", () => {
+    expect(source).not.toContain('data-testid="tour-tools-install"');
+    expect(source).not.toContain("runInstallStack");
+    expect(source).not.toContain("runInstall(");
+    expect(source).not.toContain("Install DevCouncil &amp; Manvi");
+    expect(source).toContain('onclick={onTools}>Set up optional tools</button>');
   });
 });
