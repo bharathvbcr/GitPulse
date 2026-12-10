@@ -434,6 +434,28 @@ export interface ResourceProfile {
 
 /** The error code a refused agent launch carries (`sysload::REFUSAL_CODE`). */
 export const HOST_PRESSURE_REFUSAL = "host_pressure";
+/** The error code a cancelled queued launch carries (`sysload::CANCELLED_CODE`). */
+export const LAUNCH_QUEUE_CANCELLED = "launch_cancelled";
+
+/** `sysload::LaunchPriority`: interactive task handoffs before orchestrated subagent spawns. */
+export type LaunchPriority = "interactive" | "orchestrated";
+
+/** `sysload::QueuedLaunch`: one launch waiting in the Host-Load Governor's admission queue. */
+export interface QueuedLaunch {
+  ticket_id: string;
+  position: number;
+  priority: LaunchPriority;
+  site: string;
+  repo_path: string;
+  label: string;
+  task_id?: string | null;
+  run_id?: string | null;
+  binding: Binding | null;
+  reason: string;
+  message: string;
+  enqueued_wall_ms: number;
+  waited_s: number;
+}
 
 /** `sysload::TraceRecord`: one sample of the pre-crash ring; null is unreadable, never zero. */
 export interface TraceRecord {
@@ -507,6 +529,8 @@ export interface HostLoadStatus {
   problems: string[];
   /** The tail of the previous boot's trace; null when there is none. */
   previous_boot: PreviousBoot | null;
+  /** Agent launches waiting in the Host-Load Governor's in-process admission queue. */
+  launch_queue?: QueuedLaunch[];
 }
 
 export interface HostLoadPulse {
@@ -538,6 +562,8 @@ export interface HostLoadPulse {
   disk_write_rate?: number | null;
   disk_fill_rate?: number | null;
   snapshot_seq?: number;
+  /** Agent launches waiting in the Host-Load Governor's in-process admission queue. */
+  launch_queue?: QueuedLaunch[];
 }
 
 /** Mirrors `sysload::room_of`: each reading only when it was read. */
@@ -813,6 +839,9 @@ export function pulseOf(status: HostLoadStatus): HostLoadPulse {
     ...(status.snapshot && typeof status.snapshot.seq === "number"
       ? { snapshot_seq: status.snapshot.seq }
       : {}),
+    ...(status.launch_queue && status.launch_queue.length > 0
+      ? { launch_queue: status.launch_queue }
+      : {}),
   };
 }
 
@@ -999,6 +1028,18 @@ export async function admitAnyway(): Promise<string> {
   const message = await invoke<string>("cmd_host_load_admit_anyway");
   refreshAfterChange();
   return message;
+}
+
+/**
+ * Cancels a queued agent launch ticket in the Host-Load Governor before any
+ * worktree or PTY is created. Returns `true` if the ticket was removed.
+ */
+export async function cancelQueuedLaunch(ticketId: string): Promise<boolean> {
+  const cancelled = await invoke<boolean>("cmd_host_load_cancel_queued_launch", {
+    ticketId,
+  });
+  refreshAfterChange();
+  return cancelled;
 }
 
 /** `sysload::lease::Record`: what a slot or a ticket says about its build. */

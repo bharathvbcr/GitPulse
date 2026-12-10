@@ -405,4 +405,28 @@ describe("terminal pill copy", () => {
     const other = terminalPillView([shell({ sessionId: "term-z" })], { open: true, repoPath: "/repo/app", identity, buildQueue: queue });
     expect(other.sessions[0].phrase).toBeNull();
   });
+
+  it("shows Waiting for host load in the status pill when launches are queued", () => {
+    const launchQueue = [
+      {
+        ticket_id: "q-1",
+        position: 1,
+        priority: "interactive" as const,
+        label: "Implement backend launch admission queue",
+        task_id: "task-1",
+        run_id: "run-1",
+        binding: "memory_pressure" as const,
+        message: "memory pressure critical",
+        waited_s: 21,
+        enqueued_wall_ms: 1_700_000_000_000,
+      },
+    ];
+    const idleView = terminalPillView([], { open: false, repoPath: "/repo/app", identity, launchQueue });
+    expect(idleView.summary).toBe("Waiting for host load (1st)");
+    expect(idleView.detail).toBe("Waiting for host load (1st)");
+
+    const busyView = terminalPillView([shell()], { open: false, repoPath: "/repo/app", identity, launchQueue });
+    expect(busyView.summary).toBe("Waiting for host load (1st)");
+    expect(busyView.detail).toContain("Waiting for host load (1st)");
+  });
 });

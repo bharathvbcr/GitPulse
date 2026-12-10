@@ -43,6 +43,7 @@ mod diskrate;
 mod exec_probe;
 mod governor;
 pub mod isolation;
+pub mod launch_queue;
 pub mod lease;
 mod probe;
 pub(crate) mod procscan;
@@ -78,6 +79,12 @@ pub use governor::{
     Advisory, Binding, Governor, GovernorPulse, GovernorReport, GovernorVerdict,
     Input as GovernorInput, Observation, Reason, Refused, Shed, Site, Tier, ENTER_SAMPLES,
     EXIT_SAMPLES, OVERRIDE_WINDOW, REFUSAL_CODE, REFUSAL_NOTICE_AFTER,
+};
+pub use launch_queue::{
+    admit_or_queue, cancel_ticket as cancel_queued_launch, snapshot as queued_launches,
+    AdmitOrQueueError, CancellationToken, LaunchPriority, LaunchQueue, LaunchQueueOutcome,
+    LaunchQueueRequest, QueuedLaunch, WaitOptions, CANCELLED_CODE, DEFAULT_WAIT_TIMEOUT,
+    MAX_QUEUE_DEPTH, MIN_WAKE_PACING,
 };
 #[cfg(test)]
 pub(crate) use governor::{

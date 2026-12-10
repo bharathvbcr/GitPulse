@@ -22,6 +22,7 @@ import type {
   MemguardHealth,
   PreviousBoot,
   ProfileChoice,
+  QueuedLaunch,
   Reading,
   ResourceProfile,
   TraceRecord,
@@ -209,8 +210,8 @@ function capitalise(text: string): string {
 }
 
 /** Admission in a line: whether agent launches are being refused, for how long. */
-export function admissionLine(report: GovernorReport): string {
-  const line = admissionVerdictLine(report);
+export function admissionLine(report: GovernorReport, queuedCount = 0): string {
+  const line = admissionVerdictLine(report, queuedCount);
   const advice = advisoryLine(report);
   return advice === null ? line : `${line} ${advice}`;
 }
@@ -253,20 +254,85 @@ function advice(advisory: Advisory, refused: boolean): string[] {
   }
 }
 
-function admissionVerdictLine(report: GovernorReport): string {
+function admissionVerdictLine(report: GovernorReport, queuedCount = 0): string {
   const { verdict } = report;
+  const queuedSuffix =
+    queuedCount > 0 ? ` (${queuedCount} launch${queuedCount === 1 ? "" : "es"} queued)` : "";
   if (report.override_remaining_s !== null && !verdict.admit) {
-    return `Launches are admitted for ${report.override_remaining_s} s more, on your say-so.`;
+    return `Launches are admitted for ${report.override_remaining_s} s more, on your say-so.${queuedSuffix}`;
   }
   if (!verdict.admit) {
     const since =
       report.refusing_for_s === null ? "" : ` for ${formatAge(report.refusing_for_s * 1000)}`;
-    return `Agent launches are refused${since}: ${verdict.message}.`;
+    return `Agent launches are refused${since}: ${verdict.message}.${queuedSuffix}`;
   }
   if (verdict.reason === "launch_gate_off") return "Agent launches are admitted: refusal is switched off in Settings.";
   return verdict.warnings.length > 0
-    ? `Agent launches are admitted (${verdict.warnings.join("; ")}).`
-    : "Agent launches are admitted.";
+    ? `Agent launches are admitted (${verdict.warnings.join("; ")}).${queuedSuffix}`
+    : `Agent launches are admitted.${queuedSuffix}`;
+}
+
+/** 1 -> "1st", 2 -> "2nd", 3 -> "3rd", 11 -> "11th". */
+export function formatOrdinal(position: number): string {
+  const n = Math.max(1, Math.trunc(position));
+  const mod100 = n % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${n}th`;
+  const mod10 = n % 10;
+  if (mod10 === 1) return `${n}st`;
+  if (mod10 === 2) return `${n}nd`;
+  if (mod10 === 3) return `${n}rd`;
+  return `${n}th`;
+}
+
+/** Formats elapsed queue wait seconds as `m:ss` (e.g. `0:21`, `2:05`). */
+export function formatQueueWait(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds));
+  const mins = Math.floor(total / 60);
+  const secs = String(total % 60).padStart(2, "0");
+  return `${mins}:${secs}`;
+}
+
+/** Concise sentence naming the binding resource for a queued launch card. */
+export function queuedBindingDescription(
+  entry: Pick<QueuedLaunch, "binding" | "reason" | "message">,
+): string {
+  if (entry.reason === "session_cap") {
+    return "The active agent session cap is reached.";
+  }
+  switch (entry.binding) {
+    case "memory_pressure":
+      return "Memory pressure is critical.";
+    case "compressor_thrash":
+      return "The memory compressor is thrashing.";
+    case "compressor_segments":
+      return "Memory compressor segments are near their limit.";
+    case "swap":
+      return "Swap usage is above the severe limit.";
+    case "low_disk":
+      return "Free disk space is below the severe floor.";
+    case "disk_filling":
+      return "Free disk space is falling rapidly.";
+    case "thermal":
+      return "Thermal pressure is critical.";
+    case "cpu_load":
+      return "CPU load is above the severe limit.";
+    case "exec_latency":
+      return "Process launch latency is severe.";
+    case "battery":
+      return "The host is constrained on battery power.";
+    default: {
+      const trimmed = (entry.message ?? "").trim();
+      if (!trimmed) return "Host load is severe.";
+      return trimmed.endsWith(".") ? trimmed : `${trimmed}.`;
+    }
+  }
+}
+
+/** Pill label when one or more launches are waiting in the Host-Load Governor queue. */
+export function launchQueuePillLabel(queue: readonly QueuedLaunch[] | null | undefined): string | null {
+  if (!queue || queue.length === 0) return null;
+  const first = queue[0];
+  return `Waiting for host load (${formatOrdinal(first.position)})`;
 }
 
 /** The toast text once refusal has run past the notice threshold. */

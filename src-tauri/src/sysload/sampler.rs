@@ -266,10 +266,14 @@ pub struct HostLoadStatus {
     /// restart". `None` when there is none; a file that could not be trusted
     /// is a value that says so.
     pub previous_boot: Option<PreviousBoot>,
+    /// Agent launches currently waiting in the Host-Load Governor's in-process
+    /// admission queue, in service order.
+    #[serde(default)]
+    pub launch_queue: Vec<super::launch_queue::QueuedLaunch>,
 }
 
 /// The small per-tick message the frontend listens for.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HostLoadPulse {
     pub state: SensorState,
     pub pressure: PressureInput,
@@ -315,6 +319,10 @@ pub struct HostLoadPulse {
     /// test fixtures remain unchanged).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_seq: Option<u64>,
+    /// Agent launches waiting in the Host-Load Governor's in-process queue,
+    /// omitted when empty so older fixtures stay unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch_queue: Vec<super::launch_queue::QueuedLaunch>,
 }
 
 /// The host-room readings the pulse carries: power source, thermal state and
@@ -376,6 +384,7 @@ pub fn pulse_of(status: &HostLoadStatus) -> HostLoadPulse {
         disk_total_bytes: snap.and_then(|s| s.host.total_disk.value()),
         disk_write_rate: snap.and_then(|s| s.launched_write_rate.value()),
         disk_fill_rate: snap.and_then(|s| s.disk_fill_rate.value()),
+        launch_queue: status.launch_queue.clone(),
     }
 }
 
@@ -634,6 +643,7 @@ pub fn status() -> HostLoadStatus {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone(),
+                launch_queue: super::launch_queue::snapshot(),
                 ..status
             };
         }
@@ -675,6 +685,7 @@ pub fn status() -> HostLoadStatus {
             tick: TickStats::default(),
             problems: Vec::new(),
             previous_boot: None,
+            launch_queue: super::launch_queue::snapshot(),
         },
     }
 }
@@ -771,6 +782,7 @@ fn reader_status(
         tick,
         problems,
         previous_boot: None,
+        launch_queue: super::launch_queue::snapshot(),
     }
 }
 
@@ -1102,6 +1114,11 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             };
         }
 
+        // Wake at most one queued launch on this tick if admission is now allowed
+        // (after EXIT_SAMPLES recovery or a human Admit anyway override).
+        super::launch_queue::on_governor_tick(Instant::now());
+        status.launch_queue = super::launch_queue::snapshot();
+
         // The pressure relief: on the elected writer's tick, from the scan this
         // tick just made, with no Manvi, spawn gate or subprocess. It reads the
         // memory inputs itself, so the governor's hysteresis does not decide
@@ -1148,7 +1165,8 @@ fn run(shared: &Shared, options: &SamplerOptions) {
         let governor_clear = status.governor.verdict.tier == super::governor::Tier::Clear
             && status.governor.verdict.admit
             && !status.governor.verdict.shed.background
-            && !status.governor.verdict.shed.reactive;
+            && !status.governor.verdict.shed.reactive
+            && status.launch_queue.is_empty();
         last_governor_clear = governor_clear;
         let pulse = pulse_of(&status);
         *shared
@@ -1343,6 +1361,7 @@ mod tests {
             tick: TickStats::default(),
             problems: Vec::new(),
             previous_boot: None,
+            launch_queue: Vec::new(),
         };
         let empty_pulse = pulse_of(&empty);
         assert_eq!(empty_pulse.cpu_pct, None);
@@ -1486,6 +1505,7 @@ mod tests {
             tick: TickStats::default(),
             problems: Vec::new(),
             previous_boot: None,
+            launch_queue: Vec::new(),
         };
 
         let stale_recent = pulse_of(&HostLoadStatus {

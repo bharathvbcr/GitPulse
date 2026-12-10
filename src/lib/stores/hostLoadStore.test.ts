@@ -6,6 +6,7 @@ import { toastStore } from "./toastStore";
 import { diagnostics } from "../diagnostics/diagnostics";
 import {
   admitAnyway,
+  cancelQueuedLaunch,
   DEFAULT_IDLE,
   DEFAULT_LEASES,
   DEFAULT_THRESHOLDS,
@@ -909,6 +910,62 @@ describe("hostLoadStore", () => {
       // The waits start again from the first one: several reads in twelve seconds,
       // where the leveled-off cadence would allow at most one in a minute.
       expect(reads.length - leveled, "retries resumed after the change").toBeGreaterThanOrEqual(3);
+    });
+  });
+
+  describe("launch admission queue", () => {
+    it("propagates launch_queue through pulseOf", () => {
+      const queued = [
+        {
+          ticket_id: "q-1",
+          position: 1,
+          priority: "interactive" as const,
+          label: "Task handoff",
+          task_id: "task-1",
+          run_id: "run-1",
+          binding: "memory_pressure" as const,
+          message: "memory pressure critical",
+          waited_s: 12,
+          enqueued_wall_ms: 1_700_000_000_000,
+        },
+      ];
+      const status = {
+        sensor: {
+          state: "fresh",
+          age_ms: 1000,
+          role: "writer",
+          enabled: true,
+          path: "/tmp/sensor.json",
+          last_error: null,
+        },
+        snapshot: null,
+        governor: {
+          verdict: {
+            admit: false,
+            shed: { background: true, reactive: true, cause: null },
+            reason: "pressure",
+            tier: "severe",
+            binding: "memory_pressure",
+            sensor: "fresh",
+            age_ms: 1000,
+            message: "memory pressure critical",
+            warnings: [],
+          },
+          refusing_for_s: 20,
+          notice: true,
+          largest_foreign: null,
+          override_remaining_s: null,
+        },
+        launch_queue: queued,
+      } as unknown as HostLoadStatus;
+      expect(pulseOf(status).launch_queue).toEqual(queued);
+    });
+
+    it("cancels a queued launch via cmd_host_load_cancel_queued_launch", async () => {
+      vi.mocked(invoke).mockResolvedValueOnce(true);
+      const cancelled = await cancelQueuedLaunch("q-1");
+      expect(cancelled).toBe(true);
+      expect(invoke).toHaveBeenCalledWith("cmd_host_load_cancel_queued_launch", { ticketId: "q-1" });
     });
   });
 });

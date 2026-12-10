@@ -4,7 +4,7 @@
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { PanelBottom } from "@lucide/svelte";
   import { onDestroy, untrack } from "svelte";
-  import type { LeaseWaiter } from "../stores/hostLoadStore";
+  import { hostLoadPulse, type LeaseWaiter } from "../stores/hostLoadStore";
   import type { TerminalContext } from "../terminal/sessionContext";
   import { panelTabCounts } from "../terminal/panelTabCounts";
   import { activityAttentionLabel, sessionActivity } from "../terminal/sessionActivity";
@@ -80,6 +80,7 @@
     }),
   );
   let openDockTabs = $derived(panelTabCounts.countFor($panelTabCounts, $repoStore.currentPath));
+  let hasQueuedLaunch = $derived(($hostLoadPulse?.launch_queue?.length ?? 0) > 0);
   let terminalPill = $derived(
     terminalPillView(pillSessions, {
       open: $repoStore.terminalOpen,
@@ -88,6 +89,7 @@
       openTabs: openDockTabs,
       checkouts: $repoStore.openTabs ?? [],
       buildQueue,
+      launchQueue: $hostLoadPulse?.launch_queue ?? [],
     }),
   );
   let pillLabel = $derived.by(() => {
@@ -209,9 +211,11 @@
       onclick={toggleDock}
       onkeydown={onPillKeydown}
       title="Toggle the dock ({shortcutTextLabel('⌃`', $hostPlatform.os)})"
-      class="inline-flex h-6 max-w-[16rem] shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 text-meta font-medium leading-none transition-colors {$repoStore.terminalOpen
-        ? 'border-accent bg-accent/10 text-accent'
-        : 'border-edge bg-surfaceHover text-textPrimary hover:border-edgeStrong hover:bg-accent/10'}"
+      class="inline-flex h-6 {hasQueuedLaunch ? 'max-w-[20rem]' : 'max-w-[16rem]'} shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 text-meta font-medium leading-none transition-colors {hasQueuedLaunch
+        ? 'border-warn/35 bg-warn/10 text-warn'
+        : $repoStore.terminalOpen
+          ? 'border-accent bg-accent/10 text-accent'
+          : 'border-edge bg-surfaceHover text-textPrimary hover:border-edgeStrong hover:bg-accent/10'}"
     >
       <PanelBottom size={12} class="shrink-0" />
       <span>Dock</span>
@@ -219,7 +223,7 @@
         {#if terminalPill.highlightedLauncher}
           <LauncherIcon kind={terminalPill.highlightedLauncher} size={11} class="shrink-0" />
         {/if}
-        <span class="min-w-0 max-w-[8rem] truncate font-mono opacity-80" data-testid="terminal-pill-summary">{terminalPill.summary}</span>
+        <span class="min-w-0 {hasQueuedLaunch ? 'max-w-[14rem]' : 'max-w-[8rem]'} truncate font-mono opacity-80" data-testid="terminal-pill-summary">{terminalPill.summary}</span>
       {/if}
       {#if terminalPill.alive > 0}
         <span
