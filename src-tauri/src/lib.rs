@@ -1056,6 +1056,7 @@ pub fn run() {
             cmd_get_reflog,
             cmd_list_turn_checkpoints,
             cmd_diff_turn_checkpoint,
+            cmd_preview_turn_checkpoint_restore,
             cmd_restore_turn_checkpoint,
             cmd_turn_checkpoint_settings,
             cmd_turn_checkpoint_settings_save,

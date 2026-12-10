@@ -96,3 +96,71 @@ fn per_repo_overrides_precedence_and_round_trip() {
     assert_eq!(view.repo_override, Some(true));
     assert!(view.effective_enabled);
 }
+
+#[test]
+fn legacy_block_deserializes_with_empty_repos_and_applies_everywhere() {
+    // From #567: a legacy `{ "enabled": true }` block keeps working and the
+    // global default applies to every repository.
+    let legacy = dir_with(Some(r#"{"version":1,"turn_checkpoints":{"enabled":true}}"#));
+    let legacy_settings = turn_checkpoint_settings_in(legacy.path());
+    assert!(legacy_settings.enabled);
+    assert!(legacy_settings.repos.is_empty());
+    assert!(legacy_settings.effective_for(Some("/repo-a/.git")));
+
+    let view_b = turn_checkpoint_policy_view_from(
+        turn_checkpoint_settings_in(
+            dir_with(Some(
+                r#"{"version":1,"turn_checkpoints":{"enabled":false,"repos":{"/repo-a/.git":true}}}"#,
+            ))
+            .path(),
+        ),
+        Some("/repo-b/.git".into()),
+    );
+    assert!(!view_b.default_enabled);
+    assert_eq!(view_b.repo_override, None);
+    assert!(!view_b.effective_enabled);
+}
+
+#[test]
+fn per_repo_override_shares_common_dir_across_linked_worktrees() {
+    // From #567, adapted to the merged `turn_checkpoint_enabled_for_cwd` gate.
+    let dir = tempfile::tempdir().unwrap();
+    let repo_a = dir.path().join("repo-a");
+    let repo_b = dir.path().join("repo-b");
+    let wt_a = dir.path().join("repo-a-wt");
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+
+    for repo in [&repo_a, &repo_b] {
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "README.md"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+    }
+    crate::test_support::git_in(
+        &repo_a,
+        &["worktree", "add", "-b", "feat/wt", wt_a.to_str().unwrap()],
+    );
+
+    let common_a = crate::engine::find_git_root(&repo_a)
+        .and_then(|root| crate::engine::git_cli::resolve_git_common_dir(&root).ok())
+        .and_then(|dir| dir.to_str().map(str::to_string))
+        .expect("common dir of repo-a");
+    let mut settings = TurnCheckpointSettings::default();
+    settings.repos.insert(common_a, true);
+
+    assert!(
+        crate::engine::turn_checkpoint::turn_checkpoint_enabled_for_cwd(&repo_a, &settings),
+        "primary worktree of opted-in repo should be enabled"
+    );
+    assert!(
+        crate::engine::turn_checkpoint::turn_checkpoint_enabled_for_cwd(&wt_a, &settings),
+        "linked worktree shares canonical common git dir and should be enabled"
+    );
+    assert!(
+        !crate::engine::turn_checkpoint::turn_checkpoint_enabled_for_cwd(&repo_b, &settings),
+        "unrelated repo must stay off when global default is off"
+    );
+}

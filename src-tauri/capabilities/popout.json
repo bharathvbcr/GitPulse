@@ -272,6 +272,7 @@
     "allow-cmd-open-worktree-path",
     "allow-cmd-pick-folder",
     "allow-cmd-preview-conflict",
+    "allow-cmd-preview-turn-checkpoint-restore",
     "allow-cmd-preview-worktree-hooks",
     "allow-cmd-provenance-freshness",
     "allow-cmd-provenance-freshness-batch",

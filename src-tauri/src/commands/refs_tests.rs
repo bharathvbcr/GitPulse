@@ -201,3 +201,122 @@ fn turn_checkpoint_settings_commands_persist_toggle() {
     assert!(!reloaded_off.enabled);
     assert!(!crate::tool_config::turn_checkpoint_settings_in(dir.path()).enabled);
 }
+
+#[test]
+fn preview_turn_checkpoint_restore_is_read_only_and_undo_reverts_restore() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path();
+    crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+    crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+    crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+    std::fs::write(repo.join("auth.ts"), "export const v = 1;\n").unwrap();
+    std::fs::write(repo.join("session.ts"), "export const s = 1;\n").unwrap();
+    crate::test_support::git_in(repo, &["add", "auth.ts", "session.ts"]);
+    crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+    crate::test_support::trust_repo(repo);
+
+    // Create a checkpoint with auth.ts modified and an omitted .env file.
+    std::fs::write(repo.join("auth.ts"), "export const v = 2;\n").unwrap();
+    std::fs::write(repo.join(".env"), "SECRET_KEY=demo\n").unwrap();
+    let repo_str = repo.to_str().unwrap().to_string();
+    let capture = crate::engine::turn_checkpoint::capture_turn_checkpoint(
+        &repo_str,
+        &crate::engine::turn_checkpoint::CaptureRequest {
+            event: crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+            session_id: Some("sess-preview"),
+            label: Some("Refactor auth"),
+        },
+        &crate::engine::turn_checkpoint::CaptureConfig::production(),
+    );
+    let cp_ref = capture.ref_name.expect("checkpoint ref created");
+    std::fs::remove_file(repo.join(".env")).unwrap();
+
+    // Dirty both tracked files relative to the checkpoint and HEAD.
+    std::fs::write(repo.join("auth.ts"), "export const v = 3;\n").unwrap();
+    std::fs::write(repo.join("session.ts"), "export const s = 2;\n").unwrap();
+
+    let ops_before =
+        tauri::async_runtime::block_on(cmd_list_op_snapshots(repo_str.clone(), Some(50)))
+            .expect("list ops before preview");
+
+    let preview = tauri::async_runtime::block_on(cmd_preview_turn_checkpoint_restore(
+        repo_str.clone(),
+        None,
+        cp_ref.clone(),
+    ))
+    .expect("preview restore");
+
+    assert_eq!(preview.checkpoint_ref, cp_ref);
+    assert!(preview.dirty);
+    assert!(preview.parked_op.is_none());
+    assert_eq!(preview.tracked_revert_count, 2);
+    assert_eq!(preview.overwritten_count, 2);
+    assert!(preview.overwritten_files.contains(&"auth.ts".to_string()));
+    assert!(preview
+        .overwritten_files
+        .contains(&"session.ts".to_string()));
+    assert_eq!(preview.omissions.env_files, 1);
+
+    // Verify preview was strictly read-only: files untouched and no op snapshot created.
+    assert_eq!(
+        std::fs::read_to_string(repo.join("auth.ts")).unwrap(),
+        "export const v = 3;\n"
+    );
+    let ops_after_preview =
+        tauri::async_runtime::block_on(cmd_list_op_snapshots(repo_str.clone(), Some(50)))
+            .expect("list ops after preview");
+    assert_eq!(
+        ops_before.entries.len(),
+        ops_after_preview.entries.len(),
+        "preview must not create an op snapshot"
+    );
+
+    // Apply rewind with force=true, then undo via cmd_undo_op_snapshot using op_snapshot_ref/seq.
+    let restored = tauri::async_runtime::block_on(cmd_restore_turn_checkpoint(
+        repo_str.clone(),
+        None,
+        cp_ref.clone(),
+        Some(true),
+    ))
+    .expect("restore with force");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("auth.ts")).unwrap(),
+        "export const v = 2;\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("session.ts")).unwrap(),
+        "export const s = 1;\n"
+    );
+
+    let ops_after_restore =
+        tauri::async_runtime::block_on(cmd_list_op_snapshots(repo_str.clone(), Some(50)))
+            .expect("list ops after restore");
+    let snap = ops_after_restore
+        .entries
+        .iter()
+        .find(|s| s.op_ref == restored.op_snapshot_ref && s.seq == restored.op_snapshot_seq)
+        .expect("pre-restore op snapshot must be listed");
+    let plan = crate::engine::OpUndoPlan {
+        seq: snap.seq,
+        expected_refs: snap
+            .refs
+            .iter()
+            .map(|r| crate::engine::OpUndoExpectation {
+                refname: r.refname.clone(),
+                expected_oid: r.current_oid.clone(),
+            })
+            .collect(),
+        confirm_dirty: true,
+    };
+    let undo_res =
+        tauri::async_runtime::block_on(cmd_undo_op_snapshot(repo_str, plan)).expect("undo rewind");
+    assert_eq!(undo_res.output.seq, restored.op_snapshot_seq);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("auth.ts")).unwrap(),
+        "export const v = 3;\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("session.ts")).unwrap(),
+        "export const s = 2;\n"
+    );
+}

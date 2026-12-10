@@ -104,6 +104,7 @@
     ArrowLeft,
     ArrowUpWideNarrow,
     Check,
+    CheckCircle2,
     ChevronDown,
     ChevronUp,
     Code,
@@ -145,6 +146,8 @@
   import type { ImageDiffCanvas } from "./ImageDiffViewer.svelte";
   const loadTurnCheckpointsPanel = () => import("./TurnCheckpointsPanel.svelte");
   import CheckpointTimelineDrawer from "./CheckpointTimelineDrawer.svelte";
+  import type { TurnCheckpointRestoredEvent } from "./TurnCheckpointsPanel.svelte";
+  import { undoTurnCheckpointRestore } from "../diff/turnCheckpoints";
   import EmptyState from "./EmptyState.svelte";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
@@ -338,6 +341,55 @@
   function openTimelineDrawer(turnId?: string): void {
     timelineInitialTurnId = turnId ?? null;
     timelineDrawerOpen = true;
+  }
+
+  interface RewindBannerState {
+    repoPath: string;
+    label: string;
+    commit: string;
+    opSnapshotRef: string;
+    opSnapshotSeq: number;
+    restoredFiles: number;
+  }
+
+  let rewindBanner = $state<RewindBannerState | null>(null);
+  let rewindUndoing = $state(false);
+  let rewindUndoError = $state<string | null>(null);
+
+  function handleTurnCheckpointRestored(event: TurnCheckpointRestoredEvent) {
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    rewindUndoError = null;
+    rewindBanner = {
+      repoPath: repo,
+      label: event.checkpoint.label || event.checkpoint.id,
+      commit: event.restore.commit,
+      opSnapshotRef: event.restore.op_snapshot_ref,
+      opSnapshotSeq: event.restore.op_snapshot_seq,
+      restoredFiles: event.restoredFiles,
+    };
+    void repoStore.refresh(repo);
+  }
+
+  async function handleUndoRewind() {
+    const banner = rewindBanner;
+    const repo = $repoStore.currentPath;
+    if (!banner || !repo || banner.repoPath !== repo || rewindUndoing) return;
+    rewindUndoing = true;
+    rewindUndoError = null;
+    try {
+      await undoTurnCheckpointRestore(repo, banner.opSnapshotSeq);
+      if ($repoStore.currentPath === repo) {
+        rewindBanner = null;
+        await repoStore.refresh(repo);
+      }
+    } catch (err) {
+      if ($repoStore.currentPath === repo) {
+        rewindUndoError = describeFailure({ verb: "undo", object: "this rewind" }, err).headline;
+      }
+    } finally {
+      rewindUndoing = false;
+    }
   }
   let wordWrap = $state(diffDefaults.diffWordWrap);
   let syntaxOn = $state(diffDefaults.diffSyntaxHighlight);
@@ -3627,13 +3679,70 @@
           <LazyMount
             load={loadTurnCheckpointsPanel}
             name="Agent turn checkpoints"
-            props={{ repoPath: $repoStore.currentPath, onOpenTimeline: openTimelineDrawer }}
+            props={{
+              repoPath: $repoStore.currentPath,
+              onOpenTimeline: openTimelineDrawer,
+              onRestored: handleTurnCheckpointRestored,
+            }}
           />
         {/snippet}
       </DiffFileRail>
     {/if}
 
     <div class="flex min-w-0 flex-1 flex-col">
+      {#if rewindBanner && rewindBanner.repoPath === $repoStore.currentPath}
+        <div
+          class="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-surface/85 px-3 py-1.5 font-sans text-micro"
+          role="status"
+          data-testid="turn-rewind-undo-banner"
+        >
+          <div class="flex items-center gap-2 min-w-0">
+            <CheckCircle2 size={14} class="text-ok shrink-0" />
+            <span class="min-w-0 truncate text-text">
+              Rewound to
+              <span class="font-mono text-accent">#{shortHash(rewindBanner.commit)}</span>
+              {#if rewindBanner.label}
+                <span class="text-textMuted"> ({rewindBanner.label})</span>
+              {/if}
+            </span>
+            <span class="shrink-0 font-mono text-textMuted">
+              · {rewindBanner.restoredFiles} {rewindBanner.restoredFiles === 1 ? "file" : "files"} restored
+            </span>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            {#if rewindUndoError}
+              <span class="text-danger truncate max-w-[220px]" role="alert" title={rewindUndoError}>
+                {rewindUndoError}
+              </span>
+            {/if}
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-size="sm"
+              disabled={rewindUndoing}
+              title="Revert to {rewindBanner.opSnapshotRef}"
+              onclick={() => void handleUndoRewind()}
+              data-testid="turn-rewind-undo-btn"
+            >
+              {rewindUndoing ? "Undoing…" : "Undo rewind"}
+            </button>
+            <button
+              type="button"
+              class="gp-icon-btn"
+              aria-label="Dismiss rewind banner"
+              title="Dismiss"
+              disabled={rewindUndoing}
+              onclick={() => {
+                rewindBanner = null;
+                rewindUndoError = null;
+              }}
+              data-testid="turn-rewind-dismiss-btn"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        </div>
+      {/if}
       {#if rail.entries.length > 0}
         <div class="mx-3 mt-2 shrink-0">
           <!-- Named by its scope, because the header chip answers the same

@@ -4,9 +4,11 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import TurnCheckpointsPanel from "./TurnCheckpointsPanel.svelte";
+import { turnCheckpointSettingsStore } from "../stores/turnCheckpointSettingsStore";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "TurnCheckpointsPanel.svelte"), "utf8");
+const diffViewerSource = readFileSync(join(here, "DiffViewer.svelte"), "utf8");
 
 describe("TurnCheckpointsPanel", () => {
   it("renders repository prompt when no repo is open", () => {
@@ -42,5 +44,45 @@ describe("TurnCheckpointsPanel", () => {
     expect(handleRestore).toContain('restoreError = describeError(err, "restore")');
     expect(handleRestore).not.toContain("selected = null");
     expect(handleRestore).not.toContain("diffData = null");
+  });
+
+  it("renders compact status pill with per-repo scope label", () => {
+    turnCheckpointSettingsStore.set({
+      repoPath: "/tmp/repo",
+      view: {
+        default_enabled: false,
+        repo_common_dir: "/tmp/repo/.git",
+        repo_override: true,
+        effective_enabled: true,
+        repos: { "/tmp/repo/.git": true },
+      },
+      loading: false,
+      saving: false,
+      error: null,
+    });
+    const { body } = render(TurnCheckpointsPanel, { props: { repoPath: "/tmp/repo" } });
+    expect(body).toContain("Checkpoints: On (This repo)");
+    expect(body).toContain('data-testid="turn-checkpoints-status-pill"');
+    expect(body).toContain('data-testid="turn-checkpoints-scope-btn"');
+  });
+
+  it("wires inline rewind preview, dirty-worktree checkbox gating, and narrow-rail wrapping", () => {
+    expect(source).toContain("previewTurnCheckpointRestore");
+    expect(source).toContain("restoreTurnCheckpoint");
+    expect(source).toContain("Overwrite uncommitted changes");
+    expect(source).toContain('data-testid="rewind-overwrite-checkbox"');
+    expect(source).toContain('data-testid="rewind-apply-btn"');
+    expect(source).toContain("disabled={!applyAllowed}");
+    expect(source).toContain("flex-wrap items-center justify-end");
+  });
+});
+
+describe("DiffViewer rewind undo banner wiring", () => {
+  it("exposes inline Undo rewind banner backed by undoTurnCheckpointRestore and repoStore.refresh", () => {
+    expect(diffViewerSource).toContain("undoTurnCheckpointRestore");
+    expect(diffViewerSource).toContain('data-testid="turn-rewind-undo-banner"');
+    expect(diffViewerSource).toContain('data-testid="turn-rewind-undo-btn"');
+    expect(diffViewerSource).toContain("onRestored: handleTurnCheckpointRestored");
+    expect(diffViewerSource).toContain("repoStore.refresh(repo)");
   });
 });
