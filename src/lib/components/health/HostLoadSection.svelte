@@ -283,13 +283,6 @@
         <p class="text-warn">{status.sensor.reason}</p>
       {/if}
       <p class="text-textMuted">{PLATFORM_LABEL[status.platform]}</p>
-      <p class="text-textMuted font-mono" data-testid="host-load-writer">{roleLine()}</p>
-      {#if status.snapshot_path}
-        <p class="text-textMuted font-mono">{status.snapshot_path}</p>
-      {/if}
-      <p class="text-textMuted">
-        Replay-verified; no real memory-pressure event has been observed by this sensor yet.
-      </p>
     </div>
 
     <div class="rounded-2xl border border-edge bg-surface p-3 shadow-card space-y-1" data-testid="host-load-governor">
@@ -321,21 +314,11 @@
     </div>
 
     {#if host && snap}
-      <dl class="grid grid-cols-2 @2xl:grid-cols-4 gap-2" data-testid="host-load-readings">
-        <div><dt class="text-textMuted">CPU usage</dt><dd class="text-textPrimary">{describeReading(host.cpu_usage, (c) => `${c.total_pct.toFixed(1)}% (user ${c.user_pct.toFixed(1)}% · sys ${c.system_pct.toFixed(1)}%)`)}</dd></div>
-        <div><dt class="text-textMuted">GPU</dt><dd class="text-textPrimary">{describeReading(host.gpu, (g) => `${g.utilization_pct.toFixed(1)}%${g.memory_in_use !== null ? ` · ${bytes(g.memory_in_use)} in use` : ""}`)}</dd></div>
+      <dl class="grid grid-cols-2 @2xl:grid-cols-3 gap-2" data-testid="host-load-readings">
         <div><dt class="text-textMuted">Memory used</dt><dd class="text-textPrimary">{describeReading(host.memory, (m) => `${bytes(m.used_bytes)} of ${describeReading(host.memsize, bytes)}`)}</dd></div>
         <div><dt class="text-textMuted">Swap used</dt><dd class="text-textPrimary">{describeReading(host.swap_used, bytes)} of {describeReading(host.swap_total, bytes)}</dd></div>
-        <div><dt class="text-textMuted">Compressor</dt><dd class="text-textPrimary">{describeReading(host.compressed_bytes, bytes)}{snap.compressor_thrash ? " · thrashing" : ""}</dd></div>
-        <div><dt class="text-textMuted">Compressor segments</dt><dd class="text-textPrimary" data-testid="host-load-segments">{describeReading(host.compressor_segments, (s) => `${s.total.toLocaleString()} of ${s.limit.toLocaleString()}`)}</dd></div>
-        <div><dt class="text-textMuted">Load (1 / 5 / 15 min)</dt><dd class="text-textPrimary font-mono">{describeReading(host.load, (l) => l.map((v) => v.toFixed(2)).join(" / "))}</dd></div>
-        <div><dt class="text-textMuted">CPUs</dt><dd class="text-textPrimary">{describeReading(host.cores, (c) => c.levels > 0 ? `${c.logical} (${c.perf0} + ${c.perf1} by level)` : `${c.logical}`)}</dd></div>
-        <div><dt class="text-textMuted">Open files</dt><dd class="text-textPrimary">{describeReading(host.open_files, String)} of {describeReading(host.max_files, String)}</dd></div>
         <div title={`Measures immediate unallocated space available to Waylode; ${fileManagerName($hostPlatform.os)} may report more by counting purgeable caches.`}><dt class="text-textMuted">Free disk</dt><dd class="text-textPrimary" data-testid="host-load-free-disk">{host.free_disk.status === "value" && host.total_disk?.status === "value" ? `${bytes(host.free_disk.value)} of ${bytes(host.total_disk.value)}` : describeReading(host.free_disk, bytes)}</dd></div>
-        <div><dt class="text-textMuted">Thermal · power</dt><dd class="text-textPrimary">{describeReading(host.thermal, String)}{host.thermal_temp_c?.status === "value" ? ` (${host.thermal_temp_c.value.toFixed(1)} °C)` : ""} · {describeReading(host.power, (p) => p === "ac" ? "on power" : "on battery")}</dd></div>
-        <div><dt class="text-textMuted">Processes</dt><dd class="text-textPrimary">{describeReading(snap.processes, String)}{snap.unreadable_processes > 0 ? ` (${snap.unreadable_processes} unreadable)` : ""}</dd></div>
-        <div><dt class="text-textMuted">Started by Waylode</dt><dd class="text-textPrimary">{describeReading(snap.launched_footprint, bytes)} · writing {describeReading(snap.launched_write_rate, bytesPerSecond)}</dd></div>
-        <div><dt class="text-textMuted">Other agent sessions</dt><dd class="text-textPrimary">{describeReading(snap.observed_footprint, bytes)}</dd></div>
+        <div><dt class="text-textMuted">CPU usage</dt><dd class="text-textPrimary">{describeReading(host.cpu_usage, (c) => `${c.total_pct.toFixed(1)}% (user ${c.user_pct.toFixed(1)}% · sys ${c.system_pct.toFixed(1)}%)`)}</dd></div>
         <div><dt class="text-textMuted">Claude sessions</dt><dd class="text-textPrimary">{describeReading(snap.claude, (c) => `${c.launched} started here · ${c.observed} other`)}</dd></div>
         <div><dt class="text-textMuted">Codex sessions</dt><dd class="text-textPrimary">{describeReading(snap.codex, (c) => `${c.launched} started here · ${c.observed} other`)}</dd></div>
       </dl>
@@ -535,31 +518,64 @@
       {/if}
     </div>
 
-    {#if status.previous_boot}
-      <div class="space-y-1" data-testid="host-load-previous-boot">
-        <h4 class="gp-label">Before the last restart</h4>
-        {#each previousBootLines(status.previous_boot) as line (line)}
-          <p class="{status.previous_boot.error ? 'text-warn' : 'text-textMuted'}">{line}</p>
-        {/each}
-        {#if status.previous_boot.records.length > 0}
-          <HealthTable caption="The last readings before the previous boot ended" columns={TRACE_COLUMNS}>
-            {#each status.previous_boot.records as record, at (`${record.mono_ms}:${at}`)}
-              <tr>
-                {#each traceRow(record) as cell, at (at)}
-                  <td class="px-3 py-1.5 {at === 0 ? 'text-textPrimary' : 'text-textMuted'}">{cell}</td>
-                {/each}
-              </tr>
-            {/each}
-          </HealthTable>
+    <details
+      class="rounded-2xl border border-edge bg-surface p-3 shadow-card"
+      data-testid="host-load-advanced-telemetry"
+    >
+      <summary class="cursor-pointer select-none font-medium text-textPrimary">Advanced telemetry</summary>
+      <div class="mt-3 space-y-3">
+        {#if host && snap}
+          <dl class="grid grid-cols-2 @2xl:grid-cols-4 gap-2" data-testid="host-load-advanced-readings">
+            <div><dt class="text-textMuted">GPU</dt><dd class="text-textPrimary">{describeReading(host.gpu, (g) => `${g.utilization_pct.toFixed(1)}%${g.memory_in_use !== null ? ` · ${bytes(g.memory_in_use)} in use` : ""}`)}</dd></div>
+            <div><dt class="text-textMuted">Compressor</dt><dd class="text-textPrimary">{describeReading(host.compressed_bytes, bytes)}{snap.compressor_thrash ? " · thrashing" : ""}</dd></div>
+            <div><dt class="text-textMuted">Compressor segments</dt><dd class="text-textPrimary" data-testid="host-load-segments">{describeReading(host.compressor_segments, (s) => `${s.total.toLocaleString()} of ${s.limit.toLocaleString()}`)}</dd></div>
+            <div><dt class="text-textMuted">Load (1 / 5 / 15 min)</dt><dd class="text-textPrimary font-mono">{describeReading(host.load, (l) => l.map((v) => v.toFixed(2)).join(" / "))}</dd></div>
+            <div><dt class="text-textMuted">CPUs</dt><dd class="text-textPrimary">{describeReading(host.cores, (c) => c.levels > 0 ? `${c.logical} (${c.perf0} + ${c.perf1} by level)` : `${c.logical}`)}</dd></div>
+            <div><dt class="text-textMuted">Open files</dt><dd class="text-textPrimary">{describeReading(host.open_files, String)} of {describeReading(host.max_files, String)}</dd></div>
+            <div><dt class="text-textMuted">Thermal · power</dt><dd class="text-textPrimary">{describeReading(host.thermal, String)}{host.thermal_temp_c?.status === "value" ? ` (${host.thermal_temp_c.value.toFixed(1)} °C)` : ""} · {describeReading(host.power, (p) => p === "ac" ? "on power" : "on battery")}</dd></div>
+            <div><dt class="text-textMuted">Processes</dt><dd class="text-textPrimary">{describeReading(snap.processes, String)}{snap.unreadable_processes > 0 ? ` (${snap.unreadable_processes} unreadable)` : ""}</dd></div>
+            <div><dt class="text-textMuted">Started by Waylode</dt><dd class="text-textPrimary">{describeReading(snap.launched_footprint, bytes)} · writing {describeReading(snap.launched_write_rate, bytesPerSecond)}</dd></div>
+            <div><dt class="text-textMuted">Other agent sessions</dt><dd class="text-textPrimary">{describeReading(snap.observed_footprint, bytes)}</dd></div>
+          </dl>
         {/if}
-      </div>
-    {/if}
 
-    <p class="text-textMuted" data-testid="host-load-sampler">
-      Sampler: {status.tick.ticks} ticks · {status.tick.overruns} over 2 s · {status.tick.missed} missed ·
-      last {(status.tick.last_us / 1000).toFixed(1)} ms · slowest {(status.tick.max_us / 1000).toFixed(1)} ms ·
-      CPU {(status.tick.cpu_ns / 1e9).toFixed(1)} s
-    </p>
+        <div class="space-y-1">
+          <p class="text-textMuted font-mono" data-testid="host-load-writer">{roleLine()}</p>
+          {#if status.snapshot_path}
+            <p class="text-textMuted font-mono">{status.snapshot_path}</p>
+          {/if}
+          <p class="text-textMuted">
+            Replay-verified; no real memory-pressure event has been observed by this sensor yet.
+          </p>
+        </div>
+
+        {#if status.previous_boot}
+          <div class="space-y-1" data-testid="host-load-previous-boot">
+            <h4 class="gp-label">Before the last restart</h4>
+            {#each previousBootLines(status.previous_boot) as line (line)}
+              <p class="{status.previous_boot.error ? 'text-warn' : 'text-textMuted'}">{line}</p>
+            {/each}
+            {#if status.previous_boot.records.length > 0}
+              <HealthTable caption="The last readings before the previous boot ended" columns={TRACE_COLUMNS}>
+                {#each status.previous_boot.records as record, at (`${record.mono_ms}:${at}`)}
+                  <tr>
+                    {#each traceRow(record) as cell, at (at)}
+                      <td class="px-3 py-1.5 {at === 0 ? 'text-textPrimary' : 'text-textMuted'}">{cell}</td>
+                    {/each}
+                  </tr>
+                {/each}
+              </HealthTable>
+            {/if}
+          </div>
+        {/if}
+
+        <p class="text-textMuted" data-testid="host-load-sampler">
+          Sampler: {status.tick.ticks} ticks · {status.tick.overruns} over 2 s · {status.tick.missed} missed ·
+          last {(status.tick.last_us / 1000).toFixed(1)} ms · slowest {(status.tick.max_us / 1000).toFixed(1)} ms ·
+          CPU {(status.tick.cpu_ns / 1e9).toFixed(1)} s
+        </p>
+      </div>
+    </details>
     {#each status.problems as problem (problem)}
       <p class="text-warn">{problem}</p>
     {/each}
