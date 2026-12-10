@@ -282,15 +282,23 @@ struct HostedPeer {
 /// A running sidecar and the handshake it answered with.
 struct Sidecar {
     peer: Peer,
-    /// The write end of the wire. `None` once closed for shutdown. An `Option`
-    /// is what lets [`Drop`] hand the pipe back to the OS without moving out
-    /// of `&mut self`.
-    stdin: Mutex<Option<Box<dyn Write + Send>>>,
+    /// The write end of the wire. `None` once closed for shutdown. Shared with
+    /// the stdout pump so reverse host-RPC replies (`budget.*`) serialize on
+    /// the same lock as outbound requests and never interleave a line.
+    stdin: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     inbox: Inbox,
     stderr: std::sync::Arc<Mutex<VecDeque<String>>>,
     hello: HelloResult,
     binary: String,
     next_id: AtomicU64,
+    /// Monotonic connection identifier used to attribute in-flight pre-flight
+    /// budget reservations so early stream termination or crash retains them.
+    budget_conn_id: u64,
+    /// Most recent repository root observed on an outbound request, used as
+    /// fallback context for cross-tool ledger spend checks in `budget.reserve`.
+    last_repo_root: Arc<Mutex<Option<String>>>,
+    /// Optional config directory override for budget RPC tests.
+    budget_config_dir: Option<PathBuf>,
     /// Calls currently waiting on this child, so a timeout is never read as
     /// "the child is wedged" while others are still being answered.
     in_flight: AtomicUsize,
@@ -487,13 +495,208 @@ fn reap_after_eof(child: &Mutex<Child>, guard: &crate::procguard::Registration) 
 /// on a full pipe until the grace ends in SIGKILL. During shutdown the pump
 /// therefore keeps reading and drops what it cannot queue. An oversized frame
 /// or a read error still kills, in either state.
+static NEXT_BUDGET_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_budget_conn_id() -> u64 {
+    NEXT_BUDGET_CONN_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone)]
+struct BudgetPumpContext {
+    stdin: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    conn_id: u64,
+    last_repo_root: Arc<Mutex<Option<String>>>,
+    config_dir: Option<PathBuf>,
+}
+
+impl BudgetPumpContext {
+    fn resolved_config_dir(&self) -> Option<PathBuf> {
+        self.config_dir
+            .clone()
+            .or_else(crate::insights::spend::effective_config_dir)
+    }
+}
+
+fn write_wire_line_bounded(
+    stdin_slot: &Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    line: &str,
+    deadline: Duration,
+) -> Result<(), String> {
+    let mut slot = relock(stdin_slot);
+    let mut stdin = slot
+        .take()
+        .ok_or_else(|| "sidecar stdin closed".to_string())?;
+    let mut payload = line.as_bytes().to_vec();
+    payload.push(b'\n');
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let outcome = stdin
+            .write_all(&payload)
+            .and_then(|()| stdin.flush())
+            .map_err(|e| e.to_string());
+        let _ = tx.send((stdin, outcome));
+    });
+    match rx.recv_timeout(deadline) {
+        Ok((returned, Ok(()))) => {
+            *slot = Some(returned);
+            Ok(())
+        }
+        Ok((_, Err(e))) => Err(e),
+        Err(RecvTimeoutError::Timeout) => Err(format!("stdin write stalled after {deadline:?}")),
+        Err(RecvTimeoutError::Disconnected) => Err("stdin writer stopped".to_string()),
+    }
+}
+
+fn budget_rpc_error_response(id: String, code: &str, message: String) -> Response {
+    Response {
+        id,
+        ok: false,
+        result: None,
+        error: Some(WireError {
+            code: code.to_string(),
+            message,
+            retryable: false,
+        }),
+    }
+}
+
+/// Intercepts inbound reverse-RPC `budget.*` frames from Manvi and answers
+/// them directly over the sidecar's stdin channel. Returns `true` if `line`
+/// was a `budget.*` request and should not be forwarded to the response inbox.
+fn maybe_handle_budget_rpc(line: &str, ctx: &BudgetPumpContext) -> bool {
+    if !line.contains("\"budget.") {
+        return false;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    let Some(op) = val.get("op").and_then(Value::as_str) else {
+        return false;
+    };
+    if !op.starts_with("budget.") {
+        return false;
+    }
+    let Some(id) = val.get("id").and_then(Value::as_str) else {
+        return false;
+    };
+
+    let params = val.get("params").cloned().unwrap_or(Value::Null);
+    let config_dir = ctx.resolved_config_dir();
+    let authority = crate::insights::spend::budget_authority();
+
+    let response = match op {
+        OP_BUDGET_RESERVE => {
+            match serde_json::from_value::<crate::insights::spend::BudgetReserveRequest>(params) {
+                Ok(req) => {
+                    let fallback_repo = relock(&ctx.last_repo_root).clone();
+                    match authority.reserve(
+                        &req,
+                        ctx.conn_id,
+                        config_dir.as_deref(),
+                        fallback_repo.as_deref(),
+                    ) {
+                        Ok(res) => Response {
+                            id: id.to_string(),
+                            ok: true,
+                            result: Some(serde_json::to_value(res).unwrap_or(Value::Null)),
+                            error: None,
+                        },
+                        Err(err) => {
+                            budget_rpc_error_response(id.to_string(), err.code, err.message)
+                        }
+                    }
+                }
+                Err(e) => budget_rpc_error_response(
+                    id.to_string(),
+                    "E_BAD_REQUEST",
+                    format!("invalid budget.reserve params: {e}"),
+                ),
+            }
+        }
+        OP_BUDGET_TRANSPORT_RESULT => {
+            match serde_json::from_value::<crate::insights::spend::BudgetTransportResultRequest>(
+                params,
+            ) {
+                Ok(req) => match authority.transport_result(&req, config_dir.as_deref()) {
+                    Ok(()) => Response {
+                        id: id.to_string(),
+                        ok: true,
+                        result: Some(serde_json::json!({})),
+                        error: None,
+                    },
+                    Err(err) => budget_rpc_error_response(id.to_string(), err.code, err.message),
+                },
+                Err(e) => budget_rpc_error_response(
+                    id.to_string(),
+                    "E_BAD_REQUEST",
+                    format!("invalid budget.transport_result params: {e}"),
+                ),
+            }
+        }
+        OP_BUDGET_SETTLE => {
+            match serde_json::from_value::<crate::insights::spend::BudgetSettleRequest>(params) {
+                Ok(req) => match authority.settle(&req, config_dir.as_deref()) {
+                    Ok(res) => Response {
+                        id: id.to_string(),
+                        ok: true,
+                        result: Some(serde_json::to_value(res).unwrap_or(Value::Null)),
+                        error: None,
+                    },
+                    Err(err) => budget_rpc_error_response(id.to_string(), err.code, err.message),
+                },
+                Err(e) => budget_rpc_error_response(
+                    id.to_string(),
+                    "E_BAD_REQUEST",
+                    format!("invalid budget.settle params: {e}"),
+                ),
+            }
+        }
+        OP_BUDGET_RETAIN => {
+            match serde_json::from_value::<crate::insights::spend::BudgetRetainRequest>(params) {
+                Ok(req) => match authority.retain(&req, config_dir.as_deref()) {
+                    Ok(res) => Response {
+                        id: id.to_string(),
+                        ok: true,
+                        result: Some(serde_json::to_value(res).unwrap_or(Value::Null)),
+                        error: None,
+                    },
+                    Err(err) => budget_rpc_error_response(id.to_string(), err.code, err.message),
+                },
+                Err(e) => budget_rpc_error_response(
+                    id.to_string(),
+                    "E_BAD_REQUEST",
+                    format!("invalid budget.retain params: {e}"),
+                ),
+            }
+        }
+        _ => budget_rpc_error_response(
+            id.to_string(),
+            "E_UNKNOWN_OP",
+            format!("unknown budget op {op:?}"),
+        ),
+    };
+
+    if let Ok(encoded) = serde_json::to_string(&response) {
+        if let Err(err) = write_wire_line_bounded(&ctx.stdin, &encoded, WRITE_DEADLINE) {
+            log::warn!(target: "harness", "failed to write {op} response to sidecar: {err}");
+        }
+    }
+    true
+}
+
 fn spawn_stdout_pump(
     stdout: std::process::ChildStdout,
     child: std::sync::Arc<Mutex<Child>>,
     guard: std::sync::Arc<crate::procguard::Registration>,
     shutting_down: std::sync::Arc<AtomicBool>,
+    budget: BudgetPumpContext,
 ) -> Receiver<String> {
-    spawn_pump(stdout, PumpEnd::Child { child, guard }, shutting_down)
+    spawn_pump(
+        stdout,
+        PumpEnd::Child { child, guard },
+        shutting_down,
+        budget,
+    )
 }
 
 /// What a pump does when its stream ends or faults: for a child, reap or kill
@@ -552,6 +755,7 @@ fn spawn_pump<R: std::io::Read + Send + 'static>(
     stream: R,
     end: PumpEnd,
     shutting_down: std::sync::Arc<AtomicBool>,
+    budget: BudgetPumpContext,
 ) -> Receiver<String> {
     let (tx, rx) = mpsc::sync_channel::<String>(MAX_QUEUED_STDOUT_FRAMES);
     let _ = crate::supervisor::spawn_once("sidecar-stdout", "sidecar stdout pump", move || {
@@ -562,24 +766,41 @@ fn spawn_pump<R: std::io::Read + Send + 'static>(
                     if line.trim().is_empty() {
                         continue;
                     }
+                    if maybe_handle_budget_rpc(&line, &budget) {
+                        continue;
+                    }
                     match tx.try_send(line) {
                         Ok(()) => {}
-                        Err(TrySendError::Disconnected(_)) => return,
+                        Err(TrySendError::Disconnected(_)) => {
+                            crate::insights::spend::budget_authority().retain_owner(
+                                budget.conn_id,
+                                budget.resolved_config_dir().as_deref(),
+                            );
+                            return;
+                        }
                         Err(TrySendError::Full(_)) => {
                             if shutting_down.load(Ordering::Acquire) {
                                 continue;
                             }
                             if end.overflow() {
+                                crate::insights::spend::budget_authority().retain_owner(
+                                    budget.conn_id,
+                                    budget.resolved_config_dir().as_deref(),
+                                );
                                 return;
                             }
                         }
                     }
                 }
                 Ok(None) => {
+                    crate::insights::spend::budget_authority()
+                        .retain_owner(budget.conn_id, budget.resolved_config_dir().as_deref());
                     end.ended();
                     return;
                 }
                 Err(_) => {
+                    crate::insights::spend::budget_authority()
+                        .retain_owner(budget.conn_id, budget.resolved_config_dir().as_deref());
                     end.fault();
                     return;
                 }
@@ -667,6 +888,12 @@ impl Sidecar {
                 hosted::observe_detached(hosted.conn_id);
             }
         }
+        let cfg_dir = self
+            .budget_config_dir
+            .clone()
+            .or_else(crate::insights::spend::effective_config_dir);
+        crate::insights::spend::budget_authority()
+            .retain_owner(self.budget_conn_id, cfg_dir.as_deref());
     }
 
     /// The stdio child, for tests that watch it.
@@ -859,6 +1086,15 @@ impl Sidecar {
         }
 
         // Registered before the write, so the answer cannot beat its mailbox.
+        if let Some(root) = params.as_ref().and_then(|p| {
+            p.get("repo_root")
+                .or_else(|| p.get("root"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        }) {
+            *relock(&self.last_repo_root) = Some(root.to_string());
+        }
         relock(&self.inbox.mail).insert(id.clone(), VecDeque::new());
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         let _registered = Registered {
@@ -1924,6 +2160,7 @@ fn sidecar_command(
         // stops it preparing a repository at all, the second keeps its state
         // out of whatever directory it did start in.
         .env("MANVI_HARNESS_INIT_ENABLED", "false")
+        .env("MANVI_HOST_BUDGET_RPC", "1")
         .env("MANVI_STATE_DIR", dir.join("state"))
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
@@ -2072,7 +2309,22 @@ fn spawn_with_profile(
     let child = std::sync::Arc::new(Mutex::new(child));
     let guard = std::sync::Arc::new(guard);
     let shutting_down = std::sync::Arc::new(AtomicBool::new(false));
-    let rx = spawn_stdout_pump(stdout, child.clone(), guard.clone(), shutting_down.clone());
+    let stdin_arc: Arc<Mutex<Option<Box<dyn Write + Send>>>> =
+        Arc::new(Mutex::new(Some(Box::new(stdin))));
+    let budget_conn_id = next_budget_conn_id();
+    let last_repo_root: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let rx = spawn_stdout_pump(
+        stdout,
+        child.clone(),
+        guard.clone(),
+        shutting_down.clone(),
+        BudgetPumpContext {
+            stdin: stdin_arc.clone(),
+            conn_id: budget_conn_id,
+            last_repo_root: last_repo_root.clone(),
+            config_dir: None,
+        },
+    );
 
     let tail = std::sync::Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
     let tail_writer = tail.clone();
@@ -2105,12 +2357,15 @@ fn spawn_with_profile(
 
     let sidecar = Sidecar {
         peer: Peer::Child { child, guard },
-        stdin: Mutex::new(Some(Box::new(stdin))),
+        stdin: stdin_arc,
         inbox: Inbox::new(rx),
         stderr: tail,
         hello: HelloResult::default(),
         binary: binary.clone(),
         next_id: AtomicU64::new(0),
+        budget_conn_id,
+        last_repo_root,
+        budget_config_dir: None,
         in_flight: AtomicUsize::new(0),
         hosted: Mutex::new(HashSet::new()),
         write_deadline: WRITE_DEADLINE,
@@ -2154,7 +2409,11 @@ fn handshake_sidecar(
 ) -> Result<Sidecar, HarnessError> {
     let raw = sidecar.call(
         OP_HELLO,
-        Some(serde_json::json!({"protocol": PROTOCOL_VERSION, "host": "gitpulse"})),
+        Some(serde_json::json!({
+            "protocol": PROTOCOL_VERSION,
+            "host": "gitpulse",
+            "budget_authority": true
+        })),
         hello_timeout(),
     )?;
     let hello: HelloResult = serde_json::from_value(raw)
@@ -2276,13 +2535,23 @@ fn socket_sidecar(
     binary: &str,
 ) -> std::io::Result<Sidecar> {
     let shutting_down = Arc::new(AtomicBool::new(false));
+    let stdin_arc: Arc<Mutex<Option<Box<dyn Write + Send>>>> =
+        Arc::new(Mutex::new(Some(Box::new(stream.try_clone()?))));
+    let budget_conn_id = next_budget_conn_id();
+    let last_repo_root: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let rx = spawn_pump(
         stream.try_clone()?,
         PumpEnd::Socket(stream.try_clone()?),
         shutting_down.clone(),
+        BudgetPumpContext {
+            stdin: stdin_arc.clone(),
+            conn_id: budget_conn_id,
+            last_repo_root: last_repo_root.clone(),
+            config_dir: None,
+        },
     );
     Ok(Sidecar {
-        stdin: Mutex::new(Some(Box::new(stream.try_clone()?))),
+        stdin: stdin_arc,
         peer: Peer::Hosted(HostedPeer {
             stream,
             log: paths.log.clone(),
@@ -2295,6 +2564,9 @@ fn socket_sidecar(
         hello: HelloResult::default(),
         binary: binary.to_string(),
         next_id: AtomicU64::new(0),
+        budget_conn_id,
+        last_repo_root,
+        budget_config_dir: None,
         in_flight: AtomicUsize::new(0),
         hosted: Mutex::new(HashSet::new()),
         write_deadline: WRITE_DEADLINE,
@@ -4051,7 +4323,22 @@ mod tests {
         let child = std::sync::Arc::new(Mutex::new(child));
         let guard = std::sync::Arc::new(guard);
         let shutting_down = std::sync::Arc::new(AtomicBool::new(false));
-        let rx = spawn_stdout_pump(stdout, child.clone(), guard.clone(), shutting_down.clone());
+        let stdin_arc: Arc<Mutex<Option<Box<dyn Write + Send>>>> =
+            Arc::new(Mutex::new(Some(Box::new(stdin))));
+        let budget_conn_id = next_budget_conn_id();
+        let last_repo_root: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let rx = spawn_stdout_pump(
+            stdout,
+            child.clone(),
+            guard.clone(),
+            shutting_down.clone(),
+            BudgetPumpContext {
+                stdin: stdin_arc.clone(),
+                conn_id: budget_conn_id,
+                last_repo_root: last_repo_root.clone(),
+                config_dir: None,
+            },
+        );
 
         let tail = std::sync::Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
         let tail_writer = tail.clone();
@@ -4068,12 +4355,15 @@ mod tests {
 
         Sidecar {
             peer: Peer::Child { child, guard },
-            stdin: Mutex::new(Some(Box::new(stdin))),
+            stdin: stdin_arc,
             inbox: Inbox::new(rx),
             stderr: tail,
             hello: HelloResult::default(),
             binary: "scripted".into(),
             next_id: AtomicU64::new(0),
+            budget_conn_id,
+            last_repo_root,
+            budget_config_dir: None,
             in_flight: AtomicUsize::new(0),
             hosted: Mutex::new(HashSet::new()),
             write_deadline,
@@ -7335,3 +7625,172 @@ mod sidecar_attack_tests;
 #[cfg(all(test, unix))]
 #[path = "hosted_flow_tests.rs"]
 mod hosted_flow_tests;
+
+#[cfg(test)]
+mod budget_rpc_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            relock(&self.0).extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn take_lines(buf: &SharedBuf) -> Vec<Response> {
+        let mut locked = relock(&buf.0);
+        let text = String::from_utf8(std::mem::take(&mut *locked)).expect("utf8");
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Response>(l).expect("valid Response JSON"))
+            .collect()
+    }
+
+    #[test]
+    fn sidecar_command_sets_host_budget_rpc_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = sidecar_command("manvi", dir.path(), None, None);
+        let found = cmd
+            .get_envs()
+            .any(|(k, v)| k == "MANVI_HOST_BUDGET_RPC" && v == Some(std::ffi::OsStr::new("1")));
+        assert!(found, "sidecar_command must set MANVI_HOST_BUDGET_RPC=1");
+    }
+
+    #[test]
+    fn maybe_handle_budget_rpc_ignores_normal_response_frames() {
+        let buf = SharedBuf::default();
+        let ctx = BudgetPumpContext {
+            stdin: Arc::new(Mutex::new(Some(Box::new(buf.clone())))),
+            conn_id: next_budget_conn_id(),
+            last_repo_root: Arc::new(Mutex::new(None)),
+            config_dir: None,
+        };
+        let handled =
+            maybe_handle_budget_rpc(r#"{"id":"1","ok":true,"result":{"pong":true}}"#, &ctx);
+        assert!(!handled);
+        assert!(take_lines(&buf).is_empty());
+    }
+
+    #[test]
+    fn maybe_handle_budget_rpc_roundtrips_reserve_transport_settle_and_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::insights::spend::save_breaker_config_in_dir(
+            dir.path(),
+            &crate::insights::spend::SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(0.50),
+                session_cap_usd: None,
+            },
+        )
+        .unwrap();
+
+        let buf = SharedBuf::default();
+        let ctx = BudgetPumpContext {
+            stdin: Arc::new(Mutex::new(Some(Box::new(buf.clone())))),
+            conn_id: next_budget_conn_id(),
+            last_repo_root: Arc::new(Mutex::new(None)),
+            config_dir: Some(dir.path().to_path_buf()),
+        };
+
+        // 1. Reserve succeeds within cap.
+        let reserve_line = serde_json::json!({
+            "id": "host-1",
+            "op": OP_BUDGET_RESERVE,
+            "params": {
+                "provider": "xai",
+                "model": "grok-4.6",
+                "prompt_tokens": 10000,
+                "output_tokens": 2000,
+                "session_id": "s-rpc-1"
+            }
+        })
+        .to_string();
+        assert!(maybe_handle_budget_rpc(&reserve_line, &ctx));
+        let replies = take_lines(&buf);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].id, "host-1");
+        assert!(replies[0].ok);
+        let attempt_id = replies[0]
+            .result
+            .as_ref()
+            .and_then(|v| v.get("attempt_id"))
+            .and_then(Value::as_u64)
+            .expect("attempt_id");
+
+        // 2. Transport accepted.
+        let transport_line = serde_json::json!({
+            "id": "host-2",
+            "op": OP_BUDGET_TRANSPORT_RESULT,
+            "params": {
+                "attempt_id": attempt_id,
+                "state": "accepted",
+                "status": 200,
+                "refund": false
+            }
+        })
+        .to_string();
+        assert!(maybe_handle_budget_rpc(&transport_line, &ctx));
+        let replies = take_lines(&buf);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].id, "host-2");
+        assert!(replies[0].ok);
+
+        // 3. Settle returns computed nano-USD cost.
+        let settle_line = serde_json::json!({
+            "id": "host-3",
+            "op": OP_BUDGET_SETTLE,
+            "params": {
+                "attempt_id": attempt_id,
+                "provider": "xai",
+                "model": "grok-4.6",
+                "usage": { "input": 8000, "output": 1000 },
+                "session_id": "s-rpc-1"
+            }
+        })
+        .to_string();
+        assert!(maybe_handle_budget_rpc(&settle_line, &ctx));
+        let replies = take_lines(&buf);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].id, "host-3");
+        assert!(replies[0].ok);
+        assert!(
+            replies[0]
+                .result
+                .as_ref()
+                .and_then(|v| v.get("cost_nano_usd"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0
+        );
+
+        // 4. Oversized reserve exceeding $0.50 cap fails with E_BUDGET_EXHAUSTED.
+        let big_reserve = serde_json::json!({
+            "id": "host-4",
+            "op": OP_BUDGET_RESERVE,
+            "params": {
+                "provider": "xai",
+                "model": "grok-4.6",
+                "prompt_tokens": 500000,
+                "output_tokens": 50000,
+                "session_id": "s-rpc-1"
+            }
+        })
+        .to_string();
+        assert!(maybe_handle_budget_rpc(&big_reserve, &ctx));
+        let replies = take_lines(&buf);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].id, "host-4");
+        assert!(!replies[0].ok);
+        assert_eq!(
+            replies[0].error.as_ref().map(|e| e.code.as_str()),
+            Some(crate::insights::spend::ERR_CODE_BUDGET_EXHAUSTED)
+        );
+    }
+}
