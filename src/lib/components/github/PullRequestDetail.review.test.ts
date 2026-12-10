@@ -311,4 +311,104 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(body).toContain("Discard pending review");
     expect(body).toContain('data-testid="review-head-drift-banner"');
   });
+
+  it("tracks activeAction per PR action, derives busy for onBusyChange, and renders spinners with active labels", () => {
+    const prSource = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+
+    expect(prSource).toMatch(/import \{[^}]*\bLoader\b[^}]*\} from "@lucide\/svelte";/);
+    const activeActionType = prSource.slice(
+      prSource.indexOf("type PrActiveAction ="),
+      prSource.indexOf("let detail = $state<"),
+    );
+    for (const member of [
+      "worktree",
+      "checkout",
+      "approve",
+      "comment",
+      "request_changes",
+      "merge",
+      "pending_submit",
+      "pending_discard",
+      "inline_review",
+    ]) {
+      expect(activeActionType).toContain(`"${member}"`);
+    }
+    expect(prSource).toContain("let activeAction = $state<PrActiveAction | null>(null);");
+    expect(prSource).toContain("const busy = $derived(activeAction !== null);");
+    expect(prSource).toContain("onBusyChange?.(busy);");
+
+    // Cancelled confirmation returns null; finally must still clear activeAction.
+    const runFn = prSource.slice(
+      prSource.indexOf("async function run("),
+      prSource.indexOf("async function checkoutInPlace()"),
+    );
+    expect(runFn).toContain("if (!result) return;");
+    expect(runFn).toContain("finally {");
+    expect(runFn).toContain("activeAction = null;");
+
+    for (const [action, label] of [
+      ["worktree", "Opening worktree…"],
+      ["checkout", "Checking out…"],
+      ["approve", "Approving…"],
+      ["comment", "Commenting…"],
+      ["request_changes", "Requesting changes…"],
+      ["merge", "Merging…"],
+    ] as const) {
+      expect(prSource).toContain(`aria-busy={activeAction === "${action}"}`);
+      expect(prSource).toContain(`{#if activeAction === "${action}"}`);
+      expect(prSource).toContain(label);
+    }
+    expect(prSource).toContain('<Loader size={12} class="animate-spin" />');
+  });
+
+  it("tracks sendingTarget and reports failed review comment dispatches without duplicating terminal toasts", async () => {
+    const c1 = reviewCommentsStore.add({
+      scopeKey: "pr:/repo#42",
+      filePath: "src/auth.ts",
+      startLine: 11,
+      endLine: 11,
+      side: "new",
+      snippet: "if (!ok) throw new Error('bad');",
+      note: "Check error handling",
+    });
+    if (!c1) throw new Error("Expected ReviewComment to be created");
+
+    const failedTerminal = await dispatchReviewCommentsToAgent(
+      [c1],
+      { target: "terminal", checkout: "/repo", prNumber: 42 },
+      { sendToTerminal: vi.fn().mockResolvedValue(false), sendToMavi: vi.fn() },
+    );
+    expect(failedTerminal.sent).toBe(false);
+    expect(failedTerminal.text.length).toBeGreaterThan(0);
+
+    const emptyDispatch = await dispatchReviewCommentsToAgent(
+      [],
+      { target: "terminal", checkout: "/repo", prNumber: 42 },
+      { sendToTerminal: vi.fn().mockResolvedValue(true), sendToMavi: vi.fn() },
+    );
+    expect(emptyDispatch).toMatchObject({ sent: false, text: "" });
+
+    const prSource = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(prSource).toContain('let sendingTarget = $state<"terminal" | "mavi" | null>(null);');
+    expect(prSource).toContain("const sendingComments = $derived(sendingTarget !== null);");
+    // The send buttons live in the shared ReviewCommentsDrawer; the PR view hands it the target.
+    expect(prSource).toContain("sendingTarget={sendingTarget}");
+    const drawerSource = readFileSync(new URL("../ReviewCommentsDrawer.svelte", import.meta.url), "utf8");
+    expect(drawerSource).toContain('aria-busy={sendingTarget === "terminal"}');
+    expect(drawerSource).toContain('aria-busy={sendingTarget === "mavi"}');
+    expect(drawerSource).toContain("Sending…");
+    expect(drawerSource).toContain("Opening Mavi…");
+
+    const sendFn = prSource.slice(
+      prSource.indexOf("async function sendPrCommentsToAgent("),
+      prSource.indexOf("async function loadDiff("),
+    );
+    expect(sendFn).toContain("if (res.sent) {");
+    expect(sendFn).toContain("} else {");
+    expect(sendFn).toContain("actionError = message;");
+    expect(sendFn).toContain("if (!res.text) {");
+    expect(sendFn).toContain("toastStore.error(message);");
+    expect(sendFn).toContain("} catch (error) {");
+    expect(sendFn).toContain("sendingTarget = null;");
+  });
 });

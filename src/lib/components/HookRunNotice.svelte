@@ -10,7 +10,7 @@
   import { repoStore } from "../stores/repoStore";
   import { describeFailureText } from "../ui/copy/describeFailure";
 
-  let { afterMs = 4000 }: { afterMs?: number } = $props();
+  let { afterMs = 1500 }: { afterMs?: number } = $props();
 
   let shown = $state(false);
   let stopping = $state(false);

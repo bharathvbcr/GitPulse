@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ExternalLink, MessageSquare, Pencil, Send, Trash } from "@lucide/svelte";
+  import { ExternalLink, Loader, MessageSquare, Pencil, Send, Trash } from "@lucide/svelte";
   import {
     partitionReviewCommentsForAgent,
     type ReviewComment,
@@ -12,6 +12,8 @@
     label?: string;
     prNumber?: number;
     sending?: boolean;
+    /** Which send is in flight, so that button shows a spinner and an active label. */
+    sendingTarget?: "terminal" | "mavi" | null;
     activeBatchIndex?: number;
     onSelectBatch?: (batchIndex: number) => void;
     onSend: (target: "terminal" | "mavi", batchIndex: number) => void;
@@ -33,6 +35,7 @@
     label,
     prNumber,
     sending = false,
+    sendingTarget = null,
     activeBatchIndex = 0,
     onSelectBatch,
     onSend,
@@ -169,22 +172,34 @@
           data-variant="primary"
           data-size="sm"
           disabled={sending}
+          aria-busy={sendingTarget === "terminal"}
           data-testid={sendTestId}
           onclick={() => onSend("terminal", safeBatchIndex)}
         >
-          <Send size={12} />
-          <span>{sendButtonLabel}</span>
+          {#if sendingTarget === "terminal"}
+            <Loader size={12} class="animate-spin" />
+            <span>Sending…</span>
+          {:else}
+            <Send size={12} />
+            <span>{sendButtonLabel}</span>
+          {/if}
         </button>
         <button
           type="button"
           class="gp-btn"
           data-size="sm"
           disabled={sending}
+          aria-busy={sendingTarget === "mavi"}
           data-testid={maviTestId}
           title={maviTitle}
           onclick={() => onSend("mavi", safeBatchIndex)}
         >
-          {maviLabel}
+          {#if sendingTarget === "mavi"}
+            <Loader size={12} class="animate-spin" />
+            <span>Opening Mavi…</span>
+          {:else}
+            {maviLabel}
+          {/if}
         </button>
         <button
           type="button"
