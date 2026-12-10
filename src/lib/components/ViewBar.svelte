@@ -29,7 +29,7 @@
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { headerAgentPlane } from "../agents/headerPlane";
-  import { plural } from "../agents/plane";
+  import { plural } from "../agents/helpers";
   import { setAgentsRepositoryScope } from "../agents/scope";
   import { ensurePlaneRead, repoAgentPill } from "../agents/repoAttention";
   import { agentPlaneStore, sweepTargets } from "../agents/store";

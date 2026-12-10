@@ -4,7 +4,7 @@ import {
   sameRepo,
   type PathIdentityOptions,
 } from "@waylode/core/paths";
-import { disambiguateSuffixes } from "../codeintel/codeMap";
+import { disambiguateSuffixes } from "../codeintel/labelDisambiguation";
 
 export { identityKey, normalizeRepoPath, sameRepo, type PathIdentityOptions };
 

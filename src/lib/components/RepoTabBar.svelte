@@ -77,7 +77,7 @@
     type TabColor,
   } from "../repos/tabColors";
   import { terminalSessions, sessionsByRepo } from "../terminal/sessionRegistry";
-  import { liveAgentCount, plural } from "../agents/plane";
+  import { liveAgentCount, plural } from "../agents/helpers";
   import { agentDirectories } from "../agents/cwd";
   import { headerAgentPlane } from "../agents/headerPlane";
   import { agentAlertStore } from "../agents/alertStore.svelte";
