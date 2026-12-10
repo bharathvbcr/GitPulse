@@ -38,6 +38,9 @@ const LOST: &str = "The connection to the terminal host was lost; the terminal k
 const QUIT: &str = "Waylode is quitting and has let the terminal host go.";
 /// The longest an ordinary request waits for its answer.
 const CALL_DEADLINE: Duration = Duration::from_secs(10);
+/// An attach may stream up to 8 MiB of paced transcript chunks within the
+/// host's replay time budget before returning.
+const ATTACH_DEADLINE: Duration = Duration::from_secs(15);
 /// A spawn checks the repository and its trust and forks.
 const SPAWN_DEADLINE: Duration = Duration::from_secs(30);
 /// A close waits out a hangup grace, and stopping every session waits for all.
@@ -1219,7 +1222,7 @@ impl HostClient {
                     cols,
                 },
                 &[],
-                CALL_DEADLINE,
+                ATTACH_DEADLINE,
             )
             .and_then(|value| serde_json::from_value(value).map_err(|e| e.to_string()));
         if attached.is_err() {
@@ -1263,7 +1266,7 @@ impl HostClient {
                     cols,
                 },
                 &[],
-                CALL_DEADLINE,
+                ATTACH_DEADLINE,
             )
             .and_then(|value| {
                 serde_json::from_value::<Option<TerminalSpawned>>(value).map_err(|e| e.to_string())
@@ -2187,10 +2190,50 @@ impl Inner {
         }
     }
 
+    fn replay_chunk(&self, conn: &Connection, session: &str, seq: u64, bytes: &[u8]) {
+        self.orchestration.observe_output_from_host(session, bytes);
+        let target = lock(&self.proxies)
+            .get(session)
+            .map(|p| (p.output.clone(), p.failing.clone()));
+        if let Some((slot, failing)) = &target {
+            let sink = slot.current();
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sink.bytes(session, bytes)
+            })) {
+                Ok(Ok(())) => {
+                    failing.store(false, Ordering::Release);
+                }
+                Ok(Err(error)) => {
+                    if !failing.swap(true, Ordering::AcqRel) {
+                        log::warn!(target: "terminal", "terminal replay chunk could not be sent to its view: {error}");
+                    }
+                }
+                Err(panic) => {
+                    crate::supervisor::note_stopped(
+                        "terminal replay chunk delivery panic",
+                        panic.as_ref(),
+                    );
+                    failing.store(true, Ordering::Release);
+                }
+            }
+        }
+        let _ = conn.send(
+            Request::ReplayAck {
+                session: session.to_owned(),
+                seq,
+            },
+            &[],
+            None,
+        );
+    }
+
     /// One frame a session sent, on the delivery thread, in the order sent.
     fn deliver(self: &Arc<Self>, conn: &Connection, frame: HostFrame, payload: &[u8]) {
         match frame {
             HostFrame::Output { session } => self.output(conn, &session, payload),
+            HostFrame::ReplayChunk { session, seq } => {
+                self.replay_chunk(conn, &session, seq, payload)
+            }
             HostFrame::End { session } => self.end(&session),
             HostFrame::Loss { loss } => {
                 if let Some(events) = self.events() {

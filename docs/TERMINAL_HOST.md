@@ -51,19 +51,22 @@ itself dying. Only moving the masters out of the app can.
 ## Protocol
 
 A unix-domain `SOCK_STREAM` socket, one frame at a time in each direction (currently
-`PROTOCOL = 5` in `src-tauri/src/terminal/host/proto.rs`):
+`PROTOCOL = 7` in `src-tauri/src/terminal/host/proto.rs`):
 
 * **Protocol versions:** `3` added `Transcript` ([Saved transcripts](#saved-transcripts));
   `4` added child-orchestration lineage (`Telemetry`, `SetAgentMeta`,
-  `OrchestrationSnapshot`, `TranscriptTail::total_bytes`); **`5`** added the
+  `OrchestrationSnapshot`, `TranscriptTail::total_bytes`); `5` added the
   `screen` notice channel (agent permission dialogs read off rendered terminal
   output via `note_prompt_notice`, alongside hooked `permission_prompt` reports)
-  and the prompt fields on `Telemetry`. `ListeningPorts` also scopes agent CLI
-  exclusions at `SHELL_PROCESS_NAMES` (`src-tauri/src/terminal/port_probe.rs`)
-  so dev servers started through an agent's shell remain visible. A protocol-4
-  host left running across an update (`compat_v4.rs`) cannot report `screen`
-  prompts, so it is treated as another protocol's host (list/read/stop-only,
-  retired when idle).
+  and the prompt fields on `Telemetry`; `6` added process isolation on `Spawn`;
+  **`7`** added paced durable-transcript attach replay (`HostFrame::ReplayChunk` /
+  `Request::ReplayAck`) with host-side lightweight VT mode tracking
+  (`src-tauri/src/terminal/mode_tracker.rs`) and selective alternate-screen
+  resize nudges. `ListeningPorts` also scopes agent CLI exclusions at
+  `SHELL_PROCESS_NAMES` (`src-tauri/src/terminal/port_probe.rs`) so dev servers
+  started through an agent's shell remain visible. A protocol-4/5/6 host left
+  running across an update (`legacy.rs`) is treated as another protocol's host
+  (list/read/stop-only, retired when idle).
 * A frame is a 4-byte big-endian header length, that many bytes of JSON (the
   typed header, at most 512 KiB — a spawn request carries argv and environment,
   each bounded at 128 KiB by `validate_pty_options`), a 4-byte big-endian
@@ -125,21 +128,31 @@ Today `OutputFlow::reserve` blocks the reader until the webview repays the
   ends, the host detaches every session — exactly what a page reload already
   does (`detach_all`) — and a detached session's reader holds instead of
   waiting. No app-side state is needed for the host to keep draining.
-* **The ring replaces "dropped while detached".** Every byte the reader reads is
-  appended to a per-session ring *before* it is routed, whatever the route.
-  `attach` replays the ring's tail through the normal delivery path before live
-  output resumes, then nudges the size as before so a full-screen program also
-  repaints.
-  * The ring is **512 KiB** — one output window — not the card's suggested
-    1–4 MiB. The view acknowledges a replay only after `attach` has returned
-    (the frontend binds a channel to its session id once the call resolves), so
-    a replay that needed more credit than one fresh window would wait out the
-    30 s stall and then be shed. A ring larger than what can be replayed is
-    memory nothing reads.
-  * When more was printed while detached than the ring kept, the view is told
-    through `terminal-loss` ("output while detached was not kept") before the
-    tail is replayed. This is the S2-11 marker, and it is shown only when bytes
-    were actually lost.
+* **Durable transcript attach replay with 512 KiB ring fallback (Protocol v7).**
+  Every byte the reader reads is appended to both the per-session 512 KiB
+  in-memory ring and the session's durable transcript (`pty-host/transcripts/`),
+  and inspected by the lightweight streaming VT/xterm mode tracker
+  (`src-tauri/src/terminal/mode_tracker.rs`).
+  * On `attach`, the host snapshots the transcript cut point and active modes
+    under a brief `Ring` lock (never holding the `Ring` mutex across disk I/O),
+    starts buffering live PTY output in a bounded 2 MiB `HandoffQueue`, reads
+    up to 4 MiB of historical output from disk (configurable up to 8 MiB via
+    `WAYLODE_ATTACH_REPLAY_BYTES`), strips terminal queries
+    (`cursor_query::without_queries`), and streams a clean mode-reset preamble,
+    64 KiB paced `HostFrame::ReplayChunk` frames (acknowledged via
+    `Request::ReplayAck` under a 5 s time budget), and the tracked mode
+    restore sequence before draining the `HandoffQueue` in strict FIFO order.
+  * Replay bytes are accounted in `OutputFlow`'s dedicated `replay` bucket so
+    multi-MiB attaches never consume the 512 KiB live `OUTPUT_WINDOW` or
+    trigger stall shedding while still accepting the frontend's `cmd_terminal_ack`
+    calls.
+  * If a transcript is missing, unreadable, or on non-Unix in-process sessions,
+    attach falls back cleanly to the 512 KiB `Ring` and emits `terminal-loss`
+    when bytes printed while detached were lost.
+  * Primary-screen shells at unchanged geometry skip the synthetic
+    `cols - 1 -> cols` `SIGWINCH` nudge; alternate-screen TUIs receive a nudge
+    only when their replay was rotated/truncated or the PTY was resized after
+    output was printed.
 
 ## Lifecycle
 

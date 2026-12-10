@@ -705,3 +705,208 @@ fn a_missing_host_binary_fails_closed_instead_of_running_in_process() {
         "failed host launch must record a trouble message"
     );
 }
+
+/// A detached Unix session printing >2 MiB restores the full 2+ MiB transcript
+/// on reattach via paced 64 KiB replay frames without triggering OutputFlow
+/// stall shedding or emitting a terminal-loss notice.
+#[test]
+fn detached_session_over_2_mib_restores_full_output_without_stall_shedding() {
+    let dir = host_dir();
+    let repo = repo();
+    let (go, done) = (dir.path().join("go"), dir.path().join("done"));
+    let first = App::new(dir.path());
+    let id = first.shell(
+        repo.path(),
+        &format!(
+            "printf 'ready\\n'; while [ ! -e '{}' ]; do sleep 0.05; done; \
+             printf 'START_2MIB_MARKER\\n'; \
+             head -c 2300000 /dev/zero | tr '\\0' X; \
+             printf '\\nEND_2MIB_MARKER\\n'; \
+             : > '{}'; read x",
+            go.display(),
+            done.display()
+        ),
+    );
+    assert!(wait_for(Duration::from_secs(10), || first
+        .text(&id)
+        .contains("ready")));
+    waylode_lib::teardown::close_terminals(&first.state);
+    drop(first);
+
+    std::fs::write(&go, b"").unwrap();
+    assert!(
+        wait_for(Duration::from_secs(15), || done.exists()),
+        "detached shell never finished printing >2 MiB"
+    );
+
+    let next = App::new(dir.path());
+    let _stop = Stop(next.state.clone());
+    attach_session(&next.state, &id, 24, 80, next.sink()).unwrap();
+    assert!(
+        wait_for(Duration::from_secs(10), || next
+            .text(&id)
+            .contains("END_2MIB_MARKER")),
+        "reattach replay never delivered END_2MIB_MARKER"
+    );
+    let text = next.text(&id);
+    assert!(
+        text.contains("START_2MIB_MARKER"),
+        "expected >2 MiB durable transcript to retain START_2MIB_MARKER (got {} bytes)",
+        text.len()
+    );
+    assert!(
+        text.len() >= 2_300_000,
+        "expected at least 2.3 MB replayed, got {}",
+        text.len()
+    );
+    assert!(
+        next.losses.lock().unwrap().is_empty(),
+        "unexpected terminal-loss during >2 MiB replay: {:?}",
+        *next.losses.lock().unwrap()
+    );
+}
+
+/// Live PTY bytes produced while paced transcript replay is streaming are
+/// buffered in the handoff queue and arrive strictly after the replay with no
+/// interleaving.
+#[test]
+fn live_output_during_paced_replay_arrives_strictly_after_replay_without_interleaving() {
+    let dir = host_dir();
+    let repo = repo();
+    let (go_replay, replay_ready, go_live, live_done) = (
+        dir.path().join("go_replay"),
+        dir.path().join("replay_ready"),
+        dir.path().join("go_live"),
+        dir.path().join("live_done"),
+    );
+    let first = App::new(dir.path());
+    let id = first.shell(
+        repo.path(),
+        &format!(
+            "printf 'ready\\n'; while [ ! -e '{}' ]; do sleep 0.05; done; \
+             head -c 1500000 /dev/zero | tr '\\0' R; \
+             printf '\\nREPLAY_END_SENTINEL\\n'; \
+             : > '{}'; \
+             while [ ! -e '{}' ]; do sleep 0.01; done; \
+             i=1; while [ $i -le 40 ]; do printf 'LIVE_LINE_%02d\\n' $i; i=$((i+1)); done; \
+             : > '{}'; read x",
+            go_replay.display(),
+            replay_ready.display(),
+            go_live.display(),
+            live_done.display()
+        ),
+    );
+    assert!(wait_for(Duration::from_secs(10), || first
+        .text(&id)
+        .contains("ready")));
+    waylode_lib::teardown::close_terminals(&first.state);
+    drop(first);
+
+    std::fs::write(&go_replay, b"").unwrap();
+    assert!(
+        wait_for(Duration::from_secs(15), || replay_ready.exists()),
+        "detached shell never finished printing replay payload"
+    );
+
+    let next = App::new(dir.path());
+    let _stop = Stop(next.state.clone());
+    // Trigger live PTY output concurrently with paced attach replay.
+    let go_live_bg = go_live.clone();
+    let trigger = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(5));
+        let _ = std::fs::write(&go_live_bg, b"");
+    });
+    attach_session(&next.state, &id, 24, 80, next.sink()).unwrap();
+    trigger.join().unwrap();
+
+    assert!(
+        wait_for(Duration::from_secs(10), || live_done.exists()
+            && next.text(&id).contains("LIVE_LINE_40")),
+        "live output never finished arriving after attach"
+    );
+    let text = next.text(&id);
+    let replay_end = text
+        .find("REPLAY_END_SENTINEL")
+        .expect("REPLAY_END_SENTINEL must be present");
+    let mut prev_pos = replay_end;
+    for i in 1..=40 {
+        let marker = format!("LIVE_LINE_{i:02}");
+        let pos = text[prev_pos..]
+            .find(&marker)
+            .map(|off| prev_pos + off)
+            .unwrap_or_else(|| panic!("{marker} missing or out of order after replay"));
+        assert!(
+            pos > prev_pos,
+            "{marker} appeared at {pos} <= previous {prev_pos}"
+        );
+        prev_pos = pos;
+    }
+    let after_sentinel = &text[replay_end + "REPLAY_END_SENTINEL".len()..];
+    assert!(
+        !after_sentinel.contains("RRRR"),
+        "replay bytes interleaved into live output after REPLAY_END_SENTINEL"
+    );
+}
+
+/// If a session's transcript file is missing or unreadable on disk, attach falls
+/// back gracefully to the 512 KiB in-memory Ring and emits a TerminalLossPayload.
+#[test]
+fn missing_transcript_falls_back_to_512_kib_ring_and_emits_loss_notice() {
+    let dir = host_dir();
+    let repo = repo();
+    let (go, done) = (dir.path().join("go"), dir.path().join("done"));
+    let first = App::new(dir.path());
+    let id = first.shell(
+        repo.path(),
+        &format!(
+            "printf 'ready\\n'; while [ ! -e '{}' ]; do sleep 0.05; done; \
+             printf 'OLD_START_MARKER\\n'; \
+             head -c 700000 /dev/zero | tr '\\0' Z; \
+             printf '\\nRING_TAIL_MARKER\\n'; \
+             : > '{}'; read x",
+            go.display(),
+            done.display()
+        ),
+    );
+    assert!(wait_for(Duration::from_secs(10), || first
+        .text(&id)
+        .contains("ready")));
+    waylode_lib::teardown::close_terminals(&first.state);
+    drop(first);
+
+    std::fs::write(&go, b"").unwrap();
+    assert!(
+        wait_for(Duration::from_secs(15), || done.exists()),
+        "detached shell never finished printing 700 KiB"
+    );
+
+    // Wait briefly for the transcript file to appear, then delete it to force
+    // a missing/unreadable transcript fallback during attach.
+    let tx_log = dir.path().join("transcripts").join(format!("{id}.log"));
+    let _ = wait_for(Duration::from_secs(5), || tx_log.exists());
+    let _ = std::fs::remove_file(&tx_log);
+    let _ = std::fs::remove_file(dir.path().join("transcripts").join(format!("{id}.log.1")));
+
+    let next = App::new(dir.path());
+    let _stop = Stop(next.state.clone());
+    attach_session(&next.state, &id, 24, 80, next.sink()).unwrap();
+    assert!(
+        wait_for(Duration::from_secs(10), || next
+            .text(&id)
+            .contains("RING_TAIL_MARKER")),
+        "512 KiB ring fallback never delivered RING_TAIL_MARKER"
+    );
+    let text = next.text(&id);
+    assert!(
+        !text.contains("OLD_START_MARKER"),
+        "expected fallback to 512 KiB ring (OLD_START_MARKER should be dropped)"
+    );
+    assert!(
+        wait_for(Duration::from_secs(5), || !next
+            .losses
+            .lock()
+            .unwrap()
+            .is_empty()),
+        "expected TerminalLossPayload when falling back from missing transcript to 512 KiB ring"
+    );
+}

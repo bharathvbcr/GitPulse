@@ -182,16 +182,33 @@ impl Ring {
     }
 
     /// A view takes the session over: what it is shown first.
+    #[cfg(test)]
     pub(super) fn attached(&mut self) -> Replay {
-        let produced = self
-            .detached_at
-            .take()
-            .map_or(0, |at| self.written.saturating_sub(at));
+        let replay = self.peek_attach_fallback();
+        self.detached_at = None;
+        replay
+    }
+
+    /// Snapshots the in-memory ring replay without consuming `detached_at`, so
+    /// an attach that aborts mid-replay leaves detach accounting intact.
+    pub(super) fn peek_attach_fallback(&self) -> Replay {
+        let produced = self.produced_while_detached();
         Replay {
             bytes: self.bytes.iter().copied().collect(),
             lost_while_detached: produced.saturating_sub(self.bytes.len() as u64),
             complete: self.written <= self.capacity as u64,
         }
+    }
+
+    /// Bytes printed since the session was last detached (0 if never detached).
+    pub(super) fn produced_while_detached(&self) -> u64 {
+        self.detached_at
+            .map_or(0, |at| self.written.saturating_sub(at))
+    }
+
+    /// Clears the detach mark once an attach has committed.
+    pub(super) fn clear_detached(&mut self) {
+        self.detached_at = None;
     }
 
     /// Every byte ever appended, kept or not.
@@ -203,10 +220,16 @@ impl Ring {
 
 /// What a view is told when output printed while it was away is gone.
 pub(super) fn lost_notice(lost: u64) -> String {
+    lost_notice_with_kept(lost, RING_BYTES)
+}
+
+/// What a view is told when output printed while it was away is gone, naming
+/// the amount kept in the replay.
+pub(super) fn lost_notice_with_kept(lost: u64, kept: usize) -> String {
     format!(
-        "Output while detached was not kept: {} of it came before the last {} KiB shown here.",
+        "Output while detached was not kept: {} of it came before the last {} shown here.",
         human_bytes(lost),
-        RING_BYTES / 1024
+        human_bytes(kept as u64)
     )
 }
 

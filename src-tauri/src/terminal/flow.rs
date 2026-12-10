@@ -59,6 +59,12 @@ struct State {
     /// accepted, never counted against the new window, and one that never
     /// comes costs nothing. Bounded by the window, like `uncertain`.
     stale: usize,
+    /// Bytes delivered to the current view during an attach replay (up to the
+    /// configured transcript replay ceiling). Tracked separately from `pending`
+    /// so a multi-megabyte replay never fills `OUTPUT_WINDOW` or triggers stall
+    /// shedding, while the view's subsequent `cmd_terminal_ack` calls for those
+    /// bytes are accepted in FIFO order.
+    replay: usize,
 }
 
 impl State {
@@ -184,6 +190,7 @@ impl OutputFlow {
         state.pending = 0;
         state.uncertain = 0;
         state.stale = 0;
+        state.replay = 0;
         self.changed.notify_all();
     }
     /// [`detach`](Self::detach) for a view that is taken over while it is
@@ -194,12 +201,18 @@ impl OutputFlow {
     /// to be refused for the same bytes.
     pub(super) fn abandon(&self) {
         let mut state = self.lock();
-        state.stale = (state.stale + state.pending + state.uncertain).min(OUTPUT_WINDOW);
+        state.stale = state
+            .stale
+            .saturating_add(state.pending)
+            .saturating_add(state.uncertain)
+            .saturating_add(state.replay)
+            .min(super::MAX_ATTACH_REPLAY_BYTES + OUTPUT_WINDOW);
         state.detached = true;
         state.shedding = false;
         state.recover();
         state.pending = 0;
         state.uncertain = 0;
+        state.replay = 0;
         self.changed.notify_all();
     }
     /// A view takes the session over. Returns whether it had been detached;
@@ -216,6 +229,18 @@ impl OutputFlow {
             self.changed.notify_all();
         }
         was
+    }
+    /// Records `bytes` delivered during an attach replay so the view's later
+    /// acknowledgements are accepted without consuming `OUTPUT_WINDOW` credit
+    /// or triggering stall shedding.
+    pub(super) fn record_replay(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut state = self.lock();
+        if !state.stopped {
+            state.replay = state.replay.saturating_add(bytes);
+        }
     }
     pub(super) fn is_detached(&self) -> bool {
         self.lock().detached
@@ -250,17 +275,26 @@ impl OutputFlow {
     }
     pub(super) fn acknowledge(&self, bytes: usize) -> Result<(), String> {
         let mut state = self.lock();
-        if bytes == 0 || bytes > state.pending + state.uncertain + state.stale {
+        let owed = state
+            .pending
+            .saturating_add(state.uncertain)
+            .saturating_add(state.stale)
+            .saturating_add(state.replay);
+        if bytes == 0 || bytes > owed {
             return Err("Invalid terminal output acknowledgement".into());
         }
         let from_uncertain = bytes.min(state.uncertain);
         state.uncertain -= from_uncertain;
-        // The live window first: an abandoned view that never repays must not
-        // keep the new window's credit outstanding. Only what the window
-        // cannot account for is the old view's.
-        let from_pending = (bytes - from_uncertain).min(state.pending);
+        // Replay bytes are painted before live bytes, so deduct them ahead of
+        // `pending` (and never let an un-repaid replay block live credit).
+        let from_replay = (bytes - from_uncertain).min(state.replay);
+        state.replay -= from_replay;
+        // The live window before stale: an abandoned view that never repays
+        // must not keep the new window's credit outstanding. Only what the
+        // window cannot account for is the old view's.
+        let from_pending = (bytes - from_uncertain - from_replay).min(state.pending);
         state.pending -= from_pending;
-        state.stale -= bytes - from_uncertain - from_pending;
+        state.stale -= bytes - from_uncertain - from_replay - from_pending;
         // A view that has repaid a whole window while being delivered to
         // normally is keeping up: it is no longer held to `RELAPSE_STALL`.
         if state.lagged && !state.shedding {
@@ -723,5 +757,24 @@ mod tests {
         flow.stop();
         assert!(!flow.attach());
         assert!(flow.reserve(1, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn multi_megabyte_replay_does_not_trigger_stall_shedding_and_accepts_acks() {
+        let flow = OutputFlow::default();
+        flow.detach();
+        let two_mib = 2 * 1024 * 1024;
+        flow.record_replay(two_mib);
+        assert!(flow.attach());
+        // Full live OUTPUT_WINDOW is still available without stalling or shedding.
+        assert_eq!(
+            flow.reserve(OUTPUT_WINDOW, Duration::ZERO).unwrap(),
+            Route::Deliver
+        );
+        assert!(!flow.is_shedding());
+        // View acknowledges the 2 MiB replay, then the live window.
+        flow.acknowledge(two_mib).unwrap();
+        flow.acknowledge(OUTPUT_WINDOW).unwrap();
+        assert!(flow.acknowledge(1).is_err());
     }
 }

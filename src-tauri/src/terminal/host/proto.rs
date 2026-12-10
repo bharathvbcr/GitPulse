@@ -25,7 +25,10 @@ use std::io::{self, Read, Write};
 /// so its sessions cannot say "waiting on you": it is another protocol's host.
 /// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
 /// isolation postures (`Native` / `Contained` / `Container`).
-pub const PROTOCOL: u32 = 6;
+/// 7 added paced attach-replay (`HostFrame::ReplayChunk` and
+/// `Request::ReplayAck`) so attach streams multi-megabyte durable transcripts
+/// in 64 KiB chunks with per-chunk client acknowledgements.
+pub const PROTOCOL: u32 = 7;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -71,6 +74,13 @@ pub enum Request {
     Ack {
         session: String,
         bytes: usize,
+    },
+    /// The app delivered paced attach-replay chunk `seq` of `session` to its
+    /// view and is ready for the next 64 KiB chunk. Handled inline on the host
+    /// so it never blocks behind the control pool.
+    ReplayAck {
+        session: String,
+        seq: u64,
     },
     Detach {
         session: String,
@@ -182,6 +192,12 @@ pub enum HostFrame {
     /// The payload is output for `session`'s current view.
     Output {
         session: String,
+    },
+    /// One paced attach-replay chunk (up to [`MAX_PAYLOAD_BYTES`]) for
+    /// `session`, answered by the app with [`Request::ReplayAck`].
+    ReplayChunk {
+        session: String,
+        seq: u64,
     },
     /// `session` will send nothing more; its exit follows.
     End {
@@ -520,7 +536,7 @@ mod tests {
     /// named for the protocol.
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
-        assert_eq!(PROTOCOL, 6);
+        assert_eq!(PROTOCOL, 7);
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)
