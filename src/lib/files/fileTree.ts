@@ -44,19 +44,224 @@ export interface FileRow {
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
-/** True when `raw` is a safe repo-relative path (no absolute, drive, or `..`). */
-export function isValidRelativePath(raw: string): boolean {
-  if (typeof raw !== "string") return false;
-  const normalized = raw.replaceAll("\\", "/");
-  if (normalized.trim().length === 0) return false;
-  if (normalized.startsWith("/")) return false;
+// Enable the ASCII fast path only when the host's default locale uses standard
+// Latin a-z / 0-9 ordering without ASCII contractions (e.g. Czech "ch",
+// Danish "aa"). Other locales fall straight through to `collator.compare`.
+const ASCII_SAFE_LANGS = new Set(["und", "en", "de", "fr", "it", "pt", "ja", "zh", "ko", "ru"]);
+const resolvedBaseLang = collator.resolvedOptions().locale.toLowerCase().split("-")[0];
+const useAsciiFastPath = ASCII_SAFE_LANGS.has(resolvedBaseLang);
+
+/**
+ * Compares two bare file/directory names with exact parity to
+ * `Intl.Collator(undefined, { numeric: true, sensitivity: "base" })`.
+ *
+ * Uses an ASCII fast path for printable ASCII letters and numeric runs and
+ * falls back to `collator.compare` on control/DEL/non-ASCII bytes, differing
+ * punctuation, or trailing combining marks after a differing or prefix byte.
+ */
+function compareNames(a: string, b: string): number {
+  if (a === b) return 0;
+  if (!useAsciiFastPath) return collator.compare(a, b);
+
+  const la = a.length;
+  const lb = b.length;
+  let ia = 0;
+  let ib = 0;
+
+  while (ia < la && ib < lb) {
+    const ca = a.charCodeAt(ia);
+    const cb = b.charCodeAt(ib);
+    if (ca < 32 || ca >= 127 || cb < 32 || cb >= 127) {
+      return collator.compare(a, b);
+    }
+
+    const aDigit = ca >= 48 && ca <= 57;
+    const bDigit = cb >= 48 && cb <= 57;
+    if (aDigit && bDigit) {
+      let ea = ia + 1;
+      while (ea < la) {
+        const c = a.charCodeAt(ea);
+        if (c < 48 || c > 57) break;
+        ea += 1;
+      }
+      let eb = ib + 1;
+      while (eb < lb) {
+        const c = b.charCodeAt(eb);
+        if (c < 48 || c > 57) break;
+        eb += 1;
+      }
+
+      let za = ia;
+      while (za < ea && a.charCodeAt(za) === 48) za += 1;
+      let zb = ib;
+      while (zb < eb && b.charCodeAt(zb) === 48) zb += 1;
+
+      const sigA = ea - za;
+      const sigB = eb - zb;
+      if (sigA !== sigB) {
+        if (
+          (ea < la && (a.charCodeAt(ea) < 32 || a.charCodeAt(ea) >= 127)) ||
+          (eb < lb && (b.charCodeAt(eb) < 32 || b.charCodeAt(eb) >= 127))
+        ) {
+          return collator.compare(a, b);
+        }
+        return sigA < sigB ? -1 : 1;
+      }
+      for (let k = 0; k < sigA; k += 1) {
+        const da = a.charCodeAt(za + k);
+        const db = b.charCodeAt(zb + k);
+        if (da !== db) {
+          if (
+            (ea < la && (a.charCodeAt(ea) < 32 || a.charCodeAt(ea) >= 127)) ||
+            (eb < lb && (b.charCodeAt(eb) < 32 || b.charCodeAt(eb) >= 127))
+          ) {
+            return collator.compare(a, b);
+          }
+          return da < db ? -1 : 1;
+        }
+      }
+      ia = ea;
+      ib = eb;
+      continue;
+    }
+
+    const fa = ca >= 65 && ca <= 90 ? ca + 32 : ca;
+    const fb = cb >= 65 && cb <= 90 ? cb + 32 : cb;
+    if (fa === fb) {
+      ia += 1;
+      ib += 1;
+      continue;
+    }
+
+    const aLetter = fa >= 97 && fa <= 122;
+    const bLetter = fb >= 97 && fb <= 122;
+    if ((aDigit || aLetter) && (bDigit || bLetter)) {
+      if (
+        (ia + 1 < la && (a.charCodeAt(ia + 1) < 32 || a.charCodeAt(ia + 1) >= 127)) ||
+        (ib + 1 < lb && (b.charCodeAt(ib + 1) < 32 || b.charCodeAt(ib + 1) >= 127))
+      ) {
+        return collator.compare(a, b);
+      }
+      return fa < fb ? -1 : 1;
+    }
+
+    return collator.compare(a, b);
+  }
+
+  if (ia === la && ib === lb) return 0;
+  if (ia === la) {
+    const next = b.charCodeAt(ib);
+    if (next < 32 || next >= 127) return collator.compare(a, b);
+    return -1;
+  }
+  const next = a.charCodeAt(ia);
+  if (next < 32 || next >= 127) return collator.compare(a, b);
+  return 1;
+}
+
+function compareDirs(a: FileTreeDir, b: FileTreeDir): number {
+  return compareNames(a.name, b.name);
+}
+
+/**
+ * Single-pass validator and separator finder for repo-relative paths.
+ * Returns:
+ * - `-2` when `raw` is invalid (non-string, empty, whitespace-only, leading/
+ *   trailing/double separator, `.`/`..` segment, or Windows drive prefix)
+ * - `-1` when `raw` is a valid root-level file (no `/` or `\` separator)
+ * - `>= 0` as the index of the last `/` or `\` separator in a valid nested path
+ */
+function scanValidRelativePath(raw: string): number {
+  if (typeof raw !== "string") return -2;
+  const len = raw.length;
+  if (len === 0) return -2;
+
+  const c0 = raw.charCodeAt(0);
+  if (c0 === 47 || c0 === 92) return -2;
   // Windows drive letters ("C:/...") are absolute in spirit even after
   // slash normalization; git never emits them repo-relative, and accepting
   // one would fabricate a clickable "C:" dir that exists nowhere.
-  if (/^[a-zA-Z]:/.test(normalized)) return false;
-  const segments = normalized.split("/");
-  if (segments.some((segment) => segment.length === 0)) return false;
-  return segments.every((segment) => segment !== "." && segment !== "..");
+  if (
+    len >= 2 &&
+    raw.charCodeAt(1) === 58 &&
+    ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122))
+  ) {
+    return -2;
+  }
+
+  let segStart = 0;
+  let lastSep = -1;
+  let hasVisibleAscii = false;
+
+  for (let i = 0; i <= len; i += 1) {
+    const ch = i < len ? raw.charCodeAt(i) : 47;
+    if (ch === 47 || ch === 92) {
+      const segLen = i - segStart;
+      if (segLen === 0) return -2;
+      if (segLen === 1 && raw.charCodeAt(segStart) === 46) return -2;
+      if (
+        segLen === 2 &&
+        raw.charCodeAt(segStart) === 46 &&
+        raw.charCodeAt(segStart + 1) === 46
+      ) {
+        return -2;
+      }
+      if (i < len) lastSep = i;
+      segStart = i + 1;
+    } else if (ch > 32 && ch < 127) {
+      hasVisibleAscii = true;
+    }
+  }
+
+  if (!hasVisibleAscii && raw.trim().length === 0) return -2;
+  return lastSep;
+}
+
+/** True when `raw` is a safe repo-relative path (no absolute, drive, or `..`). */
+export function isValidRelativePath(raw: string): boolean {
+  return scanValidRelativePath(raw) !== -2;
+}
+
+type MergedChild =
+  | { kind: "dir"; dir: FileTreeDir }
+  | { kind: "file"; path: string; name: string };
+
+/**
+ * Pre-merged child lists for mixed (dirs + files) containers built by
+ * `buildFileTree`, and bare file names for file-only containers. Stored in
+ * `WeakMap`s so public `FileTree` / `FileTreeDir` shapes and `JSON.stringify`
+ * output stay completely unchanged while `flattenFileTree` avoids sorting and
+ * allocating on every folder toggle.
+ */
+const mergedChildrenCache = new WeakMap<FileTree | FileTreeDir, readonly MergedChild[]>();
+const bareFilesCache = new WeakMap<FileTree | FileTreeDir, readonly string[]>();
+
+function mergeSortedChildren(
+  dirs: readonly FileTreeDir[],
+  files: readonly string[],
+  bareFiles: readonly string[],
+): MergedChild[] {
+  const merged = new Array<MergedChild>(dirs.length + files.length);
+  let di = 0;
+  let fi = 0;
+  let out = 0;
+  while (di < dirs.length && fi < files.length) {
+    // Dir wins ties (order 0 < order 1), keeping merge order deterministic.
+    if (compareNames(dirs[di].name, bareFiles[fi]) <= 0) {
+      merged[out++] = { kind: "dir", dir: dirs[di++] };
+    } else {
+      merged[out++] = { kind: "file", path: files[fi], name: bareFiles[fi] };
+      fi += 1;
+    }
+  }
+  while (di < dirs.length) {
+    merged[out++] = { kind: "dir", dir: dirs[di++] };
+  }
+  while (fi < files.length) {
+    merged[out++] = { kind: "file", path: files[fi], name: bareFiles[fi] };
+    fi += 1;
+  }
+  return merged;
 }
 
 let buildCount = 0;
@@ -92,17 +297,42 @@ export function buildFileTree(paths: readonly string[]): FileTree {
     return child;
   }
 
-  for (const raw of paths) {
-    if (!isValidRelativePath(raw)) continue;
-    const segments = raw.replaceAll("\\", "/").split("/");
-    const fileName = segments[segments.length - 1];
-    let cursor = root;
-    for (let i = 0; i < segments.length - 1; i += 1) {
-      cursor = ensureDir(cursor, segments[i]);
+  let lastDirPrefix = "";
+  let lastDirLen = -1;
+  let lastDirNode: Node | null = null;
+
+  for (let p = 0; p < paths.length; p += 1) {
+    const raw = paths[p];
+    const lastSep = scanValidRelativePath(raw);
+    if (lastSep === -2) continue;
+
+    if (lastSep === -1) {
+      // A dir slot wins over a later file claim at the same name: git cannot
+      // produce both, but hostile input can try, and dir wins keeps the walk
+      // total (files under it would be lost otherwise).
+      if (!root.has(raw)) root.set(raw, null);
+      continue;
     }
-    // A dir slot wins over a later file claim at the same name: git cannot
-    // produce both, but hostile input can try, and dir wins keeps the walk
-    // total (files under it would be lost otherwise).
+
+    let cursor: Node;
+    if (lastDirNode !== null && lastSep === lastDirLen && raw.startsWith(lastDirPrefix)) {
+      cursor = lastDirNode;
+    } else {
+      cursor = root;
+      let segStart = 0;
+      for (let i = 0; i <= lastSep; i += 1) {
+        const ch = raw.charCodeAt(i);
+        if (ch === 47 || ch === 92) {
+          cursor = ensureDir(cursor, raw.slice(segStart, i));
+          segStart = i + 1;
+        }
+      }
+      lastDirPrefix = raw.slice(0, lastSep);
+      lastDirLen = lastSep;
+      lastDirNode = cursor;
+    }
+
+    const fileName = raw.slice(lastSep + 1);
     if (!cursor.has(fileName)) cursor.set(fileName, null);
   }
 
@@ -123,25 +353,47 @@ export function buildFileTree(paths: readonly string[]): FileTree {
   while (pending.length > 0) {
     const { map, dir } = pending.pop()!;
     const childDirs: FileTreeDir[] = [];
-    const childFiles: string[] = [];
+    const bareFiles: string[] = [];
     for (const [name, child] of map) {
       if (child instanceof Map) {
         const nested: FileTreeDir = { name, path: `${dir.path}/${name}`, dirs: [], files: [] };
         childDirs.push(nested);
         pending.push({ map: child, dir: nested });
       } else {
-        childFiles.push(`${dir.path}/${name}`);
+        bareFiles.push(name);
       }
     }
-    childDirs.sort((a, b) => collator.compare(a.name, b.name));
-    childFiles.sort(collator.compare);
+    if (childDirs.length > 1) childDirs.sort(compareDirs);
+    if (bareFiles.length > 1) bareFiles.sort(compareNames);
+
+    const fileCount = bareFiles.length;
+    const childFiles = new Array<string>(fileCount);
+    if (fileCount > 0) {
+      const prefix = `${dir.path}/`;
+      for (let i = 0; i < fileCount; i += 1) {
+        childFiles[i] = prefix + bareFiles[i];
+      }
+    }
     dir.dirs = childDirs;
     dir.files = childFiles;
-  }
-  rootDirs.sort((a, b) => collator.compare(a.name, b.name));
-  rootFiles.sort(collator.compare);
 
-  return { dirs: rootDirs, files: rootFiles };
+    if (childDirs.length > 0 && fileCount > 0) {
+      mergedChildrenCache.set(dir, mergeSortedChildren(childDirs, childFiles, bareFiles));
+    } else if (fileCount > 0) {
+      bareFilesCache.set(dir, bareFiles);
+    }
+  }
+
+  if (rootDirs.length > 1) rootDirs.sort(compareDirs);
+  if (rootFiles.length > 1) rootFiles.sort(compareNames);
+
+  const tree: FileTree = { dirs: rootDirs, files: rootFiles };
+  if (rootDirs.length > 0 && rootFiles.length > 0) {
+    mergedChildrenCache.set(tree, mergeSortedChildren(rootDirs, rootFiles, rootFiles));
+  } else if (rootFiles.length > 0) {
+    bareFilesCache.set(tree, rootFiles);
+  }
+  return tree;
 }
 
 /**
@@ -155,47 +407,101 @@ export function flattenFileTree(
 ): FileRow[] {
   const rows: FileRow[] = [];
 
-  const emitChildren = (
-    dirs: readonly FileTreeDir[],
-    files: readonly string[],
-    depth: number,
-  ): void => {
-    type Child =
-      | { order: 0; name: string; dir: FileTreeDir }
-      | { order: 1; name: string; file: string };
-    const merged: Child[] = [
-      ...dirs.map((dir): Child => ({ order: 0, name: dir.name, dir })),
-      ...files.map((file): Child => ({
-        order: 1,
-        name: file.slice(file.lastIndexOf("/") + 1),
-        file,
-      })),
-    ];
-    merged.sort((a, b) => {
-      const byName = collator.compare(a.name, b.name);
-      return byName !== 0 ? byName : a.order - b.order;
-    });
+  const emitChildren = (container: FileTree | FileTreeDir, depth: number): void => {
+    const dirs = container.dirs;
+    const files = container.files;
 
-    for (const child of merged) {
-      if (child.order === 0) {
-        const dir = child.dir;
-        rows.push({ kind: "dir", key: `d:${dir.path}`, path: dir.path, name: dir.name, depth });
-        if (!isCollapsed(dir.path)) {
-          emitChildren(dir.dirs, dir.files, depth + 1);
-        }
-      } else {
+    if (dirs.length === 0) {
+      const bareNames = bareFilesCache.get(container);
+      for (let i = 0; i < files.length; i += 1) {
+        const file = files[i];
         rows.push({
           kind: "file",
-          key: `f:${child.file}`,
-          path: child.file,
-          name: child.name,
+          key: `f:${file}`,
+          path: file,
+          name: bareNames ? bareNames[i] : file.slice(file.lastIndexOf("/") + 1),
           depth,
         });
       }
+      return;
+    }
+
+    if (files.length === 0) {
+      for (let i = 0; i < dirs.length; i += 1) {
+        const dir = dirs[i];
+        rows.push({ kind: "dir", key: `d:${dir.path}`, path: dir.path, name: dir.name, depth });
+        if (!isCollapsed(dir.path)) {
+          emitChildren(dir, depth + 1);
+        }
+      }
+      return;
+    }
+
+    const cached = mergedChildrenCache.get(container);
+    if (cached) {
+      for (let i = 0; i < cached.length; i += 1) {
+        const child = cached[i];
+        if (child.kind === "dir") {
+          const dir = child.dir;
+          rows.push({ kind: "dir", key: `d:${dir.path}`, path: dir.path, name: dir.name, depth });
+          if (!isCollapsed(dir.path)) {
+            emitChildren(dir, depth + 1);
+          }
+        } else {
+          rows.push({
+            kind: "file",
+            key: `f:${child.path}`,
+            path: child.path,
+            name: child.name,
+            depth,
+          });
+        }
+      }
+      return;
+    }
+
+    // Two-pointer merge fallback for hand-constructed FileTree objects not
+    // created by `buildFileTree`.
+    let di = 0;
+    let fi = 0;
+    let fileName = files[0].slice(files[0].lastIndexOf("/") + 1);
+    while (di < dirs.length && fi < files.length) {
+      const dir = dirs[di];
+      if (compareNames(dir.name, fileName) <= 0) {
+        rows.push({ kind: "dir", key: `d:${dir.path}`, path: dir.path, name: dir.name, depth });
+        if (!isCollapsed(dir.path)) {
+          emitChildren(dir, depth + 1);
+        }
+        di += 1;
+      } else {
+        const file = files[fi];
+        rows.push({ kind: "file", key: `f:${file}`, path: file, name: fileName, depth });
+        fi += 1;
+        if (fi < files.length) fileName = files[fi].slice(files[fi].lastIndexOf("/") + 1);
+      }
+    }
+    while (di < dirs.length) {
+      const dir = dirs[di];
+      rows.push({ kind: "dir", key: `d:${dir.path}`, path: dir.path, name: dir.name, depth });
+      if (!isCollapsed(dir.path)) {
+        emitChildren(dir, depth + 1);
+      }
+      di += 1;
+    }
+    while (fi < files.length) {
+      const file = files[fi];
+      rows.push({
+        kind: "file",
+        key: `f:${file}`,
+        path: file,
+        name: fi === 0 ? fileName : file.slice(file.lastIndexOf("/") + 1),
+        depth,
+      });
+      fi += 1;
     }
   };
 
-  emitChildren(tree.dirs, tree.files, 0);
+  emitChildren(tree, 0);
   return rows;
 }
 

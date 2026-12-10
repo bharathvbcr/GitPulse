@@ -415,4 +415,11 @@ describe("DiffFileRail resize handle", () => {
     expect(source).toContain("onResize(MAX_WIDTH)");
     expect(source).toContain("Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, next))");
   });
+
+  it("memoizes tree preparation separately from folder collapse state", () => {
+    // Toggling a folder mutates `collapsed`; tree construction must stay in
+    // its own `$derived` so folder toggles only re-flatten rows.
+    expect(source).toMatch(/const preparedTree = \$derived\([\s\S]*prepareRailTree\(visibleEntries, query\)/);
+    expect(source).toContain("flattenPreparedRailTree(preparedTree, (dir) => collapsed.has(dir))");
+  });
 });
