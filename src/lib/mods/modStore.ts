@@ -1,7 +1,12 @@
 import { get, writable } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { featureStore } from "../features/featureStore";
-import { slotRegistry, isSlotId, type SlotContribution, type SlotContributionNode } from "../ui/slotRegistry";
+import {
+  slotRegistry,
+  isSlotId,
+  normalizeSlotNode,
+  type SlotContribution,
+} from "../ui/slotRegistry";
 import type { ModsSnapshot, ModsState } from "./types";
 import type { ModPaletteCommandInput } from "../palette/actionRegistry";
 
@@ -64,20 +69,24 @@ function applyInjectedCss(snapshot: ModsSnapshot) {
   styleEl.textContent = chunks.join("\n");
 }
 
-function projectSlots(snapshot: ModsSnapshot): SlotContribution[] {
+export function projectSlots(snapshot: ModsSnapshot): SlotContribution[] {
   if (snapshot.safeMode) return [];
   const out: SlotContribution[] = [];
   for (const mod of snapshot.mods) {
     if (!mod.active) continue;
     for (const entry of mod.manifest.slots) {
       if (!isSlotId(entry.slot)) continue;
+      const entryId = typeof entry.id === "string" ? entry.id.trim() : "";
+      if (!entryId) continue;
+      const node = normalizeSlotNode(entry.node);
+      if (!node) continue;
       out.push({
-        id: `${mod.manifest.id}:${entry.id}`,
+        id: `${mod.manifest.id}:${entryId}`,
         modId: mod.manifest.id,
         slot: entry.slot,
-        priority: entry.priority ?? undefined,
+        priority: typeof entry.priority === "number" && Number.isFinite(entry.priority) ? entry.priority : undefined,
         requiresFeature: entry.requires_feature ?? undefined,
-        node: entry.node as unknown as SlotContributionNode,
+        node,
       });
     }
   }

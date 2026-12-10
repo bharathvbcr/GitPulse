@@ -10,18 +10,26 @@ function snap(...mods: InstalledModView[]): ModsSnapshot {
 }
 
 describe("describeSlotNode", () => {
-  it("names the text of a text slot and the label and action of a button", () => {
+  it("names valid slot nodes and resolves both camelCase actionId and snake_case action_id buttons", () => {
     expect(describeSlotNode({ kind: "text", text: "hi" })).toBe('text "hi"');
+    expect(describeSlotNode({ kind: "badge", text: "beta" })).toBe('badge "beta"');
     expect(describeSlotNode({ kind: "button", label: "Go", actionId: "app.quit" })).toBe(
       'button "Go" runs app.quit',
     );
-  });
-  it("shows a button with no action as having none, never as a bare kind", () => {
-    expect(describeSlotNode({ kind: "button", label: "Go" })).toBe('button "Go" runs (none)');
-  });
-  it("falls back to the kind alone", () => {
+    expect(describeSlotNode({ kind: "button", label: "Sync", action_id: "repo.fetch" })).toBe(
+      'button "Sync" runs repo.fetch',
+    );
+    expect(describeSlotNode({ kind: "progress", label: "Index", value: 40 })).toBe('progress "Index"');
     expect(describeSlotNode({ kind: "divider" })).toBe("divider");
-    expect(describeSlotNode({})).toBe("item");
+    expect(describeSlotNode({ kind: "spacer" })).toBe("spacer");
+  });
+
+  it("marks invalid or incomplete slot nodes as skipped", () => {
+    expect(describeSlotNode({ kind: "button", label: "Go" })).toBe("invalid button (skipped)");
+    expect(describeSlotNode({ kind: "text", text: "" })).toBe("invalid text (skipped)");
+    expect(describeSlotNode({ kind: "widget", label: "Nope" })).toBe("invalid widget (skipped)");
+    expect(describeSlotNode({})).toBe("invalid slot node (skipped)");
+    expect(describeSlotNode(null)).toBe("invalid slot node (skipped)");
   });
 });
 

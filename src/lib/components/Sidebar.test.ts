@@ -1,9 +1,14 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import Sidebar, { workingTreeSegments } from "./Sidebar.svelte";
+import { preloadMountForTests } from "./LazyMount.svelte";
+import { loadSlotHost } from "./lazyLoaders";
+import { layoutStore } from "../sidebar/layoutStore";
+import { panelModes } from "../ui/panelMode";
+import { slotRegistry } from "../ui/slotRegistry";
 import { summarizeStatuses, type StatusLike } from "../files/fileStatus";
 
 const source = readFileSync(
@@ -468,5 +473,65 @@ describe("Sidebar change lists", () => {
     expect(explorerPaneSource).toContain('data-testid="sidebar-explorer-open-page"');
     expect(explorerPaneSource).toContain('aria-label="Open the Explorer page"');
     expect(explorerPaneSource).toContain("onclick={openExplorerPage}");
+  });
+});
+
+describe("Sidebar footer mod slot", () => {
+  afterEach(() => {
+    slotRegistry.clear();
+    layoutStore.reset();
+    panelModes.set("sidebar", "docked");
+  });
+
+  it("mounts sidebar:footer via LazyMount and loadSlotHost in expanded docked and overlay modes, and omits it when collapsed", async () => {
+    await preloadMountForTests(loadSlotHost);
+    slotRegistry.replaceAll([
+      {
+        id: "demo:footer-btn",
+        modId: "demo",
+        slot: "sidebar:footer",
+        node: { kind: "button", label: "Quick Sync", actionId: "repo.fetch" },
+      },
+    ]);
+
+    // Docked expanded: sidebar:footer is mounted.
+    panelModes.set("sidebar", "docked");
+    layoutStore.reset();
+    const dockedExpanded = render(Sidebar).body;
+    expect(dockedExpanded).toContain('data-waylode-slot="sidebar:footer"');
+    expect(dockedExpanded).toContain('data-waylode-slot-host="sidebar:footer"');
+    expect(dockedExpanded).toContain("Quick Sync");
+
+    // Overlay expanded: sidebar:footer is mounted in the floating panel, not the rail.
+    panelModes.set("sidebar", "overlay");
+    layoutStore.reset();
+    const overlayExpanded = render(Sidebar).body;
+    const panelStart = overlayExpanded.indexOf("data-sidebar-panel");
+    expect(panelStart).toBeGreaterThan(-1);
+    expect(overlayExpanded.slice(0, panelStart)).not.toContain('data-waylode-slot="sidebar:footer"');
+    expect(overlayExpanded.slice(panelStart)).toContain('data-waylode-slot="sidebar:footer"');
+    expect(overlayExpanded.slice(panelStart)).toContain('data-waylode-slot-host="sidebar:footer"');
+    expect(overlayExpanded.slice(panelStart)).toContain("Quick Sync");
+
+    // Docked collapsed: 44 px rail omits sidebar:footer.
+    panelModes.set("sidebar", "docked");
+    layoutStore.reset();
+    layoutStore.toggleCollapsed();
+    const dockedCollapsed = render(Sidebar).body;
+    expect(dockedCollapsed).not.toContain('data-waylode-slot="sidebar:footer"');
+    expect(dockedCollapsed).not.toContain('data-waylode-slot-host="sidebar:footer"');
+
+    // Overlay collapsed: 44 px rail omits sidebar:footer.
+    panelModes.set("sidebar", "overlay");
+    const overlayCollapsed = render(Sidebar).body;
+    expect(overlayCollapsed).not.toContain('data-waylode-slot="sidebar:footer"');
+    expect(overlayCollapsed).not.toContain('data-waylode-slot-host="sidebar:footer"');
+
+    // Source structure keeps SlotHost lazy and out of the rail snippet.
+    const rail = source.slice(source.indexOf("{#snippet rail()}"), source.indexOf("{#snippet resizer()}"));
+    expect(rail).not.toContain("sidebar:footer");
+    expect(rail).not.toContain("loadSlotHost");
+    expect(source).toContain('import { loadSlotHost } from "./lazyLoaders"');
+    expect(source).toContain('props={{ slot: "sidebar:footer" }}');
   });
 });

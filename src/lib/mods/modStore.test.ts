@@ -54,7 +54,9 @@ import {
   failClosedSnapshot,
   featureChangeDetector,
   modStore,
+  projectSlots,
 } from "./modStore";
+import type { ModsSnapshot } from "./types";
 
 beforeEach(() => {
   calls.list = [];
@@ -79,6 +81,74 @@ describe("the pure parts", () => {
     expect(snap.error).toBe("boom");
     expect(activeModPaletteCommands(snap)).toEqual([]);
     expect(failClosedSnapshot("plain").error).toBe("plain");
+  });
+
+  it("projects valid manifest slots, normalizes action_id, and skips invalid entries", () => {
+    const snapshot: ModsSnapshot = {
+      safeMode: false,
+      safeModeReason: null,
+      modsDir: "/mods",
+      mods: [
+        {
+          manifest: {
+            schema: "waylode-mod/1",
+            id: "community.sidebar",
+            name: "Sidebar Mod",
+            version: "1.0.0",
+            description: "",
+            author: "tester",
+            tier: 1,
+            requires_features: [],
+            palette_commands: [],
+            slots: [
+              {
+                id: "sync-btn",
+                slot: "sidebar:footer",
+                priority: 10,
+                node: { kind: "button", label: "Sync", action_id: "repo.fetch" },
+              },
+              {
+                id: "bad-node",
+                slot: "sidebar:footer",
+                node: { kind: "button", label: "Broken" },
+              },
+              {
+                id: "unknown-slot",
+                slot: "sidebar:top",
+                node: { kind: "text", text: "Ignored" },
+              },
+              {
+                id: "   ",
+                slot: "sidebar:footer",
+                node: { kind: "divider" },
+              },
+            ],
+          },
+          enabled: true,
+          active: true,
+          contentSha256: "abc",
+          needsConsent: false,
+          consentReason: null,
+          sanitizedCss: null,
+          cssWarnings: [],
+          blockedByFeatures: [],
+          error: null,
+          installDir: "/mods/community.sidebar",
+        },
+      ],
+    };
+
+    expect(projectSlots(snapshot)).toEqual([
+      {
+        id: "community.sidebar:sync-btn",
+        modId: "community.sidebar",
+        slot: "sidebar:footer",
+        priority: 10,
+        requiresFeature: undefined,
+        node: { kind: "button", label: "Sync", actionId: "repo.fetch" },
+      },
+    ]);
+    expect(projectSlots({ ...snapshot, safeMode: true })).toEqual([]);
   });
 });
 

@@ -60,6 +60,8 @@
   import LanguageLogo from "./LanguageLogo.svelte";
   import VirtualList from "./VirtualList.svelte";
   import LazyView from "./LazyView.svelte";
+  import LazyMount from "./LazyMount.svelte";
+  import { loadSlotHost } from "./lazyLoaders";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
   import { panelId, tabId } from "../dom/tablist";
   import { formatPathParts } from "../files/formatPath";
@@ -967,6 +969,12 @@
         {/if}
       </div>
     {/if}
+    <div
+      class="shrink-0 flex items-center gap-1.5 px-3 py-1.5 min-w-0 overflow-hidden empty:hidden"
+      data-waylode-slot="sidebar:footer"
+    >
+      <LazyMount load={loadSlotHost} name="Sidebar footer slots" props={{ slot: "sidebar:footer" }} />
+    </div>
 {/snippet}
 
 {#snippet rail()}

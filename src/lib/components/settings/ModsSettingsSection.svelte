@@ -4,6 +4,8 @@
   import { modStore } from "../../mods/modStore";
   import Checkbox from "../Checkbox.svelte";
   import { MOD_CHANGED_MESSAGE, describeSlotNode, unchangedSinceShown } from "../../mods/consent";
+  import { keyedList } from "../../ui/eachKeys";
+  import { isSlotId } from "../../ui/slotRegistry";
   import type { InstalledModView } from "../../mods/types";
 
   let installSource = $state("");
@@ -237,13 +239,15 @@
                 {/if}
               </div>
               <div>
-                <span class="font-medium text-textPrimary">Status-bar and title-bar slots</span>
+                <span class="font-medium text-textPrimary">Status-bar, title-bar, and sidebar slots</span>
                 {#if mod.manifest.slots.length === 0}
                   <span class="text-textMuted">none</span>
                 {:else}
                   <ul class="list-disc pl-4 text-textMuted">
-                    {#each mod.manifest.slots as slot (slot.id)}
-                      <li><span class="font-mono">{slot.slot}</span>: {describeSlotNode(slot.node)}</li>
+                    {#each keyedList(mod.manifest.slots, (slot) => slot.id) as { item: slot, key } (key)}
+                      <li>
+                        <span class="font-mono">{slot.slot}</span>: {isSlotId(slot.slot) ? describeSlotNode(slot.node) : `invalid slot "${slot.slot}" (skipped)`}
+                      </li>
                     {/each}
                   </ul>
                 {/if}
