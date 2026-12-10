@@ -15,9 +15,13 @@
   } = $props();
 
   let mode = $state<"count" | "churn">("count");
+  let range = $state<"53w" | "13w">("53w");
   let hoveredDay = $state<HeatmapDay | null>(null);
 
-  const weeks = $derived(computeHeatmap(commits, 53, now, mode));
+  const weeksCount = $derived(range === "53w" ? 53 : 13);
+  const weeks = $derived(computeHeatmap(commits, weeksCount, now, mode));
+  const gridMinWidth = $derived((weeks.length + 1) * 28);
+  const weekdayLabels = ["Sun", "", "Tue", "", "Thu", "", "Sat"] as const;
 
   // Determine month labels across the top
   const monthLabels = $derived.by(() => {
@@ -73,27 +77,40 @@
 </script>
 
 <div class="gp-card p-4 flex flex-col gap-3">
-  <div class="flex items-center justify-between gap-3">
+  <div class="flex flex-wrap items-center justify-between gap-3">
     <div class="flex items-center gap-2">
       <Activity size={15} class="text-accent shrink-0" />
       <span class="text-xs font-semibold text-textPrimary">Contribution calendar</span>
-      <span class="text-meta text-textMuted">(Past 53 weeks)</span>
+      <span class="text-meta text-textMuted">
+        {range === "53w" ? "(Past 53 weeks)" : "(Past 13 weeks)"}
+      </span>
     </div>
 
-    <SettingSegment
-      ariaLabel="Calendar measure"
-      options={[
-        { value: "count", label: "Commits" },
-        { value: "churn", label: "Lines changed" },
-      ]}
-      value={mode}
-      onselect={(next) => (mode = next)}
-    />
+    <div class="flex flex-wrap items-center gap-2">
+      <SettingSegment
+        ariaLabel="Calendar range"
+        options={[
+          { value: "53w", label: "53 weeks" },
+          { value: "13w", label: "13 weeks" },
+        ]}
+        value={range}
+        onselect={(next) => (range = next)}
+      />
+      <SettingSegment
+        ariaLabel="Calendar measure"
+        options={[
+          { value: "count", label: "Commits" },
+          { value: "churn", label: "Lines changed" },
+        ]}
+        value={mode}
+        onselect={(next) => (mode = next)}
+      />
+    </div>
   </div>
 
   <!-- Heatmap Calendar Grid -->
   <div class="overflow-x-auto pb-1 select-none">
-    <div class="inline-flex flex-col gap-1 min-w-[720px]">
+    <div class="inline-flex flex-col gap-1" style="min-width: {gridMinWidth}px;">
       <!-- Month headers -->
       <div class="flex text-micro text-textMuted h-4 relative">
         <div class="w-6 shrink-0"></div>
@@ -101,7 +118,7 @@
           {#each monthLabels as month}
             <span
               class="absolute truncate"
-              style="left: {month.weekIndex * 13.5}px;"
+              style="left: {month.weekIndex * 28}px;"
             >
               {month.name}
             </span>
@@ -109,36 +126,35 @@
         </div>
       </div>
 
-      <!-- 7 rows x 53 columns -->
+      <!-- 7 rows x weeksCount columns -->
       <div class="flex gap-1">
         <!-- Day labels column -->
-        <div class="flex flex-col justify-between text-micro text-textMuted w-6 pt-0.5 pb-0.5 shrink-0">
-          <span class="h-2.5">Sun</span>
-          <span class="h-2.5">Tue</span>
-          <span class="h-2.5">Thu</span>
-          <span class="h-2.5">Sat</span>
+        <div class="flex flex-col gap-1 text-micro text-textMuted w-6 shrink-0">
+          {#each weekdayLabels as label, idx (idx)}
+            <span class="h-6 flex items-center">{label}</span>
+          {/each}
         </div>
 
         <!-- Weeks -->
-        <div class="flex gap-[3px] flex-1">
+        <div class="flex gap-1 flex-1">
           {#each weeks as week (week.weekIndex)}
-            <div class="flex flex-col gap-[3px]">
+            <div class="flex flex-col gap-1">
               {#each week.days as day, dIdx (dIdx)}
                 {#if day}
-                  <!-- Justified: interactive calendar cell navigates to history on click -->
-                  <!-- svelte-ignore a11y_click_events_have_key_events -->
-                  <div
-                    role="gridcell"
-                    tabindex="0"
+                  <button
+                    type="button"
                     onclick={() => handleDayClick(day)}
                     onkeydown={(e) => handleDayKey(day, e)}
                     onmouseenter={() => (hoveredDay = day)}
                     onmouseleave={() => (hoveredDay = null)}
-                    class="w-[10.5px] h-[10.5px] rounded-xs transition-colors duration-(--gp-dur-instant) ease-(--gp-ease-effect) cursor-pointer {cellColor(day.level)}"
+                    onfocus={() => (hoveredDay = day)}
+                    onblur={() => (hoveredDay = null)}
+                    aria-label="{day.date}: {day.count} commit{day.count === 1 ? '' : 's'} (+{day.additions} / -{day.deletions})"
+                    class="w-6 h-6 rounded-xs transition-colors duration-(--gp-dur-instant) ease-(--gp-ease-effect) cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent {cellColor(day.level)}"
                     title="{day.date}: {day.count} commit{day.count === 1 ? '' : 's'} (+{day.additions} / -{day.deletions})"
-                  ></div>
+                  ></button>
                 {:else}
-                  <div class="w-[10.5px] h-[10.5px]"></div>
+                  <div class="w-6 h-6" aria-hidden="true"></div>
                 {/if}
               {/each}
             </div>
@@ -149,7 +165,7 @@
   </div>
 
   <!-- Footer Info & Legend -->
-  <div class="flex items-center justify-between gap-3 text-meta text-textMuted pt-1">
+  <div class="flex flex-wrap items-center justify-between gap-3 text-meta text-textMuted pt-1">
     <div class="min-h-4 text-textPrimary">
       {#if hoveredDay}
         <span class="font-medium text-textPrimary">{hoveredDay.date}</span>:
@@ -165,6 +181,9 @@
         {/if}
       {:else}
         <span>Hover a day for details. Click it to filter the graph.</span>
+        {#if range === "53w"}
+          <span class="text-micro text-textMuted ml-2">Scroll horizontally to view all 53 weeks.</span>
+        {/if}
       {/if}
     </div>
 

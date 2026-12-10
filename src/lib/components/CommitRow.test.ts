@@ -260,6 +260,12 @@ describe("CommitRow copy SHA control keyboard access", () => {
     const { body } = render(CommitRow, { props: { row } });
     expect(body).toContain(`aria-label="Copy full SHA ${row.id}"`);
   });
+
+  it("enforces at least a 24px target height on the Copy full SHA button", () => {
+    const { body } = render(CommitRow, { props: { row } });
+    const button = body.slice(body.indexOf("<button"), body.indexOf("</button>"));
+    expect(button).toMatch(/class="[^"]*\bmin-h-6\b/);
+  });
 });
 
 describe("CommitRow GitHub profile picture", () => {
