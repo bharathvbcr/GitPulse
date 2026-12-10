@@ -421,12 +421,12 @@ describe("WCAG 2.2 SC 2.5.3 label-in-name guardrail", () => {
   });
 });
 
-function walkSvelteFiles(dir: string): string[] {
+function walkAllSvelteFilesAbsolute(dir: string): string[] {
   const files: string[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = join(dir, entry.name);
     if (entry.isDirectory()) {
-      files.push(...walkSvelteFiles(full));
+      files.push(...walkAllSvelteFilesAbsolute(full));
     } else if (entry.isFile() && entry.name.endsWith(".svelte")) {
       files.push(full);
     }
@@ -510,7 +510,7 @@ describe("aria-controls target-existence contract", () => {
     const violations: string[] = [];
     const seenAllowlisted = new Set<string>();
 
-    for (const fullPath of walkSvelteFiles(here)) {
+    for (const fullPath of walkAllSvelteFilesAbsolute(here)) {
       const relPath = relative(here, fullPath).replaceAll("\\", "/");
       const text = readFileSync(fullPath, "utf8");
       for (const hit of extractAriaControls(relPath, text)) {
