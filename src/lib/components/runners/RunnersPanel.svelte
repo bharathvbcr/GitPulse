@@ -181,6 +181,25 @@
   let cfgIdleSeconds = $state("3600");
   let cloudFormHydrated = $state(false);
   let cloudFormDirty = $state(false);
+  /** The saved config changed in the background while the form held unsaved edits. */
+  let cloudConfigRemoteChanged = $state(false);
+
+  function cloudConfigsEqual(a: CloudVmsConfigView | null, b: CloudVmsConfigView | null): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return (
+      a.configured === b.configured &&
+      a.provider === b.provider &&
+      a.region === b.region &&
+      a.profile === b.profile &&
+      a.owner_tag === b.owner_tag &&
+      a.monthly_budget_cap_cents === b.monthly_budget_cap_cents &&
+      (a.helper_path ?? "") === (b.helper_path ?? "") &&
+      (a.identity_file ?? "") === (b.identity_file ?? "") &&
+      (a.instance_type ?? null) === (b.instance_type ?? null) &&
+      (a.idle_destroy_after_s ?? null) === (b.idle_destroy_after_s ?? null)
+    );
+  }
 
   function hydrateCloudForm(cfg: CloudVmsConfigView | null, nextBudget: ProvisionBudgetView | null) {
     if (cfg) {
@@ -207,6 +226,7 @@
       budgetCapDollars = "50";
     }
     cloudFormDirty = false;
+    cloudConfigRemoteChanged = false;
   }
 
   function markCloudFormDirty() {
@@ -294,6 +314,7 @@
         getCloudVmsConfig(),
       ]);
       if (!globalGen.isCurrent(token)) return;
+      const previousCfg = cloudConfig;
       status = nextStatus;
       runners = nextRunners;
       budget = nextBudget;
@@ -303,6 +324,9 @@
       }
       if (nextCfg && !cloudFormHydrated && !cloudFormDirty) {
         hydrateCloudForm(nextCfg, nextBudget);
+      } else if (cloudFormDirty && previousCfg && nextCfg && !cloudConfigsEqual(previousCfg, nextCfg)) {
+        // Keep the unsaved edits, but say the saved config moved underneath them.
+        cloudConfigRemoteChanged = true;
       }
     } catch (err) {
       if (!globalGen.isCurrent(token)) return;
@@ -1147,6 +1171,31 @@
               <span class="gp-chip" data-tone="warn" data-testid="cloud-config-unsaved">Unsaved changes</span>
             {/if}
           </div>
+          {#if cloudFormDirty && cloudConfigRemoteChanged}
+            <div
+              class="gp-notice text-micro flex items-center justify-between gap-2 flex-wrap"
+              data-tone="warn"
+              role="status"
+              data-testid="cloud-config-conflict-banner"
+            >
+              <span>Saved Cloud VM config changed in the background while you were editing.</span>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button type="button" class="gp-btn" data-size="sm" onclick={resetCloudForm} data-testid="cloud-config-discard-btn">
+                  Discard
+                </button>
+                <button
+                  type="submit"
+                  class="gp-btn"
+                  data-variant="primary"
+                  data-size="sm"
+                  disabled={busyId === "save-cloud-cfg"}
+                  data-testid="cloud-config-conflict-save-btn"
+                >
+                  Save
+                </button>
+              </div>
+            </div>
+          {/if}
           <div class="grid grid-cols-1 gap-2">
             <input
               type="text"

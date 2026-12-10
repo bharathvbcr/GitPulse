@@ -220,6 +220,25 @@ describe("RunnersPanel", () => {
     expect(source).toContain("onclick={resetCloudForm}");
   });
 
+  it("flags a background Cloud VM config change under unsaved edits without overwriting them", () => {
+    const globalBlock = source.slice(source.indexOf("async function refreshGlobal()"), source.indexOf("async function refreshSessions("));
+    const previousAt = globalBlock.indexOf("const previousCfg = cloudConfig;");
+    expect(previousAt).toBeGreaterThan(-1);
+    expect(previousAt).toBeLessThan(globalBlock.indexOf("cloudConfig = nextCfg;"));
+    expect(globalBlock).toContain(
+      "} else if (cloudFormDirty && previousCfg && nextCfg && !cloudConfigsEqual(previousCfg, nextCfg)) {",
+    );
+    expect(globalBlock).toContain("cloudConfigRemoteChanged = true;");
+
+    const hydrateBlock = source.slice(source.indexOf("function hydrateCloudForm("), source.indexOf("function markCloudFormDirty("));
+    expect(hydrateBlock).toContain("cloudConfigRemoteChanged = false;");
+
+    expect(source).toContain("{#if cloudFormDirty && cloudConfigRemoteChanged}");
+    expect(source).toContain('data-testid="cloud-config-conflict-banner"');
+    expect(source).toMatch(/onclick=\{resetCloudForm\} data-testid="cloud-config-discard-btn"/);
+    expect(source).toContain('data-testid="cloud-config-conflict-save-btn"');
+  });
+
   it("gates empty states on loading and sessionsLoading and renders Skeleton placeholders", () => {
     expect(source).toContain('import Skeleton from "../Skeleton.svelte";');
     expect(source).toContain("{#if loading && runners.length === 0}");
