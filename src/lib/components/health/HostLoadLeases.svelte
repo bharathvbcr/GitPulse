@@ -7,12 +7,16 @@
    * cadence and binds the results up to `HostLoadSection` so the headline
    * strip, unified Agent sessions table, warnings, and System diagnostics share
    * one poll. Only active Build slots holders and queue tables render here,
-   * and only when non-empty.
+   * and only when non-empty. Agent launches waiting in the cross-process
+   * launch lease pool (`waylode-hook lease --pool=launch` callers outside this
+   * window) render below them, also only when non-empty, each with Cancel; the
+   * Host-Load Governor's in-app launch queue is shown by `HostLoadSection`.
    */
   import { onDestroy, onMount } from "svelte";
   import { keyedList } from "../../ui/eachKeys";
   import HealthTable from "./HealthTable.svelte";
   import {
+    cancelLeaseLaunchTicket,
     loadIdleReport,
     loadLeaseStatus,
     type IdleReport,
@@ -20,6 +24,8 @@
   } from "../../stores/hostLoadStore";
   import {
     holderCells,
+    launchCapacityLine,
+    launchWaiterCells,
     waiterCells,
   } from "../../health/leases";
   import { describeFailure, type FailureCopy } from "../../ui/copy/describeFailure";
@@ -29,6 +35,14 @@
   // folder, and a build slot changes hands over minutes. The timer stops while
   // the window is hidden and reads once when it returns.
   const REFRESH_MS = 10_000;
+  const LAUNCH_WAITER_COLUMNS = Object.freeze([
+    { label: "Place", width: "w-20" },
+    { label: "Source" },
+    { label: "Priority", width: "w-28" },
+    { label: "Target" },
+    { label: "Waiting", width: "w-24" },
+    { label: "Action", hideLabel: true, width: "w-24" },
+  ]);
   const HOLDER_COLUMNS = Object.freeze([
     { label: "Slot" },
     { label: "Build" },
@@ -54,6 +68,8 @@
     fallbackLeases?: LeaseStatus | null;
   } = $props();
 
+  let cancellingTicket = $state<string | null>(null);
+  let cancelOutcome = $state("");
   let stopRefresh: (() => void) | null = null;
   let destroyed = false;
   let seq = 0;
@@ -104,10 +120,29 @@
     if (!destroyed) await refresh();
   }
 
+  async function cancelLaunch(ticketName: string) {
+    cancellingTicket = ticketName;
+    cancelOutcome = "";
+    try {
+      const removed = await cancelLeaseLaunchTicket(ticketName);
+      if (!destroyed) {
+        cancelOutcome = removed ? "Queued launch cancelled." : "That queued launch is no longer waiting.";
+      }
+    } catch (cause) {
+      if (!destroyed) cancelOutcome = cause instanceof Error ? cause.message : String(cause);
+    } finally {
+      if (!destroyed) {
+        cancellingTicket = null;
+        void refreshAfterChange();
+      }
+    }
+  }
+
   const activeLeases = $derived(leases ?? fallbackLeases);
   const hasActiveBuildSlots = $derived(
     Boolean(activeLeases && (activeLeases.holders.length > 0 || activeLeases.queue.length > 0)),
   );
+  const launchWaiters = $derived(activeLeases?.launch_queue ?? []);
 </script>
 
 {#if activeLeases && hasActiveBuildSlots}
@@ -134,6 +169,55 @@
           </tr>
         {/each}
       </HealthTable>
+    {/if}
+  </div>
+{/if}
+
+{#if activeLeases && (launchWaiters.length > 0 || activeLeases.launch_error || cancelOutcome)}
+  <div class="space-y-2" data-testid="host-load-launch-leases">
+    <h4 class="gp-label">Agent launches waiting for a launch slot</h4>
+    <p
+      class="{(activeLeases.launch_capacity ?? activeLeases.capacity).refuses ? 'text-warn' : 'text-textMuted'}"
+      data-testid="host-load-launch-capacity"
+    >
+      {launchCapacityLine(activeLeases)}
+    </p>
+    {#if activeLeases.launch_error}
+      <p class="text-warn" data-testid="host-load-launch-error">
+        The launch queue directory couldn't be read: {activeLeases.launch_error}.
+      </p>
+    {/if}
+    {#each activeLeases.launch_unreadable ?? [] as why (why)}
+      <p class="text-warn">{why}</p>
+    {/each}
+    {#if launchWaiters.length > 0}
+      <HealthTable caption="Agent launches waiting for a launch slot" columns={LAUNCH_WAITER_COLUMNS}>
+        {#each keyedList(launchWaiters, (w) => w.name) as { item: waiter, key }, place (key)}
+          {@const row = launchWaiterCells(waiter, place, activeLeases.now_mono_ns)}
+          <tr data-testid="host-load-launch-row">
+            <td class="px-3 py-1.5 font-mono text-textPrimary">{row.position}</td>
+            <td class="px-3 py-1.5 text-textPrimary break-all">{row.source}</td>
+            <td class="px-3 py-1.5 text-textMuted">{row.priority}</td>
+            <td class="px-3 py-1.5 font-mono text-textMuted break-all">{row.target}</td>
+            <td class="px-3 py-1.5 font-mono text-textMuted">{row.waiting}</td>
+            <td class="px-3 py-1.5 text-right">
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                disabled={cancellingTicket !== null}
+                onclick={() => void cancelLaunch(waiter.name)}
+                data-testid="host-load-cancel-launch"
+              >
+                {cancellingTicket === waiter.name ? "Cancelling" : "Cancel"}
+              </button>
+            </td>
+          </tr>
+        {/each}
+      </HealthTable>
+    {/if}
+    {#if cancelOutcome}
+      <p class="text-textMuted" data-testid="host-load-cancel-outcome">{cancelOutcome}</p>
     {/if}
   </div>
 {/if}

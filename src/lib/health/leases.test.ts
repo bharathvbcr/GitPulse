@@ -3,9 +3,14 @@ import {
   activityLine,
   capacityLine,
   holderCells,
+  launchCapacityLine,
+  launchWaiterCells,
+  launchWaitingLabel,
   missesLine,
+  ordinal,
   overflowLine,
   parkOffered,
+  priorityLabel,
   unleasedLine,
   waiterCells,
   waitingLabel,
@@ -141,5 +146,59 @@ describe("overflowLine", () => {
     expect(overflowLine(status({ overflow: { slot: 0, pid: 5, record: null } }))).toContain(
       "an unrecorded build",
     );
+  });
+});
+
+describe("launch queue helpers", () => {
+  it("formats ordinals and priority labels accurately", () => {
+    expect(ordinal(1)).toBe("1st");
+    expect(ordinal(2)).toBe("2nd");
+    expect(ordinal(3)).toBe("3rd");
+    expect(ordinal(4)).toBe("4th");
+    expect(ordinal(11)).toBe("11th");
+    expect(ordinal(21)).toBe("21st");
+    expect(priorityLabel("terminal")).toBe("Terminal");
+    expect(priorityLabel("run")).toBe("Run");
+    expect(priorityLabel("observed")).toBe("Observed");
+  });
+
+  it("formats launch capacity, waiter rows and waiting labels", () => {
+    const st = status({
+      launch_configured: 4,
+      launch_capacity: {
+        configured: 4,
+        slots: 0,
+        refuses: true,
+        tier: "severe",
+        note: "severe memory pressure",
+      },
+      launch_queue: [
+        {
+          name: "100-1.json",
+          record: record({
+            pool: "launch",
+            source: "TaskHandoffForm",
+            priority: "run",
+            label: "claude:fix-auth",
+            cwd: "/work/repo",
+            terminal_session: "term-launch",
+            enqueued_mono_ns: 1_000_000_000,
+            granted_mono_ns: null,
+          }),
+        },
+      ],
+      queue: [{ name: "200-2.json", record: record({ granted_mono_ns: null }) }],
+    });
+
+    expect(launchCapacityLine(st)).toBe("No new agent launch may start (severe memory pressure).");
+    expect(launchWaitingLabel(st.launch_queue!, "term-launch")).toBe("Waiting for a launch slot (1st)");
+    expect(launchWaitingLabel(st.launch_queue!, "term-missing")).toBeNull();
+    expect(launchWaiterCells(st.launch_queue![0], 0, 121_000_000_000)).toEqual({
+      position: "#1",
+      source: "TaskHandoffForm",
+      priority: "Run",
+      target: "claude:fix-auth (/work/repo)",
+      waiting: "2 min",
+    });
   });
 });

@@ -393,9 +393,19 @@ pub async fn cmd_host_load_leases(
                 };
                 #[cfg(not(unix))]
                 let misses = Err("build leases are not supported on this platform".to_string());
-                Ok(crate::sysload::lease::status(
+                let active_sessions = if full {
+                    crate::sysload::observe_sessions()
+                        .ok()
+                        .map(|sessions| u32::try_from(sessions.len()).unwrap_or(u32::MAX))
+                } else {
+                    None
+                };
+                Ok(crate::sysload::lease::status_with_sessions(
                     crate::tool_config::default_config_dir().as_deref(),
                     &crate::tool_config::host_load_leases(),
+                    &crate::tool_config::host_load_sessions(),
+                    active_sessions,
+                    report.override_remaining_s.is_some(),
                     &load,
                     misses,
                     full,
@@ -404,6 +414,29 @@ pub async fn cmd_host_load_leases(
             .await
         })
         .await
+}
+
+/// Cancels a queued agent launch ticket by file name (whether held in this
+/// process or by another CLI/MCP process via a `.cancel` marker).
+#[tauri::command(async)]
+pub async fn cmd_host_load_cancel_launch(ticket_name: String) -> Result<bool, IpcError> {
+    off_thread(move || {
+        #[cfg(unix)]
+        {
+            let cfg = crate::tool_config::default_config_dir()
+                .ok_or_else(|| "HOME is not set".to_string())?;
+            Ok(crate::sysload::lease::cancel_launch_ticket(
+                &cfg,
+                &ticket_name,
+            )?)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = ticket_name;
+            Ok(false)
+        }
+    })
+    .await
 }
 
 /// Which agent sessions are idle, and why each other one is not

@@ -5,7 +5,65 @@
  * shown as zero.
  */
 import { describeReading, formatAge } from "./hostLoad";
-import type { IdleReport, IdleSession, LeaseHolder, LeaseStatus, LeaseWaiter } from "../stores/hostLoadStore";
+import type {
+  IdleReport,
+  IdleSession,
+  LeaseHolder,
+  LeaseStatus,
+  LeaseWaiter,
+  Priority,
+} from "../stores/hostLoadStore";
+
+/** Ordinal string for 1-based queue positions: 1 -> "1st", 2 -> "2nd", 11 -> "11th". */
+export function ordinal(n: number): string {
+  const suffix = n % 100 >= 11 && n % 100 <= 13 ? "th" : (["th", "st", "nd", "rd"][n % 10] ?? "th");
+  return `${n}${suffix}`;
+}
+
+/** Human label for a broker priority tier. */
+export function priorityLabel(priority: Priority): string {
+  switch (priority) {
+    case "terminal":
+      return "Terminal";
+    case "run":
+      return "Run";
+    case "observed":
+      return "Observed";
+  }
+}
+
+/** How many agent launches may run now, and why. */
+export function launchCapacityLine(status: LeaseStatus): string {
+  const cap = status.launch_capacity ?? status.capacity;
+  const configured = status.launch_configured ?? cap.configured;
+  const base =
+    cap.slots === 0
+      ? "No new agent launch may start"
+      : `${cap.slots} of ${configured} launch slot${configured === 1 ? "" : "s"} may run`;
+  return cap.note ? `${base} (${cap.note}).` : `${base}.`;
+}
+
+export interface LaunchWaiterRow {
+  position: string;
+  source: string;
+  priority: string;
+  target: string;
+  waiting: string;
+}
+
+/** One queued agent launch as structured cells for the Resource Queue table. */
+export function launchWaiterCells(waiter: LeaseWaiter, position: number, nowNs: number): LaunchWaiterRow {
+  const r = waiter.record;
+  const source = r.source?.trim() || r.session_key;
+  const target = r.cwd ? `${r.label} (${r.cwd})` : r.label;
+  return {
+    position: `#${position + 1}`,
+    source,
+    priority: priorityLabel(r.priority),
+    target,
+    waiting: recordAge(nowNs, null, r.enqueued_mono_ns),
+  };
+}
 
 /** "3 of 4 slots free" style line: how many may run now, and why that many. */
 export function capacityLine(status: LeaseStatus): string {
@@ -103,9 +161,14 @@ export function footprintOf(session: IdleSession, format: (n: number) => string)
 export function waitingLabel(queue: readonly LeaseWaiter[], terminalSession: string): string | null {
   const place = queue.findIndex((w) => w.record.terminal_session === terminalSession);
   if (place < 0) return null;
-  const n = place + 1;
-  const suffix = n % 100 >= 11 && n % 100 <= 13 ? "th" : (["th", "st", "nd", "rd"][n % 10] ?? "th");
-  return `Waiting for a build slot (${n}${n % 10 > 3 ? "th" : suffix})`;
+  return `Waiting for a build slot (${ordinal(place + 1)})`;
+}
+
+/** Where a terminal tab stands in the agent launch queue: "Waiting for a launch slot (1st)", or null. */
+export function launchWaitingLabel(queue: readonly LeaseWaiter[], terminalSession: string): string | null {
+  const place = queue.findIndex((w) => w.record.terminal_session === terminalSession);
+  if (place < 0) return null;
+  return `Waiting for a launch slot (${ordinal(place + 1)})`;
 }
 
 /**

@@ -1385,6 +1385,7 @@ pub fn run() {
             cmd_host_relief_request_terminate,
             cmd_host_relief_request_pause,
             cmd_host_load_leases,
+            cmd_host_load_cancel_launch,
             cmd_host_load_idle,
             cmd_host_load_park,
             cmd_host_load_terminate_orphan,

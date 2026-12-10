@@ -33,6 +33,8 @@
   let activity = $state<Record<string, TerminalContext | null>>({});
   /** Builds waiting for a slot, read with the host contexts; empty when it could not be read. */
   let buildQueue = $state<LeaseWaiter[]>([]);
+  /** CLI/MCP agent launches waiting for a launch lease slot; empty when it could not be read. */
+  let leaseLaunchQueue = $state<LeaseWaiter[]>([]);
   let closeTimer: ReturnType<typeof setTimeout> | undefined;
 
   // The hover menu (search, quick-launch, host-context polling) loads as its
@@ -133,6 +135,7 @@
         highestSeverity: alertSnapshot.highestSeverity,
       },
       launchQueue: $hostLoadPulse?.launch_queue ?? [],
+      leaseLaunchQueue,
     }),
   );
   // Label in name (WCAG 2.5.3): the visible tokens lead, in the order the pill
@@ -341,6 +344,7 @@
       onToggleDock={toggleDock}
       onActivity={(patch) => { activity = { ...untrack(() => activity), ...patch }; }}
       onBuildQueue={(queue) => { buildQueue = queue; }}
+      onLaunchQueue={(queue) => { leaseLaunchQueue = queue; }}
       onLaunchingChange={(busy) => { menuLaunching = busy; }}
     />
   {/if}

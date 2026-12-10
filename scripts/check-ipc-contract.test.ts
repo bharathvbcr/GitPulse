@@ -449,8 +449,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 550 with #181's GitHub pending-review commands: cmd_github_pr_review_state
     // and cmd_github_pr_review_mutation.
     // 551 with #567's read-only cmd_preview_turn_checkpoint_restore.
+    // 552 with #627's cmd_host_load_cancel_launch (cancel a CLI/MCP ticket in
+    // the cross-process launch lease pool; #627's enqueue command was not taken).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(551);
+    expect(found.size).toBe(552);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
     for (const editCmd of [

@@ -1058,6 +1058,8 @@ export async function cancelQueuedLaunch(ticketId: string): Promise<boolean> {
 /** `sysload::lease::Priority`: terminals first, then task runs, then sessions only observed. */
 export type Priority = "terminal" | "run" | "observed";
 
+export type LeasePool = "build" | "launch";
+
 export interface LeaseRecord {
   pid: number;
   start_us: number;
@@ -1072,6 +1074,8 @@ export interface LeaseRecord {
   tier_at_grant: Tier | null;
   verdict_unavailable_reason: string | null;
   overflow: boolean;
+  pool?: LeasePool;
+  source?: string | null;
 }
 
 export interface LeaseHolder {
@@ -1114,6 +1118,12 @@ export interface LeaseStatus {
   unleased_running: number | null;
   unleased_error: string | null;
   now_mono_ns: number;
+  launch_configured?: number;
+  launch_capacity?: LeaseCapacity;
+  launch_holders?: LeaseHolder[];
+  launch_queue?: LeaseWaiter[];
+  launch_unreadable?: string[];
+  launch_error?: string | null;
 }
 
 /** The lease reads in flight, keyed by `queueOnly` so full and queue-only reads stay isolated. */
@@ -1126,11 +1136,11 @@ const loadingLeaseStatus: {
 };
 
 /**
- * Reads the build leases; never writes. `queueOnly` skips the process-table
- * read and the miss count (what the terminal pill needs is the queue), and
- * the fields it skipped say so instead of reading zero. Single-flight per
- * `queueOnly` mode so slow scans do not stack while full and queue-only reads
- * never cross-contaminate.
+ * Reads the build and launch leases; never writes. `queueOnly` skips the
+ * process-table read and the miss count (what the terminal pill needs is the
+ * queues), and the fields it skipped say so instead of reading zero.
+ * Single-flight per `queueOnly` mode so slow scans do not stack while full and
+ * queue-only reads never cross-contaminate.
  */
 export function loadLeaseStatus(queueOnly = false): Promise<LeaseStatus | null> {
   if (!isTauri()) return Promise.resolve(null);
@@ -1144,6 +1154,16 @@ export function loadLeaseStatus(queueOnly = false): Promise<LeaseStatus | null> 
   });
   loadingLeaseStatus[key] = flight;
   return flight;
+}
+
+/**
+ * Cancels a ticket waiting in the cross-process launch lease pool (a CLI/MCP
+ * `waylode-hook lease --pool=launch` caller) by its filename. In-app launches
+ * queue in the Host-Load Governor instead; those cancel with `cancelQueuedLaunch`.
+ */
+export async function cancelLeaseLaunchTicket(ticketName: string): Promise<boolean> {
+  if (!isTauri()) return false;
+  return invoke<boolean>("cmd_host_load_cancel_launch", { ticketName });
 }
 
 /** `sysload::activity::SessionActivity`. */

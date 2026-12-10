@@ -514,4 +514,24 @@ describe("terminal pill copy", () => {
     expect(busyView.summary).toBe("Waiting for host load (1st)");
     expect(busyView.detail).toContain("Waiting for host load (1st)");
   });
+
+  it("says where a session waits in the agent launch queue and prioritizes launch wait over build wait", () => {
+    const waiter = (terminal_session: string) =>
+      ({
+        name: terminal_session,
+        record: { terminal_session, pool: "launch" } as never,
+      }) as never;
+    const queued = shell({ sessionId: "term-launch" });
+    const launchQueue = [waiter("term-launch"), waiter("term-other")];
+    const buildQueue = [waiter("term-other"), waiter("term-launch")];
+    const view = terminalPillView([queued], {
+      open: true,
+      repoPath: "/repo/app",
+      identity,
+      leaseLaunchQueue: launchQueue,
+      buildQueue,
+    });
+    expect(view.sessions[0].phrase).toBe("Waiting for a launch slot (1st)");
+    expect(view.summary).toContain("Waiting for a launch slot (1st)");
+  });
 });

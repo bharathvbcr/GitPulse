@@ -11,7 +11,7 @@
 import { formatPillAlertSummary, type AgentAlertSeverity } from "../agents/alerts";
 import { displayName, isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
 import { describeCheckout, groupSessionsByRepository, type CheckoutTab } from "./checkoutLabel";
-import { waitingLabel } from "../health/leases";
+import { launchWaitingLabel, waitingLabel } from "../health/leases";
 import { launchQueuePillLabel } from "../health/hostLoad";
 import type { LeaseWaiter, QueuedLaunch } from "../stores/hostLoadStore";
 import { isProvablyIdle, type TerminalContext } from "./sessionContext";
@@ -251,6 +251,12 @@ export function terminalPillView(
     buildQueue?: readonly LeaseWaiter[];
     /** Agent launches waiting in the Host-Load Governor admission queue. */
     launchQueue?: readonly QueuedLaunch[];
+    /**
+     * Agent launches waiting in the cross-process launch lease pool (CLI/MCP
+     * `waylode-hook lease --pool=launch` callers); a session at its head of one
+     * says so, ahead of a build wait. Absent says nothing.
+     */
+    leaseLaunchQueue?: readonly LeaseWaiter[];
     identity?: PathIdentityOptions;
     /** Open dock tab count in the current repository (including Browser/File tabs). */
     openTabs?: number;
@@ -293,7 +299,12 @@ export function terminalPillView(
   const views = ranked.map((session): PillSessionView => {
     const context = input.activity?.[session.key] ?? null;
     const launcherKind = inferLauncherKind(session);
-    const waiting = session.sessionId && input.buildQueue ? waitingLabel(input.buildQueue, session.sessionId) : null;
+    const launchWait =
+      session.sessionId && input.leaseLaunchQueue
+        ? launchWaitingLabel(input.leaseLaunchQueue, session.sessionId)
+        : null;
+    const waiting =
+      launchWait ?? (session.sessionId && input.buildQueue ? waitingLabel(input.buildQueue, session.sessionId) : null);
     const phrase = waiting ?? activityPhrase(session.status, context, launcherKind);
     const place = placeOf(context?.cwd ?? session.checkout, context?.repo_dir);
     const agentLabel = launcherLabel(launcherKind);
