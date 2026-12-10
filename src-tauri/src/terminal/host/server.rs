@@ -527,9 +527,10 @@ impl Host {
             Request::RecordSupervisionEvent { event } => {
                 json(self.supervision_replay.push(event))
             }
-            Request::SupervisionReplay { after_seq } => {
-                json(self.supervision_replay.snapshot_after(after_seq))
-            }
+            Request::SupervisionReplay { after_seq } => json(
+                self.supervision_replay
+                    .snapshot_after_bounded(after_seq, proto::MAX_HEADER_BYTES / 2),
+            ),
             Request::Wakeups { session } => json(engine::reader_wakeups(&self.engine, &session)),
             Request::Size { session } => json(engine::pty_size(&self.engine, &session)?),
             Request::Hold { session } => {

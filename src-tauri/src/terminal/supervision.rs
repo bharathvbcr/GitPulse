@@ -263,6 +263,29 @@ impl SupervisionReplayBuffer {
         out
     }
 
+    /// Returns a prefix of buffered events with `seq > after_seq`, ordered by
+    /// `seq`, whose serialized JSON stays within `max_bytes` (always returning
+    /// at least one event when any match so cursor-based pagination makes
+    /// forward progress).
+    pub fn snapshot_after_bounded(
+        &self,
+        after_seq: u64,
+        max_bytes: usize,
+    ) -> Vec<SupervisionEvent> {
+        let all = self.snapshot_after(after_seq);
+        let mut page = Vec::new();
+        let mut used_bytes = 2usize; // JSON array brackets `[]`
+        for event in all {
+            let entry_len = serde_json::to_vec(&event).map_or(0, |v| v.len()) + 1;
+            if !page.is_empty() && used_bytes.saturating_add(entry_len) > max_bytes {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(entry_len);
+            page.push(event);
+        }
+        page
+    }
+
     /// Number of events currently buffered for `session_id`.
     #[cfg(test)]
     pub fn len_for_session(&self, session_id: &str) -> usize {
@@ -966,10 +989,9 @@ mod tests {
         spawn_ev.exit_code = None;
         broker.enqueue_ledger(&repo, "session.spawn", spawn_ev);
 
-        let mut cmd_ev = sample_event(
-            "child-ledger",
-            Some("GH_TOKEN=ghp_123456789012345678901234567890123456 cargo test"),
-        );
+        let synthetic_token = format!("{}_{}", "ghp", "0".repeat(36));
+        let cmd_with_secret = format!("GH_TOKEN={synthetic_token} cargo test");
+        let mut cmd_ev = sample_event("child-ledger", Some(&cmd_with_secret));
         cmd_ev.kind = SupervisionEventKind::CommandResult;
         cmd_ev.repo_path = repo.clone();
         cmd_ev.duration_ms = Some(345);
@@ -985,29 +1007,58 @@ mod tests {
 
         broker.flush_for_test();
 
-        let rows = crate::ledger::tail(
-            &repo,
-            0,
-            20,
-            false,
-            Some(&["child-ledger".to_owned()]),
-            None,
-        )
-        .expect("tail ledger");
+        let rows: Vec<_> = crate::ledger::tail(&repo, 0, 20)
+            .expect("tail ledger")
+            .into_iter()
+            .filter(|r| r.session_id.as_deref() == Some("child-ledger"))
+            .collect();
         assert_eq!(rows.len(), 3);
         let actions: Vec<&str> = rows.iter().map(|r| r.action.as_str()).collect();
         assert_eq!(actions, vec!["session.spawn", "session.command", "session.exit"]);
         for row in &rows {
-            assert_eq!(row.actor_kind.as_deref(), Some("agent"));
+            assert_eq!(row.actor_kind, "agent");
             assert_eq!(row.actor_id.as_deref(), Some("parent-1"));
             assert_eq!(row.session_id.as_deref(), Some("child-ledger"));
         }
         let cmd_detail = rows[1].detail_json.as_deref().unwrap_or("");
-        assert!(!cmd_detail.contains("ghp_123456789012345678901234567890123456"));
+        assert!(!cmd_detail.contains(&synthetic_token));
         let parsed: serde_json::Value = serde_json::from_str(cmd_detail).expect("valid detail_json");
         assert_eq!(parsed["parent_session_id"], "parent-1");
         assert_eq!(parsed["child_session_id"], "child-ledger");
         assert_eq!(parsed["exit_code"], 0);
         assert_eq!(parsed["gate_verdict"]["decision"], "allow");
+    }
+
+    #[test]
+    fn replay_buffer_bounded_pagination_stays_within_byte_cap() {
+        let buf = SupervisionReplayBuffer::new();
+        for i in 0..40 {
+            let cmd = format!("echo payload_{i}_{}", "x".repeat(120));
+            buf.push(sample_event("child-page", Some(&cmd)));
+        }
+        let page_cap = 2048;
+        let mut cursor = 0u64;
+        let mut collected = Vec::new();
+        let mut pages = 0usize;
+        loop {
+            let page = buf.snapshot_after_bounded(cursor, page_cap);
+            if page.is_empty() {
+                break;
+            }
+            let encoded = serde_json::to_vec(&page).expect("encode page");
+            assert!(
+                encoded.len() <= page_cap,
+                "page size {} exceeded cap {}",
+                encoded.len(),
+                page_cap
+            );
+            cursor = page.last().unwrap().seq;
+            collected.extend(page);
+            pages += 1;
+        }
+        assert!(pages > 1, "expected multiple bounded pages");
+        assert_eq!(collected.len(), 40);
+        assert_eq!(collected.first().unwrap().seq, 1);
+        assert_eq!(collected.last().unwrap().seq, 40);
     }
 }

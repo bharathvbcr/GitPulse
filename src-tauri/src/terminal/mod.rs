@@ -1471,10 +1471,7 @@ impl TerminalSessions {
     ) -> Result<Vec<supervision::SupervisionEvent>, String> {
         #[cfg(unix)]
         {
-            match self.host.fetch_supervision_replay(after_seq) {
-                Ok(events) => Ok(events),
-                Err(_) => Ok(self.supervision_replay.snapshot_after(after_seq)),
-            }
+            self.host.fetch_supervision_replay(after_seq)
         }
         #[cfg(not(unix))]
         {

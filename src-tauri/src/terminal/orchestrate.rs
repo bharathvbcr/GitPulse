@@ -523,11 +523,11 @@ impl OrchestrateUiSink for HeadlessOrchestrateUiSink {
         })
     }
 
-    fn supervision_event(&self, event: SupervisionEvent) {
-        // Ensure events emitted directly to the headless sink are mirrored to
-        // the terminal host replay buffer even if a caller constructed one
-        // outside the broker.
-        let _ = self.state.record_supervision_event(event);
+    fn supervision_event(&self, _event: SupervisionEvent) {
+        // Broker-published supervision events are already buffered locally and
+        // mirrored to the terminal host by `OrchestrationAuditBroker` before
+        // notifying the UI sink; recording again here would consume two replay
+        // slots per transition.
     }
 }
 
@@ -4967,8 +4967,6 @@ fn close_child_internal(
         )
     };
 
-    let exit_audit = state.orchestration.take_child_exit_audit(child_session_id);
-
     if !already_ended {
         // The caller rides with the origin into the log and lifecycle record.
         match crate::terminal::kill_session_as(state, child_session_id, origin, Some(caller_key))? {
@@ -4982,6 +4980,13 @@ fn close_child_internal(
         }
         state.orchestration.mark_ended(child_session_id, None);
     }
+
+    // Claim the exit audit only after the kill outcome is known: if killing
+    // failed or was skipped as protected, the child is still alive and its
+    // eventual exit callback still needs to record `session.exit`. If the
+    // exit callback already fired during `kill_session_as`, this returns `None`
+    // and `record_close` skips duplicating `session.exit`.
+    let exit_audit = state.orchestration.take_child_exit_audit(child_session_id);
 
     let closed_payload = TerminalChildClosedPayload {
         id: child_session_id.to_owned(),

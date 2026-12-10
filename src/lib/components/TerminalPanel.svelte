@@ -2054,6 +2054,7 @@
     const replayedRows: DockAgentRow[] = [];
     for (const sup of Object.values(supervisionBySessionId)) {
       if (sup.dismissed || !sup.parentSessionId) continue;
+      if (!repoPath || !sameRepo(sup.repoPath, repoPath, pathOpts)) continue;
       if (representedBackendIds.has(sup.childSessionId)) continue;
       const failed = typeof sup.exitCode === "number" && sup.exitCode !== 0;
       const done = sup.ended && !failed;
