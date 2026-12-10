@@ -1595,6 +1595,9 @@
         <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void repoStore.push(undefined, name); }}>
           <Upload size={12} /> Push
         </button>
+        <button role="menuitem" class="gp-menu-item text-danger" onclick={() => { const branch = b; closeMenu(); void import("../branches/forcePush").then(({ confirmAndForcePush }) => confirmAndForcePush({ branch: branch.name, isDefault: branch.is_default, upstream: branch.upstream })); }}>
+          <Upload size={12} /> Force push with lease…
+        </button>
         <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void repoStore.pull(undefined, name); }}>
           <Download size={12} /> Pull
         </button>
