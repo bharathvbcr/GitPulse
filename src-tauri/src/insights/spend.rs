@@ -11,7 +11,7 @@ use crate::ledger::{
 };
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -96,6 +96,24 @@ pub(crate) fn write_private_file_atomic(
     Ok(())
 }
 
+const ANTHROPIC_SEARCH_REQUEST_USD: f64 = 0.01;
+
+fn default_true() -> bool {
+    true
+}
+
+/// Token rates for one pricing tier, in USD per 1,000,000 tokens.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TierRates {
+    pub input_per_m_usd: f64,
+    pub output_per_m_usd: f64,
+    pub cache_read_per_m_usd: f64,
+    pub cache_write_per_m_usd: f64,
+    /// Optional 1-hour ephemeral cache-write rate ($/MTok). Defaults to `2.0 * input_per_m_usd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_per_m_usd: Option<f64>,
+}
+
 /// USD per 1,000,000 tokens for one model from the `models.dev` catalog.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelPricing {
@@ -105,158 +123,117 @@ pub struct ModelPricing {
     pub output_per_m_usd: f64,
     pub cache_read_per_m_usd: f64,
     pub cache_write_per_m_usd: f64,
+    /// Optional 1-hour ephemeral cache-write rate ($/MTok). Defaults to `2.0 * input_per_m_usd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_per_m_usd: Option<f64>,
+    /// When set and total prompt tokens exceed this threshold, every rate switches to `long_rates`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_prompt_above: Option<u64>,
+    /// Alternate token rates applied when total prompt tokens exceed `long_prompt_above`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_rates: Option<TierRates>,
+    /// True when the provider's `output` token count already includes reasoning/thinking tokens.
+    #[serde(default = "default_true")]
+    pub reasoning_in_output: bool,
+    /// USD surcharge per provider-hosted web search request (e.g. $0.01 = $10 per 1,000 searches).
+    #[serde(default)]
+    pub search_request_usd: f64,
+}
+
+fn anthropic_flat(
+    model_id: &str,
+    input_per_m_usd: f64,
+    output_per_m_usd: f64,
+    cache_read_per_m_usd: f64,
+) -> ModelPricing {
+    ModelPricing {
+        model_id: model_id.into(),
+        provider: "anthropic".into(),
+        input_per_m_usd,
+        output_per_m_usd,
+        cache_read_per_m_usd,
+        cache_write_per_m_usd: input_per_m_usd * 1.25,
+        cache_write_1h_per_m_usd: Some(input_per_m_usd * 2.0),
+        long_prompt_above: None,
+        long_rates: None,
+        reasoning_in_output: true,
+        search_request_usd: ANTHROPIC_SEARCH_REQUEST_USD,
+    }
+}
+
+fn standard_model(
+    model_id: &str,
+    provider: &str,
+    input_per_m_usd: f64,
+    output_per_m_usd: f64,
+    cache_read_per_m_usd: f64,
+    cache_write_per_m_usd: f64,
+) -> ModelPricing {
+    ModelPricing {
+        model_id: model_id.into(),
+        provider: provider.into(),
+        input_per_m_usd,
+        output_per_m_usd,
+        cache_read_per_m_usd,
+        cache_write_per_m_usd,
+        cache_write_1h_per_m_usd: None,
+        long_prompt_above: None,
+        long_rates: None,
+        reasoning_in_output: true,
+        search_request_usd: 0.0,
+    }
 }
 
 /// Embedded baseline `models.dev` pricing catalog (Claude / OpenAI / Gemini / Mavi).
 pub fn baseline_pricing_catalog() -> Vec<ModelPricing> {
     vec![
-        // Anthropic Claude
+        // Anthropic Claude (synced with Manvi anthropic/capability.go + legacy Claude 3.x/4.x)
+        anthropic_flat("claude-fable-5-1", 10.0, 50.0, 0.25),
+        anthropic_flat("claude-fable-5", 10.0, 50.0, 1.0),
+        anthropic_flat("claude-opus-5-5", 4.0, 20.0, 0.2),
+        anthropic_flat("claude-opus-5", 5.0, 25.0, 0.5),
+        anthropic_flat("claude-opus-4-8", 5.0, 25.0, 0.5),
+        anthropic_flat("claude-sonnet-5-5", 2.0, 10.0, 0.1),
+        anthropic_flat("claude-sonnet-5", 2.0, 10.0, 0.2),
         ModelPricing {
-            model_id: "claude-opus-4-6".into(),
+            model_id: "claude-haiku-5-5".into(),
             provider: "anthropic".into(),
-            input_per_m_usd: 15.0,
-            output_per_m_usd: 75.0,
-            cache_read_per_m_usd: 1.5,
-            cache_write_per_m_usd: 18.75,
+            input_per_m_usd: 0.1,
+            output_per_m_usd: 0.5,
+            cache_read_per_m_usd: 0.01,
+            cache_write_per_m_usd: 0.125,
+            cache_write_1h_per_m_usd: Some(0.2),
+            long_prompt_above: Some(100_000),
+            long_rates: Some(TierRates {
+                input_per_m_usd: 0.5,
+                output_per_m_usd: 2.5,
+                cache_read_per_m_usd: 0.05,
+                cache_write_per_m_usd: 0.625,
+                cache_write_1h_per_m_usd: Some(1.0),
+            }),
+            reasoning_in_output: true,
+            search_request_usd: ANTHROPIC_SEARCH_REQUEST_USD,
         },
-        ModelPricing {
-            model_id: "claude-opus-4".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 15.0,
-            output_per_m_usd: 75.0,
-            cache_read_per_m_usd: 1.5,
-            cache_write_per_m_usd: 18.75,
-        },
-        ModelPricing {
-            model_id: "claude-sonnet-4-6".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 3.0,
-            output_per_m_usd: 15.0,
-            cache_read_per_m_usd: 0.3,
-            cache_write_per_m_usd: 3.75,
-        },
-        ModelPricing {
-            model_id: "claude-sonnet-4".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 3.0,
-            output_per_m_usd: 15.0,
-            cache_read_per_m_usd: 0.3,
-            cache_write_per_m_usd: 3.75,
-        },
-        ModelPricing {
-            model_id: "claude-3-7-sonnet".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 3.0,
-            output_per_m_usd: 15.0,
-            cache_read_per_m_usd: 0.3,
-            cache_write_per_m_usd: 3.75,
-        },
-        ModelPricing {
-            model_id: "claude-3-5-sonnet".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 3.0,
-            output_per_m_usd: 15.0,
-            cache_read_per_m_usd: 0.3,
-            cache_write_per_m_usd: 3.75,
-        },
-        ModelPricing {
-            model_id: "claude-haiku-4-5".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 0.8,
-            output_per_m_usd: 4.0,
-            cache_read_per_m_usd: 0.08,
-            cache_write_per_m_usd: 1.0,
-        },
-        ModelPricing {
-            model_id: "claude-3-5-haiku".into(),
-            provider: "anthropic".into(),
-            input_per_m_usd: 0.8,
-            output_per_m_usd: 4.0,
-            cache_read_per_m_usd: 0.08,
-            cache_write_per_m_usd: 1.0,
-        },
+        anthropic_flat("claude-haiku-4-5", 1.0, 5.0, 0.1),
+        anthropic_flat("claude-opus-4-6", 15.0, 75.0, 1.5),
+        anthropic_flat("claude-opus-4", 15.0, 75.0, 1.5),
+        anthropic_flat("claude-sonnet-4-6", 3.0, 15.0, 0.3),
+        anthropic_flat("claude-sonnet-4", 3.0, 15.0, 0.3),
+        anthropic_flat("claude-3-7-sonnet", 3.0, 15.0, 0.3),
+        anthropic_flat("claude-3-5-sonnet", 3.0, 15.0, 0.3),
+        anthropic_flat("claude-3-5-haiku", 0.8, 4.0, 0.08),
         // OpenAI / Codex
-        ModelPricing {
-            model_id: "gpt-5".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 2.0,
-            output_per_m_usd: 8.0,
-            cache_read_per_m_usd: 0.5,
-            cache_write_per_m_usd: 2.0,
-        },
-        ModelPricing {
-            model_id: "gpt-4.1".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 2.0,
-            output_per_m_usd: 8.0,
-            cache_read_per_m_usd: 0.5,
-            cache_write_per_m_usd: 2.0,
-        },
-        ModelPricing {
-            model_id: "gpt-4.1-mini".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 0.4,
-            output_per_m_usd: 1.6,
-            cache_read_per_m_usd: 0.1,
-            cache_write_per_m_usd: 0.4,
-        },
-        ModelPricing {
-            model_id: "gpt-4o".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 2.5,
-            output_per_m_usd: 10.0,
-            cache_read_per_m_usd: 1.25,
-            cache_write_per_m_usd: 2.5,
-        },
-        ModelPricing {
-            model_id: "gpt-4o-mini".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 0.15,
-            output_per_m_usd: 0.6,
-            cache_read_per_m_usd: 0.075,
-            cache_write_per_m_usd: 0.15,
-        },
-        ModelPricing {
-            model_id: "o3".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 2.0,
-            output_per_m_usd: 8.0,
-            cache_read_per_m_usd: 0.5,
-            cache_write_per_m_usd: 2.0,
-        },
-        ModelPricing {
-            model_id: "o4-mini".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 1.1,
-            output_per_m_usd: 4.4,
-            cache_read_per_m_usd: 0.275,
-            cache_write_per_m_usd: 1.1,
-        },
-        ModelPricing {
-            model_id: "codex-mini".into(),
-            provider: "openai".into(),
-            input_per_m_usd: 1.5,
-            output_per_m_usd: 6.0,
-            cache_read_per_m_usd: 0.375,
-            cache_write_per_m_usd: 1.5,
-        },
+        standard_model("gpt-5", "openai", 2.0, 8.0, 0.5, 2.0),
+        standard_model("gpt-4.1", "openai", 2.0, 8.0, 0.5, 2.0),
+        standard_model("gpt-4.1-mini", "openai", 0.4, 1.6, 0.1, 0.4),
+        standard_model("gpt-4o", "openai", 2.5, 10.0, 1.25, 2.5),
+        standard_model("gpt-4o-mini", "openai", 0.15, 0.6, 0.075, 0.15),
+        standard_model("o3", "openai", 2.0, 8.0, 0.5, 2.0),
+        standard_model("o4-mini", "openai", 1.1, 4.4, 0.275, 1.1),
+        standard_model("codex-mini", "openai", 1.5, 6.0, 0.375, 1.5),
         // Google Gemini
-        ModelPricing {
-            model_id: "gemini-2.5-pro".into(),
-            provider: "google".into(),
-            input_per_m_usd: 1.25,
-            output_per_m_usd: 10.0,
-            cache_read_per_m_usd: 0.31,
-            cache_write_per_m_usd: 1.25,
-        },
-        ModelPricing {
-            model_id: "gemini-2.5-flash".into(),
-            provider: "google".into(),
-            input_per_m_usd: 0.15,
-            output_per_m_usd: 0.6,
-            cache_read_per_m_usd: 0.0375,
-            cache_write_per_m_usd: 0.15,
-        },
+        standard_model("gemini-2.5-pro", "google", 1.25, 10.0, 0.31, 1.25),
+        standard_model("gemini-2.5-flash", "google", 0.15, 0.6, 0.0375, 0.15),
     ]
 }
 
@@ -306,6 +283,19 @@ pub fn load_pricing_catalog(config_dir: Option<&Path>) -> (Vec<ModelPricing>, St
             } else {
                 0.0
             };
+            let long_ok = m.long_rates.as_ref().is_none_or(|lr| {
+                lr.input_per_m_usd.is_finite()
+                    && lr.input_per_m_usd >= 0.0
+                    && lr.output_per_m_usd.is_finite()
+                    && lr.output_per_m_usd >= 0.0
+                    && lr.cache_read_per_m_usd.is_finite()
+                    && lr.cache_read_per_m_usd >= 0.0
+                    && lr.cache_write_per_m_usd.is_finite()
+                    && lr.cache_write_per_m_usd >= 0.0
+                    && lr
+                        .cache_write_1h_per_m_usd
+                        .is_none_or(|v| v.is_finite() && v >= 0.0)
+            });
             !m.model_id.trim().is_empty()
                 && m.input_per_m_usd.is_finite()
                 && m.input_per_m_usd >= min_rate
@@ -315,6 +305,11 @@ pub fn load_pricing_catalog(config_dir: Option<&Path>) -> (Vec<ModelPricing>, St
                 && m.cache_read_per_m_usd >= 0.0
                 && m.cache_write_per_m_usd.is_finite()
                 && m.cache_write_per_m_usd >= 0.0
+                && m.cache_write_1h_per_m_usd
+                    .is_none_or(|v| v.is_finite() && v >= 0.0)
+                && m.search_request_usd.is_finite()
+                && m.search_request_usd >= 0.0
+                && long_ok
         })
         .collect();
     if valid.is_empty() {
@@ -382,12 +377,10 @@ pub fn resolve_model_pricing<'a>(
     let kind_lower = agent_kind.trim().to_ascii_lowercase();
     let fallback_id = if kind_lower.contains("codex") || kind_lower.contains("openai") {
         "gpt-4o"
-    } else if kind_lower.contains("gemini")
-        || kind_lower.contains("mavi")
-        || kind_lower.contains("manvi")
-    {
+    } else if kind_lower.contains("gemini") {
         "gemini-2.5-pro"
     } else {
+        // Claude, Mavi, Manvi, and unknown agent kinds default to Claude Sonnet.
         "claude-sonnet-4-6"
     };
     catalog
@@ -402,14 +395,64 @@ pub struct TokenUsage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_creation: u64,
+    #[serde(default)]
+    pub cache_creation_1h: u64,
+    #[serde(default)]
+    pub cache_creation_5m: u64,
+    #[serde(default)]
+    pub reasoning: u64,
+    #[serde(default)]
+    pub web_search_requests: u64,
 }
 
-/// Computes exact cost in nanodollars (`USD * 1e9`) from token usage and `models.dev` pricing.
+/// Computes exact cost in nanodollars (`USD * 1e9`) from token usage and `models.dev` pricing,
+/// supporting 1-hour cache-write rates, long-prompt tiered rates, reasoning token inclusion rules,
+/// and provider-hosted web search surcharges.
 pub fn compute_cost_nano_usd(usage: TokenUsage, pricing: &ModelPricing) -> u64 {
-    let usd = (usage.input as f64 / 1_000_000.0) * pricing.input_per_m_usd
-        + (usage.output as f64 / 1_000_000.0) * pricing.output_per_m_usd
-        + (usage.cache_read as f64 / 1_000_000.0) * pricing.cache_read_per_m_usd
-        + (usage.cache_creation as f64 / 1_000_000.0) * pricing.cache_write_per_m_usd;
+    let total_prompt = usage
+        .input
+        .saturating_add(usage.cache_read)
+        .saturating_add(usage.cache_creation);
+    let use_long_tier = pricing
+        .long_prompt_above
+        .is_some_and(|threshold| total_prompt > threshold);
+    let (input_rate, output_rate, cache_read_rate, cache_write_5m_rate, cache_write_1h_rate) =
+        match (use_long_tier, &pricing.long_rates) {
+            (true, Some(long)) => (
+                long.input_per_m_usd,
+                long.output_per_m_usd,
+                long.cache_read_per_m_usd,
+                long.cache_write_per_m_usd,
+                long.cache_write_1h_per_m_usd
+                    .unwrap_or(2.0 * long.input_per_m_usd),
+            ),
+            _ => (
+                pricing.input_per_m_usd,
+                pricing.output_per_m_usd,
+                pricing.cache_read_per_m_usd,
+                pricing.cache_write_per_m_usd,
+                pricing
+                    .cache_write_1h_per_m_usd
+                    .unwrap_or(2.0 * pricing.input_per_m_usd),
+            ),
+        };
+    let write_1h = usage.cache_creation_1h;
+    let write_5m = if usage.cache_creation >= write_1h {
+        usage.cache_creation - write_1h
+    } else {
+        usage.cache_creation_5m
+    };
+    let billable_output = if pricing.reasoning_in_output {
+        usage.output
+    } else {
+        usage.output.saturating_add(usage.reasoning)
+    };
+    let usd = (usage.input as f64 / 1_000_000.0) * input_rate
+        + (billable_output as f64 / 1_000_000.0) * output_rate
+        + (usage.cache_read as f64 / 1_000_000.0) * cache_read_rate
+        + (write_5m as f64 / 1_000_000.0) * cache_write_5m_rate
+        + (write_1h as f64 / 1_000_000.0) * cache_write_1h_rate
+        + (usage.web_search_requests as f64) * pricing.search_request_usd;
     if !usd.is_finite() || usd <= 0.0 {
         return 0;
     }
@@ -913,6 +956,80 @@ struct RawTokenUsage {
     cache_read: u64,
     #[serde(default, deserialize_with = "deserialize_token_u64")]
     cache_creation: u64,
+    #[serde(default, deserialize_with = "deserialize_token_u64")]
+    cache_creation_1h: u64,
+    #[serde(default, deserialize_with = "deserialize_token_u64")]
+    cache_creation_5m: u64,
+    #[serde(default, deserialize_with = "deserialize_token_u64")]
+    reasoning: u64,
+    #[serde(default, deserialize_with = "deserialize_token_u64")]
+    web_search_requests: u64,
+}
+
+/// Lenient list-of-strings reader for `message_ids`: non-string items and
+/// non-array values are ignored rather than failing the whole row.
+fn deserialize_string_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct StringListVisitor;
+
+    impl<'de> Visitor<'de> for StringListVisitor {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an optional list of strings")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(item) = seq.next_element::<serde_json::Value>()? {
+                if let Some(s) = item.as_str() {
+                    out.push(s.to_string());
+                }
+            }
+            Ok(out)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(Vec::new())
+        }
+
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_any(self)
+        }
+    }
+
+    deserializer.deserialize_any(StringListVisitor)
 }
 
 #[derive(Deserialize)]
@@ -920,19 +1037,56 @@ struct UsageDetail {
     #[serde(default, deserialize_with = "deserialize_optional_model")]
     model: Option<String>,
     usage: Option<RawTokenUsage>,
+    /// Authoritative provider/Mavi cost for this row, in nano-USD.
+    #[serde(default, deserialize_with = "deserialize_token_u64")]
+    cost_nano_usd: u64,
+    /// Top-level fallbacks for the extended counters when they are not nested in `usage`.
+    #[serde(default, deserialize_with = "deserialize_token_u64")]
+    cache_creation_1h: u64,
+    #[serde(default, deserialize_with = "deserialize_token_u64")]
+    cache_creation_5m: u64,
+    #[serde(default, deserialize_with = "deserialize_token_u64")]
+    reasoning: u64,
+    #[serde(default, deserialize_with = "deserialize_token_u64")]
+    web_search_requests: u64,
+    #[serde(default, deserialize_with = "deserialize_optional_model")]
+    message_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_string_list")]
+    message_ids: Vec<String>,
 }
 
-fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<String>)> {
+struct ParsedUsageDetail {
+    usage: TokenUsage,
+    model: Option<String>,
+    cost_nano_usd: Option<u64>,
+    message_ids: Vec<String>,
+}
+
+fn parse_usage_detail(detail_json: Option<&str>) -> Option<ParsedUsageDetail> {
     let raw = detail_json?;
     let detail: UsageDetail = serde_json::from_str(raw).ok()?;
-    let u = detail.usage?;
+    let u = detail.usage.unwrap_or_default();
+    let prefer = |nested: u64, top: u64| if nested > 0 { nested } else { top };
     let usage = TokenUsage {
         input: u.input,
         output: u.output,
         cache_read: u.cache_read,
         cache_creation: u.cache_creation,
+        cache_creation_1h: prefer(u.cache_creation_1h, detail.cache_creation_1h),
+        cache_creation_5m: prefer(u.cache_creation_5m, detail.cache_creation_5m),
+        reasoning: prefer(u.reasoning, detail.reasoning),
+        web_search_requests: prefer(u.web_search_requests, detail.web_search_requests),
     };
-    if usage.input == 0 && usage.output == 0 && usage.cache_read == 0 && usage.cache_creation == 0 {
+    let cost_nano_usd = Some(detail.cost_nano_usd).filter(|&c| c > 0);
+    let has_tokens = usage.input > 0
+        || usage.output > 0
+        || usage.cache_read > 0
+        || usage.cache_creation > 0
+        || usage.cache_creation_1h > 0
+        || usage.cache_creation_5m > 0
+        || usage.reasoning > 0
+        || usage.web_search_requests > 0;
+    if !has_tokens && cost_nano_usd.is_none() {
         return None;
     }
     let model = detail
@@ -941,7 +1095,24 @@ fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<S
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    Some((usage, model))
+    let mut message_ids: Vec<String> = Vec::new();
+    for id in detail
+        .message_id
+        .into_iter()
+        .chain(detail.message_ids)
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+    {
+        if !message_ids.iter().any(|existing| existing == &id) {
+            message_ids.push(id);
+        }
+    }
+    Some(ParsedUsageDetail {
+        usage,
+        model,
+        cost_nano_usd,
+        message_ids,
+    })
 }
 
 /// Evaluates solo daily/session runaway circuit breakers (100% local & free in Primary).
@@ -1164,6 +1335,20 @@ pub fn spend_summary_in_dir(
     }
     let mut by_session: BTreeMap<String, SessionAccum> = BTreeMap::new();
 
+    // First pass: collect in-period rows and the authoritative (session, message)
+    // keys so transcript rows already covered by an authoritative Mavi/provider
+    // cost row are dropped regardless of ledger arrival order.
+    struct LedgerUsageRow {
+        id: i64,
+        ts_utc: String,
+        session_id: String,
+        agent_kind: String,
+        is_today: bool,
+        detail: ParsedUsageDetail,
+    }
+    let mut rows: Vec<LedgerUsageRow> = Vec::new();
+    let mut authoritative_keys: HashSet<(String, String)> = HashSet::new();
+
     let (period_since_ts, period_until_ts) = period_timestamp_bounds(&period_ym);
     visit_readonly_usage_events(
         &repo_str,
@@ -1174,26 +1359,10 @@ pub fn spend_summary_in_dir(
             if !ev.ts_utc.starts_with(&period_ym) {
                 return;
             }
-            let Some((usage, model_opt)) = parse_usage_detail(ev.detail_json.as_deref()) else {
+            let Some(detail) = parse_usage_detail(ev.detail_json.as_deref()) else {
                 return;
             };
             let agent_kind = sanitize_agent_kind(ev.actor_id.as_deref().unwrap_or(&ev.actor_kind));
-            let pricing = resolve_model_pricing(&catalog, model_opt.as_deref(), &agent_kind);
-            let nano = compute_cost_nano_usd(usage, pricing);
-
-            month_nano = month_nano.saturating_add(nano);
-            if ev.ts_utc.starts_with(today_prefix) {
-                today_nano = today_nano.saturating_add(nano);
-                today_input = today_input.saturating_add(usage.input);
-                today_output = today_output.saturating_add(usage.output);
-                today_cache_read = today_cache_read.saturating_add(usage.cache_read);
-                today_cache_creation = today_cache_creation.saturating_add(usage.cache_creation);
-            }
-            total_input = total_input.saturating_add(usage.input);
-            total_output = total_output.saturating_add(usage.output);
-            total_cache_read = total_cache_read.saturating_add(usage.cache_read);
-            total_cache_creation = total_cache_creation.saturating_add(usage.cache_creation);
-
             let sid = ev
                 .session_id
                 .as_deref()
@@ -1201,40 +1370,104 @@ pub fn spend_summary_in_dir(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("unknown")
                 .to_string();
-            let entry = by_session.entry(sid).or_default();
-            if entry.agent_kind.is_empty() {
-                entry.agent_kind = agent_kind;
-            }
-            let turn_context = usage
-                .input
-                .saturating_add(usage.cache_read)
-                .saturating_add(usage.cache_creation);
-            let is_latest = entry.last_activity_ts.is_empty()
-                || (ev.ts_utc.as_str(), ev.id)
-                    >= (entry.last_activity_ts.as_str(), entry.last_event_id);
-            if is_latest {
-                entry.last_activity_ts = ev.ts_utc.clone();
-                entry.last_event_id = ev.id;
-                entry.last_turn_context_tokens = turn_context;
-                if let Some(ref explicit_model) = model_opt {
-                    entry.model = explicit_model.clone();
-                } else if entry.model.is_empty() {
-                    entry.model = pricing.model_id.clone();
+            if detail.cost_nano_usd.is_some() {
+                for mid in &detail.message_ids {
+                    authoritative_keys.insert((sid.clone(), mid.clone()));
                 }
-            } else if entry.model.is_empty() {
-                entry.model = model_opt.unwrap_or_else(|| pricing.model_id.clone());
             }
-            entry.usage.input = entry.usage.input.saturating_add(usage.input);
-            entry.usage.output = entry.usage.output.saturating_add(usage.output);
-            entry.usage.cache_read = entry.usage.cache_read.saturating_add(usage.cache_read);
-            entry.usage.cache_creation = entry
-                .usage
-                .cache_creation
-                .saturating_add(usage.cache_creation);
-            entry.cost_nano = entry.cost_nano.saturating_add(nano);
+            let is_today = ev.ts_utc.starts_with(today_prefix);
+            rows.push(LedgerUsageRow {
+                id: ev.id,
+                ts_utc: ev.ts_utc,
+                session_id: sid,
+                agent_kind,
+                is_today,
+                detail,
+            });
         },
     )
     .map_err(|e| CommandError::plain(format!("Could not read ledger for spend summary: {e}")))?;
+
+    // Second pass: aggregate, skipping duplicate authoritative rows and
+    // transcript rows superseded by an authoritative row.
+    let mut seen_authoritative: HashSet<(String, String)> = HashSet::new();
+    for row in rows {
+        if row.detail.cost_nano_usd.is_some() {
+            if !row.detail.message_ids.is_empty()
+                && row
+                    .detail
+                    .message_ids
+                    .iter()
+                    .all(|mid| seen_authoritative.contains(&(row.session_id.clone(), mid.clone())))
+            {
+                continue;
+            }
+            for mid in &row.detail.message_ids {
+                seen_authoritative.insert((row.session_id.clone(), mid.clone()));
+            }
+        } else if row
+            .detail
+            .message_ids
+            .iter()
+            .any(|mid| authoritative_keys.contains(&(row.session_id.clone(), mid.clone())))
+        {
+            // Already accounted for by an authoritative Mavi/provider cost row for this session & message.
+            continue;
+        }
+
+        let usage = row.detail.usage;
+        let model_opt = row.detail.model;
+        let pricing = resolve_model_pricing(&catalog, model_opt.as_deref(), &row.agent_kind);
+        let nano = row
+            .detail
+            .cost_nano_usd
+            .unwrap_or_else(|| compute_cost_nano_usd(usage, pricing));
+
+        month_nano = month_nano.saturating_add(nano);
+        if row.is_today {
+            today_nano = today_nano.saturating_add(nano);
+            today_input = today_input.saturating_add(usage.input);
+            today_output = today_output.saturating_add(usage.output);
+            today_cache_read = today_cache_read.saturating_add(usage.cache_read);
+            today_cache_creation = today_cache_creation.saturating_add(usage.cache_creation);
+        }
+        total_input = total_input.saturating_add(usage.input);
+        total_output = total_output.saturating_add(usage.output);
+        total_cache_read = total_cache_read.saturating_add(usage.cache_read);
+        total_cache_creation = total_cache_creation.saturating_add(usage.cache_creation);
+
+        let entry = by_session.entry(row.session_id).or_default();
+        if entry.agent_kind.is_empty() {
+            entry.agent_kind = row.agent_kind;
+        }
+        let turn_context = usage
+            .input
+            .saturating_add(usage.cache_read)
+            .saturating_add(usage.cache_creation);
+        let is_latest = entry.last_activity_ts.is_empty()
+            || (row.ts_utc.as_str(), row.id)
+                >= (entry.last_activity_ts.as_str(), entry.last_event_id);
+        if is_latest {
+            entry.last_activity_ts = row.ts_utc;
+            entry.last_event_id = row.id;
+            entry.last_turn_context_tokens = turn_context;
+            if let Some(ref explicit_model) = model_opt {
+                entry.model = explicit_model.clone();
+            } else if entry.model.is_empty() {
+                entry.model = pricing.model_id.clone();
+            }
+        } else if entry.model.is_empty() {
+            entry.model = model_opt.unwrap_or_else(|| pricing.model_id.clone());
+        }
+        entry.usage.input = entry.usage.input.saturating_add(usage.input);
+        entry.usage.output = entry.usage.output.saturating_add(usage.output);
+        entry.usage.cache_read = entry.usage.cache_read.saturating_add(usage.cache_read);
+        entry.usage.cache_creation = entry
+            .usage
+            .cache_creation
+            .saturating_add(usage.cache_creation);
+        entry.cost_nano = entry.cost_nano.saturating_add(nano);
+    }
 
     let session_cap = if breakers.enabled {
         breakers.session_cap_usd
@@ -1344,6 +1577,19 @@ pub fn run_spend_summary_in_dir(
     let mut last_turn_context_tokens: u64 = 0;
     let mut model: Option<String> = None;
 
+    // First pass: collect the run's rows and the authoritative (session, message)
+    // keys, so a Mavi turn counted both by the transcript and by
+    // `persist_turn_usage` is charged once.
+    struct RunUsageRow {
+        id: i64,
+        ts_utc: String,
+        session_id: String,
+        agent_kind: String,
+        detail: ParsedUsageDetail,
+    }
+    let mut rows: Vec<RunUsageRow> = Vec::new();
+    let mut authoritative_keys: HashSet<(String, String)> = HashSet::new();
+
     for sid in &clean_ids {
         let mut after_id: i64 = 0;
         for _ in 0..MAX_LEDGER_PAGES {
@@ -1371,40 +1617,83 @@ pub fn run_spend_summary_in_dir(
                 if ev.id > last_id {
                     last_id = ev.id;
                 }
-                let Some((usage, model_opt)) = parse_usage_detail(ev.detail_json.as_deref()) else {
+                let Some(detail) = parse_usage_detail(ev.detail_json.as_deref()) else {
                     continue;
                 };
                 let agent_kind =
                     sanitize_agent_kind(ev.actor_id.as_deref().unwrap_or(&ev.actor_kind));
-                let pricing = resolve_model_pricing(&catalog, model_opt.as_deref(), &agent_kind);
-                let nano = compute_cost_nano_usd(usage, pricing);
-
-                input_tokens = input_tokens.saturating_add(usage.input);
-                output_tokens = output_tokens.saturating_add(usage.output);
-                cache_read_tokens = cache_read_tokens.saturating_add(usage.cache_read);
-                cache_creation_tokens = cache_creation_tokens.saturating_add(usage.cache_creation);
-                responses = responses.saturating_add(1);
-                cost_nano_usd = cost_nano_usd.saturating_add(nano);
-
-                let turn_context = usage
-                    .input
-                    .saturating_add(usage.cache_read)
-                    .saturating_add(usage.cache_creation);
-                let is_latest = latest_ts.is_empty()
-                    || (ev.ts_utc.as_str(), ev.id) >= (latest_ts.as_str(), latest_id);
-                if is_latest {
-                    latest_ts = ev.ts_utc.clone();
-                    latest_id = ev.id;
-                    last_turn_context_tokens = turn_context;
-                    model = Some(model_opt.unwrap_or_else(|| pricing.model_id.clone()));
-                } else if model.is_none() {
-                    model = Some(model_opt.unwrap_or_else(|| pricing.model_id.clone()));
+                if detail.cost_nano_usd.is_some() {
+                    for mid in &detail.message_ids {
+                        authoritative_keys.insert((sid.clone(), mid.clone()));
+                    }
                 }
+                rows.push(RunUsageRow {
+                    id: ev.id,
+                    ts_utc: ev.ts_utc.clone(),
+                    session_id: sid.clone(),
+                    agent_kind,
+                    detail,
+                });
             }
             if last_id <= after_id || (!page.more && !page.byte_capped) {
                 break;
             }
             after_id = last_id;
+        }
+    }
+
+    let mut seen_authoritative: HashSet<(String, String)> = HashSet::new();
+    for row in rows {
+        if row.detail.cost_nano_usd.is_some() {
+            if !row.detail.message_ids.is_empty()
+                && row
+                    .detail
+                    .message_ids
+                    .iter()
+                    .all(|mid| seen_authoritative.contains(&(row.session_id.clone(), mid.clone())))
+            {
+                continue;
+            }
+            for mid in &row.detail.message_ids {
+                seen_authoritative.insert((row.session_id.clone(), mid.clone()));
+            }
+        } else if row
+            .detail
+            .message_ids
+            .iter()
+            .any(|mid| authoritative_keys.contains(&(row.session_id.clone(), mid.clone())))
+        {
+            continue;
+        }
+
+        let usage = row.detail.usage;
+        let model_opt = row.detail.model;
+        let pricing = resolve_model_pricing(&catalog, model_opt.as_deref(), &row.agent_kind);
+        let nano = row
+            .detail
+            .cost_nano_usd
+            .unwrap_or_else(|| compute_cost_nano_usd(usage, pricing));
+
+        input_tokens = input_tokens.saturating_add(usage.input);
+        output_tokens = output_tokens.saturating_add(usage.output);
+        cache_read_tokens = cache_read_tokens.saturating_add(usage.cache_read);
+        cache_creation_tokens = cache_creation_tokens.saturating_add(usage.cache_creation);
+        responses = responses.saturating_add(1);
+        cost_nano_usd = cost_nano_usd.saturating_add(nano);
+
+        let turn_context = usage
+            .input
+            .saturating_add(usage.cache_read)
+            .saturating_add(usage.cache_creation);
+        let is_latest = latest_ts.is_empty()
+            || (row.ts_utc.as_str(), row.id) >= (latest_ts.as_str(), latest_id);
+        if is_latest {
+            latest_ts = row.ts_utc;
+            latest_id = row.id;
+            last_turn_context_tokens = turn_context;
+            model = Some(model_opt.unwrap_or_else(|| pricing.model_id.clone()));
+        } else if model.is_none() {
+            model = Some(model_opt.unwrap_or_else(|| pricing.model_id.clone()));
         }
     }
 
@@ -1769,6 +2058,7 @@ mod tests {
                 output: 1_000_000,
                 cache_read: 1_000_000,
                 cache_creation: 0,
+                ..TokenUsage::default()
             },
             sonnet,
         );
@@ -1778,11 +2068,11 @@ mod tests {
         let mini = resolve_model_pricing(&baseline, Some("gpt-4o-mini-2024-07-18"), "codex");
         assert_eq!(mini.model_id, "gpt-4o-mini");
 
-        // Mavi/Manvi fallback resolves cleanly without errors.
+        // Mavi/Manvi fallback resolves to Claude Sonnet rather than Gemini.
         let mavi = resolve_model_pricing(&baseline, None, "mavi");
-        assert_eq!(mavi.model_id, "gemini-2.5-pro");
+        assert_eq!(mavi.model_id, "claude-sonnet-4-6");
         let manvi = resolve_model_pricing(&baseline, None, "manvi");
-        assert_eq!(manvi.model_id, "gemini-2.5-pro");
+        assert_eq!(manvi.model_id, "claude-sonnet-4-6");
 
         // Zero-cost override for a known baseline model is rejected.
         std::fs::write(
@@ -2030,49 +2320,63 @@ mod tests {
     #[test]
     fn parse_usage_detail_handles_floats_malformed_fields_and_non_string_model() {
         // Unsigned ints and positive floats (ceiled)
-        let (usage, model) = parse_usage_detail(Some(
+        let parsed = parse_usage_detail(Some(
             r#"{"model":"  claude-sonnet-4-6  ","usage":{"input":100,"output":12.1,"cache_read":0.0,"cache_creation":3.9},"extra":{"nested":[1,2,3]}}"#,
         ))
         .expect("valid usage");
         assert_eq!(
-            usage,
+            parsed.usage,
             TokenUsage {
                 input: 100,
                 output: 13,
                 cache_read: 0,
                 cache_creation: 4,
+                ..TokenUsage::default()
             }
         );
-        assert_eq!(model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(parsed.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(parsed.cost_nano_usd, None);
+        assert!(parsed.message_ids.is_empty());
 
         // Negative numbers, strings, booleans, nulls, objects, arrays in token fields fall back to 0;
         // non-string model falls back to None without failing the row.
         let (usage, model) = parse_usage_detail(Some(
             r#"{"model":123,"usage":{"input":-50,"output":-1.5,"cache_read":"42","cache_creation":[1,2]}}"#,
         ))
-        .map_or((TokenUsage::default(), None), |v| v);
+        .map_or((TokenUsage::default(), None), |v| (v.usage, v.model));
         assert_eq!(usage, TokenUsage::default());
         assert_eq!(model, None);
 
-        let (usage, model) = parse_usage_detail(Some(
+        let parsed = parse_usage_detail(Some(
             r#"{"model":{"id":"x"},"usage":{"input":500,"output":null,"cache_read":true,"cache_creation":{"k":"v"}}}"#,
         ))
         .expect("row with valid input and malformed siblings must still parse");
         assert_eq!(
-            usage,
+            parsed.usage,
             TokenUsage {
                 input: 500,
                 output: 0,
                 cache_read: 0,
                 cache_creation: 0,
+                ..TokenUsage::default()
             }
         );
-        assert_eq!(model, None);
+        assert_eq!(parsed.model, None);
 
         // Blank model string becomes None
-        let (_, model) =
+        let parsed =
             parse_usage_detail(Some(r#"{"model":"   ","usage":{"input":1}}"#)).expect("valid");
-        assert_eq!(model, None);
+        assert_eq!(parsed.model, None);
+
+        // Extended counters, authoritative cost and message ids are read leniently.
+        let parsed = parse_usage_detail(Some(
+            r#"{"cost_nano_usd":1500.2,"message_id":" m1 ","message_ids":["m1",7,"m2",""],"usage":{"cache_creation_1h":3},"web_search_requests":2}"#,
+        ))
+        .expect("authoritative row");
+        assert_eq!(parsed.cost_nano_usd, Some(1501));
+        assert_eq!(parsed.message_ids, vec!["m1".to_string(), "m2".to_string()]);
+        assert_eq!(parsed.usage.cache_creation_1h, 3);
+        assert_eq!(parsed.usage.web_search_requests, 2);
 
         // Missing usage, null usage, non-object usage, all-zero usage, and invalid JSON return None
         for bad in [
@@ -2086,7 +2390,10 @@ mod tests {
             Some(r#"{"usage":[]}"#),
             Some(r#"{"usage":{"input":0,"output":0,"cache_read":0,"cache_creation":0}}"#),
         ] {
-            assert_eq!(parse_usage_detail(bad), None, "expected None for {bad:?}");
+            assert!(
+                parse_usage_detail(bad).is_none(),
+                "expected None for {bad:?}"
+            );
         }
     }
 
@@ -2258,6 +2565,7 @@ mod tests {
                             .get("cache_creation")
                             .and_then(|v| v.as_u64())
                             .unwrap_or(0),
+                        ..TokenUsage::default()
                     };
                     let model = val.get("model").and_then(|v| v.as_str());
                     let agent_kind =
@@ -2680,5 +2988,233 @@ mod tests {
         assert!(over.daily_tripped);
         assert!(over.tripped);
         assert_eq!(over.effective_daily_cap_usd, Some(35.0));
+    }
+
+    #[test]
+    fn deny_interrupt_fixture_matches_actual_opus_5_5_bill_with_1h_cache_writes() {
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("src/lib/mavi/__fixtures__/deny-interrupt.jsonl");
+        let raw = std::fs::read_to_string(&fixture_path)
+            .expect("deny-interrupt.jsonl fixture must exist");
+        let line_158 = raw
+            .lines()
+            .nth(157)
+            .expect("fixture must have at least 158 lines");
+        let val: serde_json::Value = serde_json::from_str(line_158).unwrap();
+        let model_usage = &val["modelUsage"]["claude-opus-5-5"];
+        let expected_cost_usd = model_usage["costUSD"].as_f64().unwrap();
+
+        let catalog = baseline_pricing_catalog();
+        let pricing = resolve_model_pricing(&catalog, Some("claude-opus-5-5"), "claude");
+        assert_eq!(pricing.model_id, "claude-opus-5-5");
+
+        let usage = TokenUsage {
+            input: model_usage["inputTokens"].as_u64().unwrap(),
+            output: model_usage["outputTokens"].as_u64().unwrap(),
+            cache_read: model_usage["cacheReadInputTokens"].as_u64().unwrap(),
+            cache_creation: model_usage["cacheCreationInputTokens"].as_u64().unwrap(),
+            cache_creation_1h: model_usage["cacheCreationEphemeral1hInputTokens"]
+                .as_u64()
+                .unwrap(),
+            cache_creation_5m: model_usage["cacheCreationEphemeral5mInputTokens"]
+                .as_u64()
+                .unwrap(),
+            web_search_requests: model_usage["webSearchRequests"].as_u64().unwrap(),
+            reasoning: 0,
+        };
+        let computed_nano = compute_cost_nano_usd(usage, pricing);
+        let computed_usd = nano_to_usd(computed_nano);
+        assert_eq!(computed_nano, 235_026_800);
+        assert!(
+            (computed_usd - expected_cost_usd).abs() / expected_cost_usd < 0.001,
+            "computed {computed_usd} vs expected {expected_cost_usd}"
+        );
+    }
+
+    #[test]
+    fn all_manvi_anthropic_models_resolve_and_tiered_pricing_and_search_surcharges_work() {
+        let catalog = baseline_pricing_catalog();
+        let expected_models = [
+            ("claude-fable-5-1", 10.0, 50.0, 0.25),
+            ("claude-fable-5", 10.0, 50.0, 1.0),
+            ("claude-opus-5-5", 4.0, 20.0, 0.2),
+            ("claude-opus-5", 5.0, 25.0, 0.5),
+            ("claude-opus-4-8", 5.0, 25.0, 0.5),
+            ("claude-sonnet-5-5", 2.0, 10.0, 0.1),
+            ("claude-sonnet-5", 2.0, 10.0, 0.2),
+            ("claude-haiku-5-5", 0.1, 0.5, 0.01),
+            ("claude-haiku-4-5", 1.0, 5.0, 0.1),
+        ];
+        for (id, inp, out, cr) in expected_models {
+            let p = resolve_model_pricing(&catalog, Some(id), "claude");
+            assert_eq!(p.model_id, id, "model {id} must match exact catalog entry");
+            assert_eq!(p.input_per_m_usd, inp);
+            assert_eq!(p.output_per_m_usd, out);
+            assert_eq!(p.cache_read_per_m_usd, cr);
+            assert_eq!(p.search_request_usd, 0.01);
+        }
+
+        // Haiku 5.5 tier switching: <= 100,000 prompt tokens uses base rates ($0.10/$0.50);
+        // > 100,000 prompt tokens switches every rate to long tier ($0.50/$2.50).
+        let haiku55 = resolve_model_pricing(&catalog, Some("claude-haiku-5-5"), "claude");
+        let short_nano = compute_cost_nano_usd(
+            TokenUsage {
+                input: 100_000,
+                output: 10_000,
+                ..TokenUsage::default()
+            },
+            haiku55,
+        );
+        // 0.1M * $0.10 + 0.01M * $0.50 = $0.01 + $0.005 = $0.015
+        assert_eq!(short_nano, 15_000_000);
+
+        let long_nano = compute_cost_nano_usd(
+            TokenUsage {
+                input: 100_001,
+                output: 10_000,
+                ..TokenUsage::default()
+            },
+            haiku55,
+        );
+        // 100,001 * 500 + 10,000 * 2,500 = 50,000,500 + 25,000,000 = 75,000,500 nano-USD
+        assert_eq!(long_nano, 75_000_500);
+
+        // Web search surcharge: $10 / 1,000 searches = $0.01 per search = 10,000,000 nano-USD.
+        let search_nano = compute_cost_nano_usd(
+            TokenUsage {
+                web_search_requests: 3,
+                ..TokenUsage::default()
+            },
+            haiku55,
+        );
+        assert_eq!(search_nano, 30_000_000);
+
+        // Haiku 4.5 updated to $1.00 / $5.00 per MTok.
+        let haiku45 = resolve_model_pricing(&catalog, Some("claude-haiku-4-5"), "claude");
+        let haiku45_nano = compute_cost_nano_usd(
+            TokenUsage {
+                input: 1_000_000,
+                output: 1_000_000,
+                ..TokenUsage::default()
+            },
+            haiku45,
+        );
+        assert_eq!(haiku45_nano, 6_000_000_000);
+
+        // reasoning_in_output = false bills reasoning tokens on top of output tokens.
+        let mut separate_reasoning = haiku45.clone();
+        separate_reasoning.reasoning_in_output = false;
+        let reasoning_nano = compute_cost_nano_usd(
+            TokenUsage {
+                output: 1_000,
+                reasoning: 2_000,
+                ..TokenUsage::default()
+            },
+            &separate_reasoning,
+        );
+        // (1,000 + 2,000) * $5/MTok = 15,000,000 nano-USD
+        assert_eq!(reasoning_nano, 15_000_000);
+
+        // Legacy pricing cache entry without tiered fields defaults 1h cache write to 2x input.
+        let legacy: ModelPricing = serde_json::from_value(serde_json::json!({
+            "model_id": "custom-legacy",
+            "provider": "anthropic",
+            "input_per_m_usd": 4.0,
+            "output_per_m_usd": 20.0,
+            "cache_read_per_m_usd": 0.4,
+            "cache_write_per_m_usd": 5.0
+        }))
+        .unwrap();
+        assert_eq!(legacy.long_prompt_above, None);
+        assert_eq!(legacy.cache_write_1h_per_m_usd, None);
+        let legacy_1h = compute_cost_nano_usd(
+            TokenUsage {
+                cache_creation: 1_000_000,
+                cache_creation_1h: 1_000_000,
+                ..TokenUsage::default()
+            },
+            &legacy,
+        );
+        assert_eq!(legacy_1h, 8_000_000_000);
+    }
+
+    #[test]
+    fn spend_summary_prefers_authoritative_cost_and_deduplicates_transcript_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let (today, period) = utc_today_and_period();
+
+        // Transcript row arrives first (no authoritative cost_nano_usd).
+        append(Draft {
+            repo_path: repo_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("conv-1".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "source": "transcript",
+                    "model": "claude-opus-5-5",
+                    "message_id": "msg_dup",
+                    "usage": {
+                        "input": 8,
+                        "output": 706,
+                        "cache_read": 134_014,
+                        "cache_creation": 24_259,
+                        "cache_creation_1h": 24_259
+                    }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Authoritative Mavi row for the same (session_id, message_id) arrives after.
+        append(Draft {
+            repo_path: repo_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("mavi".into()),
+            session_id: Some("conv-1".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "source": "mavi",
+                    "model": "claude-opus-5-5",
+                    "message_id": "msg_dup",
+                    "message_ids": ["msg_dup"],
+                    "cost_nano_usd": 235_026_800u64,
+                    "usage": {
+                        "input": 8,
+                        "output": 706,
+                        "cache_read": 134_014,
+                        "cache_creation": 24_259,
+                        "cache_creation_1h": 24_259
+                    }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let summary =
+            spend_summary_in_dir(&repo_str, Some(dir.path()), Some(&today), Some(&period)).unwrap();
+        assert_eq!(summary.today_cost_nano_usd, 235_026_800);
+        assert_eq!(summary.sessions.len(), 1);
+        assert_eq!(summary.sessions[0].cost_nano_usd, 235_026_800);
+        assert_eq!(summary.sessions[0].model, "claude-opus-5-5");
     }
 }
