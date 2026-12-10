@@ -701,6 +701,11 @@ impl GitReader {
 
     pub fn list_branches(repo_path: &str) -> Result<Vec<BranchInfo>, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
+        if let Some(snapshot) = crate::engine::gix_snapshot::get_snapshot(&repo)? {
+            if let Some(branches) = list_branches_from_snapshot(&repo, &snapshot)? {
+                return Ok(branches);
+            }
+        }
         // The default branch follows the primary remote's HEAD, and the
         // primary remote is not always named "origin" (upstream, gitlab,
         // company forks); guessing origin here mislabels the churn base.
@@ -827,56 +832,90 @@ impl GitReader {
         budget: Duration,
     ) -> Result<BranchStatsReport, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
+        let snapshot_opt = crate::engine::gix_snapshot::get_snapshot(&repo)?;
         let DefaultBase {
             remote,
             remote_head: origin_head,
             base: probed_default,
             ..
-        } = default_base(&repo).checked()?;
-        let remote_names = configured_remote_names(&repo);
-
-        // Cheap listing only: refnames and tips, no history walks here.
-        // Refnames and object ids cannot contain NULs, so %00 fields stay
-        // aligned where \x01 could be split by hostile ref-adjacent content.
-        let stdout = ref_cache::git_text(
-            &repo,
-            BRANCH_NAMESPACES,
-            &[
-                "for-each-ref",
-                "--format=%(refname)%00%(objectname)",
-                "refs/heads/",
-                "refs/remotes/",
-            ],
-        )?;
+        } = match snapshot_opt.as_deref().and_then(default_base_from_snapshot) {
+            Some(base) => base.checked()?,
+            None => default_base(&repo).checked()?,
+        };
 
         let mut local_names: Vec<String> = Vec::new();
         let mut targets: Vec<BranchStatTarget> = Vec::new();
-        for line in stdout.lines() {
-            let parts: Vec<&str> = line.split('\0').collect();
-            if parts.len() < 2 || parts[1].is_empty() {
-                continue;
+        if let Some(snapshot) = snapshot_opt
+            .as_deref()
+            .filter(|snap| !snap.has_legacy_remotes)
+        {
+            for local in &snapshot.local_branches {
+                if local.tip_oid.is_empty() {
+                    continue;
+                }
+                local_names.push(local.short_name.clone());
+                targets.push(BranchStatTarget {
+                    name: local.short_name.clone(),
+                    tip_commit_id: local.tip_oid.clone(),
+                    is_remote: false,
+                    remote_name: None,
+                });
             }
-            let refname = parts[0];
-            if is_remote_head(&remote_names, refname) {
-                continue;
+            for remote_branch in &snapshot.remote_branches {
+                if remote_branch.is_remote_head || remote_branch.tip_oid.is_empty() {
+                    continue;
+                }
+                targets.push(BranchStatTarget {
+                    name: remote_branch.short_name.clone(),
+                    tip_commit_id: remote_branch.tip_oid.clone(),
+                    is_remote: true,
+                    remote_name: remote_branch.remote_name.clone(),
+                });
             }
-            let (short, is_remote) = short_branch_name(refname);
-            let (name, remote_name) = if is_remote {
-                let remote = remotes::split_tracking_ref(&remote_names, short)
-                    .map(|(owner, _)| owner.to_string());
-                (short.to_string(), remote)
-            } else {
-                (short.to_string(), None)
-            };
-            if !is_remote {
-                local_names.push(name.clone());
+        } else {
+            let remote_names = configured_remote_names(&repo);
+
+            // Cheap listing only: refnames and tips, no history walks here.
+            // Refnames and object ids cannot contain NULs, so %00 fields stay
+            // aligned where \x01 could be split by hostile ref-adjacent content.
+            let stdout = ref_cache::git_text(
+                &repo,
+                BRANCH_NAMESPACES,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)%00%(objectname)",
+                    "refs/heads/",
+                    "refs/remotes/",
+                ],
+            )?;
+
+            for line in stdout.lines() {
+                let parts: Vec<&str> = line.split('\0').collect();
+                if parts.len() < 2 || parts[1].is_empty() {
+                    continue;
+                }
+                let refname = parts[0];
+                if is_remote_head(&remote_names, refname) {
+                    continue;
+                }
+                let (short, is_remote) = short_branch_name(refname);
+                let (name, remote_name) = if is_remote {
+                    let remote = remotes::split_tracking_ref(&remote_names, short)
+                        .map(|(owner, _)| owner.to_string());
+                    (short.to_string(), remote)
+                } else {
+                    (short.to_string(), None)
+                };
+                if !is_remote {
+                    local_names.push(name.clone());
+                }
+                targets.push(BranchStatTarget {
+                    name,
+                    tip_commit_id: parts[1].to_string(),
+                    is_remote,
+                    remote_name,
+                });
             }
-            targets.push(BranchStatTarget {
-                name,
-                tip_commit_id: parts[1].to_string(),
-                is_remote,
-                remote_name,
-            });
         }
 
         let default_branch = pick_default_branch(&local_names, origin_head.as_deref(), &remote);
@@ -884,6 +923,14 @@ impl GitReader {
         // finds nothing (no origin/HEAD, no conventional name), fall back to
         // pick_default_branch's choice now that the locals are known.
         let resolved_default = probed_default.or_else(|| {
+            if let Some(snapshot) = snapshot_opt.as_deref() {
+                let full_ref = format!("refs/heads/{default_branch}");
+                if let Some(oid) = snapshot.branch_tip_oid(&full_ref) {
+                    if !oid.is_empty() && validate_oid(oid).is_ok() {
+                        return Some((default_branch.clone(), oid.to_string()));
+                    }
+                }
+            }
             let refname = format!("refs/heads/{default_branch}^{{commit}}");
             git_text(&repo, &["rev-parse", "--verify", "--quiet", &refname])
                 .ok()
@@ -938,6 +985,11 @@ impl GitReader {
 
     pub fn head_id(repo_path: &str) -> Result<String, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
+        if let Some(snapshot) = crate::engine::gix_snapshot::get_snapshot(&repo)? {
+            if let Some(oid) = snapshot.head.commit_id() {
+                return Ok(oid.to_string());
+            }
+        }
         Ok(process::with_spawn_source("git_reader.head_id", || {
             ref_cache::git_text(&repo, &["refs/heads"], &["rev-parse", "HEAD"])
         })?
@@ -2129,6 +2181,11 @@ impl GitReader {
 
     pub fn list_tags(repo_path: &str) -> Result<TagList, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
+        if let Some(snapshot) = crate::engine::gix_snapshot::get_snapshot(&repo)? {
+            if let Some(tags) = list_tags_from_snapshot(&repo, &snapshot)? {
+                return Ok(tags);
+            }
+        }
         // A tag row could name a commit but never say where that commit stood.
         // Work parked on a tag (`retired/...`) sits on no branch, so the branch
         // list and the cleanup plan — both of which read only refs/heads and
@@ -4183,6 +4240,11 @@ pub(crate) fn is_remote_head(remote_names: &[String], refname: &str) -> bool {
 /// Names of the remotes configured for `repo`, for attributing remote-tracking
 /// refs through [`remotes::split_tracking_ref`].
 pub(crate) fn configured_remote_names(repo: &Path) -> Vec<String> {
+    if let Ok(Some(snapshot)) = crate::engine::gix_snapshot::get_snapshot(repo) {
+        if !snapshot.has_legacy_remotes {
+            return snapshot.remotes.clone();
+        }
+    }
     config_snapshot(repo)
         .map(|config| configured_remotes(&config))
         .unwrap_or_default()
@@ -4511,6 +4573,22 @@ pub(crate) fn default_base(repo: &Path) -> DefaultBase {
             return led.value;
         }
     }
+    match crate::engine::gix_snapshot::get_snapshot(repo) {
+        Ok(Some(snapshot)) => {
+            if let Some(base) = default_base_from_snapshot(&snapshot) {
+                return base;
+            }
+        }
+        Ok(None) => {}
+        Err(reason) => {
+            return DefaultBase {
+                remote: "origin".to_string(),
+                remote_head: None,
+                base: None,
+                incomplete: Some(reason),
+            };
+        }
+    }
     //
     // The config is read once, to name the remotes, and handed to the lookup
     // so a repository whose config is too young to be kept does not pay for
@@ -4630,6 +4708,258 @@ fn pick_default_branch(local_names: &[String], remote_head: Option<&str>, remote
         .unwrap_or_else(|| "main".to_string())
 }
 
+fn default_base_from_snapshot(
+    snapshot: &crate::engine::gix_snapshot::RepoRefSnapshot,
+) -> Option<DefaultBase> {
+    let remote = snapshot.resolve_primary_remote()?;
+    let remote_head = snapshot.remote_head_target(&remote).map(str::to_string);
+
+    let mut ordered: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push = |short: &str, refname: String| {
+        if seen.insert(refname.clone()) {
+            ordered.push((short.to_string(), refname));
+        }
+    };
+
+    if let Some(head) = remote_head.as_deref().map(str::trim) {
+        if let Some(short) = strip_remote_tracking(head, &remote) {
+            push(short, format!("refs/heads/{short}"));
+            push(short, head.to_string());
+        }
+    }
+    for candidate in ["main", "master", "trunk", "develop"] {
+        push(candidate, format!("refs/heads/{candidate}"));
+    }
+
+    let base = ordered.into_iter().find_map(|(short, refname)| {
+        let oid = snapshot.branch_tip_oid(&refname)?;
+        if !oid.is_empty() && validate_oid(oid).is_ok() {
+            Some((short, oid.to_string()))
+        } else {
+            None
+        }
+    });
+
+    Some(DefaultBase {
+        remote,
+        remote_head,
+        base,
+        incomplete: None,
+    })
+}
+
+fn list_branches_from_snapshot(
+    repo: &Path,
+    snapshot: &crate::engine::gix_snapshot::RepoRefSnapshot,
+) -> Result<Option<Vec<BranchInfo>>, CommandError> {
+    let Some(DefaultBase {
+        remote,
+        remote_head: origin_head,
+        base: default_base,
+        ..
+    }) = default_base_from_snapshot(snapshot)
+    else {
+        return Ok(None);
+    };
+
+    let base_counts = match default_base.as_ref() {
+        Some((_, base_oid)) => {
+            let tips: Vec<&str> = snapshot
+                .local_branches
+                .iter()
+                .map(|b| b.tip_oid.as_str())
+                .chain(
+                    snapshot
+                        .remote_branches
+                        .iter()
+                        .filter(|r| !r.is_remote_head && !r.tip_oid.is_empty())
+                        .map(|r| r.tip_oid.as_str()),
+                )
+                .collect();
+            let Some(counts) = crate::engine::gix_snapshot::ahead_behind_batch(
+                repo,
+                base_oid,
+                &tips,
+                crate::engine::gix_snapshot::AheadBehindOptions::default(),
+            )?
+            else {
+                return Ok(None);
+            };
+            Some(counts)
+        }
+        None => None,
+    };
+    let default_short = default_base.map(|(name, _)| name);
+    let current_branch = match &snapshot.head {
+        crate::engine::gix_snapshot::HeadSnapshot::SymbolicBranch { name, .. } => {
+            Some(name.as_str())
+        }
+        _ => None,
+    };
+
+    let mut branches =
+        Vec::with_capacity(snapshot.local_branches.len() + snapshot.remote_branches.len());
+
+    for local in &snapshot.local_branches {
+        let (ahead_count, behind_count) = match local.upstream_tip_oid.as_deref() {
+            Some(up_tip) => {
+                let Some(counts) = crate::engine::gix_snapshot::ahead_behind_pair(
+                    repo,
+                    up_tip,
+                    &local.tip_oid,
+                    crate::engine::gix_snapshot::AheadBehindOptions::default(),
+                )?
+                else {
+                    return Ok(None);
+                };
+                counts
+            }
+            None => (0, 0),
+        };
+        let measured = base_counts
+            .as_ref()
+            .and_then(|map| map.get(&local.tip_oid).copied());
+        let (commits_ahead_of_base, commits_behind_base) = measured.unwrap_or((0, 0));
+
+        branches.push(BranchInfo {
+            name: local.short_name.clone(),
+            is_current: current_branch == Some(local.short_name.as_str()),
+            is_remote: false,
+            remote_name: None,
+            tip_commit_id: local.tip_oid.clone(),
+            ahead_count,
+            behind_count,
+            upstream: local.upstream_short.clone(),
+            is_default: false,
+            is_gone: local.upstream_is_gone,
+            last_commit_timestamp: local.committer_timestamp,
+            last_author: local.author_name.clone(),
+            last_summary: local.subject.clone(),
+            commits_ahead_of_base,
+            commits_behind_base,
+            additions: 0,
+            deletions: 0,
+            files_changed: 0,
+            compared_to: measured.and_then(|_| default_short.clone()),
+        });
+    }
+
+    for remote_branch in &snapshot.remote_branches {
+        if remote_branch.is_remote_head || remote_branch.tip_oid.is_empty() {
+            continue;
+        }
+        let measured = base_counts
+            .as_ref()
+            .and_then(|map| map.get(&remote_branch.tip_oid).copied());
+        let (commits_ahead_of_base, commits_behind_base) = measured.unwrap_or((0, 0));
+
+        branches.push(BranchInfo {
+            name: remote_branch.short_name.clone(),
+            is_current: false,
+            is_remote: true,
+            remote_name: remote_branch.remote_name.clone(),
+            tip_commit_id: remote_branch.tip_oid.clone(),
+            ahead_count: 0,
+            behind_count: 0,
+            upstream: None,
+            is_default: false,
+            is_gone: false,
+            last_commit_timestamp: remote_branch.committer_timestamp,
+            last_author: remote_branch.author_name.clone(),
+            last_summary: remote_branch.subject.clone(),
+            commits_ahead_of_base,
+            commits_behind_base,
+            additions: 0,
+            deletions: 0,
+            files_changed: 0,
+            compared_to: measured.and_then(|_| default_short.clone()),
+        });
+    }
+
+    let local_names: Vec<String> = branches
+        .iter()
+        .filter(|b| !b.is_remote)
+        .map(|b| b.name.clone())
+        .collect();
+    let default_branch = pick_default_branch(&local_names, origin_head.as_deref(), &remote);
+    for branch in &mut branches {
+        if !branch.is_remote && branch.name == default_branch {
+            branch.is_default = true;
+        }
+    }
+
+    Ok(Some(branches))
+}
+
+fn list_tags_from_snapshot(
+    repo: &Path,
+    snapshot: &crate::engine::gix_snapshot::RepoRefSnapshot,
+) -> Result<Option<TagList>, CommandError> {
+    let Some(DefaultBase {
+        base: default_base, ..
+    }) = default_base_from_snapshot(snapshot)
+    else {
+        return Ok(None);
+    };
+
+    let mut ordered: Vec<&crate::engine::gix_snapshot::TagSnapshot> =
+        snapshot.tags.iter().collect();
+    ordered.sort_by(|a, b| {
+        b.creatordate
+            .cmp(&a.creatordate)
+            .then_with(|| a.short_name.cmp(&b.short_name))
+    });
+    let truncated = ordered.len() > TAG_LIST_CAP;
+    ordered.truncate(TAG_LIST_CAP);
+
+    let base_counts = match default_base.as_ref() {
+        Some((_, base_oid)) => {
+            let tips: Vec<&str> = ordered
+                .iter()
+                .filter_map(|tag| tag.peeled_commit_id.as_deref())
+                .collect();
+            let Some(counts) = crate::engine::gix_snapshot::ahead_behind_batch(
+                repo,
+                base_oid,
+                &tips,
+                crate::engine::gix_snapshot::AheadBehindOptions::default(),
+            )?
+            else {
+                return Ok(None);
+            };
+            Some(counts)
+        }
+        None => None,
+    };
+    let base_name = default_base.map(|(name, _)| name);
+
+    let mut tags = Vec::with_capacity(ordered.len());
+    for tag in ordered {
+        let commit_id = tag
+            .peeled_commit_id
+            .as_deref()
+            .unwrap_or(tag.object_id.as_str());
+        let measured = base_name.as_ref().and_then(|name| {
+            let peeled = tag.peeled_commit_id.as_deref()?;
+            let counts = base_counts.as_ref()?.get(peeled).copied()?;
+            Some((counts, name.clone()))
+        });
+        let (commits_ahead_of_base, commits_behind_base) =
+            measured.as_ref().map(|(c, _)| *c).unwrap_or((0, 0));
+        tags.push(TagInfo {
+            name: tag.short_name.clone(),
+            commit_id: commit_id.to_string(),
+            message: (!tag.subject.is_empty()).then(|| tag.subject.clone()),
+            commits_ahead_of_base,
+            commits_behind_base,
+            compared_to: measured.map(|(_, name)| name),
+        });
+    }
+
+    Ok(Some(TagList { tags, truncated }))
+}
+
 /// for-each-ref format for the branch list: everything except churn. The
 /// ahead-behind atom is appended dynamically only when a default base resolves.
 ///
@@ -4654,6 +4984,9 @@ pub(crate) fn symbolic_ref_target(
     repo: &Path,
     refname: &str,
 ) -> Result<Option<String>, CommandError> {
+    if let Some(resolved) = crate::engine::gix_snapshot::read_symbolic_ref_fresh(repo, refname)? {
+        return Ok(resolved);
+    }
     let run = git_cli::git_captured(repo, &["symbolic-ref", "--quiet", refname])?;
     match run.status_code {
         0 => {
@@ -4698,6 +5031,9 @@ pub(crate) fn head_branch_name(repo: &Path) -> Result<Option<String>, CommandErr
 /// an answer) from a refusal, so a failed cached read is asked again, uncached,
 /// and that one decides.
 pub(crate) fn head_branch_cached(repo: &Path) -> Result<Option<String>, CommandError> {
+    if let Some(snapshot) = crate::engine::gix_snapshot::get_snapshot(repo)? {
+        return snapshot.head.local_branch_name();
+    }
     match ref_cache::git_text(repo, &["refs/heads"], &["symbolic-ref", "--quiet", "HEAD"]) {
         Ok(target) => branch_of_head_target(target.trim()).map(Some),
         Err(_) => head_branch_name(repo),
@@ -5177,6 +5513,28 @@ pub(crate) fn tip_counts_against(
     base_oid: &str,
 ) -> Option<HashMap<String, (usize, usize)>> {
     validate_oid(base_oid).ok()?;
+    if let Ok(Some(snapshot)) = crate::engine::gix_snapshot::get_snapshot(repo) {
+        let tips: Vec<&str> = snapshot
+            .local_branches
+            .iter()
+            .map(|b| b.tip_oid.as_str())
+            .chain(
+                snapshot
+                    .remote_branches
+                    .iter()
+                    .filter(|r| !r.tip_oid.is_empty())
+                    .map(|r| r.tip_oid.as_str()),
+            )
+            .collect();
+        if let Ok(Some(counts)) = crate::engine::gix_snapshot::ahead_behind_batch(
+            repo,
+            base_oid,
+            &tips,
+            crate::engine::gix_snapshot::AheadBehindOptions::default(),
+        ) {
+            return Some(counts);
+        }
+    }
     // No retry: without the atom there are no counts to give.
     let listing = list_against(repo, &TIP_QUERY, Some(base_oid), false).ok()?;
     let rows = listing.rows().ok()?;
@@ -5215,9 +5573,19 @@ fn compute_branch_churn(
     let (ahead, behind) = match counts {
         Some(known) => known,
         None => {
-            let walked = git_text(repo, &["rev-list", "--left-right", "--count", &spec]).ok()?;
-            let (behind, ahead) = git_cli::parse_left_right_count(&walked);
-            (ahead, behind)
+            if let Ok(Some(in_proc)) = crate::engine::gix_snapshot::ahead_behind_pair(
+                repo,
+                base,
+                branch,
+                crate::engine::gix_snapshot::AheadBehindOptions::default(),
+            ) {
+                in_proc
+            } else {
+                let walked =
+                    git_text(repo, &["rev-list", "--left-right", "--count", &spec]).ok()?;
+                let (behind, ahead) = git_cli::parse_left_right_count(&walked);
+                (ahead, behind)
+            }
         }
     };
     Some(Churn {
@@ -5513,6 +5881,10 @@ fn read_commit_blob(repo: &Path, rev: &str, file_path: &str) -> Result<Vec<u8>, 
 
 fn read_sized_blob(repo: &Path, oid: &str) -> Result<Vec<u8>, CommandError> {
     validate_oid(oid)?;
+    match crate::engine::gix_snapshot::read_sized_blob(repo, oid, MAX_WORKING_TREE_BYTES)? {
+        crate::engine::gix_snapshot::OdbBlobOutcome::Bytes(bytes) => return Ok(bytes),
+        crate::engine::gix_snapshot::OdbBlobOutcome::Fallback => {}
+    }
     let size: u64 = git_text(repo, &["cat-file", "-s", oid])?
         .trim()
         .parse()
@@ -9689,6 +10061,7 @@ mod tests {
                 .iter()
                 .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
                 .count()
+                + crate::engine::gix_snapshot::test_counters::snapshot_builds_in(&repo)
         };
         let before = lookups();
         GitReader::list_branches(&path).expect("branches");
@@ -9951,6 +10324,7 @@ mod tests {
                     .iter()
                     .filter(|argv| argv.iter().any(|arg| arg == "for-each-ref"))
                     .count()
+                    + crate::engine::gix_snapshot::test_counters::snapshot_builds_in(repo)
             };
             let recomputes = |after: &dyn Fn()| {
                 let before = marker(&repo);
@@ -10036,6 +10410,7 @@ mod tests {
                 .iter()
                 .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
                 .count()
+                + crate::engine::gix_snapshot::test_counters::snapshot_builds_in(&repo)
         };
         let refused = crate::engine::process::with_forced_spawn_failure(|| default_base(&repo));
         assert_eq!(
@@ -10111,6 +10486,7 @@ mod tests {
                     .iter()
                     .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
                     .count()
+                    + crate::engine::gix_snapshot::test_counters::snapshot_builds_in(&repo)
             }
         };
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
@@ -10282,7 +10658,8 @@ mod tests {
         let lookups = crate::engine::process::spawn_log::spawns_in(&repo)
             .iter()
             .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
-            .count();
+            .count()
+            + crate::engine::gix_snapshot::test_counters::snapshot_builds_in(&repo);
         assert_eq!(lookups, 1);
     }
 
@@ -10676,19 +11053,43 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         };
         eager_unhurried(|| {
             let before = listings();
+            let builds_before =
+                crate::engine::gix_snapshot::test_counters::snapshot_builds_in(&root);
             GitReader::list_branches(path).unwrap();
             let counts = tip_counts_against(&root, &oids["main"]).unwrap();
             assert_eq!(counts.len(), 3);
-            assert_eq!(listings() - before, 2, "the narrow tip query is its own");
+            assert_eq!(
+                listings() - before,
+                0,
+                "in-process snapshot avoids git spawns"
+            );
+            assert_eq!(
+                crate::engine::gix_snapshot::test_counters::snapshot_builds_in(&root)
+                    - builds_before,
+                1,
+                "tip counts share the cached RepoRefSnapshot"
+            );
             tip_counts_against(&root, &oids["main"]).unwrap();
-            assert_eq!(listings() - before, 2, "a repeat is the kept answer");
+            assert_eq!(listings() - before, 0, "a repeat stays in-process");
+            assert_eq!(
+                crate::engine::gix_snapshot::test_counters::snapshot_builds_in(&root)
+                    - builds_before,
+                1,
+                "a repeat reuses the kept snapshot"
+            );
 
             git_in(dir.path(), &["branch", "fresh", &oids["feature"]]);
             git_in(dir.path(), &["branch", "newer", &oids["seed"]]);
             let counts = tip_counts_against(&root, &oids["main"]).unwrap();
             assert_eq!(counts.len(), 4, "the seed tip is new to the listing");
             assert_eq!(counts[&oids["seed"]], (0, 1));
-            assert_eq!(listings() - before, 3, "the new refs were a miss");
+            assert_eq!(listings() - before, 0, "new refs are still read in-process");
+            assert_eq!(
+                crate::engine::gix_snapshot::test_counters::snapshot_builds_in(&root)
+                    - builds_before,
+                2,
+                "the new refs were a miss"
+            );
         });
     }
 
@@ -17629,6 +18030,7 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
             .iter()
             .filter(|argv| argv.iter().any(|arg| arg == DEFAULT_BASE_MARKER))
             .count()
+            + crate::engine::gix_snapshot::test_counters::snapshot_builds_in(repo)
     }
 
     /// Attack 1: `include.path` is not stamped. The doc says the 60 s TTL

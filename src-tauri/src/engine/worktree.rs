@@ -805,6 +805,13 @@ pub(crate) struct ParsedWorktree {
 /// second read as an unknown line, or as a bogus entry), and a trailing space
 /// was trimmed into a different directory.
 pub(crate) fn read_worktree_entries(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
+    if let Some(snapshot) = crate::engine::gix_snapshot::get_snapshot(repo)? {
+        if let Some(worktrees) = &snapshot.worktrees {
+            #[cfg(test)]
+            tests::record_in_process_listing(repo);
+            return Ok(worktrees.clone());
+        }
+    }
     let run =
         crate::engine::git_cli::git_captured(repo, &["worktree", "list", "--porcelain", "-z"])
             .and_then(|run| run.require_complete("Worktree listing"))?;
@@ -2227,6 +2234,30 @@ fn batch_divergence(
     if branches.is_empty() {
         return Some(HashMap::new());
     }
+    if let Ok(Some(snapshot)) = crate::engine::gix_snapshot::get_snapshot(repo) {
+        let wanted: std::collections::HashSet<&str> = branches.iter().copied().collect();
+        let matched: Vec<(&str, &str)> = snapshot
+            .local_branches
+            .iter()
+            .filter(|b| wanted.contains(b.short_name.as_str()))
+            .map(|b| (b.short_name.as_str(), b.tip_oid.as_str()))
+            .collect();
+        let tips: Vec<&str> = matched.iter().map(|(_, oid)| *oid).collect();
+        if let Ok(Some(counts)) = crate::engine::gix_snapshot::ahead_behind_batch(
+            repo,
+            base_oid,
+            &tips,
+            crate::engine::gix_snapshot::AheadBehindOptions::default(),
+        ) {
+            let mut out = HashMap::with_capacity(matched.len());
+            for (branch, oid) in matched {
+                if let Some(&(ahead, behind)) = counts.get(oid) {
+                    out.insert(branch.to_string(), WorktreeDivergence { ahead, behind });
+                }
+            }
+            return Some(out);
+        }
+    }
     let patterns: Vec<String> = branches.iter().map(|b| format!("refs/heads/{b}")).collect();
     let patterns: Vec<&str> = patterns.iter().map(String::as_str).collect();
     let query = crate::engine::git_reader::RefQuery {
@@ -2662,6 +2693,38 @@ fn batch_head_divergence(
     branches: &[&str],
     timeout: Duration,
 ) -> Result<HashMap<String, HeadDivergence>, CommandError> {
+    if let Some(snapshot) = crate::engine::gix_snapshot::get_snapshot(repo)? {
+        let wanted: Option<std::collections::HashSet<&str>> = if branches.is_empty() {
+            None
+        } else {
+            Some(branches.iter().copied().filter(|b| !b.is_empty()).collect())
+        };
+        let tips: Vec<&str> = snapshot
+            .local_branches
+            .iter()
+            .filter(|b| {
+                wanted
+                    .as_ref()
+                    .is_none_or(|set| set.contains(b.short_name.as_str()))
+            })
+            .map(|b| b.tip_oid.as_str())
+            .filter(|oid| is_full_oid(oid))
+            .collect();
+        if let Some(counts) = crate::engine::gix_snapshot::ahead_behind_batch(
+            repo,
+            base_oid,
+            &tips,
+            crate::engine::gix_snapshot::AheadBehindOptions::default(),
+        )? {
+            let mut out = HashMap::with_capacity(counts.len());
+            for (oid, (ahead, behind)) in counts {
+                if let (Ok(ahead), Ok(behind)) = (u32::try_from(ahead), u32::try_from(behind)) {
+                    out.insert(oid, HeadDivergence { ahead, behind });
+                }
+            }
+            return Ok(out);
+        }
+    }
     let format_arg = format!("--format=%(objectname)%00%(ahead-behind:{base_oid})");
     let patterns: Vec<String> = if branches.is_empty() {
         vec!["refs/heads".to_string()]
@@ -13777,11 +13840,12 @@ some-future-field whatever
             0,
             "per-worktree divergence walks"
         );
-        // The one lookup is the default base's: the remote HEAD symref is
-        // what every computation of it starts with (git_reader's marker).
+        // Default-base resolution now runs in-process via `gix_snapshot` with
+        // zero `git symbolic-ref` children (or at most one if it fell back to
+        // `git_cli`), never per worktree.
         assert!(
-            spawned_with(std::slice::from_ref(&root), "refs/remotes/origin/HEAD") == 1,
-            "expected exactly one default-base lookup"
+            spawned_with(std::slice::from_ref(&root), "refs/remotes/origin/HEAD") <= 1,
+            "expected at most one git default-base lookup"
         );
         // And what it measures is what git measures.
         for info in &listed[1..] {
@@ -13993,14 +14057,37 @@ some-future-field whatever
         }
     }
 
-    /// `worktree list` processes run in `root`.
+    static IN_PROCESS_LISTINGS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+
+    pub(super) fn record_in_process_listing(root: &Path) {
+        let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let mut map = IN_PROCESS_LISTINGS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *map.entry(key).or_insert(0) += 1;
+    }
+
+    fn in_process_listings_in(root: &Path) -> usize {
+        IN_PROCESS_LISTINGS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Worktree listing reads in `root` by either backend: a `git worktree
+    /// list --porcelain` child, or an in-process `gix_snapshot` read.
     fn listings_in(root: &Path) -> usize {
-        crate::engine::process::spawn_log::spawns_in(root)
+        let spawned = crate::engine::process::spawn_log::spawns_in(root)
             .iter()
             .filter(|argv| {
                 argv.iter().any(|a| a == "list") && argv.iter().any(|a| a == "--porcelain")
             })
-            .count()
+            .count();
+        spawned + in_process_listings_in(root)
     }
 
     /// Whether a listing of `root` is gathering callers right now.
@@ -17468,10 +17555,14 @@ some-future-field whatever
         crate::engine::ref_cache::eager(|| {
             let cold = list_worktrees(root.to_str().unwrap()).expect("list");
             assert_eq!(cold.len(), 51);
-            assert_eq!(count("refs/remotes/origin/HEAD"), 1, "cold lookups");
+            let cold_lookups = count("refs/remotes/origin/HEAD")
+                + crate::engine::gix_snapshot::test_counters::snapshot_builds_in(&root);
+            assert_eq!(cold_lookups, 1, "cold lookups");
             let spawned = crate::engine::process::spawn_log::spawns_in(&root).len();
             let _ = list_worktrees(root.to_str().unwrap()).expect("list");
-            assert_eq!(count("refs/remotes/origin/HEAD"), 1, "warm lookups");
+            let warm_lookups = count("refs/remotes/origin/HEAD")
+                + crate::engine::gix_snapshot::test_counters::snapshot_builds_in(&root);
+            assert_eq!(warm_lookups, 1, "warm lookups");
             let again = crate::engine::process::spawn_log::spawns_in(&root).len();
             eprintln!("root spawns cold={spawned} warm-extra={}", again - spawned);
         });

@@ -3470,7 +3470,7 @@ Measured (this host, load 7 per core, 44 GB swap, fseventsd delivery visibly sta
 
 So the saving is CPU (one gix status walk per quiet worktree per app-served ask), not git processes, and each scan watch costs one git child to start plus a stream, its loop thread and a kqueue thread. Every watch registers the repository's common git directory recursively, so any commit, stage or object write anywhere in the family moves every watch's epoch; the main tab's live counters on 2026-11-29 (`skipped=13,847 read_after_events=9,604`) put the quiet share of 6 s windows at about 59% with about 30 agent sessions active.
 
-**Not measured:** the skip rate and the CPU saved in the running app (needs an installed build: read `[scan-skip]` from the spawn-gate line); fseventsd CPU with the extra streams; a fixture with exclusions in force (where index writes re-check narrowing and do spawn). The post-gix `benches/git_inprocess_reads.rs` profile run was not repeated.
+**Not measured:** the skip rate and the CPU saved in the running app (needs an installed build: read `[scan-skip]` from the spawn-gate line); fseventsd CPU with the extra streams; a fixture with exclusions in force (where index writes re-check narrowing and do spawn). The post-gix `benches/git_inprocess_reads.rs` profile run is now recorded below under 2026-12-10.
 
 ## 2026-11-30: terminal output delivery, `Channel` eval versus fetch (J2): unmeasured
 
@@ -3504,3 +3504,21 @@ The first figures (10.5 us CPU per answered ack, 3.8 us one-way, p50 9.7 us) cam
 Reading it: the answered arm is steady except for set 0, the first after the null sets (15.5 and 25.6 us per block); the other four sets are 11.9 to 13.4 us. The one-way blocks are bimodal in time, not in arm order: the ten values sorted are 4.44 to 5.27 us for sets 0 to 2 and 6.15 to 7.08 us for sets 3 and 4, and the one-way null gap (3.0% to 3.4%) is larger than the answered one, so read one-way as "4.4 to 7.1 us, about half the answered cost", not a point value; its wall time is 1 to 2 us because the call returns before the host has finished. Per-block summaries (n = 10 each) are in the data file.
 
 What it supports (inferred products, not measured at those rates): 12.8 us answered at about 60 acks/s is 0.077% of a core. The 2026-10-28 flood (58 to 60 MiB/s) implies about 540 acks/s by the coalescer's bound: 0.69% of a core at the median, **1.45x under the 1% that would justify a wire change, and 1.1% at the slowest set (20.5 us), over it**; that flood rate comes from a Chrome benchmark (60.4 to 58.5 MiB/s), not WKWebView. The conclusion for frame-paced output is unchanged: the wire stays answered. For the flood the margin is thinner than the first run suggested (1.45x, not 1.7x) and one set crossed the line, so that case is undecided, not passed. **Not measured:** the Tauri invoke, the tokio await and the `control_async` pool hop; a WKWebView delivery rate; repeated process runs (the 5 sets share one process and one session, so this is n = 1 process run); a quiet host.
+
+## 2026-12-10: unified in-process `gix` snapshot reader (`git_inprocess_reads` post-`gix` profile)
+
+`src-tauri/src/engine/gix_snapshot.rs` adds a bounded `gix::ThreadSafeRepository` handle pool (shared with `engine::gix_status`) and a stamped `RepoRefSnapshot` cache (keyed by repository path and `ref_cache::Stamp`, honoring `RACY_WINDOW`, `TTL`, `repository_trust::require_git_safe`, `engine::process::check_in_process_admission`, memory bounds, and `trim_idle()`). `git_reader.rs`, `worktree.rs`, and `graph/refs.rs` read typed refs, HEAD, remotes, worktrees, ODB blob sizes/contents, and bounded commit-graph ahead/behind counts from this layer, falling back to `ref_cache` / `engine::git_cli` for unsupported features (reftables, replace refs, legacy `.git/remotes`, promisor/missing objects, or exceeded traversal budgets).
+
+Bench: `cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench git_inprocess_reads` (release, 4 cpus, load avg 1.9 / 0.5x). Fixture: 600 files, 61 commits, 18 worktrees (17 linked), 120 branches, 30 tags; 12 counted refreshes per scenario after warmup.
+
+| scenario | total processes (12 refreshes) | per refresh | git wall total | ref/HEAD/graph-read shapes (`symbolic-ref`, `rev-parse`, `for-each-ref`, `merge-base`, `rev-list`, `show-ref`, `remote`) |
+|---|---|---|---|---|
+| idle | 43 | 3.6 | 464.4 ms | 3 processes (0.25/refresh, 7.0% of count, 3.5 ms = 0.7% of wall) |
+| active | 80 | 6.7 | 620.5 ms | 29 processes (2.4/refresh, 36.2% of count, 85.6 ms = 13.8% of wall) |
+
+Breakdown by argv shape across 12 refreshes:
+
+- **idle (43 total)**: 34 × `diff --no-ext-diff --no-textconv --shortstat` (437.2 ms, non-goal), 3 × `log --topo-order --all` (20.4 ms), 3 × `for-each-ref --format=%(refname)%00%(objectname)` (3.5 ms), 3 × `config --list -z` (3.4 ms).
+- **active (80 total)**: 34 × `diff --no-ext-diff --no-textconv --shortstat` (443.4 ms, non-goal), 12 × `log --topo-order --all` (86.4 ms), 12 × `rev-list --left-right --count` (40.9 ms), 12 × `merge-base --is-ancestor` (39.0 ms), 5 × `for-each-ref --format=%(refname)%00%(objectname)` (5.6 ms), 5 × `config --list -z` (5.1 ms).
+
+`symbolic-ref`, `rev-parse`, `remote`, `worktree list`, `cat-file -s`, and branch/tag/decoration/divergence `for-each-ref` spawns are **0** in both idle and active runs (down from ~29 processes/refresh in the 2026-11-06 active profile). This closes the post-gix `benches/git_inprocess_reads.rs` measurement gap noted on 2026-11-29.

@@ -139,6 +139,16 @@ pub fn probe_hidden_history(repo_path: &str) -> Result<HiddenHistory, CommandErr
         return Ok(HiddenHistory::default());
     }
 
+    if let Some(snapshot) = crate::engine::gix_snapshot::get_snapshot(&repo)? {
+        let namespaces =
+            ref_scope::hidden_ref_namespaces(snapshot.all_ref_names().take(HIDDEN_REF_SCAN_CAP));
+        return Ok(HiddenHistory {
+            commits,
+            capped: commits >= HIDDEN_PROBE_CAP,
+            namespaces,
+        });
+    }
+
     let count_arg = format!("--count={}", HIDDEN_REF_SCAN_CAP);
     let listed = crate::engine::ref_cache::git_text(
         &repo,
@@ -160,6 +170,10 @@ pub fn probe_hidden_history(repo_path: &str) -> Result<HiddenHistory, CommandErr
 /// Reads the refs `scope` covers, and marks the checked-out one.
 pub fn list_ref_decorations(repo_path: &str, scope: RefScope) -> Result<RefListing, CommandError> {
     let repo = validate_repo(repo_path)?;
+
+    if let Some(snapshot) = crate::engine::gix_snapshot::get_snapshot(&repo)? {
+        return Ok(decorations_from_snapshot(&snapshot, scope));
+    }
 
     // A branch name can contain anything but the ASCII control characters and a
     // few specials, so the fields are NUL-separated and the records
@@ -316,6 +330,143 @@ pub fn list_ref_decorations(repo_path: &str, scope: RefScope) -> Result<RefListi
         tags_dropped,
         other_dropped,
     })
+}
+
+fn decorations_from_snapshot(
+    snapshot: &crate::engine::gix_snapshot::RepoRefSnapshot,
+    scope: RefScope,
+) -> RefListing {
+    let current_branch = match &snapshot.head {
+        crate::engine::gix_snapshot::HeadSnapshot::SymbolicBranch { name, .. } => name.as_str(),
+        _ => "",
+    };
+
+    let mut decorations = Vec::new();
+    for local in &snapshot.local_branches {
+        if local.tip_oid.is_empty() || local.short_name.is_empty() {
+            continue;
+        }
+        decorations.push(RefDecoration {
+            name: local.short_name.clone(),
+            kind: RefKind::Local,
+            commit_id: local.tip_oid.clone(),
+            is_head: !current_branch.is_empty() && local.short_name == current_branch,
+            remote: None,
+        });
+    }
+
+    for remote in &snapshot.remote_branches {
+        if remote.is_remote_head || remote.tip_oid.is_empty() || remote.short_name.is_empty() {
+            continue;
+        }
+        decorations.push(RefDecoration {
+            name: remote.short_name.clone(),
+            kind: RefKind::Remote,
+            commit_id: remote.tip_oid.clone(),
+            is_head: false,
+            remote: remote.remote_name.clone(),
+        });
+    }
+
+    let mut tags: Vec<(RefDecoration, i64)> = snapshot
+        .tags
+        .iter()
+        .filter_map(|tag| {
+            let commit_id = tag
+                .peeled_commit_id
+                .as_deref()
+                .unwrap_or(tag.object_id.as_str());
+            if commit_id.is_empty() || tag.short_name.is_empty() {
+                return None;
+            }
+            Some((
+                RefDecoration {
+                    name: tag.short_name.clone(),
+                    kind: RefKind::Tag,
+                    commit_id: commit_id.to_string(),
+                    is_head: false,
+                    remote: None,
+                },
+                tag.creatordate,
+            ))
+        })
+        .collect();
+
+    let mut others: Vec<(RefDecoration, i64)> = if scope == RefScope::All {
+        snapshot
+            .other_refs
+            .iter()
+            .filter_map(|other| {
+                let commit_id = other
+                    .peeled_commit_id
+                    .as_deref()
+                    .unwrap_or(other.object_id.as_str());
+                if commit_id.is_empty() || other.short_name.is_empty() {
+                    return None;
+                }
+                Some((
+                    RefDecoration {
+                        name: other.short_name.clone(),
+                        kind: RefKind::Other,
+                        commit_id: commit_id.to_string(),
+                        is_head: false,
+                        remote: None,
+                    },
+                    other.creatordate,
+                ))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    fn cap_newest(items: &mut Vec<(RefDecoration, i64)>, cap: usize) -> usize {
+        if items.len() <= cap {
+            return 0;
+        }
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.name.cmp(&a.0.name)));
+        let dropped = items.len() - cap;
+        items.truncate(cap);
+        dropped
+    }
+    let tags_dropped = cap_newest(&mut tags, REFS_TAG_CAP);
+    let other_dropped = cap_newest(&mut others, REFS_OTHER_CAP);
+    decorations.extend(tags.into_iter().map(|(d, _)| d));
+    decorations.extend(others.into_iter().map(|(d, _)| d));
+
+    if current_branch.is_empty() {
+        if let Some(head) = snapshot.head.commit_id() {
+            if !head.is_empty() {
+                decorations.push(RefDecoration {
+                    name: "HEAD".to_string(),
+                    kind: RefKind::Head,
+                    commit_id: head.to_string(),
+                    is_head: true,
+                    remote: None,
+                });
+            }
+        }
+    }
+
+    decorations.sort_by_key(|d| {
+        (
+            !d.is_head,
+            match d.kind {
+                RefKind::Head => 0,
+                RefKind::Local => 1,
+                RefKind::Remote => 2,
+                RefKind::Tag => 3,
+                RefKind::Other => 4,
+            },
+            d.name.clone(),
+        )
+    });
+
+    RefListing {
+        decorations,
+        tags_dropped,
+        other_dropped,
+    }
 }
 
 #[cfg(test)]

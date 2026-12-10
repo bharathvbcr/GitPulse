@@ -12,6 +12,7 @@ pub mod folder_browse;
 pub mod git_cli;
 pub mod git_reader;
 pub mod git_writer;
+pub mod gix_snapshot;
 pub mod gix_status;
 pub mod handoff;
 pub mod land_proposals;

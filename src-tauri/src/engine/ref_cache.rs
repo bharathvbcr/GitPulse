@@ -238,7 +238,10 @@ impl RefStamp {
                     walk.leaf(linked.clone())?;
                     for entry in entries {
                         let dir = entry.ok()?.path();
+                        walk.leaf(dir.clone())?;
                         walk.leaf(dir.join("HEAD"))?;
+                        walk.leaf(dir.join("locked"))?;
+                        walk.leaf(dir.join("gitdir"))?;
                         roots.push(dir.join("refs"));
                     }
                 }
@@ -316,6 +319,19 @@ pub(crate) fn stamp(repo: &Path, namespaces: &[&str]) -> Option<Stamp> {
 }
 
 impl Stamp {
+    /// True when the stamp was outside the racy window at read time AND is
+    /// still settled against the current clock (refusing future timestamps).
+    pub(crate) fn is_settled(&self) -> bool {
+        self.1 && self.0.settled(wall_now())
+    }
+
+    /// A hash of the state this stamp describes for coalescing concurrent
+    /// in-flight builds of the same stamp (never used to persist across calls
+    /// when unsettled).
+    pub(crate) fn flight_fingerprint(&self) -> u64 {
+        self.0.fingerprint()
+    }
+
     /// A hash of the state this stamp describes, for a caller that carries it
     /// to a later ask, or `None` while a write inside the same timestamp tick
     /// could still be indistinguishable from it. A caller that only keeps this
@@ -436,15 +452,16 @@ fn kept() -> &'static KeptTable {
 /// Non-blocking (`try_lock`) so an active reader/writer is never stalled, and
 /// returns the number of entries evicted.
 pub fn trim_idle() -> usize {
+    let snapshot_evicted = crate::engine::gix_snapshot::trim_idle();
     let Ok(mut table) = kept().try_lock() else {
-        return 0;
+        return snapshot_evicted;
     };
     let evicted = table.len();
     if evicted > 0 {
         table.clear();
         table.shrink_to_fit();
     }
-    evicted
+    evicted + snapshot_evicted
 }
 
 /// [`git_cli::git_text_shared`] for a ref listing over `namespaces`.
@@ -1242,6 +1259,8 @@ mod tests {
         git_in(&fx.main, &["stash", "push", "-q"]);
         git_in(&fx.main, &["tag", "v1"]);
         let path = fx.main.to_str().unwrap();
+        let snap_builds_before =
+            crate::engine::gix_snapshot::test_counters::snapshot_builds_in(&fx.main);
         eager(|| {
             for _ in 0..3 {
                 crate::engine::GitReader::list_branches(path).unwrap();
@@ -1263,6 +1282,12 @@ mod tests {
                 crate::engine::GitReader::default_branch_name(path).unwrap();
             }
         });
+        let snap_builds = crate::engine::gix_snapshot::test_counters::snapshot_builds_in(&fx.main)
+            - snap_builds_before;
+        assert_eq!(
+            snap_builds, 1,
+            "all snapshot-backed refresh listings share one RepoRefSnapshot"
+        );
         let spawned = process::spawn_log::spawns_in(&fx.main);
         let count = |needle: &str| {
             spawned
@@ -1270,15 +1295,19 @@ mod tests {
                 .filter(|argv| argv.iter().any(|arg| arg.contains(needle)))
                 .count()
         };
-        assert_eq!(count("%(HEAD)"), 1, "branch listing");
+        assert_eq!(count("%(HEAD)"), 0, "branch listing is in-process");
         assert_eq!(
             count("%(refname:short)%00%(objectname)%00%(contents"),
-            1,
-            "tag listing"
+            0,
+            "tag listing is in-process"
         );
         assert_eq!(count("%gd%x00"), 1, "stash listing");
-        // Named and All differ in their ref patterns, so each is one listing.
-        assert_eq!(count("%(objecttype)"), 2, "graph decorations");
+        // Named and All both read from the single cached RepoRefSnapshot.
+        assert_eq!(
+            count("%(objecttype)"),
+            0,
+            "graph decorations are in-process"
+        );
         // One walk per scope, however often the graph reloads.
         assert_eq!(count("--topo-order"), 2, "history walks");
         let exact = |args: &[&str]| {
@@ -1289,11 +1318,11 @@ mod tests {
                 })
                 .count()
         };
-        assert_eq!(exact(&["rev-parse", "HEAD"]), 1, "head id");
+        assert_eq!(exact(&["rev-parse", "HEAD"]), 0, "head id is in-process");
         assert_eq!(
             exact(&["symbolic-ref", "--quiet", "HEAD"]),
-            1,
-            "current branch"
+            0,
+            "current branch is in-process"
         );
         assert_eq!(count("--max-count="), 1, "hidden-history probe");
     }

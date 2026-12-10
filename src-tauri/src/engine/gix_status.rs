@@ -425,7 +425,7 @@ fn run_status_with_interrupt(
 ) -> Result<GixStatus, CommandError> {
     check_cut(started, effective_deadline, cancel, interrupt)?;
 
-    let Ok(repo) = gix::open(dir) else {
+    let Ok(Some(repo)) = crate::engine::gix_snapshot::borrow_repo_for_status(dir) else {
         return Ok(GixStatus::Fallback("gix_open"));
     };
     if repo.is_bare() {
