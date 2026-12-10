@@ -268,6 +268,11 @@ pub async fn cmd_terminal_write(
     data: String,
     binary: Option<bool>,
 ) -> Result<(), String> {
+    if !binary.unwrap_or(false)
+        && crate::workbench::rate_limit_dispatcher::is_meaningful_terminal_user_input(&data)
+    {
+        crate::workbench::rate_limit_dispatcher::dequeue_on_user_activity(&session_id);
+    }
     crate::terminal::write_async(&state, session_id, data, binary.unwrap_or(false)).await
 }
 
@@ -808,6 +813,159 @@ pub async fn cmd_terminal_session_ledger_reopen_check(
             state.session_ledger().emit_view(&app);
         }
         Ok(checked)
+    })
+    .await
+}
+
+/// Lists all durable rate-limit queue entries, pause state, and per-provider
+/// auto-resume policies.
+#[tauri::command(async)]
+pub async fn cmd_rate_limit_queue_list(
+    state: State<'_, crate::terminal::TerminalSessions>,
+) -> Result<crate::terminal::session_ledger::RateLimitQueueSnapshot, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.session_ledger().rate_limit_queue_snapshot(None))).await
+}
+
+/// Promotes a queued lane to the front (`priority = 0`) of its provider group.
+#[tauri::command(async)]
+pub async fn cmd_rate_limit_queue_promote(
+    app: AppHandle,
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_id: String,
+) -> Result<crate::terminal::session_ledger::RateLimitQueueSnapshot, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let snapshot = state.session_ledger().rate_limit_queue_promote(&session_id);
+        state.session_ledger().emit_rate_limit_queue(&app);
+        Ok(snapshot)
+    })
+    .await
+}
+
+/// Applies an explicit priority ordering for one provider in the rate-limit queue.
+#[tauri::command(async)]
+pub async fn cmd_rate_limit_queue_reorder(
+    app: AppHandle,
+    state: State<'_, crate::terminal::TerminalSessions>,
+    provider: String,
+    ordered_session_ids: Vec<String>,
+) -> Result<crate::terminal::session_ledger::RateLimitQueueSnapshot, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let snapshot = state
+            .session_ledger()
+            .rate_limit_queue_reorder(&provider, &ordered_session_ids);
+        state.session_ledger().emit_rate_limit_queue(&app);
+        Ok(snapshot)
+    })
+    .await
+}
+
+/// Pauses or resumes automatic rate-limit queue dispatch across all providers.
+#[tauri::command(async)]
+pub async fn cmd_rate_limit_queue_set_paused(
+    app: AppHandle,
+    state: State<'_, crate::terminal::TerminalSessions>,
+    paused: bool,
+) -> Result<crate::terminal::session_ledger::RateLimitQueueSnapshot, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let snapshot = state.session_ledger().rate_limit_queue_set_paused(paused);
+        state.session_ledger().emit_rate_limit_queue(&app);
+        Ok(snapshot)
+    })
+    .await
+}
+
+/// Immediately dispatches one queued lane and removes it from the queue.
+#[tauri::command(async)]
+pub async fn cmd_rate_limit_queue_resume_now(
+    app: AppHandle,
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_id: String,
+) -> Result<crate::terminal::session_ledger::RateLimitQueueSnapshot, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let ledger = state.session_ledger();
+        let now = crate::workbench::rate_limit_dispatcher::now_ms();
+        crate::workbench::rate_limit_dispatcher::RateLimitDispatcher::shared()
+            .resume_now(
+                &ledger,
+                crate::workbench::rate_governor::RateGovernor::shared(),
+                &session_id,
+                now,
+                |entry| {
+                    crate::workbench::rate_limit_dispatcher::dispatch_lane_in_app(&app, entry)
+                },
+            )
+            .map_err(CommandError::plain)?;
+        let snapshot = ledger.rate_limit_queue_snapshot(None);
+        ledger.emit_rate_limit_queue(&app);
+        Ok(snapshot)
+    })
+    .await
+}
+
+/// Cancels and removes one queued entry from the durable rate-limit queue.
+#[tauri::command(async)]
+pub async fn cmd_rate_limit_queue_cancel(
+    app: AppHandle,
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_id: String,
+) -> Result<crate::terminal::session_ledger::RateLimitQueueSnapshot, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let (_, snapshot) = state.session_ledger().rate_limit_queue_remove(&session_id);
+        state.session_ledger().emit_rate_limit_queue(&app);
+        Ok(snapshot)
+    })
+    .await
+}
+
+/// Confirms or dismisses stale (>2h overdue) rate-limit queue entries after
+/// long downtime or app relaunch.
+#[tauri::command(async)]
+pub async fn cmd_rate_limit_queue_confirm_stale(
+    app: AppHandle,
+    state: State<'_, crate::terminal::TerminalSessions>,
+    confirm_resume: bool,
+) -> Result<crate::terminal::session_ledger::RateLimitQueueSnapshot, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let now = crate::workbench::rate_limit_dispatcher::now_ms();
+        let (_, snapshot) = state
+            .session_ledger()
+            .rate_limit_queue_confirm_stale(confirm_resume, now);
+        state.session_ledger().emit_rate_limit_queue(&app);
+        Ok(snapshot)
+    })
+    .await
+}
+
+/// Updates per-provider auto-resume policy (`auto_resume_enabled`,
+/// `max_attempts`, `stagger_interval_ms`) in the durable queue store.
+#[tauri::command(async)]
+pub async fn cmd_rate_limit_queue_update_policy(
+    app: AppHandle,
+    state: State<'_, crate::terminal::TerminalSessions>,
+    provider: String,
+    auto_resume_enabled: bool,
+    max_attempts: u32,
+    stagger_interval_ms: u64,
+) -> Result<crate::terminal::session_ledger::RateLimitQueueSnapshot, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let snapshot = state.session_ledger().rate_limit_queue_update_policy(
+            crate::terminal::session_ledger::ProviderResumePolicy {
+                provider,
+                auto_resume_enabled,
+                max_attempts,
+                stagger_interval_ms,
+            },
+        );
+        state.session_ledger().emit_rate_limit_queue(&app);
+        Ok(snapshot)
     })
     .await
 }

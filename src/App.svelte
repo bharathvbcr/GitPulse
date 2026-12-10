@@ -71,6 +71,11 @@
   import NativeNotificationBridge from "./lib/components/NativeNotificationBridge.svelte";
   import SessionNotificationBridge from "./lib/components/SessionNotificationBridge.svelte";
   import MaviBridge from "./lib/components/mavi/MaviBridge.svelte";
+  const loadRateLimitQueueDrawer = () => import("./lib/components/RateLimitQueueDrawer.svelte");
+  import {
+    formatCountdown as formatQueueCountdown,
+    rateLimitQueueStore,
+  } from "./lib/stores/rateLimitQueue.svelte";
   import StatusBar from "./lib/components/StatusBar.svelte";
   import CoachMark from "./lib/components/CoachMark.svelte";
   // The gate loads the tour's component only while the tour is open.
@@ -704,6 +709,8 @@
     // immediately instead of leaking past the component.
     const listeners = createListenerTracker();
     const { track } = listeners;
+    void rateLimitQueueStore.init();
+    track(() => rateLimitQueueStore.dispose());
 
     // When waking from Stage 2 hibernation (?wake=1), defer chunk warming
     // briefly so the active surface hydrates and paints Frame 1 first.
@@ -1812,6 +1819,21 @@
     <!-- Host-wide chips, last so the Diagnostics badge sits at the window corner. -->
     <div class="gp-titlebar-actions flex items-center gap-2 shrink-0 pl-2 h-full" data-waylode-slot="titlebar:right">
       <LazyMount load={loadSlotHost} name="Title-bar slots" props={{ slot: "titlebar:right" }} />
+      {#if rateLimitQueueStore.totalCount > 0 || rateLimitQueueStore.paused}
+        <button
+          type="button"
+          onclick={() => rateLimitQueueStore.toggleDrawer()}
+          data-testid="top-rate-limit-queue-pill"
+          title="Open Rate-Limit Queue drawer"
+          aria-expanded={rateLimitQueueStore.drawerOpen}
+          class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-warn/15 border border-warn/35 text-warn text-meta font-medium hover:bg-warn/20 transition-colors cursor-pointer shrink-0"
+        >
+          <span class="w-1.5 h-1.5 rounded-full bg-warn {rateLimitQueueStore.paused ? '' : 'animate-pulse'}"></span>
+          <span class="tabular-nums">
+            Rate-limit queue · {rateLimitQueueStore.totalCount} paused{#if !rateLimitQueueStore.paused && rateLimitQueueStore.nextWakeupRemainingMs > 0} · {formatQueueCountdown(rateLimitQueueStore.nextWakeupRemainingMs)}{/if}
+          </span>
+        </button>
+      {/if}
       {#if !elementHidden("manvi", $featureStore.disabled)}
         {#if $interfaceStore.showHarnessBadges && !manviInStatusBar}
           <HarnessBadge variant="compact" />
@@ -2145,6 +2167,9 @@
     {/if}
     {#if branchCleanupMounted}
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />
+    {/if}
+    {#if rateLimitQueueStore.drawerOpen}
+      <LazyMount load={loadRateLimitQueueDrawer} name="Rate-Limit Queue" />
     {/if}
     <LeaderHud />
     <Tooltip />

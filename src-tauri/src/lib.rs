@@ -376,6 +376,7 @@ pub fn run() {
             // opens the migrated `terminal-sessions.v1.jsonl` rather than
             // caching an empty ledger from before migration.
             app.manage(crate::terminal::TerminalSessions::from_settings());
+            crate::workbench::rate_limit_dispatcher::start_app_dispatcher(app.handle().clone());
             // This launch owns the app now: read how the last one ended, then
             // mark this one as running (cleared by `teardown::run`).
             logging::crash::begin_session();
@@ -926,6 +927,14 @@ pub fn run() {
             cmd_terminal_session_ledger,
             cmd_terminal_session_ledger_dismiss,
             cmd_terminal_session_ledger_reopen_check,
+            cmd_rate_limit_queue_list,
+            cmd_rate_limit_queue_promote,
+            cmd_rate_limit_queue_reorder,
+            cmd_rate_limit_queue_set_paused,
+            cmd_rate_limit_queue_resume_now,
+            cmd_rate_limit_queue_cancel,
+            cmd_rate_limit_queue_confirm_stale,
+            cmd_rate_limit_queue_update_policy,
             cmd_terminal_set_title,
             cmd_terminal_grant_to_parent,
             cmd_terminal_backend,

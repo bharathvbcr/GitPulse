@@ -87,6 +87,12 @@ pub(crate) enum Signal {
     StatusPermissionMode(String),
     /// The agent's `system/init`, carrying its conversation id.
     Init { session_id: String },
+    /// A non-allowed `rate_limit_event` carrying optional reset timestamp or retry-after hint.
+    RateLimit {
+        reset_at_ms: Option<u64>,
+        retry_after_secs: Option<u64>,
+        message: Option<String>,
+    },
     /// Nothing for the host to do.
     None,
 }
@@ -208,6 +214,47 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
             {
                 Some(mode) => Signal::StatusPermissionMode(mode.to_owned()),
                 None => Signal::None,
+            }
+        }
+        "rate_limit_event" => {
+            let info = value.get("rate_limit_info");
+            let status = info
+                .and_then(|i| i.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !status.is_empty() && status != "allowed" && status != "allowed_warning" {
+                let reset_at_ms = info.and_then(|i| {
+                    i.get("reset_at_ms")
+                        .or_else(|| i.get("resetsAtMs"))
+                        .and_then(Value::as_u64)
+                        .or_else(|| {
+                            i.get("resetsAt")
+                                .or_else(|| i.get("resets_at"))
+                                .and_then(Value::as_u64)
+                                .map(|ts| if ts < 10_000_000_000 { ts.saturating_mul(1000) } else { ts })
+                        })
+                });
+                let retry_after_secs = info
+                    .and_then(|i| {
+                        i.get("retry_after_secs")
+                            .or_else(|| i.get("retryAfterSeconds"))
+                            .or_else(|| i.get("retry_after"))
+                            .and_then(Value::as_u64)
+                    });
+                let message = info
+                    .and_then(|i| {
+                        i.get("message")
+                            .or_else(|| i.get("rateLimitType"))
+                            .and_then(Value::as_str)
+                    })
+                    .and_then(sanitize_control_error);
+                Signal::RateLimit {
+                    reset_at_ms,
+                    retry_after_secs,
+                    message,
+                }
+            } else {
+                Signal::None
             }
         }
         _ => Signal::None,

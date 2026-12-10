@@ -321,6 +321,44 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
             if let Some(c) = cost {
                 result_obj["total_cost_usd"] = json!(c);
             }
+            if is_error {
+                let error_text = params
+                    .get("error")
+                    .or_else(|| params.pointer("/turn/error"))
+                    .and_then(|e| {
+                        e.as_str()
+                            .or_else(|| e.get("message").and_then(Value::as_str))
+                            .or_else(|| e.get("codexErrorInfo").and_then(Value::as_str))
+                    })
+                    .unwrap_or_default();
+                let error_code = params
+                    .pointer("/error/code")
+                    .or_else(|| params.pointer("/turn/error/code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let combined = format!("{error_code} {error_text}");
+                if let Some(hint) =
+                    crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(
+                        &combined,
+                    )
+                {
+                    let mut info = json!({
+                        "status": "rejected",
+                        "message": error_text,
+                    });
+                    if !hint.is_zero() {
+                        info["retry_after_secs"] = json!(hint.as_secs());
+                    }
+                    out.lines.push(
+                        json!({
+                            "type": "rate_limit_event",
+                            "backend": "codex",
+                            "rate_limit_info": info,
+                        })
+                        .to_string(),
+                    );
+                }
+            }
             out.lines.push(result_obj.to_string());
         }
         _ => {}

@@ -30,6 +30,7 @@ pub(crate) fn governed_concurrency_limit(
     governor: &RateGovernor,
     provider: &str,
 ) -> Result<i64, WorkbenchError> {
+    governor.reconcile_wall_clock(super::rate_limit_dispatcher::now_ms());
     if let Some(wait) = governor.backoff_remaining(provider) {
         return Err(WorkbenchError::new(
             "rate_limited",
