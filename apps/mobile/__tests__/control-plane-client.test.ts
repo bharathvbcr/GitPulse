@@ -187,6 +187,92 @@ describe("ControlPlaneClient state machine", () => {
     expect(banner?.message).toContain("User returned to desktop");
   });
 
+  it("syncs session.pending_approval_ids on approval_created and approval_resolved events", () => {
+    const { client } = createHarness();
+    const claudeSession: SessionSnapshot = {
+      ...makeAntigravityIdleSession(),
+      session_key: "claude:repo:1",
+      provider_session_id: "cc-sess-1",
+      harness: "claude",
+      presence: "running",
+      fully_idle: false,
+      pending_approval_ids: [],
+    };
+    const codexSession: SessionSnapshot = {
+      ...makeAntigravityIdleSession(),
+      session_key: "codex:repo:2",
+      harness: "codex",
+      presence: "running",
+      fully_idle: false,
+      pending_approval_ids: [],
+    };
+
+    client.applyEvent({
+      type: "inbox_snapshot",
+      host_epoch: 1,
+      seq: 1,
+      sessions: [claudeSession, codexSession],
+      open_tickets: [],
+      probe_gaps: [],
+    });
+
+    // Matches claudeSession via provider_session_id ("cc-sess-1")
+    client.applyEvent({
+      type: "approval_created",
+      host_epoch: 1,
+      seq: 2,
+      ticket: makeTicket("tkt-1"),
+    });
+    // Duplicate delivery should not duplicate ticket_id in pending_approval_ids
+    client.applyEvent({
+      type: "approval_created",
+      host_epoch: 1,
+      seq: 3,
+      ticket: makeTicket("tkt-1"),
+    });
+    // Matches codexSession via session_key ("codex:repo:2")
+    client.applyEvent({
+      type: "approval_created",
+      host_epoch: 1,
+      seq: 4,
+      ticket: {
+        ...makeTicket("tkt-2"),
+        session_id: "codex:repo:2",
+        harness: "codex",
+      },
+    });
+
+    expect(
+      client.getState().sessions.find((s) => s.session_key === "claude:repo:1")
+        ?.pending_approval_ids,
+    ).toEqual(["tkt-1"]);
+    expect(
+      client.getState().sessions.find((s) => s.session_key === "codex:repo:2")
+        ?.pending_approval_ids,
+    ).toEqual(["tkt-2"]);
+
+    // Resolving tkt-1 removes it only from claudeSession
+    client.applyEvent({
+      type: "approval_resolved",
+      host_epoch: 1,
+      seq: 5,
+      ticket_id: "tkt-1",
+      host_id: "host-1",
+      outcome: "applied",
+      applied_decision: "allow_once",
+      resolved_at: 1_700_000_060,
+    });
+
+    expect(
+      client.getState().sessions.find((s) => s.session_key === "claude:repo:1")
+        ?.pending_approval_ids,
+    ).toEqual([]);
+    expect(
+      client.getState().sessions.find((s) => s.session_key === "codex:repo:2")
+        ?.pending_approval_ids,
+    ).toEqual(["tkt-2"]);
+  });
+
   it("supports 2-step preview -> confirm steering and surfaces steering_expired for idle Antigravity", async () => {
     const { client, sent, getSocket } = createHarness();
     client.connect();

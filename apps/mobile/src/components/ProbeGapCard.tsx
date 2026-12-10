@@ -21,9 +21,6 @@ export function ProbeGapCard({ gap }: { gap: ProbeGap }) {
         <Text style={styles.repo}>{gap.label}</Text>
       </View>
       <Text style={styles.reason}>{gap.reason}</Text>
-      <Text style={styles.footnote}>
-        An unread or partial probe is not a quiet workspace.
-      </Text>
     </View>
   );
 }
@@ -55,10 +52,5 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: colors.text,
     lineHeight: 18,
-  },
-  footnote: {
-    marginTop: spacing.xs,
-    fontSize: 11,
-    color: colors.textMuted,
   },
 });
