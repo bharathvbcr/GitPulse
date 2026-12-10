@@ -219,6 +219,22 @@ operation records closed on 2026-10-08, below). Physical Windows/Linux execution
 sleep/wake/display testing remain separate from these deterministic queue and
 filesystem tests.
 
+### Native rendering budgets (themes, materials, blur, 120 Hz, and mods)
+
+Native WKWebView rendering features are governed by a single Rust tier policy
+(`src-tauri/src/native_rendering.rs`, tiers `full`, `balanced`, and `conserve`)
+fed by `sysload` host-load pulses (`QUIET_LOAD = 0.5`, `BUSY_LOAD = 0.75`,
+`QUIET_PULSES = 3` hysteresis to step back up) and mirrored to CSS via
+`document.documentElement[data-rendering-tier]`:
+
+| Surface / Feature | Enforceable Budget | Enforcement & Measurement |
+|---|---|---|
+| Non-appearance preference updates | **0** appearance domain planner runs, **0** root CSS writes | `src/lib/ui/appearance/apply.ts` derived domain slices (`palette`, `typography`, `material`, `backdrop`) + `getAppearanceMetrics()` (`domainRuns`, `propertyWrites`) |
+| Material / float-blur slider drag | **<= 1** store commit per animation frame; **1** root CSS `setProperty` (`--gp-float-blur`) per frame; **0** `measureFloor` / palette recomputations | `Slider.svelte` `createFrameCoalescer` + `apply.ts` diffed `material` writer + memoized `measureFloor` (`apply.test.ts`, `Slider.test.ts`) |
+| Float backdrop blur (`--mac-glass-blur-float`) | `full`: up to user setting (`<= 40px`); `balanced`: capped at `12px`; `conserve`: `backdrop-filter: none` | `src/app.css` `html.macos[data-rendering-tier="balanced"|"conserve"]` rules without mutating saved preferences |
+| 120 Hz frame pacing (`PreferPageRenderingUpdatesNear60FPSEnabled`) | Active **only** in `RenderingTier::Full` when user-enabled and host-capable; held at 60 Hz under battery, thermal (`serious`/`critical`), memory pressure (`warn`/`critical`/compressor thrash), or sustained CPU load (`> 0.75`/core) | `native_rendering::refresh_plan` & `RenderingGovernor` (`cargo test --lib native_rendering`); native macOS frame-pacing verification remains separate from the Chromium diagnostics harness |
+| Animated wallpapers & future theme/visual mods | Active **only** in `RenderingTier::Full`; any step-down emits `rendering-tier-changed` and stops animated layers immediately; mods must route CSS writes through domain planners and respect `data-rendering-tier` | `wallpaperMotion.ts` (`rendering-tier` gate) + `AppearanceSettings.svelte` load-gating notes |
+
 Closed since (2026-10-07):
 
 - **Scope deferral covers repository state and metrics.** Repository-state

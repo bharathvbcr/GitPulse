@@ -11,9 +11,11 @@ import {
   WALLPAPER_INTENSITY_RANGE,
   backdropDim,
   appearanceNotes,
+  getAppearanceMetrics,
   installAppearance,
   nearestPreset,
   planAppearance,
+  resetAppearanceMetrics,
   resolveAccent,
   sanitizeAppearance,
   writeAppearance,
@@ -607,5 +609,137 @@ describe("brand logo style & palette appearance tokens", () => {
 
     const gildedDark = planAppearance(prefs({ logoPalette: "gilded" }), mac);
     expect(gildedDark.vars["--brand-gradient"]).toContain("#fef08a");
+  });
+});
+
+describe("domain-sliced installAppearance & debug metrics", () => {
+  class CountingRoot implements AppearanceTarget {
+    readonly values = new Map<string, string>();
+    readonly attributes = new Map<string, string>();
+    propertyWrites: Array<{ name: string; value: string | null }> = [];
+    attributeWrites: Array<{ name: string; value: string | null }> = [];
+    readonly style = {
+      setProperty: (name: string, value: string) => {
+        this.values.set(name, value);
+        this.propertyWrites.push({ name, value });
+      },
+      removeProperty: (name: string) => {
+        this.values.delete(name);
+        this.propertyWrites.push({ name, value: null });
+      },
+    };
+    setAttribute(name: string, value: string) {
+      this.attributes.set(name, value);
+      this.attributeWrites.push({ name, value });
+    }
+    removeAttribute(name: string) {
+      this.attributes.delete(name);
+      this.attributeWrites.push({ name, value: null });
+    }
+    resetCounts() {
+      this.propertyWrites = [];
+      this.attributeWrites = [];
+    }
+  }
+
+  it("triggers 0 domain planners and 0 DOM writes on non-appearance preference updates", () => {
+    const store = writable<AppearancePrefs & { unrelatedFlag: boolean }>({
+      ...prefs(),
+      unrelatedFlag: false,
+    });
+    const theme = writable<"light" | "dark">("dark");
+    const platform = writable({ native_material: true });
+    const root = new CountingRoot();
+
+    resetAppearanceMetrics();
+    const stop = installAppearance({ prefs: store, theme, platform, target: root });
+    root.resetCounts();
+    resetAppearanceMetrics();
+
+    store.update((current) => ({ ...current, unrelatedFlag: true }));
+
+    expect(root.propertyWrites).toEqual([]);
+    expect(root.attributeWrites).toEqual([]);
+    expect(getAppearanceMetrics().domainRuns).toEqual({
+      palette: 0,
+      typography: 0,
+      material: 0,
+      backdrop: 0,
+    });
+    expect(getAppearanceMetrics().propertyWrites).toBe(0);
+    stop();
+  });
+
+  it("writes only --gp-float-blur (1 setProperty) and skips palette/typography/backdrop when dragging floatBlur", () => {
+    const store = writable<AppearancePrefs>(prefs({ floatBlur: 34 }));
+    const theme = writable<"light" | "dark">("dark");
+    const platform = writable({ native_material: true });
+    const root = new CountingRoot();
+
+    const stop = installAppearance({ prefs: store, theme, platform, target: root });
+    root.resetCounts();
+    resetAppearanceMetrics();
+
+    store.update((current) => ({ ...current, floatBlur: 20 }));
+
+    expect(root.propertyWrites).toEqual([{ name: "--gp-float-blur", value: "20px" }]);
+    expect(root.attributeWrites).toEqual([]);
+    const metrics = getAppearanceMetrics();
+    expect(metrics.domainRuns).toEqual({
+      palette: 0,
+      typography: 0,
+      material: 1,
+      backdrop: 0,
+    });
+    expect(metrics.propertyWrites).toBe(1);
+    expect(metrics.measureFloorCalls).toBe(0);
+    stop();
+  });
+
+  it("recomputes materialFloor when customTheme or fieldHue changes, preserving contrast enforcement", () => {
+    const obsidian = exportTheme({ name: "Obsidian", appearance: "dark", colors: { base: "#030305", accent: "#d4d4d8" } });
+    if (!obsidian.ok) throw new Error("fixture invalid");
+
+    const store = writable<AppearancePrefs>(prefs({ materialIntensity: both(0) }));
+    const theme = writable<"light" | "dark">("dark");
+    const platform = writable({ native_material: true });
+    const root = new CountingRoot();
+
+    const stop = installAppearance({ prefs: store, theme, platform, target: root });
+    expect(root.values.get("--gp-material")).toBeUndefined();
+
+    resetAppearanceMetrics();
+    store.update((current) => ({ ...current, customTheme: obsidian.theme }));
+    const appliedFloor = Number(root.values.get("--gp-material"));
+    expect(appliedFloor).toBeGreaterThan(MATERIAL_FLOOR.dark);
+    expect(get(appearanceNotes).map((n) => n.id)).toContain("material-floor");
+    expect(getAppearanceMetrics().measureFloorCalls).toBe(1);
+
+    resetAppearanceMetrics();
+    store.update((current) => ({ ...current, floatBlur: 18 }));
+    expect(getAppearanceMetrics().measureFloorCalls).toBe(0);
+
+    resetAppearanceMetrics();
+    store.update((current) => ({ ...current, fieldHue: 120 }));
+    expect(Number(root.values.get("--gp-material"))).toBeGreaterThan(MATERIAL_FLOOR.dark);
+    expect(getAppearanceMetrics().measureFloorCalls).toBe(1);
+
+    stop();
+  });
+
+  it("records planAppearance timing and call count in debug metrics", () => {
+    resetAppearanceMetrics();
+    planAppearance(prefs({ floatBlur: 18 }), mac);
+    const metrics = getAppearanceMetrics();
+    expect(metrics.planCalls).toBe(1);
+    expect(metrics.lastPlanMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("caps --mac-glass-blur-float to 12px in balanced tier and disables backdrop-filter in conserve tier", () => {
+    expect(css).toContain('html.macos[data-rendering-tier="balanced"]');
+    expect(css).toContain("--mac-glass-blur-float: min(var(--gp-float-blur, 34px), 12px);");
+    expect(css).toContain('html.macos[data-rendering-tier="conserve"]');
+    expect(css).toContain("-webkit-backdrop-filter: none;");
+    expect(css).toContain("backdrop-filter: none;");
   });
 });

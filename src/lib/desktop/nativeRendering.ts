@@ -1,13 +1,37 @@
 import { writable, type Readable } from "svelte/store";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { diagnostics } from "../diagnostics/diagnostics";
 import { invoke } from "../ipc/invoke";
 import { hostPlatform } from "../stores/platformStore";
 import { interfaceStore } from "../stores/interfaceStore";
 import { describeFailure } from "../ui/copy/describeFailure";
-import type { HostProfile } from "../platform";
+import { isTauri, type HostProfile } from "../platform";
+import {
+  RENDERING_TIER_ATTRIBUTE,
+  RENDERING_TIER_CHANGED_EVENT,
+  applyRenderingTierAttribute,
+  isRenderingTier,
+  parseRenderingTierEvent,
+  renderingTierState,
+  setRenderingTierState,
+  type RenderingTier,
+  type RenderingTierEvent,
+} from "./renderingTierStore";
+
+export {
+  RENDERING_TIER_ATTRIBUTE,
+  RENDERING_TIER_CHANGED_EVENT,
+  applyRenderingTierAttribute,
+  isRenderingTier,
+  parseRenderingTierEvent,
+  renderingTierState,
+  type RenderingTier,
+  type RenderingTierEvent,
+};
 
 /**
- * The two opt-in macOS rendering switches, and the answer for each.
+ * The two opt-in macOS rendering switches, the active rendering tier from the
+ * Rust governor, and the answer for each.
  *
  * `interfaceStore` holds what the reader asked for (`nativeGlass`,
  * `highRefresh`). Whether the window is actually on Liquid Glass, or WebKit is
@@ -29,6 +53,8 @@ export interface FlagStatus {
 export interface NativeRenderingStatus {
   readonly liquid_glass: FlagStatus;
   readonly high_refresh: FlagStatus;
+  readonly rendering_tier: RenderingTier;
+  readonly rendering_tier_reason: string | null;
 }
 
 export interface NativeRenderingRequest {
@@ -58,7 +84,26 @@ export function parseNativeRendering(value: unknown): NativeRenderingStatus | nu
   const raw = value as Record<string, unknown>;
   const liquid = parseFlag(raw.liquid_glass);
   const refresh = parseFlag(raw.high_refresh);
-  return liquid && refresh ? { liquid_glass: liquid, high_refresh: refresh } : null;
+  if (!liquid || !refresh) return null;
+  const tier = raw.rendering_tier === undefined ? "full" : raw.rendering_tier;
+  if (!isRenderingTier(tier)) return null;
+  if (
+    raw.rendering_tier_reason !== null &&
+    raw.rendering_tier_reason !== undefined &&
+    typeof raw.rendering_tier_reason !== "string"
+  ) {
+    return null;
+  }
+  const tierReason =
+    typeof raw.rendering_tier_reason === "string" && raw.rendering_tier_reason.length > 0
+      ? raw.rendering_tier_reason
+      : null;
+  return {
+    liquid_glass: liquid,
+    high_refresh: refresh,
+    rendering_tier: tier,
+    rendering_tier_reason: tierReason,
+  };
 }
 
 /**
@@ -100,7 +145,12 @@ export function failureStatus(request: NativeRenderingRequest, error: unknown): 
   const copy = describeFailure({ verb: "apply", object: "the native rendering settings" }, error);
   const reason = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
   const one = (requested: boolean): FlagStatus => (requested ? { requested, active: false, reason } : NOT_ASKED);
-  return { liquid_glass: one(request.liquidGlass), high_refresh: one(request.highRefresh) };
+  return {
+    liquid_glass: one(request.liquidGlass),
+    high_refresh: one(request.highRefresh),
+    rendering_tier: "full",
+    rendering_tier_reason: null,
+  };
 }
 
 const current = writable<NativeRenderingStatus | null>(null);
@@ -127,15 +177,37 @@ export function setNativeRenderingBoot(request: NativeRenderingRequest | null): 
   boot.set(request);
 }
 
+/** Publishes a backend rendering tier update to the store and `document.documentElement`. */
+export function publishRenderingTier(
+  event: RenderingTierEvent,
+  target: Pick<HTMLElement, "setAttribute"> | null = typeof document === "undefined" ? null : document.documentElement,
+): void {
+  setRenderingTierState(event, target);
+  current.update((prev) =>
+    prev
+      ? {
+          ...prev,
+          rendering_tier: event.tier,
+          rendering_tier_reason: event.reason,
+        }
+      : prev,
+  );
+}
+
 /** Records an answer for the settings page; `applyNativeRendering` is its one production caller. */
 export function publishNativeRenderingStatus(status: NativeRenderingStatus | null): void {
   current.set(status);
+  if (status) {
+    setRenderingTierState({ tier: status.rendering_tier, reason: status.rendering_tier_reason });
+  }
 }
 
 export interface NativeRenderingDeps {
   readonly apply: (request: NativeRenderingRequest) => Promise<unknown>;
   readonly warn: (source: string, message: string) => void;
   readonly publish: (status: NativeRenderingStatus) => void;
+  readonly listenTier?: (handler: (payload: unknown) => void) => Promise<UnlistenFn> | UnlistenFn;
+  readonly publishTier?: (event: RenderingTierEvent) => void;
 }
 
 const defaultDeps: NativeRenderingDeps = {
@@ -146,6 +218,11 @@ const defaultDeps: NativeRenderingDeps = {
     }),
   warn: (source, message) => diagnostics.warn(source, message),
   publish: publishNativeRenderingStatus,
+  listenTier: (handler) =>
+    isTauri()
+      ? listen<unknown>(RENDERING_TIER_CHANGED_EVENT, (event) => handler(event.payload))
+      : () => {},
+  publishTier: publishRenderingTier,
 };
 
 /**
@@ -168,13 +245,16 @@ export async function applyNativeRendering(
 }
 
 /**
- * Keeps the backend in step with the two preferences. The first request goes out
- * as soon as the host is known to have either switch, even with both off: WebKit
- * keeps the frame-rate feature in the app's user defaults, so a value left by an
- * earlier run (a profile reset, a copied preference) would otherwise outlive the
- * preference that asked for it. A host with neither switch is never asked.
- * Changes are sent one at a time, in order, and only the latest is kept while a
- * call is in flight, so a quick off-on-off leaves the window off.
+ * Keeps the backend in step with the two preferences and consumes
+ * `rendering-tier-changed` events from the Rust governor.
+ *
+ * The first request goes out as soon as the host is known to have either
+ * switch, even with both off: WebKit keeps the frame-rate feature in the app's
+ * user defaults, so a value left by an earlier run (a profile reset, a copied
+ * preference) would otherwise outlive the preference that asked for it. A host
+ * with neither switch is never asked. Changes are sent one at a time, in order,
+ * and only the latest is kept while a call is in flight, so a quick off-on-off
+ * leaves the window off.
  *
  * Returns the unsubscribe.
  */
@@ -184,6 +264,30 @@ export function installNativeRendering(deps: NativeRenderingDeps = defaultDeps):
   let sent: NativeRenderingRequest | null = null;
   let wanted: NativeRenderingRequest | null = null;
   let running = false;
+  let disposed = false;
+  let unlistenTier: UnlistenFn | null = null;
+
+  const publishTier = deps.publishTier ?? publishRenderingTier;
+  const listenTier = deps.listenTier ?? defaultDeps.listenTier;
+
+  applyRenderingTierAttribute("full");
+  if (listenTier) {
+    const maybe = listenTier((payload) => {
+      if (disposed) return;
+      const parsed = parseRenderingTierEvent(payload);
+      if (parsed) publishTier(parsed);
+    });
+    if (typeof maybe === "function") {
+      unlistenTier = maybe;
+    } else {
+      void maybe
+        .then((stop) => {
+          if (disposed) stop();
+          else unlistenTier = stop;
+        })
+        .catch(() => {});
+    }
+  }
 
   const drain = async () => {
     if (running) return;
@@ -215,6 +319,9 @@ export function installNativeRendering(deps: NativeRenderingDeps = defaultDeps):
     update();
   });
   return () => {
+    disposed = true;
+    unlistenTier?.();
+    unlistenTier = null;
     stopHost();
     stopPrefs();
   };

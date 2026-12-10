@@ -3,7 +3,12 @@
   import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { hostPlatform } from "../stores/platformStore";
-  import { nativeRenderingBoot, nativeRenderingStatus, type FlagStatus } from "../desktop/nativeRendering";
+  import {
+    nativeRenderingBoot,
+    nativeRenderingStatus,
+    renderingTierState,
+    type FlagStatus,
+  } from "../desktop/nativeRendering";
   import { ACCENTS, accentSwatch } from "../ui/accents";
   import { parseHex } from "../ui/color/oklch";
   import {
@@ -615,6 +620,17 @@
         Blur behind menus, popovers and dialogs only. Larger radii cost graphics time; Off draws them without any
         blur.
       </p>
+      {#if $renderingTierState.tier !== "full" && prefs.floatBlur > 0}
+        <p class="text-micro text-textMuted" role="status" data-rendering-tier-note="float-blur">
+          {#if $renderingTierState.tier === "conserve"}
+            Paused in conserve tier{$renderingTierState.reason ? `: ${$renderingTierState.reason}` : "."} Your saved
+            blur radius is unchanged.
+          {:else}
+            Capped at 12 px in balanced tier{$renderingTierState.reason ? `: ${$renderingTierState.reason}` : "."} Your
+            saved blur radius is unchanged.
+          {/if}
+        </p>
+      {/if}
     </div>
 
     <div data-setting="background-field" hidden={!shown("background-field")} class="flex flex-col gap-2">
@@ -692,6 +708,12 @@
         onchange={(next) => interfaceStore.setHighRefresh(next)}
       />
       {@render outcome(prefs.highRefresh, refreshAnswer, "high-refresh", refreshRestart)}
+      {#if prefs.highRefresh && $renderingTierState.tier !== "full" && (refreshAnswer === null || refreshAnswer.active)}
+        <p class="text-micro text-textMuted" role="status" data-rendering-tier-note="high-refresh">
+          Rendering tier is {$renderingTierState.tier}{$renderingTierState.reason ? `: ${$renderingTierState.reason}` : "."}
+          Next launch stays at 60 Hz until the host returns to full tier.
+        </p>
+      {/if}
     </div>
   </section>
 

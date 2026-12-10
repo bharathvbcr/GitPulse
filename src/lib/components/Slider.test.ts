@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ComponentProps } from "svelte";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import Slider, { PAGE_STEPS, pageKeySteps, stepValue } from "./Slider.svelte";
+import Slider, { PAGE_STEPS, createFrameCoalescer, pageKeySteps, stepValue } from "./Slider.svelte";
 
 const source = readFileSync(new URL("./Slider.svelte", import.meta.url), "utf8");
 
@@ -148,6 +148,54 @@ describe("Slider", () => {
 
     it("carries no literal palette color, hex, z-index, radius, duration or pixel font size", () => {
       expect(source).not.toMatch(/#[0-9a-fA-F]{3,8}\b|rgb\(|\b(?:zinc|slate|gray|amber|rose|emerald|sky)-\d|\bz-\[|rounded-\[|text-\[\d+px\]|\bduration-\d|\b\d+ms\b/);
+    });
+  });
+
+  describe("frame coalescing", () => {
+    it("coalesces multiple rapid input events into one callback per animation frame with the latest value", () => {
+      let nextId = 1;
+      const queued = new Map<number, FrameRequestCallback>();
+      const schedule = (cb: FrameRequestCallback) => {
+        const id = nextId++;
+        queued.set(id, cb);
+        return id;
+      };
+      const cancel = (id: number) => {
+        queued.delete(id);
+      };
+      const received: number[] = [];
+      const coalescer = createFrameCoalescer<number>((value) => received.push(value), schedule, cancel);
+
+      coalescer.schedule(10);
+      coalescer.schedule(14);
+      coalescer.schedule(22);
+      expect(received).toEqual([]);
+      expect(queued.size).toBe(1);
+
+      const [first] = queued.values();
+      queued.clear();
+      first(16);
+      expect(received).toEqual([22]);
+
+      coalescer.schedule(28);
+      coalescer.schedule(30);
+      expect(queued.size).toBe(1);
+      const [second] = queued.values();
+      queued.clear();
+      second(32);
+      expect(received).toEqual([22, 30]);
+    });
+
+    it("cancels a pending frame without flushing when destroyed", () => {
+      const cancel = vi.fn();
+      const onFlush = vi.fn();
+      const coalescer = createFrameCoalescer<number>(onFlush, () => 42, cancel);
+
+      coalescer.schedule(15);
+      coalescer.cancel();
+
+      expect(cancel).toHaveBeenCalledWith(42);
+      expect(onFlush).not.toHaveBeenCalled();
     });
   });
 });

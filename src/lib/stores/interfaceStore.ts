@@ -1,4 +1,5 @@
 import { writable } from "svelte/store";
+import { renderingTierState } from "../desktop/renderingTierStore";
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 import {
   clampTerminalFontSize,
@@ -1523,6 +1524,7 @@ installWallpaperMotion({
   platform: hostPlatform,
   custom: customWallpaper,
   pulse: hostLoadPulse,
+  renderingTier: renderingTierState,
   startPulse: startHostLoad,
 });
 installHeaderLabels(interfaceStore);

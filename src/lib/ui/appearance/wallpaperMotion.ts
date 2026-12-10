@@ -29,6 +29,7 @@ import { get, type Readable } from "svelte/store";
 import { browserAdaptiveHost, createAdaptiveTimer, type AdaptiveHost } from "../../runtime/adaptiveTimer";
 import { readHiddenDocument } from "../../runtime/foreground";
 import type { HostLoadPulse } from "../../stores/hostLoadStore";
+import type { RenderingTier, RenderingTierEvent } from "../../desktop/renderingTierStore";
 import { BACKDROP_MOTION, builtinBackdropUrl, isBuiltinBackdrop, motionTextureUrl, type BackdropId, type MotionKind } from "./backdrops";
 import type { WallpaperState } from "./wallpaperStore";
 
@@ -70,7 +71,8 @@ export type MotionReason =
   | "battery"
   | "thermal"
   | "pressure"
-  | "busy";
+  | "busy"
+  | "rendering-tier";
 
 export interface MotionInputs {
   /** The reader's switch. */
@@ -89,6 +91,8 @@ export interface MotionInputs {
   readonly pulseAgeMs: number | null;
   /** Increments once per pulse that arrived; hysteresis counts these. */
   readonly pulseSeq: number;
+  /** Active tier from the Rust rendering governor (`full` allows motion). */
+  readonly renderingTier?: RenderingTier;
 }
 
 export interface MotionState {
@@ -146,6 +150,9 @@ export function decideMotion(prev: MotionState, input: MotionInputs): MotionStat
   if (input.reduceMotion) return held("reduce-motion");
   if (!input.visible) return held("hidden");
   if (input.refused) return held("refused");
+  if (input.renderingTier !== undefined && input.renderingTier !== "full") {
+    return held(host.room ? "rendering-tier" : host.reason);
+  }
   return host.room ? { ...base, play: true, reason: "playing" } : held(host.reason);
 }
 
@@ -182,6 +189,8 @@ export function motionReasonText(state: MotionState): string | null {
       return "Still: memory is under pressure.";
     case "busy":
       return `Still: the system is busy${load}. It moves again once load stays under ${QUIET_LOAD} per core.`;
+    case "rendering-tier":
+      return "Still: rendering tier is stepped down under host load to save power and graphics time.";
   }
 }
 
@@ -323,6 +332,8 @@ export interface MotionSources {
   readonly platform: Readable<{ readonly native_material: boolean }>;
   readonly custom: Readable<WallpaperState>;
   readonly pulse: Readable<HostLoadPulse | null>;
+  /** Active tier from the Rust rendering governor; omitted defaults to `full`. */
+  readonly renderingTier?: Readable<RenderingTierEvent>;
   /** Starts the sampler's pulse; called once movement is wanted. Idempotent. */
   readonly startPulse: () => void;
   readonly doc?: Document | null;
@@ -391,6 +402,7 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
       pulse: get(sources.pulse),
       pulseAgeMs: pulseAt === null ? null : Math.max(0, now() - pulseAt),
       pulseSeq,
+      renderingTier: sources.renderingTier ? get(sources.renderingTier).tier : "full",
     });
     renderMotion(doc, state.play ? plan : null, (src) => {
       refusedSrc = src;
@@ -410,6 +422,9 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
   stops.push(sources.prefs.subscribe(() => evaluate()));
   stops.push(sources.platform.subscribe(() => evaluate()));
   stops.push(sources.custom.subscribe(() => evaluate()));
+  if (sources.renderingTier) {
+    stops.push(sources.renderingTier.subscribe(() => evaluate()));
+  }
   stops.push(
     sources.pulse.subscribe((pulse) => {
       if (pulse !== null) {

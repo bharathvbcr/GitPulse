@@ -2,16 +2,22 @@ import { describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
 import {
   NATIVE_RENDERING_SOURCE,
+  RENDERING_TIER_ATTRIBUTE,
   applyNativeRendering,
   failureStatus,
   installNativeRendering,
   nativeRenderingBoot,
+  nativeRenderingStatus,
+  publishNativeRenderingStatus,
+  publishRenderingTier,
+  renderingTierState,
   setNativeRenderingBoot,
   parseNativeRendering,
   refusals,
   requestFor,
   type NativeRenderingDeps,
   type NativeRenderingStatus,
+  type RenderingTierEvent,
 } from "./nativeRendering";
 import { interfaceStore } from "../stores/interfaceStore";
 import { resetHostPlatformForTests } from "../stores/platformStore";
@@ -40,6 +46,24 @@ describe("parseNativeRendering", () => {
     expect(parseNativeRendering({ liquid_glass: on, high_refresh: refused("why") })).toEqual({
       liquid_glass: on,
       high_refresh: refused("why"),
+      rendering_tier: "full",
+      rendering_tier_reason: null,
+    });
+  });
+
+  it("reads explicit rendering_tier and rendering_tier_reason from the backend", () => {
+    expect(
+      parseNativeRendering({
+        liquid_glass: on,
+        high_refresh: refused("Held at 60 Hz: on battery power."),
+        rendering_tier: "balanced",
+        rendering_tier_reason: "on battery power",
+      }),
+    ).toEqual({
+      liquid_glass: on,
+      high_refresh: refused("Held at 60 Hz: on battery power."),
+      rendering_tier: "balanced",
+      rendering_tier_reason: "on battery power",
     });
   });
 
@@ -125,15 +149,29 @@ describe("applyNativeRendering", () => {
 
 describe("refusals and failureStatus", () => {
   it("lists a refusal only for a switch that was asked for", () => {
-    const status: NativeRenderingStatus = { liquid_glass: OFF, high_refresh: refused("stuck") };
+    const status: NativeRenderingStatus = {
+      liquid_glass: OFF,
+      high_refresh: refused("stuck"),
+      rendering_tier: "full",
+      rendering_tier_reason: null,
+    };
     expect(refusals(status)).toHaveLength(1);
-    expect(refusals({ liquid_glass: OFF, high_refresh: OFF })).toEqual([]);
+    expect(
+      refusals({
+        liquid_glass: OFF,
+        high_refresh: OFF,
+        rendering_tier: "full",
+        rendering_tier_reason: null,
+      }),
+    ).toEqual([]);
   });
 
   it("gives a switch nobody asked for no failure to report", () => {
     expect(failureStatus({ liquidGlass: false, highRefresh: false }, "x")).toEqual({
       liquid_glass: OFF,
       high_refresh: OFF,
+      rendering_tier: "full",
+      rendering_tier_reason: null,
     });
   });
 });
@@ -229,5 +267,51 @@ describe("installNativeRendering", () => {
     await settle();
     stop();
     expect(calls).toEqual([false, true, false]);
+  });
+
+  it("applies rendering-tier-changed events to data-rendering-tier and stores without mutating user preferences", async () => {
+    reset({ nativeGlass: true, highRefresh: true });
+    interfaceStore.setFloatBlur(34);
+    let onTier: ((event: RenderingTierEvent) => void) | null = null;
+    const unlisten = vi.fn();
+    const attrs = new Map<string, string>();
+    const fakeRoot = {
+      setAttribute: (name: string, value: string) => void attrs.set(name, value),
+    };
+    const apply = vi.fn(async () => ({
+      liquid_glass: on,
+      high_refresh: on,
+      rendering_tier: "full",
+      rendering_tier_reason: null,
+    }));
+    const stop = installNativeRendering({
+      ...deps(apply),
+      publish: publishNativeRenderingStatus,
+      publishTier: (event) => publishRenderingTier(event, fakeRoot),
+      listenTier: async (handler) => {
+        onTier = handler;
+        return unlisten;
+      },
+    });
+    await settle();
+    expect(onTier).not.toBeNull();
+
+    onTier!({ tier: "balanced", reason: "on battery power" });
+    expect(attrs.get(RENDERING_TIER_ATTRIBUTE)).toBe("balanced");
+    expect(get(renderingTierState)).toEqual({ tier: "balanced", reason: "on battery power" });
+    expect(get(interfaceStore).floatBlur).toBe(34);
+    expect(get(interfaceStore).highRefresh).toBe(true);
+
+    onTier!({ tier: "conserve", reason: "critical thermal state" });
+    expect(attrs.get(RENDERING_TIER_ATTRIBUTE)).toBe("conserve");
+    expect(get(renderingTierState)).toEqual({ tier: "conserve", reason: "critical thermal state" });
+    expect(get(nativeRenderingStatus)?.rendering_tier).toBe("conserve");
+    expect(get(nativeRenderingStatus)?.rendering_tier_reason).toBe("critical thermal state");
+
+    onTier!({ tier: "full", reason: null });
+    expect(attrs.get(RENDERING_TIER_ATTRIBUTE)).toBe("full");
+
+    stop();
+    expect(unlisten).toHaveBeenCalledTimes(1);
   });
 });
