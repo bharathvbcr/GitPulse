@@ -27,8 +27,10 @@ export interface BootStepDeps {
   restoreWorkspace(options?: RestoreWorkspaceOptions): Promise<void>;
   /** True when a crash loop put this launch in safe mode: the saved session is left alone. */
   safeMode(): Promise<boolean>;
-  /** openFromExternal — applies a pending external open intent. */
-  openRepo(path: string): Promise<void>;
+  /** openFromExternal — applies a pending external open intent. Returning `false` indicates the open did not activate a tab. */
+  openRepo(path: string): Promise<boolean | void>;
+  /** Activates/hydrates the currently active restored tab when a pending external open fails after skipped hydration. */
+  activateActiveTab?(): Promise<void>;
   syncRecentMenu(paths: string[]): Promise<unknown>;
   /** The effect of a repo-changed event (`routeRepoChange`). */
   handleRepoChanged(path?: string, change?: RepoChange | null): void;
@@ -80,6 +82,7 @@ export async function runBootSequence(
     );
   });
 
+  let restoredWithSkippedActive = false;
   await guarded("workspace-restore", async () => {
     // Safe mode skips the saved tabs and terminals, which are the likeliest
     // thing to crash again. A check that fails is reported, not read as "no
@@ -92,12 +95,23 @@ export async function runBootSequence(
       deps.onError("workspace-restore", err);
     }
     if (safe) return;
-    await deps.restoreWorkspace({ skipActiveHydrate: Boolean(pending) });
+    const skipActiveHydrate = Boolean(pending);
+    await deps.restoreWorkspace({ skipActiveHydrate });
+    restoredWithSkippedActive = skipActiveHydrate;
   });
 
+  let pendingOpened = false;
   await guarded("open-pending", async () => {
-    if (pending) await deps.openRepo(pending);
+    if (!pending) return;
+    const opened = await deps.openRepo(pending);
+    pendingOpened = opened !== false;
   });
+
+  if (restoredWithSkippedActive && !pendingOpened && deps.activateActiveTab) {
+    await guarded("workspace-restore", async () => {
+      await deps.activateActiveTab?.();
+    });
+  }
 
   await guarded("recent-menu", async () => {
     await deps.syncRecentMenu(recentPaths);

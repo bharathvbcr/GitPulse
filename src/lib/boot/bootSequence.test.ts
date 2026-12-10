@@ -249,4 +249,35 @@ describe("runBootSequence", () => {
     expect(h2.log).toContain("unsub-native-shell");
     expect(h2.log).toContain("unlisten-repo-changed");
   });
+
+  it("falls back to activating the saved active tab when a pending external open returns false or throws", async () => {
+    const hFalse = createHarness({
+      takePendingOpen: async () => {
+        hFalse.log.push("take-pending-open");
+        return "/repos/declined";
+      },
+      openRepo: async (path) => {
+        hFalse.log.push(`open-repo:${path}`);
+        return false;
+      },
+      activateActiveTab: async () => {
+        hFalse.log.push("activate-active-tab");
+      },
+    });
+    await runBootSequence(hFalse.deps, [], {} as never);
+    expect(hFalse.log).toContain("restore-workspace:skip-active");
+    expect(hFalse.log).toContain("activate-active-tab");
+
+    const hThrow = createHarness({
+      takePendingOpen: async () => "/repos/broken",
+      openRepo: async () => {
+        throw new Error("missing");
+      },
+      activateActiveTab: async () => {
+        hThrow.log.push("activate-active-tab");
+      },
+    });
+    await runBootSequence(hThrow.deps, [], {} as never);
+    expect(hThrow.log).toContain("activate-active-tab");
+  });
 });

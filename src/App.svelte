@@ -488,8 +488,8 @@
     });
   });
 
-  async function openFromExternal(path: string) {
-    await repoStore.openRepo(path);
+  async function openFromExternal(path: string): Promise<boolean> {
+    return repoStore.openRepo(path);
   }
 
   /**
@@ -1385,6 +1385,10 @@
         restoreWorkspace: (options) => repoStore.restoreWorkspace(options),
         safeMode: async () => (await crashDeps.safeMode()).active,
         openRepo: openFromExternal,
+        activateActiveTab: async () => {
+          const activeId = get(repoStore).activeTabId;
+          if (activeId) await repoStore.activateTab(activeId);
+        },
         syncRecentMenu: () => syncRecentMenu([...get(repoStore).recentRepos]),
         handleRepoChanged: (path, change) => {
           activity.noteWatcherEvent();

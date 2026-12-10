@@ -5088,6 +5088,147 @@ describe("repoStore tab grouping", () => {
     expect(get(store).error).toBeNull();
     expect(get(store).openTabs.find((tab) => tab.path === "/repos/untrusted")?.countsKnown).toBe(true);
   });
+
+  it("does not cancel an in-flight lazy activation when the same tab is activated again", async () => {
+    const storage = memoryStorage({
+      [STORAGE_KEY_WORKSPACE]: JSON.stringify({
+        version: 1,
+        tabs: [
+          { path: "/repos/active", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
+          { path: "/repos/slow", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
+        ],
+        activePath: "/repos/active",
+        recents: [],
+        lastClosed: [],
+      }),
+    });
+
+    let releaseResolve!: () => void;
+    const resolveGate = new Promise<void>((resolve) => {
+      releaseResolve = resolve;
+    });
+    const invoke = makeInvoke({
+      cmd_resolve_repo: async (_cmd, args) => {
+        const path = String(args?.repoPath ?? "");
+        if (path === "/repos/slow") await resolveGate;
+        return { path, name: path.split("/").pop() ?? "repo", is_bare: false };
+      },
+    });
+    const store = createRepoStore({
+      invoke,
+      storage,
+      caseInsensitive: true,
+      graph: makeGraph().api,
+      filter: makeFilter(),
+    });
+    await store.restoreWorkspace();
+
+    const slowId = get(store).openTabs.find((tab) => tab.path === "/repos/slow")!.id;
+    const first = store.activateTab(slowId);
+    // Repeated click while resolve is still pending must be a no-op and not cancel hydration.
+    await store.activateTab(slowId);
+    releaseResolve();
+    await first;
+
+    expect(get(store).currentPath).toBe("/repos/slow");
+    expect(get(store).openTabs.find((tab) => tab.path === "/repos/slow")?.countsKnown).toBe(true);
+  });
+
+  it("re-keys an alias tab to its canonical path when granting trust", async () => {
+    const storage = memoryStorage({
+      [STORAGE_KEY_WORKSPACE]: JSON.stringify({
+        version: 1,
+        tabs: [
+          { path: "/repos/active", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
+          { path: "/tmp/link-untrusted", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
+        ],
+        activePath: "/repos/active",
+        recents: [],
+        lastClosed: [],
+      }),
+    });
+
+    let trusted = false;
+    const invoke = makeInvoke({
+      cmd_resolve_repo: async (_cmd, args) => {
+        const path = String(args?.repoPath ?? "");
+        if (path === "/tmp/link-untrusted" && !trusted) {
+          throw new IpcError("repository_trust_required", "REPOSITORY_TRUST_REQUIRED: /tmp/link-untrusted");
+        }
+        const canonical = path === "/tmp/link-untrusted" ? "/real/untrusted" : path;
+        return { path: canonical, name: canonical.split("/").pop() ?? "repo", is_bare: false };
+      },
+      cmd_repository_trust: async (_cmd, args) => ({
+        path: String(args?.repoPath ?? ""),
+        scope: "none",
+        worktrees: 1,
+        identity: "id-link",
+      }) as never,
+      cmd_grant_repository_trust: async () => {
+        trusted = true;
+        return undefined as never;
+      },
+    });
+    const store = createRepoStore({
+      invoke,
+      storage,
+      caseInsensitive: true,
+      graph: makeGraph().api,
+      filter: makeFilter(),
+    });
+
+    await store.restoreWorkspace();
+    const aliasId = get(store).openTabs.find((tab) => tab.path === "/tmp/link-untrusted")!.id;
+    const activating = store.activateTab(aliasId);
+    await vi.waitFor(() => expect(get(promptState)?.options.confirmLabel).toBe("Trust and Open"));
+    completePrompt(true);
+    await activating;
+
+    expect(get(store).openTabs.map((tab) => tab.path)).toEqual(["/repos/active", "/real/untrusted"]);
+    expect(get(store).currentPath).toBe("/real/untrusted");
+    expect(get(store).openTabs.find((tab) => tab.path === "/real/untrusted")?.countsKnown).toBe(true);
+  });
+
+  it("releases previous native watches on skipped-hydration restore and allows hydrating the skipped active tab", async () => {
+    const storage = memoryStorage();
+    const unwatched: string[] = [];
+    const invoke = makeInvoke({
+      cmd_unwatch_repo: async (_cmd, args) => {
+        unwatched.push(String(args?.repoPath ?? ""));
+        return undefined as never;
+      },
+    });
+    const store = createRepoStore({
+      invoke,
+      storage,
+      caseInsensitive: true,
+      graph: makeGraph().api,
+      filter: makeFilter(),
+    });
+
+    await store.openRepo("/repos/old-watched");
+    storage.setItem(
+      STORAGE_KEY_WORKSPACE,
+      JSON.stringify({
+        version: 1,
+        tabs: [
+          { path: "/repos/saved", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
+        ],
+        activePath: "/repos/saved",
+        recents: [],
+        lastClosed: [],
+      }),
+    );
+
+    await store.restoreWorkspace({ skipActiveHydrate: true });
+    expect(unwatched).toContain("/repos/old-watched");
+    expect(get(store).openTabs[0]?.countsKnown).toBe(false);
+
+    // Calling activateTab on the already-active skipped tab hydrates it cleanly.
+    const savedId = get(store).activeTabId!;
+    await store.activateTab(savedId);
+    expect(get(store).openTabs[0]?.countsKnown).toBe(true);
+  });
 });
 
 

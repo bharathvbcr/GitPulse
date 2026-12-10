@@ -300,6 +300,123 @@ export function createTabActions(deps: TabActionsDeps) {
     deps.flushPersist();
   }
 
+  /**
+   * Applies a successful `cmd_resolve_repo` result to a previously unresolved
+   * (or alias-keyed) tab: updates session metadata, re-keys the tab/session/draft
+   * when the canonical path differs, or deduplicates into an existing canonical tab.
+   */
+  function applyResolvedTab(
+    id: string,
+    resolved: ResolvedRepo,
+    live: RepoSession,
+    opts: { bump?: boolean; extraPatch?: Partial<RepoSession> } = {},
+  ): { targetId: string; targetPath: string; targetGeneration: number } {
+    const extraPatch = opts.extraPatch ?? {};
+    unresolved.delete(id);
+    const canonicalPath = resolved.path;
+    const canonicalKey = identityKey(canonicalPath, options);
+
+    if (canonicalKey && canonicalKey !== id) {
+      const workspace = deps.getInternal().workspace;
+      const hasCanonical = workspace.tabs.some((tab) => tab.id === canonicalKey);
+      const oldPath = live.path;
+      graph.evict(oldPath);
+
+      if (hasCanonical) {
+        const nextTabs = workspace.tabs.filter((tab) => tab.id !== id);
+        let nextWorkspace: WorkspaceTabs = {
+          ...workspace,
+          tabs: nextTabs,
+          activeId: workspace.activeId === id ? canonicalKey : workspace.activeId,
+          recents: workspace.recents.filter((item) => identityKey(item, options) !== id),
+          lastClosed: workspace.lastClosed.filter((item) => identityKey(item, options) !== id),
+        };
+        if (nextWorkspace.activeId === canonicalKey) {
+          nextWorkspace = activateWorkspaceTab(nextWorkspace, canonicalKey);
+        }
+        deps.replaceWorkspace(nextWorkspace);
+
+        const sessions = { ...deps.getInternal().sessions };
+        delete sessions[id];
+        sessionBook.forget(id, oldPath);
+        const fromResolve = hydration.resolvedFields(canonicalKey, resolved);
+        unresolved.delete(canonicalKey);
+        const canonicalSession = sessions[canonicalKey];
+        let targetGeneration = live.generation;
+        if (canonicalSession) {
+          const updated = deps.bumped({
+            ...canonicalSession,
+            ...fromResolve,
+            isLoading: !canonicalSession.hasHydrated,
+            error: null,
+            trustRequired: false,
+            ...extraPatch,
+          });
+          sessions[canonicalKey] = updated;
+          targetGeneration = updated.generation;
+        }
+        deps.setSessions(sessions);
+        return {
+          targetId: canonicalKey,
+          targetPath: canonicalPath,
+          targetGeneration,
+        };
+      }
+
+      const nextTabs = workspace.tabs.map((tab) =>
+        tab.id === id ? { ...tab, id: canonicalKey, path: canonicalPath } : tab,
+      );
+      const nextWorkspace: WorkspaceTabs = {
+        ...workspace,
+        tabs: nextTabs,
+        activeId: workspace.activeId === id ? canonicalKey : workspace.activeId,
+        recents: workspace.recents.filter((item) => identityKey(item, options) !== id),
+        lastClosed: workspace.lastClosed.filter((item) => identityKey(item, options) !== id),
+      };
+      deps.replaceWorkspace(nextWorkspace);
+      commitDrafts.move(id, canonicalKey);
+
+      const fromResolve = hydration.resolvedFields(canonicalKey, resolved);
+      const sessions = { ...deps.getInternal().sessions };
+      delete sessions[id];
+      sessionBook.forget(id, oldPath);
+      unresolved.delete(canonicalKey);
+      familyUnknown.delete(canonicalKey);
+      const baseMoved: RepoSession = {
+        ...live,
+        ...fromResolve,
+        id: canonicalKey,
+        path: canonicalPath,
+        ...extraPatch,
+      };
+      const moved = opts.bump ? deps.bumped(baseMoved) : baseMoved;
+      sessions[canonicalKey] = moved;
+      deps.setSessions(sessions);
+      return {
+        targetId: canonicalKey,
+        targetPath: canonicalPath,
+        targetGeneration: moved.generation,
+      };
+    }
+
+    const fromResolve = hydration.resolvedFields(id, resolved);
+    if (opts.bump) {
+      const updated = deps.bumped({ ...live, ...fromResolve, ...extraPatch });
+      deps.putSession(updated);
+      return {
+        targetId: id,
+        targetPath: fromResolve.path,
+        targetGeneration: updated.generation,
+      };
+    }
+    deps.applyToSession(id, live.generation, { ...fromResolve, ...extraPatch });
+    return {
+      targetId: id,
+      targetPath: fromResolve.path,
+      targetGeneration: live.generation,
+    };
+  }
+
   async function grantTrust(id: string): Promise<boolean> {
     const current = deps.getInternal().sessions[id];
     if (!current?.trustRequired) return false;
@@ -307,10 +424,9 @@ export function createTabActions(deps: TabActionsDeps) {
     const live = deps.getInternal().sessions[id];
     if (!live?.trustRequired) return false;
     if (!trustedPath) return false;
-    let granted: ReturnType<typeof hydration.resolvedFields>;
+    let resolved: ResolvedRepo;
     try {
-      granted = hydration.resolvedFields(id, await hydration.resolvePath(trustedPath));
-      unresolved.delete(id);
+      resolved = await hydration.resolvePath(trustedPath);
     } catch (err: unknown) {
       const message = describeError(err, "repo");
       deps.applyToSession(id, live.generation, {
@@ -322,23 +438,28 @@ export function createTabActions(deps: TabActionsDeps) {
     }
     const latest = deps.getInternal().sessions[id];
     if (!latest) return false;
-    const path = granted.path;
-    const activation = deps.bumped({ ...latest, ...granted });
-    const onScreen = deps.getInternal().workspace.activeId === id;
-    deps.putSession({ ...activation, isLoading: true });
+    const previousPath = latest.path;
+    const { targetId, targetPath, targetGeneration } = applyResolvedTab(id, resolved, latest, {
+      bump: true,
+      extraPatch: { isLoading: true },
+    });
+    if (targetId !== id) void watchCoordinator.unwatch(previousPath);
+    const activation = deps.getInternal().sessions[targetId];
+    if (!activation) return false;
+    const onScreen = deps.getInternal().workspace.activeId === targetId;
     if (onScreen) {
       deps.syncFilterFromSession(activation);
       deps.revealGraph(activation);
     }
     deps.publish();
-    await watchCoordinator.acquireWatch(id, path, onScreen);
+    await watchCoordinator.acquireWatch(targetId, targetPath, onScreen);
     if (onScreen) {
-      watchCoordinator.onActivated(path);
-      await watchCoordinator.noteTabActivated(path);
+      watchCoordinator.onActivated(targetPath);
+      await watchCoordinator.noteTabActivated(targetPath);
     }
-    await hydration.hydrate(id, path, activation.generation);
-    const after = deps.getInternal().sessions[id];
-    if (after && after.generation === activation.generation && !after.trustRequired) {
+    await hydration.hydrate(targetId, targetPath, targetGeneration);
+    const after = deps.getInternal().sessions[targetId];
+    if (after && after.generation === targetGeneration && !after.trustRequired) {
       statusPoller.ensure();
       deps.flushPersist();
     }
@@ -562,10 +683,11 @@ export function createTabActions(deps: TabActionsDeps) {
     id: string,
     extras: { force?: boolean; deferTrust?: boolean } = {},
   ): Promise<void> {
-    const requestId = deps.bumpOpenEpoch();
     const current = deps.getInternal().sessions[id];
+    const alreadyActive = deps.getInternal().workspace.activeId === id;
     if (!extras.force && current?.trustRequired) {
-      if (deps.getInternal().workspace.activeId !== id) {
+      deps.bumpOpenEpoch();
+      if (!alreadyActive) {
         const next = activateWorkspaceTab(deps.getInternal().workspace, id);
         if (next === deps.getInternal().workspace) return;
         deps.replaceWorkspace(next);
@@ -575,11 +697,17 @@ export function createTabActions(deps: TabActionsDeps) {
       await grantTrust(id);
       return;
     }
-    if (!extras.force && deps.getInternal().workspace.activeId === id) return;
-    if (deps.getInternal().workspace.activeId !== id) {
+    const needsLazyHydrate =
+      !current?.isLoading &&
+      !current?.hasHydrated &&
+      !current?.error &&
+      unresolved.has(id);
+    if (!extras.force && alreadyActive && !needsLazyHydrate) return;
+    const requestId = deps.bumpOpenEpoch();
+    if (!alreadyActive || needsLazyHydrate) {
       const next = activateWorkspaceTab(deps.getInternal().workspace, id);
-      if (next === deps.getInternal().workspace) return;
-      deps.replaceWorkspace(next);
+      if (!alreadyActive && next === deps.getInternal().workspace) return;
+      if (next !== deps.getInternal().workspace) deps.replaceWorkspace(next);
     }
     const session = deps.getInternal().sessions[id];
     if (!session) {
@@ -627,88 +755,7 @@ export function createTabActions(deps: TabActionsDeps) {
 
       const live = deps.getInternal().sessions[id];
       if (!live) return;
-      unresolved.delete(id);
-      const canonicalPath = resolved.path;
-      const canonicalKey = identityKey(canonicalPath, options);
-
-      if (canonicalKey && canonicalKey !== id) {
-        let workspace = deps.getInternal().workspace;
-        const hasCanonical = workspace.tabs.some((tab) => tab.id === canonicalKey);
-        const oldPath = live.path;
-        graph.evict(oldPath);
-
-        if (hasCanonical) {
-          const nextTabs = workspace.tabs.filter((tab) => tab.id !== id);
-          let nextWorkspace: WorkspaceTabs = {
-            ...workspace,
-            tabs: nextTabs,
-            activeId: workspace.activeId === id ? canonicalKey : workspace.activeId,
-            recents: workspace.recents.filter((item) => identityKey(item, options) !== id),
-            lastClosed: workspace.lastClosed.filter((item) => identityKey(item, options) !== id),
-          };
-          if (nextWorkspace.activeId === canonicalKey) {
-            nextWorkspace = activateWorkspaceTab(nextWorkspace, canonicalKey);
-          }
-          deps.replaceWorkspace(nextWorkspace);
-
-          const sessions = { ...deps.getInternal().sessions };
-          delete sessions[id];
-          sessionBook.forget(id, oldPath);
-          const fromResolve = hydration.resolvedFields(canonicalKey, resolved);
-          unresolved.delete(canonicalKey);
-          const canonicalSession = sessions[canonicalKey];
-          if (canonicalSession) {
-            const updated = deps.bumped({
-              ...canonicalSession,
-              ...fromResolve,
-              isLoading: !canonicalSession.hasHydrated,
-              error: null,
-              trustRequired: false,
-            });
-            sessions[canonicalKey] = updated;
-            targetGeneration = updated.generation;
-          }
-          deps.setSessions(sessions);
-          targetId = canonicalKey;
-          targetPath = canonicalPath;
-        } else {
-          const nextTabs = workspace.tabs.map((tab) =>
-            tab.id === id ? { ...tab, id: canonicalKey, path: canonicalPath } : tab,
-          );
-          const nextWorkspace: WorkspaceTabs = {
-            ...workspace,
-            tabs: nextTabs,
-            activeId: workspace.activeId === id ? canonicalKey : workspace.activeId,
-            recents: workspace.recents.filter((item) => identityKey(item, options) !== id),
-            lastClosed: workspace.lastClosed.filter((item) => identityKey(item, options) !== id),
-          };
-          deps.replaceWorkspace(nextWorkspace);
-          commitDrafts.move(id, canonicalKey);
-
-          const fromResolve = hydration.resolvedFields(canonicalKey, resolved);
-          const sessions = { ...deps.getInternal().sessions };
-          delete sessions[id];
-          sessionBook.forget(id, oldPath);
-          unresolved.delete(canonicalKey);
-          familyUnknown.delete(canonicalKey);
-          const moved: RepoSession = {
-            ...live,
-            ...fromResolve,
-            id: canonicalKey,
-            path: canonicalPath,
-          };
-          sessions[canonicalKey] = moved;
-          deps.setSessions(sessions);
-          targetId = canonicalKey;
-          targetPath = canonicalPath;
-          targetGeneration = moved.generation;
-        }
-      } else {
-        const fromResolve = hydration.resolvedFields(id, resolved);
-        deps.applyToSession(id, live.generation, { ...fromResolve });
-        targetPath = fromResolve.path;
-        targetGeneration = live.generation;
-      }
+      ({ targetId, targetPath, targetGeneration } = applyResolvedTab(id, resolved, live));
 
       const settled = deps.getInternal().sessions[targetId];
       if (!settled) return;
@@ -1102,6 +1149,9 @@ export function createTabActions(deps: TabActionsDeps) {
       statusPoller.stop();
       const resumePersist = deps.suspendPersist();
       try {
+        const previousWatchedPaths = Object.values(deps.getInternal().sessions)
+          .filter((session) => watchCoordinator.hasWatch(session.id))
+          .map((session) => session.path);
         const persisted = loadPersistedWorkspace(storage, options);
         deps.resetLoadedWorkspace(persisted.epoch ?? 0);
         familyUnknown.clear();
@@ -1169,6 +1219,9 @@ export function createTabActions(deps: TabActionsDeps) {
 
         deps.replaceWorkspace(seededWorkspace);
         deps.setSessions(sessions);
+        if (previousWatchedPaths.length > 0) {
+          await Promise.all(previousWatchedPaths.map((path) => watchCoordinator.unwatch(path)));
+        }
 
         if (!activeTab) {
           deps.syncFilterFromSession(undefined);
