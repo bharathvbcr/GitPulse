@@ -19,7 +19,7 @@ export async function confirmAndUninstall(
 ): Promise<boolean> {
   const confirmed = await deps.askConfirm({
     title: `Remove ${tool}?`,
-    message: `Removes the GitPulse-owned ${tool} binary if it lives in the app bin directory. A cargo or go install on PATH is left on disk.`,
+    message: `Removes the Waylode-owned ${tool} binary if it lives in the app bin directory. A cargo or go install on PATH is left on disk.`,
     confirmLabel: "Remove",
     destructive: true,
   });

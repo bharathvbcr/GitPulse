@@ -169,7 +169,7 @@
     <div class="space-y-1">
       <h3 class="gp-label">Capability boundary</h3>
       <p class="text-textMuted leading-relaxed">
-        No autonomous PTY or app-control API is exposed by <span class="font-mono">manvi serve</span>.
+        No autonomous interactive terminal or app-control API is exposed by <span class="font-mono">manvi serve</span>.
         Waylode adds narrow, explicit controls around the planes Manvi actually provides.
       </p>
     </div>
@@ -182,7 +182,7 @@
           <span class="gp-chip ml-auto" data-tone="warn" data-kind="label">User only</span>
         </div>
         <p class="text-textMuted leading-relaxed">
-          Manvi never receives the PTY handle or keystrokes. Shell commands are typed and owned by you.
+          Manvi never receives the interactive terminal handle or keystrokes. Shell commands are typed and owned by you.
         </p>
       </div>
       <div class="gp-notice" data-tone={NOTICE_TONE[runnerPresentation.tone]}>

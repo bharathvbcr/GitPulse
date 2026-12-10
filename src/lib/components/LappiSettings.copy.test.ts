@@ -24,11 +24,11 @@ function descriptionOf(label: string): string {
   return match![1];
 }
 
-describe("the Ask Lappi switch", () => {
-  const description = descriptionOf("Ask Lappi on ambiguous commit types");
+describe("the suggest commit type locally switch", () => {
+  const description = descriptionOf("Suggest commit type locally");
 
-  it("says the staged diff is sent to the local Lappi process", () => {
-    expect(description).toContain("staged diff is sent to the local Lappi process");
+  it("says the staged diff is sent to the local commit helper process", () => {
+    expect(description).toContain("staged diff is sent to the local commit helper process");
   });
 
   it("says where it goes, and that AI commit-message generation is separate", () => {
@@ -55,7 +55,7 @@ describe("the Ask Lappi switch", () => {
 
 describe("the record switch", () => {
   it("still says it keeps no patch or message and uploads nothing", () => {
-    const description = descriptionOf("Record Lappi caller data (local only)");
+    const description = descriptionOf("Save local commit type statistics");
     expect(description).toContain("never the patch or the message");
     expect(description).toContain("Nothing is uploaded");
   });
