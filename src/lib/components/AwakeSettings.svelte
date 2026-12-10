@@ -138,8 +138,11 @@
     hotspotSsidDraft = next.hotspot_ssid;
   }
 
+  let statusRefreshSeq = 0;
+
   async function refreshAll() {
     if (!isMac || !isTauri() || loading) return;
+    const seq = ++statusRefreshSeq;
     loading = true;
     try {
       const [statusResult, settingsResult, setupResult, appsResult] = await Promise.all([
@@ -148,12 +151,14 @@
         awakeSetupCommands(),
         awakeRunningApps(),
       ]);
+      if (seq !== statusRefreshSeq) return;
       snapshot = statusResult;
       setupInfo = setupResult;
       runningApps = appsResult;
       syncDrafts(settingsResult);
       error = null;
     } catch (cause) {
+      if (seq !== statusRefreshSeq) return;
       error = formatError(cause);
     } finally {
       loading = false;
@@ -162,12 +167,15 @@
 
   async function refreshStatusAndApps() {
     if (!isMac || !isTauri()) return;
+    const seq = ++statusRefreshSeq;
     try {
       const [nextStatus, nextApps] = await Promise.all([awakeStatus(), awakeRunningApps()]);
+      if (seq !== statusRefreshSeq) return;
       snapshot = nextStatus;
       setupInfo = nextStatus.sudoers;
       runningApps = nextApps;
     } catch (cause) {
+      if (seq !== statusRefreshSeq) return;
       error = formatError(cause);
     }
   }
@@ -411,7 +419,7 @@
     if (!active || !isMac || !isTauri()) return;
     void refreshAll();
     const stopTimer = createAdaptiveTimer(() => {
-      if (snapshot?.active) void refreshStatusAndApps();
+      if (snapshot?.active) return refreshStatusAndApps();
     }, 5_000);
     return () => {
       stopTimer();

@@ -37,12 +37,14 @@
     const copy = describeFailure({ verb, object }, cause);
     return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
   }
+  let refreshSeq = 0;
   async function refresh(targetTask = taskId) {
+    const seq = ++refreshSeq;
     try {
       const next = await getVerification(targetTask);
-      if (targetTask === taskId) { verification = next; error = ""; }
+      if (targetTask === taskId && seq === refreshSeq) { verification = next; error = ""; }
     } catch (e) {
-      if (targetTask === taskId) error = failure("read", "the verification", e);
+      if (targetTask === taskId && seq === refreshSeq) error = failure("read", "the verification", e);
     }
   }
   async function verify() {
@@ -112,7 +114,7 @@
   });
   onMount(() =>
     // Stops while the window is hidden and polls once when it returns.
-    createAdaptiveTimer(() => { if (verification?.state === "running") void refresh(); }, 4000),
+    createAdaptiveTimer(() => { if (verification?.state === "running") return refresh(); }, 4000),
   );
 </script>
 

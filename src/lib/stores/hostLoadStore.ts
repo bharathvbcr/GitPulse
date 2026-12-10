@@ -1063,6 +1063,10 @@ export interface LeaseStatus {
   now_mono_ns: number;
 }
 
+/** In-flight lease reads keyed by `queueOnly` so full and queue-only callers never share mismatched payloads. */
+let leaseStatusFullInFlight: Promise<LeaseStatus | null> | null = null;
+let leaseStatusQueueInFlight: Promise<LeaseStatus | null> | null = null;
+
 /**
  * Reads the build leases; never writes. `queueOnly` skips the process-table
  * read and the miss count (what the terminal pill needs is the queue), and
@@ -1070,7 +1074,21 @@ export interface LeaseStatus {
  */
 export function loadLeaseStatus(queueOnly = false): Promise<LeaseStatus | null> {
   if (!isTauri()) return Promise.resolve(null);
-  return invoke<LeaseStatus>("cmd_host_load_leases", { queueOnly });
+  const existing = queueOnly ? leaseStatusQueueInFlight : leaseStatusFullInFlight;
+  if (existing) return existing;
+  const flight = invoke<LeaseStatus>("cmd_host_load_leases", { queueOnly }).finally(() => {
+    if (queueOnly) {
+      if (leaseStatusQueueInFlight === flight) leaseStatusQueueInFlight = null;
+    } else if (leaseStatusFullInFlight === flight) {
+      leaseStatusFullInFlight = null;
+    }
+  });
+  if (queueOnly) {
+    leaseStatusQueueInFlight = flight;
+  } else {
+    leaseStatusFullInFlight = flight;
+  }
+  return flight;
 }
 
 /** `sysload::activity::SessionActivity`. */
@@ -1101,9 +1119,17 @@ export interface IdleReport {
   error: string | null;
 }
 
+/** The one idle-session scan in flight; a concurrent caller shares it. */
+let idleReportInFlight: Promise<IdleReport | null> | null = null;
+
 export function loadIdleReport(): Promise<IdleReport | null> {
   if (!isTauri()) return Promise.resolve(null);
-  return invoke<IdleReport>("cmd_host_load_idle");
+  if (idleReportInFlight) return idleReportInFlight;
+  const flight = invoke<IdleReport>("cmd_host_load_idle").finally(() => {
+    if (idleReportInFlight === flight) idleReportInFlight = null;
+  });
+  idleReportInFlight = flight;
+  return flight;
 }
 
 /**
@@ -1228,6 +1254,9 @@ export function publishHostLoadPulseForTests(pulse: HostLoadPulse | null): void 
 export function resetHostLoadForTests(): void {
   listening = null;
   refreshing = null;
+  leaseStatusFullInFlight = null;
+  leaseStatusQueueInFlight = null;
+  idleReportInFlight = null;
   noticeShown = false;
   lastReaderSeq = null;
   profileRetries = 0;
