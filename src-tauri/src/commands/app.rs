@@ -243,6 +243,50 @@ pub async fn cmd_agent_defaults_save(
     .await
 }
 
+/// Unified host-level agent safety & recovery controls persisted in `tools.json`.
+///
+/// Mirrors `turn_checkpoints.enabled`, `shared_checkout_guard`, and `mcp.awake`
+/// so Settings and the Turns rail read and save them through one atomic seam.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct AgentSafetySettings {
+    pub turn_checkpoints_enabled: bool,
+    pub shared_checkout_guard: crate::tool_config::SharedCheckoutGuardMode,
+    pub mcp_awake: bool,
+}
+
+fn agent_safety_settings_view() -> AgentSafetySettings {
+    let cfg = crate::tool_config::load().unwrap_or_default();
+    AgentSafetySettings {
+        turn_checkpoints_enabled: cfg.turn_checkpoints.enabled,
+        shared_checkout_guard: cfg.shared_checkout_guard,
+        mcp_awake: cfg.mcp.awake,
+    }
+}
+
+/// Reads the current agent safety & recovery settings from `tools.json`.
+#[tauri::command(async)]
+pub async fn cmd_agent_safety_settings() -> Result<AgentSafetySettings, IpcError> {
+    off_thread(|| Ok(agent_safety_settings_view())).await
+}
+
+/// Persists agent safety & recovery settings atomically to `tools.json` and
+/// returns the saved values read back from disk.
+#[tauri::command(async)]
+pub async fn cmd_agent_safety_settings_save(
+    settings: AgentSafetySettings,
+) -> Result<AgentSafetySettings, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_agent_safety_settings(
+            settings.turn_checkpoints_enabled,
+            settings.shared_checkout_guard,
+            settings.mcp_awake,
+        )
+        .map_err(CommandError::from)?;
+        Ok(agent_safety_settings_view())
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_session_alerts_save(
     settings: crate::tool_config::SessionAlertSettings,

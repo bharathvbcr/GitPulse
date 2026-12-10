@@ -95,6 +95,80 @@ export async function restoreTurnCheckpoint(
   });
 }
 
+/**
+ * Returns true when `restore_turn_checkpoint` refused because the target
+ * worktree has uncommitted changes and `force` was false.
+ */
+export function isDirtyWorktreeRestoreError(err: unknown): boolean {
+  const message =
+    typeof err === "string"
+      ? err
+      : err instanceof Error
+        ? err.message
+        : err && typeof err === "object" && "message" in err && typeof err.message === "string"
+          ? err.message
+          : "";
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("uncommitted changes") ||
+    lower.includes("became dirty") ||
+    lower.includes("force=true")
+  );
+}
+
+export interface ConfirmRestorePrompt {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  cancelLabel: string;
+  destructive?: boolean;
+}
+
+/**
+ * Runs the two-step confirmed turn-checkpoint restore flow:
+ * 1. Always confirms before mutating the worktree.
+ * 2. Always sends `force: false` on the first restore call so uncommitted edits are guarded.
+ * 3. If the worktree is dirty, asks for an explicit destructive overwrite confirmation
+ *    before retrying with `force: true`.
+ *
+ * Returns the `TurnCheckpointRestore` outcome or `null` if the user cancelled.
+ */
+export async function confirmAndRestoreTurnCheckpoint(params: {
+  repoPath: string;
+  checkpointRef: string;
+  label: string;
+  shortCommit: string;
+  confirm: (prompt: ConfirmRestorePrompt) => Promise<boolean>;
+  restore?: typeof restoreTurnCheckpoint;
+}): Promise<TurnCheckpointRestore | null> {
+  const { repoPath, checkpointRef, label, shortCommit, confirm } = params;
+  const restore = params.restore ?? restoreTurnCheckpoint;
+
+  const confirmed = await confirm({
+    title: "Restore turn checkpoint?",
+    message: `Reset worktree files to “${label}” (${shortCommit}). Waylode records a pre-restore undo snapshot under refs/gitpulse/ops/ before changing files.`,
+    confirmLabel: "Restore checkpoint",
+    cancelLabel: "Cancel",
+  });
+  if (!confirmed) return null;
+
+  try {
+    return await restore(repoPath, checkpointRef, { force: false });
+  } catch (err) {
+    if (!isDirtyWorktreeRestoreError(err)) throw err;
+    const overwrite = await confirm({
+      title: "Overwrite uncommitted changes?",
+      message:
+        "This worktree has uncommitted edits. Overwriting will replace them with the checkpoint snapshot (a pre-restore undo snapshot will still be saved under refs/gitpulse/ops/).",
+      confirmLabel: "Overwrite and restore",
+      cancelLabel: "Keep my changes",
+      destructive: true,
+    });
+    if (!overwrite) return null;
+    return await restore(repoPath, checkpointRef, { force: true });
+  }
+}
+
 export function totalOmittedFiles(omissions: Omissions): number {
   const skippedUntracked = Math.max(0, omissions.untracked_found - omissions.untracked_admitted);
   return (

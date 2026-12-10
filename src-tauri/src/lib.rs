@@ -1041,6 +1041,8 @@ pub fn run() {
             cmd_tool_config_save,
             cmd_agent_defaults,
             cmd_agent_defaults_save,
+            cmd_agent_safety_settings,
+            cmd_agent_safety_settings_save,
             cmd_agent_models,
             cmd_session_alerts,
             cmd_session_alerts_save,

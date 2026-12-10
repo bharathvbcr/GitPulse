@@ -131,6 +131,7 @@
   import AgentConnectPanel from "./AgentConnectPanel.svelte";
   import SessionAlertSettings from "./SessionAlertSettings.svelte";
   import AgentDefaultsSettings from "./AgentDefaultsSettings.svelte";
+  import AgentSafetySettings from "./AgentSafetySettings.svelte";
   import IsolationSettingsSection from "./IsolationSettingsSection.svelte";
   import LappiSettings from "./LappiSettings.svelte";
   import HostLoadSetting from "./HostLoadSetting.svelte";
@@ -1731,6 +1732,21 @@
                 </div>
               {:else if entry.id === "agents"}
                 <div class="flex flex-col gap-4">
+                <section
+                  class="gp-card p-4 flex flex-col gap-3"
+                  hidden={!any(["agent-turn-checkpoints", "shared-checkout-guard", "mcp-keep-awake"])}
+                >
+                  <h3 class="gp-label">Agent safety &amp; recovery</h3>
+                  <div data-setting="agent-turn-checkpoints" hidden={!shown("agent-turn-checkpoints")}>
+                    <AgentSafetySettings active={isOpen && activeSection === "agents"} part="turn-checkpoints" />
+                  </div>
+                  <div data-setting="shared-checkout-guard" hidden={!shown("shared-checkout-guard")}>
+                    <AgentSafetySettings active={isOpen && activeSection === "agents"} part="shared-checkout-guard" />
+                  </div>
+                  <div data-setting="mcp-keep-awake" hidden={!shown("mcp-keep-awake")}>
+                    <AgentSafetySettings active={isOpen && activeSection === "agents"} part="mcp-keep-awake" />
+                  </div>
+                </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-defaults"])}>
                   <div data-setting="agent-defaults" hidden={!shown("agent-defaults")}>
                     <AgentDefaultsSettings active={isOpen && activeSection === "agents"} />

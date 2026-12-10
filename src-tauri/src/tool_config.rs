@@ -1387,7 +1387,7 @@ where
 ///
 /// Off unless turned on: a checkpoint hashes the worktree's files, so it is
 /// the person's choice, never a default. A block this cannot read is read as
-/// off, and says so in the log. No UI sets it yet; write the key by hand:
+/// off, and says so in the log. Configurable from **Settings → Agents** or
 /// `{ "turn_checkpoints": { "enabled": true } }`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -4231,6 +4231,39 @@ pub fn turn_checkpoint_settings_in(dir: &Path) -> TurnCheckpointSettings {
 pub fn set_turn_checkpoint_settings(next: TurnCheckpointSettings) -> Result<(), String> {
     update(|cfg| {
         cfg.turn_checkpoints = next;
+        Ok(())
+    })
+}
+
+/// Whether MCP clients may request host Keep Awake sessions (`mcp.awake`).
+///
+/// Off unless the person explicitly opts in because an active MCP session can
+/// hold the Mac awake for up to 24 hours. An unreadable config stays off.
+pub fn mcp_awake() -> bool {
+    load().map(|cfg| cfg.mcp.awake).unwrap_or(false)
+}
+
+/// Persists `mcp.awake` to `tools.json` without disturbing sibling MCP family
+/// flags or unknown keys.
+pub fn set_mcp_awake(enabled: bool) -> Result<(), String> {
+    update(|cfg| {
+        cfg.mcp.awake = enabled;
+        Ok(())
+    })
+}
+
+/// Atomically persists the unified agent safety settings
+/// (`turn_checkpoints.enabled`, `shared_checkout_guard`, and `mcp.awake`) in a
+/// single `tools.json` update so sibling keys and unknown fields stay intact.
+pub fn set_agent_safety_settings(
+    turn_checkpoints_enabled: bool,
+    shared_checkout_guard: SharedCheckoutGuardMode,
+    mcp_awake: bool,
+) -> Result<(), String> {
+    update(|cfg| {
+        cfg.turn_checkpoints.enabled = turn_checkpoints_enabled;
+        cfg.shared_checkout_guard = shared_checkout_guard;
+        cfg.mcp.awake = mcp_awake;
         Ok(())
     })
 }
@@ -7602,6 +7635,65 @@ mod model_setting_tests {
             // Corrupt JSON falls back to `Ask`.
             write_raw(path, "{ broken");
             assert_eq!(shared_checkout_guard(), SharedCheckoutGuardMode::Ask);
+        });
+    }
+
+    #[test]
+    fn mcp_awake_defaults_off_roundtrips_and_preserves_siblings() {
+        with_temp_config(|path| {
+            assert!(!mcp_awake());
+
+            write_raw(
+                path,
+                r#"{"version":1,"mcp":{"devmap":false,"tasks":true},"future_key":{"nested":42}}"#,
+            );
+            assert!(!mcp_awake());
+
+            set_mcp_awake(true).unwrap();
+            invalidate_cache();
+            assert!(mcp_awake());
+
+            let cfg = load().unwrap();
+            assert!(!cfg.mcp.devmap);
+            assert!(cfg.mcp.tasks);
+            assert!(cfg.mcp.awake);
+            assert_eq!(cfg.unknown["future_key"]["nested"], 42);
+
+            set_mcp_awake(false).unwrap();
+            invalidate_cache();
+            assert!(!mcp_awake());
+
+            write_raw(path, "{ broken");
+            assert!(!mcp_awake());
+        });
+    }
+
+    #[test]
+    fn set_agent_safety_settings_updates_atomically_and_preserves_unknown_keys() {
+        with_temp_config(|path| {
+            write_raw(
+                path,
+                r#"{"version":1,"mcp":{"browser":false},"custom_unknown":"keep-me"}"#,
+            );
+
+            set_agent_safety_settings(true, SharedCheckoutGuardMode::Enforce, true).unwrap();
+            invalidate_cache();
+
+            assert!(turn_checkpoint_settings().enabled);
+            assert_eq!(shared_checkout_guard(), SharedCheckoutGuardMode::Enforce);
+            assert!(mcp_awake());
+
+            let cfg = load().unwrap();
+            assert!(!cfg.mcp.browser);
+            assert_eq!(cfg.unknown["custom_unknown"], "keep-me");
+
+            set_agent_safety_settings(false, SharedCheckoutGuardMode::Ask, false).unwrap();
+            invalidate_cache();
+
+            assert!(!turn_checkpoint_settings().enabled);
+            assert_eq!(shared_checkout_guard(), SharedCheckoutGuardMode::Ask);
+            assert!(!mcp_awake());
+            assert_eq!(load().unwrap().unknown["custom_unknown"], "keep-me");
         });
     }
 

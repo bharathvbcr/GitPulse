@@ -7,14 +7,17 @@ const { invoke } = vi.hoisted(() => ({
 vi.mock("../ipc/invoke", () => ({ invoke }));
 
 import {
+  confirmAndRestoreTurnCheckpoint,
   diffTurnCheckpoint,
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  isDirtyWorktreeRestoreError,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
   totalOmittedFiles,
   type Omissions,
+  type TurnCheckpointRestore,
   type TurnCheckpointSummary,
 } from "./turnCheckpoints";
 
@@ -132,5 +135,122 @@ describe("turnCheckpoints helpers", () => {
     expect(formatRelativeTurnTime(now - 300, now)).toBe("5m ago");
     expect(formatRelativeTurnTime(now - 7_200, now)).toBe("2h ago");
     expect(formatRelativeTurnTime(now - 172_800, now)).toBe("2d ago");
+  });
+
+  it("detects dirty-worktree restore errors across string, Error, and IPC error objects", () => {
+    expect(isDirtyWorktreeRestoreError("working tree has uncommitted changes; pass force=true")).toBe(true);
+    expect(isDirtyWorktreeRestoreError(new Error("working tree became dirty before restore"))).toBe(true);
+    expect(isDirtyWorktreeRestoreError({ message: "pass force=true to overwrite" })).toBe(true);
+    expect(isDirtyWorktreeRestoreError({ message: "checkpoint ref not found" })).toBe(false);
+    expect(isDirtyWorktreeRestoreError(null)).toBe(false);
+  });
+});
+
+describe("confirmAndRestoreTurnCheckpoint", () => {
+  const sampleOutcome: TurnCheckpointRestore = {
+    checkpoint_ref: "refs/gitpulse/turns/key/001",
+    commit: "abcdef123456",
+    tree: "123456abcdef",
+    branch: "main",
+    head_before: "000000111111",
+    head_after: "000000111111",
+    op_snapshot_ref: "refs/gitpulse/ops/00042",
+    op_snapshot_seq: 42,
+    forced: false,
+  };
+
+  it("restores a clean worktree after one confirmation with force=false and returns undo snapshot ref", async () => {
+    const confirm = vi.fn().mockResolvedValueOnce(true);
+    const restore = vi.fn().mockResolvedValueOnce(sampleOutcome);
+
+    const outcome = await confirmAndRestoreTurnCheckpoint({
+      repoPath: "/tmp/repo",
+      checkpointRef: sampleOutcome.checkpoint_ref,
+      label: "Fix auth",
+      shortCommit: "abcdef1",
+      confirm,
+      restore,
+    });
+
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(restore).toHaveBeenCalledWith("/tmp/repo", sampleOutcome.checkpoint_ref, { force: false });
+    expect(outcome?.op_snapshot_ref).toBe("refs/gitpulse/ops/00042");
+  });
+
+  it("prompts a second destructive confirmation before forcing a dirty worktree", async () => {
+    const confirm = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(true);
+    const restore = vi
+      .fn()
+      .mockRejectedValueOnce({
+        message: "working tree has uncommitted changes; pass force=true to overwrite them",
+      })
+      .mockResolvedValueOnce({ ...sampleOutcome, forced: true });
+
+    const outcome = await confirmAndRestoreTurnCheckpoint({
+      repoPath: "/tmp/repo",
+      checkpointRef: sampleOutcome.checkpoint_ref,
+      label: "Fix auth",
+      shortCommit: "abcdef1",
+      confirm,
+      restore,
+    });
+
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(confirm.mock.calls[1][0].destructive).toBe(true);
+    expect(restore).toHaveBeenNthCalledWith(1, "/tmp/repo", sampleOutcome.checkpoint_ref, {
+      force: false,
+    });
+    expect(restore).toHaveBeenNthCalledWith(2, "/tmp/repo", sampleOutcome.checkpoint_ref, {
+      force: true,
+    });
+    expect(outcome?.forced).toBe(true);
+  });
+
+  it("aborts cleanly when the user cancels either confirmation", async () => {
+    const cancelFirst = vi.fn().mockResolvedValueOnce(false);
+    const restore = vi.fn();
+    expect(
+      await confirmAndRestoreTurnCheckpoint({
+        repoPath: "/tmp/repo",
+        checkpointRef: sampleOutcome.checkpoint_ref,
+        label: "Fix auth",
+        shortCommit: "abcdef1",
+        confirm: cancelFirst,
+        restore,
+      }),
+    ).toBeNull();
+    expect(restore).not.toHaveBeenCalled();
+
+    const cancelSecond = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    restore.mockRejectedValueOnce(new Error("working tree has uncommitted changes"));
+    expect(
+      await confirmAndRestoreTurnCheckpoint({
+        repoPath: "/tmp/repo",
+        checkpointRef: sampleOutcome.checkpoint_ref,
+        label: "Fix auth",
+        shortCommit: "abcdef1",
+        confirm: cancelSecond,
+        restore,
+      }),
+    ).toBeNull();
+    expect(restore).toHaveBeenCalledTimes(1);
+  });
+
+  it("rethrows non-dirty errors without prompting to force", async () => {
+    const confirm = vi.fn().mockResolvedValueOnce(true);
+    const restore = vi.fn().mockRejectedValueOnce(new Error("bare repository"));
+
+    await expect(
+      confirmAndRestoreTurnCheckpoint({
+        repoPath: "/tmp/repo",
+        checkpointRef: sampleOutcome.checkpoint_ref,
+        label: "Fix auth",
+        shortCommit: "abcdef1",
+        confirm,
+        restore,
+      }),
+    ).rejects.toThrow("bare repository");
+    expect(confirm).toHaveBeenCalledTimes(1);
   });
 });
