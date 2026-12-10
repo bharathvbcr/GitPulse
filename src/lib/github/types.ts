@@ -78,6 +78,8 @@ export interface GitHubRunsReport {
    * what says whether "none" means none.
    */
   went_red: WorkflowRunInfo[];
+  /** CI playbook evaluations produced for runs in `went_red` during this poll. */
+  playbook_evaluations: RunPlaybookEvaluation[];
 }
 
 /** One Actions workflow from `gh workflow list`. */
@@ -204,6 +206,16 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** Mirrors `PullRequestCheck` in src-tauri/src/github/mod.rs. */
+export interface PullRequestCheck {
+  name: string;
+  status: string;
+  conclusion: string;
+  state: string;
+  details_url: string;
+  workflow_name: string;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -225,6 +237,124 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  /** Per-check details preserved from `statusCheckRollup`. */
+  checks: PullRequestCheck[];
+}
+
+/** Mirrors `PullRequestReviewComment` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewComment {
+  id: string;
+  author: string;
+  body: string;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestReviewThread` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewThread {
+  id: string;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  path: string;
+  line?: number | null;
+  original_line?: number | null;
+  diff_side: string;
+  comments: PullRequestReviewComment[];
+}
+
+/** Mirrors `PullRequestReviewThreadsReport` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewThreadsReport {
+  number: number;
+  threads: PullRequestReviewThread[];
+  truncated: boolean;
+  error?: string | null;
+}
+
+/** Mirrors `FramedCiLogSnippet` in src-tauri/src/github/ci_watch_playbook.rs. */
+export interface FramedCiLogSnippet {
+  framed_text: string;
+  stripped_bidi_and_control: number;
+  redacted_secrets: number;
+  truncated: boolean;
+  kept_lines: number;
+}
+
+/** Mirrors `CiAutoFixPlaybook` in src-tauri/src/github/ci_watch_playbook.rs. */
+export interface CiAutoFixPlaybook {
+  id: string;
+  name: string;
+  enabled: boolean;
+  workflow_pattern: string;
+  check_pattern: string;
+  branch_prefix: string;
+  launcher: string;
+  instruction_template: string;
+  max_retries: number;
+  cooldown_secs: number;
+  labels: string[];
+  auto_launch: boolean;
+}
+
+/** Mirrors `CiFixLaneLaunchSpec` in src-tauri/src/github/ci_watch_playbook.rs. */
+export interface CiFixLaneLaunchSpec {
+  playbook_id: string;
+  task_id: string;
+  task_title: string;
+  repo_path: string;
+  branch: string;
+  base_sha: string;
+  launcher: string;
+  prompt: string;
+  attempt_number: number;
+  remaining_retries: number;
+  labels: string[];
+  acceptance_criteria: string[];
+  snippet: FramedCiLogSnippet;
+}
+
+/** Mirrors `PlaybookSkipReason` in src-tauri/src/github/ci_watch_playbook.rs. */
+export type PlaybookSkipReason =
+  | { kind: "not_a_failure"; outcome: RunOutcome }
+  | { kind: "no_matching_playbook" }
+  | { kind: "invalid_or_empty_branch" }
+  | { kind: "retry_budget_exhausted"; attempts: number; max_retries: number }
+  | { kind: "cooldown_active"; retry_after_secs: number }
+  | { kind: "duplicate_head_sha"; head_sha: string };
+
+/** Mirrors `PlaybookEvaluation` in src-tauri/src/github/ci_watch_playbook.rs. */
+export type PlaybookEvaluation =
+  | ({ decision: "trigger" } & CiFixLaneLaunchSpec)
+  | ({ decision: "skip" } & PlaybookSkipReason);
+
+/** Mirrors `PlaybookRetryRecord` in src-tauri/src/github/ci_watch_playbook.rs. */
+export interface PlaybookRetryRecord {
+  attempts: number;
+  last_triggered_at_secs?: number | null;
+  last_head_sha?: string | null;
+  last_run_id?: number | null;
+}
+
+/** Mirrors `RunPlaybookEvaluation` in src-tauri/src/github/ci_watch_playbook.rs. */
+export interface RunPlaybookEvaluation {
+  run_id: number;
+  auto_launch: boolean;
+  evaluation: PlaybookEvaluation;
+}
+
+/** Mirrors `CiPlaybookState` in src-tauri/src/github/ci_watch_playbook.rs. */
+export interface CiPlaybookState {
+  playbooks: CiAutoFixPlaybook[];
+  history: Record<string, PlaybookRetryRecord>;
+}
+
+/** Mirrors `CiFixLaneLaunchResult` in src-tauri/src/github/ci_watch_playbook.rs. */
+export interface CiFixLaneLaunchResult {
+  launched: boolean;
+  target: string;
+  worktree_path?: string | null;
+  branch: string;
+  prompt: string;
+  task_title: string;
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */

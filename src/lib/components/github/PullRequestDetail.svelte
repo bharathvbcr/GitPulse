@@ -14,7 +14,7 @@
   import { describeFailure } from "../../ui/copy/describeFailure";
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
-  import { verdictLabel } from "../../stores/harnessStore";
+  import { verdictLabel, type Guarded } from "../../stores/harnessStore";
   import {
     checkoutPullRequestInPlace,
     confirmAndRunPrAction,
@@ -22,9 +22,17 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+    PullRequestReviewThread,
+    PullRequestReviewThreadsReport,
+  } from "../../github/types";
+  import { buildPrTriageQueue, formatTriageBlockersForAgent, type PrTriageBlocker } from "../../github/prTriage";
   import { shortHash } from "../../format";
-  import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import UnifiedPatchView, { type PatchFocusAnchor } from "../UnifiedPatchView.svelte";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -45,6 +53,7 @@
     number,
     slug,
     locked = false,
+    initialTab = "overview",
     onChanged,
     onCheckedOut,
     onWorktreeOpened,
@@ -55,6 +64,8 @@
     slug: string;
     /** A list-row checkout or worktree open is already in flight. */
     locked?: boolean;
+    /** Which tab to open initially (e.g. `"triage"` from the PR row quick action). */
+    initialTab?: "overview" | "triage" | "files";
     /**
      * Called after an action succeeded, so the list can reload, with what the
      * action reported. The confirmation is the caller's to show: a merged pull
@@ -73,6 +84,13 @@
   let detail = $state<PullRequestDetail | null>(null);
   let loadError = $state<string | null>(null);
   let actionError = $state<string | null>(null);
+  let reviewThreads = $state<PullRequestReviewThread[]>([]);
+  let threadsLoading = $state(false);
+  let threadsError = $state<string | null>(null);
+  let resolvingThreadId = $state<string | null>(null);
+  let deselectedBlockerIds = $state<Record<string, boolean>>({});
+  let focusAnchor = $state<PatchFocusAnchor | null>(null);
+  let focusSeq = 0;
   let busy = $state(false);
   let reviewBody = $state("");
   let mergeMethod = $state<PrMergeMethod>("squash");
@@ -90,6 +108,27 @@
     return () => onBusyChange?.(false);
   });
 
+  async function loadThreads(guard: AsyncGuard) {
+    threadsLoading = true;
+    threadsError = null;
+    try {
+      const report = await invoke<PullRequestReviewThreadsReport>("cmd_github_pr_review_threads", {
+        repoPath,
+        number,
+      });
+      if (guard.isLive()) {
+        reviewThreads = report.threads ?? [];
+        threadsError = report.error ?? null;
+      }
+    } catch (error) {
+      if (guard.isLive()) {
+        threadsError = failure("load", `review threads for #${number}`, error);
+      }
+    } finally {
+      if (guard.isLive()) threadsLoading = false;
+    }
+  }
+
   async function load() {
     inflight?.cancel();
     const guard = createAsyncGuard();
@@ -97,7 +136,10 @@
     loadError = null;
     try {
       const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
-      if (guard.isLive()) detail = next;
+      if (guard.isLive()) {
+        detail = next;
+        void loadThreads(guard);
+      }
     } catch (error) {
       if (guard.isLive()) loadError = failure("load", `#${number}`, error);
     }
@@ -171,7 +213,7 @@
       `Merged #${number}.`,
     );
   }
-  let activeTab = $state<"overview" | "files">("overview");
+  let activeTab = $state<"overview" | "triage" | "files">("overview");
   let diff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
@@ -181,6 +223,92 @@
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  const triageBlockers = $derived(
+    buildPrTriageQueue({
+      checks: detail?.checks ?? [],
+      threads: reviewThreads,
+      localComments: prComments,
+    }),
+  );
+  const selectedTriageBlockers = $derived(
+    triageBlockers.filter((item) => !deselectedBlockerIds[item.id]),
+  );
+
+  function toggleBlockerSelected(id: string, checked: boolean) {
+    deselectedBlockerIds = { ...deselectedBlockerIds, [id]: !checked };
+  }
+
+  function selectAllBlockers() {
+    deselectedBlockerIds = {};
+  }
+
+  function clearBlockerSelection() {
+    const next: Record<string, boolean> = {};
+    for (const item of triageBlockers) next[item.id] = true;
+    deselectedBlockerIds = next;
+  }
+
+  function jumpToBlocker(blocker: PrTriageBlocker) {
+    if (!blocker.filePath) return;
+    focusSeq += 1;
+    focusAnchor = {
+      filePath: blocker.filePath,
+      lineNumber: blocker.line ?? 1,
+      seq: focusSeq,
+    };
+    activeTab = "files";
+    void loadDiff();
+  }
+
+  async function resolveReviewThread(threadId: string) {
+    if (resolvingThreadId) return;
+    resolvingThreadId = threadId;
+    actionError = null;
+    try {
+      const result = await invoke<Guarded<boolean>>(
+        "cmd_github_resolve_review_thread",
+        { repoPath, threadId },
+      );
+      reviewThreads = reviewThreads.map((t) =>
+        t.id === threadId ? { ...t, is_resolved: result.output || true } : t,
+      );
+      toastStore.success(
+        withVerdict("Resolved review thread.", result.policy),
+      );
+    } catch (error) {
+      actionError = failure("resolve", "the review thread", error);
+    } finally {
+      resolvingThreadId = null;
+    }
+  }
+
+  async function sendSelectedBlockers(target: "terminal" | "mavi") {
+    if (selectedTriageBlockers.length === 0 || sendingComments) return;
+    sendingComments = true;
+    try {
+      const prompt = formatTriageBlockersForAgent(selectedTriageBlockers, {
+        prNumber: number,
+        title: detail?.title,
+        headRef: detail?.head_ref,
+      });
+      if (!prompt) return;
+      if (target === "mavi") {
+        composeMaviThread(prompt);
+        toastStore.success(
+          `Opened Mavi composer with ${selectedTriageBlockers.length} PR blocker${selectedTriageBlockers.length === 1 ? "" : "s"}.`,
+        );
+      } else {
+        const sent = await sendToAgentFromPage(prompt, repoPath);
+        if (sent) {
+          toastStore.success(
+            `Sent ${selectedTriageBlockers.length} PR blocker${selectedTriageBlockers.length === 1 ? "" : "s"} to agent.`,
+          );
+        }
+      }
+    } finally {
+      sendingComments = false;
+    }
+  }
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
@@ -235,19 +363,21 @@
     }
   }
 
-  function selectTab(tab: "overview" | "files") {
+  function selectTab(tab: "overview" | "triage" | "files") {
     activeTab = tab;
     if (tab === "files") void loadDiff();
   }
 
   $effect(() => {
-    void `${repoPath}:${number}`;
+    void `${repoPath}:${number}:${initialTab}`;
     diffGuard?.cancel();
-    activeTab = "overview";
+    activeTab = initialTab;
     diff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    deselectedBlockerIds = {};
+    focusAnchor = null;
     return () => {
       diffGuard?.cancel();
     };
@@ -302,6 +432,25 @@
         type="button"
         role="tab"
         class="gp-seg-btn px-2! text-micro"
+        aria-selected={activeTab === "triage"}
+        data-active={activeTab === "triage" ? "true" : "false"}
+        data-testid="pr-triage-tab"
+        onclick={() => selectTab("triage")}
+      >
+        {#if macos && activeTab === "triage"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "pr-detail-view" }}
+            out:sendSelection={{ key: "pr-detail-view" }}
+          ></span>
+        {/if}
+        <span>Triage ({triageBlockers.length})</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn px-2! text-micro"
         aria-selected={activeTab === "files"}
         data-active={activeTab === "files" ? "true" : "false"}
         onclick={() => selectTab("files")}
@@ -317,7 +466,150 @@
         <span>Files ({detail.changed_files})</span>
       </button>
     </div>
-    {#if activeTab === "files"}
+    {#if activeTab === "triage"}
+      <div class="space-y-2" data-testid="pr-triage-queue">
+        {#if threadsError}
+          <div class="gp-notice" data-tone="unknown" role="status">
+            <span>{threadsError}</span>
+          </div>
+        {/if}
+        {#if threadsLoading && triageBlockers.length === 0}
+          <Skeleton variant="text" count={3} />
+        {:else if triageBlockers.length === 0}
+          <div class="rounded-lg border border-edge bg-surface/60 px-3 py-2 text-meta text-textMuted">
+            No failing CI checks, unresolved review threads, or local draft comments on #{number}.
+          </div>
+        {:else}
+          <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro">
+            <span class="gp-chip" data-tone="accent">
+              {selectedTriageBlockers.length}/{triageBlockers.length} selected
+            </span>
+            <button
+              type="button"
+              class="gp-btn"
+              data-variant="primary"
+              data-size="sm"
+              disabled={sendingComments || selectedTriageBlockers.length === 0}
+              data-testid="pr-triage-send-agent"
+              onclick={() => void sendSelectedBlockers("terminal")}
+            >
+              Send selected to agent
+            </button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={sendingComments || selectedTriageBlockers.length === 0}
+              data-testid="pr-triage-send-mavi"
+              onclick={() => void sendSelectedBlockers("mavi")}
+            >
+              Send to Mavi
+            </button>
+            <button
+              type="button"
+              class="gp-btn ml-auto"
+              data-variant="ghost"
+              data-size="sm"
+              onclick={selectAllBlockers}
+            >
+              Select all
+            </button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-variant="ghost"
+              data-size="sm"
+              onclick={clearBlockerSelection}
+            >
+              Clear
+            </button>
+          </div>
+
+          <div class="space-y-1.5">
+            {#each triageBlockers as blocker (blocker.id)}
+              {@const checked = !deselectedBlockerIds[blocker.id]}
+              <div
+                class="rounded-lg border border-edge bg-surface/70 px-2.5 py-2 flex items-start gap-2"
+                data-testid="pr-triage-blocker"
+                data-kind={blocker.kind}
+              >
+                <div class="pt-0.5">
+                  <Checkbox
+                    ariaLabel={`Select blocker ${blocker.title}`}
+                    {checked}
+                    onchange={(next) => toggleBlockerSelected(blocker.id, next)}
+                  />
+                </div>
+                <div class="min-w-0 flex-1 space-y-0.5">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span
+                      class="gp-chip"
+                      data-tone={blocker.kind === "ci_check" ? "danger" : blocker.kind === "review_thread" ? "warn" : "accent"}
+                    >
+                      {blocker.kind === "ci_check" ? "CI check" : blocker.kind === "review_thread" ? "GitHub thread" : "Local draft"}
+                    </span>
+                    {#if blocker.filePath}
+                      <button
+                        type="button"
+                        class="font-mono text-micro text-accent hover:underline truncate text-left"
+                        data-testid="pr-triage-jump"
+                        onclick={() => jumpToBlocker(blocker)}
+                      >
+                        {blocker.title}
+                      </button>
+                    {:else}
+                      <span class="font-mono text-micro text-textPrimary truncate">{blocker.title}</span>
+                    {/if}
+                    {#if blocker.author}
+                      <span class="text-micro text-textMuted">@{blocker.author}</span>
+                    {/if}
+                    {#if blocker.outdated}
+                      <span class="gp-chip" data-tone="neutral">outdated</span>
+                    {/if}
+                  </div>
+                  <p class="text-micro text-textPrimary/90 whitespace-pre-wrap break-words">{blocker.summary}</p>
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  {#if blocker.filePath}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      onclick={() => jumpToBlocker(blocker)}
+                    >
+                      Jump
+                    </button>
+                  {/if}
+                  {#if blocker.threadId}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={resolvingThreadId !== null}
+                      data-testid="pr-triage-resolve"
+                      onclick={() => blocker.threadId && void resolveReviewThread(blocker.threadId)}
+                    >
+                      {resolvingThreadId === blocker.threadId ? "Resolving…" : "Resolve"}
+                    </button>
+                  {/if}
+                  {#if blocker.localCommentId}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-variant="ghost"
+                      data-size="sm"
+                      onclick={() => blocker.localCommentId && removePrComment(blocker.localCommentId)}
+                    >
+                      Remove
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {:else if activeTab === "files"}
       {#if diffLoading && !diff}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
@@ -369,6 +661,7 @@
           totalBytes={diff.total_bytes}
           emptyMessage="No textual file changes in this pull request."
           comments={prComments}
+          {focusAnchor}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
         />

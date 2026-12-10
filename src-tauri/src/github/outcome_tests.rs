@@ -349,6 +349,7 @@ fn went_red_reports_only_failures_and_nothing_for_an_unchecked_report() {
         truncated: false,
         error: None,
         went_red: Vec::new(),
+        playbook_evaluations: Vec::new(),
     };
     assert!(went_red(
         &report(vec![moving(1), moving(2), moving(3), moving(4)], true),
@@ -381,6 +382,7 @@ fn repo_report(repo: &str, runs: Vec<WorkflowRunInfo>) -> GitHubRunsReport {
         truncated: false,
         error: None,
         went_red: Vec::new(),
+        playbook_evaluations: Vec::new(),
     }
 }
 

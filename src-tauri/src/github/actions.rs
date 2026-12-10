@@ -242,6 +242,48 @@ pub fn cancel_workflow_run(
     run_gh_in(repo_path, &args)
 }
 
+/// The exact argv for fetching failed logs of a workflow run (`gh run view <id> --log-failed`).
+pub fn run_failed_log_argv(remote: &GitHubRepoRef, run_id: u64) -> Result<Vec<String>, String> {
+    validate_run_id(run_id)?;
+    let mut args = vec![
+        "gh".to_string(),
+        "run".to_string(),
+        "view".to_string(),
+        run_id.to_string(),
+        "--log-failed".to_string(),
+    ];
+    args.extend(super::gh_repo_flags(remote));
+    Ok(args)
+}
+
+/// Runs `gh run view <run_id> --log-failed` pinned to `remote` and returns raw stdout.
+pub fn fetch_run_failed_log_raw(
+    repo_path: &str,
+    remote: &GitHubRepoRef,
+    run_id: u64,
+) -> Result<String, CommandError> {
+    let args = run_failed_log_argv(remote, run_id)?;
+    run_gh_in(repo_path, &args)
+}
+
+/// Fetches failed workflow run logs and returns a sanitized, secret-redacted,
+/// untrusted-delimited snippet bounded to `MAX_CI_LOG_SNIPPET_BYTES`.
+pub fn fetch_run_failed_log(
+    repo_path: &str,
+    run_id: u64,
+) -> Result<super::ci_watch_playbook::FramedCiLogSnippet, CommandError> {
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let raw = fetch_run_failed_log_raw(repo_path, &remote, run_id)?;
+    Ok(super::ci_watch_playbook::extract_framed_log_snippet(
+        &raw,
+        super::ci_watch_playbook::MAX_CI_LOG_SNIPPET_BYTES,
+    ))
+}
+
 /// Run ids are positive database ids; zero would be a fabricated target.
 fn validate_run_id(run_id: u64) -> Result<(), String> {
     if run_id == 0 {
@@ -440,8 +482,30 @@ mod tests {
             trigger_workflow_argv(&r, "ci.yml", "main").unwrap(),
             rerun_run_argv(&r, 1).unwrap(),
             cancel_run_argv(&r, 1).unwrap(),
+            run_failed_log_argv(&r, 1).unwrap(),
         ] {
             assert_eq!(argv.first().map(String::as_str), Some("gh"));
         }
+    }
+
+    #[test]
+    fn run_failed_log_argv_pins_repo_and_rejects_zero_id() {
+        let ghes = remote("acme.ghe.com");
+        assert_eq!(
+            run_failed_log_argv(&ghes, 99).unwrap(),
+            vec![
+                "gh",
+                "run",
+                "view",
+                "99",
+                "--log-failed",
+                "--repo",
+                "acme.ghe.com/acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            run_failed_log_argv(&remote("github.com"), 0).unwrap_err(),
+            "Invalid workflow run id"
+        );
     }
 }
