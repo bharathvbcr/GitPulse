@@ -1236,9 +1236,9 @@
       <aside
         data-blame-line-history-drawer
         aria-label="Line history for lines {selectedRange.start} to {selectedRange.end}"
-        class="w-96 max-w-[45%] shrink-0 border-l border-border bg-surface flex flex-col min-h-0 font-sans"
+        class="w-96 max-w-[45%] shrink-0 bg-surface flex flex-col min-h-0 font-sans"
       >
-        <div class="px-3 py-2 border-b border-border flex items-center justify-between gap-2 shrink-0">
+        <div class="px-3 py-2 flex items-center justify-between gap-2 shrink-0">
           <div class="min-w-0">
             <div class="text-xs font-medium text-textPrimary truncate">
               Line History · L{selectedRange.start}{selectedRange.end !== selectedRange.start ? `–${selectedRange.end}` : ""}
@@ -1272,8 +1272,8 @@
               <p class="text-meta text-textMuted px-1">No commits found for this line range.</p>
             {:else}
               {#each lineHistoryReport.entries as entry (entry.id)}
-                <article class="rounded border border-border/70 bg-background/60 overflow-hidden" data-line-history-entry={entry.id}>
-                  <div class="px-2.5 py-1.5 border-b border-border/50 flex items-center justify-between gap-2">
+                <article class="rounded border border-edge bg-background/60 overflow-hidden" data-line-history-entry={entry.id}>
+                  <div class="px-2.5 py-1.5 bg-surface/60 flex items-center justify-between gap-2">
                     <button
                       type="button"
                       class="font-mono text-micro text-accent hover:underline font-semibold shrink-0"
@@ -1289,7 +1289,7 @@
                     {entry.summary || "(no message)"}
                   </div>
                   {#if entry.patch}
-                    <pre class="px-2 py-1.5 text-micro font-mono overflow-x-auto bg-background/90 border-t border-border/40 leading-relaxed select-text">{#each entry.patch.split("\n") as patchLine}<div class={patchLine.startsWith("+") && !patchLine.startsWith("+++") ? "text-success" : patchLine.startsWith("-") && !patchLine.startsWith("---") ? "text-danger" : patchLine.startsWith("@@") ? "text-accent" : "text-textMuted"}>{patchLine}</div>{/each}</pre>
+                    <pre class="px-2 py-1.5 text-micro font-mono overflow-x-auto bg-background/90 leading-relaxed select-text">{#each entry.patch.split("\n") as patchLine}<div class={patchLine.startsWith("+") && !patchLine.startsWith("+++") ? "text-success" : patchLine.startsWith("-") && !patchLine.startsWith("---") ? "text-danger" : patchLine.startsWith("@@") ? "text-accent" : "text-textMuted"}>{patchLine}</div>{/each}</pre>
                   {/if}
                 </article>
               {/each}

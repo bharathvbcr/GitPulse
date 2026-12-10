@@ -9026,7 +9026,7 @@
             {#if rateLimitResumeStore.forSession(backendSessionIdByTabId[tab.id])}
               {@const paneResume = rateLimitResumeStore.forSession(backendSessionIdByTabId[tab.id])!}
               <div
-                class="terminal-rate-limit-strip shrink-0 px-2.5 py-1 flex items-center gap-2 text-micro border-b border-warn/25 bg-warn/10 text-textPrimary"
+                class="terminal-rate-limit-strip shrink-0 px-2.5 py-1 flex items-center gap-2 text-micro bg-warn/10 text-textPrimary"
                 data-testid="terminal-rate-limit-strip"
                 role="status"
                 aria-live="polite"
@@ -9036,7 +9036,7 @@
                   <span class="font-medium text-warn">{providerLabel(paneResume.provider)}</span>
                   · Auto-resume in
                   <span class="font-mono tabular-nums font-semibold text-warn">{formatCountdown(paneResume.resume_at_ms, rateLimitNow)}</span>
-                  <span class="text-textMuted"> · Attempt {paneResume.attempt}/{paneResume.max_attempts}</span>
+                  <span class="text-textMuted"> · Resume {paneResume.attempt}/{paneResume.max_attempts}</span>
                 </span>
                 <span class="flex-1"></span>
                 <button
