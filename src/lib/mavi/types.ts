@@ -35,6 +35,10 @@ export interface MaviSummary {
   readonly exit_ok: boolean;
   /** How the last turn ended: "ok", "failed" or "interrupted"; null before any. */
   readonly last_turn: string | null;
+  /** True while a transient SSH transport drop is being reconnected. */
+  readonly reconnecting: boolean;
+  /** True when the session lives in the persistent `waylode-mavid` daemon. */
+  readonly hosted?: boolean;
 }
 
 export interface MaviEntry {

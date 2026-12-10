@@ -580,6 +580,34 @@ function onMavi(state: ThreadState, line: Json): void {
         if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";
       }
       break;
+    case "mavi_reconnecting": {
+      state.activity = null;
+      for (const item of state.items) {
+        if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";
+        if (item.kind === "tool" && item.status === "running" && !item.background) item.status = "interrupted";
+        if (item.kind === "assistant" || item.kind === "thinking") item.streaming = false;
+      }
+      const attempt = num(line.attempt);
+      const max = num(line.max);
+      const detail = attempt !== null && max !== null ? ` (attempt ${attempt} of ${max})` : "";
+      push(state, {
+        kind: "notice",
+        id: `reconnecting:${uid(state)}`,
+        turn: state.turn,
+        tone: "warn",
+        text: `SSH connection dropped. Reconnecting${detail}…`,
+      });
+      break;
+    }
+    case "mavi_reconnected":
+      push(state, {
+        kind: "notice",
+        id: `reconnected:${uid(state)}`,
+        turn: state.turn,
+        tone: "info",
+        text: "SSH connection restored.",
+      });
+      break;
     case "mavi_turn_files":
       state.turnFiles[num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase] = {
         available: line.available === true,

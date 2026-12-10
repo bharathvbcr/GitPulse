@@ -28,10 +28,11 @@ use std::collections::HashSet;
 use std::path::Path;
 
 /// Hard-denylisted suite binary stems that are never frozen under any config.
-pub const SUITE_BINARIES: [&str; 7] = [
+pub const SUITE_BINARIES: [&str; 8] = [
     "waylode",
     "wayloded",
     "waylode-ptyd",
+    "waylode-mavid",
     "waylode-mcp",
     "waylode-hook",
     "devmap",

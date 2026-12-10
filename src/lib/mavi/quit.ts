@@ -20,12 +20,14 @@ export interface MaviAtRisk {
 
 export function maviQuitRisks(
   records: readonly ThreadRecord[],
-  summaryOf: (record: ThreadRecord) => Pick<MaviSummary, "phase"> | null,
+  summaryOf: (record: ThreadRecord) => (Pick<MaviSummary, "phase"> & Partial<Pick<MaviSummary, "hosted">>) | null,
   queuedOf: (record: ThreadRecord) => number = () => 0,
 ): MaviAtRisk[] {
   return records
     .filter((record) => {
-      const phase = summaryOf(record)?.phase;
+      const summary = summaryOf(record);
+      if (summary?.hosted) return false;
+      const phase = summary?.phase;
       return phase === "working" || phase === "approval";
     })
     .map((record) => {

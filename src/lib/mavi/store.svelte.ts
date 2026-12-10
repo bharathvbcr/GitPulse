@@ -446,7 +446,9 @@ class MaviStore {
       }
       // Status lines arrive often; storage is written only when a record moved.
       if (changed) this.#persist();
-      if (summary.phase === "idle" || summary.phase === "ready") void this.#flushQueue(record.key);
+      if (!summary.reconnecting && (summary.phase === "idle" || summary.phase === "ready")) {
+        void this.#flushQueue(record.key);
+      }
       if (summary.phase === "ended") this.#returnQueue(record.key);
     }
   }

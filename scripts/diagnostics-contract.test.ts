@@ -55,6 +55,7 @@ describe("every shipped binary is wired for diagnostics", () => {
     expect(binaries.map((b) => b.name).sort()).toEqual([
       "waylode",
       "waylode-hook",
+      "waylode-mavid",
       "waylode-mcp",
       "waylode-ptyd",
       "wayloded",

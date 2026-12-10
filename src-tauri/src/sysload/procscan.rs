@@ -2166,6 +2166,7 @@ impl Scanner {
                 | "waylode-mcp"
                 | "waylode-hook"
                 | "waylode-ptyd"
+                | "waylode-mavid"
                 | "gitpulse"
                 | "gitpulsed"
                 | "gitpulse-mcp"

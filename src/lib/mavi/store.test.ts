@@ -98,6 +98,7 @@ function summary(id: string, extra: Record<string, unknown> = {}): MaviSummary {
     last_activity_ms: 1,
     exit: null,
     exit_ok: true,
+    reconnecting: false,
     last_turn: null,
     ...extra,
   } as MaviSummary;
@@ -874,5 +875,46 @@ describe("maviStore panes and shared context", () => {
       ],
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+  });
+
+  it("holds queued messages while reconnecting and flushes them once reconnected", async () => {
+    const store = await freshStore();
+    const key = await store.create({
+      target: { kind: "ssh", host: "gpu", dir: "~/work" },
+      mode: "ask",
+      firstMessage: "first turn",
+    });
+    expect(host.sent).toHaveLength(1);
+
+    // Move session to working and enqueue a follow-up turn.
+    host.status!(summary("s1", { target: { kind: "ssh", host: "gpu", dir: "~/work" }, phase: "working" }));
+    await store.send(key, "queued during disconnect");
+    expect(store.queues[key]).toEqual(["queued during disconnect"]);
+    expect(host.sent).toHaveLength(1);
+
+    // SSH drops and enters reconnecting while phase transitions to idle: queue must NOT flush.
+    host.status!(
+      summary("s1", {
+        target: { kind: "ssh", host: "gpu", dir: "~/work" },
+        phase: "idle",
+        reconnecting: true,
+      }),
+    );
+    await Promise.resolve();
+    expect(store.queues[key]).toEqual(["queued during disconnect"]);
+    expect(host.sent).toHaveLength(1);
+    expect(store.errors[key]).toBeUndefined();
+
+    // Once reconnected (reconnecting: false, phase: idle), the queued turn flushes.
+    host.status!(
+      summary("s1", {
+        target: { kind: "ssh", host: "gpu", dir: "~/work" },
+        phase: "idle",
+        reconnecting: false,
+      }),
+    );
+    await vi.waitFor(() => expect(host.sent).toHaveLength(2));
+    expect(host.sent[1]).toMatchObject({ id: "s1", text: "queued during disconnect" });
+    expect(store.queues[key] ?? []).toEqual([]);
   });
 });
