@@ -7,6 +7,7 @@
     summarizeVelocity,
   } from "../github/prVelocity";
   import type { WorkflowsReport, GitHubContext } from "../github/types";
+  import type { ForgeRepoRef } from "../forge/client";
   import { notePullRequests } from "../github/pullRequestReads";
 
 
@@ -16,6 +17,7 @@
   // refresh them in place.
   const ctxCache = createRepoPanelCache<GitHubContext>();
   const workflowsCache = createRepoPanelCache<WorkflowsReport>();
+  const forgeCache = createRepoPanelCache<{ ref: ForgeRepoRef | null }>();
 </script>
 
 <script lang="ts">
@@ -113,28 +115,62 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
-  import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import {
+    discoverForgeRemote,
+    forgeKindLabel,
+    forgePrNoun,
+    loadForgeContext,
+  } from "../forge/client";
 
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
   let forgeModalMounted = $state(false);
   let discoveredForge = $state<ForgeRepoRef | null>(null);
+  let discoveredForgeRepo: string | null = null;
+  const isNonGitHub = $derived(!!discoveredForge && discoveredForge.kind !== "git_hub");
+  const forgeLabel = $derived(discoveredForge ? forgeKindLabel(discoveredForge.kind) : "GitHub");
+  const prNounLower = $derived(
+    discoveredForge ? forgePrNoun(discoveredForge.kind).toLowerCase() : "pull request",
+  );
+  const forgeIssuesNewUrl = $derived.by(() => {
+    if (!isNonGitHub || !ctx?.html_url || !discoveredForge) return "";
+    return discoveredForge.kind === "git_lab"
+      ? `${ctx.html_url}/-/issues/new`
+      : `${ctx.html_url}/issues/new`;
+  });
+  const forgePipelinesUrl = $derived.by(() => {
+    if (!isNonGitHub || !ctx?.html_url || !discoveredForge) return "";
+    return discoveredForge.kind === "git_lab"
+      ? `${ctx.html_url}/-/pipelines`
+      : `${ctx.html_url}/pipelines`;
+  });
   $effect(() => {
     if (forgeModalOpen) forgeModalMounted = true;
   });
-  $effect(() => {
-    const repo = $currentRepoPath;
-    if (!repo) {
-      discoveredForge = null;
-      return;
+
+  async function resolveForge(repo: string): Promise<ForgeRepoRef | null> {
+    if (discoveredForgeRepo === repo) return discoveredForge;
+    const cached = forgeCache.get(repo);
+    if (cached !== undefined) {
+      if ($currentRepoPath === repo) {
+        discoveredForge = cached.ref;
+        discoveredForgeRepo = repo;
+      }
+      return cached.ref;
     }
-    void discoverForgeRemote(repo).then(
-      (ref) => {
-        if ($currentRepoPath === repo) discoveredForge = ref;
-      },
-      () => {},
-    );
-  });
+    try {
+      const ref = await discoverForgeRemote(repo);
+      forgeCache.set(repo, { ref });
+      if ($currentRepoPath === repo) {
+        discoveredForge = ref;
+        discoveredForgeRepo = repo;
+      }
+      return ref;
+    } catch {
+      forgeCache.set(repo, { ref: null });
+      return null;
+    }
+  }
 
   const BACKGROUND_REFRESH_MS = 60_000;
   const macos = isMacOS();
@@ -338,6 +374,7 @@
    * another's name.
    */
   async function pollRunsOnce(repo: string): Promise<boolean> {
+    if (isNonGitHub) return false;
     try {
       const report = await invoke<GitHubRunsReport>("cmd_github_runs", { repoPath: repo });
       if ($repoStore.currentPath !== repo) return false;
@@ -461,7 +498,13 @@
     inflight = guard;
     loading = true;
     try {
-      const next = await readGitHubContext<GitHubContext>(repo, { force });
+      const cachedForge = forgeCache.get(repo);
+      const forge = cachedForge !== undefined ? cachedForge.ref : await resolveForge(repo);
+      if (!guard.isLive()) return;
+      const next =
+        forge && forge.kind !== "git_hub"
+          ? await loadForgeContext(forge)
+          : await readGitHubContext<GitHubContext>(repo, { force });
       // Row 2's glance reads the branch's pull request from here; a failed
       // read is not recorded (pullRequestReads.ts).
       notePullRequests(repo, next);
@@ -511,7 +554,10 @@
     if (quietRefreshing || loading || $repoStore.currentPath !== repo) return;
     quietRefreshing = true;
     try {
-      const next = await readGitHubContext<GitHubContext>(repo, { force: false });
+      const next =
+        discoveredForge && discoveredForge.kind !== "git_hub"
+          ? await loadForgeContext(discoveredForge)
+          : await readGitHubContext<GitHubContext>(repo, { force: false });
       // The glance's pull-request read is per repository, so it is recorded
       // even when the screen has moved on; a failed read is not recorded.
       notePullRequests(repo, next);
@@ -552,6 +598,13 @@
     workflowsInflight = guard;
     workflowsLoading = true;
     try {
+      const cachedForge = forgeCache.get(repo);
+      const forge = cachedForge !== undefined ? cachedForge.ref : await resolveForge(repo);
+      if (!guard.isLive()) return;
+      if (forge && forge.kind !== "git_hub") {
+        workflows = null;
+        return;
+      }
       const next = await invoke<WorkflowsReport>("cmd_github_workflows", { repoPath: repo });
       if (!guard.isLive()) return;
       workflows = next;
@@ -680,12 +733,22 @@
       // Dispatch ref is repo-scoped: default to the checked-out branch.
       dispatchRef = branch ?? "";
       if (!repo) {
+        discoveredForge = null;
+        discoveredForgeRepo = null;
         inflight?.cancel();
         workflowsInflight?.cancel();
         ciInflight?.cancel();
         loading = false;
         workflowsLoading = false;
         return undefined;
+      }
+      const cachedForge = forgeCache.get(repo);
+      if (cachedForge !== undefined) {
+        discoveredForge = cachedForge.ref;
+        discoveredForgeRepo = repo;
+      } else if (discoveredForgeRepo !== repo) {
+        discoveredForge = null;
+        discoveredForgeRepo = null;
       }
       void loadFor(repo, false);
       void loadWorkflowsFor(repo);
@@ -765,14 +828,18 @@
     }
   }
 
-  async function checkoutPr(number: number) {
+  async function checkoutPr(number: number, headRef?: string) {
     const repo = $repoStore.currentPath;
     if (!repo || prActionsLocked) return;
     // Track per-id so concurrent checkouts cannot clobber each other's
     // spinner state; while any is running every button is disabled.
     checkingOut.add(number);
     try {
-      const result = await checkoutPullRequestInPlace(repo, number);
+      const result = await checkoutPullRequestInPlace(
+        repo,
+        number,
+        isNonGitHub && discoveredForge ? { forgeRef: discoveredForge, headRef: headRef ?? "" } : undefined,
+      );
       if ($repoStore.currentPath !== repo) return;
       await repoStore.refresh(repo);
       if ($repoStore.currentPath !== repo) return;
@@ -781,10 +848,10 @@
       // still showed the selection. The backend applies every query term,
       // so the reload answers exactly what the scheduler keys on.
       await graphStore.loadGraph(repo, $filterStore.searchQuery, $filterStore.selectedBranch);
-      actionNotice = withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy);
+      actionNotice = withVerdict(result.output || `Checked out ${prNounLower} #${number} in place.`, result.policy);
     } catch (err: unknown) {
       if ($repoStore.currentPath === repo) {
-        repoStore.setError(failure("check out", `pull request #${number}`, err));
+        repoStore.setError(failure("check out", `${prNounLower} #${number}`, err));
       }
     } finally {
       // Clear only this id unconditionally: this component remounts per repo
@@ -934,7 +1001,7 @@
             type="button"
             class="text-meta text-textMuted font-mono truncate hover:text-accent"
             onclick={() => ctx && openExternal(ctx.html_url)}
-            title="Open {ctx.owner}/{ctx.repo} on GitHub"
+            title="Open {ctx.owner}/{ctx.repo} on {forgeLabel}"
           >
             {ctx.owner}/{ctx.repo}
           </button>
@@ -952,7 +1019,7 @@
       {/if}
     {/snippet}
     {#snippet actions()}
-      {#if prCreateUrl}
+      {#if prCreateUrl && !isNonGitHub}
         <button
           type="button"
           class="gp-btn"
@@ -965,9 +1032,13 @@
           </span>
         </button>
       {/if}
-      {#if ctx?.html_url}
+      {#if ctx?.html_url && !isNonGitHub}
         <button type="button" class="gp-btn" onclick={() => ctx && openExternal(`${ctx.html_url}/actions`)}>
           Actions
+        </button>
+      {:else if forgePipelinesUrl}
+        <button type="button" class="gp-btn" onclick={() => openExternal(forgePipelinesUrl)}>
+          Pipelines
         </button>
       {/if}
       <button type="button" class="gp-btn" onclick={runCiLocally} disabled={ciRunning}>
@@ -1000,21 +1071,6 @@
     {/snippet}
   </PageHeader>
   <PageBody>
-  {#if discoveredForge && discoveredForge.kind !== "git_hub"}
-    <div class="gp-notice flex items-center justify-between gap-2" data-tone="accent" data-testid="non-github-forge-banner">
-      <span class="text-meta">
-        Detected {forgeKindLabel(discoveredForge.kind)} remote <code class="font-mono">{discoveredForge.full_path}</code> on <code class="font-mono">{discoveredForge.host}</code>.
-      </span>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        onclick={() => (forgeModalOpen = true)}
-      >
-        Open {forgeKindLabel(discoveredForge.kind)} MRs
-      </button>
-    </div>
-  {/if}
   <!-- The local pipeline's own result. It used to be a full-width banner at
        the top of the page that pushed every listing down and could not be put
        away; it is a card the reader folds up or dismisses when done with it. -->
@@ -1171,7 +1227,7 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <h3 class="gp-label">Open {prNounLower}s</h3>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
@@ -1184,7 +1240,7 @@
                 data-size="sm"
                 aria-expanded={creatingPr}
                 onclick={() => (creatingPr = !creatingPr)}
-              ><Plus size={12} /> New pull request</button>
+              ><Plus size={12} /> New {prNounLower}</button>
             </div>
           </div>
           {#if creatingPr && $repoStore.currentPath}
@@ -1193,6 +1249,7 @@
               slug="{ctx.owner}/{ctx.repo}"
               headBranch={currentBranch}
               defaultBase={$repoStore.defaultBranch ?? "main"}
+              forgeRef={isNonGitHub ? discoveredForge : null}
               onCreated={(message) => { creatingPr = false; void reloadThenNotice(message); }}
               onCancel={() => (creatingPr = false)}
             />
@@ -1314,23 +1371,25 @@
                       >
                         {#if expandedPr === pr.number}<ChevronDown size={14} />{:else}<ChevronRight size={14} />{/if}
                       </button>
+                      {#if !isNonGitHub}
+                        <button
+                          type="button"
+                          onclick={() => void openPrWorktree(pr.number)}
+                          disabled={prActionsLocked}
+                          class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
+                          title={openingWorktree.has(pr.number) ? "Opening worktree…" : "Open in new worktree"}
+                          aria-label={openingWorktree.has(pr.number) ? `Opening pull request #${pr.number} in a worktree` : `Open pull request #${pr.number} in a new worktree`}
+                        >
+                          <FolderGit2 size={14} />
+                        </button>
+                      {/if}
                       <button
                         type="button"
-                        onclick={() => void openPrWorktree(pr.number)}
-                        disabled={prActionsLocked}
-                        class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={openingWorktree.has(pr.number) ? "Opening worktree…" : "Open in new worktree"}
-                        aria-label={openingWorktree.has(pr.number) ? `Opening pull request #${pr.number} in a worktree` : `Open pull request #${pr.number} in a new worktree`}
-                      >
-                        <FolderGit2 size={14} />
-                      </button>
-                      <button
-                        type="button"
-                        onclick={() => void checkoutPr(pr.number)}
+                        onclick={() => void checkoutPr(pr.number, pr.head_ref)}
                         disabled={prActionsLocked}
                         class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
                         title={checkingOut.has(pr.number) ? "Checking out…" : "Checkout in place"}
-                        aria-label={checkingOut.has(pr.number) ? `Checking out PR #${pr.number}` : `Checkout pull request #${pr.number} in place`}
+                        aria-label={checkingOut.has(pr.number) ? `Checking out PR #${pr.number}` : `Checkout ${prNounLower} #${pr.number} in place`}
                       >
                         <GitBranch size={14} />
                       </button>
@@ -1338,8 +1397,8 @@
                         type="button"
                         onclick={() => openExternal(pr.url)}
                         class="gp-icon-btn"
-                        title="Open on GitHub"
-                        aria-label={`Open PR #${pr.number} on GitHub`}
+                        title="Open on {forgeLabel}"
+                        aria-label={`Open ${discoveredForge?.kind === "git_lab" ? "MR" : "PR"} #${pr.number} on ${forgeLabel}`}
                       >
                         <ExternalLink size={14} />
                       </button>
@@ -1350,6 +1409,7 @@
                       repoPath={$repoStore.currentPath}
                       number={pr.number}
                       slug="{ctx.owner}/{ctx.repo}"
+                      forgeRef={isNonGitHub ? discoveredForge : null}
                       locked={prActionsLocked}
                       onChanged={(message) => void reloadThenNotice(message)}
                       onCheckedOut={(message) => void checkedOutInPlace(message)}
@@ -1370,19 +1430,83 @@
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
             <h3 class="gp-label">Open issues</h3>
-            {#if ctx.issues.length > 3}
-              <label class="relative w-48">
-                <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
-                <input
-                  class="gp-field w-full pl-7!" data-size="sm"
-                  type="search"
-                  placeholder="Filter issues"
-                  aria-label="Filter issues"
-                  bind:value={issueQuery}
-                />
-              </label>
-            {/if}
+            <div class="flex items-center gap-2">
+              {#if isNonGitHub && forgeIssuesNewUrl}
+                <button
+                  type="button"
+                  class="gp-btn flex items-center gap-1"
+                  data-size="sm"
+                  onclick={() => openExternal(forgeIssuesNewUrl)}
+                >
+                  <ExternalLink size={12} /> New issue on {forgeLabel}
+                </button>
+              {/if}
+              {#if ctx.issues.length > 3}
+                <label class="relative w-48">
+                  <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
+                  <input
+                    class="gp-field w-full pl-7!" data-size="sm"
+                    type="search"
+                    placeholder="Filter issues"
+                    aria-label="Filter issues"
+                    bind:value={issueQuery}
+                  />
+                </label>
+              {/if}
+            </div>
           </div>
+          {#if isNonGitHub}
+            {#if c.issues_error}
+              <div class="gp-notice" data-tone="unknown" role="status">
+                Issue listing unavailable: {c.issues_error}
+              </div>
+            {:else if c.issues.length === 0 && !c.issues_truncated}
+              <EmptyState icon={CircleDot} title="No open issues" compact />
+            {:else if c.issues.length === 0}
+              <EmptyState icon={CircleDot} title="No open issues shown" compact />
+            {:else if issuesNarrowedToNothing}
+              <EmptyState
+                icon={Search}
+                title="No issue matches this filter"
+                hint="{c.issues.length} open issues are loaded."
+                compact
+                action={{ label: "Clear filter", onClick: () => (issueQuery = "") }}
+              />
+            {:else}
+              <div class="grid gap-2 @2xl:grid-cols-2">
+                {#each visibleIssues as issue (issue.number)}
+                  <div class="gp-card p-3.5 flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
+                        <CircleDot size={14} class="text-accent shrink-0" />
+                        <span class="truncate">#{issue.number} {issue.title}</span>
+                      </div>
+                      <div class="mt-1 text-meta text-textMuted font-mono">
+                        {issue.author || "unknown author"}
+                        {#if relativeAge(issue.updated_at, clockTick)}
+                          · updated {relativeAge(issue.updated_at, clockTick)}
+                        {/if}
+                        {#if issue.labels.length > 0}
+                          · {issue.labels.slice(0, 4).join(", ")}
+                        {/if}
+                      </div>
+                    </div>
+                    {#if issue.url}
+                      <button
+                        type="button"
+                        onclick={() => openExternal(issue.url)}
+                        class="gp-icon-btn shrink-0"
+                        title="Open on {forgeLabel}"
+                        aria-label={`Open issue #${issue.number} on ${forgeLabel}`}
+                      >
+                        <ExternalLink size={14} />
+                      </button>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          {:else}
           <IssueTaskActions issues={ctx.issues} onReported={() => void loadAll()}>
             {#snippet children(rowAction)}
           {#if c.issues_error}
@@ -1441,12 +1565,14 @@
           {/if}
             {/snippet}
           </IssueTaskActions>
+          {/if}
         </section>
       </div>
 
       <!-- The CI rail: what can be dispatched, what it produced, and what was
            shipped. Workflows and their runs used to sit a grid row apart. -->
       <div class="space-y-5 min-w-0">
+        {#if !isNonGitHub}
         <section>
           <h3 class="gp-label mb-2">Workflows</h3>
           {#if workflows?.error}
@@ -1518,6 +1644,7 @@
             {/if}
           {/if}
         </section>
+        {/if}
 
         <!-- Deploys sit in the CI rail beside the workflows and releases that
              produce them, rather than in a section of their own: a Firebase
@@ -1536,19 +1663,31 @@
 
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
-            <h3 class="gp-label">Workflow runs</h3>
-            {#if $repoStore.currentBranch && runs.length > 0}
-              <button
-                type="button"
-                class="gp-chip cursor-pointer"
-                data-tone={runsThisBranch ? "accent" : "neutral"}
-                aria-pressed={runsThisBranch}
-                onclick={() => (runsThisBranch = !runsThisBranch)}
-                title="Only runs whose head branch is {$repoStore.currentBranch}"
-              >
-                this branch
-              </button>
-            {/if}
+            <h3 class="gp-label">{isNonGitHub ? "Pipelines" : "Workflow runs"}</h3>
+            <div class="flex items-center gap-2">
+              {#if isNonGitHub && forgePipelinesUrl}
+                <button
+                  type="button"
+                  class="gp-btn flex items-center gap-1"
+                  data-size="sm"
+                  onclick={() => openExternal(forgePipelinesUrl)}
+                >
+                  <ExternalLink size={12} /> Open on {forgeLabel}
+                </button>
+              {/if}
+              {#if $repoStore.currentBranch && runs.length > 0}
+                <button
+                  type="button"
+                  class="gp-chip cursor-pointer"
+                  data-tone={runsThisBranch ? "accent" : "neutral"}
+                  aria-pressed={runsThisBranch}
+                  onclick={() => (runsThisBranch = !runsThisBranch)}
+                  title="Only runs whose head branch is {$repoStore.currentBranch}"
+                >
+                  this branch
+                </button>
+              {/if}
+            </div>
           </div>
           {#if failureNotice}
             <!-- Something went red while we were watching. Dismissible, and
@@ -1634,7 +1773,7 @@
                     </div>
                   </div>
                   <div class="flex items-center gap-1 shrink-0">
-                    {#if canCancelRun(run)}
+                    {#if !isNonGitHub && canCancelRun(run)}
                       <button
                         type="button"
                         onclick={() => void cancelRun(run)}
@@ -1645,7 +1784,7 @@
                       >
                         <Square size={13} />
                       </button>
-                    {:else if canRerunRun(run)}
+                    {:else if !isNonGitHub && canRerunRun(run)}
                       <button
                         type="button"
                         onclick={() => void rerunRun(run)}
@@ -1657,15 +1796,17 @@
                         <RotateCcw size={13} />
                       </button>
                     {/if}
-                    <button
-                      type="button"
-                      onclick={() => openExternal(run.url)}
-                      class="gp-icon-btn"
-                      title="Open workflow run"
-                      aria-label={`Open workflow run ${run.title || run.name}`}
-                    >
-                      <ExternalLink size={14} />
-                    </button>
+                    {#if run.url || forgePipelinesUrl}
+                      <button
+                        type="button"
+                        onclick={() => openExternal(run.url || forgePipelinesUrl)}
+                        class="gp-icon-btn"
+                        title={isNonGitHub ? `Open pipeline on ${forgeLabel}` : "Open workflow run"}
+                        aria-label={isNonGitHub ? `Open pipeline ${run.title || run.name} on ${forgeLabel}` : `Open workflow run ${run.title || run.name}`}
+                      >
+                        <ExternalLink size={14} />
+                      </button>
+                    {/if}
                   </div>
                 </div>
               {/each}
@@ -1768,11 +1909,13 @@
               <div class="mt-2 text-warn text-meta">Showing {ctx.releases.length} releases; more releases exist.</div>
             {/if}
           {/if}
-          <ReleasePublish
-            releases={ctx.releases ?? []}
-            runs={runs}
-            onPublished={(message) => void reloadThenNotice(message)}
-          />
+          {#if !isNonGitHub}
+            <ReleasePublish
+              releases={ctx.releases ?? []}
+              runs={runs}
+              onPublished={(message) => void reloadThenNotice(message)}
+            />
+          {/if}
         </section>
       </div>
     </div>

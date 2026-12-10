@@ -579,18 +579,94 @@ pub async fn cmd_forge_post_note(
     body: String,
 ) -> Result<crate::github::forge::ForgeNoteReceipt, IpcError> {
     off_thread(move || {
-        use crate::github::forge::{
-            bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
-        };
-        match repo.kind {
-            ForgeKind::GitLab => GitLabProvider::new().post_note(&repo, pr_number, &body),
-            ForgeKind::Bitbucket => BitbucketProvider::new().post_note(&repo, pr_number, &body),
-            ForgeKind::GitHub => Err(CommandError::plain(
-                "Use GitHub CLI actions for GitHub pull requests.",
-            )),
-        }
+        let provider = crate::github::forge::provider_for(repo.kind)?;
+        provider.post_note(&repo, pr_number, &body)
     })
     .await
+}
+
+/// Create a GitLab MR or Bitbucket PR via the forge REST API.
+#[tauri::command(async)]
+pub async fn cmd_forge_create_pr(
+    repo: crate::github::forge::ForgeRepoRef,
+    title: String,
+    body: String,
+    head: String,
+    base: String,
+    draft: bool,
+) -> Result<crate::github::forge::ForgePullRequest, IpcError> {
+    off_thread(move || {
+        let provider = crate::github::forge::provider_for(repo.kind)?;
+        provider.create_pull_request(&repo, &title, &body, &head, &base, draft)
+    })
+    .await
+}
+
+/// Fetch detailed metadata for a GitLab MR or Bitbucket PR.
+#[tauri::command(async)]
+pub async fn cmd_forge_pr_detail(
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+) -> Result<crate::github::PullRequestDetail, IpcError> {
+    off_thread(move || {
+        let provider = crate::github::forge::provider_for(repo.kind)?;
+        provider.get_pull_request_detail(&repo, pr_number)
+    })
+    .await
+}
+
+/// Fetch unified diff for a GitLab MR or Bitbucket PR.
+#[tauri::command(async)]
+pub async fn cmd_forge_pr_diff(
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+) -> Result<crate::github::PullRequestDiff, IpcError> {
+    off_thread(move || {
+        let provider = crate::github::forge::provider_for(repo.kind)?;
+        provider.get_pull_request_diff(&repo, pr_number)
+    })
+    .await
+}
+
+/// Submit an approval, comment, or change request on a GitLab MR or Bitbucket PR.
+#[tauri::command(async)]
+pub async fn cmd_forge_review_pr(
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+    verdict: crate::github::PrReviewVerdict,
+    body: String,
+) -> Result<String, IpcError> {
+    off_thread(move || {
+        let provider = crate::github::forge::provider_for(repo.kind)?;
+        provider.review_pull_request(&repo, pr_number, verdict, &body)
+    })
+    .await
+}
+
+/// Merge a GitLab MR or Bitbucket PR via the forge REST API.
+#[tauri::command(async)]
+pub async fn cmd_forge_merge_pr(
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+    method: crate::github::PrMergeMethod,
+    delete_branch: bool,
+    head_oid: String,
+) -> Result<String, IpcError> {
+    off_thread(move || {
+        let provider = crate::github::forge::provider_for(repo.kind)?;
+        provider.merge_pull_request(&repo, pr_number, method, delete_branch, &head_oid)
+    })
+    .await
+}
+
+/// Fetch and check out a GitLab MR or Bitbucket PR head branch locally.
+#[tauri::command(async)]
+pub async fn cmd_forge_checkout_pr(
+    repo_path: String,
+    repo: crate::github::forge::ForgeRepoRef,
+    head_ref: String,
+) -> Result<String, IpcError> {
+    off_thread(move || crate::github::forge::checkout_forge_pr(&repo_path, &repo, &head_ref)).await
 }
 
 /// Import issues from Linear GraphQL using local keychain or `LINEAR_API_KEY`.

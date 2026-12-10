@@ -1,15 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   checkoutPullRequestInPlace,
+  confirmAndRunPrAction,
   describePrAction,
   describePrWorktree,
   openPullRequestWorktree,
   type PrWorktreeOpened,
 } from "./prActions";
 import type { PullRequestDetail } from "./types";
+import type { ForgeRepoRef } from "../forge/client";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("../ipc/invoke", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
+const askConfirm = vi.hoisted(() => vi.fn(async (..._args: unknown[]) => true));
+vi.mock("../stores/modalStore", () => ({ askConfirm: (...args: unknown[]) => askConfirm(...args) }));
 
 const pr: PullRequestDetail = {
   number: 7,
@@ -159,5 +163,88 @@ describe("opening a pull request", () => {
   it("rejects with the backend's refusal and records nothing", async () => {
     invoke.mockRejectedValue(new Error("Worktree path already exists: /x"));
     await expect(openPullRequestWorktree("/repo", 7)).rejects.toThrow("already exists");
+  });
+
+  it("dispatches non-GitHub forgeRef actions to cmd_forge_* with confirmation", async () => {
+    const gitlabRef: ForgeRepoRef = {
+      kind: "git_lab",
+      host: "gitlab.com",
+      owner: "acme/core",
+      name: "app",
+      full_path: "acme/core/app",
+    };
+    const bitbucketRef: ForgeRepoRef = {
+      kind: "bitbucket",
+      host: "bitbucket.org",
+      owner: "acme",
+      name: "app",
+      full_path: "acme/app",
+    };
+
+    const mergeConfirm = describePrAction(
+      { kind: "merge", number: 7, method: "squash", delete_branch: true, head_oid: pr.head_oid },
+      "acme/core/app",
+      { pr, forgeRef: gitlabRef },
+    );
+    expect(mergeConfirm.title).toBe("Merge Merge Request");
+    expect(mergeConfirm.message).toContain("published on GitLab (acme/core/app)");
+    expect(mergeConfirm.message).toContain("Only if its head is still ccccccc");
+
+    askConfirm.mockResolvedValueOnce(true);
+    invoke.mockResolvedValueOnce({ number: 11, title: "Add MR" });
+    const created = await confirmAndRunPrAction(
+      "/repo",
+      { kind: "create", title: "Add MR", body: "desc", base: "main", draft: false },
+      "acme/core/app",
+      { headBranch: "feat/mr", forgeRef: gitlabRef },
+    );
+    expect(created?.output).toContain("!11");
+    expect(invoke).toHaveBeenLastCalledWith("cmd_forge_create_pr", {
+      repo: gitlabRef,
+      title: "Add MR",
+      body: "desc",
+      head: "feat/mr",
+      base: "main",
+      draft: false,
+    });
+
+    askConfirm.mockResolvedValueOnce(true);
+    invoke.mockResolvedValueOnce("Approved pull request #7.");
+    await confirmAndRunPrAction(
+      "/repo",
+      { kind: "review", number: 7, verdict: "approve", body: "LGTM" },
+      "acme/app",
+      { pr, forgeRef: bitbucketRef },
+    );
+    expect(invoke).toHaveBeenLastCalledWith("cmd_forge_review_pr", {
+      repo: bitbucketRef,
+      prNumber: 7,
+      verdict: "approve",
+      body: "LGTM",
+    });
+
+    askConfirm.mockResolvedValueOnce(true);
+    invoke.mockResolvedValueOnce("Merged merge request !7.");
+    await confirmAndRunPrAction(
+      "/repo",
+      { kind: "merge", number: 7, method: "squash", delete_branch: true, head_oid: pr.head_oid },
+      "acme/core/app",
+      { pr, forgeRef: gitlabRef },
+    );
+    expect(invoke).toHaveBeenLastCalledWith("cmd_forge_merge_pr", {
+      repo: gitlabRef,
+      prNumber: 7,
+      method: "squash",
+      deleteBranch: true,
+      headOid: pr.head_oid,
+    });
+
+    invoke.mockResolvedValueOnce("Checked out branch 'feat/search' from origin.");
+    await checkoutPullRequestInPlace("/repo", 7, { forgeRef: bitbucketRef, headRef: "feat/search" });
+    expect(invoke).toHaveBeenLastCalledWith("cmd_forge_checkout_pr", {
+      repoPath: "/repo",
+      repo: bitbucketRef,
+      headRef: "feat/search",
+    });
   });
 });

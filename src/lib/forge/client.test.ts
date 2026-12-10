@@ -7,14 +7,20 @@ vi.mock("../ipc/invoke", () => ({
 
 import {
   buildWorkbenchTaskFromImport,
+  checkoutForgePullRequest,
+  createForgePullRequest,
   discoverForgeRemote,
   forgeKindLabel,
   forgePrNoun,
+  getForgePullRequestDetail,
+  getForgePullRequestDiff,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
   loadForgeContext,
+  mergeForgePullRequest,
   postForgeNote,
+  reviewForgePullRequest,
   type ForgeRepoRef,
   type WorkbenchImportedTask,
 } from "./client";
@@ -76,6 +82,78 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
       jql: "project = WAY",
       email: "ada@example.com",
       limit: 10,
+    });
+  });
+
+  it("invokes the six GitLab/Bitbucket PR workflow commands with exact Rust arg names", async () => {
+    const repo: ForgeRepoRef = {
+      kind: "bitbucket",
+      host: "bitbucket.org",
+      owner: "acme",
+      name: "app",
+      full_path: "acme/app",
+    };
+
+    invokeMock.mockResolvedValueOnce({ number: 7, title: "Add tests" });
+    await createForgePullRequest(repo, {
+      title: "Add tests",
+      body: "Details",
+      head: "feat/tests",
+      base: "main",
+      draft: true,
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_create_pr", {
+      repo,
+      title: "Add tests",
+      body: "Details",
+      head: "feat/tests",
+      base: "main",
+      draft: true,
+    });
+
+    invokeMock.mockResolvedValueOnce({ number: 7 });
+    await getForgePullRequestDetail(repo, 7);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_pr_detail", {
+      repo,
+      prNumber: 7,
+    });
+
+    invokeMock.mockResolvedValueOnce({ number: 7, patch: "", truncated: false, total_bytes: 0 });
+    await getForgePullRequestDiff(repo, 7);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_pr_diff", {
+      repo,
+      prNumber: 7,
+    });
+
+    invokeMock.mockResolvedValueOnce("Approved");
+    await reviewForgePullRequest(repo, 7, "approve", "LGTM");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_review_pr", {
+      repo,
+      prNumber: 7,
+      verdict: "approve",
+      body: "LGTM",
+    });
+
+    invokeMock.mockResolvedValueOnce("Merged");
+    await mergeForgePullRequest(repo, 7, {
+      method: "squash",
+      deleteBranch: true,
+      headOid: "abc1234",
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_merge_pr", {
+      repo,
+      prNumber: 7,
+      method: "squash",
+      deleteBranch: true,
+      headOid: "abc1234",
+    });
+
+    invokeMock.mockResolvedValueOnce("Checked out");
+    await checkoutForgePullRequest("/repo", repo, "feat/tests");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_checkout_pr", {
+      repoPath: "/repo",
+      repo,
+      headRef: "feat/tests",
     });
   });
 

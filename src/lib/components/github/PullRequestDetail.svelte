@@ -36,6 +36,12 @@
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../../platform";
   import { liquidSelection } from "../../ui/transitions";
+  import {
+    forgeKindLabel,
+    getForgePullRequestDetail,
+    getForgePullRequestDiff,
+    type ForgeRepoRef,
+  } from "../../forge/client";
 
   const macos = isMacOS();
   const [sendSelection, receiveSelection] = crossfade(liquidSelection());
@@ -44,6 +50,7 @@
     repoPath,
     number,
     slug,
+    forgeRef = null,
     locked = false,
     onChanged,
     onCheckedOut,
@@ -53,6 +60,8 @@
     repoPath: string;
     number: number;
     slug: string;
+    /** Non-GitHub forge reference; when absent or GitHub, uses `cmd_github_*`. */
+    forgeRef?: ForgeRepoRef | null;
     /** A list-row checkout or worktree open is already in flight. */
     locked?: boolean;
     /**
@@ -90,13 +99,19 @@
     return () => onBusyChange?.(false);
   });
 
+  const isNonGitHub = $derived(!!forgeRef && forgeRef.kind !== "git_hub");
+  const forgeLabel = $derived(forgeRef ? forgeKindLabel(forgeRef.kind) : "GitHub");
+
   async function load() {
     inflight?.cancel();
     const guard = createAsyncGuard();
     inflight = guard;
     loadError = null;
     try {
-      const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
+      const next =
+        forgeRef && forgeRef.kind !== "git_hub"
+          ? await getForgePullRequestDetail(forgeRef, number)
+          : await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
       if (guard.isLive()) detail = next;
     } catch (error) {
       if (guard.isLive()) loadError = failure("load", `#${number}`, error);
@@ -116,7 +131,7 @@
     busy = true;
     actionError = null;
     try {
-      const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
+      const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail, forgeRef });
       if (!result) return;
       reviewBody = "";
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
@@ -137,7 +152,13 @@
     busy = true;
     actionError = null;
     try {
-      const result = await checkoutPullRequestInPlace(repoPath, number);
+      const result = await checkoutPullRequestInPlace(
+        repoPath,
+        number,
+        forgeRef && forgeRef.kind !== "git_hub"
+          ? { forgeRef, headRef: detail?.head_ref ?? "" }
+          : undefined,
+      );
       onCheckedOut(withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy));
     } catch (error) {
       actionError = failure("check out", `#${number}`, error);
@@ -223,7 +244,10 @@
     diffLoading = true;
     diffError = null;
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      const next =
+        forgeRef && forgeRef.kind !== "git_hub"
+          ? await getForgePullRequestDiff(forgeRef, number)
+          : await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
       if (guard.isLive()) {
         diff = next;
         loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
@@ -377,20 +401,22 @@
       {#if detail.body.trim()}
       <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
       {#if detail.body_truncated}
-        <div class="text-meta text-warn">The description is longer than shown here; open it on GitHub for the rest.</div>
+        <div class="text-meta text-warn">The description is longer than shown here; open it on {forgeLabel} for the rest.</div>
       {/if}
     {:else}
       <div class="text-textMuted italic">No description.</div>
     {/if}
 
     <div class="flex flex-wrap gap-1.5">
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        disabled={busy || locked}
-        onclick={() => void openInWorktree()}
-      >Open in new worktree</button>
+      {#if !isNonGitHub}
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={busy || locked}
+          onclick={() => void openInWorktree()}
+        >Open in new worktree</button>
+      {/if}
       <button
         type="button"
         class="gp-btn"

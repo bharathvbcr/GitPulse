@@ -4,8 +4,11 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, lookup_forge_token, truncate_pr_body, validate_https_api_base, ForgeIssue,
+    ForgeKind, ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+};
+use crate::github::{
+    parse_pr_diff, PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff,
 };
 use crate::ipc_error::CommandError;
 use http::Method;
@@ -120,12 +123,162 @@ impl ForgeProvider for GitLabProvider {
         let headers = [("PRIVATE-TOKEN", token.as_str(), true)];
         let resp = forge_http_request(Method::POST, url, &headers, Some(&payload))?;
         if !(200..300).contains(&resp.status) {
-            return Err(CommandError::from(format!(
-                "GitLab note post failed with HTTP {}",
-                resp.status
-            )));
+            return Err(gitlab_http_error("note post", resp.status, &resp.body));
         }
         parse_gitlab_note(&resp.body)
+    }
+
+    fn create_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        title: &str,
+        body: &str,
+        head: &str,
+        base: &str,
+        draft: bool,
+    ) -> Result<ForgePullRequest, CommandError> {
+        let title = title.trim();
+        let head = head.trim();
+        let base = base.trim();
+        if title.is_empty() {
+            return Err(CommandError::from("Merge request title cannot be empty"));
+        }
+        if head.is_empty() || base.is_empty() {
+            return Err(CommandError::from(
+                "Source and target branches are required to open a merge request",
+            ));
+        }
+        if head == base {
+            return Err(CommandError::from(
+                "Source and target branches must be different",
+            ));
+        }
+        let token = Self::auth_token(&repo.host).ok_or_else(|| {
+            CommandError::from(format!(
+                "Creating a GitLab merge request on {} requires a token in Keychain or GITLAB_TOKEN",
+                repo.host
+            ))
+        })?;
+        let url = Self::project_endpoint(repo, "merge_requests")?;
+        let payload = build_gitlab_create_payload(title, body, head, base, draft);
+        let headers = [("PRIVATE-TOKEN", token.as_str(), true)];
+        let resp = forge_http_request(Method::POST, url, &headers, Some(&payload))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(gitlab_http_error(
+                "merge request creation",
+                resp.status,
+                &resp.body,
+            ));
+        }
+        parse_gitlab_mr(&resp.body)
+    }
+
+    fn get_pull_request_detail(
+        &self,
+        repo: &ForgeRepoRef,
+        mr_iid: u64,
+    ) -> Result<PullRequestDetail, CommandError> {
+        if mr_iid == 0 {
+            return Err(CommandError::from("Invalid merge request number"));
+        }
+        let body = self.get_json(repo, &format!("merge_requests/{mr_iid}"))?;
+        parse_gitlab_mr_detail(&body)
+    }
+
+    fn get_pull_request_diff(
+        &self,
+        repo: &ForgeRepoRef,
+        mr_iid: u64,
+    ) -> Result<PullRequestDiff, CommandError> {
+        if mr_iid == 0 {
+            return Err(CommandError::from("Invalid merge request number"));
+        }
+        let body = self.get_json(repo, &format!("merge_requests/{mr_iid}/diffs?per_page=100"))?;
+        parse_gitlab_mr_diffs(mr_iid, &body)
+    }
+
+    fn review_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        mr_iid: u64,
+        verdict: PrReviewVerdict,
+        body: &str,
+    ) -> Result<String, CommandError> {
+        if mr_iid == 0 {
+            return Err(CommandError::from("Invalid merge request number"));
+        }
+        let token = Self::auth_token(&repo.host).ok_or_else(|| {
+            CommandError::from(format!(
+                "Reviewing a GitLab merge request on {} requires a token in Keychain or GITLAB_TOKEN",
+                repo.host
+            ))
+        })?;
+        let trimmed = body.trim();
+        match verdict {
+            PrReviewVerdict::Approve => {
+                let url =
+                    Self::project_endpoint(repo, &format!("merge_requests/{mr_iid}/approve"))?;
+                let headers = [("PRIVATE-TOKEN", token.as_str(), true)];
+                let payload = serde_json::json!({});
+                let resp = forge_http_request(Method::POST, url, &headers, Some(&payload))?;
+                if !(200..300).contains(&resp.status) {
+                    return Err(gitlab_http_error(
+                        "merge request approval",
+                        resp.status,
+                        &resp.body,
+                    ));
+                }
+                if !trimmed.is_empty() {
+                    self.post_note(repo, mr_iid, trimmed)?;
+                    return Ok(format!("Approved merge request !{mr_iid} with comment."));
+                }
+                Ok(format!("Approved merge request !{mr_iid}."))
+            }
+            PrReviewVerdict::Comment => {
+                self.post_note(repo, mr_iid, trimmed)?;
+                Ok(format!("Commented on merge request !{mr_iid}."))
+            }
+            PrReviewVerdict::RequestChanges => {
+                if trimmed.is_empty() {
+                    return Err(CommandError::from(
+                        "A comment is required when requesting changes",
+                    ));
+                }
+                self.post_note(repo, mr_iid, &format!("[Changes requested]\n\n{trimmed}"))?;
+                Ok(format!("Requested changes on merge request !{mr_iid}."))
+            }
+        }
+    }
+
+    fn merge_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        mr_iid: u64,
+        method: PrMergeMethod,
+        delete_branch: bool,
+        head_oid: &str,
+    ) -> Result<String, CommandError> {
+        if mr_iid == 0 {
+            return Err(CommandError::from("Invalid merge request number"));
+        }
+        let token = Self::auth_token(&repo.host).ok_or_else(|| {
+            CommandError::from(format!(
+                "Merging a GitLab merge request on {} requires a token in Keychain or GITLAB_TOKEN",
+                repo.host
+            ))
+        })?;
+        let url = Self::project_endpoint(repo, &format!("merge_requests/{mr_iid}/merge"))?;
+        let payload = build_gitlab_merge_payload(method, delete_branch, head_oid);
+        let headers = [("PRIVATE-TOKEN", token.as_str(), true)];
+        let resp = forge_http_request(Method::PUT, url, &headers, Some(&payload))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(gitlab_http_error(
+                "merge request merge",
+                resp.status,
+                &resp.body,
+            ));
+        }
+        Ok(format!("Merged merge request !{mr_iid}."))
     }
 }
 
@@ -203,25 +356,264 @@ struct GitLabNoteRaw {
     body: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct GitLabDiffRefs {
+    #[serde(default)]
+    head_sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitLabHeadPipeline {
+    #[serde(default)]
+    status: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitLabMrDetailRaw {
+    iid: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    web_url: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    work_in_progress: bool,
+    #[serde(default)]
+    author: Option<GitLabUser>,
+    #[serde(default)]
+    source_branch: String,
+    #[serde(default)]
+    target_branch: String,
+    #[serde(default)]
+    sha: String,
+    #[serde(default)]
+    diff_refs: Option<GitLabDiffRefs>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    changes_count: Option<String>,
+    #[serde(default)]
+    merge_status: String,
+    #[serde(default)]
+    detailed_merge_status: String,
+    #[serde(default)]
+    has_conflicts: bool,
+    #[serde(default)]
+    head_pipeline: Option<GitLabHeadPipeline>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitLabDiffEntryRaw {
+    #[serde(default)]
+    old_path: String,
+    #[serde(default)]
+    new_path: String,
+    #[serde(default)]
+    diff: String,
+    #[serde(default)]
+    new_file: bool,
+    #[serde(default)]
+    deleted_file: bool,
+}
+
+pub fn build_gitlab_create_payload(
+    title: &str,
+    body: &str,
+    head: &str,
+    base: &str,
+    draft: bool,
+) -> serde_json::Value {
+    let trimmed = title.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let final_title = if draft && !lower.starts_with("draft:") && !lower.starts_with("wip:") {
+        format!("Draft: {trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    serde_json::json!({
+        "source_branch": head.trim(),
+        "target_branch": base.trim(),
+        "title": final_title,
+        "description": body,
+    })
+}
+
+pub fn build_gitlab_merge_payload(
+    method: PrMergeMethod,
+    delete_branch: bool,
+    head_oid: &str,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "squash".to_string(),
+        serde_json::Value::Bool(method == PrMergeMethod::Squash),
+    );
+    obj.insert(
+        "should_remove_source_branch".to_string(),
+        serde_json::Value::Bool(delete_branch),
+    );
+    let sha = head_oid.trim();
+    if !sha.is_empty() {
+        obj.insert(
+            "sha".to_string(),
+            serde_json::Value::String(sha.to_string()),
+        );
+    }
+    serde_json::Value::Object(obj)
+}
+
+pub fn gitlab_http_error(action: &str, status: u16, body: &[u8]) -> CommandError {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) {
+        let msg = val
+            .get("message")
+            .and_then(|v| {
+                v.as_str().map(String::from).or_else(|| {
+                    v.as_array().map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str())
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    })
+                })
+            })
+            .or_else(|| val.get("error").and_then(|v| v.as_str()).map(String::from));
+        if let Some(detail) = msg.filter(|s| !s.trim().is_empty()) {
+            return CommandError::from(format!(
+                "GitLab {action} failed with HTTP {status}: {detail}"
+            ));
+        }
+    }
+    CommandError::from(format!("GitLab {action} failed with HTTP {status}"))
+}
+
+fn map_gitlab_mr_raw(mr: GitLabMrRaw) -> ForgePullRequest {
+    ForgePullRequest {
+        number: mr.iid,
+        title: mr.title,
+        state: normalize_gitlab_mr_state(&mr.state),
+        head_ref: mr.source_branch,
+        base_ref: mr.target_branch,
+        url: mr.web_url,
+        is_draft: mr.draft || mr.work_in_progress,
+        ci_status: mr.detailed_merge_status,
+        created_at: mr.created_at,
+        updated_at: mr.updated_at,
+        author: mr.author.map(|u| u.username).unwrap_or_default(),
+    }
+}
+
+pub fn parse_gitlab_mr(bytes: &[u8]) -> Result<ForgePullRequest, CommandError> {
+    let raw: GitLabMrRaw = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid GitLab MR JSON: {e}")))?;
+    Ok(map_gitlab_mr_raw(raw))
+}
+
+pub fn parse_gitlab_mr_detail(bytes: &[u8]) -> Result<PullRequestDetail, CommandError> {
+    let raw: GitLabMrDetailRaw = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid GitLab MR detail JSON: {e}")))?;
+    let head_oid = raw
+        .diff_refs
+        .map(|d| d.head_sha)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw.sha);
+    let (body, body_truncated) = truncate_pr_body(raw.description.as_deref().unwrap_or(""));
+    let changed_files = raw
+        .changes_count
+        .as_deref()
+        .and_then(|s| s.trim().trim_end_matches('+').parse::<u64>().ok())
+        .unwrap_or(0);
+    let mergeable = if raw.has_conflicts {
+        "CONFLICTING".to_string()
+    } else if raw.merge_status.eq_ignore_ascii_case("can_be_merged") {
+        "MERGEABLE".to_string()
+    } else {
+        "UNKNOWN".to_string()
+    };
+    let merge_state = if !raw.detailed_merge_status.is_empty() {
+        raw.detailed_merge_status.to_ascii_uppercase()
+    } else {
+        raw.merge_status.to_ascii_uppercase()
+    };
+    let ci_status = raw
+        .head_pipeline
+        .map(|p| {
+            let (status, conclusion) = map_gitlab_pipeline_status(&p.status);
+            if conclusion.is_empty() {
+                status.to_string()
+            } else {
+                conclusion.to_string()
+            }
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+
+    Ok(PullRequestDetail {
+        number: raw.iid,
+        title: raw.title,
+        state: normalize_gitlab_mr_state(&raw.state),
+        url: raw.web_url,
+        is_draft: raw.draft || raw.work_in_progress,
+        author: raw.author.map(|u| u.username).unwrap_or_default(),
+        head_ref: raw.source_branch,
+        base_ref: raw.target_branch,
+        head_oid,
+        body,
+        body_truncated,
+        additions: 0,
+        deletions: 0,
+        changed_files,
+        mergeable,
+        merge_state,
+        review_decision: String::new(),
+        ci_status,
+    })
+}
+
+pub fn parse_gitlab_mr_diffs(mr_iid: u64, bytes: &[u8]) -> Result<PullRequestDiff, CommandError> {
+    let entries: Vec<GitLabDiffEntryRaw> = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid GitLab MR diffs JSON: {e}")))?;
+    let mut combined = String::new();
+    for entry in entries {
+        let old_path = if entry.old_path.is_empty() {
+            entry.new_path.as_str()
+        } else {
+            entry.old_path.as_str()
+        };
+        let new_path = if entry.new_path.is_empty() {
+            entry.old_path.as_str()
+        } else {
+            entry.new_path.as_str()
+        };
+        if !entry.diff.starts_with("diff --git ") {
+            use std::fmt::Write;
+            let _ = writeln!(&mut combined, "diff --git a/{old_path} b/{new_path}");
+            if !entry.diff.starts_with("--- ") {
+                if entry.new_file {
+                    let _ = writeln!(&mut combined, "--- /dev/null");
+                } else {
+                    let _ = writeln!(&mut combined, "--- a/{old_path}");
+                }
+                if entry.deleted_file {
+                    let _ = writeln!(&mut combined, "+++ /dev/null");
+                } else {
+                    let _ = writeln!(&mut combined, "+++ b/{new_path}");
+                }
+            }
+        }
+        combined.push_str(&entry.diff);
+        if !combined.ends_with('\n') && !entry.diff.is_empty() {
+            combined.push('\n');
+        }
+    }
+    Ok(parse_pr_diff(mr_iid, &combined))
+}
+
 pub fn parse_gitlab_mrs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandError> {
     let raw: Vec<GitLabMrRaw> = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid GitLab MR JSON: {e}")))?;
-    Ok(raw
-        .into_iter()
-        .map(|mr| ForgePullRequest {
-            number: mr.iid,
-            title: mr.title,
-            state: normalize_gitlab_mr_state(&mr.state),
-            head_ref: mr.source_branch,
-            base_ref: mr.target_branch,
-            url: mr.web_url,
-            is_draft: mr.draft || mr.work_in_progress,
-            ci_status: mr.detailed_merge_status,
-            created_at: mr.created_at,
-            updated_at: mr.updated_at,
-            author: mr.author.map(|u| u.username).unwrap_or_default(),
-        })
-        .collect())
+    Ok(raw.into_iter().map(map_gitlab_mr_raw).collect())
 }
 
 pub fn parse_gitlab_pipelines(bytes: &[u8]) -> Result<Vec<ForgePipelineRun>, CommandError> {
@@ -381,5 +773,70 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+    }
+
+    #[test]
+    fn parses_gitlab_mr_detail_and_diffs_and_builds_mutation_payloads() {
+        let detail_json = br#"{
+            "iid": 42,
+            "title": "feat: inline diff",
+            "state": "opened",
+            "web_url": "https://gitlab.com/acme/app/-/merge_requests/42",
+            "draft": false,
+            "author": {"username": "ada"},
+            "source_branch": "feat/diff",
+            "target_branch": "main",
+            "sha": "1111111",
+            "diff_refs": {"head_sha": "2222222abcdef"},
+            "description": "Adds inline MR review.",
+            "changes_count": "3",
+            "merge_status": "can_be_merged",
+            "detailed_merge_status": "mergeable",
+            "has_conflicts": false,
+            "head_pipeline": {"status": "success"}
+        }"#;
+        let detail = parse_gitlab_mr_detail(detail_json).unwrap();
+        assert_eq!(detail.number, 42);
+        assert_eq!(detail.state, "OPEN");
+        assert_eq!(detail.head_oid, "2222222abcdef");
+        assert_eq!(detail.changed_files, 3);
+        assert_eq!(detail.mergeable, "MERGEABLE");
+        assert_eq!(detail.ci_status, "success");
+        assert_eq!(detail.body, "Adds inline MR review.");
+
+        let diffs_json = br#"[{
+            "old_path": "src/lib.rs",
+            "new_path": "src/lib.rs",
+            "diff": "@@ -1,2 +1,3 @@\n fn a() {}\n+fn b() {}\n",
+            "new_file": false,
+            "deleted_file": false
+        }]"#;
+        let diff = parse_gitlab_mr_diffs(42, diffs_json).unwrap();
+        assert_eq!(diff.number, 42);
+        assert!(!diff.truncated);
+        assert!(diff.patch.contains("diff --git a/src/lib.rs b/src/lib.rs"));
+        assert!(diff.patch.contains("+fn b() {}"));
+
+        let create_draft = build_gitlab_create_payload("Add tests", "desc", "feat/x", "main", true);
+        assert_eq!(create_draft["title"], "Draft: Add tests");
+        assert_eq!(create_draft["source_branch"], "feat/x");
+        assert_eq!(create_draft["target_branch"], "main");
+
+        let merge_payload = build_gitlab_merge_payload(PrMergeMethod::Squash, true, "abc1234");
+        assert_eq!(merge_payload["squash"], true);
+        assert_eq!(merge_payload["should_remove_source_branch"], true);
+        assert_eq!(merge_payload["sha"], "abc1234");
+
+        let err = gitlab_http_error(
+            "merge request merge",
+            409,
+            br#"{"message":"SHA does not match HEAD of source branch"}"#,
+        );
+        assert!(err
+            .into_message()
+            .contains("SHA does not match HEAD of source branch"));
+
+        assert!(parse_gitlab_mr_detail(b"not json").is_err());
+        assert!(parse_gitlab_mr_diffs(42, b"{}").is_err());
     }
 }

@@ -9,9 +9,10 @@ pub mod gitlab;
 pub mod keychain;
 pub mod trackers;
 
-use crate::engine::git_cli::{git_text, validate_repo};
+use crate::engine::git_cli::{git_text, git_text_network, validate_repo};
 use crate::github::{
-    is_github_host, outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo,
+    is_github_host, outcome, GitHubContext, IssueInfo, PrMergeMethod, PrReviewVerdict,
+    PullRequestDetail, PullRequestDiff, PullRequestInfo, WorkflowRunInfo, PR_BODY_DISPLAY_BYTES,
 };
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
@@ -206,6 +207,124 @@ pub trait ForgeProvider: Send + Sync {
         pr_number: u64,
         body: &str,
     ) -> Result<ForgeNoteReceipt, CommandError>;
+    fn create_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        title: &str,
+        body: &str,
+        head: &str,
+        base: &str,
+        draft: bool,
+    ) -> Result<ForgePullRequest, CommandError>;
+    fn get_pull_request_detail(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<PullRequestDetail, CommandError>;
+    fn get_pull_request_diff(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<PullRequestDiff, CommandError>;
+    fn review_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        verdict: PrReviewVerdict,
+        body: &str,
+    ) -> Result<String, CommandError>;
+    fn merge_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        method: PrMergeMethod,
+        delete_branch: bool,
+        head_oid: &str,
+    ) -> Result<String, CommandError>;
+}
+
+/// Returns the [`ForgeProvider`] implementation for a non-GitHub forge.
+pub fn provider_for(kind: ForgeKind) -> Result<Box<dyn ForgeProvider>, CommandError> {
+    match kind {
+        ForgeKind::GitLab => Ok(Box::new(gitlab::GitLabProvider::new())),
+        ForgeKind::Bitbucket => Ok(Box::new(bitbucket::BitbucketProvider::new())),
+        ForgeKind::GitHub => Err(CommandError::plain(
+            "Use GitHub CLI actions for GitHub pull requests.",
+        )),
+    }
+}
+
+/// Truncates a PR/MR description to [`PR_BODY_DISPLAY_BYTES`] on a UTF-8 character boundary.
+pub(crate) fn truncate_pr_body(raw: &str) -> (String, bool) {
+    if raw.len() <= PR_BODY_DISPLAY_BYTES {
+        return (raw.to_string(), false);
+    }
+    let mut cut = PR_BODY_DISPLAY_BYTES;
+    while cut > 0 && !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (raw[..cut].to_string(), true)
+}
+
+/// Validates a Git branch name before passing it to `git fetch` / `git checkout`.
+pub fn validate_checkout_branch_name(branch: &str) -> Result<&str, CommandError> {
+    let trimmed = branch.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with(".lock")
+        || trimmed.contains("..")
+        || trimmed.contains("@{")
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[')
+        })
+    {
+        return Err(CommandError::from(format!(
+            "Invalid pull request branch name '{trimmed}'"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Fetches and checks out a non-GitHub PR/MR head branch in place using local Git.
+pub fn checkout_forge_pr(
+    repo_path: &str,
+    forge: &ForgeRepoRef,
+    head_ref: &str,
+) -> Result<String, CommandError> {
+    let branch = validate_checkout_branch_name(head_ref)?;
+    let repo_dir = validate_repo(repo_path)?;
+    let remote_v = git_text(&repo_dir, &["remote", "-v"])?;
+    let extra_hosts = configured_self_hosted_gitlab_hosts();
+    let remote_name = pick_forge_remote(&remote_v, &extra_hosts)
+        .filter(|named| {
+            named.repo.kind == forge.kind
+                && named.repo.host.eq_ignore_ascii_case(&forge.host)
+                && named.repo.full_path.eq_ignore_ascii_case(&forge.full_path)
+        })
+        .map(|named| named.remote_name)
+        .unwrap_or_else(|| "origin".to_string());
+
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote_name}/{branch}");
+    git_text_network(&repo_dir, &["fetch", &remote_name, &refspec])?;
+
+    let local_ref = format!("refs/heads/{branch}");
+    let local_exists =
+        git_text(&repo_dir, &["rev-parse", "--verify", "--quiet", &local_ref]).is_ok();
+    if local_exists {
+        git_text(&repo_dir, &["checkout", branch])?;
+    } else {
+        let remote_ref = format!("{remote_name}/{branch}");
+        git_text(
+            &repo_dir,
+            &["checkout", "-b", branch, "--track", &remote_ref],
+        )?;
+    }
+
+    Ok(format!("Checked out branch '{branch}' from {remote_name}."))
 }
 
 /// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including
@@ -612,9 +731,13 @@ pub(crate) fn forge_http_request(
 ) -> Result<ForgeHttpResponse, CommandError> {
     let client = forge_http_client()?;
 
-    let mut req = client
-        .request(method, url)
-        .header(header::ACCEPT, "application/json");
+    let mut req = client.request(method, url);
+    let has_accept = headers
+        .iter()
+        .any(|&(name, _, _)| name.eq_ignore_ascii_case("accept"));
+    if !has_accept {
+        req = req.header(header::ACCEPT, "application/json");
+    }
     for &(name, value, sensitive) in headers {
         let mut hv = HeaderValue::from_str(value)
             .map_err(|_| CommandError::from(format!("Invalid HTTP header '{name}'")))?;
@@ -764,5 +887,25 @@ origin\thttps://github.com/attacker/fake.git (push)
         assert!(validate_https_api_base("https://localhost/api/v4").is_err());
         assert!(validate_https_api_base("https://[::1]/api/v4").is_err());
         assert!(validate_https_api_base("https://user:pass@gitlab.com/api/v4").is_err());
+    }
+
+    #[test]
+    fn validates_checkout_branch_names_and_truncates_pr_body() {
+        assert_eq!(
+            validate_checkout_branch_name("feat/gitlab-mr").unwrap(),
+            "feat/gitlab-mr"
+        );
+        assert!(validate_checkout_branch_name("").is_err());
+        assert!(validate_checkout_branch_name("--upload-pack=evil").is_err());
+        assert!(validate_checkout_branch_name("a..b").is_err());
+        assert!(validate_checkout_branch_name("branch name").is_err());
+
+        let (short, truncated) = truncate_pr_body("hello");
+        assert_eq!(short, "hello");
+        assert!(!truncated);
+        let big = "a".repeat(PR_BODY_DISPLAY_BYTES + 128);
+        let (cut, is_trunc) = truncate_pr_body(&big);
+        assert!(is_trunc);
+        assert_eq!(cut.len(), PR_BODY_DISPLAY_BYTES);
     }
 }
