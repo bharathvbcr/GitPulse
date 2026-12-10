@@ -12,7 +12,7 @@ use crate::insights::InsightsSnapshot;
 use crate::ndjson::{read_frame, FrameError};
 use crate::procguard::{self, Registration};
 use crate::runner::error::Code;
-use crate::runner::ssh::{classify_failure, scrubbed_env_names, sh_quote};
+use crate::runner::ssh::{classify_failure, scrubbed_env_names};
 use crate::runner::transport::via::ViaTransport;
 use crate::runner::transport::{apply_no_window, valid_remote_dir, valid_ssh_destination};
 use crate::supervisor;
@@ -218,6 +218,9 @@ pub struct TransportStream {
     pub writer: Box<dyn Write + Send>,
     pub reader: Box<dyn BufRead + Send>,
     pub close_hook: Option<Box<dyn FnOnce() + Send>>,
+    /// Redacted stderr tail drained asynchronously from the underlying transport
+    /// (e.g. OpenSSH child stderr) so disconnects can be classified accurately.
+    pub stderr_tail: Option<Arc<Mutex<String>>>,
 }
 
 /// Pluggable transport factory so production uses strict SSH while tests can
@@ -320,9 +323,11 @@ impl TunnelTransport for SshTunnelTransport {
             });
         };
         let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let stderr_done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         if let Some(stderr) = child.stderr.take() {
             let tail_sink = Arc::clone(&stderr_tail);
-            let _ = supervisor::spawn_one_of_many(
+            let done_signal = Arc::clone(&stderr_done);
+            let spawned = supervisor::spawn_one_of_many(
                 "ssh-tunnel-stderr",
                 "ssh tunnel stderr drain",
                 move || {
@@ -331,12 +336,25 @@ impl TunnelTransport for SshTunnelTransport {
                     let _ = stderr.take(16 * 1024).read_to_end(&mut buf);
                     let text = crate::runner::ssh::stderr_tail(&buf);
                     *tail_sink.lock().unwrap_or_else(PoisonError::into_inner) = text;
+                    let (lock, cvar) = &*done_signal;
+                    *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                    cvar.notify_all();
                 },
             );
+            if spawned.is_err() {
+                let (lock, cvar) = &*stderr_done;
+                *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                cvar.notify_all();
+            }
+        } else {
+            let (lock, cvar) = &*stderr_done;
+            *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            cvar.notify_all();
         }
 
         let child_slot = Arc::new(Mutex::new(Some((child, registration))));
         let close_slot = Arc::clone(&child_slot);
+        let close_done = Arc::clone(&stderr_done);
         let close_hook: Box<dyn FnOnce() + Send> = Box::new(move || {
             if let Some((mut child, registration)) = close_slot
                 .lock()
@@ -345,16 +363,18 @@ impl TunnelTransport for SshTunnelTransport {
             {
                 reap_ssh_child(&mut child, &registration);
             }
+            let (lock, cvar) = &*close_done;
+            let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if !*guard {
+                let _ = cvar.wait_timeout(guard, Duration::from_millis(250));
+            }
         });
-
-        // Verify the process didn't fail synchronously (e.g. missing key/host error)
-        // by checking `try_wait` briefly if desired; handshake will also catch immediate EOF.
-        let _ = (stderr_tail, sh_quote);
 
         Ok(TransportStream {
             writer: Box::new(BufWriter::new(stdin)),
             reader: Box::new(BufReader::new(stdout)),
             close_hook: Some(close_hook),
+            stderr_tail: Some(stderr_tail),
         })
     }
 }
@@ -387,6 +407,7 @@ struct ActiveSession {
     pending: PendingMap,
     alive: Arc<AtomicBool>,
     close_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    stderr_tail: Option<Arc<Mutex<String>>>,
 }
 
 impl ActiveSession {
@@ -398,6 +419,27 @@ impl ActiveSession {
         let waiters: Vec<_> = lock(&self.pending).drain().collect();
         for (_, tx) in waiters {
             let _ = tx.send(Err(error.clone()));
+        }
+    }
+
+    /// Reaps the underlying transport (draining stderr) and classifies any
+    /// captured OpenSSH stderr via [`classify_ssh_disconnect`] before failing
+    /// all pending RPC waiters. Falls back to `fallback` when stderr is empty.
+    fn close_with_stderr(&self, fallback: TunnelError) {
+        self.alive.store(false, Ordering::Release);
+        if let Some(hook) = lock(&self.close_hook).take() {
+            hook();
+        }
+        let classified = self
+            .stderr_tail
+            .as_ref()
+            .map(|slot| lock(slot).clone())
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| classify_ssh_disconnect(&text))
+            .unwrap_or(fallback);
+        let waiters: Vec<_> = lock(&self.pending).drain().collect();
+        for (_, tx) in waiters {
+            let _ = tx.send(Err(classified.clone()));
         }
     }
 }
@@ -478,6 +520,7 @@ impl RemoteWorkspaceClient {
             pending: Arc::clone(&pending),
             alive: Arc::clone(&alive),
             close_hook: Mutex::new(stream.close_hook),
+            stderr_tail: stream.stderr_tail,
         });
 
         let reader_session = Arc::clone(&session);
@@ -514,7 +557,7 @@ impl RemoteWorkspaceClient {
                         }
                     }
                     Ok(None) => {
-                        reader_session.close(TunnelError::Transport {
+                        reader_session.close_with_stderr(TunnelError::Transport {
                             message: "remote daemon closed stdout".to_string(),
                             transient: true,
                         });
@@ -525,7 +568,7 @@ impl RemoteWorkspaceClient {
                         continue;
                     }
                     Err(FrameError::Io(io_err)) => {
-                        reader_session.close(TunnelError::Transport {
+                        reader_session.close_with_stderr(TunnelError::Transport {
                             message: format!("remote daemon stdout read error: {io_err}"),
                             transient: true,
                         });
@@ -993,6 +1036,7 @@ mod tests {
                 writer: Box::new(c2s_w),
                 reader: Box::new(BufReader::new(s2c_r)),
                 close_hook: None,
+                stderr_tail: None,
             })
         }
     }
@@ -1139,5 +1183,114 @@ mod tests {
         client.shutdown();
         assert!(!client.stats().connected);
         assert!(matches!(client.ping(), Err(TunnelError::Closed)));
+    }
+
+    #[test]
+    fn classify_ssh_disconnect_maps_auth_and_host_key_refusals_to_non_transient_refused() {
+        let auth = classify_ssh_disconnect("Permission denied (publickey).");
+        assert!(
+            matches!(
+                auth,
+                TunnelError::Refused {
+                    code: Code::SshAuthFailed,
+                    ..
+                }
+            ),
+            "expected SshAuthFailed refusal, got {auth:?}"
+        );
+        assert!(!auth.is_transient());
+
+        let unknown_key = classify_ssh_disconnect("Host key verification failed.");
+        assert!(
+            matches!(
+                unknown_key,
+                TunnelError::Refused {
+                    code: Code::HostKeyUnknown,
+                    ..
+                }
+            ),
+            "expected HostKeyUnknown refusal, got {unknown_key:?}"
+        );
+        assert!(!unknown_key.is_transient());
+
+        let changed_key = classify_ssh_disconnect(
+            "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed.",
+        );
+        assert!(
+            matches!(
+                changed_key,
+                TunnelError::Refused {
+                    code: Code::HostKeyChanged,
+                    ..
+                }
+            ),
+            "expected HostKeyChanged refusal, got {changed_key:?}"
+        );
+        assert!(!changed_key.is_transient());
+
+        let transient = classify_ssh_disconnect("Connection reset by peer");
+        assert!(
+            matches!(
+                transient,
+                TunnelError::Transport {
+                    transient: true,
+                    ..
+                }
+            ),
+            "expected transient transport error, got {transient:?}"
+        );
+        assert!(transient.is_transient());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_tunnel_transport_open_preserves_stderr_tail_and_classifies_auth_denial() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_ssh = dir.path().join("fake-ssh-auth-deny.sh");
+        std::fs::write(
+            &fake_ssh,
+            "#!/bin/sh\necho 'Permission denied (publickey).' >&2\nexit 255\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = RemoteTunnelConfig::new("devbox.internal");
+        cfg.ssh_binary = Some(fake_ssh.clone());
+        cfg.request_timeout = Duration::from_secs(2);
+
+        // SshTunnelTransport::open preserves `stderr_tail` instead of dropping it.
+        let transport = SshTunnelTransport::new(cfg.clone()).unwrap();
+        let stream = transport.open().unwrap();
+        let tail_slot = stream
+            .stderr_tail
+            .as_ref()
+            .expect("SshTunnelTransport::open must retain stderr_tail");
+        if let Some(hook) = stream.close_hook {
+            hook();
+        }
+        let captured = tail_slot.lock().unwrap().clone();
+        assert!(
+            captured.contains("Permission denied"),
+            "expected Permission denied in stderr_tail, got: {captured:?}"
+        );
+
+        // RemoteWorkspaceClient::connect_ssh feeds exit stderr into classify_ssh_disconnect,
+        // surfacing a non-transient TunnelError::Refused instead of a generic transient EOF.
+        let err = RemoteWorkspaceClient::connect_ssh(cfg)
+            .err()
+            .expect("auth-denied ssh must fail handshake");
+        assert!(
+            matches!(
+                err,
+                TunnelError::Refused {
+                    code: Code::SshAuthFailed,
+                    ..
+                }
+            ),
+            "expected non-transient SshAuthFailed refusal, got {err:?}"
+        );
+        assert!(!err.is_transient());
     }
 }

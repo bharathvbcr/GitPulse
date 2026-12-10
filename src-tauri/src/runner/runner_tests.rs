@@ -5195,3 +5195,220 @@ fn turning_the_switch_off_forgets_the_account() {
     assert!(tabs.finish());
     assert_eq!(token_check(&w), token_proof(FAKE_TOKEN));
 }
+
+/// Three runners (two healthy, one slow/unreachable): `RunnerService::sessions`
+/// polls them in parallel within a single timeout window, updates
+/// `MachineSupervisorRegistry` states accurately, never marks unreachable
+/// sessions as `ended`, and skips hosts whose supervisor backoff is active.
+#[cfg(unix)]
+#[test]
+fn sessions_polls_three_runners_in_parallel_and_tracks_supervisor_backoff() {
+    use super::registry::Tools;
+    use super::transport::supervisor::{DisconnectCause, MachineConnectionState};
+    use std::time::Instant;
+
+    let dir = TempDir::new().unwrap();
+    let calls_log = dir.path().join("ssh-calls.log");
+    let fake_ssh = dir.path().join("fake-parallel-ssh.sh");
+
+    // Each runner sleeps 350ms so 3 serial calls would take >= 1050ms,
+    // while parallel polling completes in ~350-650ms (one timeout bound).
+    let script = format!(
+        r#"#!/bin/sh
+# Find the host alias immediately after "--".
+alias=""
+seen_sep=0
+for arg in "$@"; do
+    if [ "$seen_sep" -eq 1 ]; then
+        alias="$arg"
+        break
+    fi
+    if [ "$arg" = "--" ]; then
+        seen_sep=1
+    fi
+done
+printf '%s\n' "$alias" >> '{}'
+sleep 0.35
+case "$alias" in
+    healthy-a)
+        printf 'wl-aaaaaaaaaaaaaaaa: 1 windows\n'
+        exit 0
+        ;;
+    healthy-b)
+        printf 'wl-bbbbbbbbbbbbbbbb: 1 windows\n'
+        exit 0
+        ;;
+    slow-down)
+        printf 'ssh: connect to host slow-down port 22: Connection timed out\n' >&2
+        exit 255
+        ;;
+    *)
+        exit 255
+        ;;
+esac
+"#,
+        calls_log.display()
+    );
+    write_exec(&fake_ssh, &script);
+
+    let clock_ms = Arc::new(AtomicI64::new(NOW_MS));
+    let clock_ref = Arc::clone(&clock_ms);
+    let state_path = dir.path().join("runners.json");
+    let make_tools = || Tools {
+        git: "/usr/bin/git".into(),
+        git_receive_pack: "/usr/bin/git-receive-pack".into(),
+        git_upload_pack: "/usr/bin/git-upload-pack".into(),
+        tmux: "/usr/bin/tmux".into(),
+        claude: Some("/usr/bin/claude".into()),
+        codex: None,
+        login_path: "/usr/bin:/bin".into(),
+        claude_version: None,
+        claude_signed_in: None,
+    };
+    let make_runner = |id: &str, alias: &str, sid: &str| Runner {
+        id: id.into(),
+        alias: alias.into(),
+        label: alias.into(),
+        origin: Origin::User,
+        ssh: SshRef::user(),
+        target: format!("user@{alias}:22"),
+        provisioner: None,
+        added_at: NOW_MS,
+        last_probe: None,
+        tools: Some(make_tools()),
+        last_used_at: None,
+        sessions: vec![Session {
+            id: sid.into(),
+            repo_path: "/tmp/repo".into(),
+            repo_key: "fedcba9876543210fedcba9876543210fedcba98".into(),
+            launcher: "claude".into(),
+            mode: None,
+            head: "0123456789abcdef0123456789abcdef01234567".into(),
+            created_at: NOW_MS,
+            active_since: Some(NOW_MS),
+            state: SessionState::Active,
+            brought_back_tree: None,
+            missed: 0,
+            last_missed_at: None,
+            run_id: None,
+        }],
+        unsupported: Vec::new(),
+    };
+    let file = RunnersFile {
+        version: registry::VERSION,
+        runners: vec![
+            make_runner("r-aaaaaaaaaaaa", "healthy-a", "aaaaaaaaaaaaaaaa"),
+            make_runner("r-bbbbbbbbbbbb", "healthy-b", "bbbbbbbbbbbbbbbb"),
+            make_runner("r-cccccccccccc", "slow-down", "cccccccccccccccc"),
+        ],
+        provision_budget: None,
+    };
+    registry::save(Some(&state_path), &file).unwrap();
+
+    let svc = RunnerService::new(Deps {
+        state_path: Some(state_path),
+        ssh: SshEnv {
+            ssh: fake_ssh,
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: None,
+        },
+        multiplexing_note: None,
+        confirm: Arc::new(|_, _| false),
+        clock: Arc::new(move || clock_ref.load(Ordering::SeqCst)),
+        max_bundle_bytes: 1024 * 1024,
+        provisioner: None,
+        tokens: Arc::new(super::mac_signin::NoTokens),
+    });
+
+    // Pass 1: all three runners polled in parallel (< 950ms vs >= 1050ms serial).
+    let start = Instant::now();
+    let sessions = svc.sessions(None).unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(950),
+        "expected parallel polling within one timeout bound (<950ms), took {elapsed:?}"
+    );
+    assert_eq!(sessions.len(), 3);
+    assert_eq!(sessions[0].liveness, "live");
+    assert_eq!(sessions[1].liveness, "live");
+    assert_eq!(
+        sessions[2].liveness, "unknown",
+        "unreachable runner session must stay unknown, never ended"
+    );
+
+    let snap_a = svc.machine_snapshot("r-aaaaaaaaaaaa").expect("snap a");
+    assert_eq!(snap_a.state, MachineConnectionState::Connected);
+    assert!(snap_a.total_rx_bytes > 0);
+    assert_eq!(snap_a.posture_badge, "Remote · Ungated");
+
+    let snap_b = svc.machine_snapshot("r-bbbbbbbbbbbb").expect("snap b");
+    assert_eq!(snap_b.state, MachineConnectionState::Connected);
+
+    let snap_c = svc.machine_snapshot("r-cccccccccccc").expect("snap c");
+    assert_eq!(snap_c.state, MachineConnectionState::Unreachable);
+    assert_eq!(
+        snap_c.last_disconnect_cause,
+        Some(DisconnectCause::NetworkDrop)
+    );
+    // First network drop uses the single immediate fast retry (0ms).
+    assert_eq!(snap_c.next_retry_after_ms, Some(0));
+
+    // Pass 2: immediate fast retry fires on `slow-down`, fails again, and enters
+    // exponential backoff (250ms).
+    let _ = svc.sessions(None).unwrap();
+    let snap_c2 = svc.machine_snapshot("r-cccccccccccc").expect("snap c2");
+    assert_eq!(snap_c2.state, MachineConnectionState::Unreachable);
+    assert!(snap_c2.next_retry_after_ms.is_some_and(|ms| ms >= 250));
+
+    // Pass 3 (before backoff elapses): `slow-down` must be skipped completely!
+    std::fs::write(&calls_log, "").unwrap();
+    let sessions_pass3 = svc.sessions(None).unwrap();
+    assert_eq!(sessions_pass3[2].liveness, "unknown");
+    let pass3_calls = std::fs::read_to_string(&calls_log).unwrap();
+    assert!(pass3_calls.contains("healthy-a"));
+    assert!(pass3_calls.contains("healthy-b"));
+    assert!(
+        !pass3_calls.contains("slow-down"),
+        "expected slow-down to be skipped while supervisor backoff is active, got: {pass3_calls:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_service_auth_sock_broker_defaults_disabled_and_refuses_untrusted_repo() {
+    use super::transport::auth_sock::AuthSockOutcome;
+
+    let dir = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    let link_dir = dir.path().join("links");
+    std::fs::create_dir_all(&link_dir).unwrap();
+
+    let svc = RunnerService::new(Deps {
+        state_path: Some(dir.path().join("runners.json")),
+        ssh: SshEnv {
+            ssh: PathBuf::from("/usr/bin/false"),
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: None,
+        },
+        multiplexing_note: None,
+        confirm: Arc::new(|_, _| false),
+        clock: Arc::new(|| NOW_MS),
+        max_bundle_bytes: 1024 * 1024,
+        provisioner: None,
+        tokens: Arc::new(super::mac_signin::NoTokens),
+    });
+
+    // Default (opt_in = false): disabled, nothing probed or symlinked.
+    let disabled = svc
+        .resolve_auth_sock("r-1", repo.path(), false, &[], None, &link_dir)
+        .unwrap();
+    assert_eq!(disabled, AuthSockOutcome::Disabled);
+
+    // Opt-in on an untrusted repository fails closed with Code::InvalidConfig.
+    let err = svc
+        .resolve_auth_sock("r-1", repo.path(), true, &[], None, &link_dir)
+        .unwrap_err();
+    assert_eq!(err.code, Code::InvalidConfig);
+}

@@ -1891,3 +1891,186 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn relay_runtime_reconnects_on_going_away_handles_takeover_ptyd_and_releases_on_4003() {
+    use super::ptyd_handoff::TakeoverAck;
+    use super::{relay_control_socket_path, run_relay_runtime_with_components};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let now = now_secs();
+    let (_id_seed, id_pub, _mob_p256, _mob_x, _cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let trust = InMemoryTrustAnchor::unlocked(id_pub, [0x22; 32], [0x33; 32]);
+    let revocations = Arc::new(Mutex::new(rev_cache));
+    let noise_mgr = Arc::new(Mutex::new(HostNoiseManager::new("host-relay-test", 1)));
+    let snapshots = StaticInboxSnapshotProvider::default();
+    let handoff = Arc::new(PtydHandoffCoordinator::new());
+
+    // Local mock WS relay:
+    // - Connection 1: immediately sends CloseGoingAway (1001) to trigger reconnect.
+    // - Connection 2: waits for notify after TakeoverPtyd is verified, then sends 4003.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let conn_count_srv = Arc::clone(&conn_count);
+    let send_4003 = Arc::new(tokio::sync::Notify::new());
+    let send_4003_srv = Arc::clone(&send_4003);
+    let connected_twice = Arc::new(tokio::sync::Notify::new());
+    let connected_twice_srv = Arc::clone(&connected_twice);
+
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let n = conn_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                let _ = ws
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Away,
+                        reason: "server drain".into(),
+                    })))
+                    .await;
+            } else {
+                connected_twice_srv.notify_one();
+                send_4003_srv.notified().await;
+                let _ = ws
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Library(WS_CLOSE_REVOKED_OR_DOWNGRADED),
+                        reason: "device_revoked".into(),
+                    })))
+                    .await;
+            }
+            let _ = ws.close(None).await;
+        }
+    });
+
+    let cfg = RemoteControlConfig {
+        tier: Tier::Pro,
+        remote_control_enabled: true,
+        ..Default::default()
+    };
+    let mut effective = evaluate_relay_gate(&cfg, None, now).unwrap();
+    effective.relay_url = format!("ws://{addr}");
+
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let dir_path = dir.path().to_path_buf();
+    let handoff_bg = Arc::clone(&handoff);
+    let runtime_task = tokio::spawn(async move {
+        run_relay_runtime_with_components(
+            &dir_path,
+            &effective,
+            &trust,
+            revocations,
+            noise_mgr,
+            &snapshots,
+            handoff_bg,
+            shutdown_rx,
+        )
+        .await
+    });
+
+    // Wait until the relay loop has reconnected after GoingAway (connection #2).
+    tokio::time::timeout(Duration::from_secs(5), connected_twice.notified())
+        .await
+        .expect("relay must reconnect after GoingAway");
+    assert_eq!(conn_count.load(Ordering::SeqCst), 2);
+
+    // Send TakeoverPtyd over the local control socket and verify PtydHandoffCoordinator handles it.
+    let sock_path = relay_control_socket_path(dir.path());
+    let stream = UnixStream::connect(&sock_path)
+        .await
+        .expect("control socket must be bound");
+    let (reader, mut writer) = stream.into_split();
+    let req = serde_json::to_string(&TakeoverPtydRequest { desktop_pid: 4242 }).unwrap();
+    writer
+        .write_all(format!("{req}\n").as_bytes())
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+
+    let mut line = String::new();
+    BufReader::new(reader).read_line(&mut line).await.unwrap();
+    let ack: TakeoverAck = serde_json::from_str(line.trim()).expect("valid TakeoverAck");
+    assert_eq!(ack.handoff_grace_ms, HANDOFF_GRACE.as_millis() as u64);
+    assert!(
+        handoff.is_desktop_active(),
+        "PtydHandoffCoordinator must mark desktop active after TakeoverPtyd"
+    );
+
+    // Trigger WS Close 4003 and verify runtime exits with code 4 and releases remote holds.
+    send_4003.notify_one();
+    let exit_code = tokio::time::timeout(Duration::from_secs(5), runtime_task)
+        .await
+        .expect("runtime must exit on 4003")
+        .unwrap();
+    assert_eq!(exit_code, EXIT_CODE_FREE_OR_DISABLED);
+    let state = read_remote_approval_state(dir.path()).expect("approval state written");
+    assert!(
+        state.is_released(),
+        "4003 close must leave remote-approval.state released"
+    );
+
+    let _ = server.await;
+}
+
+#[cfg(unix)]
+#[test]
+fn run_relay_with_trust_anchor_executes_host_tunnel_and_exits_4_on_4003() {
+    let now = now_secs();
+    let (id_seed, id_pub, _mob_p256, _mob_x, _cert, _rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let rev_list = issue_revocation_list(&id_seed, 7, now - 30, now + 3600, vec![]).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let wayloded_dir = dir.path().join("wayloded");
+    std::fs::create_dir_all(&wayloded_dir).unwrap();
+    std::fs::write(
+        wayloded_dir.join(super::RELAY_REVOCATIONS_FILE),
+        serde_json::to_vec(&rev_list).unwrap(),
+    )
+    .unwrap();
+
+    // Start a mock relay on a background runtime that immediately sends 4003.
+    let srv_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    let srv_thread = std::thread::spawn(move || {
+        srv_rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addr_tx.send(listener.local_addr().unwrap()).unwrap();
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _ = ws
+                .send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Library(WS_CLOSE_REVOKED_OR_DOWNGRADED),
+                    reason: "tier_downgraded".into(),
+                })))
+                .await;
+            let _ = ws.close(None).await;
+        });
+    });
+    let addr = addr_rx.recv().unwrap();
+
+    let cfg = RemoteControlConfig {
+        tier: Tier::Pro,
+        remote_control_enabled: true,
+        ..Default::default()
+    };
+    let mut effective = evaluate_relay_gate(&cfg, None, now).unwrap();
+    effective.relay_url = format!("ws://{addr}");
+    let trust = InMemoryTrustAnchor::unlocked(id_pub, [0x22; 32], [0x33; 32]);
+
+    let code = run_relay_with_trust_anchor(dir.path(), false, &effective, &trust);
+    assert_eq!(code, EXIT_CODE_FREE_OR_DISABLED);
+    let state = read_remote_approval_state(dir.path()).expect("approval state written");
+    assert!(state.is_released());
+    srv_thread.join().unwrap();
+}
