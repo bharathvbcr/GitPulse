@@ -14,6 +14,7 @@ use super::config::{
     KeychainStatus, OrgPolicyBundle, RelayGateError, RemoteApprovalPolicy, RemoteControlConfig,
     Tier, DEFAULT_CLOUD_RELAY_URL, EXIT_CODE_FREE_OR_DISABLED,
 };
+#[cfg(feature = "experimental-unwired")]
 use super::manvi_tickets::{
     compute_manvi_action_sha256, ManviDecisionOutcome, ManviMobileDecision, ManviTicketBridge,
     ManviTicketError,
@@ -1222,6 +1223,7 @@ done
 // 6. Manvi policy single-use, hash-bound, TTL'd ticket tests (via crate)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "experimental-unwired")]
 #[test]
 fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy() {
     let now = now_secs();
@@ -1684,22 +1686,25 @@ fn bounded_nonce_set_and_gates_cap_in_memory_collections() {
     }
     assert_eq!(pty_gate.audit_entries().len(), 1024);
 
-    let bridge = ManviTicketBridge::new("host-mac-1", RemoteApprovalPolicy::Allow);
-    for idx in 0..520 {
-        bridge
-            .open_ticket(
-                "/repo",
-                format!("task-{idx}"),
-                "scope.unplanned",
-                "src/lib.rs",
-                "reason",
-                60,
-                now,
-            )
-            .expect("open ticket");
+    #[cfg(feature = "experimental-unwired")]
+    {
+        let bridge = ManviTicketBridge::new("host-mac-1", RemoteApprovalPolicy::Allow);
+        for idx in 0..520 {
+            bridge
+                .open_ticket(
+                    "/repo",
+                    format!("task-{idx}"),
+                    "scope.unplanned",
+                    "src/lib.rs",
+                    "reason",
+                    60,
+                    now,
+                )
+                .expect("open ticket");
+        }
+        assert_eq!(bridge.open_tickets().len(), 512);
+        assert_eq!(bridge.audit_export().len(), 520);
     }
-    assert_eq!(bridge.open_tickets().len(), 512);
-    assert_eq!(bridge.audit_export().len(), 520);
 }
 
 #[test]

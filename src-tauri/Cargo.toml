@@ -27,6 +27,8 @@ gui = [
     "dep:rfd",
     "dep:wry",
 ]
+# Opt-in gate for unwired prototype modules kept in-tree for near-term wiring.
+experimental-unwired = []
 
 [lib]
 name = "waylode_lib"

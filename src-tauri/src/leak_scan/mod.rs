@@ -20,7 +20,8 @@
 pub mod range;
 pub mod staged;
 pub mod worktree;
-pub mod worktree_include;
+#[cfg(feature = "experimental-unwired")]
+pub(crate) mod worktree_include;
 
 use serde::Serialize;
 use std::ops::Range;

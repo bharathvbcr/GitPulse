@@ -6,7 +6,8 @@ use crate::engine::process::{
 use crate::ipc_error::CommandError;
 pub mod actions;
 pub mod avatars;
-pub mod ci_watch_playbook;
+#[cfg(feature = "experimental-unwired")]
+pub(crate) mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
 pub mod pr_worktree;
