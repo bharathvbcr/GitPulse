@@ -2,7 +2,12 @@ import { describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import { interfaceStore } from "../stores/interfaceStore";
 import { FEATURE_CATALOG, isKnownFeature, isPinned } from "../features/catalog";
+import { THEME_SCHEMA_ID, validateTheme, type GitPulseTheme } from "../ui/appearance/themeSchema";
+import { TERMINAL_DOCK_MAX_HEIGHT, TERMINAL_DOCK_MIN_HEIGHT } from "../terminal/dockMetrics";
+import { COMMIT_PANE_BOUNDS } from "../ui/paneHeight";
+import { SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH } from "../sidebar/metrics";
 import {
+  PROFILE_ALLOWLIST_KEYS,
   PROFILE_SCHEMA_ID,
   WORKSPACE_PRESETS,
   exportProfileDocument,
@@ -219,5 +224,261 @@ describe("an imported keymap is judged on the real host", () => {
       const res = validateProfileImport(doc, os);
       expect(res.patch.keymapOverrides, os).toEqual({});
     }
+  });
+});
+
+function makeValidTheme(
+  name: string,
+  appearance: "dark" | "light",
+  overrides: Partial<GitPulseTheme> = {},
+): GitPulseTheme {
+  const checked = validateTheme({
+    schema: THEME_SCHEMA_ID,
+    name,
+    appearance,
+    colors:
+      appearance === "dark"
+        ? { base: "#121722", accent: "#60a5fa", contrast: 0.6 }
+        : { base: "#f5f7fb", accent: "#2563eb", contrast: 0.5 },
+    ...overrides,
+  });
+  if (!checked.ok) throw new Error(`fixture invalid: ${JSON.stringify(checked.errors)}`);
+  return checked.theme;
+}
+
+describe("extended waylode-profile/1 appearance, geometry, and cross-store snapshots", () => {
+  it("round-trips all 16 newly allow-listed InterfacePrefs fields plus themePreference, sidebarLayout, and panelModes", () => {
+    const darkTheme = makeValidTheme("Midnight", "dark", {
+      ansi: { red: "#ef4444", blue: "#60a5fa" },
+      syntax: { keyword: "#c084fc", string: "#4ade80" },
+    });
+    const lightTheme = makeValidTheme("Daylight", "light");
+    const shelvedTheme = makeValidTheme("Shelf One", "dark");
+
+    interfaceStore.reset();
+    interfaceStore.applySettingsPatch({
+      customTheme: darkTheme,
+      customThemeByAppearance: { dark: darkTheme, light: lightTheme },
+      materialIntensity: { light: 0.35, dark: 0.65 },
+      floatBlur: 24,
+      fieldLevel: "subtle",
+      fieldHue: 135,
+      backdrop: "nebula",
+      wallpaperIntensity: 0.7,
+      wallpaperMotion: true,
+      savedThemes: [shelvedTheme],
+      logoStyle: "lode-compass",
+      logoPalette: "lodestar",
+      nativeGlass: true,
+      highRefresh: true,
+      terminalDockHeight: 340,
+      commitPaneHeight: 310,
+      radiusScale: 1.25,
+    });
+
+    const doc = exportProfileDocument(
+      get(interfaceStore),
+      "Full Workstation",
+      ["view:mavi"],
+      {
+        themePreference: "light",
+        sidebarLayout: { width: 420, collapsed: true },
+        panelModes: { sidebar: "overlay", dock: "docked" },
+      },
+    );
+
+    for (const key of [
+      "customTheme",
+      "customThemeByAppearance",
+      "materialIntensity",
+      "floatBlur",
+      "fieldLevel",
+      "fieldHue",
+      "backdrop",
+      "wallpaperIntensity",
+      "wallpaperMotion",
+      "savedThemes",
+      "logoStyle",
+      "logoPalette",
+      "nativeGlass",
+      "highRefresh",
+      "terminalDockHeight",
+      "commitPaneHeight",
+    ] as const) {
+      expect(PROFILE_ALLOWLIST_KEYS).toContain(key);
+      expect(doc.settings).toHaveProperty(key);
+    }
+
+    const roundTripped = validateProfileImport(JSON.parse(JSON.stringify(doc)));
+    expect(roundTripped.ok).toBe(true);
+    expect(roundTripped.skippedFields).toEqual([]);
+    expect(roundTripped.patch.customTheme).toEqual(darkTheme);
+    expect(roundTripped.patch.customThemeByAppearance).toEqual({
+      dark: darkTheme,
+      light: lightTheme,
+    });
+    expect(roundTripped.patch.materialIntensity).toEqual({ light: 0.35, dark: 0.65 });
+    expect(roundTripped.patch.floatBlur).toBe(24);
+    expect(roundTripped.patch.fieldLevel).toBe("subtle");
+    expect(roundTripped.patch.fieldHue).toBe(135);
+    expect(roundTripped.patch.backdrop).toBe("nebula");
+    expect(roundTripped.patch.wallpaperIntensity).toBe(0.7);
+    expect(roundTripped.patch.wallpaperMotion).toBe(true);
+    expect(roundTripped.patch.savedThemes).toEqual([shelvedTheme]);
+    expect(roundTripped.patch.logoStyle).toBe("lode-compass");
+    expect(roundTripped.patch.logoPalette).toBe("lodestar");
+    expect(roundTripped.patch.nativeGlass).toBe(true);
+    expect(roundTripped.patch.highRefresh).toBe(true);
+    expect(roundTripped.patch.terminalDockHeight).toBe(340);
+    expect(roundTripped.patch.commitPaneHeight).toBe(310);
+    expect(roundTripped.patch.radiusScale).toBe(1.25);
+
+    expect(roundTripped.themePreference).toBe("light");
+    expect(roundTripped.sidebarLayout).toEqual({ width: 420, collapsed: true });
+    expect(roundTripped.panelModes).toEqual({ sidebar: "overlay", dock: "docked" });
+  });
+
+  it("rejects radiusScale values below 0.5 or above 1.25 and adds radiusScale to skippedFields", () => {
+    for (const bad of [-0.1, 0, 0.49, 1.26, 2, Number.NaN, "1"]) {
+      const res = validateProfileImport({
+        schema: PROFILE_SCHEMA_ID,
+        name: "Radius Check",
+        settings: { radiusScale: bad },
+      });
+      expect(res.ok).toBe(true);
+      expect(res.patch.radiusScale, String(bad)).toBeUndefined();
+      expect(res.skippedFields, String(bad)).toContain("radiusScale");
+    }
+
+    for (const good of [0.5, 1, 1.25]) {
+      const res = validateProfileImport({
+        schema: PROFILE_SCHEMA_ID,
+        name: "Radius Check",
+        settings: { radiusScale: good },
+      });
+      expect(res.patch.radiusScale, String(good)).toBe(good);
+      expect(res.skippedFields).not.toContain("radiusScale");
+    }
+  });
+
+  it("never serializes backdrop: 'custom' on export and skips 'custom' on import with a clear skippedFields entry", () => {
+    interfaceStore.reset();
+    interfaceStore.applySettingsPatch({ backdrop: "custom" });
+    const exported = exportProfileDocument(get(interfaceStore), "Local Wallpaper");
+    expect(exported.settings.backdrop).toBe("none");
+
+    const imported = validateProfileImport({
+      schema: PROFILE_SCHEMA_ID,
+      name: "Custom Wallpaper Import",
+      settings: { backdrop: "custom", density: "compact" },
+    });
+    expect(imported.ok).toBe(true);
+    expect(imported.patch.backdrop).toBeUndefined();
+    expect(imported.patch.density).toBe("compact");
+    expect(imported.skippedFields.some((entry) => entry.includes("backdrop"))).toBe(true);
+  });
+
+  it("accepts legacy waylode-profile/1 documents without new fields and returns null for absent external store sections", () => {
+    const legacy = {
+      schema: PROFILE_SCHEMA_ID,
+      name: "Legacy Profile",
+      exportedAt: 1700000000000,
+      settings: {
+        accent: "blue",
+        density: "compact",
+        zenMode: true,
+        sidebarSide: "right",
+      },
+    };
+    const res = validateProfileImport(legacy);
+    expect(res.ok).toBe(true);
+    expect(res.patch.accent).toBe("blue");
+    expect(res.patch.density).toBe("compact");
+    expect(res.patch.zenMode).toBe(true);
+    expect(res.patch.sidebarSide).toBe("right");
+    expect(res.disabledFeatures).toBeNull();
+    expect(res.themePreference).toBeNull();
+    expect(res.sidebarLayout).toBeNull();
+    expect(res.panelModes).toBeNull();
+    expect(res.skippedFields).toEqual([]);
+  });
+
+  it("validates untrusted themes in customTheme, customThemeByAppearance, and savedThemes and clamps geometry", () => {
+    const validDark = makeValidTheme("Clean Dark", "dark");
+    const validLight = makeValidTheme("Clean Light", "light");
+    const hostileTheme = {
+      schema: THEME_SCHEMA_ID,
+      name: "url(https://evil.test/x)",
+      appearance: "dark",
+      colors: { base: "#101010", accent: "#60a5fa" },
+      css: "body{display:none}",
+    };
+
+    const res = validateProfileImport({
+      schema: PROFILE_SCHEMA_ID,
+      name: "Mixed Validity",
+      settings: {
+        customTheme: hostileTheme,
+        customThemeByAppearance: {
+          dark: validLight, // wrong appearance for dark slot
+          light: validLight,
+        },
+        savedThemes: [validDark, hostileTheme],
+        materialIntensity: { light: 2, dark: -1 },
+        floatBlur: 999,
+        fieldLevel: "extreme",
+        wallpaperIntensity: 0.01,
+        logoStyle: "unknown-logo",
+        logoPalette: "unknown-palette",
+        terminalDockHeight: 50,
+        commitPaneHeight: 99999,
+        themePreference: "sepia",
+        sidebarLayout: { width: 10, collapsed: "yes" },
+        panelModes: { sidebar: "overlay", dock: "floating" },
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.patch.customTheme).toBeUndefined();
+    expect(res.patch.customThemeByAppearance).toEqual({ dark: null, light: validLight });
+    expect(res.patch.savedThemes).toEqual([validDark]);
+    expect(res.patch.materialIntensity).toBeUndefined();
+    expect(res.patch.floatBlur).toBeUndefined();
+    expect(res.patch.fieldLevel).toBeUndefined();
+    expect(res.patch.wallpaperIntensity).toBeUndefined();
+    expect(res.patch.logoStyle).toBeUndefined();
+    expect(res.patch.logoPalette).toBeUndefined();
+    expect(res.patch.terminalDockHeight).toBe(TERMINAL_DOCK_MIN_HEIGHT);
+    expect(res.patch.commitPaneHeight).toBe(COMMIT_PANE_BOUNDS.max);
+    expect(res.themePreference).toBeNull();
+    expect(res.sidebarLayout).toEqual({ width: SIDEBAR_MIN_WIDTH });
+    expect(res.panelModes).toEqual({ sidebar: "overlay" });
+
+    expect(res.skippedFields).toEqual(
+      expect.arrayContaining([
+        "customTheme",
+        "customThemeByAppearance.dark",
+        "savedThemes[1]",
+        "materialIntensity",
+        "floatBlur",
+        "fieldLevel",
+        "wallpaperIntensity",
+        "logoStyle",
+        "logoPalette",
+        "themePreference",
+        "sidebarLayout.collapsed",
+        "panelModes.dock",
+      ]),
+    );
+
+    const highBounds = validateProfileImport({
+      schema: PROFILE_SCHEMA_ID,
+      settings: {
+        terminalDockHeight: 99999,
+        sidebarLayout: { width: 99999, collapsed: false },
+      },
+    });
+    expect(highBounds.patch.terminalDockHeight).toBe(TERMINAL_DOCK_MAX_HEIGHT);
+    expect(highBounds.sidebarLayout).toEqual({ width: SIDEBAR_MAX_WIDTH, collapsed: false });
   });
 });
