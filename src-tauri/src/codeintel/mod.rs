@@ -268,6 +268,12 @@ pub struct CodeintelStatus {
     pub total_files: Option<u32>,
     pub total_symbols: Option<u32>,
     pub total_edges: Option<u32>,
+    #[serde(default)]
+    pub quarantined_count: Option<usize>,
+    #[serde(default)]
+    pub coverage_gaps: Option<devmap_store::CoverageGapSummary>,
+    #[serde(default)]
+    pub resolution_rate: Option<devmap_store::ResolutionRate>,
     pub reason: Option<String>,
 }
 
@@ -1152,6 +1158,9 @@ fn status_unavailable(db_path: String, reason: String) -> CodeintelStatus {
         total_files: None,
         total_symbols: None,
         total_edges: None,
+        quarantined_count: None,
+        coverage_gaps: None,
+        resolution_rate: None,
         reason: Some(reason),
     }
 }
@@ -1243,6 +1252,11 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 total_files: latest_file_count(&store, gen_id),
                 total_symbols: u32::try_from(summary.node_count).ok(),
                 total_edges: u32::try_from(summary.edge_count).ok(),
+                quarantined_count: Some(summary.quarantined_count),
+                coverage_gaps: Some(devmap_store::CoverageGapSummary::from_store_status(
+                    &summary,
+                )),
+                resolution_rate: store.latest_resolution_rate().ok().flatten(),
                 reason: None,
             }
         }
@@ -1283,6 +1297,11 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 total_files: latest_file_count(&store, gen_id),
                 total_symbols: u32::try_from(summary.node_count).ok(),
                 total_edges: u32::try_from(summary.edge_count).ok(),
+                quarantined_count: Some(summary.quarantined_count),
+                coverage_gaps: Some(devmap_store::CoverageGapSummary::from_store_status(
+                    &summary,
+                )),
+                resolution_rate: store.latest_resolution_rate().ok().flatten(),
                 reason: None,
             }
         }
@@ -5982,5 +6001,50 @@ pub(crate) mod tests {
         sync_worktree_overlay(lane.to_str().unwrap()).unwrap();
 
         (sandbox, anchor, lane, c1, c2, devmap)
+    }
+
+    #[test]
+    fn codeintel_status_serializes_typed_coverage_gaps_quarantined_count_and_resolution_rate() {
+        let unavailable = status_unavailable("/tmp/missing.sqlite".to_string(), "missing".into());
+        assert_eq!(unavailable.quarantined_count, None);
+        assert!(unavailable.coverage_gaps.is_none());
+        assert!(unavailable.resolution_rate.is_none());
+
+        let (sandbox, anchor, _lane, _c1, _c2, _devmap) = make_stacked_query_fixture();
+        let st = status(anchor.to_str().unwrap());
+        assert!(st.available, "expected available status: {st:?}");
+        assert_eq!(st.quarantined_count, Some(0));
+        let gaps = st
+            .coverage_gaps
+            .as_ref()
+            .expect("available status must include typed coverage_gaps");
+        let val = serde_json::to_value(gaps).unwrap();
+        for key in [
+            "budget_refused",
+            "parse_failed",
+            "partial_parse",
+            "over_limit",
+            "excluded_by_policy",
+            "discovery_refused",
+            "resolution_budget",
+            "manifest_refused",
+            "read_failed",
+            "quarantined",
+        ] {
+            let bucket = val
+                .get(key)
+                .unwrap_or_else(|| panic!("missing coverage_gaps category {key}: {val}"));
+            assert!(bucket.get("total").is_some(), "missing total in {key}");
+            assert!(bucket.get("shown").is_some(), "missing shown in {key}");
+            assert!(
+                bucket.get("truncated").is_some(),
+                "missing truncated in {key}"
+            );
+            assert!(
+                bucket.get("items").and_then(|v| v.as_array()).is_some(),
+                "missing items array in {key}"
+            );
+        }
+        drop(sandbox);
     }
 }

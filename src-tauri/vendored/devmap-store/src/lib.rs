@@ -20,8 +20,9 @@ pub use delta::{
 
 pub use coverage::{
     add_manifest_refusals, discovery_refusals, excluded_by_policy_inventory, over_limit_inventory,
-    refusal_inventory, CoverageGapRow, CoverageGapSample, CoverageGaps, DiscoveryInventory,
-    DiscoveryRefusal, PartialParseGap, COVERAGE_GAP_SAMPLE, GAP_DISCOVERY_REFUSED,
+    refusal_inventory, CoverageGapCategorySummary, CoverageGapPathEntry, CoverageGapRow,
+    CoverageGapSample, CoverageGapSummary, CoverageGaps, DiscoveryInventory, DiscoveryRefusal,
+    OverLimitGapEntry, PartialParseGap, COVERAGE_GAP_SAMPLE, GAP_DISCOVERY_REFUSED,
     GAP_EXCLUDED_BY_POLICY, GAP_OVER_LIMIT, GAP_RESOLUTION_BUDGET,
 };
 pub use csr::{
@@ -38,6 +39,7 @@ pub use db::{
     WalCheckpointMode, WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockWait,
     MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
 };
+pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{
     edge_kind_from_stored, edge_resolution, resolution_kind_from_stored, resolution_kind_label,
     DirectedEdges, EdgeResolution, GenerationEdges, ResolutionSource, StoredResolutionKind,

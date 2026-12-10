@@ -110,7 +110,8 @@ impl CallBlindStarts {
         self.checked > 0 && self.unchecked == 0 && self.blind.len() == self.checked
     }
 
-    /// The caveat, or `None` when no checked start is call-blind.
+    /// The caveat, or `None` when no checked start is call-blind and no start
+    /// files went unchecked past [`MAX_CALL_BLIND_FILES_CHECKED`].
     ///
     /// `None` on every answer about a language that has a call extractor is
     /// the load-bearing case, for the reason [`analysis_coverage_gap`] gives:
@@ -120,7 +121,14 @@ impl CallBlindStarts {
     /// the coverage report use, so all three read as one fact.
     pub(super) fn reason(&self) -> Option<String> {
         if self.blind.is_empty() {
-            return None;
+            return (self.unchecked > 0).then(|| {
+                format!(
+                    "{} start file(s) were not checked for languages with no call extractor \
+                     (past the {MAX_CALL_BLIND_FILES_CHECKED}-file check cap), so an empty or \
+                     short answer here may reflect an unchecked call-blind language",
+                    self.unchecked
+                )
+            });
         }
         let files: Vec<String> = self
             .blind
@@ -143,6 +151,18 @@ impl CallBlindStarts {
         }
         Some(reason)
     }
+
+    /// Structured [`crate::honesty::HonestyCaveat`] for call-blind or unchecked
+    /// start files, or `None` when all checked starts have call extractors and
+    /// none went unchecked.
+    pub(super) fn honesty_caveat(&self) -> Option<crate::honesty::HonestyCaveat> {
+        let message = self.reason()?;
+        Some(crate::honesty::HonestyCaveat::CallBlind {
+            count: (!self.blind.is_empty()).then_some(self.blind.len()),
+            unchecked: self.unchecked,
+            message,
+        })
+    }
 }
 
 /// The file a traversal query names, when it names one — for the answer that
@@ -156,8 +176,11 @@ pub(super) fn query_file(query: &str) -> Option<&str> {
 }
 
 pub(super) fn qualify_response<T>(response: &mut Response<T>, reason: &str) {
-    response.walk_incomplete =
-        devmap_analyze::combine_reasons(response.walk_incomplete.take(), Some(reason.to_string()));
+    response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+        crate::honesty::HonestyCategory::CoverageGap,
+        None,
+        reason,
+    ));
 }
 
 /// Why an answer derived from one generation's graph is a lower bound.
@@ -1938,5 +1961,45 @@ mod charged_range_tests {
             merge_ranges(vec![(10, 20), (0, 5), (5, 8), (15, 30), (40, 41)]),
             vec![(0, 8), (10, 30), (40, 41)]
         );
+    }
+
+    #[test]
+    fn call_blind_starts_warns_when_unchecked_files_exist_with_empty_blind() {
+        let starts = CallBlindStarts {
+            unchecked: 2,
+            ..Default::default()
+        };
+        let reason = starts
+            .reason()
+            .expect("unchecked files must emit a warning even when blind is empty");
+        assert!(
+            reason
+                .contains("2 start file(s) were not checked for languages with no call extractor"),
+            "unexpected reason: {reason}"
+        );
+        let caveat = starts
+            .honesty_caveat()
+            .expect("unchecked files must emit a structured caveat");
+        assert_eq!(caveat.severity(), crate::honesty::HonestySeverity::Warning);
+        assert_eq!(
+            caveat.category(),
+            crate::honesty::HonestyCategory::CallBlind
+        );
+        assert_eq!(caveat.message(), reason);
+        assert!(matches!(
+            caveat,
+            crate::honesty::HonestyCaveat::CallBlind {
+                count: None,
+                unchecked: 2,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn call_blind_starts_returns_none_when_neither_blind_nor_unchecked() {
+        let starts = CallBlindStarts::default();
+        assert!(starts.reason().is_none());
+        assert!(starts.honesty_caveat().is_none());
     }
 }

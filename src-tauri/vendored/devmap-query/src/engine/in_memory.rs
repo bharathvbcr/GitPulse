@@ -45,6 +45,7 @@ impl<'a> QueryEngine<'a> {
                 tokens_used: 0,
                 resolution: ResolutionAvailability::Available,
                 walk_incomplete: None,
+                honesty: crate::honesty::HonestySummary::default(),
                 rungs: None,
                 dead_clusters: None,
                 dead_clusters_truncated: 0,

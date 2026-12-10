@@ -120,6 +120,77 @@ export interface CodeintelResponse<T> {
   scope?: ScopeReport;
 }
 
+export interface CoverageGapPathEntry {
+  path: string;
+  reason: string;
+}
+
+export interface OverLimitGapEntry {
+  path: string;
+  reason: string;
+  bytes: number | null;
+  limit: number | null;
+}
+
+export interface CoverageGapCategorySummary<T = CoverageGapPathEntry> {
+  total: number;
+  shown: number;
+  truncated: boolean;
+  items: T[];
+}
+
+export interface CoverageGapSummary {
+  budget_refused: CoverageGapCategorySummary<CoverageGapPathEntry>;
+  parse_failed: CoverageGapCategorySummary<CoverageGapPathEntry>;
+  partial_parse: CoverageGapCategorySummary<CoverageGapPathEntry>;
+  over_limit: CoverageGapCategorySummary<OverLimitGapEntry>;
+  excluded_by_policy: CoverageGapCategorySummary<CoverageGapPathEntry>;
+  discovery_refused: CoverageGapCategorySummary<CoverageGapPathEntry>;
+  resolution_budget: CoverageGapCategorySummary<CoverageGapPathEntry>;
+  manifest_refused: CoverageGapCategorySummary<CoverageGapPathEntry>;
+  read_failed: CoverageGapCategorySummary<CoverageGapPathEntry>;
+  quarantined: CoverageGapCategorySummary<CoverageGapPathEntry>;
+}
+
+export interface UnresolvedTaxonomy {
+  builtin: number;
+  host_global: number;
+  local_binding: number;
+  external: number;
+  uninferred_receiver: number;
+  unresolved_member: number;
+  no_namesake: number;
+  module_path: number;
+  unresolved: number;
+}
+
+export interface LanguageResolution {
+  extracts_calls: boolean;
+  blind_to?: string[];
+  resolved_sites: number;
+  unresolved_sites: number;
+  explained_sites: number;
+  taxonomy: UnresolvedTaxonomy;
+  gross_permille: number | null;
+  net_permille: number | null;
+}
+
+export interface ResolutionRate {
+  resolved_sites: number;
+  unresolved_sites: number;
+  explained_sites: number;
+  gross_permille: number | null;
+  net_permille: number | null;
+  by_language: Record<string, LanguageResolution>;
+  vendored_sites: number;
+  vendored_files: number;
+  call_blind_sites: number;
+  measured_resolved_sites: number;
+  measured_unresolved_sites: number;
+  measured_explained_sites: number;
+  taxonomy: UnresolvedTaxonomy;
+}
+
 export interface CodeintelStatus {
   available: boolean;
   /** A stale generation can remain available for navigation. */
@@ -134,6 +205,9 @@ export interface CodeintelStatus {
   total_files?: number | null;
   total_symbols?: number | null;
   total_edges?: number | null;
+  quarantined_count?: number | null;
+  coverage_gaps?: CoverageGapSummary | null;
+  resolution_rate?: ResolutionRate | null;
   reason?: string | null;
 }
 
@@ -422,6 +496,254 @@ export function parseCodeintelFileSymbols(
   };
 }
 
+function requiredFiniteNumber(value: unknown, command: string, field: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(`${command} returned a corrupt ${field}`);
+  }
+  return value;
+}
+
+function nullableFiniteNumber(value: unknown, command: string, field: string): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  throw new Error(`${command} returned a corrupt ${field}`);
+}
+
+function parseCoverageGapPathEntry(
+  value: unknown,
+  command: string,
+  category: string,
+): CoverageGapPathEntry {
+  if (!isRecord(value) || typeof value.path !== "string" || typeof value.reason !== "string") {
+    throw new Error(`${command} returned a corrupt coverage_gaps.${category} item`);
+  }
+  return { path: value.path, reason: value.reason };
+}
+
+function parseOverLimitGapEntry(value: unknown, command: string): OverLimitGapEntry {
+  if (!isRecord(value) || typeof value.path !== "string" || typeof value.reason !== "string") {
+    throw new Error(`${command} returned a corrupt coverage_gaps.over_limit item`);
+  }
+  return {
+    path: value.path,
+    reason: value.reason,
+    bytes: nullableFiniteNumber(value.bytes, command, "coverage_gaps.over_limit.bytes"),
+    limit: nullableFiniteNumber(value.limit, command, "coverage_gaps.over_limit.limit"),
+  };
+}
+
+function parseCoverageGapCategory<T>(
+  value: unknown,
+  command: string,
+  category: string,
+  parseItem: (item: unknown) => T,
+): CoverageGapCategorySummary<T> {
+  if (!isRecord(value)) {
+    throw new Error(`${command} returned a corrupt coverage_gaps.${category}`);
+  }
+  const total = requiredFiniteNumber(value.total, command, `coverage_gaps.${category}.total`);
+  const shown = requiredFiniteNumber(value.shown, command, `coverage_gaps.${category}.shown`);
+  if (typeof value.truncated !== "boolean") {
+    throw new Error(`${command} returned a corrupt coverage_gaps.${category}.truncated`);
+  }
+  if (!Array.isArray(value.items)) {
+    throw new Error(`${command} returned a corrupt coverage_gaps.${category}.items`);
+  }
+  return {
+    total,
+    shown,
+    truncated: value.truncated,
+    items: value.items.map(parseItem),
+  };
+}
+
+function optionalCoverageGapSummary(
+  value: unknown,
+  command: string,
+): CoverageGapSummary | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (!isRecord(value)) {
+    throw new Error(`${command} returned a corrupt coverage_gaps`);
+  }
+  const pathCategory = (key: string) =>
+    parseCoverageGapCategory(value[key], command, key, (item) =>
+      parseCoverageGapPathEntry(item, command, key),
+    );
+  return {
+    budget_refused: pathCategory("budget_refused"),
+    parse_failed: pathCategory("parse_failed"),
+    partial_parse: pathCategory("partial_parse"),
+    over_limit: parseCoverageGapCategory(value.over_limit, command, "over_limit", (item) =>
+      parseOverLimitGapEntry(item, command),
+    ),
+    excluded_by_policy: pathCategory("excluded_by_policy"),
+    discovery_refused: pathCategory("discovery_refused"),
+    resolution_budget: pathCategory("resolution_budget"),
+    manifest_refused: pathCategory("manifest_refused"),
+    read_failed: pathCategory("read_failed"),
+    quarantined: pathCategory("quarantined"),
+  };
+}
+
+function defaultTaxonomy(): UnresolvedTaxonomy {
+  return {
+    builtin: 0,
+    host_global: 0,
+    local_binding: 0,
+    external: 0,
+    uninferred_receiver: 0,
+    unresolved_member: 0,
+    no_namesake: 0,
+    module_path: 0,
+    unresolved: 0,
+  };
+}
+
+function parseUnresolvedTaxonomy(
+  value: unknown,
+  command: string,
+  field: string,
+): UnresolvedTaxonomy {
+  if (value === undefined || value === null) {
+    return defaultTaxonomy();
+  }
+  if (!isRecord(value)) {
+    throw new Error(`${command} returned a corrupt ${field}`);
+  }
+  return {
+    builtin: requiredFiniteNumber(value.builtin, command, `${field}.builtin`),
+    host_global: requiredFiniteNumber(value.host_global, command, `${field}.host_global`),
+    local_binding: requiredFiniteNumber(value.local_binding, command, `${field}.local_binding`),
+    external: requiredFiniteNumber(value.external, command, `${field}.external`),
+    uninferred_receiver: requiredFiniteNumber(
+      value.uninferred_receiver,
+      command,
+      `${field}.uninferred_receiver`,
+    ),
+    unresolved_member: requiredFiniteNumber(
+      value.unresolved_member,
+      command,
+      `${field}.unresolved_member`,
+    ),
+    no_namesake: requiredFiniteNumber(value.no_namesake, command, `${field}.no_namesake`),
+    module_path: requiredFiniteNumber(value.module_path, command, `${field}.module_path`),
+    unresolved: requiredFiniteNumber(value.unresolved, command, `${field}.unresolved`),
+  };
+}
+
+function parseLanguageResolution(
+  value: unknown,
+  command: string,
+  language: string,
+): LanguageResolution {
+  if (!isRecord(value)) {
+    throw new Error(`${command} returned a corrupt resolution_rate.by_language.${language}`);
+  }
+  const extracts_calls =
+    value.extracts_calls === undefined
+      ? false
+      : typeof value.extracts_calls === "boolean"
+        ? value.extracts_calls
+        : (() => {
+            throw new Error(
+              `${command} returned a corrupt resolution_rate.by_language.${language}.extracts_calls`,
+            );
+          })();
+  const blind_to =
+    value.blind_to === undefined
+      ? undefined
+      : requiredStringList(value.blind_to, command, `resolution_rate.by_language.${language}.blind_to`);
+  return {
+    extracts_calls,
+    ...(blind_to !== undefined ? { blind_to } : {}),
+    resolved_sites: requiredFiniteNumber(
+      value.resolved_sites,
+      command,
+      `resolution_rate.by_language.${language}.resolved_sites`,
+    ),
+    unresolved_sites: requiredFiniteNumber(
+      value.unresolved_sites,
+      command,
+      `resolution_rate.by_language.${language}.unresolved_sites`,
+    ),
+    explained_sites: requiredFiniteNumber(
+      value.explained_sites,
+      command,
+      `resolution_rate.by_language.${language}.explained_sites`,
+    ),
+    taxonomy: parseUnresolvedTaxonomy(
+      value.taxonomy,
+      command,
+      `resolution_rate.by_language.${language}.taxonomy`,
+    ),
+    gross_permille: nullableFiniteNumber(
+      value.gross_permille,
+      command,
+      `resolution_rate.by_language.${language}.gross_permille`,
+    ),
+    net_permille: nullableFiniteNumber(
+      value.net_permille,
+      command,
+      `resolution_rate.by_language.${language}.net_permille`,
+    ),
+  };
+}
+
+function optionalResolutionRate(
+  value: unknown,
+  command: string,
+): ResolutionRate | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (!isRecord(value)) {
+    throw new Error(`${command} returned a corrupt resolution_rate`);
+  }
+  if (!isRecord(value.by_language)) {
+    throw new Error(`${command} returned a corrupt resolution_rate.by_language`);
+  }
+  const by_language: Record<string, LanguageResolution> = {};
+  for (const [language, entry] of Object.entries(value.by_language)) {
+    by_language[language] = parseLanguageResolution(entry, command, language);
+  }
+  const defaultZero = (field: string): number => {
+    const raw = value[field];
+    if (raw === undefined || raw === null) return 0;
+    return requiredFiniteNumber(raw, command, `resolution_rate.${field}`);
+  };
+  return {
+    resolved_sites: requiredFiniteNumber(
+      value.resolved_sites,
+      command,
+      "resolution_rate.resolved_sites",
+    ),
+    unresolved_sites: requiredFiniteNumber(
+      value.unresolved_sites,
+      command,
+      "resolution_rate.unresolved_sites",
+    ),
+    explained_sites: requiredFiniteNumber(
+      value.explained_sites,
+      command,
+      "resolution_rate.explained_sites",
+    ),
+    gross_permille: nullableFiniteNumber(
+      value.gross_permille,
+      command,
+      "resolution_rate.gross_permille",
+    ),
+    net_permille: nullableFiniteNumber(value.net_permille, command, "resolution_rate.net_permille"),
+    by_language,
+    vendored_sites: defaultZero("vendored_sites"),
+    vendored_files: defaultZero("vendored_files"),
+    call_blind_sites: defaultZero("call_blind_sites"),
+    measured_resolved_sites: defaultZero("measured_resolved_sites"),
+    measured_unresolved_sites: defaultZero("measured_unresolved_sites"),
+    measured_explained_sites: defaultZero("measured_explained_sites"),
+    taxonomy: parseUnresolvedTaxonomy(value.taxonomy, command, "resolution_rate.taxonomy"),
+  };
+}
+
 /**
  * Unwraps `cmd_codeintel_status`. A null IPC result used to become
  * `graph.value.available` in Health and crash the pane mid-scan.
@@ -455,6 +777,9 @@ export function parseCodeintelStatus(
     total_files: optionalFiniteNumber(value.total_files),
     total_symbols: optionalFiniteNumber(value.total_symbols),
     total_edges: optionalFiniteNumber(value.total_edges),
+    quarantined_count: optionalFiniteNumber(value.quarantined_count),
+    coverage_gaps: optionalCoverageGapSummary(value.coverage_gaps, command),
+    resolution_rate: optionalResolutionRate(value.resolution_rate, command),
     reason: boundReason(optionalString(value.reason)),
   };
 }

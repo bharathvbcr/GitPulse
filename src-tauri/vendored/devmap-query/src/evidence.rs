@@ -119,11 +119,31 @@ pub struct EvidencePack {
     pub resolution: ResolutionAvailability,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk_incomplete: Option<String>,
+    /// Structured honesty caveats backing `walk_incomplete`.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::honesty::HonestySummary::is_empty"
+    )]
+    pub honesty: crate::honesty::HonestySummary,
     /// The scope the hits were ranked within; see [`crate::Response::scope`].
     /// `related_tests` is restricted to it too, and
     /// `related_tests_outside_scope` counts what that left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::scope::ScopeReport>,
+}
+
+impl EvidencePack {
+    /// Returns the structured [`crate::honesty::HonestySummary`], falling back
+    /// to wrapping `walk_incomplete` if only the legacy string was populated.
+    pub fn effective_honesty(&self) -> crate::honesty::HonestySummary {
+        if !self.honesty.is_empty() {
+            return self.honesty.clone();
+        }
+        match &self.walk_incomplete {
+            Some(reason) => crate::honesty::HonestySummary::from_legacy_reason(reason),
+            None => crate::honesty::HonestySummary::default(),
+        }
+    }
 }
 
 /// Build the pack from an `ask` response and its index-aligned qualified names.
@@ -150,6 +170,7 @@ pub fn assemble(
         truncated,
         resolution,
         walk_incomplete,
+        honesty,
         scope,
         ..
     } = response;
@@ -234,6 +255,7 @@ pub fn assemble(
         tokens_used,
         resolution,
         walk_incomplete,
+        honesty,
         scope,
     })
 }
