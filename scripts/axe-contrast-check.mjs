@@ -55,12 +55,20 @@ export const DEFAULT_CONTRAST_ROUTES = Object.freeze([
   "fleet",
 ]);
 
+/** @param {string[]} argv */
 function parseRoutes(argv) {
   const idx = argv.indexOf("--routes");
   if (idx === -1 || !argv[idx + 1]) return [...DEFAULT_CONTRAST_ROUTES];
   return argv[idx + 1].split(",").map((s) => s.trim()).filter(Boolean);
 }
 
+/**
+ * `playwright-core` is installed ephemerally in CI (`npm install --no-save`), so
+ * the repository has no type declarations for it; pages are typed loosely.
+ * @typedef {any} PlaywrightPage
+ */
+
+/** @param {PlaywrightPage} page */
 async function waitForHarnessReady(page) {
   // Prefer waiting for the harness script to finish (`data-gp-result`) so it
   // does not mutate theme/DOM while axe is scanning; fall back to #app content.
@@ -79,12 +87,17 @@ async function waitForHarnessReady(page) {
   await page.waitForTimeout(150);
 }
 
+/**
+ * @param {PlaywrightPage} page
+ * @param {{ theme: string, contrast: string }} mode
+ */
 async function setPageMode(page, { theme, contrast }) {
   await page.emulateMedia({
     colorScheme: theme,
     reducedMotion: "reduce",
   });
   await page.evaluate(
+    /** @param {{ nextTheme: string, nextContrast: string }} args */
     ({ nextTheme, nextContrast }) => {
       const root = document.documentElement;
       root.classList.toggle("dark", nextTheme === "dark");
@@ -100,23 +113,27 @@ async function setPageMode(page, { theme, contrast }) {
   await page.waitForTimeout(100);
 }
 
+/**
+ * @param {PlaywrightPage} page
+ * @param {string} axeSource
+ */
 async function runAxeContrast(page, axeSource) {
-  await page.evaluate((src) => {
-    if (!window.axe) {
+  await page.evaluate((/** @type {string} */ src) => {
+    if (!(/** @type {any} */ (window)).axe) {
       // eslint-disable-next-line no-eval
       (0, eval)(src);
     }
   }, axeSource);
   return page.evaluate(async () => {
     // Exclude the harness's own floating #result debug banner from app contrast checks.
-    const result = await window.axe.run(
+    const result = await (/** @type {any} */ (window)).axe.run(
       { exclude: [["#result"]] },
       { runOnly: { type: "rule", values: ["color-contrast"] } },
     );
-    return result.violations.map((v) => ({
+    return result.violations.map((/** @type {any} */ v) => ({
       id: v.id,
       impact: v.impact,
-      nodes: v.nodes.map((n) => ({
+      nodes: v.nodes.map((/** @type {any} */ n) => ({
         target: n.target,
         html: n.html.slice(0, 200),
         failureSummary: n.failureSummary,
@@ -127,7 +144,9 @@ async function runAxeContrast(page, axeSource) {
 
 async function main() {
   const routes = parseRoutes(process.argv.slice(2));
-  const { chromium } = require("playwright-core");
+  // Resolved at runtime only: see the PlaywrightPage note above.
+  const playwrightModule = "playwright-core";
+  const { chromium } = require(playwrightModule);
   const axePath = require.resolve("axe-core/axe.min.js");
   const axeSource = readFileSync(axePath, "utf8");
 
@@ -186,7 +205,7 @@ async function main() {
           for (const mode of modes) {
             await setPageMode(page, mode);
             const violations = await runAxeContrast(page, axeSource);
-            const nodeCount = violations.reduce((sum, v) => sum + v.nodes.length, 0);
+            const nodeCount = violations.reduce((/** @type {number} */ sum, /** @type {any} */ v) => sum + v.nodes.length, 0);
             if (nodeCount > 0) {
               failures.push({ route, mode: mode.name, violations });
               console.error(`FAIL ${route} [${mode.name}]: ${nodeCount} color-contrast violation(s)`);
