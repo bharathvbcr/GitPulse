@@ -344,8 +344,8 @@
           const digitKey = (n, init = {}) => window.dispatchEvent(new KeyboardEvent("keydown", {
             key: String(n), code: `Digit${n}`, metaKey: hostMac, ctrlKey: !hostMac, bubbles: true, cancelable: true, ...init,
           }));
-          // Repository tabs only: Fleet, Agents and Tasks are chips in the same tablist.
-          const drawnTabs = () => $$('[role="tab"]', strip()).filter((el) => !/^(Fleet|Agents|Tasks)\b/.test(el.getAttribute("aria-label") ?? ""));
+          // Repository tabs only: Fleet, Agents and All Tasks are chips in the same tablist.
+          const drawnTabs = () => $$('[role="tab"]', strip()).filter((el) => !/^(Fleet|Agents|All Tasks|Tasks)\b/.test(el.getAttribute("aria-label") ?? ""));
           const selectedTab = () => drawnTabs().find((el) => el.getAttribute("aria-selected") === "true");
           // This page mocks Tauri, so the webview stands down for these chords as
           // it does in the app: the native menu owns them. The webview path

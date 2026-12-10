@@ -30,6 +30,7 @@ describe("RepoTabBar", () => {
   it("keeps global Tasks and Fleet reachable when no repositories are open", () => {
     const { body } = render(RepoTabBar);
     expect(body).toContain('data-testid="tasks-tab-chip"');
+    expect(body).toContain(">All Tasks<");
     expect(body).toContain('data-testid="fleet-tab-chip"');
     expect(body).toContain('data-testid="open-repo-tab"');
     expect(body).toContain('title="Open repository"');

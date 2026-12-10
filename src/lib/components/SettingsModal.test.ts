@@ -179,6 +179,13 @@ describe("SettingsModal category rail", () => {
     },
   );
 
+  it("renders all four visual rail group headers", () => {
+    for (const group of ["Interface", "Repository", "Agents & Terminal", "System"]) {
+      expect(body).toContain(`data-settings-rail-group="${asRendered(group)}"`);
+      expect(body).toContain(asRendered(group));
+    }
+  });
+
   it("shows exactly one panel at a time", () => {
     const visible = SETTINGS_SECTIONS.filter((entry) => {
       const chunk = panel(body, entry.id);

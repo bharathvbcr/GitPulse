@@ -261,7 +261,7 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     bind:this={scroller}
-    class="flex items-center gap-1.5 shrink-0"
+    class="flex items-center gap-1 shrink-0"
     onkeydown={onKeydown}
   >
     {#each navItems as item, index (item.id)}
@@ -296,7 +296,7 @@
           data-active={active ? "true" : "false"}
           data-tip-guide={active ? guideKey : undefined}
           onclick={() => selectTab(item.id)}
-          class="gp-seg-btn relative inline-flex h-[26px] items-center gap-1.5 {tabClass(item, active)}"
+          class="gp-seg-btn relative inline-flex h-[26px] items-center gap-1 px-2! {tabClass(item, active)}"
         >
           {#if macos && active}
             <span

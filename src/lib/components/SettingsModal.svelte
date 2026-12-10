@@ -70,6 +70,7 @@
   import { repoStore } from "../stores/repoStore";
   import { productTour } from "../tools/productTour";
   import {
+    SETTINGS_RAIL_GROUPS,
     SETTINGS_SECTIONS,
     isSettingsSectionId,
     type SettingsSectionId,
@@ -364,6 +365,12 @@
         filter.sections.includes(entry.id) &&
         (!modifiedOnly || isSectionModified(entry.id, $interfaceStore)),
     ),
+  );
+  const groupedRailSections = $derived(
+    SETTINGS_RAIL_GROUPS.map((group) => ({
+      group,
+      sections: railSections.filter((entry) => entry.group === group),
+    })).filter((bucket) => bucket.sections.length > 0),
   );
   const noMatches = $derived(!filter.all && railSections.length === 0);
 
@@ -1045,30 +1052,39 @@
           aria-orientation="vertical"
           class="w-52 shrink-0 overflow-y-auto bg-surfaceHover/30 px-3 py-3 flex flex-col gap-0.5"
         >
-          {#each railSections as entry (entry.id)}
-            {@const Icon = SECTION_ICONS[entry.id]}
-            {@const active = activeSection === entry.id}
-            {@const modified = isSectionModified(entry.id, $interfaceStore)}
-            <button
-              type="button"
-              role="tab"
-              id="settings-tab-{entry.id}"
-              aria-selected={active}
-              aria-controls="settings-panel-{entry.id}"
-              tabindex={active ? 0 : -1}
-              onclick={() => (activeSection = entry.id)}
-              onkeydown={onRailKeydown}
-              title={sectionTooltip(entry.label, groupsBySection.get(entry.id) ?? [])}
-              class="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs transition-colors {active
-                ? 'bg-surface text-accent font-semibold shadow-xs'
-                : 'text-textMuted hover:text-textPrimary hover:bg-surface/60'}"
+          {#each groupedRailSections as bucket, groupIndex (bucket.group)}
+            <div
+              role="presentation"
+              data-settings-rail-group={bucket.group}
+              class="gp-label px-3 pb-1 {groupIndex === 0 ? 'pt-0.5' : 'pt-3'}"
             >
-              <Icon size={14} class="shrink-0" />
-              <span class="truncate flex-1">{entry.label}</span>
-              {#if modified}
-                <span class="w-1.5 h-1.5 rounded-full bg-accent shrink-0" title="Modified from default"></span>
-              {/if}
-            </button>
+              {bucket.group}
+            </div>
+            {#each bucket.sections as entry (entry.id)}
+              {@const Icon = SECTION_ICONS[entry.id]}
+              {@const active = activeSection === entry.id}
+              {@const modified = isSectionModified(entry.id, $interfaceStore)}
+              <button
+                type="button"
+                role="tab"
+                id="settings-tab-{entry.id}"
+                aria-selected={active}
+                aria-controls="settings-panel-{entry.id}"
+                tabindex={active ? 0 : -1}
+                onclick={() => (activeSection = entry.id)}
+                onkeydown={onRailKeydown}
+                title={sectionTooltip(entry.label, groupsBySection.get(entry.id) ?? [])}
+                class="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs transition-colors {active
+                  ? 'bg-surface text-accent font-semibold shadow-xs'
+                  : 'text-textMuted hover:text-textPrimary hover:bg-surface/60'}"
+              >
+                <Icon size={14} class="shrink-0" />
+                <span class="truncate flex-1">{entry.label}</span>
+                {#if modified}
+                  <span class="w-1.5 h-1.5 rounded-full bg-accent shrink-0" title="Modified from default"></span>
+                {/if}
+              </button>
+            {/each}
           {/each}
           {#if noMatches}
             <p class="px-3 py-2 text-micro text-textMuted">
