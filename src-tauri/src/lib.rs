@@ -376,6 +376,8 @@ pub fn run() {
     // test processes never reach `run()`, so `Keychain::system()` refuses them.
     harness::claude_key::declare_key_owner();
     logging::init();
+    #[cfg(target_os = "linux")]
+    desktop::linux_graphics::log_startup_decision();
     // The app is one of the two processes that prune the log directory.
     #[cfg(not(test))]
     logging::start_log_pruner();
@@ -450,7 +452,7 @@ pub fn run() {
         desktop::handle_second_instance(app, &argv, &cwd);
     }));
     // Replaces Tauri's silent, unbounded reload of a crashed page.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let builder = builder.on_web_content_process_terminate(desktop::webcrash::on_terminated);
     builder
         .plugin(desktop::navigation_guard())

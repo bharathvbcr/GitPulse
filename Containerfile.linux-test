@@ -188,14 +188,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN cat <<'EOF' > /usr/local/bin/with-display
 #!/usr/bin/env bash
 set -euo pipefail
+unguarded=0
+if [ "${1:-}" = "--unguarded" ]; then
+  unguarded=1
+  shift
+fi
 mode="${1:-}"
 shift || true
 if [ -z "$mode" ] || [ $# -eq 0 ]; then
-  echo "Usage: with-display <x11|wayland> <command> [args...]" >&2
+  echo "Usage: with-display [--unguarded] <x11|wayland> <command> [args...]" >&2
   exit 2
 fi
-export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
-export LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-1}"
+if [ "$unguarded" -eq 1 ]; then
+  for var in $(env | awk -F= '/^(WEBKIT_|LIBGL_ALWAYS_SOFTWARE=)/ { print $1 }'); do
+    unset "$var"
+  done
+fi
 export NO_AT_BRIDGE="${NO_AT_BRIDGE:-1}"
 case "$mode" in
   x11)

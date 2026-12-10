@@ -138,8 +138,13 @@ export function buildIsolatedEnv(profileRoot, baseEnv, platform = process.platfo
     env.XDG_CONFIG_HOME = config;
     env.XDG_DATA_HOME = data;
     env.XDG_CACHE_HOME = cache;
-    env.WEBKIT_DISABLE_DMABUF_RENDERER ??= "1";
-    env.LIBGL_ALWAYS_SOFTWARE ??= "1";
+    // Clear external WebKitGTK/Mesa overrides so the real Waylode binary's
+    // built-in Linux startup guard is exercised without external masking.
+    for (const key of Object.keys(env)) {
+      if (key.startsWith("WEBKIT_") || key === "LIBGL_ALWAYS_SOFTWARE") {
+        delete env[key];
+      }
+    }
   }
   return env;
 }

@@ -297,9 +297,8 @@ jobs:
         run: |
           set -euo pipefail
           unset WAYLAND_DISPLAY
+          unset WEBKIT_DISABLE_DMABUF_RENDERER WEBKIT_DMABUF_RENDERER_FORCE_SHM WEBKIT_SKIA_ENABLE_CPU_RENDERING LIBGL_ALWAYS_SOFTWARE
           export NO_AT_BRIDGE=1
-          export WEBKIT_DISABLE_DMABUF_RENDERER=1
-          export LIBGL_ALWAYS_SOFTWARE=1
           export GDK_BACKEND=x11
           xvfb-run -a -s "-screen 0 1440x960x24" dbus-run-session -- \
             node scripts/e2e-driver-smoke.mjs --artifacts .gitpulse/scratch/e2e-linux-x11
@@ -316,8 +315,7 @@ jobs:
           export WAYLAND_DISPLAY="wayland-gitpulse-e2e"
           export GDK_BACKEND=wayland
           export NO_AT_BRIDGE=1
-          export WEBKIT_DISABLE_DMABUF_RENDERER=1
-          export LIBGL_ALWAYS_SOFTWARE=1
+          unset WEBKIT_DISABLE_DMABUF_RENDERER WEBKIT_DMABUF_RENDERER_FORCE_SHM WEBKIT_SKIA_ENABLE_CPU_RENDERING LIBGL_ALWAYS_SOFTWARE
           unset DISPLAY
           weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" --width=1440 --height=960 --idle-time=0 >"$XDG_RUNTIME_DIR/weston.log" 2>&1 &
           wpid=$!
