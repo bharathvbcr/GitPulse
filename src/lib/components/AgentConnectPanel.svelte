@@ -12,6 +12,7 @@
   import { AlertTriangle, Check, Clipboard, RefreshCw } from "@lucide/svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { askConfirm } from "../stores/modalStore";
+  import { hostPlatformNow } from "../stores/platformStore";
   import { copyText } from "../desktop/clipboard";
   import Skeleton from "./Skeleton.svelte";
   import {
@@ -80,7 +81,7 @@
 
   async function copyPrompt() {
     if (!plan) return;
-    const windows = typeof navigator !== "undefined" && /Win/i.test(navigator.platform);
+    const windows = hostPlatformNow().os === "windows";
     copyNote = (await copyText(buildSetupPrompt(plan, windows)))
       ? "Copied. Paste it into Claude Code, Codex, Cursor, or Antigravity."
       : "Couldn't copy. Try again.";

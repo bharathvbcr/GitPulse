@@ -25,7 +25,7 @@ function media(matches: boolean) {
 describe("modal transition params", () => {
   // Pin the standard profile: Node now exposes the host platform through
   // navigator. Mac behavior has its own coverage in macAppearance.test.ts.
-  beforeEach(() => vi.stubGlobal("navigator", { platform: "Win32" }));
+  beforeEach(() => vi.stubGlobal("navigator", { userAgentData: { platform: "Windows" } }));
   afterEach(() => vi.unstubAllGlobals());
 
   it("takes every duration from the motion tokens; every OUT is strictly shorter than its IN twin", () => {
