@@ -201,6 +201,9 @@ jobs:
       - name: Brand Assets Parity Check
         run: bun run check:brand-assets
 
+      - name: Design Lint Gate
+        run: bun run design:gate
+
       # Repeat local build checks on the tag; prepare also requires successful
       # cross-platform CI and coverage runs for this exact commit.
       - name: Frontend Svelte Check
