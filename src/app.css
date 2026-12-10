@@ -620,11 +620,12 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
 }
 
 @utility gp-row {
-  /* A list row: height from density (`--gp-row-h`), hover on the dense hover
-     fill, selected = accent at 12% with accent text, active = the hover fill
-     held. Rows told apart by tone, not by a rule. */
+  /* A list row: height from density (`--gp-row-h`) with a 24px WCAG 2.2 SC 2.5.8
+     pointer-target floor, hover on the dense hover fill, selected = accent at
+     12% with accent text, active = the hover fill held. Rows told apart by
+     tone, not by a rule. */
   @apply flex items-center;
-  min-height: var(--gp-row-h);
+  min-height: max(24px, var(--gp-row-h));
   padding-inline: var(--gp-space-2);
   gap: var(--gp-space-2);
   border-radius: var(--gp-r-sm);
