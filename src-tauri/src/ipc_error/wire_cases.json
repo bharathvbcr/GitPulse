@@ -47,7 +47,11 @@
       "hits_total": 1,
       "skipped": [],
       "skipped_total": 0,
-      "failure": null
+      "suppressed_total": 0,
+      "failure": null,
+      "override_allowed": false,
+      "override_requires_reason": false,
+      "override_approval": null
     }
   },
   {

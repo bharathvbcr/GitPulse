@@ -2,12 +2,20 @@
 //! push is refused for, what it is let through with, and that a scan which
 //! could not read everything the push sends never reads as clean.
 
+use super::super::override_audit::OverrideApproval;
 use super::super::staged::Policy;
 use super::super::tests::{aws_key_id, github_pat};
 use super::super::{scans_completed, SkipReason};
 use super::{guard_push_within, resolve_push, scan_range, PushRefs, RangeLimits};
 use crate::engine::git_writer::GitWriter;
-use crate::ipc_error::IpcErrorKind;
+use crate::ipc_error::{CommandError, IpcErrorKind};
+
+fn extract_approval(err: CommandError) -> OverrideApproval {
+    let ipc = crate::ipc_error::run_command(|| Err::<(), _>(err)).expect_err("refused");
+    let detail = ipc.detail.expect("secret scan refusal detail");
+    assert_eq!(detail["override_allowed"], true, "{detail}");
+    serde_json::from_value(detail["override_approval"].clone()).expect("override_approval")
+}
 use crate::procguard::LockedSpawn;
 use crate::test_support::{git_in, git_repo, write};
 use std::path::Path;
@@ -368,9 +376,10 @@ fn only_the_human_override_pushes_past_a_refusal() {
     let pair = Pair::new();
     let tip = pair.commit("k.env", &format!("AWS={}\n", aws_key_id()), "key");
     let args = GitWriter::plan_push(&pair.path(), None, None, false).unwrap();
-    GitWriter::push_planned_with_policy(&pair.path(), &args, Policy::Enforce)
+    let err = GitWriter::push_planned_with_policy(&pair.path(), &args, Policy::Enforce)
         .expect_err("enforced");
-    GitWriter::push_planned_with_policy(&pair.path(), &args, Policy::HumanOverride)
+    let approval = extract_approval(err);
+    GitWriter::push_planned_with_policy(&pair.path(), &args, Policy::HumanOverride(approval))
         .expect("a person chose to push anyway");
     assert_eq!(pair.remote_main(), tip);
 }
@@ -687,4 +696,129 @@ fn a_merge_conflict_note_with_no_change_pairs_and_scans_clean() {
     let scan = scan_range(pair.work.path(), &range, RangeLimits::DEFAULT).expect("scans");
     assert!(scan.tally.is_clean(), "{:?}", scan.tally);
     assert_eq!(scan.commits_scanned, 2, "the topic commit and the merge");
+}
+
+#[test]
+fn allowlist_in_commit_tree_suppresses_push_finding_while_blocking_unrelated() {
+    let pair = Pair::new();
+    write(
+        pair.work.path(),
+        ".waylode-secrets-ignore",
+        "tests/fixtures/** rule=\"aws access key id\"\n",
+    );
+    write(
+        pair.work.path(),
+        "tests/fixtures/sample.env",
+        &format!("AWS={}\n", aws_key_id()),
+    );
+    git_in(
+        pair.work.path(),
+        &[
+            "add",
+            ".waylode-secrets-ignore",
+            "tests/fixtures/sample.env",
+        ],
+    );
+    git_in(pair.work.path(), &["commit", "-q", "-m", "fixture"]);
+    let tip = pair.head();
+    GitWriter::push(&pair.path(), None, None, false)
+        .expect("allowlisted fixture pushes without override");
+    assert_eq!(pair.remote_main(), tip);
+
+    // Unrelated secret in another path still blocks push.
+    pair.commit("src/real.env", &format!("GH={}\n", github_pat()), "real");
+    let err = GitWriter::push(&pair.path(), None, None, false).expect_err("refused");
+    assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
+}
+
+#[test]
+fn push_override_rejects_when_branch_moves_to_new_commit_and_logs_ledger() {
+    let pair = Pair::new();
+    let token = aws_key_id();
+    pair.commit("k.env", &format!("AWS={token}\n"), "key");
+    let args = GitWriter::plan_push(&pair.path(), None, None, false).unwrap();
+    let err = GitWriter::push_planned_with_policy(&pair.path(), &args, Policy::Enforce)
+        .expect_err("refused");
+    let stale_approval = extract_approval(err);
+
+    // Add another commit before retrying with the stale approval.
+    pair.commit("extra.env", &format!("GH={}\n", github_pat()), "extra");
+    let retry_err = GitWriter::push_planned_with_policy(
+        &pair.path(),
+        &args,
+        Policy::HumanOverride(stale_approval),
+    )
+    .expect_err("stale push override must be rejected");
+    assert_eq!(retry_err.kind(), IpcErrorKind::SecretScanBlocked);
+
+    let events = crate::ledger::tail(&pair.path(), 0, 50).expect("ledger readable");
+    let row = events
+        .iter()
+        .find(|e| e.action == "secret_scan.override")
+        .expect("rejected push override recorded");
+    assert_eq!(row.outcome, "blocked");
+    let detail = row.detail_json.as_deref().unwrap_or("");
+    assert!(detail.contains("\"stale_object_digest\""), "{detail}");
+    assert!(!detail.contains(&token), "secret leaked: {detail}");
+}
+
+#[test]
+fn release_tag_override_requires_matching_tag_commit_and_records_ledger() {
+    let pair = Pair::new();
+    let token = aws_key_id();
+    pair.commit("k.env", &format!("AWS={token}\n"), "key");
+    git_in(pair.work.path(), &["tag", "-a", "v1", "-m", "v1"]);
+    let err = GitWriter::push_tag(&pair.path(), "origin", "v1").expect_err("refused");
+    let approval = extract_approval(err);
+    assert_eq!(
+        approval.gate,
+        super::super::override_audit::OverrideGate::Release
+    );
+
+    // Matching tag commit succeeds and records an accepted ledger event.
+    GitWriter::push_tag_with_policy(
+        &pair.path(),
+        "origin",
+        "v1",
+        Policy::HumanOverride(approval),
+    )
+    .expect("verified release override pushes tag");
+    assert_eq!(out(pair.origin.path(), &["tag", "--list"]), "v1");
+
+    let events = crate::ledger::tail(&pair.path(), 0, 50).expect("ledger readable");
+    let row = events
+        .iter()
+        .find(|e| e.action == "secret_scan.override")
+        .expect("accepted release override recorded");
+    assert_eq!(row.outcome, "ok");
+    let detail = row.detail_json.as_deref().unwrap_or("");
+    assert!(detail.contains("\"release\""), "{detail}");
+    assert!(!detail.contains(&token), "secret leaked: {detail}");
+}
+
+#[test]
+fn disallow_override_policy_in_tip_commit_blocks_push_override() {
+    let pair = Pair::new();
+    write(
+        pair.work.path(),
+        ".waylode-secrets-ignore",
+        "@policy disallow-override\n",
+    );
+    write(
+        pair.work.path(),
+        "k.env",
+        &format!("AWS={}\n", aws_key_id()),
+    );
+    git_in(
+        pair.work.path(),
+        &["add", ".waylode-secrets-ignore", "k.env"],
+    );
+    git_in(pair.work.path(), &["commit", "-q", "-m", "policy+key"]);
+    let args = GitWriter::plan_push(&pair.path(), None, None, false).unwrap();
+    let err = GitWriter::push_planned_with_policy(&pair.path(), &args, Policy::Enforce)
+        .expect_err("refused");
+    let ipc = crate::ipc_error::run_command(|| Err::<(), _>(err)).expect_err("refused");
+    let detail = ipc.detail.expect("detail");
+    assert_eq!(detail["override_allowed"], false, "{detail}");
+    assert!(detail["override_approval"].is_null(), "{detail}");
 }

@@ -1,6 +1,7 @@
 import type { RebaseStep } from "../rebase/planner";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
 import { invoke, ipcErrorKind } from "../ipc/invoke";
+import { readSecretScanRefusal, type SecretOverrideApproval } from "../ipc/secretScan";
 import { interfaceStore } from "./interfaceStore";
 import { applyFeatureClamp } from "../features/clamp";
 import { featureStore } from "../features/featureStore";
@@ -693,22 +694,28 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   const secretScanRefused = (err: unknown) => ipcErrorKind(err) === "secret_scan_blocked";
 
   /**
-   * A push the secret scan refused, offered once more past the scan. The
-   * toast carries the refusal (shape, commit, path and line, never a value);
-   * its "Push anyway" button is the only caller of `again`, which pushes the
-   * repository that was refused, not whichever tab is active by then. No
-   * member takes the override from a caller, so no other path can send it.
+   * A push the secret scan refused, offered once more past the scan when the
+   * repository policy allows interactive overrides and the refusal carries a
+   * finding-bound approval digest. The toast carries the refusal (shape,
+   * commit, path and line, never a value); its "Push anyway" button is the
+   * only caller of `again`, which pushes the repository that was refused, not
+   * whichever tab is active by then. No member takes the override from a
+   * caller, so no other path can send it.
    */
   function offerPushPastSecretScan(
     outcome: MutationOutcome,
-    again: () => Promise<MutationOutcome>,
+    again: (approval: SecretOverrideApproval) => Promise<MutationOutcome>,
   ): MutationOutcome {
     if (outcome.ok || !secretScanRefused(outcome.cause)) return outcome;
+    const refusal = readSecretScanRefusal(outcome.cause);
+    const approval = refusal?.overrideAllowed ? refusal.approval : null;
     // Sticky (duration 0): an action toast otherwise expires, and this one is
     // the only place the refusal's findings are shown.
     toastStore.error(
       outcome.error ?? "Push blocked by the secret scan.",
-      { label: "Push anyway", onClick: async () => (await again()).ok },
+      approval
+        ? { label: "Push anyway", onClick: async () => (await again(approval)).ok }
+        : undefined,
       0,
     );
     return { ...outcome, surfaced: true };
@@ -861,15 +868,29 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_discard_changes", { repoPath: path, filePath }),
         { target, ...WORKTREE_ONLY },
       ),
-    // `allowSecrets` is the person's "Commit anyway" after the secret scan
-    // refused this commit (`secret_scan_blocked`); nothing else passes it.
-    commit: async (message: string, amend: boolean = false, allowSecrets: boolean = false) =>
+    // `secretOverride` is the person's "Commit anyway" finding-bound approval
+    // after the secret scan refused this commit (`secret_scan_blocked`);
+    // nothing else passes it.
+    commit: async (
+      message: string,
+      amend: boolean = false,
+      secretOverride?: SecretOverrideApproval | null,
+    ) =>
       runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
-        invokeFn("cmd_commit", { repoPath: path, message, amend, allowSecrets }),
+        invokeFn("cmd_commit", {
+          repoPath: path,
+          message,
+          amend,
+          ...(secretOverride ? { secretOverride } : {}),
+        }),
       ),
-    quickCommit: async (message: string, allowSecrets: boolean = false) =>
+    quickCommit: async (message: string, secretOverride?: SecretOverrideApproval | null) =>
       runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
-        invokeFn("cmd_quick_commit", { repoPath: path, message, allowSecrets }),
+        invokeFn("cmd_quick_commit", {
+          repoPath: path,
+          message,
+          ...(secretOverride ? { secretOverride } : {}),
+        }),
       ),
     checkoutBranch: async (branchName: string) =>
       runMutating("checkout", branchName, (path) =>
@@ -1338,7 +1359,10 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       const session = target === undefined ? activeSession() : undefined;
       const refused: MutationTarget | null =
         target !== undefined ? target : session ? { tabId: session.id, path: session.path } : null;
-      const run = (allowSecrets: boolean, at: MutationTarget | null | undefined) =>
+      const run = (
+        secretOverride: SecretOverrideApproval | null,
+        at: MutationTarget | null | undefined,
+      ) =>
         runMutating(
           force ? "push-force" : "push",
           [remote, branch].filter(Boolean).join(" ") || "upstream",
@@ -1348,11 +1372,11 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               remote,
               branch,
               force,
-              ...(allowSecrets ? { allowSecrets } : {}),
+              ...(secretOverride ? { secretOverride } : {}),
             }),
-          { target: at, expected: allowSecrets ? undefined : secretScanRefused },
+          { target: at, expected: secretOverride ? undefined : secretScanRefused },
         );
-      return offerPushPastSecretScan(await run(false, target), () => run(true, refused));
+      return offerPushPastSecretScan(await run(null, target), (approval) => run(approval, refused));
     },
     reportIssue: async (
       title: string,
@@ -1383,15 +1407,19 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         return { ok: false, error: describeError(err, "repo") };
       }
     },
-    // `allowSecrets` only from the release pane's "Publish anyway" button,
+    // `secretOverride` only from the release pane's "Publish anyway" button,
     // under a `secret_scan_blocked` refusal of this tag's push.
-    publishRelease: async (tag: string, message: string, allowSecrets: boolean = false) =>
+    publishRelease: async (
+      tag: string,
+      message: string,
+      secretOverride?: SecretOverrideApproval | null,
+    ) =>
       runMutating<ReleasePublishResult>("release-publish", tag, (path) =>
         invokeFn("cmd_publish_release", {
           repoPath: path,
           tag,
           message,
-          ...(allowSecrets ? { allowSecrets } : {}),
+          ...(secretOverride ? { secretOverride } : {}),
         }),
       ),
     stashSave: async (

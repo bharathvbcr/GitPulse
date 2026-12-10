@@ -17,6 +17,8 @@
 //! non-ignored file on disk, the Health panel's Secrets scan) are the places
 //! that run git.
 
+pub mod allowlist;
+pub mod override_audit;
 pub mod range;
 pub mod staged;
 pub mod worktree;
@@ -102,6 +104,10 @@ pub struct Skip {
 pub struct Tally {
     pub hits: Vec<Hit>,
     pub hits_total: u64,
+    /// Credential shapes suppressed by `.waylode-secrets-ignore` or an inline
+    /// `waylode-secret-ignore` pragma. Never stores raw secret values.
+    #[serde(default)]
+    pub suppressed_total: u64,
     pub skipped: Vec<Skip>,
     pub skipped_total: u64,
     /// Inputs (files, diff sections, blobs) whose bytes were read.
@@ -121,24 +127,59 @@ impl Tally {
     /// UTF-8 are read as U+FFFD, which no credential shape contains — every
     /// shape in the table is ASCII.
     pub fn scan_line(&mut self, path: &str, line_no: u32, line: &[u8]) {
+        self.scan_line_with_allowlist(path, path, line_no, line, None, None);
+    }
+
+    /// Scan one line with an optional repository allowlist. `display_path` is
+    /// recorded in hits (e.g. `<oid>:<path>` for push scans), while `repo_path`
+    /// is the repo-relative path matched against `.waylode-secrets-ignore`.
+    pub fn scan_line_with_allowlist(
+        &mut self,
+        display_path: &str,
+        repo_path: &str,
+        line_no: u32,
+        line: &[u8],
+        allowlist: Option<&allowlist::Allowlist>,
+        today: Option<allowlist::CalendarDate>,
+    ) {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         self.lines_scanned += 1;
         self.bytes_scanned += line.len() as u64;
-        self.detect(path, line_no, line);
+        self.detect_with_allowlist(display_path, repo_path, line_no, line, allowlist, today);
     }
 
-    /// Run the detector over `bytes` as one line and record a hit. True when
-    /// it matched.
-    fn detect(&mut self, path: &str, line_no: u32, bytes: &[u8]) -> bool {
+    /// Run the detector over `bytes` as one line and record a hit (or a
+    /// suppression if matched by `.waylode-secrets-ignore` or an inline
+    /// `waylode-secret-ignore` pragma). True when a secret shape matched.
+    fn detect_with_allowlist(
+        &mut self,
+        display_path: &str,
+        repo_path: &str,
+        line_no: u32,
+        bytes: &[u8],
+        allowlist: Option<&allowlist::Allowlist>,
+        today: Option<allowlist::CalendarDate>,
+    ) -> bool {
         let text = String::from_utf8_lossy(bytes);
         let Some(found) = dc_redact::find_secret(&text) else {
             return false;
         };
+        if allowlist::inline_pragma_allows(&text, found.name) {
+            self.suppressed_total += 1;
+            return true;
+        }
+        if let Some(allowlist) = allowlist {
+            let today = today.unwrap_or_else(allowlist::CalendarDate::today_utc);
+            if allowlist.is_allowed(repo_path, found.name, today) {
+                self.suppressed_total += 1;
+                return true;
+            }
+        }
         self.hits_total += 1;
         if self.hits.len() < MAX_REPORTED_HITS {
             self.hits.push(Hit {
                 rule: found.name,
-                path: path.to_string(),
+                path: display_path.to_string(),
                 line: line_no,
             });
         }
@@ -149,6 +190,20 @@ impl Tally {
     /// a streamed blob goes through, fed in one piece.
     pub fn scan_blob(&mut self, path: &str, bytes: &[u8]) {
         let mut lines = BlobLines::new(self, path);
+        lines.feed(bytes);
+        lines.finish();
+    }
+
+    /// Scan a whole file's bytes with an optional allowlist.
+    pub fn scan_blob_with_allowlist(
+        &mut self,
+        display_path: &str,
+        repo_path: &str,
+        bytes: &[u8],
+        allowlist: Option<&allowlist::Allowlist>,
+        today: Option<allowlist::CalendarDate>,
+    ) {
+        let mut lines = BlobLines::with_allowlist(self, display_path, repo_path, allowlist, today);
         lines.feed(bytes);
         lines.finish();
     }
@@ -190,6 +245,9 @@ pub const WINDOW_OVERLAP: usize = 1024;
 pub struct BlobLines<'a> {
     tally: &'a mut Tally,
     path: &'a str,
+    repo_path: &'a str,
+    allowlist: Option<&'a allowlist::Allowlist>,
+    today: Option<allowlist::CalendarDate>,
     line_no: u32,
     /// The current line's bytes not yet read by a complete window: everything
     /// since the last window's start plus its overlap.
@@ -202,10 +260,23 @@ pub struct BlobLines<'a> {
 
 impl<'a> BlobLines<'a> {
     pub fn new(tally: &'a mut Tally, path: &'a str) -> Self {
+        Self::with_allowlist(tally, path, path, None, None)
+    }
+
+    pub fn with_allowlist(
+        tally: &'a mut Tally,
+        display_path: &'a str,
+        repo_path: &'a str,
+        allowlist: Option<&'a allowlist::Allowlist>,
+        today: Option<allowlist::CalendarDate>,
+    ) -> Self {
         tally.inputs_scanned += 1;
         Self {
             tally,
-            path,
+            path: display_path,
+            repo_path,
+            allowlist,
+            today,
             line_no: 1,
             pending: Vec::new(),
             counted: 0,
@@ -219,7 +290,14 @@ impl<'a> BlobLines<'a> {
             if self.pending.is_empty() && self.counted == 0 && line.len() <= LINE_WINDOW {
                 // The common case: a whole short line in one piece, read in
                 // place without copying.
-                self.tally.scan_line(self.path, self.line_no, line);
+                self.tally.scan_line_with_allowlist(
+                    self.path,
+                    self.repo_path,
+                    self.line_no,
+                    line,
+                    self.allowlist,
+                    self.today,
+                );
             } else {
                 self.take(line);
                 self.end_line();
@@ -241,9 +319,14 @@ impl<'a> BlobLines<'a> {
         self.pending.extend_from_slice(bytes);
         while self.pending.len() > LINE_WINDOW {
             if !self.hit {
-                self.hit = self
-                    .tally
-                    .detect(self.path, self.line_no, &self.pending[..LINE_WINDOW]);
+                self.hit = self.tally.detect_with_allowlist(
+                    self.path,
+                    self.repo_path,
+                    self.line_no,
+                    &self.pending[..LINE_WINDOW],
+                    self.allowlist,
+                    self.today,
+                );
             }
             let step = LINE_WINDOW - WINDOW_OVERLAP;
             self.counted += step;
@@ -255,7 +338,14 @@ impl<'a> BlobLines<'a> {
     fn end_line(&mut self) {
         let rest = self.pending.strip_suffix(b"\r").unwrap_or(&self.pending);
         if !self.hit {
-            self.tally.detect(self.path, self.line_no, rest);
+            self.tally.detect_with_allowlist(
+                self.path,
+                self.repo_path,
+                self.line_no,
+                rest,
+                self.allowlist,
+                self.today,
+            );
         }
         self.tally.lines_scanned += 1;
         self.tally.bytes_scanned += (self.counted + rest.len()) as u64;

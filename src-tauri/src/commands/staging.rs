@@ -99,15 +99,16 @@ pub async fn cmd_unstage_selective_patch(
 }
 
 /// The secret gate's policy for a commit or push the webview asked for.
-/// `allow_secrets` is sent only by the commit view's "Commit anyway" button
-/// and the "Push anyway" / "Publish anyway" actions on a push refusal, which
-/// a person sees after the scan refused; it is no MCP tool's argument, so an
-/// agent cannot set it.
-pub(super) fn secret_policy(allow_secrets: Option<bool>) -> SecretPolicy {
-    if allow_secrets == Some(true) {
-        SecretPolicy::HumanOverride
-    } else {
-        SecretPolicy::Enforce
+/// `secret_override` is sent only by the commit view's "Commit anyway" button
+/// and the "Push anyway" / "Publish anyway" actions on a push refusal, carrying
+/// the refusal's finding-bound approval digest; it is no MCP tool's argument,
+/// so an agent cannot set it.
+pub(super) fn secret_policy(
+    secret_override: Option<crate::leak_scan::override_audit::OverrideApproval>,
+) -> SecretPolicy {
+    match secret_override {
+        Some(approval) => SecretPolicy::HumanOverride(approval),
+        None => SecretPolicy::Enforce,
     }
 }
 
@@ -118,7 +119,7 @@ pub async fn cmd_commit(
     repo_path: String,
     message: String,
     amend: bool,
-    allow_secrets: Option<bool>,
+    secret_override: Option<crate::leak_scan::override_audit::OverrideApproval>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         // Mirror GitWriter::commit_inner's branching exactly so the judged
@@ -138,7 +139,7 @@ pub async fn cmd_commit(
             &repo_path,
             &message,
             amend,
-            secret_policy(allow_secrets),
+            secret_policy(secret_override),
         )?;
         // After the commit landed, and unable to fail it: a local caller
         // record of the type the user actually committed, when that setting
@@ -159,7 +160,7 @@ pub async fn cmd_commit(
 pub async fn cmd_quick_commit(
     repo_path: String,
     message: String,
-    allow_secrets: Option<bool>,
+    secret_override: Option<crate::leak_scan::override_audit::OverrideApproval>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let add_argv: Vec<&str> = std::iter::once("git")
@@ -173,7 +174,7 @@ pub async fn cmd_quick_commit(
         let output = GitWriter::quick_commit_with_policy(
             &repo_path,
             &message,
-            secret_policy(allow_secrets),
+            secret_policy(secret_override),
         )?;
         crate::lappi::record_commit_outcome(&repo_path, &message);
         Ok(Guarded { policy, output })

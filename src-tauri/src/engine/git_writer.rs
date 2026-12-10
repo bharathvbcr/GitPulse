@@ -1908,8 +1908,28 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if !unmerged.trim().is_empty() {
             return Err("Resolve merge conflicts before committing.".into());
         }
-        git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
-        guard_staged_secrets(repo, &[], secrets)?;
+        match secrets {
+            SecretPolicy::Enforce => {
+                git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
+                guard_staged_secrets(repo, &[], SecretPolicy::Enforce)?;
+            }
+            SecretPolicy::HumanOverride(approval) => {
+                // Do NOT blindly re-run `git add --all` on an override retry:
+                // any new or edited working-tree file since the refusal would
+                // slip in unscanned. Reject with a fresh secret_scan_blocked
+                // refusal if unstaged or untracked non-ignored changes exist.
+                let unstaged_tracked = git_text(repo, &["diff", "--name-only"])?;
+                let untracked = git_text(repo, &["ls-files", "--others", "--exclude-standard"])?;
+                if !unstaged_tracked.trim().is_empty() || !untracked.trim().is_empty() {
+                    return Err(
+                        crate::leak_scan::staged::reject_quick_commit_dirty_worktree(
+                            repo, &approval,
+                        ),
+                    );
+                }
+                guard_staged_secrets(repo, &[], SecretPolicy::HumanOverride(approval))?;
+            }
+        }
         Self::commit_inner(repo, message, false)
     }
 
@@ -3297,8 +3317,8 @@ Unset the local override with `git config --local --unset-all user.name` and \
 
     /// [`Self::push_planned`], with the secret scan of the commits the push
     /// would send run under the repository lock just before it.
-    /// [`SecretPolicy::HumanOverride`] skips the scan, and only the "Push
-    /// anyway" button reaches it.
+    /// [`SecretPolicy::HumanOverride`] re-scans and allows the push only when
+    /// the approval matches the live target ref digest and findings.
     pub fn push_planned_with_policy(
         repo_path: &str,
         args: &[String],

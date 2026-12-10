@@ -51,7 +51,12 @@
 //! holds. Missing objects are not fetched from a promisor remote: a commit
 //! whose objects are not all here fails the scan.
 
-use super::staged::{refusal, scan_blobs, Gate, Policy, ScanFailure};
+use super::allowlist::{Allowlist, CalendarDate, OverridePolicy, ALLOWLIST_FILE};
+use super::override_audit::{push_object_digest, record_override_event, verify_override_approval};
+use super::staged::{
+    refusal, rejection_explanation, scan_blobs, BlobScanItem, Gate, Policy, RefusalContext,
+    ScanFailure,
+};
 use super::{
     note_scan_completed, pair_sections, parse_patch, parse_raw, Paired, RawEntry, SkipReason,
     Tally, ENGINE,
@@ -59,7 +64,7 @@ use super::{
 use crate::engine::git_cli::{git, git_captured, git_observed, git_with_stdin, without_lazy_fetch};
 use crate::engine::process::{is_timed_out, Incomplete, DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES};
 use crate::ipc_error::CommandError;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -123,7 +128,77 @@ pub struct RangeScan {
     pub tally: Tally,
     /// Commits whose diffs were read.
     pub commits_scanned: u64,
+    /// Effective repository override policy across the target tip commits.
+    pub policy: OverridePolicy,
     pub duration_ms: u64,
+}
+
+/// Resolve and parse `.waylode-secrets-ignore` from each commit tree in
+/// `commit_oids`, caching parsed allowlists by blob OID. Fails closed on git
+/// errors or malformed allowlist syntax.
+fn load_commit_allowlists(
+    repo: &Path,
+    commit_oids: &[&str],
+    cache: &mut HashMap<String, Allowlist>,
+) -> Result<Vec<Option<String>>, ScanFailure> {
+    if commit_oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut request = Vec::new();
+    for oid in commit_oids {
+        request.extend_from_slice(oid.as_bytes());
+        request.push(b':');
+        request.extend_from_slice(ALLOWLIST_FILE.as_bytes());
+        request.push(b'\n');
+    }
+    let checked =
+        without_lazy_fetch(|| git_with_stdin(repo, &["cat-file", "--batch-check"], &request))
+            .map_err(|_| {
+                ScanFailure(format!(
+                    "git could not check {ALLOWLIST_FILE} in the push's commits"
+                ))
+            })?;
+    let lines: Vec<&[u8]> = checked
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() != commit_oids.len() {
+        return Err(ScanFailure(format!(
+            "git returned an unexpected number of {ALLOWLIST_FILE} lookups"
+        )));
+    }
+    let mut out = Vec::with_capacity(commit_oids.len());
+    for line in lines {
+        let text = String::from_utf8_lossy(line);
+        if text.ends_with(" missing") {
+            out.push(None);
+            continue;
+        }
+        let mut parts = text.split(' ');
+        let (Some(blob_oid), Some(kind)) = (parts.next(), parts.next()) else {
+            return Err(ScanFailure(format!(
+                "git returned {ALLOWLIST_FILE} metadata in an unexpected form"
+            )));
+        };
+        if kind != "blob" {
+            return Err(ScanFailure(format!(
+                "{ALLOWLIST_FILE} in commit tree is not a regular file"
+            )));
+        }
+        if !cache.contains_key(blob_oid) {
+            let bytes = without_lazy_fetch(|| git(repo, &["cat-file", "blob", blob_oid])).map_err(
+                |_| {
+                    ScanFailure(format!(
+                        "git could not read {ALLOWLIST_FILE} from commit tree"
+                    ))
+                },
+            )?;
+            let parsed = Allowlist::parse(&bytes).map_err(ScanFailure)?;
+            cache.insert(blob_oid.to_string(), parsed);
+        }
+        out.push(Some(blob_oid.to_string()));
+    }
+    Ok(out)
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -536,6 +611,16 @@ pub fn scan_range(
 ) -> Result<RangeScan, ScanFailure> {
     let started = Instant::now();
     let deadline = started + limits.time;
+    let today = CalendarDate::today_utc();
+    let mut allowlist_cache: HashMap<String, Allowlist> = HashMap::new();
+    let tip_oids: Vec<&str> = range.include.iter().map(String::as_str).collect();
+    let tip_allowlists = load_commit_allowlists(repo, &tip_oids, &mut allowlist_cache)?;
+    let mut effective_policy = OverridePolicy::default();
+    for blob_oid in tip_allowlists.into_iter().flatten() {
+        if let Some(al) = allowlist_cache.get(&blob_oid) {
+            effective_policy = effective_policy.strictest(al.policy);
+        }
+    }
     let mut tally = Tally::default();
     for name in &range.non_commits {
         tally.skip(name, SkipReason::Unsupported, None);
@@ -568,7 +653,7 @@ pub fn scan_range(
 
     let mut patch_bytes = 0u64;
     let mut commits_scanned = 0u64;
-    let mut blobs: Vec<RawEntry> = Vec::new();
+    let mut blobs: Vec<(RawEntry, String, Option<String>)> = Vec::new();
     let mut seen_blobs: HashSet<String> = HashSet::new();
     while let Some(batch) = queue.pop() {
         let unread = |queue: &[Vec<&Commit>], batch: &[&Commit]| {
@@ -638,7 +723,16 @@ pub fn scan_range(
         patch_bytes += patch.len() as u64;
         let patches = split_listing(&patch, &batch, false)?;
         let listings = split_listing(&raw, &batch, true)?;
-        for ((commit, body), listing) in batch.iter().zip(patches).zip(listings) {
+        let batch_allowlists = load_commit_allowlists(repo, &oids, &mut allowlist_cache)?;
+        for (((commit, body), listing), allowlist_oid) in batch
+            .iter()
+            .zip(patches)
+            .zip(listings)
+            .zip(batch_allowlists)
+        {
+            let commit_allowlist = allowlist_oid
+                .as_deref()
+                .and_then(|id| allowlist_cache.get(id));
             let sections = parse_patch(body).map_err(|e| ScanFailure(e.describe().into()))?;
             let sections: Vec<_> = sections.into_iter().filter(|s| !s.remerge_only).collect();
             let entries = parse_raw(listing).ok_or_else(|| {
@@ -673,10 +767,14 @@ pub fn scan_range(
                     // blob that replaced it.
                     if !removed_half && entry.has_blob() && seen_blobs.insert(entry.dst_oid.clone())
                     {
-                        blobs.push(RawEntry {
-                            path,
-                            ..entry.clone()
-                        });
+                        blobs.push((
+                            RawEntry {
+                                path,
+                                ..entry.clone()
+                            },
+                            entry.path.clone(),
+                            allowlist_oid.clone(),
+                        ));
                     }
                     continue;
                 }
@@ -685,27 +783,45 @@ pub fn scan_range(
                 }
                 tally.inputs_scanned += 1;
                 for (line_no, bytes) in &section.added {
-                    tally.scan_line(&path, *line_no, &body[bytes.clone()]);
+                    tally.scan_line_with_allowlist(
+                        &path,
+                        &entry.path,
+                        *line_no,
+                        &body[bytes.clone()],
+                        commit_allowlist,
+                        Some(today),
+                    );
                 }
             }
         }
     }
     if !blobs.is_empty() {
-        let refs: Vec<&RawEntry> = blobs.iter().collect();
-        without_lazy_fetch(|| scan_blobs(repo, &refs, &mut tally))?;
+        let items: Vec<BlobScanItem<'_>> = blobs
+            .iter()
+            .map(|(entry, repo_path, allowlist_oid)| BlobScanItem {
+                entry,
+                repo_path: repo_path.as_str(),
+                allowlist: allowlist_oid
+                    .as_deref()
+                    .and_then(|id| allowlist_cache.get(id)),
+            })
+            .collect();
+        without_lazy_fetch(|| scan_blobs(repo, &items, today, &mut tally))?;
     }
     note_scan_completed();
     Ok(RangeScan {
         tally,
         commits_scanned,
+        policy: effective_policy,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
 }
 
 /// The push gate. `Ok` means every commit the push would send was scanned
-/// and is clean, or a person overrode the gate. Run it under the repository
-/// lock, just before the push, so GitPulse's own writes cannot move the refs
-/// in between.
+/// and is clean, or a person supplied a verified, finding-bound override for
+/// the exact target refs, commit OIDs, and findings. Run it under the
+/// repository lock, just before the push, so GitPulse's own writes cannot move
+/// the refs in between.
 pub fn guard_push(
     repo: &Path,
     remote: Option<&str>,
@@ -723,29 +839,182 @@ pub fn guard_push_within(
     policy: Policy,
     limits: RangeLimits,
 ) -> Result<(), CommandError> {
-    if policy == Policy::HumanOverride {
-        log::warn!(
-            target: "leak_scan",
-            "push proceeds past the secret scan on a person's explicit override"
+    let gate = match refs {
+        PushRefs::Branch(_) => Gate::Push,
+        PushRefs::Tag(_) => Gate::Release,
+    };
+    let target_ref = match refs {
+        PushRefs::Branch(Some(branch)) => format!("branch:{branch}"),
+        PushRefs::Branch(None) => "branch:<default>".to_string(),
+        PushRefs::Tag(tag) => format!("tag:{tag}"),
+    };
+    let resolved = resolve_push(repo, remote, refs).and_then(|range| {
+        let digest = push_object_digest(
+            gate.override_gate(),
+            &range.remote,
+            &target_ref,
+            &range.include,
+            &range.exclude,
+            &range.non_commits,
         );
-        return Ok(());
-    }
-    let scan = resolve_push(repo, remote, refs).and_then(|range| scan_range(repo, &range, limits));
-    match scan {
-        Ok(scan) if scan.tally.is_clean() => {
+        scan_range(repo, &range, limits).map(|scan| (scan, digest))
+    });
+    match (policy, resolved) {
+        (Policy::Enforce, Ok((scan, _))) if scan.tally.is_clean() => {
             log::info!(
                 target: "leak_scan",
-                "push scanned clean by {ENGINE}: {} commits, {} inputs, {} lines, {} bytes in {} ms",
+                "push scanned clean by {ENGINE}: {} commits, {} inputs, {} lines, {} bytes, {} suppressed in {} ms",
                 scan.commits_scanned,
                 scan.tally.inputs_scanned,
                 scan.tally.lines_scanned,
                 scan.tally.bytes_scanned,
+                scan.tally.suppressed_total,
                 scan.duration_ms
             );
             Ok(())
         }
-        Ok(scan) => Err(refusal(Gate::Push, Some(&scan.tally), None)),
-        Err(failure) => Err(refusal(Gate::Push, None, Some(&failure))),
+        (Policy::Enforce, Ok((scan, digest))) => Err(refusal(
+            gate,
+            Some(&scan.tally),
+            None,
+            RefusalContext {
+                object_digest: Some(&digest),
+                policy: scan.policy,
+                extra_message: None,
+            },
+        )),
+        (Policy::Enforce, Err(failure)) => Err(refusal(
+            gate,
+            None,
+            Some(&failure),
+            RefusalContext::non_overridable(),
+        )),
+        (Policy::HumanOverride(approval), Err(failure)) => {
+            record_override_event(
+                repo,
+                gate.override_gate(),
+                false,
+                Some("scan_failed"),
+                None,
+                &approval,
+                None,
+            );
+            Err(refusal(
+                gate,
+                None,
+                Some(&failure),
+                RefusalContext::non_overridable(),
+            ))
+        }
+        (Policy::HumanOverride(approval), Ok((scan, digest))) => {
+            if scan.tally.is_clean() {
+                log::info!(
+                    target: "leak_scan",
+                    "push scanned clean on retry by {ENGINE}: {} commits, {} inputs, {} lines, {} bytes, {} suppressed in {} ms",
+                    scan.commits_scanned,
+                    scan.tally.inputs_scanned,
+                    scan.tally.lines_scanned,
+                    scan.tally.bytes_scanned,
+                    scan.tally.suppressed_total,
+                    scan.duration_ms
+                );
+                return Ok(());
+            }
+            if !scan.policy.allow_override {
+                record_override_event(
+                    repo,
+                    gate.override_gate(),
+                    false,
+                    Some("override_disallowed_by_policy"),
+                    Some(&digest),
+                    &approval,
+                    Some(&scan.tally),
+                );
+                return Err(refusal(
+                    gate,
+                    Some(&scan.tally),
+                    None,
+                    RefusalContext {
+                        object_digest: Some(&digest),
+                        policy: scan.policy,
+                        extra_message: Some(
+                            "Interactive secret-scan overrides are disabled by repository policy.",
+                        ),
+                    },
+                ));
+            }
+            if scan.policy.require_reason
+                && approval
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+            {
+                record_override_event(
+                    repo,
+                    gate.override_gate(),
+                    false,
+                    Some("override_reason_required"),
+                    Some(&digest),
+                    &approval,
+                    Some(&scan.tally),
+                );
+                return Err(refusal(
+                    gate,
+                    Some(&scan.tally),
+                    None,
+                    RefusalContext {
+                        object_digest: Some(&digest),
+                        policy: scan.policy,
+                        extra_message: Some(
+                            "Repository policy requires a non-empty reason to override a secret-scan refusal.",
+                        ),
+                    },
+                ));
+            }
+            match verify_override_approval(gate.override_gate(), &digest, &scan.tally, &approval) {
+                Ok(()) => {
+                    record_override_event(
+                        repo,
+                        gate.override_gate(),
+                        true,
+                        None,
+                        Some(&digest),
+                        &approval,
+                        Some(&scan.tally),
+                    );
+                    log::warn!(
+                        target: "leak_scan",
+                        "{} proceeds past the secret scan on a verified human override for digest {}",
+                        gate.override_gate().as_str(),
+                        digest
+                    );
+                    Ok(())
+                }
+                Err(reason) => {
+                    record_override_event(
+                        repo,
+                        gate.override_gate(),
+                        false,
+                        Some(reason),
+                        Some(&digest),
+                        &approval,
+                        Some(&scan.tally),
+                    );
+                    Err(refusal(
+                        gate,
+                        Some(&scan.tally),
+                        None,
+                        RefusalContext {
+                            object_digest: Some(&digest),
+                            policy: scan.policy,
+                            extra_message: Some(rejection_explanation(reason)),
+                        },
+                    ))
+                }
+            }
+        }
     }
 }
 

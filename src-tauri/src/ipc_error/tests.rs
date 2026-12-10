@@ -100,6 +100,7 @@ fn produced(kind: IpcErrorKind) -> IpcError {
                 crate::leak_scan::staged::Gate::Commit,
                 Some(&tally),
                 None,
+                crate::leak_scan::staged::RefusalContext::non_overridable(),
             );
             assert_eq!(refused.message(), message, "the committed message");
             run_command(|| Err::<(), _>(refused)).expect_err("the body failed")

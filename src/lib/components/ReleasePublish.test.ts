@@ -65,16 +65,19 @@ describe("ReleasePublish after a repository switch", () => {
 });
 
 describe("ReleasePublish after the secret scan refused the tag's push", () => {
-  it("offers Publish anyway only under that refusal, and only that button sends the override", () => {
+  it("offers Publish anyway only when refusal allows override, and only that button sends the finding-bound approval", () => {
     expect(source).toContain('secretScanBlocked = ipcErrorKind(outcome.cause) === "secret_scan_blocked";');
-    const offer = source.slice(source.indexOf("{#if secretScanBlocked}"));
-    expect(offer.indexOf("onclick={() => void publishRelease(true)}")).toBeGreaterThan(0);
+    expect(source).toContain("secretScanRefusal = secretScanBlocked ? readSecretScanRefusal(outcome.cause) : null;");
+    const offer = source.slice(
+      source.indexOf("{#if secretScanBlocked && secretScanRefusal?.overrideAllowed && secretScanRefusal.approval}"),
+    );
+    expect(offer.indexOf("onclick={() => publishPastSecretScan()}")).toBeGreaterThan(0);
     expect(offer.indexOf("Publish anyway")).toBeGreaterThan(0);
-    // One caller passes `true`; the main button passes nothing, never its click event.
-    expect(source.match(/publishRelease\(true\)/g)).toHaveLength(1);
+    // Only `publishPastSecretScan` calls `publishRelease` with an approval; the main button passes nothing.
+    expect(source.match(/publishRelease\(nextApproval\)/g)).toHaveLength(1);
     expect(source).toContain("onclick={() => void publishRelease()}");
     expect(source).not.toContain("onclick={publishRelease}");
-    expect(source).toContain("repoStore.publishRelease(tag, releaseMessage.trim() || `Release ${tag}`, allowSecrets)");
+    expect(source).toContain("secretOverride)");
   });
 });
 

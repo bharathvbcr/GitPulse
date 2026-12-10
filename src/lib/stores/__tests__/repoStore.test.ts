@@ -5675,17 +5675,28 @@ describe("repositoryTrustRefused reads the kind, never the wording", () => {
 describe("a push the secret scan refused", () => {
   afterEach(() => toastStore.clear());
 
-  it("offers Push anyway, which alone sends the override, to the repository that was refused", async () => {
+  it("offers Push anyway with the finding-bound approval, to the repository that was refused", async () => {
     const pushes: Record<string, unknown>[] = [];
+    const approval = {
+      gate: "push" as const,
+      object_digest: "deadbeef0123456789",
+      finding_fingerprints: ["hit:abc123"],
+      skip_fingerprints: [],
+    };
     const { store } = makeStore(
       makeInvoke({
         cmd_push: async (_cmd, args) => {
           pushes.push({ ...(args ?? {}) });
-          if (!args?.allowSecrets) {
+          if (!args?.secretOverride) {
             throw new IpcError(
               "secret_scan_blocked",
               "Push blocked by the secret scan. Nothing was pushed.\n1 added line looks like a credential:\n  aws access key id at 0123456789ab:k.env:1",
-              { gate: "push" },
+              {
+                gate: "push",
+                override_allowed: true,
+                override_requires_reason: false,
+                override_approval: approval,
+              },
             );
           }
           return { policy: null, output: "pushed" } as never;
@@ -5704,8 +5715,39 @@ describe("a push the secret scan refused", () => {
     // The person moves to another repository before pressing the button.
     await store.openRepo("/r/b");
     expect(await toast!.action!.onClick()).toBe(true);
-    expect(pushes[1]).toEqual({ repoPath: "/r/a", remote: undefined, branch: undefined, force: false, allowSecrets: true });
+    expect(pushes[1]).toEqual({
+      repoPath: "/r/a",
+      remote: undefined,
+      branch: undefined,
+      force: false,
+      secretOverride: approval,
+    });
     expect(pushes).toHaveLength(2);
+  });
+
+  it("hides Push anyway when repository policy disallows interactive overrides", async () => {
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push: async () => {
+          throw new IpcError(
+            "secret_scan_blocked",
+            "Push blocked by the secret scan. Nothing was pushed.",
+            {
+              gate: "push",
+              override_allowed: false,
+              override_requires_reason: false,
+              override_approval: null,
+            },
+          );
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const outcome = await store.push();
+    expect(outcome.ok).toBe(false);
+    expect(outcome.surfaced).toBe(true);
+    expect(get(toastStore).some((t) => t.action?.label === "Push anyway")).toBe(false);
+    expect(get(toastStore).some((t) => t.message.includes("Push blocked by the secret scan"))).toBe(true);
   });
 
   it("raises no override for any other failure", async () => {
@@ -5727,11 +5769,12 @@ describe("a push the secret scan refused", () => {
     const push = source.slice(source.indexOf("    push: async ("), source.indexOf("    reportIssue: async ("));
     const signature = push.slice(0, push.indexOf("=> {"));
     expect(signature).not.toContain("allowSecrets");
-    // `run(true, …)` is the override; it is reached only through the toast's button.
-    expect(push.match(/run\(true/g)).toHaveLength(1);
-    expect(push).toContain("offerPushPastSecretScan(await run(false, target), () => run(true, refused))");
+    expect(signature).not.toContain("secretOverride");
+    // `run(approval, …)` is the override; it is reached only through the toast's button.
+    expect(push.match(/run\(approval/g)).toHaveLength(1);
+    expect(push).toContain("offerPushPastSecretScan(await run(null, target), (approval) => run(approval, refused))");
     const offer = source.slice(source.indexOf("function offerPushPastSecretScan"), source.indexOf("function repoFacts"));
     expect(offer).toContain('label: "Push anyway"');
-    expect(offer).toContain('{ label: "Push anyway", onClick: async () => (await again()).ok }');
+    expect(offer).toContain('{ label: "Push anyway", onClick: async () => (await again(approval)).ok }');
   });
 });

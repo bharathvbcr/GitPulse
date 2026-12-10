@@ -69,23 +69,24 @@ describe("CommitComposer", () => {
   // a conflict disables Commit and the chord sends nothing.
   it("passes the amend choice through the staged-only commit", () => {
     // The fixture never amends.
-    expect(source).toContain("repoStore.commit(message, isAmending, allowSecrets)");
+    expect(source).toContain("repoStore.commit(message, isAmending, secretOverride)");
   });
 
-  it("lets only the secret-scan refusal's own button commit past the scan", () => {
+  it("lets only the secret-scan refusal's own button commit past the scan with a finding-bound approval", () => {
     const branch = source.slice(
       source.indexOf('{#if commitError?.kind === "secret_scan_blocked"}'),
       source.indexOf('{:else if commitError?.kind === "identity_missing"}'),
     );
     expect(branch).toContain("Commit anyway");
-    expect(branch).toContain("handleCommit(lastAttemptQuick, true)");
-    // Every other call leaves the override at its default, false.
-    const calls = source.match(/handleCommit\([^)]*\)/g) ?? [];
-    const overriding = calls.filter((call) => /,\s*true\)$/.test(call));
-    expect(overriding).toEqual(["handleCommit(lastAttemptQuick, true)"]);
+    expect(branch).toContain("commitError.refusal?.overrideAllowed && commitError.refusal.approval");
+    expect(branch).toContain("commitPastSecretScan()");
+    // Only `commitPastSecretScan` forwards a second argument to `handleCommit`.
+    const calls = source.match(/(?<!function\s+)handleCommit\([^)]*\)/g) ?? [];
+    const overriding = calls.filter((call) => /,/.test(call));
+    expect(overriding).toEqual(["handleCommit(lastAttemptQuick, nextApproval)"]);
     // It repeats the attempt the scan refused: commit-all stays commit-all.
     expect(source).toContain("lastAttemptQuick = useQuick;");
-    expect(source).toContain("repoStore.quickCommit(message, allowSecrets)");
+    expect(source).toContain("repoStore.quickCommit(message, secretOverride)");
   });
   it("leaves an IME composition's Enter to the composition", () => {
     expect(source).toContain("isImeComposition");
