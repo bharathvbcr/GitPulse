@@ -38,6 +38,7 @@ pub enum ExportKind {
     TerminalOutput,
     Theme,
     PulseCard,
+    AuditExport,
 }
 
 /// The panel's fixed wording and the file type for one kind.
@@ -69,6 +70,12 @@ impl ExportKind {
                 filter: "SVG image",
                 extension: "svg",
                 default_stem: "gitpulse-pulse-card",
+            },
+            ExportKind::AuditExport => ExportFormat {
+                title: "Export audit log",
+                filter: "Audit log",
+                extension: "json",
+                default_stem: "gitpulse-audit-export",
             },
         }
     }
@@ -312,13 +319,15 @@ mod export_tests {
     #[test]
     fn the_kind_arrives_in_snake_case() {
         let kinds: Vec<ExportKind> =
-            serde_json::from_str(r#"["terminal_output","theme","pulse_card"]"#).expect("parse");
+            serde_json::from_str(r#"["terminal_output","theme","pulse_card","audit_export"]"#)
+                .expect("parse");
         assert_eq!(
             kinds,
             vec![
                 ExportKind::TerminalOutput,
                 ExportKind::Theme,
-                ExportKind::PulseCard
+                ExportKind::PulseCard,
+                ExportKind::AuditExport
             ]
         );
         assert!(serde_json::from_str::<ExportKind>(r#""anything_else""#).is_err());
