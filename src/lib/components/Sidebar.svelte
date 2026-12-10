@@ -60,6 +60,7 @@
   import LanguageLogo from "./LanguageLogo.svelte";
   import VirtualList from "./VirtualList.svelte";
   import LazyView from "./LazyView.svelte";
+  import LazyMount from "./LazyMount.svelte";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
   import { panelId, tabId } from "../dom/tablist";
   import { formatPathParts } from "../files/formatPath";
@@ -110,7 +111,7 @@
   import { slideDocked } from "../sidebar/dockedSlide";
   import { panelModes } from "../ui/panelMode";
   import { floatingPanelDismiss } from "../ui/panelDismiss";
-  import { popover, type PopoverOptions } from "../ui/popover";
+  import { popover, restoreFocusTo, type PopoverOptions } from "../ui/popover";
   import { springEasing } from "../ui/transitions";
 
   /* --- Mode, collapse and the slide ------------------------------------------ */
@@ -238,6 +239,7 @@
 
   const loadSidebarExplorer = () => import("./SidebarExplorerPane.svelte");
   const loadSidebarGraph = () => import("./SidebarGraphPane.svelte");
+  const loadSidebarPushMenu = () => import("./SidebarPushMenu.svelte");
   let sidebarView = $derived<SidebarView>($sidebarNavStore.view);
   let explorerMounted = $state($sidebarNavStore.view === "files");
 
@@ -404,6 +406,7 @@
       fileFilter = "";
       stagedScroll = 0;
       unstagedScroll = 0;
+      pushMenuSource = null;
       if (bodyScroller) bodyScroller.scrollTop = 0;
     },
   );
@@ -435,6 +438,51 @@
   );
   let aheadCount = $derived(currentBranchInfo?.ahead_count ?? 0);
   let behindCount = $derived(currentBranchInfo?.behind_count ?? 0);
+  let isDiverged = $derived(aheadCount > 0 && behindCount > 0);
+
+  /* --- Diverged-branch push menu ------------------------------------------- */
+  let pushMenuSource = $state<"expanded" | "collapsed" | null>(null);
+  let expandedPushMenuTrigger = $state<HTMLButtonElement | null>(null);
+  let collapsedPushMenuTrigger = $state<HTMLButtonElement | null>(null);
+
+  $effect(() => {
+    if (!isDiverged && pushMenuSource !== null) {
+      pushMenuSource = null;
+    }
+  });
+
+  function closePushMenu(opts: { restoreFocus?: boolean } = {}) {
+    const source = pushMenuSource;
+    if (!source) return;
+    pushMenuSource = null;
+    if (opts.restoreFocus) {
+      restoreFocusTo(source === "collapsed" ? collapsedPushMenuTrigger : expandedPushMenuTrigger);
+    }
+  }
+
+  function toggleExpandedPushMenu() {
+    if (!isDiverged || $repoStore.isLoading) return;
+    if (pushMenuSource === "expanded") {
+      closePushMenu({ restoreFocus: true });
+    } else {
+      pushMenuSource = "expanded";
+    }
+  }
+
+  function openCollapsedPushMenu(event: MouseEvent) {
+    if (!isDiverged || $repoStore.isLoading) return;
+    event.preventDefault();
+    event.stopPropagation();
+    pushMenuSource = "collapsed";
+  }
+
+  function handleCollapsedPushKeydown(event: KeyboardEvent) {
+    if (!isDiverged || $repoStore.isLoading) return;
+    if (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey)) {
+      event.preventDefault();
+      pushMenuSource = "collapsed";
+    }
+  }
 
   let query = $derived(fileFilter.trim().toLowerCase());
   let isFiltering = $derived(query.length > 0);
@@ -687,17 +735,42 @@
             <ArrowDownToLine size={13} class="shrink-0" />
             <span class="@max-[279px]/actions:hidden">Pull</span>
           </button>
-          <button
-            type="button"
-            class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
-            onclick={() => void repoStore.push()}
-            disabled={$repoStore.isLoading}
-            title="Push to upstream"
-            aria-label="Push to upstream"
+          <span
+            class="flex min-w-0 {isDiverged ? 'flex-[1.25]' : 'flex-1'} items-stretch"
+            role={isDiverged ? "group" : undefined}
+            aria-label={isDiverged ? "Push actions" : undefined}
+            data-push-split={isDiverged ? "true" : undefined}
           >
-            <ArrowUpFromLine size={13} class="shrink-0" />
-            <span class="@max-[279px]/actions:hidden">Push</span>
-          </button>
+            <button
+              type="button"
+              class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed {isDiverged ? 'rounded-r-none! border-r-0! pr-1!' : ''}" data-size="sm"
+              onclick={() => void repoStore.push()}
+              disabled={$repoStore.isLoading}
+              title={isDiverged ? "Push to upstream (branch has diverged — open menu for Force push with lease…)" : "Push to upstream"}
+              aria-label="Push to upstream"
+            >
+              <ArrowUpFromLine size={13} class="shrink-0" />
+              <span class="@max-[279px]/actions:hidden">Push</span>
+            </button>
+            {#if isDiverged}
+              <button
+                bind:this={expandedPushMenuTrigger}
+                type="button"
+                class="gp-btn shrink-0 px-1! rounded-l-none! hover:text-accent disabled:cursor-not-allowed"
+                data-size="sm"
+                data-push-menu-trigger="expanded"
+                onclick={toggleExpandedPushMenu}
+                disabled={$repoStore.isLoading}
+                aria-haspopup="menu"
+                aria-expanded={pushMenuSource === "expanded"}
+                aria-controls={pushMenuSource === "expanded" ? "sidebar-push-menu" : undefined}
+                aria-label="Push options"
+                title="Push options (branch has diverged)"
+              >
+                <ChevronDown size={11} class="shrink-0" />
+              </button>
+            {/if}
+          </span>
           <button
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
@@ -1048,14 +1121,29 @@
           <ArrowDownToLine size={14} />
         </button>
         <button
+          bind:this={collapsedPushMenuTrigger}
           type="button"
-          class="gp-icon-btn hover:text-accent"
+          class="gp-icon-btn relative hover:text-accent"
           onclick={() => void repoStore.push()}
+          oncontextmenu={openCollapsedPushMenu}
+          onkeydown={handleCollapsedPushKeydown}
           disabled={$repoStore.isLoading}
-          title="Push to upstream"
+          title={isDiverged
+            ? "Push to upstream (diverged — right-click for Force push with lease…)"
+            : "Push to upstream"}
           aria-label="Push to upstream"
+          aria-haspopup={isDiverged ? "menu" : undefined}
+          aria-expanded={isDiverged ? pushMenuSource === "collapsed" : undefined}
+          aria-controls={pushMenuSource === "collapsed" ? "sidebar-push-menu" : undefined}
+          data-push-menu-trigger="collapsed"
         >
           <ArrowUpFromLine size={14} />
+          {#if isDiverged}
+            <span
+              class="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-warn pointer-events-none"
+              aria-hidden="true"
+            ></span>
+          {/if}
         </button>
       {/if}
     </div>
@@ -1145,4 +1233,19 @@
       {@render rail()}
     {/if}
   </aside>
+{/if}
+
+{#if pushMenuSource !== null && isDiverged}
+  <LazyMount
+    load={loadSidebarPushMenu}
+    name="Push options"
+    props={{
+      anchor: pushMenuSource === "collapsed" ? collapsedPushMenuTrigger : expandedPushMenuTrigger,
+      align: pushMenuSource === "collapsed" ? "start" : "end",
+      branchLabel: $repoStore.currentBranch ?? currentBranchInfo?.name,
+      isDefault: currentBranchInfo?.is_default ?? false,
+      upstream: currentBranchInfo?.upstream,
+      onClose: closePushMenu,
+    }}
+  />
 {/if}

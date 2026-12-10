@@ -6,6 +6,7 @@ import { repoStore, type RepoState } from "../stores/repoStore";
 import { openConflicts } from "../ui/workConflicts";
 import { copyText } from "../desktop/clipboard";
 import { toastStore } from "../stores/toastStore";
+import { cancelPrompt, completePrompt, promptState } from "../stores/modalStore";
 import { buildCommands } from "./catalog";
 
 vi.mock("../codeintel/openSuspects", () => ({ openSuspectsFor: vi.fn() }));
@@ -19,7 +20,10 @@ const ready = (patch: Partial<RepoState> = {}) =>
     operation: { operation: "merge", probeFailed: false }, ...patch,
   } as Partial<RepoState>);
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  cancelPrompt();
+  vi.restoreAllMocks();
+});
 
 const find = (state: RepoState, id: string) => {
   const command = buildCommands(state, () => {}).find((item) => item.id === id);
@@ -65,6 +69,55 @@ describe("palette commands that hand off to the stores and views", () => {
     const pull = vi.spyOn(repoStore, "pull").mockResolvedValue(undefined as never);
     await find(ready(), "pull-rebase").action();
     expect(pull).toHaveBeenCalledWith(undefined, undefined, true, { tabId: "tab-1", path: "/repo" });
+  });
+
+  it("confirms force push with lease before pushing with force = true, and aborts on cancel", async () => {
+    const push = vi.spyOn(repoStore, "push").mockResolvedValue({ ok: true });
+    const state = ready({
+      currentBranch: "main",
+      branches: [
+        {
+          name: "main",
+          is_current: true,
+          is_remote: false,
+          tip_commit_id: "abc1234",
+          ahead_count: 1,
+          behind_count: 1,
+          upstream: "origin/main",
+          is_default: true,
+          is_gone: false,
+          last_commit_timestamp: 1,
+          last_author: "Ada",
+          last_summary: "amend",
+          commits_ahead_of_base: 0,
+          commits_behind_base: 0,
+          additions: 0,
+          deletions: 0,
+          files_changed: 0,
+        },
+      ],
+    });
+    const command = find(state, "push-force");
+    expect(command.closeBefore).toBe(true);
+    expect(command.disabledReason).toBeUndefined();
+
+    const cancelledRun = command.action();
+    await vi.waitFor(() => expect(get(promptState)).not.toBeNull());
+    const prompt = get(promptState);
+    expect(prompt?.options.mode).toBe("confirm");
+    if (prompt?.options.mode === "confirm") {
+      expect(prompt.options.destructive).toBe(true);
+      expect(prompt.options.message).toContain("repository default branch");
+    }
+    cancelPrompt();
+    await cancelledRun;
+    expect(push).not.toHaveBeenCalled();
+
+    const confirmedRun = command.action();
+    await vi.waitFor(() => expect(get(promptState)).not.toBeNull());
+    completePrompt(true);
+    await confirmedRun;
+    expect(push).toHaveBeenCalledWith(undefined, undefined, true, { tabId: "tab-1", path: "/repo" });
   });
 
   it("drives each repository-group command through the store", async () => {

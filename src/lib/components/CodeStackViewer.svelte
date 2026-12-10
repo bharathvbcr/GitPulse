@@ -26,6 +26,7 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import { harnessStore, type Guarded } from "../stores/harnessStore";
   import { askConfirm } from "../stores/modalStore";
+  import { confirmForcePushBranches } from "../branches/forcePush";
   import Checkbox from "./Checkbox.svelte";
   import { invoke } from "../ipc/invoke";
   import {
@@ -126,6 +127,7 @@
   let stackPrTitles = $state<Record<string, string>>({});
   let stackPrDraft = $state(false);
   let pushBeforeCreate = $state(true);
+  let forcePushWithLease = $state(false);
 
   const hasSubmittableStack = $derived(
     stackNodes.some((node) => node.parent_branch_name !== null),
@@ -138,6 +140,7 @@
     submitLoading = true;
     submitError = null;
     submitNotice = null;
+    forcePushWithLease = false;
     try {
       let existingPrs: GitHubContext["pull_requests"] = [];
       try {
@@ -171,6 +174,14 @@
     if (!repoPath || !plan || submitSyncing) return;
     // Pushes go to the repository this started on, even if the tab changes mid-run.
     const target = repoStore.captureTarget() ?? undefined;
+    const branchesToForcePush =
+      pushBeforeCreate && forcePushWithLease
+        ? plan.items.filter((item) => item.needsPush).map((item) => item.branch)
+        : [];
+    if (branchesToForcePush.length > 0) {
+      const confirmed = await confirmForcePushBranches(branchesToForcePush, $repoStore.branches);
+      if (!confirmed) return;
+    }
     submitSyncing = true;
     submitError = null;
     submitNotice = null;
@@ -181,10 +192,12 @@
     try {
       for (const item of plan.items) {
         if (pushBeforeCreate && item.needsPush) {
-          submitProgress = `Pushing ${item.branch}…`;
+          submitProgress = forcePushWithLease
+            ? `Force pushing ${item.branch} (with lease)…`
+            : `Pushing ${item.branch}…`;
           // Through the store, which files the policy verdict and the action
           // with the harness and offers a push past a secret-scan refusal.
-          const pushed = await repoStore.push(undefined, item.branch, false, target);
+          const pushed = await repoStore.push(undefined, item.branch, forcePushWithLease, target);
           if (!pushed.ok) throw pushed.cause ?? new Error(pushed.error ?? `Failed to push ${item.branch}.`);
           pushedCount += 1;
         }
@@ -741,8 +754,17 @@
         <div class="flex items-center gap-4 flex-wrap text-meta">
           <Checkbox
             checked={pushBeforeCreate}
-            onchange={(next) => (pushBeforeCreate = next)}
+            onchange={(next) => {
+              pushBeforeCreate = next;
+              if (!next) forcePushWithLease = false;
+            }}
             label="Push unpushed branches first"
+          />
+          <Checkbox
+            checked={forcePushWithLease}
+            disabled={!pushBeforeCreate || submitSyncing}
+            onchange={(next) => (forcePushWithLease = next)}
+            label="Force push with lease"
           />
           <Checkbox
             checked={stackPrDraft}

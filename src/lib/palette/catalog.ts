@@ -375,6 +375,17 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "pull", label: "Pull (fast-forward)", category: "Git actions", icon: Download, disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.pull(undefined, undefined, undefined, target) },
     { id: "pull-rebase", label: "Pull (rebase local commits)", description: "git pull --rebase: replay your unpushed commits on top of the upstream instead of merging", category: "Git actions", icon: Download, disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.pull(undefined, undefined, true, target) },
     { id: "push", label: "Push current branch", category: "Git actions", icon: Upload, disabledReason: unavailable ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.push(undefined, undefined, false, target) },
+    { id: "push-force", label: "Force push current branch (with lease)…", description: "git push --force-with-lease --force-if-includes: safely force-push a rebased or amended branch after confirmation", keywords: "force push lease amend rebase diverged", category: "Git actions", icon: Upload, closeBefore: true, disabledReason: unavailable ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => {
+      const currentInfo = state.branches.find((b) => b.is_current && !b.is_remote);
+      return import("../branches/forcePush").then(({ confirmAndForcePush }) =>
+        confirmAndForcePush({
+          branchLabel: state.currentBranch ?? currentInfo?.name,
+          isDefault: currentInfo?.is_default,
+          upstream: currentInfo?.upstream,
+          target,
+        }),
+      );
+    } },
     { id: "rebase", label: "Interactive rebase…", description: "Open the rebase planner to review commits before applying changes", category: "Git actions", icon: GitBranch, closeBefore: true, disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : !host.onRebase ? "The rebase planner is unavailable in this window." : undefined), action: () => host.onRebase?.() },
     { id: "clean_branches", label: "Clean stale / dead branches…", description: "Identify and safely prune merged and stale branches with deadbranch", category: "Git actions", icon: Trash2, closeBefore: true, disabledReason: unavailable, action: () => dispatch("gitpulse:branch-cleanup") },
     { id: "stash", label: "Stash working tree", category: "Git actions", icon: Layers, disabledReason: worktree ?? (state.statuses.length ? undefined : "The working tree is clean."), action: () => repoStore.stashSave(undefined, undefined, target) },

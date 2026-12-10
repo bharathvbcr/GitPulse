@@ -275,6 +275,23 @@ describe("Sidebar quick actions", () => {
     expect(row).toContain("@max-[279px]/actions:hidden");
     expect(row.match(/@max-\[279px\]\/actions:hidden/g)?.length).toBe(4);
   });
+
+  it("renders a diverged-branch split push menu and collapsed rail context menu with Force push with lease", () => {
+    const pushMenuSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "SidebarPushMenu.svelte"),
+      "utf8",
+    );
+    expect(source).toContain("let isDiverged = $derived(aheadCount > 0 && behindCount > 0);");
+    expect(source).toContain('data-push-menu-trigger="expanded"');
+    expect(source).toContain('data-push-menu-trigger="collapsed"');
+    expect(source).toContain("oncontextmenu={openCollapsedPushMenu}");
+    expect(source).toContain('const loadSidebarPushMenu = () => import("./SidebarPushMenu.svelte");');
+    expect(source).toContain("diverged — right-click for Force push with lease…");
+    expect(pushMenuSource).toContain("Force push with lease…");
+    expect(pushMenuSource).toContain("Pull (rebase)");
+    expect(pushMenuSource).toContain("confirmAndForcePush(");
+    expect(pushMenuSource).toContain("repoStore.pull(undefined, undefined, true)");
+  });
 });
 
 describe("Sidebar change lists", () => {

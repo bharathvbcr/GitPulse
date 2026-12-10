@@ -693,6 +693,14 @@ describe("BranchList mutation contract", () => {
     expect(body).not.toContain("repoStore.createBranch(");
     expect(body).not.toContain('toastStore.success(`Restored');
   });
+
+  it("exposes Force push with lease in the local branch context menu via the shared confirmation helper", () => {
+    expect(source).toContain('import("../branches/forcePush")');
+    expect(source).toContain("Force push with lease…");
+    expect(source).toContain(
+      "confirmAndForcePush({ branch: branch.name, isDefault: branch.is_default, upstream: branch.upstream })",
+    );
+  });
 });
 
 describe("BranchList keyboard reveal", () => {
