@@ -15,13 +15,14 @@
 //! never a guess. Measured across the real corpus this parser sees 17 distinct
 //! schema versions, so the format does move.
 //!
-//! # What is deliberately not read
+//! # What is deliberately not read into the ledger
 //!
-//! Only tool *calls* are parsed: the file paths and command lines an agent
-//! actually executed. Prompts, model reasoning and assistant prose are never
-//! extracted. The ledger records observable actions, not what an agent was
-//! thinking, and a provenance store that quoted reasoning would be a very
-//! effective way to leak the contents of every private repository it watched.
+//! Only tool *calls* are parsed into the provenance ledger (`parse_record` /
+//! `Reader`): the file paths and command lines an agent actually executed.
+//! Prompts, model reasoning and assistant prose are never written to the
+//! ledger. Separately, [`parse_turn_summary`] extracts bounded, secret-redacted
+//! read-only prompt and assistant summary metadata for the session-correlation
+//! replay index so conversations are browsable without leaking raw secrets.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -1630,6 +1631,141 @@ fn under(path: &str, root: &str) -> bool {
         .is_some()
 }
 
+/// Maximum UTF-8 character length kept in a read-only conversation turn summary.
+pub const MAX_TURN_SUMMARY_CHARS: usize = 360;
+
+/// Bounded, secret-redacted read-only metadata for one user prompt or assistant
+/// response turn in a Claude or Codex transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationTurnSummary {
+    pub session_id: String,
+    pub ts_utc: String,
+    /// `"user"` or `"assistant"`.
+    pub role: String,
+    pub cwd: String,
+    pub git_branch: Option<String>,
+    pub version: String,
+    pub summary: String,
+    pub char_count: usize,
+    pub has_tool_use: bool,
+    pub message_id: Option<String>,
+}
+
+/// Collapses whitespace, redacts secrets, and bounds a turn preview to
+/// [`MAX_TURN_SUMMARY_CHARS`] characters.
+pub(crate) fn sanitize_turn_summary(raw: &str) -> (String, usize) {
+    let stage1 = dc_redact::redact_secrets(raw);
+    let redacted = crate::ledger::redact::text(&stage1);
+    let collapsed: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let char_count = collapsed.chars().count();
+    if char_count <= MAX_TURN_SUMMARY_CHARS {
+        return (collapsed, char_count);
+    }
+    let clipped: String = collapsed
+        .chars()
+        .take(MAX_TURN_SUMMARY_CHARS.saturating_sub(1))
+        .collect();
+    (format!("{clipped}…"), char_count)
+}
+
+/// Extracts bounded, redacted read-only prompt or assistant summary metadata
+/// from one Claude Code JSONL transcript line.
+///
+/// Pure `tool_result` user lines, meta/local-command lines, and empty text
+/// records return `None`. Never mutates files or ledger state.
+pub fn parse_turn_summary(line: &str) -> Option<ConversationTurnSummary> {
+    if !(line.contains("\"user\"") || line.contains("\"assistant\"")) {
+        return None;
+    }
+    let record: serde_json::Value = serde_json::from_str(line).ok()?;
+    let kind = record.get("type").and_then(|t| t.as_str())?;
+    if kind != "user" && kind != "assistant" {
+        return None;
+    }
+    if record
+        .get("isMeta")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || record
+            .get("isSidechain")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
+        return None;
+    }
+    let session_id = record["sessionId"].as_str().unwrap_or_default().trim();
+    let ts_utc = record["timestamp"].as_str().unwrap_or_default().trim();
+    if session_id.is_empty() || ts_utc.is_empty() {
+        return None;
+    }
+    let message = record.get("message")?;
+    let content = message.get("content")?;
+
+    let mut texts: Vec<&str> = Vec::new();
+    let mut has_tool_use = false;
+    let mut has_tool_result = false;
+    match content {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                texts.push(trimmed);
+            }
+        }
+        serde_json::Value::Array(blocks) => {
+            for block in blocks {
+                let btype = block.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                match btype {
+                    "text" => {
+                        if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
+                            let trimmed = t.trim();
+                            if !trimmed.is_empty() {
+                                texts.push(trimmed);
+                            }
+                        }
+                    }
+                    "tool_use" => has_tool_use = true,
+                    "tool_result" => has_tool_result = true,
+                    _ => {}
+                }
+            }
+        }
+        _ => return None,
+    }
+
+    if kind == "user" && has_tool_result && texts.is_empty() {
+        return None;
+    }
+    if texts.is_empty() {
+        return None;
+    }
+
+    let joined = texts.join(" ");
+    if joined.starts_with("<command-name>") || joined.starts_with("<local-command") {
+        return None;
+    }
+    let (summary, char_count) = sanitize_turn_summary(&joined);
+    if summary.is_empty() {
+        return None;
+    }
+
+    Some(ConversationTurnSummary {
+        session_id: session_id.to_string(),
+        ts_utc: ts_utc.to_string(),
+        role: kind.to_string(),
+        cwd: record["cwd"].as_str().unwrap_or_default().to_string(),
+        git_branch: record["gitBranch"].as_str().map(str::to_string),
+        version: record["version"].as_str().unwrap_or_default().to_string(),
+        summary,
+        char_count,
+        has_tool_use,
+        message_id: message
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2919,5 +3055,28 @@ mod reader_tests {
         let shown = format!("{done:?}");
         assert!(!shown.contains("SYNTHETIC-OUTPUT"));
         assert!(!shown.contains("SYNTHETIC-REASONING"));
+    }
+
+    #[test]
+    fn parse_turn_summary_extracts_redacted_prompt_and_assistant_metadata() {
+        let secret = format!("{}_{}", "ghp", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let user_line = format!(
+            r#"{{"type":"user","sessionId":"S-turn","timestamp":"2026-09-01T12:00:00.000Z","cwd":"/repo","version":"2.1.300","message":{{"role":"user","content":"Fix auth.rs using token {secret}"}}}}"#
+        );
+        let prompt = parse_turn_summary(&user_line).expect("prompt summary");
+        assert_eq!(prompt.role, "user");
+        assert_eq!(prompt.session_id, "S-turn");
+        assert!(prompt.summary.contains("Fix auth.rs"));
+        assert!(!prompt.summary.contains(&secret));
+
+        let assistant_line = r#"{"type":"assistant","sessionId":"S-turn","timestamp":"2026-09-01T12:00:02.000Z","cwd":"/repo","version":"2.1.300","message":{"id":"msg_1","role":"assistant","content":[{"type":"text","text":"Rotating JWT verifier in src/auth.rs"},{"type":"tool_use","id":"tu1","name":"Edit","input":{"file_path":"/repo/src/auth.rs"}}]}}"#;
+        let reply = parse_turn_summary(assistant_line).expect("assistant summary");
+        assert_eq!(reply.role, "assistant");
+        assert!(reply.has_tool_use);
+        assert_eq!(reply.message_id.as_deref(), Some("msg_1"));
+        assert!(reply.summary.contains("Rotating JWT verifier"));
+
+        // Pure tool_result user lines are skipped.
+        assert!(parse_turn_summary(&result(T0_2S, "tu1", None)).is_none());
     }
 }

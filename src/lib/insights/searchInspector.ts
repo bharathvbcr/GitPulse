@@ -31,6 +31,102 @@ export interface McpInspectorSnapshot {
   entries: McpCallRecord[];
 }
 
+export interface ToolInspectorStats {
+  calls: number;
+  errors: number;
+  avg_latency_ms: number;
+  max_latency_ms: number;
+  total_payload_bytes: number;
+}
+
+export interface McpInspectorStats {
+  total_recorded: number;
+  retained: number;
+  error_count: number;
+  deadline_expired_count: number;
+  walk_incomplete_count: number;
+  truncated_count: number;
+  avg_latency_ms: number;
+  p95_latency_ms: number;
+  total_payload_bytes: number;
+  by_tool: Record<string, ToolInspectorStats>;
+}
+
+export interface McpStatsRollup {
+  recorded_at: string;
+  session_id: string | null;
+  run_id: string | null;
+  stats: McpInspectorStats;
+}
+
+export interface McpInspectorStatsResponse {
+  live: McpInspectorStats;
+  historical: McpStatsRollup[];
+}
+
+export type SessionReplaySource = "turn" | "ledger" | "terminal" | "git_ref" | "mcp";
+
+export interface CorrelatedRef {
+  refname: string;
+  namespace: string;
+  object_id: string;
+  timestamp: string | null;
+  age_secs: number | null;
+  matched_by: string;
+}
+
+export interface PartialDataBanner {
+  code: string;
+  severity: "warn" | "info" | string;
+  message: string;
+}
+
+export interface SessionReplayEvent {
+  event_id: string;
+  timestamp: string;
+  source: SessionReplaySource | string;
+  title: string;
+  summary: string;
+  session_id: string;
+  run_id: string | null;
+  terminal_session_id: string | null;
+  file_path: string | null;
+  ref_name: string | null;
+  ref_namespace: string | null;
+  action: string | null;
+  outcome: string | null;
+  role: string | null;
+  deadline_expired: boolean;
+  walk_incomplete: boolean;
+  truncated: boolean;
+  latency_ms: number | null;
+  ledger_id: number | null;
+}
+
+export interface SessionReplayTimelinePage {
+  session_id: string;
+  run_id: string | null;
+  terminal_session_id: string | null;
+  events: SessionReplayEvent[];
+  next_cursor: string | null;
+  total_estimated: number;
+  truncated: boolean;
+  partial_index: boolean;
+  banners: PartialDataBanner[];
+  linked_refs: CorrelatedRef[];
+  terminal_status: string;
+}
+
+export interface SessionReplayQuery {
+  repoPath: string;
+  sessionId: string;
+  runId?: string | null;
+  cursor?: string | null;
+  limit?: number;
+  sources?: SessionReplaySource[];
+  mcpFlagFilter?: "deadline_expired" | "walk_incomplete" | "error" | "truncated" | null;
+}
+
 export interface SnippetPart {
   text: string;
   highlighted: boolean;
@@ -55,6 +151,32 @@ export function getMcpInspectorRecent(
   return invoke<McpInspectorSnapshot>("cmd_mcp_inspector_recent", {
     toolFilter: toolFilter?.trim() ? toolFilter.trim() : null,
     limit,
+  });
+}
+
+export function getMcpInspectorStats(
+  repoPath?: string | null,
+  sessionId?: string | null,
+  limit = 20,
+): Promise<McpInspectorStatsResponse> {
+  return invoke<McpInspectorStatsResponse>("cmd_mcp_inspector_stats", {
+    repoPath: repoPath?.trim() ? repoPath.trim() : null,
+    sessionId: sessionId?.trim() ? sessionId.trim() : null,
+    limit,
+  });
+}
+
+export function getSessionReplayTimeline(
+  params: SessionReplayQuery,
+): Promise<SessionReplayTimelinePage> {
+  return invoke<SessionReplayTimelinePage>("cmd_session_replay_timeline", {
+    repoPath: params.repoPath,
+    sessionId: params.sessionId,
+    runId: params.runId ?? null,
+    cursor: params.cursor ?? null,
+    limit: params.limit ?? 60,
+    sources: params.sources && params.sources.length > 0 ? params.sources : null,
+    mcpFlagFilter: params.mcpFlagFilter ?? null,
   });
 }
 

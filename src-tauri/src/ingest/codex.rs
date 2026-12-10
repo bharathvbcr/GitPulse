@@ -40,7 +40,10 @@
 //! was not read is what keeps a partial history from reading as a whole one.
 //!
 //! Like Claude's reader, only the commands and paths an agent executed are
-//! extracted; prompts, reasoning and prose are never kept.
+//! written into the provenance ledger (`CodexParser::parse`). Separately,
+//! [`extract_codex_turn_summaries`] extracts bounded, secret-redacted read-only
+//! prompt and assistant summary metadata for the session-correlation replay
+//! index so full conversations are browsable.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -573,6 +576,150 @@ fn patch_paths(input: &str) -> Vec<String> {
         .collect()
 }
 
+/// Extracts bounded, redacted read-only prompt and assistant summary metadata
+/// from a Codex rollout JSONL file up to `max_bytes`.
+pub fn extract_codex_turn_summaries(
+    path: &Path,
+    max_bytes: u64,
+    max_turns: usize,
+) -> Vec<super::transcript::ConversationTurnSummary> {
+    use std::io::{BufRead, Read};
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut reader = std::io::BufReader::new(file.take(max_bytes));
+    let mut parser = CodexParser::default();
+    let mut out = Vec::new();
+    let mut line = String::new();
+    while out.len() < max_turns {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(turn) = parser.parse_turn_summary(trimmed) {
+            out.push(turn);
+        }
+    }
+    out
+}
+
+impl CodexParser {
+    /// Extracts read-only user prompt or assistant summary metadata from one
+    /// Codex rollout envelope line while updating `session_meta` / `turn_context`.
+    pub(crate) fn parse_turn_summary(
+        &mut self,
+        line: &str,
+    ) -> Option<super::transcript::ConversationTurnSummary> {
+        let record: serde_json::Value = serde_json::from_str(line).ok()?;
+        let kind = record.get("type").and_then(|v| v.as_str())?;
+        let payload = record.get("payload")?;
+        if kind == "session_meta" || kind == "turn_context" {
+            self.note_context(kind, payload);
+            return None;
+        }
+        if self.thread.is_empty() || self.lost {
+            return None;
+        }
+        let ts_utc = record
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+
+        let (role, raw_text, message_id) = match kind {
+            "response_item" => {
+                if payload.get("type").and_then(|v| v.as_str()) != Some("message") {
+                    return None;
+                }
+                let role = payload.get("role").and_then(|v| v.as_str())?;
+                if role != "user" && role != "assistant" {
+                    return None;
+                }
+                let text = extract_codex_message_text(payload.get("content")?)?;
+                let id = payload
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                (role, text, id)
+            }
+            "event_msg" => {
+                let ev_type = payload.get("type").and_then(|v| v.as_str())?;
+                match ev_type {
+                    "user_message" => {
+                        let text = payload
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?
+                            .to_string();
+                        ("user", text, None)
+                    }
+                    "agent_message" => {
+                        let text = payload
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?
+                            .to_string();
+                        ("assistant", text, None)
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+
+        let (summary, char_count) = super::transcript::sanitize_turn_summary(&raw_text);
+        if summary.is_empty() {
+            return None;
+        }
+        Some(super::transcript::ConversationTurnSummary {
+            session_id: self.thread.clone(),
+            ts_utc: ts_utc.to_string(),
+            role: role.to_string(),
+            cwd: self.cwd.clone(),
+            git_branch: None,
+            version: self.version.clone(),
+            summary,
+            char_count,
+            has_tool_use: false,
+            message_id,
+        })
+    }
+}
+
+fn extract_codex_message_text(content: &serde_json::Value) -> Option<String> {
+    match content {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        serde_json::Value::Array(items) => {
+            let mut parts = Vec::new();
+            for item in items {
+                let text = item
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| item.get("input_text").and_then(|v| v.as_str()))
+                    .or_else(|| item.get("output_text").and_then(|v| v.as_str()));
+                if let Some(t) = text.map(str::trim).filter(|s| !s.is_empty()) {
+                    parts.push(t);
+                }
+            }
+            (!parts.is_empty()).then(|| parts.join(" "))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -672,5 +819,29 @@ mod tests {
             assert!(parsed.calls.is_empty(), "{bad}");
             assert_eq!(parsed.skipped, 1, "{bad}");
         }
+    }
+
+    #[test]
+    fn parse_turn_summary_extracts_redacted_codex_messages() {
+        let mut parser = CodexParser::default();
+        assert!(parser.parse_turn_summary(META).is_none());
+        let secret = format!("{}_{}", "ghp", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let user_msg = format!(
+            r#"{{"timestamp":"2026-09-01T12:00:01.000Z","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Audit billing.rs with {secret}"}}]}}}}"#
+        );
+        let turn = parser
+            .parse_turn_summary(&user_msg)
+            .expect("codex user turn");
+        assert_eq!(turn.session_id, "T1");
+        assert_eq!(turn.role, "user");
+        assert!(turn.summary.contains("Audit billing.rs"));
+        assert!(!turn.summary.contains(&secret));
+
+        let assistant_msg = r#"{"timestamp":"2026-09-01T12:00:03.000Z","type":"event_msg","payload":{"type":"agent_message","message":"Patched billing.rs tax rounding"}}"#;
+        let reply = parser
+            .parse_turn_summary(assistant_msg)
+            .expect("codex assistant turn");
+        assert_eq!(reply.role, "assistant");
+        assert!(reply.summary.contains("Patched billing.rs"));
     }
 }
