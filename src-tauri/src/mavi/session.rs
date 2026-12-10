@@ -1538,11 +1538,15 @@ impl Session {
                     mode_reply = Some((pending.tx, Err(reason)));
                 }
             }
-            Signal::StatusPermissionMode(wire_mode) => {
-                if let Some(mapped) =
-                    crate::workbench::terminal_command::mavi_mode_from_claude_wire(wire_mode)
-                {
-                    confirmed_mode = Some(mapped.to_owned());
+            Signal::Status {
+                permission_mode, ..
+            } => {
+                if let Some(wire_mode) = permission_mode {
+                    if let Some(mapped) =
+                        crate::workbench::terminal_command::mavi_mode_from_claude_wire(wire_mode)
+                    {
+                        confirmed_mode = Some(mapped.to_owned());
+                    }
                 }
             }
             Signal::None => {}

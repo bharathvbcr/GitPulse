@@ -259,6 +259,23 @@ export interface TurnFiles {
   readonly reason: string | null;
 }
 
+export type TurnWaitKind = "compacting" | "retrying" | "rate_limited" | "status";
+
+/** Active wait or live status phase reported by `system/status` or `rate_limit_event`. */
+export interface TurnWaitState {
+  readonly kind: TurnWaitKind;
+  readonly label: string;
+  readonly detail: string | null;
+  /** Host time the wait began (Unix ms), or null when unknown. */
+  readonly since: number | null;
+  /** Expected end / retry / reset time (Unix ms), or null when open-ended. */
+  readonly until: number | null;
+  readonly attempt: number | null;
+  readonly maxAttempts: number | null;
+  /** True for planned waits (compaction, retry backoff, rate limit reset) that should not trigger stall badges. */
+  readonly expected: boolean;
+}
+
 export interface ThreadState {
   items: TimelineItem[];
   /** The newest turn number seen. */
@@ -270,6 +287,12 @@ export interface ThreadState {
   agentVersion: string | null;
   /** The agent's one-line account of what it is doing now. */
   activity: string | null;
+  /** Active wait phase (compaction, retry backoff, rate limit reset, or live status). */
+  wait: TurnWaitState | null;
+  /** When the active turn started (host Unix ms), or null when idle/unknown. */
+  turnStartedAt: number | null;
+  /** When the host last received a line for this thread (Unix ms), or null. */
+  lastEventAt: number | null;
   /** Cumulative cost the agent last reported. */
   costUsd: number;
   /** What Claude Code last listed as running in the background (`background_tasks_changed`). */

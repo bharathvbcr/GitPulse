@@ -56,6 +56,7 @@
     thread,
     root,
     working,
+    dockedStatus = true,
     autoScroll = true,
     showThinking = true,
     expandTools = false,
@@ -75,6 +76,7 @@
     thread: ThreadState;
     root: string | null;
     working: boolean;
+    dockedStatus?: boolean;
     autoScroll?: boolean;
     showThinking?: boolean;
     expandTools?: boolean;
@@ -457,7 +459,7 @@
           </div>
         {/if}
       {/each}
-      {#if working && thread.items[thread.items.length - 1]?.kind !== "tool"}
+      {#if !dockedStatus && working && thread.items[thread.items.length - 1]?.kind !== "tool"}
         <div class="mavi-row">
           <span class="gp-chip" data-tone="accent" role="status">
             <LoaderCircle size={11} class="shrink-0 animate-spin" aria-hidden="true" />

@@ -463,3 +463,95 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("system/status and rate_limit_event wait phases", () => {
+  const T0 = 1_795_890_000_000;
+
+  it("tracks compacting status and clears on compact_boundary or status null", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "go", turn: 1, at: T0 }), 1, T0);
+    expect(state.turnStartedAt).toBe(T0);
+
+    applyLine(state, JSON.stringify({ type: "system", subtype: "status", status: "compacting", permissionMode: "bypassPermissions" }), 2, T0 + 2_000);
+    expect(state.permissionMode).toBe("bypassPermissions");
+    expect(state.wait).toMatchObject({
+      kind: "compacting",
+      label: "Compacting context",
+      expected: true,
+      since: T0 + 2_000,
+    });
+
+    applyLine(state, JSON.stringify({ type: "system", subtype: "compact_boundary" }), 3, T0 + 5_000);
+    expect(state.wait).toBeNull();
+  });
+
+  it("tracks retrying status with attempt and countdown, and clears when streaming resumes", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "system",
+        subtype: "status",
+        status: "retrying",
+        attempt: 2,
+        max_attempts: 4,
+        retry_after_ms: 14_000,
+        detail: "HTTP 503",
+      }),
+      1,
+      T0,
+    );
+    expect(state.wait).toMatchObject({
+      kind: "retrying",
+      label: "Retrying",
+      attempt: 2,
+      maxAttempts: 4,
+      until: T0 + 14_000,
+      expected: true,
+    });
+
+    applyLine(
+      state,
+      JSON.stringify({ type: "stream_event", event: { type: "message_start", message: { id: "m1" } } }),
+      2,
+      T0 + 14_500,
+    );
+    expect(state.wait).toBeNull();
+  });
+
+  it("preserves rate_limit_event reset time and limit type metadata", () => {
+    const state = emptyThread();
+    const resetsAtSec = Math.floor((T0 + 42_000) / 1000);
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "rate_limit_event",
+        rate_limit_info: {
+          status: "rejected",
+          rateLimitType: "five_hour",
+          resetsAt: resetsAtSec,
+        },
+      }),
+      1,
+      T0,
+    );
+    expect(state.wait).toMatchObject({
+      kind: "rate_limited",
+      label: "Rate limited",
+      detail: "five_hour",
+      until: resetsAtSec * 1000,
+      expected: true,
+    });
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "warn",
+    });
+    const notice = state.items.at(-1);
+    expect(notice?.kind === "notice" && notice.text).toContain("five_hour");
+    expect(notice?.kind === "notice" && notice.text).toContain("resets in 42s");
+
+    applyLine(state, JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "allowed" } }), 2, T0 + 43_000);
+    expect(state.wait).toBeNull();
+  });
+});
+
