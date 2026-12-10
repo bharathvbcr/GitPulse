@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expectedAssetNames, supplementNames } from "./check-release-assets.mjs";
+import { parseWorkflowYaml } from "./check-workflows.mjs";
 import { BUNDLE_CHECK_BUDGET_MS, COMMAND_TIMEOUT_MS, DOWNLOAD_TIMEOUT_MS, formatChecksumsManifest, runReleaseStage, type Runner } from "./release-state.mjs";
 
 const stateScript = readFileSync(new URL("./release-state.mjs", import.meta.url), "utf8");
@@ -158,7 +159,19 @@ describe("release workflow contracts", () => {
     expect(tests).toContain("run: bun run check:ipc");
     expect(tests).toContain("run: bun run check:types");
     expect(tests).toContain("run: bun run check:brand-assets");
-    expect(tests).toContain("run: bun run design:gate");
+    const parsed = parseWorkflowYaml(workflow);
+    const parsedJobs = parsed instanceof Map ? parsed.get("jobs") : undefined;
+    const parsedTests = parsedJobs instanceof Map ? parsedJobs.get("tests") : undefined;
+    const parsedTestSteps = parsedTests instanceof Map ? parsedTests.get("steps") : undefined;
+    const activeTestRuns = Array.isArray(parsedTestSteps)
+      ? parsedTestSteps.flatMap((step) => {
+          if (!(step instanceof Map)) return [];
+          const run = step.get("run");
+          return run && !Array.isArray(run) && !(run instanceof Map) && run.kind === "scalar" ? [run.value.trim()] : [];
+        })
+      : [];
+    expect(activeTestRuns).toContain("bun run design:gate");
+    expect(activeTestRuns.indexOf("bun run design:gate")).toBeLessThan(activeTestRuns.indexOf("bun run check"));
     expect(tests).toContain("cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check");
     expect(tests).toContain("cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings");
     expect(tests).toContain("cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1");

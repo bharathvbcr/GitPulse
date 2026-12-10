@@ -17,6 +17,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { parseWorkflowYaml } from "./check-workflows.mjs";
 import {
   EXIT_SCRATCH_NOT_REMOVED,
   EXIT_TREE_UNSTABLE,
@@ -193,8 +194,23 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     expect(commandLine(gate!)).toBe("bun run design:gate");
     expect(gate?.local).toBeUndefined();
     expect(gate?.covers).toEqual(["bun run design:gate"]);
-    expect(workflow("ci.yml")).toContain("bun run design:gate");
-    expect(workflow("release.yml")).toContain("bun run design:gate");
+    const activeRunCommands = (file: string, jobId: string): string[] => {
+      const root = parseWorkflowYaml(workflow(file));
+      if (!(root instanceof Map)) return [];
+      const jobs = root.get("jobs");
+      if (!(jobs instanceof Map)) return [];
+      const targetJob = jobs.get(jobId);
+      if (!(targetJob instanceof Map)) return [];
+      const jobSteps = targetJob.get("steps");
+      if (!Array.isArray(jobSteps)) return [];
+      return jobSteps.flatMap((step) => {
+        if (!(step instanceof Map)) return [];
+        const run = step.get("run");
+        return run && !Array.isArray(run) && !(run instanceof Map) && run.kind === "scalar" ? [run.value.trim()] : [];
+      });
+    };
+    expect(activeRunCommands("ci.yml", "design-lint")).toContain("bun run design:gate");
+    expect(activeRunCommands("release.yml", "tests")).toContain("bun run design:gate");
     const scripts = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).scripts as Record<string, string>;
     expect(scripts["design:gate"]).toBe("node scripts/design-lint.mjs --strict");
     // A failing design gate fails the run, like any other gate.
