@@ -933,13 +933,31 @@ fn extract_crate_stem_from_artifact(path: &Path) -> Option<String> {
     Some(crate_part.replace('-', "_"))
 }
 
-fn resolve_bare_extern_candidates(crate_name: &str, dep_search_dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let mut matches = Vec::new();
-    let lib_exact = format!("lib{crate_name}.");
-    let lib_hashed = format!("lib{crate_name}-");
-    let dll_exact = format!("{crate_name}.dll");
-    let dll_hashed = format!("{crate_name}-");
+#[cfg(test)]
+thread_local! {
+    static BARE_EXTERN_DIR_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Scans deduplicated `dep_search_dirs` once and collects sorted, deduplicated candidate
+/// artifact paths for every requested bare-extern crate name.
+fn index_bare_extern_candidates(
+    crate_names: &BTreeSet<&str>,
+    dep_search_dirs: &[PathBuf],
+) -> BTreeMap<String, Vec<PathBuf>> {
+    let mut indexed: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    if crate_names.is_empty() {
+        return indexed;
+    }
+
+    let mut seen_dirs: BTreeSet<&Path> = BTreeSet::new();
+    let mut matched_crates: Vec<&str> = Vec::new();
+
     for dir in dep_search_dirs {
+        if !seen_dirs.insert(dir.as_path()) {
+            continue;
+        }
+        #[cfg(test)]
+        BARE_EXTERN_DIR_SCANS.with(|count| count.set(count.get() + 1));
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
@@ -952,18 +970,59 @@ fn resolve_bare_extern_candidates(crate_name: &str, dep_search_dirs: &[PathBuf])
             if !matches!(ext, "rlib" | "rmeta" | "dylib" | "so" | "dll") {
                 continue;
             }
-            let hit = fname.starts_with(&lib_exact)
-                || fname.starts_with(&lib_hashed)
-                || fname == dll_exact
-                || (ext == "dll" && fname.starts_with(&dll_hashed));
-            if hit && p.is_file() {
-                matches.push(p);
+
+            matched_crates.clear();
+            if let Some(rest) = fname.strip_prefix("lib") {
+                for (idx, _) in rest.match_indices(['.', '-']) {
+                    if let Some(&key) = crate_names.get(&rest[..idx]) {
+                        if !matched_crates.contains(&key) {
+                            matched_crates.push(key);
+                        }
+                    }
+                }
+            }
+            if ext == "dll" {
+                if let Some(stem) = fname.strip_suffix(".dll") {
+                    if let Some(&key) = crate_names.get(stem) {
+                        if !matched_crates.contains(&key) {
+                            matched_crates.push(key);
+                        }
+                    }
+                }
+                for (idx, _) in fname.match_indices('-') {
+                    if let Some(&key) = crate_names.get(&fname[..idx]) {
+                        if !matched_crates.contains(&key) {
+                            matched_crates.push(key);
+                        }
+                    }
+                }
+            }
+
+            if !matched_crates.is_empty() && p.is_file() {
+                for &crate_name in &matched_crates {
+                    indexed
+                        .entry(crate_name.to_string())
+                        .or_default()
+                        .push(p.clone());
+                }
             }
         }
     }
-    matches.sort();
-    matches.dedup();
-    matches
+
+    for matches in indexed.values_mut() {
+        matches.sort();
+        matches.dedup();
+    }
+    indexed
+}
+
+#[cfg(test)]
+fn resolve_bare_extern_candidates(crate_name: &str, dep_search_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut names = BTreeSet::new();
+    names.insert(crate_name);
+    index_bare_extern_candidates(&names, dep_search_dirs)
+        .remove(crate_name)
+        .unwrap_or_default()
 }
 
 fn is_allowed_pure_proc_macro(crate_name: &str, path: &Path) -> bool {
@@ -984,10 +1043,11 @@ fn is_allowed_pure_proc_macro(crate_name: &str, path: &Path) -> bool {
     true
 }
 
-/// True ONLY when every proc-macro dynamic library (`--extern` or bare `--extern`) is on
-/// [`PURE_AST_PROC_MACRO_ALLOWLIST`] and no known impure macro facade (`sqlx`, `tauri`,
-/// `include_dir`, `rust_embed`, ...) is linked.
-fn has_only_pure_ast_proc_macros(inv: &CacheableInvocation) -> bool {
+fn is_sysroot_bare_extern(crate_name: &str) -> bool {
+    matches!(crate_name, "proc_macro" | "std" | "core" | "alloc" | "test")
+}
+
+fn has_only_pure_extern_files(inv: &CacheableInvocation) -> bool {
     for (raw_name, path) in &inv.extern_files {
         let crate_name = normalize_extern_crate_name(raw_name).replace('-', "_");
         if IMPURE_MACRO_FACADE_DENYLIST.contains(&crate_name.as_str()) {
@@ -1003,22 +1063,32 @@ fn has_only_pure_ast_proc_macros(inv: &CacheableInvocation) -> bool {
             return false;
         }
     }
+    true
+}
+
+fn has_only_pure_ast_proc_macros_with_index(
+    inv: &CacheableInvocation,
+    bare_extern_index: &BTreeMap<String, Vec<PathBuf>>,
+) -> bool {
+    if !has_only_pure_extern_files(inv) {
+        return false;
+    }
     for raw_name in &inv.bare_externs {
         let crate_name = normalize_extern_crate_name(raw_name).replace('-', "_");
-        if matches!(
-            crate_name.as_str(),
-            "proc_macro" | "std" | "core" | "alloc" | "test"
-        ) {
+        if is_sysroot_bare_extern(&crate_name) {
             continue;
         }
         if IMPURE_MACRO_FACADE_DENYLIST.contains(&crate_name.as_str()) {
             return false;
         }
-        let candidates = resolve_bare_extern_candidates(&crate_name, &inv.dep_search_dirs);
+        let candidates = bare_extern_index
+            .get(&crate_name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         if candidates.is_empty() {
             return false;
         }
-        for cand in &candidates {
+        for cand in candidates {
             let ext = cand.extension().and_then(|s| s.to_str()).unwrap_or("");
             if is_proc_macro_dylib_ext(ext) && !is_allowed_pure_proc_macro(&crate_name, cand) {
                 return false;
@@ -1026,6 +1096,30 @@ fn has_only_pure_ast_proc_macros(inv: &CacheableInvocation) -> bool {
         }
     }
     true
+}
+
+/// True ONLY when every proc-macro dynamic library (`--extern` or bare `--extern`) is on
+/// [`PURE_AST_PROC_MACRO_ALLOWLIST`] and no known impure macro facade (`sqlx`, `tauri`,
+/// `include_dir`, `rust_embed`, ...) is linked.
+#[cfg(test)]
+fn has_only_pure_ast_proc_macros(inv: &CacheableInvocation) -> bool {
+    if !has_only_pure_extern_files(inv) {
+        return false;
+    }
+    let mut normalized_names: Vec<String> = Vec::new();
+    for raw_name in &inv.bare_externs {
+        let crate_name = normalize_extern_crate_name(raw_name).replace('-', "_");
+        if is_sysroot_bare_extern(&crate_name) {
+            continue;
+        }
+        if IMPURE_MACRO_FACADE_DENYLIST.contains(&crate_name.as_str()) {
+            return false;
+        }
+        normalized_names.push(crate_name);
+    }
+    let crate_names: BTreeSet<&str> = normalized_names.iter().map(String::as_str).collect();
+    let bare_extern_index = index_bare_extern_candidates(&crate_names, &inv.dep_search_dirs);
+    has_only_pure_ast_proc_macros_with_index(inv, &bare_extern_index)
 }
 
 /// File names rustc may pick for `lib` in a search directory.
@@ -1482,6 +1576,23 @@ fn compute_stage1_direct_key(
     worktree_root_raw: Option<&Path>,
     cargo_manifest_dir: Option<&str>,
 ) -> Result<String, String> {
+    compute_stage1_direct_key_with_purity(
+        compiler_vv_blake3,
+        inv,
+        worktree_root_canon,
+        worktree_root_raw,
+        cargo_manifest_dir,
+    )
+    .map(|(key, _)| key)
+}
+
+fn compute_stage1_direct_key_with_purity(
+    compiler_vv_blake3: &str,
+    inv: &CacheableInvocation,
+    worktree_root_canon: Option<&Path>,
+    worktree_root_raw: Option<&Path>,
+    cargo_manifest_dir: Option<&str>,
+) -> Result<(String, bool), String> {
     let mut material = Vec::with_capacity(4096);
     material.extend_from_slice(b"gitpulse-rustc-v1\n");
     material.extend_from_slice(compiler_vv_blake3.as_bytes());
@@ -1539,21 +1650,34 @@ fn compute_stage1_direct_key(
         };
         extern_hashes.push((kind_tag, ext, digest));
     }
-    for raw_name in &inv.bare_externs {
-        let crate_name = normalize_extern_crate_name(raw_name).replace('-', "_");
-        for cand in resolve_bare_extern_candidates(&crate_name, &inv.dep_search_dirs) {
-            let ext = cand
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            let (digest, _) = hash_file_blake3(&cand)?;
-            let kind_tag = if is_proc_macro_dylib_ext(&ext) {
-                format!("proc-macro-bare:{raw_name}")
-            } else {
-                format!("bare:{raw_name}")
-            };
-            extern_hashes.push((kind_tag, ext, digest));
+    let bare_extern_names: Vec<String> = inv
+        .bare_externs
+        .iter()
+        .map(|raw_name| normalize_extern_crate_name(raw_name).replace('-', "_"))
+        .collect();
+    let bare_extern_index = if bare_extern_names.is_empty() {
+        BTreeMap::new()
+    } else {
+        let crate_names: BTreeSet<&str> = bare_extern_names.iter().map(String::as_str).collect();
+        index_bare_extern_candidates(&crate_names, &inv.dep_search_dirs)
+    };
+
+    for (raw_name, crate_name) in inv.bare_externs.iter().zip(&bare_extern_names) {
+        if let Some(candidates) = bare_extern_index.get(crate_name) {
+            for cand in candidates {
+                let ext = cand
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let (digest, _) = hash_file_blake3(cand)?;
+                let kind_tag = if is_proc_macro_dylib_ext(&ext) {
+                    format!("proc-macro-bare:{raw_name}")
+                } else {
+                    format!("bare:{raw_name}")
+                };
+                extern_hashes.push((kind_tag, ext, digest));
+            }
         }
     }
     extern_hashes.sort();
@@ -1571,8 +1695,10 @@ fn compute_stage1_direct_key(
         material.extend_from_slice(line.as_bytes());
     }
 
-    let pure_proc_macros = has_only_pure_ast_proc_macros(inv)
-        && is_stage1_manifest_dir_safe(&inv.input_rs, cargo_manifest_dir);
+    let only_pure_ast_proc_macros =
+        has_only_pure_ast_proc_macros_with_index(inv, &bare_extern_index);
+    let pure_proc_macros =
+        only_pure_ast_proc_macros && is_stage1_manifest_dir_safe(&inv.input_rs, cargo_manifest_dir);
 
     // Hash Cargo package/cfg/feature/rustflags environment variables deterministically.
     let mut env_pairs: Vec<(String, String)> = std::env::vars()
@@ -1608,7 +1734,7 @@ fn compute_stage1_direct_key(
         material.push(0);
     }
 
-    Ok(blake3_hash(&material))
+    Ok((blake3_hash(&material), only_pure_ast_proc_macros))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2871,7 +2997,7 @@ pub fn run_rustc_wrapper(wrapper_args: &[String]) -> i32 {
         cargo_manifest_dir.as_deref(),
         &direct_key,
     ) {
-        Ok(()) => store_successful_compile(
+        Ok(only_pure_ast_proc_macros) => store_successful_compile(
             &cache_dir,
             &manifest_path,
             &inv,
@@ -2882,6 +3008,7 @@ pub fn run_rustc_wrapper(wrapper_args: &[String]) -> i32 {
             cargo_manifest_dir.as_deref(),
             &output.stderr,
             compile_started,
+            only_pure_ast_proc_macros,
         ),
         Err(e) => Err(e),
     };
@@ -2927,8 +3054,8 @@ fn recheck_key_unchanged(
     worktree_root_raw: Option<&Path>,
     cargo_manifest_dir: Option<&str>,
     key_before: &str,
-) -> Result<(), String> {
-    let after = compute_stage1_direct_key(
+) -> Result<bool, String> {
+    let (after, only_pure_ast_proc_macros) = compute_stage1_direct_key_with_purity(
         compiler_vv,
         inv,
         worktree_root_canon,
@@ -2937,7 +3064,7 @@ fn recheck_key_unchanged(
     )
     .map_err(|e| format!("cannot re-hash inputs after the compile: {e}"))?;
     if after == key_before {
-        Ok(())
+        Ok(only_pure_ast_proc_macros)
     } else {
         Err("an input changed while rustc was running".to_string())
     }
@@ -3065,6 +3192,7 @@ fn store_successful_compile(
     cargo_manifest_dir: Option<&str>,
     stderr_bytes: &[u8],
     compile_started: SystemTime,
+    only_pure_ast_proc_macros: bool,
 ) -> Result<u64, String> {
     if stderr_bytes.len() > MAX_STORED_STDERR_BYTES {
         return Err(format!(
@@ -3132,7 +3260,7 @@ fn store_successful_compile(
     }
 
     let pure_proc_macros =
-        has_only_pure_ast_proc_macros(inv) && dep_info_proc_macros_all_pure(&parsed.files);
+        only_pure_ast_proc_macros && dep_info_proc_macros_all_pure(&parsed.files);
     if let Some(mdir) = cargo_manifest_dir {
         if !pure_proc_macros {
             // Impure or unknown proc-macros may read `CARGO_MANIFEST_DIR` without emitting
@@ -4146,5 +4274,389 @@ mod tests {
         fs::create_dir_all(&stray_out).unwrap();
         fs::write(home.join("waylode-rustc"), b"stray").unwrap();
         assert_eq!(find_uplifted_bin(&stray_out, "waylode-rustc"), None);
+    }
+
+    fn reset_bare_extern_dir_scans() -> usize {
+        BARE_EXTERN_DIR_SCANS.with(|count| count.replace(0))
+    }
+
+    /// Reference implementation matching the pre-optimization per-crate scan semantics.
+    fn legacy_resolve_bare_extern_candidates(
+        crate_name: &str,
+        dep_search_dirs: &[PathBuf],
+    ) -> Vec<PathBuf> {
+        let mut matches = Vec::new();
+        let lib_exact = format!("lib{crate_name}.");
+        let lib_hashed = format!("lib{crate_name}-");
+        let dll_exact = format!("{crate_name}.dll");
+        let dll_hashed = format!("{crate_name}-");
+        for dir in dep_search_dirs {
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                if !matches!(ext, "rlib" | "rmeta" | "dylib" | "so" | "dll") {
+                    continue;
+                }
+                let hit = fname.starts_with(&lib_exact)
+                    || fname.starts_with(&lib_hashed)
+                    || fname == dll_exact
+                    || (ext == "dll" && fname.starts_with(&dll_hashed));
+                if hit && p.is_file() {
+                    matches.push(p);
+                }
+            }
+        }
+        matches.sort();
+        matches.dedup();
+        matches
+    }
+
+    #[test]
+    fn single_pass_bare_extern_index_matches_legacy_per_crate_scan_and_edge_cases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+
+        // Populate both Cargo <= 1.99 (`deps/`) and Cargo >= 1.100 (`build/<pkg>/<hash>/out`)
+        // layouts plus tricky edge cases.
+        let legacy_deps = root.join("legacy/target/debug/deps");
+        fs::create_dir_all(&legacy_deps).unwrap();
+        fs::write(legacy_deps.join("libserde-aa11.rlib"), b"serde-rlib").unwrap();
+        fs::write(legacy_deps.join("libserde-aa11.rmeta"), b"serde-rmeta").unwrap();
+        fs::write(legacy_deps.join("libserde_derive-bb22.dylib"), b"pure-pm").unwrap();
+        fs::write(legacy_deps.join("libfoo.dll"), b"dll-exact").unwrap();
+        fs::write(legacy_deps.join("libfoo-1234.dll"), b"dll-hashed").unwrap();
+        fs::write(legacy_deps.join("bar.dll"), b"bar-dll").unwrap();
+        fs::write(legacy_deps.join("bar-5678.dll"), b"bar-hashed-dll").unwrap();
+        fs::write(legacy_deps.join("libserde-aa11.d"), b"ignored-dep").unwrap();
+        fs::create_dir_all(legacy_deps.join("libserde-dir.rlib")).unwrap();
+
+        #[cfg(unix)]
+        {
+            let real_target = root.join("external_lib.rlib");
+            fs::write(&real_target, b"symlink-target").unwrap();
+            std::os::unix::fs::symlink(&real_target, legacy_deps.join("libsymcrate-cc33.rlib"))
+                .unwrap();
+            std::os::unix::fs::symlink(
+                root.join("does-not-exist.rlib"),
+                legacy_deps.join("libsymcrate-dead.rlib"),
+            )
+            .unwrap();
+        }
+
+        let missing_dir = root.join("missing/deps");
+        let legacy_dirs = vec![
+            legacy_deps.clone(),
+            legacy_deps.clone(),
+            missing_dir.clone(),
+        ];
+
+        let new_build = root.join("new/target/debug/build");
+        let serde_out = new_build.join("serde/aa11/out");
+        let derive_out = new_build.join("serde_derive/bb22/out");
+        let foo_out = new_build.join("foo/cc33/out");
+        fs::create_dir_all(&serde_out).unwrap();
+        fs::create_dir_all(&derive_out).unwrap();
+        fs::create_dir_all(&foo_out).unwrap();
+        fs::write(serde_out.join("libserde-aa11.rlib"), b"serde-rlib").unwrap();
+        fs::write(serde_out.join("libserde-aa11.rmeta"), b"serde-rmeta").unwrap();
+        fs::write(derive_out.join("libserde_derive-bb22.dylib"), b"pure-pm").unwrap();
+        fs::write(foo_out.join("libfoo.dll"), b"dll-exact").unwrap();
+        fs::write(foo_out.join("libfoo-1234.dll"), b"dll-hashed").unwrap();
+        let new_dirs = vec![
+            serde_out.clone(),
+            derive_out.clone(),
+            foo_out.clone(),
+            serde_out.clone(),
+            missing_dir,
+        ];
+
+        let query_crates = [
+            "serde",
+            "serde_derive",
+            "foo",
+            "libfoo",
+            "bar",
+            "symcrate",
+            "nonexistent",
+        ];
+        let query_set: BTreeSet<&str> = query_crates.iter().copied().collect();
+
+        for (label, dirs) in [("cargo<=1.99", &legacy_dirs), ("cargo>=1.100", &new_dirs)] {
+            let indexed = index_bare_extern_candidates(&query_set, dirs);
+            for crate_name in query_crates {
+                let expected = legacy_resolve_bare_extern_candidates(crate_name, dirs);
+                let actual_index = indexed.get(crate_name).cloned().unwrap_or_default();
+                let actual_wrapper = resolve_bare_extern_candidates(crate_name, dirs);
+                assert_eq!(
+                    actual_index, expected,
+                    "{label}: indexed candidates differed for {crate_name}"
+                );
+                assert_eq!(
+                    actual_wrapper, expected,
+                    "{label}: wrapper candidates differed for {crate_name}"
+                );
+            }
+            // Specifically verify dual matching of `libfoo.dll` and `libfoo-1234.dll`.
+            assert_eq!(indexed.get("foo").map(Vec::len), Some(2), "{label}");
+            assert_eq!(indexed.get("libfoo").map(Vec::len), Some(2), "{label}");
+        }
+
+        // Verify Stage-1 keys and purity decisions agree across both layouts for identical
+        // crate inputs, including sysroot bare externs (`proc_macro`, `std`, `core`, `alloc`, `test`).
+        let mut keys = Vec::new();
+        for (label, dirs) in [("cargo<=1.99", &legacy_dirs), ("cargo>=1.100", &new_dirs)] {
+            let wt = root.join(format!("wt-{label}"));
+            let out_dir = wt.join("out");
+            fs::create_dir_all(wt.join("src")).unwrap();
+            fs::create_dir_all(&out_dir).unwrap();
+            let input_rs = wt.join("src/lib.rs");
+            fs::write(&input_rs, "pub fn ok() -> usize { 1 }\n").unwrap();
+
+            let mut args = vec![
+                "--crate-name".to_string(),
+                "demo".to_string(),
+                "--crate-type".to_string(),
+                "lib".to_string(),
+                "--emit=dep-info,metadata,link".to_string(),
+                "--out-dir".to_string(),
+                out_dir.to_string_lossy().into_owned(),
+            ];
+            for dir in dirs {
+                args.push("-L".to_string());
+                args.push(format!("dependency={}", dir.display()));
+            }
+            for bare in [
+                "serde",
+                "serde_derive",
+                "proc_macro",
+                "std",
+                "core",
+                "alloc",
+                "test",
+            ] {
+                args.push("--extern".to_string());
+                args.push(bare.to_string());
+            }
+            args.push(input_rs.to_string_lossy().into_owned());
+
+            let Classification::Cacheable(inv) = classify_rustc_args(&args, &wt) else {
+                panic!("{label}: expected cacheable invocation");
+            };
+            assert!(
+                has_only_pure_ast_proc_macros(&inv),
+                "{label}: serde + serde_derive + sysroot bare externs must be pure"
+            );
+            let mdir = wt.to_string_lossy().into_owned();
+            let (key, pure) = compute_stage1_direct_key_with_purity(
+                "rustc-vv",
+                &inv,
+                Some(&wt),
+                Some(&wt),
+                Some(&mdir),
+            )
+            .unwrap();
+            assert!(pure, "{label}: purity flag should match");
+            assert_eq!(
+                key,
+                compute_stage1_direct_key("rustc-vv", &inv, Some(&wt), Some(&wt), Some(&mdir))
+                    .unwrap()
+            );
+            keys.push(key);
+        }
+        assert_eq!(
+            keys[0], keys[1],
+            "Cargo <= 1.99 and >= 1.100 layouts with identical artifacts must produce the same Stage-1 key"
+        );
+    }
+
+    #[test]
+    fn stage1_key_and_recheck_scan_dep_dirs_once_regardless_of_bare_extern_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let wt = root.join("wt");
+        let out_dir = wt.join("out");
+        let deps_a = root.join("deps_a");
+        let deps_b = root.join("deps_b");
+        fs::create_dir_all(wt.join("src")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&deps_a).unwrap();
+        fs::create_dir_all(&deps_b).unwrap();
+
+        let input_rs = wt.join("src/lib.rs");
+        fs::write(&input_rs, "pub fn answer() -> u32 { 42 }\n").unwrap();
+
+        for i in 0..25 {
+            let dir = if i % 2 == 0 { &deps_a } else { &deps_b };
+            fs::write(
+                dir.join(format!("libdep_{i:02}-{i:04x}.rlib")),
+                format!("rlib-{i}"),
+            )
+            .unwrap();
+        }
+        fs::write(deps_a.join("libserde_derive-1234.dylib"), b"pure-pm").unwrap();
+
+        let make_inv = |bare_count: usize| {
+            let mut args = vec![
+                "--crate-name".to_string(),
+                "demo".to_string(),
+                "--crate-type".to_string(),
+                "lib".to_string(),
+                "--emit=dep-info,metadata,link".to_string(),
+                "--out-dir".to_string(),
+                out_dir.to_string_lossy().into_owned(),
+                // Include duplicates to verify dep_search_dirs deduplication.
+                "-L".to_string(),
+                format!("dependency={}", deps_a.display()),
+                "-L".to_string(),
+                format!("dependency={}", deps_b.display()),
+                "-L".to_string(),
+                format!("dependency={}", deps_a.display()),
+            ];
+            for i in 0..bare_count {
+                args.push("--extern".to_string());
+                args.push(format!("dep_{i:02}"));
+            }
+            if bare_count > 0 {
+                args.push("--extern".to_string());
+                args.push("serde_derive".to_string());
+            }
+            args.push(input_rs.to_string_lossy().into_owned());
+            match classify_rustc_args(&args, &wt) {
+                Classification::Cacheable(inv) => inv,
+                other => panic!("expected cacheable invocation, got {other:?}"),
+            }
+        };
+
+        let mdir = wt.to_string_lossy().into_owned();
+
+        // Zero bare externs => zero directory scans.
+        let inv_empty = make_inv(0);
+        reset_bare_extern_dir_scans();
+        compute_stage1_direct_key("rustc-vv", &inv_empty, Some(&wt), Some(&wt), Some(&mdir))
+            .unwrap();
+        assert_eq!(reset_bare_extern_dir_scans(), 0);
+
+        // 1 bare extern vs 25 bare externs => identical scan count (= 2 unique dep dirs).
+        let inv_small = make_inv(1);
+        reset_bare_extern_dir_scans();
+        compute_stage1_direct_key("rustc-vv", &inv_small, Some(&wt), Some(&wt), Some(&mdir))
+            .unwrap();
+        let scans_small = reset_bare_extern_dir_scans();
+        assert_eq!(scans_small, 2);
+
+        let inv_large = make_inv(25);
+        reset_bare_extern_dir_scans();
+        let key_before =
+            compute_stage1_direct_key("rustc-vv", &inv_large, Some(&wt), Some(&wt), Some(&mdir))
+                .unwrap();
+        let scans_large = reset_bare_extern_dir_scans();
+        assert_eq!(
+            scans_large, 2,
+            "directory scans must not grow with bare_externs.len()"
+        );
+
+        // Post-compile recheck performs a fresh single-pass scan (2 unique dirs) and returns
+        // the purity flag without needing a subsequent scan in store_successful_compile.
+        reset_bare_extern_dir_scans();
+        let pure_after = recheck_key_unchanged(
+            "rustc-vv",
+            &inv_large,
+            Some(&wt),
+            Some(&wt),
+            Some(&mdir),
+            &key_before,
+        )
+        .expect("unchanged inputs should pass recheck");
+        assert!(pure_after);
+        assert_eq!(reset_bare_extern_dir_scans(), 2);
+
+        // Concurrent modification of a bare-extern artifact must still invalidate recheck.
+        fs::write(deps_a.join("libdep_00-0000.rlib"), b"modified-mid-compile").unwrap();
+        reset_bare_extern_dir_scans();
+        let err = recheck_key_unchanged(
+            "rustc-vv",
+            &inv_large,
+            Some(&wt),
+            Some(&wt),
+            Some(&mdir),
+            &key_before,
+        )
+        .expect_err("concurrent bare-extern edit must fail recheck");
+        assert!(err.contains("changed while rustc was running"), "{err}");
+        assert_eq!(reset_bare_extern_dir_scans(), 2);
+    }
+
+    #[test]
+    #[ignore = "manual benchmark for bare-extern directory indexing"]
+    fn bench_bare_extern_single_pass_vs_legacy_multi_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let deps = root.join("deps");
+        fs::create_dir_all(&deps).unwrap();
+
+        let bare_count = 80usize;
+        let total_artifacts = 400usize;
+        for i in 0..total_artifacts {
+            fs::write(
+                deps.join(format!("libcrate_{i:03}-{i:08x}.rlib")),
+                b"rlib-payload",
+            )
+            .unwrap();
+            fs::write(
+                deps.join(format!("libcrate_{i:03}-{i:08x}.rmeta")),
+                b"rmeta-payload",
+            )
+            .unwrap();
+        }
+        let crate_names_owned: Vec<String> =
+            (0..bare_count).map(|i| format!("crate_{i:03}")).collect();
+        let crate_names: BTreeSet<&str> = crate_names_owned.iter().map(String::as_str).collect();
+        let dirs = vec![deps];
+
+        let iterations = 20usize;
+
+        // Legacy: 5 full passes of E * read_dir (simulating a cache miss before optimization).
+        let t_legacy = Instant::now();
+        let mut legacy_hits = 0usize;
+        for _ in 0..iterations {
+            for _pass in 0..5 {
+                for name in &crate_names_owned {
+                    legacy_hits += legacy_resolve_bare_extern_candidates(name, &dirs).len();
+                }
+            }
+        }
+        let legacy_elapsed = t_legacy.elapsed();
+        let legacy_scans_per_miss = 5 * bare_count * dirs.len();
+
+        // New: 2 single-pass index scans (pre-compile + post-compile recheck).
+        reset_bare_extern_dir_scans();
+        let t_indexed = Instant::now();
+        let mut indexed_hits = 0usize;
+        for _ in 0..iterations {
+            for _pass in 0..2 {
+                let idx = index_bare_extern_candidates(&crate_names, &dirs);
+                for name in &crate_names_owned {
+                    indexed_hits += idx.get(name).map_or(0, Vec::len);
+                }
+            }
+        }
+        let indexed_elapsed = t_indexed.elapsed();
+        let indexed_scans_per_miss = reset_bare_extern_dir_scans() / iterations;
+
+        assert_eq!(legacy_hits / 5, indexed_hits / 2);
+        assert_eq!(indexed_scans_per_miss, 2);
+        eprintln!(
+            "bare_extern benchmark ({bare_count} bare externs, {} files in deps/, {iterations} iterations):\n  legacy (5 passes):  {legacy_scans_per_miss} read_dir/miss, {:?}\n  indexed (2 passes): {indexed_scans_per_miss} read_dir/miss, {:?}\n  speedup: {:.1}x",
+            total_artifacts * 2,
+            legacy_elapsed,
+            indexed_elapsed,
+            legacy_elapsed.as_secs_f64() / indexed_elapsed.as_secs_f64().max(1e-9),
+        );
     }
 }
