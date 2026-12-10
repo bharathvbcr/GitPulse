@@ -1263,7 +1263,22 @@ fn normalize_slash_components(path: &Path) -> Vec<String> {
     parts
 }
 
-fn resolve_existing_prefix_and_tail(path: &Path) -> PathBuf {
+/// Resolves symlinks (including dangling symlinks) component-by-component up to
+/// 40 hops and canonicalizes the deepest existing ancestor so platform aliases
+/// like `/var` vs `/private/var` match consistently.
+pub(crate) fn resolve_existing_prefix_and_tail(path: &Path) -> PathBuf {
+    resolve_existing_prefix_and_tail_inner(path).0
+}
+
+/// Like [`resolve_existing_prefix_and_tail`], but returns `None` if symlink
+/// resolution exceeds the 40-hop limit or a symlink cannot be read, allowing
+/// security-sensitive callers (such as capability grant checks) to fail closed.
+pub(crate) fn resolve_existing_prefix_and_tail_checked(path: &Path) -> Option<PathBuf> {
+    let (resolved, ok) = resolve_existing_prefix_and_tail_inner(path);
+    ok.then_some(resolved)
+}
+
+fn resolve_existing_prefix_and_tail_inner(path: &Path) -> (PathBuf, bool) {
     // Follow symlinks (including dangling symlinks) component-by-component up to 40 hops,
     // then canonicalize the deepest existing ancestor so `/var` vs `/private/var` matches.
     let mut cur = PathBuf::new();
@@ -1286,42 +1301,56 @@ fn resolve_existing_prefix_and_tail(path: &Path) -> PathBuf {
     remaining.reverse();
 
     let mut hops = 0usize;
+    let mut ok = true;
     while let Some(seg) = remaining.pop() {
         if seg == ".." {
-            cur.pop();
+            if cur.as_os_str().is_empty() || cur.ends_with("..") {
+                cur.push("..");
+            } else {
+                cur.pop();
+            }
             continue;
         }
         cur.push(&seg);
         if let Ok(meta) = std::fs::symlink_metadata(&cur) {
             if meta.file_type().is_symlink() {
                 if hops >= 40 {
+                    ok = false;
                     break;
                 }
-                if let Ok(target) = std::fs::read_link(&cur) {
-                    hops += 1;
-                    if target.is_absolute() {
-                        cur = PathBuf::new();
-                    } else {
-                        cur.pop();
+                match std::fs::read_link(&cur) {
+                    Ok(target) => {
+                        hops += 1;
+                        if target.is_absolute() {
+                            cur = PathBuf::new();
+                        } else {
+                            cur.pop();
+                        }
+                        let mut expanded: Vec<std::ffi::OsString> = target
+                            .components()
+                            .filter_map(|c| match c {
+                                std::path::Component::RootDir => {
+                                    cur.push(std::path::MAIN_SEPARATOR_STR);
+                                    None
+                                }
+                                std::path::Component::Prefix(p) => {
+                                    cur.push(p.as_os_str());
+                                    None
+                                }
+                                std::path::Component::CurDir => None,
+                                std::path::Component::ParentDir => {
+                                    Some(std::ffi::OsString::from(".."))
+                                }
+                                std::path::Component::Normal(s) => Some(s.to_os_string()),
+                            })
+                            .collect();
+                        expanded.reverse();
+                        remaining.extend(expanded);
                     }
-                    let mut expanded: Vec<std::ffi::OsString> = target
-                        .components()
-                        .filter_map(|c| match c {
-                            std::path::Component::RootDir => {
-                                cur.push(std::path::MAIN_SEPARATOR_STR);
-                                None
-                            }
-                            std::path::Component::Prefix(p) => {
-                                cur.push(p.as_os_str());
-                                None
-                            }
-                            std::path::Component::CurDir => None,
-                            std::path::Component::ParentDir => Some(std::ffi::OsString::from("..")),
-                            std::path::Component::Normal(s) => Some(s.to_os_string()),
-                        })
-                        .collect();
-                    expanded.reverse();
-                    remaining.extend(expanded);
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
                 }
             }
         }
@@ -1329,22 +1358,23 @@ fn resolve_existing_prefix_and_tail(path: &Path) -> PathBuf {
 
     let mut tail = Vec::new();
     let mut probe = cur.clone();
-    loop {
+    let resolved = loop {
         if let Ok(canon) = probe.canonicalize() {
             let mut resolved = canon;
             for seg in tail.into_iter().rev() {
                 resolved.push(seg);
             }
-            return resolved;
+            break resolved;
         }
         let Some(name) = probe.file_name().map(|s| s.to_os_string()) else {
-            return cur;
+            break cur;
         };
         tail.push(name);
         if !probe.pop() {
-            return cur;
+            break cur;
         }
-    }
+    };
+    (resolved, ok)
 }
 
 fn components_match_protected_target(
