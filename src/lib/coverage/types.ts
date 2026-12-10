@@ -4,6 +4,11 @@ export interface CoverageTotals {
   percentage: number;
 }
 
+export interface ScopedCoverageCommand {
+  cwd?: string;
+  command: string;
+}
+
 export interface CoverageFamilyStatus {
   family: string;
   languages: string[];
@@ -11,8 +16,8 @@ export interface CoverageFamilyStatus {
   expected_formats: string[];
   expected_paths: string[];
   found: boolean;
-  suggested_commands: string[];
-  setup_commands: string[];
+  suggested_commands: ScopedCoverageCommand[];
+  setup_commands: ScopedCoverageCommand[];
   tool_ready: boolean;
   tool_detail: string;
   duration_hint: string;

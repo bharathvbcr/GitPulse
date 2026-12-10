@@ -1,9 +1,10 @@
-import type { CoverageFamilyStatus } from "./types";
+import type { CoverageFamilyStatus, ScopedCoverageCommand } from "./types";
 
 export type CoveragePipelineKind = "setup" | "generate";
 
 export interface CoveragePipelineStep {
   family: string;
+  cwd?: string | null;
   command: string;
   kind: CoveragePipelineKind;
 }
@@ -14,23 +15,59 @@ export interface MissingCoveragePipeline {
   toolReady: boolean;
   toolDetail: string;
   durationHint: string;
-  /** Rust workspace and Go module commands are cumulative; other ecosystem commands are alternatives. */
+  /** Rust workspace, Go module, and multi-subproject commands are cumulative; single-root alternatives stop at first success. */
   mode: "all" | "first_success";
   steps: CoveragePipelineStep[];
 }
 
-function stringCommands(value: unknown): string[] {
+function normalizeCwd(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim().replace(/^\/+|\/+$/g, "");
+  if (!trimmed || trimmed === ".") return undefined;
+  return trimmed;
+}
+
+function scopedCommands(value: unknown): ScopedCoverageCommand[] {
   if (!Array.isArray(value)) return [];
-  return value.filter((cmd): cmd is string => typeof cmd === "string" && cmd.trim().length > 0);
+  const out: ScopedCoverageCommand[] = [];
+  for (const item of value) {
+    if (typeof item === "string") {
+      if (item.trim().length > 0) {
+        out.push({ command: item });
+      }
+    } else if (item && typeof item === "object") {
+      const record = item as { command?: unknown; cwd?: unknown };
+      if (typeof record.command === "string" && record.command.trim().length > 0) {
+        const cwd = normalizeCwd(record.cwd);
+        out.push(cwd ? { cwd, command: record.command } : { command: record.command });
+      }
+    }
+  }
+  return out;
+}
+
+/** Human-readable display label for a scoped coverage command. */
+export function formatScopedCommand(cmd: ScopedCoverageCommand): string {
+  const cwd = normalizeCwd(cmd.cwd);
+  return cwd ? `(in ${cwd}) ${cmd.command}` : cmd.command;
 }
 
 /**
  * Rust workspace and Go module commands are cumulative (every module must
- * run). Other ecosystems expose alternative runners, so the pipeline stops
- * at the first success.
+ * run), as are plans targeting multiple distinct subproject directories.
+ * Other single-root ecosystems expose alternative runners, so the pipeline
+ * stops at the first success.
  */
-export function coverageCommandsAreCumulative(family: string): boolean {
-  return family === "rust" || family === "go";
+export function coverageCommandsAreCumulative(
+  family: string,
+  commands?: readonly ScopedCoverageCommand[],
+): boolean {
+  if (family === "rust" || family === "go") return true;
+  if (Array.isArray(commands) && commands.length > 1) {
+    const distinctCwds = new Set(commands.map((cmd) => normalizeCwd(cmd.cwd) ?? ""));
+    if (distinctCwds.size > 1) return true;
+  }
+  return false;
 }
 
 /**
@@ -40,14 +77,14 @@ export function coverageCommandsAreCumulative(family: string): boolean {
  */
 export function suggestedCoverageCommands(
   family: CoverageFamilyStatus | null | undefined,
-): string[] {
-  return stringCommands(family?.suggested_commands);
+): ScopedCoverageCommand[] {
+  return scopedCommands(family?.suggested_commands);
 }
 
 export function setupCoverageCommands(
   family: CoverageFamilyStatus | null | undefined,
-): string[] {
-  return stringCommands(family?.setup_commands);
+): ScopedCoverageCommand[] {
+  return scopedCommands(family?.setup_commands);
 }
 
 export function coverageFamilyRunLabel(family: string): string {
@@ -111,7 +148,7 @@ export interface CoverageFamilyView {
    * is ready — an individual command cannot stand in for a pipeline whose
    * first step installs the tool it needs.
    */
-  commands: string[];
+  commands: ScopedCoverageCommand[];
   /** Why this family is not ready, whether or not anything is runnable. */
   toolDetail: string;
   durationHint: string;
@@ -151,10 +188,20 @@ export function coverageFamilyViews(
         toolReady,
         toolDetail,
         durationHint,
-        mode: coverageCommandsAreCumulative(name) ? "all" : "first_success",
+        mode: coverageCommandsAreCumulative(name, generate) ? "all" : "first_success",
         steps: [
-          ...setup.map((command) => ({ family: name, command, kind: "setup" as const })),
-          ...generate.map((command) => ({ family: name, command, kind: "generate" as const })),
+          ...setup.map((cmd) => ({
+            family: name,
+            ...(cmd.cwd ? { cwd: cmd.cwd } : {}),
+            command: cmd.command,
+            kind: "setup" as const,
+          })),
+          ...generate.map((cmd) => ({
+            family: name,
+            ...(cmd.cwd ? { cwd: cmd.cwd } : {}),
+            command: cmd.command,
+            kind: "generate" as const,
+          })),
         ],
       };
     }

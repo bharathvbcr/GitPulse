@@ -112,8 +112,8 @@ describe("coverage renderers stay total under hostile payloads", () => {
             expected_formats: [s],
             expected_paths: [s],
             found: false,
-            suggested_commands: [s],
-            setup_commands: [s],
+            suggested_commands: [{ cwd: s, command: s }],
+            setup_commands: [{ cwd: s, command: s }],
             tool_ready: false,
             tool_detail: s,
             duration_hint: s,
@@ -336,7 +336,7 @@ describe("coverage command planning refuses to invent work", () => {
           expected_paths: ["lcov.info"],
           found: false,
           suggested_commands: [],
-          setup_commands: ["make install-deps"],
+          setup_commands: [{ command: "make install-deps" }],
           tool_ready: false,
           tool_detail: "No CMakeLists.txt or Makefile in this repository.",
           duration_hint: "",
@@ -349,7 +349,7 @@ describe("coverage command planning refuses to invent work", () => {
     const commands = suggestedCoverageCommands({
       suggested_commands: ["npm run coverage", "", "   ", null, 7, {}, ["x"]],
     } as never);
-    expect(commands).toEqual(["npm run coverage"]);
+    expect(commands).toEqual([{ command: "npm run coverage" }]);
   });
 
   it("survives a malformed families payload without throwing", () => {
