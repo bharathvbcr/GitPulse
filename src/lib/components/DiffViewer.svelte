@@ -542,7 +542,8 @@
   let searchInput = $state<HTMLInputElement>();
 
   let impactEdges = $state(0);
-  let impactAvailable = $state(true);
+  let impactAvailable = $state(false);
+  let impactSettled = $state(false);
   let impactReason = $state<string | null>(null);
   let impactWalkIncomplete = $state<string | null>(null);
   let impactRungs = $state<CodeintelRungHistogram | null>(null);
@@ -614,12 +615,15 @@
     impactGuard?.cancel();
     if (!repoPath || !filePath) {
       impactEdges = 0;
-      impactAvailable = true;
+      impactAvailable = false;
+      impactSettled = false;
       impactReason = null;
       impactWalkIncomplete = null;
       impactRungs = null;
       return;
     }
+    impactAvailable = false;
+    impactSettled = false;
     // Guarded: a slow answer for the file you just left must not overwrite
     // the badge for the file you are now reading. Cancel the Rust walk too —
     // ignoring the answer alone leaves the traversal on the blocking pool.
@@ -636,6 +640,7 @@
       .then((res) => {
         if (!guard.isLive()) return;
         impactAvailable = res.available;
+        impactSettled = true;
         impactReason = summarizeWalkIncomplete([res.reason]) ?? res.reason ?? null;
         impactEdges = res.available ? res.total : 0;
         impactWalkIncomplete = summarizeWalkIncomplete([res.walk_incomplete]);
@@ -645,6 +650,7 @@
         if (!guard.isLive()) return;
         impactEdges = 0;
         impactAvailable = false;
+        impactSettled = true;
         impactReason = "impact request failed";
         impactWalkIncomplete = null;
         impactRungs = null;
@@ -2430,11 +2436,11 @@
         {isStaged ? "Staged" : "Unstaged"}
       </span>
     {/if}
-    {#if !impactAvailable}
+    {#if currentFilePath && impactSettled && !impactAvailable}
       <span class="gp-chip shrink-0" data-kind="label" data-tone="unknown" title={impactUnavailableTitle}>
         Impact unavailable
       </span>
-    {:else if impactEdges > 0}
+    {:else if currentFilePath && impactAvailable && impactEdges > 0}
       <!-- Scope is stated on the chip because the panel below answers the same
            question for the whole change set. Two unlabelled impact numbers on
            one screen read as a contradiction rather than as two scopes.
@@ -2445,7 +2451,7 @@
         <span class="opacity-70">· this file</span>
       </span>
     {/if}
-    {#if impactAvailable}
+    {#if currentFilePath && impactAvailable}
       <RungFilterControl bind:minRung histogram={impactRungs} layeredImpactActive={false} />
     {/if}
 
@@ -2837,23 +2843,6 @@
     </div>
   {/if}
 
-  {#if rail.entries.length > 0}
-    <div class="mx-3 mt-2 shrink-0">
-      <!-- Named by its scope, because the header chip answers the same
-           question for the open file alone. The count is the whole changed
-           set; seeds the fan-out cap skipped come back as unavailable seeds,
-           so the summary reports them rather than quietly shrinking. -->
-      <BlastRadiusPanel
-        blast={changeSetBlast}
-        loading={changeSetBlastLoading}
-        title={rail.entries.length === 1
-          ? "Blast radius · 1 changed file"
-          : `Blast radius · all ${rail.entries.length} changed files`}
-        bind:open={blastOpen}
-      />
-    </div>
-  {/if}
-
   <!-- The frame is constant: the rail and the toolbars survive an empty diff,
        an image, and a pending fetch. Before this, each of those replaced the
        whole pane, so a clean merge or a `.png` left the reader with no way to
@@ -2911,6 +2900,22 @@
     {/if}
 
     <div class="flex min-w-0 flex-1 flex-col">
+      {#if rail.entries.length > 0}
+        <div class="mx-3 mt-2 shrink-0">
+          <!-- Named by its scope, because the header chip answers the same
+               question for the open file alone. The count is the whole changed
+               set; seeds the fan-out cap skipped come back as unavailable seeds,
+               so the summary reports them rather than quietly shrinking. -->
+          <BlastRadiusPanel
+            blast={changeSetBlast}
+            loading={changeSetBlastLoading}
+            title={rail.entries.length === 1
+              ? "Blast radius · 1 changed file"
+              : `Blast radius · all ${rail.entries.length} changed files`}
+            bind:open={blastOpen}
+          />
+        </div>
+      {/if}
       <!-- Where you are, when the file's own header has scrolled away. -->
       {#if currentSection && !showingImage && !showEmpty && !pending && !diffError && (outline.files.length > 1 || currentHunk)}
         <div

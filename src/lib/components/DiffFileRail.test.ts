@@ -212,6 +212,18 @@ describe("DiffViewer wiring", () => {
     // Option+H types "˙" on macOS; matching `event.key` would never fire there.
     expect(source).toContain('event.code === "KeyH"');
   });
+
+  it("gates RungFilterControl on file selection and impact availability", () => {
+    expect(source).toContain("{#if currentFilePath && impactAvailable}");
+    expect(source).toContain("<RungFilterControl");
+  });
+
+  it("mounts BlastRadiusPanel inside the right-hand diff column after DiffFileRail", () => {
+    const railIdx = source.indexOf("</DiffFileRail>");
+    const blastIdx = source.indexOf("<BlastRadiusPanel");
+    expect(railIdx).toBeGreaterThan(-1);
+    expect(blastIdx).toBeGreaterThan(railIdx);
+  });
 });
 
 describe("DiffFileRail tabs", () => {
@@ -263,6 +275,23 @@ describe("DiffFileRail tabs", () => {
       statuses: [],
     });
     expect(render(DiffFileRail, { props: props({ rail: compared }) }).body).toContain("Compared files");
+  });
+
+  it("consolidates the rail header to two compact rows with a single file count", () => {
+    const tabbed = render(DiffFileRail, { props: props({ history: historyBody }) }).body;
+    expect(tabbed.match(/data-testid="rail-file-count"/g)?.length).toBe(1);
+    expect(tabbed).not.toContain("Commit files");
+    expect(tabbed).toContain('data-testid="rail-controls-row"');
+    // Filter input and list/tree toggle share the second compact row.
+    const controlsStart = tabbed.indexOf('data-testid="rail-controls-row"');
+    const filterIdx = tabbed.indexOf('aria-label="Filter files in this diff"');
+    const layoutIdx = tabbed.indexOf('aria-label="File list layout"');
+    expect(filterIdx).toBeGreaterThan(controlsStart);
+    expect(layoutIdx).toBeGreaterThan(filterIdx);
+
+    const untabbed = render(DiffFileRail, { props: props() }).body;
+    expect(untabbed.match(/data-testid="rail-file-count"/g)?.length).toBe(1);
+    expect(untabbed.match(/Commit files/g)?.length).toBe(1);
   });
 });
 
