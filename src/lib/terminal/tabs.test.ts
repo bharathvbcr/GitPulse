@@ -327,10 +327,21 @@ describe("a resumed conversation's tab", () => {
     }
   });
 
-  it("opens nothing for a launcher or session id Claude Code would refuse", () => {
+  it("opens a resumed tab for codex with a canonical session UUID", () => {
+    const state = openTab(initialState(), "codex", resume);
+    const tab = state.tabs.find((item) => item.id === state.activeId)!;
+    expect(tab.launcher).toBe("codex");
+    expect(tab.resume?.sessionId).toBe("6f1c2a7e-0d4b-4c1e-9a55-3b0e8f2d9c11");
+    expect(tab.resume?.mode).toBe("inspect");
+  });
+
+  it("opens nothing for an unsupported launcher or session id that cannot be resumed", () => {
     const start = initialState();
-    expect(openTab(start, "codex", resume)).toBe(start);
+    expect(openTab(start, "shell", resume)).toBe(start);
     expect(openTab(start, "claude", { ...resume, resume: { sessionId: "run-1", mode: "edit" as const } })).toBe(start);
+    expect(openTab(start, "codex", { ...resume, resume: { sessionId: "run-1", mode: "edit" as const } })).toBe(start);
+    expect(openTab(start, "codex", { ...resume, resume: { sessionId: "__agy_continue__", mode: "edit" as const } })).toBe(start);
+    expect(openTab(start, "codex", { ...resume, resume: { sessionId: "6f1c2a7e-0d4b-4c1e-9a55-3b0e8f2d9c11", mode: "edit" as const, fork: true } })).toBe(start);
   });
 });
 

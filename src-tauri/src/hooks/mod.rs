@@ -5449,9 +5449,28 @@ fn run_session_brief_with(
     }
 }
 
+/// Resolves the agent provider name reported in `Request::AgentSessionMeta`.
+#[cfg(any(target_os = "macos", test))]
+fn agent_session_meta_kind_from(env_kind: Option<&str>, input: &HookInput) -> &'static str {
+    let normalized = env_kind.map(|s| s.trim().to_ascii_lowercase());
+    match normalized.as_deref() {
+        Some("codex") => "codex",
+        Some("agy" | "antigravity") => "agy",
+        Some("claude") => "claude",
+        _ if input.is_antigravity() => "agy",
+        _ => "claude",
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn agent_session_meta_kind(input: &HookInput) -> &'static str {
+    let env_kind = crate::env_compat::var_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV);
+    agent_session_meta_kind_from(env_kind.as_deref(), input)
+}
+
 /// Reports an agent's authoritative `conversationId` and `artifactDirectoryPath`
 /// back to the owning GitPulse PTY session (`GITPULSE_SESSION_ID`) so multi-tab
-/// Antigravity / Claude sessions bind exact resume IDs and companion plan panes.
+/// Antigravity / Claude / Codex sessions bind exact resume IDs and companion plan panes.
 #[cfg(target_os = "macos")]
 fn report_agent_session_meta(repo_root: &str, input: &HookInput) {
     use crate::desktop::instance::{reach_owner, Request};
@@ -5471,14 +5490,7 @@ fn report_agent_session_meta(repo_root: &str, input: &HookInput) {
     if ask_backoff::holding(&dir, std::time::Instant::now()).is_some() {
         return;
     }
-    let agent = if input.is_antigravity()
-        || crate::env_compat::var_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV)
-            .is_some_and(|kind| kind == "agy")
-    {
-        "agy"
-    } else {
-        "claude"
-    };
+    let agent = agent_session_meta_kind(input);
     let artifact_dir = (!input.artifact_dir.trim().is_empty()).then(|| input.artifact_dir.clone());
     let request = Request::AgentSessionMeta {
         terminal_id,
@@ -16758,5 +16770,21 @@ mod hook_peer_identity_tests {
         let without: HookPeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+
+    #[test]
+    fn agent_session_meta_kind_recognizes_codex_from_env() {
+        let input = HookInput::default();
+        assert_eq!(agent_session_meta_kind_from(Some("codex"), &input), "codex");
+        assert_eq!(
+            agent_session_meta_kind_from(Some(" CODEX "), &input),
+            "codex"
+        );
+        assert_eq!(agent_session_meta_kind_from(Some("agy"), &input), "agy");
+        assert_eq!(
+            agent_session_meta_kind_from(Some("claude"), &input),
+            "claude"
+        );
+        assert_eq!(agent_session_meta_kind_from(None, &input), "claude");
     }
 }

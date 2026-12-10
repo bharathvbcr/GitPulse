@@ -3049,3 +3049,22 @@ fn an_op_record_that_goes_unanswered_after_the_send_is_sent_unanswered() {
     release_tx.send(()).unwrap();
     drop(owner);
 }
+
+#[test]
+fn agent_session_meta_accepts_codex_with_canonical_uuid() {
+    let req = Request::AgentSessionMeta {
+        terminal_id: "term-codex-1".into(),
+        agent: "codex".into(),
+        conversation_id: "019c7b2e-7b9d-71b1-a40a-2f0f10d4f920".into(),
+        artifact_dir: None,
+    };
+    assert!(req.validate().is_ok());
+
+    let bad = Request::AgentSessionMeta {
+        terminal_id: "term-codex-1".into(),
+        agent: "unknown-agent".into(),
+        conversation_id: "019c7b2e-7b9d-71b1-a40a-2f0f10d4f920".into(),
+        artifact_dir: None,
+    };
+    assert!(bad.validate().is_err());
+}

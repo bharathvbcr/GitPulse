@@ -1883,7 +1883,7 @@
     // passes through here, gets the same ones.
     const prompt = takeResumePrompt();
     const args = resume
-      ? resumeArgs(resume.sessionId, prompt, kind === "agy" ? "agy" : "claude")
+      ? resumeArgs(resume.sessionId, prompt, kind === "agy" ? "agy" : kind === "codex" ? "codex" : "claude")
       : agentPromptArgs(kind, initialPrompt) ?? [];
     return kind === "shell" ? {} : { program: kind, args };
   }
@@ -1986,7 +1986,12 @@
       if (disposed || hostedId !== conversation || nativeSessionId !== terminalId || hostedLive) return;
       const answer = answers.get(conversation) ?? { state: "unknown" as const, reason: "no answer" };
       if (answer.state === "absent") hostedClaude.forget(conversation);
-      const resolved = resolveTranscriptAnswer(hostedClaude, conversation, launcher === "agy" ? "agy" : "claude", answer);
+      const resolved = resolveTranscriptAnswer(
+        hostedClaude,
+        conversation,
+        launcher === "agy" ? "agy" : launcher === "codex" ? "codex" : "claude",
+        answer,
+      );
       if (resolved.offer) {
         resumeOffer = resolved.offer;
         offerTerminal = terminalId;
@@ -2079,8 +2084,8 @@
           // takeover keeps whatever is on record for its PTY and records
           // nothing (`conversationForStart`). A task attempt's run id is its
           // session id, assigned by the backend.
-          if ((launcher === "claude" || launcher === "agy") && !taskRunId) {
-            const provider = launcher === "agy" ? "agy" : "claude";
+          if ((launcher === "claude" || launcher === "agy" || launcher === "codex") && !taskRunId) {
+            const provider = launcher === "agy" ? "agy" : launcher === "codex" ? "codex" : "claude";
             const decided = conversationForStart(hostedClaude, {
               attach: attachTo, resumeId, args: cfg.args,
               fork,
@@ -2196,11 +2201,16 @@
           stopAgentMeta = agentEvents.subscribeAgentMeta(spawned.id, (meta) => {
             if (disposed || nativeSessionId !== spawned.id) return;
             if (meta.artifact_dir) agentArtifactDir = meta.artifact_dir;
-            if ((launcher === "claude" || launcher === "agy") && !taskRunId) {
+            if ((launcher === "claude" || launcher === "agy" || launcher === "codex") && !taskRunId) {
               const bound = hostedClaude.bindAgentMeta({
                 terminalId: spawned.id,
                 sessionId: meta.conversation_id,
-                provider: meta.agent === "agy" || launcher === "agy" ? "agy" : "claude",
+                provider:
+                  meta.agent === "agy" || launcher === "agy"
+                    ? "agy"
+                    : meta.agent === "codex" || launcher === "codex"
+                      ? "codex"
+                      : "claude",
                 repoPath: workPath,
                 startDir: startDir ?? null,
                 mode: permissionMode,

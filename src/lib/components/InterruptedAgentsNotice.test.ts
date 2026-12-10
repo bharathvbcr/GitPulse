@@ -48,6 +48,29 @@ describe("InterruptedAgentsNotice", () => {
     expect(body).toContain("interrupted-agents-review");
   });
 
+  it("counts resumable Codex sessions in Reopen all and excludes unresumable ones", () => {
+    setSessionLedgerViewForTest({
+      offers: [
+        offer({ row_id: "codex-ok", launcher: "codex", repo_path: "/work/a", resumable: true }),
+        offer({ row_id: "claude-ok", launcher: "claude", repo_path: "/work/b", resumable: true }),
+        offer({
+          row_id: "codex-ambig",
+          launcher: "codex",
+          repo_path: "/work/a",
+          resumable: false,
+          native_id: null,
+          reason: "Multiple Codex transcripts (2) matched this checkout and launch window.",
+        }),
+      ],
+      reopenable_count: 2,
+      unreadable_count: 0,
+    });
+    const { body } = render(InterruptedAgentsNotice);
+    expect(body).toContain("3 agent sessions were interrupted. 1 cannot be resumed.");
+    expect(body).toContain("interrupted-agents-reopen-all");
+    expect(body).toContain("Reopen all (2)");
+  });
+
   it("omits Reopen all when nothing can be resumed", () => {
     setSessionLedgerViewForTest({
       offers: [offer({ row_id: "c", resumable: false, native_id: null, reason: "gone" })],

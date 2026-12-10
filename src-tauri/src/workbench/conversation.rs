@@ -960,6 +960,395 @@ pub(crate) fn search_claude_configs(configs: &ClaudeConfigDirs, session: &str) -
     }
 }
 
+/// Environment variable overriding Codex's rollout sessions directory,
+/// matching `ingest::codex::ROOT_ENV` (`GITPULSE_CODEX_TRANSCRIPT_ROOT`).
+const CODEX_ROOT_ENV: &str = "GITPULSE_CODEX_TRANSCRIPT_ROOT";
+
+/// Maximum date directories (`YYYY/MM/DD`) walked per Codex transcript probe.
+pub(crate) const MAX_CODEX_DATE_DIRS: usize = 512;
+
+/// Maximum rollout files inspected per Codex transcript probe or correlation scan.
+pub(crate) const MAX_CODEX_ROLLOUT_FILES: usize = 4096;
+
+/// Maximum byte length of the first `session_meta` header line read when
+/// correlating an unbound Codex rollout (matches `ingest::codex::RESUME_LINE_BYTES`).
+const MAX_CODEX_META_LINE_BYTES: u64 = 8 << 20;
+
+/// Resolves Codex session roots from `GITPULSE_CODEX_TRANSCRIPT_ROOT`,
+/// `CODEX_HOME`, or `~/.codex/sessions` (matching `ingest::codex::CodexSource::roots`).
+pub(crate) fn codex_session_roots_with(
+    override_root: Option<&std::ffi::OsStr>,
+    codex_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    if let Some(path) = override_root.filter(|p| !p.is_empty()) {
+        return vec![PathBuf::from(path)];
+    }
+    let resolved_home = codex_home
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            home.filter(|p| !p.is_empty())
+                .map(|h| PathBuf::from(h).join(".codex"))
+        });
+    resolved_home
+        .map(|h| vec![h.join("sessions")])
+        .unwrap_or_default()
+}
+
+/// Resolves live Codex session roots from process environment variables.
+pub(crate) fn codex_session_roots() -> Vec<PathBuf> {
+    let override_root = std::env::var_os(CODEX_ROOT_ENV);
+    let codex_home = std::env::var_os("CODEX_HOME");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    codex_session_roots_with(
+        override_root.as_deref(),
+        codex_home.as_deref(),
+        home.as_deref(),
+    )
+}
+
+/// Extracts the canonical lowercase thread UUID from a Codex rollout filename
+/// of the form `rollout-<time>-<thread_id>.jsonl`.
+pub(crate) fn extract_codex_rollout_uuid(file_name: &str) -> Option<String> {
+    let stem = file_name.strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
+    if stem.len() <= 37 {
+        return None;
+    }
+    let split_at = stem.len() - 36;
+    if stem.as_bytes().get(split_at - 1) != Some(&b'-') {
+        return None;
+    }
+    let candidate = &stem[split_at..];
+    is_canonical_uuid(candidate).then(|| candidate.to_ascii_lowercase())
+}
+
+/// Lists subdirectories of `dir` sorted descending by name so newest dates
+/// (`YYYY`, `MM`, `DD`) are probed first.
+fn sorted_subdirs_desc(dir: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
+    let mut subdirs = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            subdirs.push(path);
+        }
+    }
+    subdirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    Ok(subdirs)
+}
+
+/// Visits Codex rollout files under `roots` (`YYYY/MM/DD/rollout-*.jsonl` and
+/// any direct `rollout-*.jsonl` under a root) in newest-date-first order,
+/// enforcing `max_date_dirs` and `max_files` bounds.
+fn walk_codex_rollout_files(
+    roots: &[PathBuf],
+    max_date_dirs: usize,
+    max_files: usize,
+    mut visit: impl FnMut(&Path, &str) -> bool,
+) -> Option<String> {
+    let mut date_dirs_seen: usize = 0;
+    let mut files_seen: usize = 0;
+    let mut first_unknown: Option<String> = None;
+
+    let mut visit_dir_files = |dir: &Path,
+                               files_seen: &mut usize,
+                               first_unknown: &mut Option<String>,
+                               stop: &mut bool| {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => {
+                if first_unknown.is_none() {
+                    *first_unknown = Some(err.to_string());
+                }
+                return;
+            }
+        };
+        let mut candidates = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    if first_unknown.is_none() {
+                        *first_unknown = Some(err.to_string());
+                    }
+                    break;
+                }
+            };
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if extract_codex_rollout_uuid(name_str).is_some() {
+                candidates.push((name_str.to_owned(), entry.path()));
+            }
+        }
+        // Newest rollout filename first within a day directory.
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        for (name, path) in candidates {
+            if *files_seen >= max_files {
+                if first_unknown.is_none() {
+                    *first_unknown = Some(format!("more than {max_files} Codex rollout files"));
+                }
+                *stop = true;
+                return;
+            }
+            *files_seen += 1;
+            if visit(&path, &name) {
+                *stop = true;
+                return;
+            }
+        }
+    };
+
+    'roots: for root in roots {
+        let mut stop = false;
+        // Support flat override roots (e.g., tests or GITPULSE_CODEX_TRANSCRIPT_ROOT)
+        // in addition to the standard YYYY/MM/DD hierarchy.
+        visit_dir_files(root, &mut files_seen, &mut first_unknown, &mut stop);
+        if stop {
+            break 'roots;
+        }
+        let years = match sorted_subdirs_desc(root) {
+            Ok(dirs) => dirs,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                if first_unknown.is_none() {
+                    first_unknown = Some(err.to_string());
+                }
+                continue;
+            }
+        };
+        for year_dir in years {
+            let months = match sorted_subdirs_desc(&year_dir) {
+                Ok(dirs) => dirs,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    if first_unknown.is_none() {
+                        first_unknown = Some(err.to_string());
+                    }
+                    continue;
+                }
+            };
+            for month_dir in months {
+                let days = match sorted_subdirs_desc(&month_dir) {
+                    Ok(dirs) => dirs,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        if first_unknown.is_none() {
+                            first_unknown = Some(err.to_string());
+                        }
+                        continue;
+                    }
+                };
+                for day_dir in days {
+                    if date_dirs_seen >= max_date_dirs {
+                        if first_unknown.is_none() {
+                            first_unknown = Some(format!(
+                                "more than {max_date_dirs} Codex session date directories"
+                            ));
+                        }
+                        break 'roots;
+                    }
+                    date_dirs_seen += 1;
+                    visit_dir_files(&day_dir, &mut files_seen, &mut first_unknown, &mut stop);
+                    if stop {
+                        break 'roots;
+                    }
+                }
+            }
+        }
+    }
+
+    first_unknown
+}
+
+/// Probes `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<time>-<thread_id>.jsonl`
+/// across `roots` to verify whether a non-empty readable rollout exists for
+/// canonical UUID `session`. Inspects only filenames and file metadata.
+pub(crate) fn search_codex_sessions(roots: &[PathBuf], session: &str) -> Transcript {
+    search_codex_sessions_bounded(roots, session, MAX_CODEX_DATE_DIRS, MAX_CODEX_ROLLOUT_FILES)
+}
+
+pub(crate) fn search_codex_sessions_bounded(
+    roots: &[PathBuf],
+    session: &str,
+    max_date_dirs: usize,
+    max_files: usize,
+) -> Transcript {
+    if roots.is_empty() {
+        return Transcript::Unknown("no home directory to find Codex's in".into());
+    }
+    let target = session.trim().to_ascii_lowercase();
+    if !is_canonical_uuid(&target) {
+        return Transcript::Absent;
+    }
+    let mut found = false;
+    let mut open_error: Option<String> = None;
+    let walk_unknown = walk_codex_rollout_files(roots, max_date_dirs, max_files, |path, name| {
+        if extract_codex_rollout_uuid(name).as_deref() != Some(target.as_str()) {
+            return false;
+        }
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() && meta.len() > 0 => match std::fs::File::open(path) {
+                Ok(_) => {
+                    found = true;
+                    true
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => {
+                    if open_error.is_none() {
+                        open_error = Some(err.to_string());
+                    }
+                    false
+                }
+            },
+            Ok(_) => false,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                if open_error.is_none() {
+                    open_error = Some(err.to_string());
+                }
+                false
+            }
+        }
+    });
+    if found {
+        return Transcript::Found;
+    }
+    if let Some(why) = open_error.or(walk_unknown) {
+        Transcript::Unknown(why)
+    } else {
+        Transcript::Absent
+    }
+}
+
+/// Minimal header metadata read from a Codex rollout's `session_meta` line.
+/// Prompt prose is never read or stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CodexRolloutMeta {
+    pub thread_id: String,
+    pub cwd: String,
+    pub started_at_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct CodexSessionMetaEnvelope {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    timestamp: Option<String>,
+    payload: Option<CodexSessionMetaPayload>,
+}
+
+#[derive(Deserialize)]
+struct CodexSessionMetaPayload {
+    id: Option<String>,
+    cwd: Option<String>,
+    timestamp: Option<String>,
+}
+
+/// Reads only the first non-blank `session_meta` header line of a Codex rollout
+/// to extract `(id, cwd, started_at_ms)` without reading or storing prompt prose.
+fn read_codex_rollout_header(path: &Path, filename_uuid: &str) -> Option<CodexRolloutMeta> {
+    use std::io::{BufRead, Read};
+
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file.take(MAX_CODEX_META_LINE_BYTES));
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) if line.iter().all(u8::is_ascii_whitespace) => continue,
+            Ok(_) => break,
+        }
+    }
+    let text = std::str::from_utf8(&line).ok()?;
+    let env: CodexSessionMetaEnvelope = serde_json::from_str(text).ok()?;
+    if env.kind.as_deref() != Some("session_meta") {
+        return None;
+    }
+    let payload = env.payload?;
+    let cwd = payload.cwd.as_deref()?.trim();
+    if cwd.is_empty() {
+        return None;
+    }
+    let thread_id = match payload
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => {
+            if !is_canonical_uuid(id) {
+                return None;
+            }
+            let lower = id.to_ascii_lowercase();
+            if lower != filename_uuid {
+                return None;
+            }
+            lower
+        }
+        None => filename_uuid.to_owned(),
+    };
+    let started_at_ms = env
+        .timestamp
+        .as_deref()
+        .and_then(crate::ledger::ids::parse_event_time)
+        .or_else(|| {
+            payload
+                .timestamp
+                .as_deref()
+                .and_then(crate::ledger::ids::parse_event_time)
+        })
+        .or_else(|| {
+            meta.created()
+                .or_else(|_| meta.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+        })?;
+    Some(CodexRolloutMeta {
+        thread_id,
+        cwd: cwd.to_owned(),
+        started_at_ms,
+    })
+}
+
+/// Scans Codex rollout headers under `roots` (bounded by date directories and
+/// file count) for correlating unbound Codex session-ledger rows.
+pub(crate) fn scan_codex_rollouts(roots: &[PathBuf]) -> (Vec<CodexRolloutMeta>, Option<String>) {
+    scan_codex_rollouts_bounded(roots, MAX_CODEX_DATE_DIRS, MAX_CODEX_ROLLOUT_FILES)
+}
+
+pub(crate) fn scan_codex_rollouts_bounded(
+    roots: &[PathBuf],
+    max_date_dirs: usize,
+    max_files: usize,
+) -> (Vec<CodexRolloutMeta>, Option<String>) {
+    if roots.is_empty() {
+        return (
+            Vec::new(),
+            Some("no home directory to find Codex's in".into()),
+        );
+    }
+    let mut out = Vec::new();
+    let unknown = walk_codex_rollout_files(roots, max_date_dirs, max_files, |path, name| {
+        if let Some(uuid) = extract_codex_rollout_uuid(name) {
+            if let Some(header) = read_codex_rollout_header(path, &uuid) {
+                out.push(header);
+            }
+        }
+        false
+    });
+    (out, unknown)
+}
+
 pub(crate) fn transcripts(session_ids: &[String]) -> Result<Vec<ConversationTranscript>, String> {
     if session_ids.len() > MAX_TRANSCRIPT_QUERIES {
         return Err(format!(
@@ -972,11 +1361,12 @@ pub(crate) fn transcripts(session_ids: &[String]) -> Result<Vec<ConversationTran
     }
     let configs = claude_config_dirs();
     let agy_homes = antigravity_homes();
+    let codex_roots = codex_session_roots();
     Ok(session_ids
         .iter()
         .map(|session| {
             let claude_res = search_claude_configs(&configs, session);
-            let found = match claude_res {
+            let mut found = match claude_res {
                 Transcript::Found => Transcript::Found,
                 _ if agy_homes.is_empty() => claude_res,
                 _ => match search_antigravity_homes(&agy_homes, session) {
@@ -991,6 +1381,17 @@ pub(crate) fn transcripts(session_ids: &[String]) -> Result<Vec<ConversationTran
                     }
                 },
             };
+            if !matches!(found, Transcript::Found) && !codex_roots.is_empty() {
+                match search_codex_sessions(&codex_roots, session) {
+                    Transcript::Found => found = Transcript::Found,
+                    Transcript::Absent => {}
+                    codex_unknown @ Transcript::Unknown(_) => {
+                        if matches!(found, Transcript::Absent) {
+                            found = codex_unknown;
+                        }
+                    }
+                }
+            }
             answer(session, found)
         })
         .collect())
@@ -1012,7 +1413,7 @@ fn answer(session: &str, found: Transcript) -> ConversationTranscript {
 /// Checks whether `provider` exposes an on-disk transcript locator that can
 /// prove a conversation exists before offering or running `--resume`.
 pub fn has_transcript_locator(provider: &str) -> bool {
-    matches!(provider.trim(), "claude" | "agy" | "antigravity")
+    matches!(provider.trim(), "claude" | "agy" | "antigravity" | "codex")
 }
 
 /// Result of verifying whether a recorded session can be resumed right now.
@@ -1106,7 +1507,7 @@ pub(crate) fn check_session_resumability_with(
 }
 
 /// Checks whether a recorded session is resumable using live transcript
-/// discovery for `provider` (`claude` or `agy`).
+/// discovery for `provider` (`claude`, `agy`, or `codex`).
 pub fn check_session_resumability(
     provider: &str,
     session_id: Option<&str>,
@@ -1116,6 +1517,9 @@ pub fn check_session_resumability(
         if prov == "agy" || prov == "antigravity" {
             let homes = antigravity_homes();
             search_antigravity_homes(&homes, sid)
+        } else if prov == "codex" {
+            let roots = codex_session_roots();
+            search_codex_sessions(&roots, sid)
         } else {
             let configs = claude_config_dirs();
             search_claude_configs(&configs, sid)
@@ -1134,6 +1538,9 @@ pub(crate) fn has_saved_transcript(provider: &str, session: &str) -> bool {
     } else if provider == "claude" {
         let configs = claude_config_dirs();
         matches!(search_claude_configs(&configs, session), Transcript::Found)
+    } else if provider == "codex" {
+        let roots = codex_session_roots();
+        matches!(search_codex_sessions(&roots, session), Transcript::Found)
     } else {
         false
     }
@@ -1610,7 +2017,7 @@ mod tests {
     #[test]
     fn provider_without_transcript_locator_and_shells_are_not_resumable_with_reasons() {
         let cwd = tempfile::tempdir().unwrap();
-        for provider in ["codex", "grok", "manvi"] {
+        for provider in ["grok", "manvi"] {
             let status =
                 super::check_session_resumability_with(provider, Some(ID), cwd.path(), |_, _| {
                     unreachable!("locator should not be called")
@@ -1905,5 +2312,171 @@ mod tests {
 
         drop(ide_lock);
         drop(cli_lock);
+    }
+
+    #[test]
+    fn codex_session_roots_respect_override_codex_home_and_default_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let override_root = dir.path().join("override-sessions");
+        let codex_home = dir.path().join("custom-codex");
+        let home = dir.path().join("home");
+
+        assert_eq!(
+            super::codex_session_roots_with(
+                Some(override_root.as_os_str()),
+                Some(codex_home.as_os_str()),
+                Some(home.as_os_str())
+            ),
+            vec![override_root]
+        );
+        assert_eq!(
+            super::codex_session_roots_with(
+                None,
+                Some(codex_home.as_os_str()),
+                Some(home.as_os_str())
+            ),
+            vec![codex_home.join("sessions")]
+        );
+        assert_eq!(
+            super::codex_session_roots_with(None, None, Some(home.as_os_str())),
+            vec![home.join(".codex").join("sessions")]
+        );
+        assert!(super::codex_session_roots_with(None, None, None).is_empty());
+    }
+
+    #[test]
+    fn codex_rollout_uuid_extraction_and_bounded_search() {
+        let uuid = "019c7b2e-7b9d-71b1-a40a-2f0f10d4f920";
+        assert_eq!(
+            super::extract_codex_rollout_uuid(&format!("rollout-2026-04-12T10-20-30-{uuid}.jsonl"))
+                .as_deref(),
+            Some(uuid)
+        );
+        assert_eq!(
+            super::extract_codex_rollout_uuid("rollout-2026-04-12T10-20-30-not-a-uuid.jsonl"),
+            None
+        );
+        assert_eq!(
+            super::extract_codex_rollout_uuid(&format!("other-{uuid}.jsonl")),
+            None
+        );
+        assert_eq!(
+            super::extract_codex_rollout_uuid(&format!("rollout-2026-04-12T10-20-30-{uuid}.txt")),
+            None
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_root = dir.path().join("sessions");
+        let day_dir = sessions_root.join("2026").join("04").join("12");
+        std::fs::create_dir_all(&day_dir).unwrap();
+        let rollout = day_dir.join(format!("rollout-2026-04-12T10-20-30-{uuid}.jsonl"));
+        // Empty rollout is not treated as a valid saved transcript.
+        std::fs::write(&rollout, b"").unwrap();
+        assert_eq!(
+            super::search_codex_sessions(std::slice::from_ref(&sessions_root), uuid),
+            Transcript::Absent
+        );
+
+        // Non-empty rollout is found regardless of UUID case.
+        std::fs::write(
+            &rollout,
+            format!(
+                r#"{{"type":"session_meta","timestamp":"2026-04-12T10:20:30Z","payload":{{"id":"{uuid}","cwd":"/repo"}}}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            super::search_codex_sessions(
+                std::slice::from_ref(&sessions_root),
+                &uuid.to_ascii_uppercase()
+            ),
+            Transcript::Found
+        );
+
+        // Missing UUID returns Absent.
+        let other = "019c7b2e-7b9d-71b1-a40a-2f0f10d4f999";
+        assert_eq!(
+            super::search_codex_sessions(std::slice::from_ref(&sessions_root), other),
+            Transcript::Absent
+        );
+
+        // Bounded date dir cap stops walking older directories.
+        let older_day = sessions_root.join("2025").join("01").join("01");
+        std::fs::create_dir_all(&older_day).unwrap();
+        std::fs::write(
+            older_day.join(format!("rollout-2025-01-01T00-00-00-{other}.jsonl")),
+            b"{}\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            super::search_codex_sessions_bounded(
+                std::slice::from_ref(&sessions_root),
+                other,
+                1,
+                100
+            ),
+            Transcript::Unknown(_)
+        ));
+        assert_eq!(
+            super::search_codex_sessions_bounded(
+                std::slice::from_ref(&sessions_root),
+                other,
+                2,
+                100
+            ),
+            Transcript::Found
+        );
+    }
+
+    #[test]
+    fn codex_resumability_and_header_only_rollout_scan() {
+        assert!(super::has_transcript_locator("codex"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let sessions_root = dir.path().join("sessions");
+        let day_dir = sessions_root.join("2026").join("04").join("12");
+        std::fs::create_dir_all(&day_dir).unwrap();
+        let uuid = "019c7b2e-7b9d-71b1-a40a-2f0f10d4f921";
+        let rollout = day_dir.join(format!("rollout-2026-04-12T10-20-30-{uuid}.jsonl"));
+        std::fs::write(
+            &rollout,
+            format!(
+                "{{\"type\":\"session_meta\",\"timestamp\":\"2026-04-12T10:20:30Z\",\"payload\":{{\"id\":\"{uuid}\",\"cwd\":\"{}\"}}}}\n{{\"type\":\"response_item\",\"payload\":{{\"text\":\"SECRET PROMPT PROSE MUST NOT BE READ\"}}}}\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+
+        let (metas, unknown) = super::scan_codex_rollouts(std::slice::from_ref(&sessions_root));
+        assert!(unknown.is_none());
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].thread_id, uuid);
+        assert_eq!(metas[0].cwd, repo.to_string_lossy());
+        assert!(metas[0].started_at_ms > 0);
+
+        // Both checkout and rollout exist -> resumable.
+        let ok = super::check_session_resumability_with("codex", Some(uuid), &repo, |_, sid| {
+            super::search_codex_sessions(std::slice::from_ref(&sessions_root), sid)
+        });
+        assert!(ok.resumable, "{ok:?}");
+
+        // Missing checkout -> not resumable even if transcript exists.
+        let missing_cwd = dir.path().join("deleted-repo");
+        let no_cwd =
+            super::check_session_resumability_with("codex", Some(uuid), &missing_cwd, |_, sid| {
+                super::search_codex_sessions(std::slice::from_ref(&sessions_root), sid)
+            });
+        assert!(!no_cwd.resumable);
+
+        // Missing transcript -> not resumable.
+        let missing_tx = super::check_session_resumability_with(
+            "codex",
+            Some("019c7b2e-7b9d-71b1-a40a-2f0f10d4f998"),
+            &repo,
+            |_, sid| super::search_codex_sessions(std::slice::from_ref(&sessions_root), sid),
+        );
+        assert!(!missing_tx.resumable);
     }
 }

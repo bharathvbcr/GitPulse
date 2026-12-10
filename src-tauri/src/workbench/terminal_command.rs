@@ -819,9 +819,14 @@ pub(crate) fn apply_isolation_posture(
                     merge_settings_value_into_args(&mut updated, key, value)?;
                 }
             } else if !strategy.extra_args.is_empty() {
+                let is_codex = provider.map(str::trim) == Some("codex");
                 let insert_at = updated
                     .iter()
-                    .position(|arg| arg == "--" || arg == "--prompt-interactive")
+                    .position(|arg| {
+                        arg == "--"
+                            || arg == "--prompt-interactive"
+                            || (is_codex && arg == "resume")
+                    })
                     .unwrap_or(0);
                 for (offset, flag) in strategy.extra_args.into_iter().enumerate() {
                     updated.insert(insert_at + offset, flag);
@@ -961,10 +966,10 @@ pub const CLAUDE_FORK_VERIFIED_VERSION: &str = "2.1.325";
 /// The single Rust owner of resume CLI arguments beside [`policy`].
 ///
 /// Maps `(provider, session_id, checkout)` into the provider's documented
-/// resume flags (`claude --resume <uuid>`, `agy --conversation <uuid>`, or
-/// `agy --continue --add-dir <checkout>` for [`AGY_CONTINUE_SENTINEL`]).
-/// Refuses unsupported providers and malformed ids instead of letting callers
-/// construct raw resume flags.
+/// resume flags (`claude --resume <uuid>`, `agy --conversation <uuid>`,
+/// `agy --continue --add-dir <checkout>` for [`AGY_CONTINUE_SENTINEL`], or
+/// `codex resume <uuid>`). Refuses unsupported providers and malformed ids
+/// instead of letting callers construct raw resume flags.
 pub fn resume(provider: &str, session_id: &str, checkout: &Path) -> Result<Vec<String>, String> {
     let provider = provider.trim();
     let sid = session_id.trim();
@@ -993,6 +998,14 @@ pub fn resume(provider: &str, session_id: &str, checkout: &Path) -> Result<Vec<S
                 ));
             }
             Ok(vec!["--conversation".into(), sid.to_ascii_lowercase()])
+        }
+        "codex" => {
+            if !is_canonical_uuid(sid) {
+                return Err(format!(
+                    "Codex resume requires a canonical session UUID, got {sid:?}."
+                ));
+            }
+            Ok(vec!["resume".into(), sid.to_ascii_lowercase()])
         }
         _ => Err(format!(
             "Provider {provider:?} does not support resuming conversations from Waylode."
@@ -1149,11 +1162,36 @@ pub(crate) fn prompt_args(launcher: &str, text: &str) -> Result<Vec<String>, Str
     }
 }
 
+/// Whether `flag` is a Codex CLI option that consumes the following argv item
+/// as its value (so a value slot is not mistaken for the `resume` subcommand).
+fn is_codex_value_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-c" | "--config"
+            | "-m"
+            | "--model"
+            | "-s"
+            | "--sandbox"
+            | "-a"
+            | "--ask-for-approval"
+            | "-C"
+            | "--cd"
+            | "-p"
+            | "--profile"
+            | "-i"
+            | "--image"
+            | "--add-dir"
+            | "--local-provider"
+            | "--enable"
+            | "--disable"
+    )
+}
+
 /// Refuses raw session/resume flags in caller-supplied `args` (`--resume`,
 /// `-r`, `--session-id`, `--continue`, `-c`, `--conversation`, `--fork`,
-/// `--fork-session`, or `flag=value` variants) before any `--` prompt
-/// separator so resume and session-id construction stays owned solely by
-/// [`resume`], [`fork_resume`], and [`session_id_args`].
+/// `--fork-session`, `codex`'s `resume` subcommand, or `flag=value` variants)
+/// before any `--` prompt separator so resume and session-id construction
+/// stays owned solely by [`resume`], [`fork_resume`], and [`session_id_args`].
 ///
 /// Exceptions that match documented non-session CLI meanings:
 /// - POSIX/login shells allow `-c <command>`;
@@ -1178,6 +1216,16 @@ pub fn refuse_raw_session_args(
         if provider == "agy" && arg == "--prompt-interactive" {
             i += 2;
             continue;
+        }
+        if provider == "codex" && is_codex_value_flag(arg) {
+            i += 2;
+            continue;
+        }
+        if provider == "codex" && arg == "resume" {
+            return Err(
+                "Raw session subcommand \"resume\" is refused in terminal args; use typed resume or session_id fields."
+                    .into(),
+            );
         }
         let flag = arg.split_once('=').map_or(arg, |(name, _)| name);
         let forbidden = matches!(
@@ -1273,6 +1321,23 @@ pub(crate) fn interactive_args_with(
     };
     let merged_caller = if session_flags.is_empty() {
         caller_args
+    } else if provider == "codex" {
+        // Codex uses a `resume <SESSION_ID>` subcommand; any caller options
+        // before `--` must precede `resume`, while `-- <prompt>` follows it.
+        let mut combined = Vec::new();
+        if let Some(rest) = caller_args {
+            if let Some(sep) = rest.iter().position(|arg| arg == "--") {
+                combined.extend_from_slice(&rest[..sep]);
+                combined.extend(session_flags);
+                combined.extend_from_slice(&rest[sep..]);
+            } else {
+                combined.extend(rest);
+                combined.extend(session_flags);
+            }
+        } else {
+            combined.extend(session_flags);
+        }
+        Some(combined)
     } else {
         let mut combined = session_flags;
         if let Some(rest) = caller_args {
@@ -4092,7 +4157,10 @@ mod hook_launch_tests {
             super::resume("agy", super::AGY_CONTINUE_SENTINEL, repo).unwrap(),
             vec!["--continue", "--add-dir", "/tmp/repo"]
         );
-        assert!(super::resume("codex", SID, repo).is_err());
+        assert_eq!(
+            super::resume("codex", SID, repo).unwrap(),
+            vec!["resume", SID]
+        );
         assert!(super::resume("grok", SID, repo).is_err());
         assert!(super::resume("", SID, repo).is_err());
         assert!(super::resume("claude", "not-a-uuid", repo).is_err());
@@ -4491,5 +4559,99 @@ mod hook_launch_tests {
             .unwrap();
             assert!(grok_spec.unwrap().owner.is_waylode_os_sandbox());
         }
+    }
+
+    #[test]
+    fn codex_resume_and_interactive_args_ordering_and_raw_resume_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let uuid = "019c7b2e-7b9d-71b1-a40a-2f0f10d4f920";
+
+        // resume("codex", ...) returns ["resume", lowercase_uuid] and rejects malformed IDs.
+        assert_eq!(
+            super::resume("codex", &uuid.to_ascii_uppercase(), dir.path()).unwrap(),
+            vec!["resume".to_owned(), uuid.to_owned()]
+        );
+        assert!(super::resume("codex", "not-a-uuid", dir.path()).is_err());
+        assert!(super::resume("codex", super::AGY_CONTINUE_SENTINEL, dir.path()).is_err());
+
+        // Fork-resume stays Claude-only.
+        let fork_uuid = "019c7b2e-7b9d-71b1-a40a-2f0f10d4f921";
+        assert!(super::fork_resume("codex", uuid, fork_uuid).is_err());
+
+        // refuse_raw_session_args rejects raw `resume` before `--`, allows after `--`
+        // and inside value-taking Codex flags.
+        assert!(super::refuse_raw_session_args(Some("codex"), Some(&["resume".into()])).is_err());
+        assert!(super::refuse_raw_session_args(
+            Some("codex"),
+            Some(&["--model".into(), "o3".into(), "resume".into(), uuid.into()])
+        )
+        .is_err());
+        assert!(super::refuse_raw_session_args(
+            Some("codex"),
+            Some(&["--".into(), "resume".into(), "the".into(), "work".into()])
+        )
+        .is_ok());
+        assert!(super::refuse_raw_session_args(
+            Some("codex"),
+            Some(&[
+                "-c".into(),
+                "notify=[\"echo\"]".into(),
+                "--model".into(),
+                "resume".into()
+            ])
+        )
+        .is_ok());
+
+        // interactive_args_with places permission_mode, model, and -c global flags BEFORE
+        // `resume <uuid>`, and `-- <prompt>` AFTER `resume <uuid>`.
+        let model_choice = crate::tool_config::ModelChoice {
+            model: Some("gpt-5.4".into()),
+            ..crate::tool_config::ModelChoice::default()
+        };
+        let opts = super::LaunchOptions {
+            model: Some(&model_choice),
+            ..Default::default()
+        };
+        let args = super::interactive_args_with(
+            Some("codex"),
+            Some("edit"),
+            false,
+            &opts,
+            dir.path(),
+            Some(uuid),
+            None,
+            false,
+            Some(vec!["--".into(), "continue fixing tests".into()]),
+            crate::workbench::conversation::ClaudeConfigDirs::default,
+        )
+        .unwrap()
+        .unwrap();
+
+        let resume_pos = args
+            .iter()
+            .position(|a| a == "resume")
+            .expect("resume subcommand");
+        assert_eq!(args.get(resume_pos + 1).map(String::as_str), Some(uuid));
+        let sep_pos = args.iter().position(|a| a == "--").expect("-- separator");
+        assert!(
+            sep_pos > resume_pos + 1,
+            "prompt separator must follow resume <uuid>: {args:?}"
+        );
+        let model_pos = args
+            .iter()
+            .position(|a| a == "--model")
+            .expect("--model flag");
+        assert!(
+            model_pos < resume_pos,
+            "--model must precede resume: {args:?}"
+        );
+        let sandbox_pos = args
+            .iter()
+            .position(|a| a == "--sandbox")
+            .expect("--sandbox flag");
+        assert!(
+            sandbox_pos < resume_pos,
+            "--sandbox must precede resume: {args:?}"
+        );
     }
 }

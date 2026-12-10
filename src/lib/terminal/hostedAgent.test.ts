@@ -7,6 +7,7 @@ import {
   createResumers,
   endedFromOutside,
   readHostedAgent,
+  resolveTranscriptAnswer,
   settleConversation,
   withSessionId,
   type AgentProvider,
@@ -560,5 +561,63 @@ describe("resolveTranscriptAnswer and fresh Antigravity signal-exit recovery", (
         provider: "claude",
       }),
     ).toThrow("distinct");
+  });
+
+  it("supports Codex lazy session binding, non-fork resume, and Codex absent-transcript messaging", () => {
+    const storage = memory();
+    const store = createHostedAgentStore(storage);
+    const record = { repoPath: "/work/repo", startDir: null, mode: "edit" as const };
+
+    // Fresh Codex launch assigns no pre-launch UUID.
+    const fresh = conversationForStart(store, {
+      attach: null,
+      resumeId: null,
+      args: [],
+      record,
+      provider: "codex",
+    });
+    expect(fresh.sessionId).toBeNull();
+    expect(fresh.args).toEqual([]);
+
+    // Live hook metadata binds the thread UUID with provider "codex".
+    const bound = store.bindAgentMeta({
+      terminalId: "term-codex-live",
+      sessionId: ID.toUpperCase(),
+      provider: "codex",
+      repoPath: "/work/repo",
+      startDir: null,
+      mode: "edit",
+      startedAt: 456,
+    });
+    expect(bound).toMatchObject({ sessionId: ID, provider: "codex", terminalId: "term-codex-live" });
+
+    // Persisted provider survives reload.
+    const reloaded = createHostedAgentStore(storage);
+    expect(reloaded.get(ID)?.provider).toBe("codex");
+
+    // Non-fork resume preserves the UUID; fork-resume stays Claude-only.
+    const resumed = conversationForStart(reloaded, {
+      attach: null,
+      resumeId: ID,
+      args: [],
+      record,
+      provider: "codex",
+    });
+    expect(resumed.sessionId).toBe(ID);
+    expect(() =>
+      conversationForStart(reloaded, {
+        attach: null,
+        resumeId: ID,
+        fork: true,
+        args: [],
+        record,
+        provider: "codex",
+      }),
+    ).toThrow("Claude Code");
+
+    // Absent transcript answer uses Codex-specific wording.
+    const absent = resolveTranscriptAnswer(reloaded, ID, "codex", { state: "absent", reason: null });
+    expect(absent.offer).toBeNull();
+    expect(absent.note).toContain("Codex saved no conversation");
   });
 });
