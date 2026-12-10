@@ -2309,3 +2309,94 @@ fn attack_a_base_that_spells_the_head_another_way_is_still_an_empty_range() {
     }
     assert!(breaks.is_empty(), "BREAKS:\n{}", breaks.join("\n"));
 }
+
+struct QuotaExceededBackend {
+    fake: Fake,
+    calls: std::cell::Cell<usize>,
+}
+
+impl Backend for QuotaExceededBackend {
+    fn start(&self, _params: Value) -> Result<Value, WorkbenchError> {
+        self.calls.set(self.calls.get() + 1);
+        Err(WorkbenchError::new(
+            "quota_exceeded",
+            "task reached the automatic verification quota (5/5)",
+        ))
+    }
+    fn head_of(&self, worktree: &str) -> Result<String, CommandError> {
+        self.fake.head_of(worktree)
+    }
+    fn base_of(&self, worktree: &str, head: &str) -> Result<String, CommandError> {
+        self.fake.base_of(worktree, head)
+    }
+    fn now(&self) -> Instant {
+        self.fake.now()
+    }
+    fn cancelled(&self) -> bool {
+        self.fake.cancelled()
+    }
+    fn memo(&self) -> &Memo {
+        self.fake.memo()
+    }
+}
+
+#[test]
+fn quota_exceeded_records_could_not_run_and_stops_retrying_for_that_commit() {
+    let (_d, store, repo, id) = setup();
+    claim(&store, &repo, &id);
+    let backend = QuotaExceededBackend {
+        fake: Fake::new(),
+        calls: std::cell::Cell::new(0),
+    };
+    let mut driver = Driver::default();
+
+    let first = driver.sweep(&store, &backend);
+    assert_eq!(first.could_not_run, 1);
+    assert_eq!(first.started, 0);
+    assert_eq!(backend.calls.get(), 1);
+    assert_eq!(status_of(&store, &id), "review");
+
+    let shown = status(&store, &backend, &id).unwrap();
+    assert_eq!(shown["state"], "could_not_run", "{shown}");
+    let degraded = shown["record"]["degraded"]
+        .as_array()
+        .expect("degraded reasons");
+    assert!(
+        degraded
+            .iter()
+            .any(|v| v.as_str().unwrap_or_default().contains("quota_exceeded")),
+        "expected quota_exceeded in degraded reasons: {shown}"
+    );
+
+    // Subsequent sweeps must perform zero further Manvi calls for this commit.
+    for _ in 0..5 {
+        assert_eq!(driver.sweep(&store, &backend), Report::default());
+    }
+    assert_eq!(
+        backend.calls.get(),
+        1,
+        "driver must not retry after quota_exceeded"
+    );
+}
+
+#[test]
+fn manual_run_now_sets_manual_override_and_auto_sweep_does_not() {
+    let (_d, store, repo, id) = setup();
+    claim(&store, &repo, &id);
+    let fake = Fake::new();
+    let mut driver = Driver::default();
+
+    assert_eq!(driver.sweep(&store, &fake).started, 1);
+    let auto_params = fake.starts.borrow()[0].clone();
+    assert!(
+        auto_params.get("manual_override").is_none(),
+        "automatic verification must not set manual_override: {auto_params}"
+    );
+
+    run_now(&store, &fake, &id, None).expect("manual Verify succeeds");
+    let manual_params = fake.starts.borrow()[1].clone();
+    assert_eq!(
+        manual_params["manual_override"], true,
+        "manual Verify must set manual_override: {manual_params}"
+    );
+}
