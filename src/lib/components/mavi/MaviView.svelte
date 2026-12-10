@@ -34,6 +34,7 @@
   import MaviChanges from "./MaviChanges.svelte";
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
+  import OptionalToolsSetupBanner from "../onboarding/OptionalToolsSetupBanner.svelte";
 
   const RAIL_KEY = "gitpulse.mavi.rail";
   const CHANGES_KEY = "gitpulse.mavi.changes";
@@ -343,6 +344,7 @@
     {#if initError}
       <p class="gp-notice gp-notice-error text-meta" role="alert">Mavi couldn't reach its host: {initError}</p>
     {/if}
+    <OptionalToolsSetupBanner class="mx-3 mt-2" />
     <div class="flex-1 flex min-w-0 min-h-0 overflow-x-auto" data-testid="mavi-pane-row">
       {#each maviStore.panes as pane, index (pane.id)}
         <MaviPane

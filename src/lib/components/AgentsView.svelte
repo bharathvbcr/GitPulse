@@ -83,6 +83,7 @@
   import { maviStore } from "../mavi/store.svelte";
   import { maviAgentRows, maviHeadline } from "../mavi/agentsRows";
   import MaviAgentsTable from "./mavi/MaviAgentsTable.svelte";
+  import OptionalToolsSetupBanner from "./onboarding/OptionalToolsSetupBanner.svelte";
   import { createRegisteredRepositories, repositoryPaths, taskProbeFromBoard } from "../agents/tasks";
   import {
     AGENT_COLUMNS,
@@ -835,6 +836,8 @@
         </button>
     {/snippet}
   </PageHeader>
+
+  <OptionalToolsSetupBanner class="mx-3 mt-2" />
 
   <!-- Filters and columns act on the plane's table, so they live with it: the
        Inbox has neither, and showing them there offered controls that did
