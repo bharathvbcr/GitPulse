@@ -61,8 +61,11 @@ describe("TaskBoard source contracts", () => {
     expect(source).not.toMatch(/(?:drawn|drawnList|allVisible|allDrawn|listCards)\w*\.slice\(0,/);
     expect(source).toContain("{@const drawn = visibleIn(status)}");
     expect(source).toContain("{#each listCards as card (card.id)}");
-    expect(source).toContain("checkTasksReadiness");
+    expect(source).toContain("createCardStatusController");
     expect(source).toContain('data-testid="card-blocked"');
+    expect(source).toContain('data-testid="card-readiness-unknown"');
+    expect(source).toContain('data-testid="board-readiness-error"');
+    expect(source).toContain('data-testid="board-retry-checks"');
   });
 
   it("keeps its controls on the shared owners instead of scoped widget classes", () => {
