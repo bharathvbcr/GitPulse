@@ -1569,9 +1569,11 @@ fn finish_with_model(
         Route::Local(_) => "The model".to_string(),
         Route::Manvi(manvi) => manvi.destination.clone(),
     };
+    let redacted_spans = std::cell::Cell::new(0usize);
     let outcome = run(Feature::CommitMessage, repo_path, route, |budget| {
         let budgeted = prompt::budget_diff(diff, budget);
         let scrubbed = dc_redact::redact_secrets_report(&budgeted.text);
+        redacted_spans.set(scrubbed.spans);
         Ok(Turn {
             system: prompt::commit_message_system(style),
             user: prompt::commit_message_user(branch, &draft.brief, &scrubbed.text),
@@ -1608,14 +1610,20 @@ fn finish_with_model(
             generation.warnings.extend(draft.warnings.iter().cloned());
             generation
         }
-        Err(error) => generation_from_patch(
-            draft,
-            started,
-            Some(&format!(
-                "{destination} could not be reached ({}). The message was written from the patch.",
-                error.message()
-            )),
-        ),
+        Err(error) => {
+            let mut generation = generation_from_patch(
+                draft,
+                started,
+                Some(&format!(
+                    "{destination} could not be reached ({}). The message was written from the patch.",
+                    error.message()
+                )),
+            );
+            if let Some(warning) = redaction_warning(redacted_spans.get()) {
+                generation.warnings.push(warning);
+            }
+            generation
+        }
     }
 }
 
@@ -3110,6 +3118,72 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("Redacted 1 potential secret")));
+        for w in &gen.warnings {
+            assert!(!w.contains(&secret));
+        }
+    }
+
+    #[test]
+    fn finish_with_model_fallback_preserves_redaction_warning_when_route_fails() {
+        let secret = format!("{}{}", "ghp_", "abcdef1234567890abcdef1234567890abcd");
+        let diff = format!(
+            "diff --git a/src/auth.ts b/src/auth.ts\n--- a/src/auth.ts\n+++ b/src/auth.ts\n@@ -1 +1,2 @@\n export const a = 1;\n+export const token = \"{secret}\";\n"
+        );
+        let draft = commit_brief::draft_change(
+            &diff,
+            Some(&["src/auth.ts".to_string()]),
+            None,
+            &[],
+            "feat/auth",
+            false,
+        );
+        let failing_route = Route::Manvi(ManviRoute {
+            model: "claude-sonnet".into(),
+            provider: "anthropic",
+            destination: "Claude API via Manvi".into(),
+            complete: Arc::new(move |params: Value| {
+                let dry_run = params.get("dry_run") == Some(&Value::Bool(true));
+                if dry_run {
+                    return Ok(serde_json::json!({
+                        "ok": true,
+                        "provider": "anthropic",
+                        "model": "claude-sonnet",
+                        "context_window": 32_000,
+                        "max_output_tokens": 512,
+                    }));
+                }
+                Err(ManviError {
+                    code: "E_TIMEOUT".into(),
+                    message: "upstream timeout".into(),
+                })
+            }),
+        });
+
+        let gen = finish_with_model(
+            "/tmp/fake-repo",
+            failing_route,
+            &draft,
+            "conventional",
+            "feat/auth",
+            &diff,
+            Instant::now(),
+        );
+
+        assert_eq!(gen.text, draft.message);
+        assert!(
+            gen.warnings
+                .iter()
+                .any(|w| w.contains("could not be reached")),
+            "expected fallback warning, got {:?}",
+            gen.warnings
+        );
+        assert!(
+            gen.warnings
+                .iter()
+                .any(|w| w.contains("Redacted 1 potential secret")),
+            "expected redaction warning on fallback, got {:?}",
+            gen.warnings
+        );
         for w in &gen.warnings {
             assert!(!w.contains(&secret));
         }

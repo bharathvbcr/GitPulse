@@ -279,12 +279,27 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       // selection is newer, so it stops that read: otherwise a read slowed by
       // an agent's load lands later and Code view opens its file unasked.
       diffSelection.supersede();
+      const clearCachedDiff =
+        session.selectedFilePath !== filePath ||
+        session.selectionKind !== "file" ||
+        session.selectedDiffSecretsRevealed;
       deps.applyToSession(session.id, session.generation, {
         selectedFilePath: filePath,
         selectedCommitId: null,
         selectedCompareBase: null,
         selectionKind: "file",
         selectedDiffPending: false,
+        ...(clearCachedDiff
+          ? {
+              selectedDiff: null,
+              selectedDiffTruncated: false,
+              selectedDiffTruncationReason: null,
+              selectedDiffRedacted: false,
+              selectedDiffRedactionCount: 0,
+              selectedDiffSecretsRevealed: false,
+              selectedDiffError: null,
+            }
+          : {}),
       });
     },
     setIgnoreWhitespace: (next: boolean) => {

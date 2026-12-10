@@ -837,7 +837,9 @@ mod tests {
     #[test]
     fn commit_message_user_redacts_secrets_in_diff() {
         let secret = format!("{}{}", "ghp_", "1234567890abcdef1234567890abcdef1234");
-        let diff = format!("diff --git a/env.ts b/env.ts\n+const token = \"{secret}\";\n");
+        let diff = format!(
+            "diff --git a/env.ts b/env.ts\n+export const appName = \"waylode\";\n+const token = \"{secret}\";\n"
+        );
         let out = commit_message_user("feat/auth", "1 file changed", &diff);
         assert!(
             !out.contains(&secret),
@@ -848,12 +850,18 @@ mod tests {
             "commit_message_user output must satisfy !dc_redact::contains_secret"
         );
         assert!(out.contains("chars)"));
+        assert!(
+            out.contains("export const appName = \"waylode\";"),
+            "commit_message_user must preserve nonsensitive diff lines"
+        );
     }
 
     #[test]
     fn explain_user_redacts_secrets_in_diff() {
         let secret = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
-        let diff = format!("diff --git a/aws.ts b/aws.ts\n+const key = \"{secret}\";\n");
+        let diff = format!(
+            "diff --git a/aws.ts b/aws.ts\n+export const region = \"us-east-1\";\n+const key = \"{secret}\";\n"
+        );
         let out = explain_user(
             "add aws client",
             "Dev <dev@example.com>",
@@ -870,5 +878,9 @@ mod tests {
             "explain_user output must satisfy !dc_redact::contains_secret"
         );
         assert!(out.contains("chars)"));
+        assert!(
+            out.contains("export const region = \"us-east-1\";"),
+            "explain_user must preserve nonsensitive diff lines"
+        );
     }
 }

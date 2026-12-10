@@ -634,7 +634,7 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
  // --- secret redaction banner, staging lockout, reveal, and reset ----------
  const prevFileDiff=fixtures.cmd_get_file_diff;
  const maskedSecretPatch=patch(FILE,'const token = "[REDACTED]";');
- const rawSecretPatch=patch(FILE,'const token = "ghp_1234567890abcdef1234567890abcdef1234";');
+ const rawSecretPatch=patch(FILE,'const token = "example-unmasked-secret-value";');
  fixtures.cmd_get_file_diff=async a=>{
   calls.push(a);
   if(a.revealSecrets)return {text:rawSecretPatch,truncated:false,truncation_reason:null,redacted:false,redaction_count:0};
@@ -646,7 +646,7 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
   Boolean(preview.querySelector('[data-diff-redacted-banner]'))&&
   Boolean(preview.querySelector('[data-diff-reveal-secrets]'))&&
   text().includes("[REDACTED]")&&
-  !text().includes("ghp_1234567890abcdef"));
+  !text().includes("example-unmasked-secret-value"));
  check("redacted diff disables hunk staging until secrets are revealed",()=>
   hunkButtons("Stage hunk").length>0&&hunkButtons("Stage hunk").every(b=>b.disabled));
  const callsBeforeReveal=calls.length;
@@ -654,7 +654,7 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
  await until(()=>calls.length>callsBeforeReveal&&Boolean(preview.querySelector('[data-diff-revealed-banner]')),"reveal secrets refetch");
  check("clicking Reveal secrets refetches with revealSecrets: true, renders raw text, and re-enables hunk staging",()=>
   calls.at(-1).revealSecrets===true&&
-  text().includes("ghp_1234567890abcdef")&&
+  text().includes("example-unmasked-secret-value")&&
   Boolean(preview.querySelector('[data-diff-mask-secrets]'))&&
   hunkButtons("Stage hunk").length>0&&hunkButtons("Stage hunk").every(b=>!b.disabled));
  const callsBeforeSwitch=calls.length;

@@ -20568,7 +20568,7 @@ mod relocated_cli_cycle_tests {
         // 1. get_commit_diff
         let masked_commit = GitReader::get_commit_diff(path, &tip_oid).expect("commit diff");
         assert!(masked_commit.redacted);
-        assert!(masked_commit.redaction_count >= 1);
+        assert_eq!(masked_commit.redaction_count, 1);
         assert!(!masked_commit.text.contains(&commit_secret));
         assert!(!dc_redact::contains_secret(&masked_commit.text));
         let revealed_commit = GitReader::get_commit_diff_with_reveal(path, &tip_oid, true)
@@ -20581,7 +20581,7 @@ mod relocated_cli_cycle_tests {
         let masked_file =
             GitReader::get_commit_file_diff(path, &tip_oid, "secret.ts").expect("commit file diff");
         assert!(masked_file.redacted);
-        assert!(masked_file.redaction_count >= 1);
+        assert_eq!(masked_file.redaction_count, 1);
         assert!(!masked_file.text.contains(&commit_secret));
         let revealed_file =
             GitReader::get_commit_file_diff_with_reveal(path, &tip_oid, "secret.ts", true)
@@ -20598,17 +20598,19 @@ mod relocated_cli_cycle_tests {
         // 3. get_compare_diff & get_compare_file_diff
         let masked_cmp = GitReader::get_compare_diff(path, &base_oid, &tip_oid).expect("cmp diff");
         assert!(masked_cmp.redacted);
-        assert!(masked_cmp.redaction_count >= 1);
+        assert_eq!(masked_cmp.redaction_count, 1);
         assert!(!masked_cmp.text.contains(&commit_secret));
         let revealed_cmp = GitReader::get_compare_diff_with_reveal(path, &base_oid, &tip_oid, true)
             .expect("revealed cmp diff");
         assert!(!revealed_cmp.redacted);
+        assert_eq!(revealed_cmp.redaction_count, 0);
         assert!(revealed_cmp.text.contains(&commit_secret));
 
         let masked_cmp_file =
             GitReader::get_compare_file_diff(path, &base_oid, &tip_oid, "secret.ts")
                 .expect("cmp file diff");
         assert!(masked_cmp_file.redacted);
+        assert_eq!(masked_cmp_file.redaction_count, 1);
         assert!(!masked_cmp_file.text.contains(&commit_secret));
         let revealed_cmp_file = GitReader::get_compare_file_diff_with_reveal(
             path,
@@ -20619,15 +20621,18 @@ mod relocated_cli_cycle_tests {
         )
         .expect("revealed cmp file diff");
         assert!(!revealed_cmp_file.redacted);
+        assert_eq!(revealed_cmp_file.redaction_count, 0);
         assert!(revealed_cmp_file.text.contains(&commit_secret));
 
         // 4. get_range_diff
         let masked_range = GitReader::get_range_diff(path, "main", "feature").expect("range diff");
         assert!(masked_range.redacted);
+        assert_eq!(masked_range.redaction_count, 1);
         assert!(!masked_range.text.contains(&commit_secret));
         let revealed_range = GitReader::get_range_diff_with_reveal(path, "main", "feature", true)
             .expect("revealed range diff");
         assert!(!revealed_range.redacted);
+        assert_eq!(revealed_range.redaction_count, 0);
         assert!(revealed_range.text.contains(&commit_secret));
 
         // 5. get_file_diff (working tree + untracked)
@@ -20640,7 +20645,7 @@ mod relocated_cli_cycle_tests {
         let masked_wt =
             GitReader::get_file_diff(path, "secret.ts", false, false).expect("wt file diff");
         assert!(masked_wt.redacted);
-        assert!(masked_wt.redaction_count >= 1);
+        assert_eq!(masked_wt.redaction_count, 2);
         assert!(!masked_wt.text.contains(&wt_secret));
         assert!(!dc_redact::contains_secret(&masked_wt.text));
         let revealed_wt =
@@ -20655,10 +20660,12 @@ mod relocated_cli_cycle_tests {
         let stash_oid = rev_parse("stash@{0}");
         let masked_stash = crate::engine::stash::show(path, &stash_oid).expect("stash show");
         assert!(masked_stash.redacted);
+        assert_eq!(masked_stash.redaction_count, 2);
         assert!(!masked_stash.text.contains(&wt_secret));
         let revealed_stash = crate::engine::stash::show_with_reveal(path, &stash_oid, true)
             .expect("revealed stash show");
         assert!(!revealed_stash.redacted);
+        assert_eq!(revealed_stash.redaction_count, 0);
         assert!(revealed_stash.text.contains(&wt_secret));
 
         // 7. Backward-compatible deserialization of DiffPayload without new fields
