@@ -110,6 +110,13 @@ export interface MetricDefinition<T> {
    */
   dependsOn?: (change: RepoChange) => boolean;
   /**
+   * Optional fast-path debounce (ms) for high-signal changes that should bypass
+   * `minIntervalMs` and `costFloor` (for example, a direct coverage artifact
+   * write). Return a non-negative delay in ms to schedule with that short
+   * debounce, or `null` to keep the normal floor.
+   */
+  fastDebounceMs?: (change: RepoChange) => number | null;
+  /**
    * Renders a rejection into the message panels display.
    *
    * Injected rather than fixed because the app's formatter also *redacts*:
@@ -257,6 +264,8 @@ interface Cell<T> {
   pending: boolean;
   /** Explicit refreshes still run when no panel is subscribed. */
   pendingManual: boolean;
+  /** Fast-path debounce override (ms) for a high-signal pending change. */
+  pendingFastDebounceMs: number | null;
 }
 
 const IDLE: MetricSnapshot<never> = Object.freeze({
@@ -354,6 +363,7 @@ export function createMetric<T>(
       costEwmaMs: loadCost(repoPath),
       pending: false,
       pendingManual: false,
+      pendingFastDebounceMs: null,
     };
     cells.set(repoPath, cell);
     evictIfNeeded(repoPath);
@@ -416,6 +426,7 @@ export function createMetric<T>(
     const generation = ++cell.generation;
     cell.pending = false;
     cell.pendingManual = false;
+    cell.pendingFastDebounceMs = null;
     cancelTimer(cell);
     // Reserve before invoking either subscribers or the provider. Providers
     // may throw synchronously, and subscribers may request another refresh.
@@ -488,9 +499,14 @@ export function createMetric<T>(
     // An in-flight measurement will re-schedule from its own `finally`; a
     // second timer here would only race it.
     if (cell.inflight) return;
-    const sinceLast = cell.lastAttemptAt === null ? Infinity : clock.now() - cell.lastAttemptAt;
-    const throttleWait = Math.max(0, floorMs(cell) - sinceLast);
-    const wait = Math.max(debounceMs, throttleWait);
+    let wait: number;
+    if (cell.pendingFastDebounceMs !== null) {
+      wait = cell.pendingFastDebounceMs;
+    } else {
+      const sinceLast = cell.lastAttemptAt === null ? Infinity : clock.now() - cell.lastAttemptAt;
+      const throttleWait = Math.max(0, floorMs(cell) - sinceLast);
+      wait = Math.max(debounceMs, throttleWait);
+    }
     cancelTimer(cell);
     cell.timer = clock.setTimeout(() => {
       cell.timer = null;
@@ -572,6 +588,11 @@ export function createMetric<T>(
       // Not tracked means no panel is watching and nothing has been measured;
       // creating state here would grow the map from watcher noise alone.
       if (!cell) return;
+      const fastMs = change && definition.fastDebounceMs ? definition.fastDebounceMs(change) : null;
+      if (fastMs !== null && Number.isFinite(fastMs) && fastMs >= 0) {
+        cell.pendingFastDebounceMs =
+          cell.pendingFastDebounceMs === null ? fastMs : Math.min(cell.pendingFastDebounceMs, fastMs);
+      }
       if (cell.snapshot.value !== null && cell.snapshot.stale === null) {
         publish(repoPath, cell, { ...cell.snapshot, stale: "repository-changed" });
       }
