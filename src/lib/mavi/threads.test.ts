@@ -66,6 +66,22 @@ describe("thread records in storage", () => {
     ]);
   });
 
+  it("round-trips backend and launcherId and ignores unknown backend values", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("codex-ssh", { target: { kind: "ssh", host: "devbox", dir: "~/app" }, backend: "codex" }),
+      record("acp-ssh", {
+        target: { kind: "ssh", host: "devbox", dir: "/srv/app" },
+        backend: "acp",
+        launcherId: "opencode",
+      }),
+    ]);
+    const loaded = readThreadRecords(storage);
+    expect(loaded.find((r) => r.key === "codex-ssh")?.backend).toBe("codex");
+    expect(loaded.find((r) => r.key === "acp-ssh")?.backend).toBe("acp");
+    expect(loaded.find((r) => r.key === "acp-ssh")?.launcherId).toBe("opencode");
+  });
+
   it("reads nothing from no storage, an empty key, or text that is not a list", () => {
     const storage = new MemoryStorage();
     expect(readThreadRecords(null)).toEqual([]);

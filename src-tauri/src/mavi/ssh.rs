@@ -153,23 +153,93 @@ pub(crate) fn in_sh(script: &str) -> String {
     format!("exec sh -c {}", quote(script))
 }
 
-/// The POSIX script that runs `program args…` in `dir`.
-pub(crate) fn remote_script(dir: &str, program: &str, args: &[String]) -> String {
-    let mut script = format!(
-        "cd {} || exit 97; {REMOTE_PATH_PREFIX}; exec {}",
-        quoted_dir(dir),
-        quote(program)
-    );
+/// Whether `name` is a valid POSIX shell variable identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+fn valid_env_key(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// The POSIX script that runs `program args…` in `dir`, setting validated
+/// `env` entries as single-quoted POSIX assignments inside the remote shell so
+/// local host secrets stay confined on the `ssh` child.
+pub(crate) fn remote_script_with_env(
+    dir: &str,
+    program: &str,
+    args: &[String],
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<String, String> {
+    let mut script = format!("cd {} || exit 97; {REMOTE_PATH_PREFIX};", quoted_dir(dir));
+    for (key, value) in env {
+        if !valid_env_key(key) {
+            return Err(format!(
+                "Invalid environment variable name '{key}' for remote launch."
+            ));
+        }
+        script.push(' ');
+        script.push_str(key);
+        script.push('=');
+        script.push_str(&quote(value));
+        script.push_str("; export ");
+        script.push_str(key);
+        script.push(';');
+    }
+    script.push_str(" exec ");
+    script.push_str(&quote(program));
     for arg in args {
         script.push(' ');
         script.push_str(&quote(arg));
     }
-    script
+    Ok(script)
+}
+
+/// The POSIX script that runs `program args…` in `dir`.
+pub(crate) fn remote_script(dir: &str, program: &str, args: &[String]) -> String {
+    remote_script_with_env(dir, program, args, &std::collections::BTreeMap::new())
+        .expect("empty env map is always valid")
 }
 
 /// The remote command (for ssh) that runs `program args…` in `dir`.
 pub(crate) fn remote_command(dir: &str, program: &str, args: &[String]) -> String {
     in_sh(&remote_script(dir, program, args))
+}
+
+/// The remote command (for ssh) that runs `program args…` in `dir` with
+/// validated profile environment variables injected inside the remote shell.
+pub(crate) fn remote_command_with_env(
+    dir: &str,
+    program: &str,
+    args: &[String],
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<String, String> {
+    Ok(in_sh(&remote_script_with_env(dir, program, args, env)?))
+}
+
+/// Resolves a `~` or `~/…` remote directory to an absolute path on `host` so
+/// JSON-RPC backends (`codex app-server`, ACP) receive an absolute `cwd`.
+/// Absolute paths (`/…`) are returned immediately without an extra SSH hop.
+pub(crate) fn resolve_remote_dir(host: &str, dir: &str) -> Result<String, String> {
+    if !valid_remote_dir(dir) {
+        return Err("Give the remote directory as an absolute or ~/ path.".into());
+    }
+    if !dir.starts_with('~') {
+        return Ok(dir.to_owned());
+    }
+    let script = format!("cd {} 2>/dev/null || exit 97; pwd -P", quoted_dir(dir));
+    let (ok, bytes, _) = run_remote(host, &in_sh(&script), PROBE_DEADLINE, 8 * 1024)?;
+    if !ok {
+        return Err("That directory does not exist on the host.".into());
+    }
+    let stdout = String::from_utf8_lossy(&bytes);
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with('/'))
+        .map(str::to_owned)
+        .ok_or_else(|| "Could not resolve the remote directory on the host.".into())
 }
 
 /// The remote command that prints one path's patch against `HEAD` in the
@@ -436,12 +506,13 @@ const PROBE_SCRIPT_MARK_DIR: &str = "MAVI_NO_DIR";
 const PROBE_SCRIPT_MARK_AGENT: &str = "MAVI_AGENT_OK";
 const PROBE_SCRIPT_MARK_REPO: &str = "MAVI_NOT_REPO";
 
-fn probe_script(dir: &str) -> String {
+pub(crate) fn probe_script(dir: &str, binary: &str) -> String {
     in_sh(&format!(
         "cd {} 2>/dev/null || {{ echo {PROBE_SCRIPT_MARK_DIR}; exit 0; }}; {REMOTE_PATH_PREFIX}; \
-         command -v claude >/dev/null 2>&1 && echo {PROBE_SCRIPT_MARK_AGENT}; \
+         command -v {} >/dev/null 2>&1 && echo {PROBE_SCRIPT_MARK_AGENT}; \
          git rev-parse --show-toplevel 2>/dev/null || echo {PROBE_SCRIPT_MARK_REPO}",
-        quoted_dir(dir)
+        quoted_dir(dir),
+        quote(binary),
     ))
 }
 
@@ -450,6 +521,7 @@ pub(crate) fn classify_probe(
     exit: Option<i32>,
     stdout: &str,
     stderr: &str,
+    agent_label: &str,
 ) -> (MaviProbeKind, String, Option<String>) {
     let err = stderr.to_ascii_lowercase();
     if exit == Some(255) || exit.is_none() && !err.is_empty() {
@@ -506,7 +578,7 @@ pub(crate) fn classify_probe(
     if !stdout.contains(PROBE_SCRIPT_MARK_AGENT) {
         return (
             MaviProbeKind::AgentMissing,
-            "Claude Code is not installed on the host, or not on its PATH.".into(),
+            format!("{agent_label} is not installed on the host, or not on its PATH."),
             None,
         );
     }
@@ -525,8 +597,9 @@ pub(crate) fn classify_probe(
     (MaviProbeKind::Ok, "Ready.".into(), root)
 }
 
-/// Asks the host whether Mavi can run in `dir`, within [`PROBE_DEADLINE`].
-pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
+/// Asks the host whether `binary` (labelled `agent_label`) can run in `dir`,
+/// within [`PROBE_DEADLINE`].
+pub(crate) fn probe_for(host: &str, dir: &str, binary: &str, agent_label: &str) -> MaviProbe {
     let started = Instant::now();
     let done = |kind, message: String, root| MaviProbe {
         kind,
@@ -558,7 +631,7 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
     };
     // Through the process seam: its deadline stops ssh (and anything it
     // started), and both streams are capped.
-    let args = ssh_args(host, &probe_script(dir));
+    let args = ssh_args(host, &probe_script(dir, binary));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
@@ -592,8 +665,15 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
     let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
     let code = (run.signal.is_none() && run.status_code >= 0).then_some(run.status_code);
-    let (kind, message, root) = classify_probe(code, &stdout, &stderr);
+    let (kind, message, root) = classify_probe(code, &stdout, &stderr, agent_label);
     done(kind, message, root)
+}
+
+/// Asks the host whether Claude Code can run in `dir`, within [`PROBE_DEADLINE`].
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
+    probe_for(host, dir, "claude", "Claude Code")
 }
 
 /// The environment names an ssh child keeps; every other one is cleared
@@ -816,7 +896,7 @@ mod tests {
 
     #[test]
     fn probe_answers_are_typed() {
-        let k = |exit, out: &str, err: &str| classify_probe(exit, out, err).0;
+        let k = |exit, out: &str, err: &str| classify_probe(exit, out, err, "Claude Code").0;
         assert_eq!(
             k(Some(255), "", "Host key verification failed."),
             MaviProbeKind::HostKey
@@ -836,9 +916,73 @@ mod tests {
             k(Some(0), "MAVI_AGENT_OK\nMAVI_NOT_REPO\n", ""),
             MaviProbeKind::NotARepo
         );
-        let (kind, _, root) = classify_probe(Some(0), "MAVI_AGENT_OK\n/srv/app\n", "");
+        let (kind, _, root) =
+            classify_probe(Some(0), "MAVI_AGENT_OK\n/srv/app\n", "", "Claude Code");
         assert_eq!(kind, MaviProbeKind::Ok);
         assert_eq!(root.as_deref(), Some("/srv/app"));
+
+        // AgentMissing names whichever backend was probed.
+        let (kind, msg, _) = classify_probe(Some(0), "/srv/app\n", "", "Codex");
+        assert_eq!(kind, MaviProbeKind::AgentMissing);
+        assert_eq!(
+            msg,
+            "Codex is not installed on the host, or not on its PATH."
+        );
+        let (kind, msg, _) = classify_probe(Some(0), "/srv/app\n", "", "OpenCode");
+        assert_eq!(kind, MaviProbeKind::AgentMissing);
+        assert_eq!(
+            msg,
+            "OpenCode is not installed on the host, or not on its PATH."
+        );
+    }
+
+    #[test]
+    fn probe_script_quotes_target_binary_for_each_backend() {
+        let claude = probe_script("~/app", "claude");
+        assert!(claude.contains("command -v '\\''claude'\\''"), "{claude}");
+        let codex = probe_script("~/app", "codex");
+        assert!(codex.contains("command -v '\\''codex'\\''"), "{codex}");
+        let custom = probe_script("/srv/app", "/opt/bin/my-acp");
+        assert!(
+            custom.contains("command -v '\\''/opt/bin/my-acp'\\''"),
+            "{custom}"
+        );
+    }
+
+    #[test]
+    fn remote_script_with_env_quotes_values_and_validates_keys() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("API_KEY".to_string(), "it's $(secret)".to_string());
+        env.insert("MODE".to_string(), "acp".to_string());
+        let script = remote_script_with_env("/srv/app", "opencode", &["acp".into()], &env).unwrap();
+        assert!(
+            script.contains(r"API_KEY='it'\''s $(secret)'; export API_KEY;"),
+            "{script}"
+        );
+        assert!(script.contains("MODE='acp'; export MODE;"), "{script}");
+        assert!(script.ends_with("exec 'opencode' 'acp'"), "{script}");
+
+        let mut bad = std::collections::BTreeMap::new();
+        bad.insert("BAD;KEY".to_string(), "1".to_string());
+        assert!(remote_script_with_env("/srv/app", "opencode", &[], &bad).is_err());
+
+        #[cfg(unix)]
+        {
+            let base = tempfile::tempdir().unwrap();
+            let cmd = remote_command_with_env(
+                base.path().to_str().unwrap(),
+                "/bin/sh",
+                &["-c".into(), "printf '%s|%s' \"$API_KEY\" \"$MODE\"".into()],
+                &env,
+            )
+            .unwrap();
+            let out = Command::new("sh")
+                .args(["-c", &cmd])
+                .output_locked()
+                .unwrap();
+            assert!(out.status.success(), "{:?}", out);
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "it's $(secret)|acp");
+        }
     }
 
     #[test]

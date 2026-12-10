@@ -451,7 +451,7 @@ impl AcpClient {
         let path_var = std::env::var_os("PATH");
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
 
-        let mut cmd = crate::engine::process::build_capture_command(
+        let cmd = crate::engine::process::build_capture_command(
             &config.program,
             &arg_refs,
             Some(&config.cwd),
@@ -459,6 +459,17 @@ impl AcpClient {
             path_var.as_deref(),
             home.as_deref(),
         );
+        Self::spawn_command(config, cmd, permission_callback)
+    }
+
+    /// Spawns an ACP agent using a pre-built `Command` (for example, a confined
+    /// `ssh` transport running the ACP binary on a remote host) without setting
+    /// a local `current_dir`.
+    pub fn spawn_command(
+        config: AcpLaunchConfig,
+        mut cmd: std::process::Command,
+        permission_callback: Option<PermissionCallback>,
+    ) -> Result<Self, AcpError> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
