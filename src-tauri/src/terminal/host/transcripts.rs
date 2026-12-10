@@ -401,6 +401,85 @@ impl Transcripts {
     }
 }
 
+/// Read-only tail lookup for a saved terminal transcript directory (`<host dir>/transcripts`),
+/// used by FTS5 provenance indexing when no live host connection is needed or available.
+pub(crate) fn read_saved_from_dir(
+    dir: &Path,
+    session: &str,
+    max_bytes: usize,
+    redact: bool,
+) -> TranscriptRead {
+    if !crate::terminal::is_session_id(session) {
+        return TranscriptRead::Unreadable {
+            reason: format!("{session:?} is not a session id"),
+        };
+    }
+    let max = max_bytes.min(MAX_TRANSCRIPT_TAIL_BYTES);
+    let read_max = if redact {
+        max.saturating_add(REDACT_LOOKBACK)
+    } else {
+        max
+    };
+    let previous_path = dir.join(format!("{session}.log.1"));
+    let current_path = dir.join(format!("{session}.log"));
+    let mut raw_result: Result<Option<RawTail>, String> = Err(format!(
+        "{} was rotated again and again while it was being read",
+        current_path.display()
+    ));
+    for _ in 0..READ_ATTEMPTS {
+        let previous = match Segment::open(&previous_path) {
+            Ok(seg) => seg,
+            Err(reason) => return TranscriptRead::Unreadable { reason },
+        };
+        let current = match Segment::open(&current_path) {
+            Ok(seg) => seg,
+            Err(reason) => return TranscriptRead::Unreadable { reason },
+        };
+        let still_current = match (
+            Segment::is_current(&previous, &previous_path),
+            Segment::is_current(&current, &current_path),
+        ) {
+            (Ok(a), Ok(b)) => a && b,
+            (Err(reason), _) | (_, Err(reason)) => return TranscriptRead::Unreadable { reason },
+        };
+        if still_current {
+            let segments: Vec<Segment> = previous.into_iter().chain(current).collect();
+            raw_result = Inner::tail_of(&segments, read_max);
+            break;
+        }
+    }
+    let raw = match raw_result {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return TranscriptRead::Missing,
+        Err(reason) => return TranscriptRead::Unreadable { reason },
+    };
+    let mut clipped = raw.clipped;
+    let bytes = if redact {
+        let (bytes, cut) = redacted(&raw.bytes, max);
+        clipped |= cut;
+        bytes
+    } else {
+        raw.bytes
+    };
+    let gap_markers = count(&bytes, GAP_TAIL);
+    TranscriptRead::Found(TranscriptTail {
+        data_b64: BASE64.encode(&bytes),
+        bytes: bytes.len(),
+        retained: raw.retained,
+        total_bytes: raw.retained,
+        truncated: raw.rotated || clipped,
+        rotated: raw.rotated,
+        clipped,
+        gap_markers,
+        unrecorded_bytes: 0,
+        redacted: redact,
+        live: false,
+        settled: true,
+        recording_error: (!raw.ended).then(|| UNCLOSED.to_owned()),
+        run_id: None,
+    })
+}
+
 impl Drop for Transcripts {
     fn drop(&mut self) {
         self.shutdown();
