@@ -172,8 +172,8 @@
             <td class="px-3 py-1.5 text-textMuted">{footprintOf(session, bytes)}</td>
             <td class="px-3 py-1.5 text-textMuted">
               {activityLine(session)}
-              {#if session.activity.state === "idle" && session.park_blocked}
-                <span class="block">Cannot be parked: {session.park_blocked}.</span>
+              {#if (session.activity.state === "idle" || session.kind === "codex") && session.park_blocked}
+                <span class="block" data-testid="host-load-park-blocked">Cannot be parked: {session.park_blocked}.</span>
               {/if}
             </td>
             <td class="px-3 py-1.5">
@@ -192,10 +192,11 @@
           </tr>
         {/each}
       </HealthTable>
-      <p class="text-textMuted">
-        Park is offered once a session has been idle for {Math.round(idle.park_after_s / 60)} min. It closes the
-        terminal after you confirm in a system dialog, and keeps the conversation so Resume can reopen it. Nothing
-        is parked on its own.
+      <p class="text-textMuted" data-testid="host-load-park-note">
+        Park is offered for Claude Code and Antigravity sessions once idle for {Math.round(idle.park_after_s / 60)} min.
+        It closes the terminal after you confirm in a system dialog, and keeps the conversation so Resume can reopen it.
+        Codex supports crash recovery, but idle parking is not yet enabled because Codex does not report waiting state.
+        Nothing is parked on its own.
       </p>
     {/if}
     {#if outcome}

@@ -347,6 +347,10 @@ pub struct SessionLedger {
     /// (or may hold) them: terminal id to the reason shown. Rebuilt on every
     /// reconcile, never persisted.
     elsewhere: Mutex<HashMap<String, &'static str>>,
+    /// Test-only override for Codex session rollout directories so unit tests
+    /// do not mutate process-global environment variables.
+    #[cfg(test)]
+    codex_dirs_override: Option<Vec<PathBuf>>,
 }
 
 /// What a close needs to know about a session, from its ledger row.
@@ -375,6 +379,8 @@ impl SessionLedger {
             reconcile_attempts: AtomicU32::new(0),
             reconcile_gate: Mutex::new(()),
             elsewhere: Mutex::default(),
+            #[cfg(test)]
+            codex_dirs_override: None,
         }
     }
 
@@ -426,6 +432,8 @@ impl SessionLedger {
             reconcile_attempts: AtomicU32::new(0),
             reconcile_gate: Mutex::new(()),
             elsewhere: Mutex::default(),
+            #[cfg(test)]
+            codex_dirs_override: None,
         };
         // Before anything can deliver an exit: rows an older build recorded
         // as clean for sessions whose outcome it never saw become offers.
@@ -441,6 +449,20 @@ impl SessionLedger {
             ledger.persist_locked(&guard.entries);
         }
         ledger
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_codex_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.codex_dirs_override = Some(dirs);
+        self
+    }
+
+    fn codex_dirs(&self) -> Vec<PathBuf> {
+        #[cfg(test)]
+        if let Some(ref dirs) = self.codex_dirs_override {
+            return dirs.clone();
+        }
+        conversation::codex_session_dirs()
     }
 
     /// Appends one record to the lifecycle log: `event` plus `fields` (a JSON
@@ -935,6 +957,10 @@ impl SessionLedger {
             ensure_agy_fallback(row);
             count += 1;
         }
+        if count > 0 {
+            let codex_dirs = self.codex_dirs();
+            resolve_codex_sessions(&mut guard.entries, &codex_dirs);
+        }
         if count > 0 || settled {
             self.persist_locked(&guard.entries);
         }
@@ -1009,6 +1035,8 @@ impl SessionLedger {
             }
         }
         if repaired > 0 {
+            let codex_dirs = self.codex_dirs();
+            resolve_codex_sessions(&mut guard.entries, &codex_dirs);
             self.persist_locked(&guard.entries);
         }
         repaired
@@ -1125,6 +1153,8 @@ impl SessionLedger {
             };
         }
         if changed {
+            let codex_dirs = self.codex_dirs();
+            resolve_codex_sessions(&mut guard.entries, &codex_dirs);
             self.persist_locked(&guard.entries);
         }
         changed
@@ -1189,8 +1219,13 @@ impl SessionLedger {
         if settle_reopens(&mut guard.entries, now) {
             count += 1;
         }
-        if count > 0 {
+        let codex_dirs = self.codex_dirs();
+        let codex_resolved = resolve_codex_sessions(&mut guard.entries, &codex_dirs);
+        if count > 0 || codex_resolved {
             self.persist_locked(&guard.entries);
+            if count == 0 {
+                count = 1;
+            }
         }
         *self
             .elsewhere
@@ -1274,6 +1309,17 @@ impl SessionLedger {
     where
         F: FnMut(&str, &str) -> conversation::Transcript,
     {
+        self.check_reopen_with_cwd(row_id, |prov, sid, _| probe(prov, sid))
+    }
+
+    fn check_reopen_with_cwd<F>(
+        &self,
+        row_id: &str,
+        mut probe: F,
+    ) -> Result<SessionReopenCheck, String>
+    where
+        F: FnMut(&str, &str, &Path) -> conversation::Transcript,
+    {
         let mut guard = self
             .state
             .lock()
@@ -1292,11 +1338,12 @@ impl SessionLedger {
                     break;
                 }
                 Entry::Valid(row) if row.row_id == row_id && !row.withdrawn => {
+                    let cwd = Path::new(&row.cwd);
                     let check = conversation::check_session_resumability_with(
                         &row.launcher,
                         row.native_id.as_deref(),
-                        Path::new(&row.cwd),
-                        |prov, sid| probe(prov, sid),
+                        cwd,
+                        |prov, sid| probe(prov, sid, cwd),
                     );
                     if !check.resumable {
                         if row.last_error != check.reason {
@@ -1325,8 +1372,9 @@ impl SessionLedger {
     pub fn check_reopen(&self, row_id: &str) -> Result<SessionReopenCheck, String> {
         let configs = conversation::claude_config_dirs();
         let agy_homes = conversation::antigravity_homes();
-        self.check_reopen_with(row_id, |provider, sid| {
-            probe_with_dirs(&configs, &agy_homes, provider, sid)
+        let codex_dirs = self.codex_dirs();
+        self.check_reopen_with_cwd(row_id, |provider, sid, cwd| {
+            probe_with_dirs(&configs, &agy_homes, &codex_dirs, provider, sid, cwd)
         })
     }
 
@@ -1334,6 +1382,13 @@ impl SessionLedger {
     pub(crate) fn view_with<F>(&self, mut probe: F) -> SessionLedgerView
     where
         F: FnMut(&str, &str) -> conversation::Transcript,
+    {
+        self.view_with_cwd(|prov, sid, _| probe(prov, sid))
+    }
+
+    fn view_with_cwd<F>(&self, mut probe: F) -> SessionLedgerView
+    where
+        F: FnMut(&str, &str, &Path) -> conversation::Transcript,
     {
         let mut guard = self
             .state
@@ -1363,8 +1418,8 @@ impl SessionLedger {
         if let Some(err) = &guard.load_error {
             offers.push(project_corrupt_row("corrupt-ledger-file", err));
         }
-        // Cache repeated (provider, session_id) transcript filesystem probes within one view build.
-        let mut cache: HashMap<(String, String), conversation::Transcript> = HashMap::new();
+        // Cache repeated (provider, session_id, scope) transcript filesystem probes within one view build.
+        let mut cache: HashMap<(String, String, String), conversation::Transcript> = HashMap::new();
         // One offer per conversation: the newest row of any state wins, and a
         // conversation that is running again offers nothing. A conversation
         // continued in a later tab that then ended cleanly, or was closed,
@@ -1417,17 +1472,23 @@ impl SessionLedger {
                     {
                         continue;
                     }
+                    let cwd = Path::new(&row.cwd);
                     let offer = project_valid_row(row, |prov, sid| {
                         conversation::check_session_resumability_with(
                             prov,
                             Some(sid),
-                            Path::new(&row.cwd),
+                            cwd,
                             |p, s| {
-                                let key = (p.to_owned(), s.to_owned());
+                                let scope = if s == terminal_command::CODEX_LAST_SENTINEL {
+                                    row.cwd.clone()
+                                } else {
+                                    String::new()
+                                };
+                                let key = (p.to_owned(), s.to_owned(), scope);
                                 if let Some(hit) = cache.get(&key) {
                                     return clone_transcript(hit);
                                 }
-                                let fresh = probe(p, s);
+                                let fresh = probe(p, s, cwd);
                                 cache.insert(key, clone_transcript(&fresh));
                                 fresh
                             },
@@ -1454,7 +1515,10 @@ impl SessionLedger {
     pub fn view(&self) -> SessionLedgerView {
         let configs = conversation::claude_config_dirs();
         let agy_homes = conversation::antigravity_homes();
-        self.view_with(|provider, sid| probe_with_dirs(&configs, &agy_homes, provider, sid))
+        let codex_dirs = self.codex_dirs();
+        self.view_with_cwd(|provider, sid, cwd| {
+            probe_with_dirs(&configs, &agy_homes, &codex_dirs, provider, sid, cwd)
+        })
     }
 
     /// Emits `SESSION_LEDGER_EVENT` to all webview listeners with the current view.
@@ -1511,11 +1575,19 @@ fn clone_transcript(t: &conversation::Transcript) -> conversation::Transcript {
 fn probe_with_dirs(
     configs: &conversation::ClaudeConfigDirs,
     agy_homes: &[PathBuf],
+    codex_dirs: &[PathBuf],
     provider: &str,
     sid: &str,
+    cwd: &Path,
 ) -> conversation::Transcript {
     if provider == "agy" || provider == "antigravity" {
         conversation::search_antigravity_homes(agy_homes, sid)
+    } else if provider == "codex" {
+        if sid == terminal_command::CODEX_LAST_SENTINEL {
+            conversation::search_codex_sessions_for_cwd(codex_dirs, cwd)
+        } else {
+            conversation::search_codex_sessions(codex_dirs, sid)
+        }
     } else {
         conversation::search_claude_configs(configs, sid)
     }
@@ -1624,10 +1696,12 @@ fn is_offer_end_state(state: SessionEndState) -> bool {
 }
 
 /// The conversation a row belongs to: its launcher and native id. The agy
-/// "continue" sentinel names no conversation, so it has no key.
+/// "continue" and codex "last" sentinels name no conversation, so they have no key.
 fn conversation_key(row: &StoredRow) -> Option<(String, String)> {
     let native = row.native_id.as_deref()?;
-    if native == terminal_command::AGY_CONTINUE_SENTINEL {
+    if native == terminal_command::AGY_CONTINUE_SENTINEL
+        || native == terminal_command::CODEX_LAST_SENTINEL
+    {
         return None;
     }
     Some((row.launcher.clone(), native.to_owned()))
@@ -1637,6 +1711,98 @@ fn ensure_agy_fallback(row: &mut StoredRow) {
     if row.launcher == "agy" && row.native_id.is_none() {
         row.native_id = Some(terminal_command::AGY_CONTINUE_SENTINEL.to_owned());
     }
+}
+
+fn normalized_cwd_key(cwd: &str) -> PathBuf {
+    let path = Path::new(cwd);
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn is_interrupted_codex_row(row: &StoredRow) -> bool {
+    !row.withdrawn
+        && row.launcher == "codex"
+        && matches!(
+            row.end_state,
+            SessionEndState::AppQuit | SessionEndState::Lost | SessionEndState::ExitedSignal
+        )
+}
+
+/// Resolves Codex thread UUIDs from rollout `session_meta` headers for
+/// interrupted Codex rows, falling back to [`terminal_command::CODEX_LAST_SENTINEL`]
+/// only when a single unambiguous interrupted Codex session exists for that
+/// working directory.
+fn resolve_codex_sessions(entries: &mut [Entry], codex_dirs: &[PathBuf]) -> bool {
+    let mut claimed_uuids: HashSet<String> = HashSet::new();
+    let mut interrupted_total: HashMap<PathBuf, usize> = HashMap::new();
+    let mut unresolved_count: HashMap<PathBuf, usize> = HashMap::new();
+
+    for entry in entries.iter() {
+        let Entry::Valid(row) = entry else { continue };
+        if row.withdrawn || row.launcher != "codex" {
+            continue;
+        }
+        if let Some(sid) = row.native_id.as_deref() {
+            if terminal_command::is_canonical_uuid(sid) {
+                claimed_uuids.insert(sid.to_ascii_lowercase());
+            }
+        }
+        if is_interrupted_codex_row(row) {
+            let key = normalized_cwd_key(&row.cwd);
+            *interrupted_total.entry(key.clone()).or_insert(0) += 1;
+            let unresolved = row.native_id.is_none()
+                || row.native_id.as_deref() == Some(terminal_command::CODEX_LAST_SENTINEL);
+            if unresolved {
+                *unresolved_count.entry(key).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut changed = false;
+    // Pass 1: resolve canonical UUID from rollout session_meta when unambiguous.
+    for entry in entries.iter_mut().rev() {
+        let Entry::Valid(row) = entry else { continue };
+        if !is_interrupted_codex_row(row) {
+            continue;
+        }
+        let unresolved = row.native_id.is_none()
+            || row.native_id.as_deref() == Some(terminal_command::CODEX_LAST_SENTINEL);
+        if !unresolved {
+            continue;
+        }
+        let key = normalized_cwd_key(&row.cwd);
+        if unresolved_count.get(&key).copied().unwrap_or(0) == 1 {
+            if let Some(uuid) = conversation::latest_codex_session_in(
+                codex_dirs,
+                Path::new(&row.cwd),
+                Some(row.started_at),
+                &claimed_uuids,
+            ) {
+                row.native_id = Some(uuid.clone());
+                claimed_uuids.insert(uuid);
+                changed = true;
+            }
+        }
+    }
+
+    // Pass 2: CODEX_LAST_SENTINEL fallback only for a single unambiguous interrupted Codex row per cwd.
+    for entry in entries.iter_mut() {
+        let Entry::Valid(row) = entry else { continue };
+        if !is_interrupted_codex_row(row) {
+            continue;
+        }
+        let key = normalized_cwd_key(&row.cwd);
+        let total = interrupted_total.get(&key).copied().unwrap_or(0);
+        if row.native_id.is_none() && total == 1 {
+            row.native_id = Some(terminal_command::CODEX_LAST_SENTINEL.to_owned());
+            changed = true;
+        } else if row.native_id.as_deref() == Some(terminal_command::CODEX_LAST_SENTINEL)
+            && total > 1
+        {
+            row.native_id = None;
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn normalize_launcher(raw: &str) -> String {
@@ -1654,7 +1820,9 @@ fn normalize_launcher(raw: &str) -> String {
 
 fn sanitize_native_id(launcher: &str, native_id: Option<&str>) -> Option<String> {
     let sid = native_id.map(str::trim).filter(|s| !s.is_empty())?;
-    if launcher == "agy" && sid == terminal_command::AGY_CONTINUE_SENTINEL {
+    if (launcher == "agy" && sid == terminal_command::AGY_CONTINUE_SENTINEL)
+        || (launcher == "codex" && sid == terminal_command::CODEX_LAST_SENTINEL)
+    {
         return Some(sid.to_owned());
     }
     if terminal_command::is_canonical_uuid(sid) {
@@ -3566,5 +3734,111 @@ mod tests {
             serde_json::from_str(line).expect("preserved v2 row must remain valid JSON");
         assert_eq!(reparsed["v"], 2);
         assert_eq!(reparsed["payload"], padding);
+    }
+
+    #[test]
+    fn codex_resolves_uuid_from_session_meta_on_exit_and_reconcile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let codex_sessions = tmp.path().join("codex-sessions");
+        let rollout_dir = codex_sessions.join("2026/12/10");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&rollout_dir).unwrap();
+
+        let rollout = rollout_dir.join(format!("rollout-2026-12-10T09-00-00-{UUID_1}.jsonl"));
+        fs::write(
+            &rollout,
+            format!(
+                "{{\"timestamp\":\"2026-12-10T09:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{UUID_1}\",\"cwd\":\"{}\"}}}}\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+
+        let ledger = SessionLedger::in_memory().with_codex_dirs(vec![codex_sessions.clone()]);
+        let row_id = ledger.record_spawn(spawn_spec("term-codex-1", "codex", None, &repo, None));
+        assert_eq!(ledger.reconcile_startup(&HashSet::new()), 1);
+
+        let view = ledger.view();
+        assert_eq!(view.reopenable_count, 1);
+        let offer = view.offers.iter().find(|o| o.row_id == row_id).unwrap();
+        assert_eq!(offer.launcher, "codex");
+        assert!(offer.resumable);
+        assert_eq!(offer.native_id.as_deref(), Some(UUID_1));
+
+        let checked = ledger.check_reopen(&row_id).unwrap();
+        assert!(checked.offer.resumable);
+        assert_eq!(checked.offer.native_id.as_deref(), Some(UUID_1));
+
+        // Removing the rollout makes check_reopen fail closed.
+        fs::remove_file(&rollout).unwrap();
+        let after_delete = ledger.check_reopen(&row_id).unwrap();
+        assert!(!after_delete.offer.resumable);
+    }
+
+    #[test]
+    fn codex_last_sentinel_applies_only_to_single_unambiguous_row_and_fails_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let codex_sessions = tmp.path().join("codex-sessions");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&codex_sessions).unwrap();
+
+        // Single interrupted Codex session with no rollout on disk gets CODEX_LAST_SENTINEL,
+        // but check_reopen/view MUST fail closed because no rollout file exists on disk.
+        let ledger = SessionLedger::in_memory().with_codex_dirs(vec![codex_sessions.clone()]);
+        let row_1 = ledger.record_spawn(spawn_spec("term-codex-a", "codex", None, &repo, None));
+        ledger.record_exit(
+            "term-codex-a",
+            ExitFacts {
+                ended_by_gitpulse: false,
+                exit_code: None,
+                signal: Some("SIGKILL"),
+                error: None,
+                reaped: true,
+            },
+        );
+        let view_absent = ledger.view();
+        assert_eq!(view_absent.reopenable_count, 0);
+        let offer_1 = view_absent
+            .offers
+            .iter()
+            .find(|o| o.row_id == row_1)
+            .unwrap();
+        assert_eq!(
+            offer_1.native_id.as_deref(),
+            Some(terminal_command::CODEX_LAST_SENTINEL)
+        );
+        assert!(!offer_1.resumable);
+
+        // Once a rollout matching `repo` appears on disk, CODEX_LAST_SENTINEL becomes resumable.
+        let rollout_dir = codex_sessions.join("2026/12/10");
+        fs::create_dir_all(&rollout_dir).unwrap();
+        fs::write(
+            rollout_dir.join(format!("rollout-2026-12-10T09-10-00-{UUID_2}.jsonl")),
+            format!(
+                "{{\"timestamp\":\"2026-12-10T09:10:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{UUID_2}\",\"cwd\":\"{}\"}}}}\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+        let checked = ledger.check_reopen(&row_1).unwrap();
+        assert!(checked.offer.resumable);
+
+        // A second interrupted Codex session in the SAME cwd makes `--last` ambiguous:
+        // neither row may keep CODEX_LAST_SENTINEL.
+        let empty_codex = tmp.path().join("empty-codex");
+        fs::create_dir_all(&empty_codex).unwrap();
+        let ambig = SessionLedger::in_memory().with_codex_dirs(vec![empty_codex]);
+        let a = ambig.record_spawn(spawn_spec("term-a", "codex", None, &repo, None));
+        let b = ambig.record_spawn(spawn_spec("term-b", "codex", None, &repo, None));
+        ambig.mark_app_quit();
+        let ambig_view = ambig.view();
+        assert_eq!(ambig_view.reopenable_count, 0);
+        for id in [&a, &b] {
+            let row = ambig_view.offers.iter().find(|o| &o.row_id == id).unwrap();
+            assert_eq!(row.native_id, None);
+            assert!(!row.resumable);
+        }
     }
 }

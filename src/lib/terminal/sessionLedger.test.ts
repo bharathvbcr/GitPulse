@@ -351,4 +351,70 @@ describe("sessionLedger store dismissal and reopen lifecycle (S2-03 & S2-05)", (
       unreadable_count: 0,
     });
   });
+
+  it("reopens resumable Codex offers (UUID and __codex_last__ sentinel) and includes them in summary.resumable", async () => {
+    const { summarizeInterrupted } = await import("./sessionLedger");
+    const codexUuidOffer = makeOffer({
+      row_id: "row-codex-uuid",
+      launcher: "codex",
+      native_id: UUID_1,
+      mode: "edit",
+      title: "Codex refactor",
+    });
+    const codexLastOffer = makeOffer({
+      row_id: "row-codex-last",
+      launcher: "codex",
+      native_id: "__codex_last__",
+      mode: "ask",
+      repo_path: "/work/other",
+      cwd: "/work/other",
+    });
+
+    const summary = summarizeInterrupted([codexUuidOffer, codexLastOffer]);
+    expect(summary.resumable.map((o) => o.row_id)).toEqual(["row-codex-uuid", "row-codex-last"]);
+
+    setSessionLedgerViewForTest({
+      offers: [codexUuidOffer, codexLastOffer],
+      reopenable_count: 2,
+      unreadable_count: 0,
+    });
+    const enqueued: TaskTerminalRequest[] = [];
+    const repo = {
+      showRepositorySurface: () => {},
+      snapshot: () => ({ openTabs: [{ id: "tab-1", path: "/work/repo" }], activeTabId: "tab-1" }),
+      activateTab: async () => {},
+      openRepo: async () => true,
+      setTerminalOpen: () => true,
+      identity: { caseInsensitive: false },
+    };
+
+    const uuidOutcome = await reopenSessionLedgerOffer(codexUuidOffer, {
+      check: async () => ({ offer: codexUuidOffer }),
+      repo,
+      enqueue: (req) => enqueued.push(req),
+    });
+    expect(uuidOutcome.reopened).toBe(true);
+
+    const lastOutcome = await reopenSessionLedgerOffer(codexLastOffer, {
+      check: async () => ({ offer: codexLastOffer }),
+      repo,
+      enqueue: (req) => enqueued.push(req),
+    });
+    expect(lastOutcome.reopened).toBe(true);
+
+    expect(enqueued).toEqual([
+      expect.objectContaining({
+        provider: "codex",
+        repoPath: "/work/repo",
+        title: "Codex refactor",
+        resume: { sessionId: UUID_1, mode: "edit", ledgerRowId: "row-codex-uuid" },
+      }),
+      expect.objectContaining({
+        provider: "codex",
+        repoPath: "/work/other",
+        title: "Codex",
+        resume: { sessionId: "__codex_last__", mode: "ask", ledgerRowId: "row-codex-last" },
+      }),
+    ]);
+  });
 });

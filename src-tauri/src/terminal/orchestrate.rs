@@ -10034,10 +10034,26 @@ pub(crate) mod tests {
         // resume_conversation_id generates resume flags cleanly.
         let mut r_opts = opts(None, None, None);
         r_opts.resume_conversation_id = Some("0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b".into());
-        let args = child_args("claude", r_opts, repo_path).unwrap();
+        let args = child_args("claude", r_opts.clone(), repo_path).unwrap();
         assert_eq!(
             flag_values(&args, "--resume"),
             vec!["0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b"]
+        );
+        let codex_args = child_args("codex", r_opts, repo_path).unwrap();
+        assert!(
+            codex_args.ends_with(&[
+                "resume".to_string(),
+                "0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b".to_string(),
+            ]),
+            "codex resume subcommand must follow global launch flags: {codex_args:?}"
+        );
+        let mut codex_last_opts = opts(None, None, None);
+        codex_last_opts.resume_conversation_id =
+            Some(crate::workbench::terminal_command::CODEX_LAST_SENTINEL.into());
+        let codex_last_args = child_args("codex", codex_last_opts, repo_path).unwrap();
+        assert!(
+            codex_last_args.ends_with(&["resume".to_string(), "--last".to_string()]),
+            "codex --last resume subcommand must follow global launch flags: {codex_last_args:?}"
         );
     }
 

@@ -6,6 +6,8 @@ import { render } from "svelte/server";
 import GithubAlertsSection from "./GithubAlertsSection.svelte";
 import HealthSection from "./HealthSection.svelte";
 import HealthTable from "./HealthTable.svelte";
+import TerminalIncidentsSection from "./TerminalIncidentsSection.svelte";
+import { setSessionLedgerViewForTest } from "../../terminal/sessionLedger";
 import * as sections from "../../health/sections";
 import { HEALTH_SECTIONS } from "../../health/sections";
 
@@ -315,5 +317,65 @@ describe("HealthPanel — verdict first, identifiers truncated", () => {
       expect(panel, cell).toContain(cell);
     }
     expect(panel).toMatch(/font-mono text-textPrimary truncate" title=\{pkg\.name\}/);
+  });
+});
+
+describe("Codex crash recovery in Health sections", () => {
+  it("renders resumable Codex rows with Reopen and Reopen all in TerminalIncidentsSection", () => {
+    try {
+      setSessionLedgerViewForTest({
+        offers: [
+          {
+            row_id: "codex-row-1",
+            terminal_id: null,
+            launcher: "codex",
+            native_id: "6f0a6d1e-1111-4222-8333-444455556661",
+            repo_path: "/work/repo-a",
+            start_dir: null,
+            cwd: "/work/repo-a",
+            mode: "edit",
+            started_at: 1,
+            ended_at: 2,
+            end_state: "lost",
+            signal: null,
+            resumable: true,
+            reason: null,
+            last_error: null,
+          },
+          {
+            row_id: "codex-row-2",
+            terminal_id: null,
+            launcher: "codex",
+            native_id: "__codex_last__",
+            repo_path: "/work/repo-b",
+            start_dir: null,
+            cwd: "/work/repo-b",
+            mode: "ask",
+            started_at: 1,
+            ended_at: 2,
+            end_state: "app_quit",
+            signal: null,
+            resumable: true,
+            reason: null,
+            last_error: null,
+          },
+        ],
+        reopenable_count: 2,
+        unreadable_count: 0,
+      });
+      const { body } = render(TerminalIncidentsSection);
+      expect(body).toContain("Codex");
+      expect(body).toContain("health-ledger-reopen-btn");
+      expect(body).toContain("health-reopen-all-btn");
+    } finally {
+      setSessionLedgerViewForTest({ offers: [], reopenable_count: 0, unreadable_count: 0 });
+    }
+  });
+
+  it("explains Codex idle parking scope accurately in HostLoadLeases without claiming Codex cannot be resumed", () => {
+    const text = source("HostLoadLeases.svelte");
+    expect(text).toContain('session.kind === "codex"');
+    expect(text).toContain("Codex supports crash recovery, but idle parking is not yet enabled because Codex does not report waiting state.");
+    expect(text).not.toContain("Codex sessions cannot be resumed");
   });
 });
