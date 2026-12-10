@@ -151,6 +151,7 @@ import type {
   RepoStoreDeps,
 } from "../repos/storeTypes";
 import { createProjectionCache, emptyProjected, project } from "../repos/projection";
+import { COMPACT_BUDGETS } from "../resourceBudgets";
 
 export type {
   MutationOutcome,
@@ -221,6 +222,12 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     sessions: {},
     workspaceError: null,
   };
+  /** Insertion-ordered tab ids from least to most recently used. */
+  const sessionRecency = new Set<string>();
+  let sessionCacheLimit = Math.max(
+    1,
+    Math.floor(deps.sessionCacheLimit ?? COMPACT_BUDGETS.session_cache_repositories),
+  );
 
   const { subscribe, set: setPublished } = writable<RepoState>(emptyProjected());
   // The projection as the sessions say it, before features are subtracted:
@@ -388,6 +395,83 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
 
   function putSession(session: RepoSession) {
     internal.sessions[session.id] = session;
+    if (!sessionRecency.has(session.id)) {
+      sessionRecency.add(session.id);
+    }
+  }
+
+  function hasSessionPayload(session: RepoSession): boolean {
+    return (
+      session.hasHydrated ||
+      session.selectedDiff !== null ||
+      session.statuses.length > 0 ||
+      session.branches.length > 0 ||
+      session.tags.length > 0 ||
+      session.stashEntries.length > 0
+    );
+  }
+
+  function clearSessionPayload(session: RepoSession): RepoSession {
+    return {
+      ...session,
+      selectedDiff: null,
+      selectedDiffTruncated: false,
+      selectedDiffTruncationReason: null,
+      selectedDiffPending: false,
+      selectedDiffError: null,
+      statuses: [],
+      branches: [],
+      tags: [],
+      stashEntries: [],
+      hasHydrated: false,
+      isLoading: false,
+      statsPending: false,
+      generation: session.generation + 1,
+    };
+  }
+
+  function touchSession(id: string): void {
+    if (!internal.sessions[id]) return;
+    sessionRecency.delete(id);
+    sessionRecency.add(id);
+  }
+
+  function trimSessions(publishIfChanged = false): number {
+    const activeId = internal.workspace.activeId;
+    const maxBackground = Math.max(0, sessionCacheLimit - (activeId !== null ? 1 : 0));
+    let retainedBackground = 0;
+    for (const [id, session] of Object.entries(internal.sessions)) {
+      if (id !== activeId && hasSessionPayload(session)) {
+        retainedBackground += 1;
+      }
+    }
+    if (retainedBackground <= maxBackground) return 0;
+
+    let trimmed = 0;
+    for (const id of sessionRecency) {
+      if (retainedBackground <= maxBackground) break;
+      if (id === activeId) continue;
+      const session = internal.sessions[id];
+      if (!session || !hasSessionPayload(session)) continue;
+      hydration.cancelStatus(id);
+      sessionBook.hydratedAt.delete(id);
+      sessionBook.statsDrained.delete(id);
+      internal.sessions[id] = clearSessionPayload(session);
+      retainedBackground -= 1;
+      trimmed += 1;
+    }
+    if (trimmed > 0 && publishIfChanged) {
+      publish();
+    }
+    return trimmed;
+  }
+
+  function retainedSessionCount(): number {
+    let count = 0;
+    for (const session of Object.values(internal.sessions)) {
+      if (hasSessionPayload(session)) count += 1;
+    }
+    return count;
   }
 
   function activeSession(): RepoSession | undefined {
@@ -442,7 +526,11 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     if (!session || session.generation !== generation) return false;
     const patch = typeof patchOrFn === "function" ? patchOrFn(session) : patchOrFn;
     if (patchIsNoop(session, patch)) return false;
-    putSession({ ...session, ...patch });
+    const nextSession = { ...session, ...patch };
+    putSession(nextSession);
+    if (hasSessionPayload(nextSession)) {
+      trimSessions();
+    }
     publish();
     return true;
   }
@@ -640,6 +728,12 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     },
     setSessions: (sessions) => {
       internal = { ...internal, sessions };
+      for (const id of [...sessionRecency]) {
+        if (!sessions[id]) sessionRecency.delete(id);
+      }
+      for (const id of Object.keys(sessions)) {
+        if (!sessionRecency.has(id)) sessionRecency.add(id);
+      }
     },
     replaceWorkspace,
     putSession,
@@ -670,6 +764,11 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     getOpenEpoch: () => openEpoch,
     bumpOpenEpoch: () => ++openEpoch,
     setError,
+    touchSession,
+    trimSessions: () => {
+      trimSessions();
+    },
+    reloadSelectedDiff: () => viewNav.reloadSelectedDiff(),
   });
 
   const viewNav = createViewNavigation({
@@ -809,6 +908,68 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     setError,
     trustRepo: (path: string) => requestRepositoryTrust(path, "Trust Repository", invokeFn),
     retainedSessionRecords: (): number => sessionBook.size(),
+    /** How many repository sessions currently hold hydrated snapshots or diffs. */
+    retainedSessions: (): number => retainedSessionCount(),
+    /** How many repository sessions may keep their heavy payloads warm at once. */
+    sessionCacheLimit: (): number => sessionCacheLimit,
+    /**
+     * Changes how many repository sessions keep their heavy payloads warm
+     * (floored, at least one; non-finite values are ignored). Shrinking the
+     * limit trims the least recently used background sessions immediately,
+     * never touching the active tab.
+     */
+    setSessionCacheLimit: (next: number): void => {
+      if (!Number.isFinite(next)) return;
+      sessionCacheLimit = Math.max(1, Math.floor(next));
+      trimSessions(true);
+    },
+    /**
+     * Clears heavy payloads (`selectedDiff`, `statuses`, `branches`, `tags`,
+     * `stashEntries`) across every open session — including the active tab —
+     * during deep idle shedding while preserving lightweight UI and selection
+     * state so waking reloads cleanly.
+     */
+    shedAllPayloads: (): number => {
+      viewNav.supersedeDiffSelection();
+      let shed = 0;
+      for (const [id, session] of Object.entries(internal.sessions)) {
+        if (!hasSessionPayload(session)) continue;
+        hydration.cancelStatus(id);
+        sessionBook.hydratedAt.delete(id);
+        sessionBook.statsDrained.delete(id);
+        internal.sessions[id] = clearSessionPayload(session);
+        shed += 1;
+      }
+      if (shed > 0) {
+        publish();
+      }
+      return shed;
+    },
+    /**
+     * Rehydrates the active repository session after deep idle shedding and
+     * asynchronously reloads its selected diff when a target is preserved.
+     */
+    rehydrateActive: async (): Promise<void> => {
+      const session = activeSession();
+      if (!session || session.trustRequired || session.missing) return;
+      const generation = session.generation;
+      applyToSession(session.id, generation, {
+        isLoading: !session.hasHydrated,
+        error: null,
+      });
+      await hydration.hydrate(session.id, session.path, generation, "all");
+      const live = internal.sessions[session.id];
+      if (
+        live &&
+        internal.workspace.activeId === session.id &&
+        live.generation === generation &&
+        !live.error &&
+        !live.trustRequired &&
+        live.selectedDiff === null
+      ) {
+        await viewNav.reloadSelectedDiff();
+      }
+    },
     ...tabActions,
     refresh,
     hydrateFacet: async (repoPath?: string, facet: HydrationFacet = "all") =>
