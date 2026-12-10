@@ -648,7 +648,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           {
             const { resetHostPlatformForTests, hostPlatformNow } = await import("../src/lib/stores/platformStore.ts");
             const platformBefore = hostPlatformNow();
-            const tabBefore = visible('[role="tab"][aria-selected="true"]')[0];
+            const tabBefore = visible('[data-closable-tab-trigger][aria-current="page"]')[0];
             resetHostPlatformForTests({ ...platformBefore, browser_sessions: true });
             try {
               for (const id of sessions.keys()) await output(id, "\r\nDev server ready at http://localhost:5173/app\r\n");
@@ -884,11 +884,11 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
           // ---- Tabs, layout and session management.
           await press(button("New Shell session"), "T", { ctrlKey: true, shiftKey: true });
-          check("new-tab chord works from toolbar", () => visible('[role="tab"]').length === 2);
-          await press(visible('[role="tab"][aria-selected="true"]')[0], "Home");
-          check("Home selects first tab and keeps strip focus", () => document.activeElement === visible('[role="tab"]')[0]);
+          check("new-tab chord works from toolbar", () => visible('[data-closable-tab-trigger]').length === 2);
+          await press(visible('[data-closable-tab-trigger][aria-current="page"]')[0], "Home");
+          check("Home selects first tab and keeps strip focus", () => document.activeElement === visible('[data-closable-tab-trigger]')[0]);
           await press(document.activeElement, "ArrowRight");
-          check("ArrowRight selects next tab and keeps strip focus", () => document.activeElement === visible('[role="tab"]')[1]);
+          check("ArrowRight selects next tab and keeps strip focus", () => document.activeElement === visible('[data-closable-tab-trigger]')[1]);
           const beforeHide = report.spawned;
           button("Hide the dock").click(); await wait();
           button("Show terminal").click(); await wait();
@@ -941,9 +941,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // Opening it THERE is what starts a shell there.
           button("Show terminal").click(); await wait();
           check("opening the dock on that repository starts exactly one session", () => report.spawned === beforeHide + 1);
-          check("each repository's strip holds only its own tabs", () => visible('[role="tab"]').length === 1);
+          check("each repository's strip holds only its own tabs", () => visible('[data-closable-tab-trigger]').length === 1);
           button("Repository GitPulse").click(); await wait();
-          check("returning restores both original tabs", () => visible('[role="tab"]').length === 2 && report.killed === 0);
+          check("returning restores both original tabs", () => visible('[data-closable-tab-trigger]').length === 2 && report.killed === 0);
           check("returning restores this repository's own dock", () => visible("[data-terminal-dock]").length === 1);
 
           // ---- GPU renderer: a hold for the hidden, DOM after a loss that is
@@ -1165,14 +1165,14 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               () => shown()[0] === target && target.dataset.renderer === "webgl" && glCanvas(target) === firstCanvas && !firstGl.isContextLost());
             check("the first frames after showing a held session reach the canvas (no blank frame)",
               () => probe.painted || (() => { throw new Error(`${probe.draws} draw calls, none painted`); })());
-            await press(visible('[role="tab"][aria-selected="true"]')[0], "ArrowRight"); await wait(80);
+            await press(visible('[data-closable-tab-trigger][aria-current="page"]')[0], "ArrowRight"); await wait(80);
             const other = shown()[0];
             const otherCanvas = glCanvas(other);
             const otherGl = otherCanvas?.getContext("webgl2");
             check("switching tabs gives the other session its own context while this one is held",
               () => other !== target && other.dataset.renderer === "webgl" && target.dataset.renderer === "webgl"
                 && glCanvas(other) !== glCanvas(target));
-            await press(visible('[role="tab"][aria-selected="true"]')[0], "ArrowLeft"); await wait(80);
+            await press(visible('[data-closable-tab-trigger][aria-current="page"]')[0], "ArrowLeft"); await wait(80);
             check("switching back inside the hold reuses this session's canvas, and the other is held, within the cap",
               () => shown()[0] === target && glCanvas(target) === firstCanvas && !firstGl.isContextLost()
                 && sessionsAll().filter((el) => paneCanvases(el).length).length <= 2
@@ -1180,13 +1180,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
             // -- The hold ends: the context is freed on purpose, not left for the collector.
             gpuPolicy.hideGraceMs = 400;
-            await press(visible('[role="tab"][aria-selected="true"]')[0], "ArrowRight"); await wait(80);
+            await press(visible('[data-closable-tab-trigger][aria-current="page"]')[0], "ArrowRight"); await wait(80);
             const reshown = shown()[0] === other;
             // The canvas the other session draws to once shown again inside the
             // hold, read before it is hidden: the held one, if the hold kept it
             // (`otherCanvas`, above). Its release detaches it and loses its context.
             const reshownCanvas = glCanvas(other);
-            await press(visible('[role="tab"][aria-selected="true"]')[0], "ArrowLeft");
+            await press(visible('[data-closable-tab-trigger][aria-current="page"]')[0], "ArrowLeft");
             const hiddenAt = performance.now();
             const backOnTarget = shown()[0] === target;
             // Given up means: back on the DOM renderer, the WebGL canvas it held
@@ -1505,18 +1505,18 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             button("Hide the dock").click(); await wait(gpuPolicy.recoverDelayMs + 300);
             button("Show terminal").click(); await wait(gpuPolicy.recoverDelayMs + 300);
             check("a session past its budget is never re-attached", () => target.dataset.renderer === "lost" && !paneCanvases(target).length && !!domText(target));
-            await press(visible('[role="tab"][aria-selected="true"]')[0], "ArrowRight"); await wait();
+            await press(visible('[data-closable-tab-trigger][aria-current="page"]')[0], "ArrowRight"); await wait();
             check("another session still gets WebGL when it comes on screen",
               () => shown().length === 1 && shown()[0] !== target && shown()[0].dataset.renderer === "webgl");
-            await press(visible('[role="tab"][aria-selected="true"]')[0], "ArrowLeft"); await wait(gpuPolicy.hideGraceMs + 500);
+            await press(visible('[data-closable-tab-trigger][aria-current="page"]')[0], "ArrowLeft"); await wait(gpuPolicy.hideGraceMs + 500);
             check("switching back leaves the other session without a context once its hold is over, and this one on the DOM",
               () => shown()[0] === target && target.dataset.renderer === "lost" && hidden().every((el) => !paneCanvases(el).length));
-            await press(visible('[role="tab"][aria-selected="true"]')[0], "ArrowRight"); await wait();
+            await press(visible('[data-closable-tab-trigger][aria-current="page"]')[0], "ArrowRight"); await wait();
             interfaceStore.setTerminalGpu(false); await wait();
             check("turning the setting off returns a live WebGL session to the DOM renderer at once",
               () => shown()[0] !== target && shown()[0].dataset.renderer === "dom" && !!domText(shown()[0])
                 && sessionsAll().every((el) => !paneCanvases(el).length));
-            await press(visible('[role="tab"][aria-selected="true"]')[0], "ArrowLeft"); await wait();
+            await press(visible('[data-closable-tab-trigger][aria-current="page"]')[0], "ArrowLeft"); await wait();
             WebGL2RenderingContext.prototype.drawElementsInstanced = drawElements;
             Object.assign(gpuPolicy, policyBefore);
           }
@@ -1612,14 +1612,14 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("tab options float over the grid's top edge instead of pushing it down", () => aboveGrid(label("Terminal tab name").closest("form")));
           const name = label("Terminal tab name"); name.value = "Build logs"; name.dispatchEvent(new Event("input", { bubbles: true }));
           button("Rename").click(); await wait();
-          check("custom tab names survive program titles", () => visible('[role="tab"][aria-selected="true"]')[0].textContent.includes("Build logs"));
+          check("custom tab names survive program titles", () => visible('[data-closable-tab-trigger][aria-current="page"]')[0].textContent.includes("Build logs"));
           await dockMenu("dock-menu-find-session");
           check("session search floats over the grid's top edge instead of pushing it down", () => aboveGrid(label("Search this repository's terminals")));
           const sessionSearch = label("Search this repository's terminals");
           sessionSearch.value = "Build"; sessionSearch.dispatchEvent(new Event("input", { bubbles: true })); await wait();
           check("session search filters to the renamed tab", () => visible('[aria-label="Matching terminals"] [role="option"]').length === 1 && visible('[aria-label="Matching terminals"] [role="option"]')[0].textContent.includes("Build logs"));
           await press(sessionSearch, "Enter");
-          check("session search activates the match", () => visible('[role="tab"][aria-selected="true"]')[0].textContent.includes("Build logs"));
+          check("session search activates the match", () => visible('[data-closable-tab-trigger][aria-current="page"]')[0].textContent.includes("Build logs"));
           const gridBeforeLauncher = visible("[data-terminal-session]")[0].getBoundingClientRect();
           button("New session type").click(); await wait();
           const launcherMenu = label("New session type menu");
@@ -1650,7 +1650,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("launcher search restores a matching type", () => Boolean(button("New Shell session")));
           await dockMenu("dock-menu-tab-options");
           button("Move terminal tab left").click(); await wait();
-          check("tab reorder preserves sessions and selection", () => visible('[role="tab"]')[0].getAttribute("aria-selected") === "true" && report.spawned === beforeOptions);
+          check("tab reorder preserves sessions and selection", () => visible('[data-closable-tab-trigger]')[0].getAttribute("aria-current") === "page" && report.spawned === beforeOptions);
           await press(label("Terminal tab name"), "Escape");
           // Splits take an explicit direction; a narrow dock stacks its panes
           // by splitting down (main's 620px container rule that stacked a
@@ -1696,7 +1696,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               list().querySelectorAll('[data-testid="session-repository"]').length === heads().length);
           }
           check("every dock tab carries its kind icon", () =>
-            visible("[data-terminal-tab] [role=\"tab\"]").length > 0 && visible("[data-terminal-tab] [role=\"tab\"]").every((tab) => tab.querySelector("[data-launcher-icon]")));
+            visible("[data-terminal-tab] [data-closable-tab-trigger]").length > 0 && visible("[data-terminal-tab] [data-closable-tab-trigger]").every((tab) => tab.querySelector("[data-launcher-icon]")));
           const searchSessions = label("Search terminal sessions");
           searchSessions.value = "Other"; searchSessions.dispatchEvent(new Event("input", { bubbles: true })); await wait();
           check("global session search filters repositories", () => label("Sessions across repositories").textContent.includes("Other") && !label("Sessions across repositories").textContent.includes("GitPulse"));
@@ -1712,10 +1712,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             row.querySelector("button").click(); await wait();
             check("Go to switches to that repository without spawning anything new",
               () => report.spawned === beforeJump && report.killed === 0);
-            check("Go to lands on that repository's own single tab", () => visible('[role="tab"]').length === 1);
+            check("Go to lands on that repository's own single tab", () => visible('[data-closable-tab-trigger]').length === 1);
             check("Go to leaves its dock showing", () => visible("[data-terminal-dock]").length === 1);
             button("Repository GitPulse").click(); await wait();
-            check("and back again", () => visible('[role="tab"]').length === 2);
+            check("and back again", () => visible('[data-closable-tab-trigger]').length === 2);
             // Jumping closes the list itself, so the popover is already shut
             // here — clicking the toggle again would REOPEN it and leave it
             // over the tab strip for every check below.
@@ -1758,17 +1758,17 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const stripEl = label("Terminal sessions");
           check("tab strip scrolls when many sessions are open", () => stripEl.scrollWidth > stripEl.clientWidth + 1);
           check("crowded tabs compress labels", () => Boolean(document.querySelector("[data-crowded='true']")));
-          const activeTab = visible('[role="tab"][aria-selected="true"]')[0].closest("[data-terminal-tab]").getBoundingClientRect();
+          const activeTab = visible('[data-closable-tab-trigger][aria-current="page"]')[0].closest("[data-terminal-tab]").getBoundingClientRect();
           const strip = stripEl.getBoundingClientRect();
           check("new active tab scrolls into view", () => activeTab.left >= strip.left - 1 && activeTab.right <= strip.right + 2);
-          const tabCount = visible('[role="tab"]').length;
+          const tabCount = visible('[data-closable-tab-trigger]').length;
           await press(label("Terminal input"), "W", { ctrlKey: true, shiftKey: true });
-          check("close chord kills only its session", () => visible('[role="tab"]').length === tabCount - 1 && report.killed === 1);
+          check("close chord kills only its session", () => visible('[data-closable-tab-trigger]').length === tabCount - 1 && report.killed === 1);
           check("a single tab's close sends the tab_close origin", () => report.killOrigins.length === 1 && report.killOrigins[0].origin === "tab_close");
           {
             // Protection: a protected tab is skipped (named, never killed) by a batch close, and the
             // same batch with the flag removed closes it with the batch_close origin.
-            const tabCards = () => visible('[role="tab"]').map((el) => el.closest("[data-terminal-tab]"));
+            const tabCards = () => visible('[data-closable-tab-trigger]').map((el) => el.closest("[data-terminal-tab]"));
             const openTabMenu = async (card) => {
               const box = card.getBoundingClientRect();
               card.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: box.left + 8, clientY: box.bottom - 2 }));
@@ -1776,7 +1776,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             };
             const cards = tabCards();
             const lastCard = cards.at(-1), anchorCard = cards.at(-2);
-            const lastId = lastCard.querySelector('[role="tab"]').id.replace("terminal-tab-", "");
+            const lastId = lastCard.querySelector('[data-closable-tab-trigger]').id.replace("terminal-tab-", "");
             const tabsBeforeProtect = cards.length;
             const killsBeforeProtect = report.killed;
             let menu = await openTabMenu(lastCard);
@@ -1790,13 +1790,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const notice = await waitFor(() => visible('[data-testid="terminal-protection-notice"]')[0]);
             await wait(200);
             check("a batch close leaves a protected tab running and names it", () =>
-              report.killed === killsBeforeProtect && visible('[role="tab"]').length === tabsBeforeProtect && Boolean(notice) && notice.textContent.includes("protected from batch close"));
+              report.killed === killsBeforeProtect && visible('[data-closable-tab-trigger]').length === tabsBeforeProtect && Boolean(notice) && notice.textContent.includes("protected from batch close"));
             menu = await openTabMenu(lastCard);
             menu.querySelector('[data-testid="terminal-tab-ctx-protect"]')?.click();
             await waitFor(() => !lastCard.querySelector('[data-testid="terminal-tab-protected-icon"]'));
             menu = await openTabMenu(anchorCard);
             menu.querySelector('[data-testid="terminal-tab-ctx-close-right"]')?.click();
-            await waitFor(() => visible('[role="tab"]').length === tabsBeforeProtect - 1);
+            await waitFor(() => visible('[data-closable-tab-trigger]').length === tabsBeforeProtect - 1);
             check("with the protection removed the same batch closes it, as batch_close", () =>
               report.killed === killsBeforeProtect + 1 && report.killOrigins.at(-1).origin === "batch_close" && report.killOrigins.at(-1).sessionId !== undefined && lastId !== "");
           }
@@ -1813,7 +1813,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const { promptState, completePrompt } = await import("../src/lib/stores/modalStore");
           const { get } = await import("svelte/store");
           contextBusy = true;
-          const tabsBeforeBusy = visible('[role="tab"]').length;
+          const tabsBeforeBusy = visible('[data-closable-tab-trigger]').length;
           const killedBeforeBusy = report.killed;
           await press(label("Terminal input"), "W", { ctrlKey: true, shiftKey: true });
           await wait(200);
@@ -1823,13 +1823,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           completePrompt(false);
           await wait(200);
           check("declining keeps the session running",
-            () => visible('[role="tab"]').length === tabsBeforeBusy && report.killed === killedBeforeBusy);
+            () => visible('[data-closable-tab-trigger]').length === tabsBeforeBusy && report.killed === killedBeforeBusy);
           await press(label("Terminal input"), "W", { ctrlKey: true, shiftKey: true });
           await wait(200);
           completePrompt(true);
           await wait(300);
           check("confirming closes exactly that session",
-            () => visible('[role="tab"]').length === tabsBeforeBusy - 1 && report.killed === killedBeforeBusy + 1);
+            () => visible('[data-closable-tab-trigger]').length === tabsBeforeBusy - 1 && report.killed === killedBeforeBusy + 1);
           contextBusy = false;
           const killedBeforeIdle = report.killed;
           await press(label("Terminal input"), "W", { ctrlKey: true, shiftKey: true });
@@ -1840,7 +1840,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // context read used to time out into null, null meant "nothing
           // running", and the close went through unasked.
           contextHangs = true;
-          const tabsBeforeHang = visible('[role="tab"]').length;
+          const tabsBeforeHang = visible('[data-closable-tab-trigger]').length;
           const killedBeforeHang = report.killed;
           await press(label("Terminal input"), "W", { ctrlKey: true, shiftKey: true });
           const hangDeadline = performance.now() + 15000;
@@ -1851,7 +1851,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           completePrompt(false);
           await wait(200);
           check("declining that question keeps the session running",
-            () => visible('[role="tab"]').length === tabsBeforeHang && report.killed === killedBeforeHang);
+            () => visible('[data-closable-tab-trigger]').length === tabsBeforeHang && report.killed === killedBeforeHang);
           contextHangs = false;
           // A reload used to leave its sessions running, unlisted, uncounted,
           // and — once one printed a window's worth — killed for want of an
@@ -2251,7 +2251,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           return rows * height <= box + 1 && box - rows * height < height + 1;
         };
         const sameGrid = () => new Set(panels().map(rowsOf)).size === 1;
-        const tabs = () => visible('[role="tab"]');
+        const tabs = () => visible('[data-closable-tab-trigger]');
         const since = (mark) => resizeLog.slice(mark);
         const setDockHeight = (px) => { interfaceStore.setTerminalDockHeight(px); return wait(400); };
         const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
@@ -2809,7 +2809,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           if (label("Close split view")) { button("Close split view").click(); await wait(); }
           button("Repository GitPulse").click(); await wait();
           if (!visible("[data-terminal-dock]").length) { button("Show terminal").click(); await wait(); }
-          const tabs = () => visible('[role="tab"]');
+          const tabs = () => visible('[data-closable-tab-trigger]');
           tabs()[0].click(); await wait(300);
           button("Split terminal right").click(); await wait(500);
           if (label("Expand the dock")) { button("Expand the dock").click(); await wait(600); }
@@ -3112,7 +3112,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             await waitFor(() => claudeTab(), 3000);
             bypassDefaults = false;
           }
-          (claudeTab()?.querySelector('[role="tab"]') ?? claudeTab())?.click();
+          (claudeTab()?.querySelector('[data-closable-tab-trigger]') ?? claudeTab())?.click();
           await wait(200);
           check("with the preference off, no agent tab shows a prompt box", () => visible('[data-testid="agent-composer"]').length === 0);
           interfaceStore.setTerminalAgentComposer(true);
@@ -3335,7 +3335,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const tabABtn = document.getElementById(`terminal-tab-${tabA}`);
           if (!tabABtn) throw new Error(`Missing tab button for ${tabA}`);
           tabABtn.click();
-          await waitFor(() => document.getElementById(`terminal-tab-${tabA}`)?.getAttribute("aria-selected") === "true");
+          await waitFor(() => document.getElementById(`terminal-tab-${tabA}`)?.getAttribute("aria-current") === "page");
 
           const openSplitBtn = await waitFor(() =>
             document.querySelector(`[data-terminal-tab="${tabB}"] [data-testid="terminal-tab-open-in-split"]`)
@@ -3449,12 +3449,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           if (!hiddenAlertEl) throw new Error("Missing terminal-hidden-split-alert banner");
           hiddenAlertEl.click();
           await waitFor(() => visible('[role="tabpanel"]').length === 2);
-          await waitFor(() => document.getElementById(`terminal-tab-${tabB}`)?.getAttribute("aria-selected") === "true");
+          await waitFor(() => document.getElementById(`terminal-tab-${tabB}`)?.getAttribute("aria-current") === "page");
 
           check("C2: clicking hidden alert unzooms, activates hidden sibling, and clears its unread badge", () => {
             const panes = visible('[role="tabpanel"]');
             const indicator = visible('[data-testid="terminal-header-split-indicator"]')[0]?.textContent ?? "";
-            const activeSelected = document.getElementById(`terminal-tab-${tabB}`)?.getAttribute("aria-selected") === "true";
+            const activeSelected = document.getElementById(`terminal-tab-${tabB}`)?.getAttribute("aria-current") === "page";
             const unreadRemaining = visible(`[data-terminal-tab="${tabB}"] [aria-label="Unread output"]`).length;
             return panes.length === 2 && !indicator.includes("Zoomed") && activeSelected && unreadRemaining === 0;
           });
@@ -3555,7 +3555,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const paneB = visible(`[role="tabpanel"][data-pane-id="${tabB}"]`)[0];
           paneB?.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, cancelable: true }));
           paneB?.click();
-          await waitFor(() => document.getElementById(`terminal-tab-${tabB}`)?.getAttribute("aria-selected") === "true");
+          await waitFor(() => document.getElementById(`terminal-tab-${tabB}`)?.getAttribute("aria-current") === "page");
 
           const paneBTitle = visible(`[role="tabpanel"][data-pane-id="${tabB}"] [data-testid="terminal-split-pane-title"]`)[0];
           if (!paneBTitle) throw new Error(`Missing split pane title on ${tabB}`);
@@ -3693,7 +3693,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const panes = visible('[role="tabpanel"]');
             const hasB = panes.some((p) => p.getAttribute("data-pane-id") === tabB);
             const hasC = panes.some((p) => p.getAttribute("data-pane-id") === tabC);
-            const activeB = document.getElementById(`terminal-tab-${tabB}`)?.getAttribute("aria-selected") === "true";
+            const activeB = document.getElementById(`terminal-tab-${tabB}`)?.getAttribute("aria-current") === "page";
             return panes.length === 2 && hasB && hasC && activeB;
           });
 
@@ -3789,7 +3789,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
           // Predictable tab-strip drag-and-drop: plain drag of an ungrouped tab onto Pair 1 reorders without creating a 3-pane split
           const ungroupedTabEl = visible("[data-terminal-tab]").find((el) => !el.getAttribute("data-group-id"));
-          const ungroupedBtn = ungroupedTabEl?.querySelector('[role="tab"]');
+          const ungroupedBtn = ungroupedTabEl?.querySelector('[data-closable-tab-trigger]');
           const groupedTabCard = visible(`[data-testid="terminal-tab-group"][data-group-id="${group1Id}"] [data-terminal-tab]`)[0];
           if (!ungroupedTabEl || !ungroupedBtn || !groupedTabCard) throw new Error("Missing tabs for G3 strip drag check");
           const gRect = groupedTabCard.getBoundingClientRect();
@@ -4233,7 +4233,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               );
               mainTsItem?.click();
               mainTsItem?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
-              await waitFor(() => visible('[data-terminal-tab] [role="tab"]').some((el) => el.textContent?.includes("main.ts")));
+              await waitFor(() => visible('[data-terminal-tab] [data-closable-tab-trigger]').some((el) => el.textContent?.includes("main.ts")));
               const openedStandaloneTab = terminalPanels().length === 1;
               const noDoubleClickErrorToast = getStore(toastStore).filter((t) => t.type === "error").length === errorToastsBefore;
 
@@ -4377,7 +4377,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               // click on another file opens beside it, and the one after reuses
               // that preview — from the main sidebar (Tab target) and from the
               // terminal's docked explorer.
-              const tabNames = () => visible('[data-terminal-tab] [role="tab"]').map((el) => el.textContent ?? "");
+              const tabNames = () => visible('[data-terminal-tab] [data-closable-tab-trigger]').map((el) => el.textContent ?? "");
               const hasTab = (name) => tabNames().some((text) => text.includes(name));
               const treeItem = (root, name) =>
                 [...(root?.querySelectorAll('[role="treeitem"]') ?? [])].find((el) => el.textContent?.includes(name));
@@ -4426,7 +4426,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               // beside the pane rather than replacing the kept file.
               visible('[data-testid="terminal-explorer-sidebar-toggle"]')[0]?.click();
               await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]').length === 0);
-              visible("[data-terminal-tab] [role=\"tab\"]").find((el) => el.textContent?.includes("lib.ts"))?.click();
+              visible("[data-terminal-tab] [data-closable-tab-trigger]").find((el) => el.textContent?.includes("lib.ts"))?.click();
               await waitFor(() => terminalPanels().length === 1);
               const innerToggle = await waitFor(() => visible('[role="tabpanel"] [data-testid="terminal-file-pane-explorer-toggle"]')[0]);
               if (visible("[data-terminal-file-explorer-card]").length === 0) innerToggle?.click();
@@ -4879,7 +4879,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const warmedId = deferredAttaches()[0]?.sessionId;
           const warmedIndex = ids.indexOf(warmedId);
           const mark = resizeLog.length;
-          visible('[role="tab"]')[warmedIndex]?.click();
+          visible('[data-closable-tab-trigger]')[warmedIndex]?.click();
           await wait(700);
           check("showing a warmed tab tells its PTY nothing", () => warmedId && resizeLog.slice(mark).length === 0 && attachNudges.length === 0, () => JSON.stringify({ shown: warmedId, resizes: resizeLog.slice(mark), attachNudges }));
           check("and its emulator is not resized by the show", () => gridOf(warmedId) === `${warmedRow.cols}x${warmedRow.rows}`, () => JSON.stringify({ emulator: gridOf(warmedId), attached: `${warmedRow.cols}x${warmedRow.rows}` }));
@@ -4906,7 +4906,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           findField.value = wanted; findField.dispatchEvent(new Event("input", { bubbles: true }));
           const foundFirst = await until(wanted, 2000);
           check("find scrolls the view to a match far above the tail", () => foundFirst, () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
-          const tabs = () => visible('[role="tab"]');
+          const tabs = () => visible('[data-closable-tab-trigger]');
           const backToTail = async () => { [...document.querySelectorAll("button")].find((b) => b.textContent.includes("Latest output"))?.click(); await wait(400); };
           const awayAndBack = async (during) => {
             await backToTail();
@@ -5162,7 +5162,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             } catch { return null; }
           };
           await until(() => parentTabId() !== null && document.getElementById(`terminal-tab-${parentTabId()}`) !== null, 5000);
-          check("the restored parent's tab is found by its backend session id", () => parentTabId() !== null && document.getElementById(`terminal-tab-${parentTabId()}`) !== null, () => JSON.stringify({ strip: localStorage.getItem(`gitpulse.terminal.splitLayout:${REPO}`), tabs: [...document.querySelectorAll('[role="tab"]')].map((el) => el.id) }));
+          check("the restored parent's tab is found by its backend session id", () => parentTabId() !== null && document.getElementById(`terminal-tab-${parentTabId()}`) !== null, () => JSON.stringify({ strip: localStorage.getItem(`gitpulse.terminal.splitLayout:${REPO}`), tabs: [...document.querySelectorAll('[data-closable-tab-trigger]')].map((el) => el.id) }));
           document.getElementById(`terminal-tab-${parentTabId()}`)?.click();
           await until(() => parentCalls().length > 0, 8000);
           await wait(800);

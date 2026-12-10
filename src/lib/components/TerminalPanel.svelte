@@ -239,6 +239,9 @@
     type TabStripDropMode,
   } from "../terminal/splitTree";
   import ScrollCue from "./ScrollCue.svelte";
+  import ClosableTabBar from "./ClosableTabBar.svelte";
+  import ClosableTabItem from "./ClosableTabItem.svelte";
+  import { focusToolbarAfterClose, queryToolbarTriggers } from "../dom/tablist";
   import LauncherIcon from "./LauncherIcon.svelte";
   import RepoLogo from "./RepoLogo.svelte";
   import {
@@ -4350,6 +4353,22 @@
       return;
     }
     if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+    if (event.key === "Delete" || event.key === "Backspace") {
+      const opener = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+      const targetTabId =
+        opener?.closest("[data-terminal-tab]")?.getAttribute("data-terminal-tab") ?? activeId;
+      if (!targetTabId) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const triggers = queryToolbarTriggers(tabScroller);
+      const closedIndex = Math.max(0, triggers.findIndex((el) => el === opener));
+      const outcome = await requestClose(targetTabId);
+      if (outcome === "closed") {
+        await tick();
+        focusToolbarAfterClose(tabScroller, closedIndex);
+      }
+      return;
+    }
     const id = terminalTabDestination(tabState, event.key);
     if (!id) return;
     event.preventDefault();
@@ -5538,11 +5557,9 @@
         {@const isRenamingThisTab = inlineRenameTabId === tab.id && inlineRenameSurface === "tab"}
         {@const canOpenInSplit = tabState.tabs.length >= 2 && (splitRoot ? !inActiveSplitGroup : !isActiveTab) && leafPaneIds(splitRoot).length < MAX_SPLIT_PANES}
         {@const stripHint = tabStripDropHint?.tabId === tab.id ? tabStripDropHint.mode : null}
-        <!-- Justified: this wrapper only receives pointer gestures (context menu,
-             drag-and-drop reorder); the focusable controls are the buttons inside
-             it, so the wrapper itself must not take focus or a role. -->
-        <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div
+        <ClosableTabItem
+          label={tabLabel(tab)}
+          active={isActiveTab}
           data-terminal-tab={tab.id}
           data-group-id={groupMeta?.group.id}
           data-active={isActiveTab ? "true" : "false"}
@@ -5635,123 +5652,116 @@
               : groupMeta
                 ? 'bg-surface/35 border-border/35 text-textMuted hover:bg-surface/70 hover:text-textPrimary'
                 : 'bg-transparent border-transparent text-textMuted hover:bg-surface/70 hover:text-textPrimary'}"
-        >
-          {#if stripHint === "before"}
-            <span
-              aria-hidden="true"
-              data-testid="terminal-tab-drop-before"
-              class="pointer-events-none absolute -left-[3px] top-0.5 bottom-0.5 w-0.5 rounded-full bg-accent"
-              style:z-index={LAYERS.STICKY}
-            ></span>
-          {:else if stripHint === "after"}
-            <span
-              aria-hidden="true"
-              data-testid="terminal-tab-drop-after"
-              class="pointer-events-none absolute -right-[3px] top-0.5 bottom-0.5 w-0.5 rounded-full bg-accent"
-              style:z-index={LAYERS.STICKY}
-            ></span>
-          {/if}
-          {#if isActiveTab}
-            <span aria-hidden="true" class="w-0.5 h-3.5 rounded-full bg-accent shrink-0"></span>
-          {/if}
-          {#if isRenamingThisTab}
-            <input
-              bind:this={inlineRenameInput}
-              bind:value={inlineRenameDraft}
-              data-inline-rename
-              data-testid="terminal-inline-rename-input"
-              aria-label="Rename terminal tab"
-              maxlength="64"
-              class="gp-field h-6 px-1.5 py-0 min-w-20 w-36 text-micro"
-              onpointerdown={(event) => event.stopPropagation()}
-              onclick={(event) => event.stopPropagation()}
-              onkeydown={(event) => {
-                if (isImeComposition(event)) return;
-                event.stopPropagation();
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  commitInlineRename(tab.id, true);
-                } else if (event.key === "Escape") {
-                  event.preventDefault();
-                  cancelInlineRename(true);
-                }
-              }}
-              onblur={() => commitInlineRename(tab.id)}
-            />
-          {/if}
-          <button
-            type="button"
-            role="tab"
-            id={`terminal-tab-${tab.id}`}
-            aria-controls={`terminal-pane-${tab.id}`}
-            aria-selected={isActiveTab}
-            tabindex={isActiveTab ? 0 : -1}
-            draggable={!isRenamingThisTab}
-            ondragstart={(event) => {
+          triggerClass="terminal-tab-label truncate {isRenamingThisTab ? 'hidden' : ''}"
+          triggerProps={{
+            id: `terminal-tab-${tab.id}`,
+            "aria-controls": `terminal-pane-${tab.id}`,
+            draggable: !isRenamingThisTab,
+            ondragstart: (event) => {
               draggedGroupId = null;
               draggedTabId = tab.id;
               event.dataTransfer?.setData("application/x-waylode-terminal-tab", tab.id);
               if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
-            }}
-            ondragend={() => {
+            },
+            ondragend: () => {
               draggedTabId = null;
               draggedGroupId = null;
               tabDropHint = null;
               tabStripDropHint = null;
-            }}
-            class="terminal-tab-label truncate"
-            class:hidden={isRenamingThisTab}
-            onclick={(event) => {
-              if (event.altKey && (splitRoot ? !inActiveSplitGroup : !isActiveTab)) {
-                openTabInSplit(tab.id);
-                return;
-              }
-              selectTab(tab.id);
-            }}
-            ondblclick={() => startInlineRename(tab.id, "tab")}
-            onkeydown={handleTabKey}
-            title={`${launcherLabel(tab.launcher)} — ${display.fullTitle}${groupMeta ? ` (${groupMeta.label} #${groupMeta.slot}${isActiveTab ? ", active" : ""})` : isActiveTab ? " (Active)" : ""}${tab.pinned ? " · Pinned in split" : ""}${canOpenInSplit ? " · Drag to reorder · Alt+Drag or Alt+Click to split · Right-click for options" : " · Drag to reorder · Right-click for options"}`}
-          >
-            <LauncherIcon kind={tab.launcher} size={12} class="mr-1 align-[-2px]" />{#if splitSlot}<span aria-hidden="true" data-testid="terminal-tab-split-slot" class="inline-flex items-center justify-center min-w-3.5 h-3.5 px-1 mr-1 rounded text-micro tabular-nums align-[1px] {isActiveTab ? 'bg-accent/15 text-accent border border-accent/65 font-semibold' : 'bg-surfaceHover text-textMuted border border-border/65'}">{splitSlot}</span>{/if}{#if tab.pinned}<span aria-hidden="true" data-testid="terminal-tab-pinned-icon" class="inline-flex mr-1 align-[-1px] text-accent"><Pin size={10} /></span>{/if}{#if isTabProtected(tab.id)}<span data-testid="terminal-tab-protected-icon" class="inline-flex mr-1 align-[-1px] text-textMuted" role="img" aria-label="Protected from batch close" title="Protected from batch close"><Lock size={10} /></span>{/if}{#if unread.has(tab.id)}<span aria-label="Unread output" class="text-accent">● </span>{/if}{#if tab.parentSessionId}<span class="text-accent mr-0.5" data-testid="terminal-tab-child-badge" title={parentTitleForTab(tab) ? `Child of ${parentTitleForTab(tab)}` : "Child session spawned by parent agent"}>↳</span>{/if}{tabLabel(tab)}{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}{#if gate}<span class="text-warn" data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>{/if}{/if}{#if isolationReducedBadge(tabIsolation[tab.id])}{@const reduced = isolationReducedBadge(tabIsolation[tab.id])}{#if reduced}<span class="text-warn" data-testid="terminal-tab-isolation-reduced" title={reduced.title}> · {reduced.label}</span>{/if}{/if}{#if tabStatuses[tab.id] === "exited"}<span class="text-textMuted"> · Ended</span>{:else if tabStatuses[tab.id] === "error"}<span class="text-danger"> · Error</span>{:else if oscStatusBadge(effectiveAgentStatuses[tab.id])}{@const badge = oscStatusBadge(effectiveAgentStatuses[tab.id])}{#if badge}<span class={badge.cls} data-testid="terminal-tab-osc-status" title={effectiveAgentStatuses[tab.id]?.detail ?? badge.label}> · {badge.label}</span>{/if}{/if}
-          </button>
-          {#if canOpenInSplit}
+            },
+            title: `${launcherLabel(tab.launcher)} — ${display.fullTitle}${groupMeta ? ` (${groupMeta.label} #${groupMeta.slot}${isActiveTab ? ", active" : ""})` : isActiveTab ? " (Active)" : ""}${tab.pinned ? " · Pinned in split" : ""}${canOpenInSplit ? " · Drag to reorder · Alt+Drag or Alt+Click to split · Right-click for options" : " · Drag to reorder · Right-click for options"}`,
+          }}
+          onclick={(event) => {
+            if (event.altKey && (splitRoot ? !inActiveSplitGroup : !isActiveTab)) {
+              openTabInSplit(tab.id);
+              return;
+            }
+            selectTab(tab.id);
+          }}
+          ondblclick={() => startInlineRename(tab.id, "tab")}
+          onTriggerKeydown={handleTabKey}
+        >
+          {#snippet before()}
+            {#if stripHint === "before"}
+              <span
+                aria-hidden="true"
+                data-testid="terminal-tab-drop-before"
+                class="pointer-events-none absolute -left-[3px] top-0.5 bottom-0.5 w-0.5 rounded-full bg-accent"
+                style:z-index={LAYERS.STICKY}
+              ></span>
+            {:else if stripHint === "after"}
+              <span
+                aria-hidden="true"
+                data-testid="terminal-tab-drop-after"
+                class="pointer-events-none absolute -right-[3px] top-0.5 bottom-0.5 w-0.5 rounded-full bg-accent"
+                style:z-index={LAYERS.STICKY}
+              ></span>
+            {/if}
+            {#if isActiveTab}
+              <span aria-hidden="true" class="w-0.5 h-3.5 rounded-full bg-accent shrink-0"></span>
+            {/if}
+            {#if isRenamingThisTab}
+              <input
+                bind:this={inlineRenameInput}
+                bind:value={inlineRenameDraft}
+                data-inline-rename
+                data-testid="terminal-inline-rename-input"
+                aria-label="Rename terminal tab"
+                maxlength="64"
+                class="gp-field h-6 px-1.5 py-0 min-w-20 w-36 text-micro"
+                onpointerdown={(event) => event.stopPropagation()}
+                onclick={(event) => event.stopPropagation()}
+                onkeydown={(event) => {
+                  if (isImeComposition(event)) return;
+                  event.stopPropagation();
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    commitInlineRename(tab.id, true);
+                  } else if (event.key === "Escape") {
+                    event.preventDefault();
+                    cancelInlineRename(true);
+                  }
+                }}
+                onblur={() => commitInlineRename(tab.id)}
+              />
+            {/if}
+          {/snippet}
+          <LauncherIcon kind={tab.launcher} size={12} class="mr-1 align-[-2px]" />{#if splitSlot}<span aria-hidden="true" data-testid="terminal-tab-split-slot" class="inline-flex items-center justify-center min-w-3.5 h-3.5 px-1 mr-1 rounded text-micro tabular-nums align-[1px] {isActiveTab ? 'bg-accent/15 text-accent border border-accent/65 font-semibold' : 'bg-surfaceHover text-textMuted border border-border/65'}">{splitSlot}</span>{/if}{#if tab.pinned}<span aria-hidden="true" data-testid="terminal-tab-pinned-icon" class="inline-flex mr-1 align-[-1px] text-accent"><Pin size={10} /></span>{/if}{#if isTabProtected(tab.id)}<span data-testid="terminal-tab-protected-icon" class="inline-flex mr-1 align-[-1px] text-textMuted" role="img" aria-label="Protected from batch close" title="Protected from batch close"><Lock size={10} /></span>{/if}{#if unread.has(tab.id)}<span aria-label="Unread output" class="text-accent">● </span>{/if}{#if tab.parentSessionId}<span class="text-accent mr-0.5" data-testid="terminal-tab-child-badge" title={parentTitleForTab(tab) ? `Child of ${parentTitleForTab(tab)}` : "Child session spawned by parent agent"}>↳</span>{/if}{tabLabel(tab)}{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}{#if gate}<span class="text-warn" data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>{/if}{/if}{#if isolationReducedBadge(tabIsolation[tab.id])}{@const reduced = isolationReducedBadge(tabIsolation[tab.id])}{#if reduced}<span class="text-warn" data-testid="terminal-tab-isolation-reduced" title={reduced.title}> · {reduced.label}</span>{/if}{/if}{#if tabStatuses[tab.id] === "exited"}<span class="text-textMuted"> · Ended</span>{:else if tabStatuses[tab.id] === "error"}<span class="text-danger"> · Error</span>{:else if oscStatusBadge(effectiveAgentStatuses[tab.id])}{@const badge = oscStatusBadge(effectiveAgentStatuses[tab.id])}{#if badge}<span class={badge.cls} data-testid="terminal-tab-osc-status" title={effectiveAgentStatuses[tab.id]?.detail ?? badge.label}> · {badge.label}</span>{/if}{/if}
+          {#snippet actions()}
+            {#if canOpenInSplit}
+              <button
+                type="button"
+                class="terminal-tab-open-split gp-icon-btn opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-accent"
+                data-size="sm"
+                data-testid="terminal-tab-open-in-split"
+                onclick={(event) => {
+                  event.stopPropagation();
+                  openTabInSplit(tab.id);
+                }}
+                aria-label={`Open ${tabLabel(tab)} in split`}
+                title={`Open ${tabLabel(tab)} side-by-side in split (Alt+Click)`}
+              >
+                <Columns2 size={11} aria-hidden="true" />
+              </button>
+            {/if}
             <button
               type="button"
-              class="terminal-tab-open-split gp-icon-btn opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-accent"
+              class="gp-icon-btn opacity-50 group-hover:opacity-100 focus-visible:opacity-100 hover:text-danger"
               data-size="sm"
-              data-testid="terminal-tab-open-in-split"
-              onclick={(event) => {
-                event.stopPropagation();
-                openTabInSplit(tab.id);
-              }}
-              aria-label={`Open ${tabLabel(tab)} in split`}
-              title={`Open ${tabLabel(tab)} side-by-side in split (Alt+Click)`}
+              onclick={() => void requestClose(tab.id)}
+              aria-label={`Close ${tabLabel(tab)}`}
+              title="Close this session ({shortcutTextLabel('⌃⇧W', $hostPlatform.os)}) — the process is terminated"
             >
-              <Columns2 size={11} />
+              <X size={11} aria-hidden="true" />
             </button>
-          {/if}
-          <button
-            type="button"
-            class="gp-icon-btn opacity-50 group-hover:opacity-100 focus-visible:opacity-100 hover:text-danger"
-            data-size="sm"
-            onclick={() => void requestClose(tab.id)}
-            aria-label={`Close ${tabLabel(tab)}`}
-            title="Close this session ({shortcutTextLabel('⌃⇧W', $hostPlatform.os)}) — the process is terminated"
-          >
-            <X size={11} />
-          </button>
-        </div>
+          {/snippet}
+        </ClosableTabItem>
       {/snippet}
-      <!-- Justified: role=tablist is a container here, not a widget that takes focus;
-           the focusable items are the tab buttons inside it. Its drag handlers only
-           accept a drop on the empty strip (event.target === currentTarget). -->
-      <!-- svelte-ignore a11y_interactive_supports_focus -->
-      <div
-        bind:this={tabScroller}
+      <ClosableTabBar
+        bind:element={tabScroller}
         data-terminal-tab-scroller
         data-crowded={crowdedTabStrip(tabState.tabs.length) ? "true" : "false"}
         class="terminal-tab-scroller h-full flex items-stretch gap-1 overflow-x-auto overflow-y-hidden"
-        role="tablist"
         aria-label="Terminal sessions"
         ondragover={(event) => {
           if (event.target !== event.currentTarget) return;
@@ -5796,6 +5806,8 @@
           {@const groupAtt = groupAttentions[segment.group.id]}
           {@const groupDropHint = tabStripDropHint?.groupId === segment.group.id ? tabStripDropHint.mode : null}
           <div
+            role="group"
+            aria-label={segLabel}
             data-testid="terminal-tab-group"
             data-group-id={segment.group.id}
             data-group-active={isGroupActive ? "true" : "false"}
@@ -6065,7 +6077,7 @@
           <span>Detach</span>
         </div>
       {/if}
-      </div>
+      </ClosableTabBar>
       <ScrollCue target={tabScroller} axis="x" />
       </div>
 
@@ -8521,12 +8533,12 @@
     container-type: inline-size;
     container-name: terminal-strip;
   }
-  .terminal-tab-scroller {
+  .terminal-strip-row :global(.terminal-tab-scroller) {
     overscroll-behavior-x: contain;
     scrollbar-width: thin;
   }
-  .terminal-tab-label { max-width: 14rem; }
-  [data-crowded="true"] .terminal-tab-label { max-width: 7rem; }
+  .terminal-strip-row :global(.terminal-tab-label) { max-width: 14rem; }
+  .terminal-strip-row :global([data-crowded="true"] .terminal-tab-label) { max-width: 7rem; }
   @container terminal-strip (max-width: 520px) {
     /* Broadcast keeps its icon and title; its word returns while it is on. */
     .terminal-launcher-label,
@@ -8541,7 +8553,7 @@
       white-space: nowrap;
       border: 0;
     }
-    .terminal-tab-scroller[data-crowded="true"] .terminal-tab-label {
+    .terminal-strip-row :global(.terminal-tab-scroller[data-crowded="true"] .terminal-tab-label) {
       max-width: 4rem;
     }
     /* Room for the tabs themselves. Each tab's inline "open in split" is an
@@ -8549,7 +8561,7 @@
        do the same. The Follow toggle is the Agents section's Follow edits.
        Both split buttons stay: a narrow dock stacks panes with Split down,
        and still splits right on purpose. */
-    .terminal-tab-label { max-width: 7rem; }
+    .terminal-strip-row :global(.terminal-tab-label) { max-width: 7rem; }
     .terminal-tab-open-split,
     .terminal-follow-agent:not([aria-pressed="true"]) {
       display: none;
