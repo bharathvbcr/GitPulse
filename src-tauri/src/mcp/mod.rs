@@ -5705,15 +5705,125 @@ fn with_current_board_status<'a>(name: &str, arguments: &'a Value) -> std::borro
     std::borrow::Cow::Borrowed(arguments)
 }
 
+fn record_mcp_tool_call(
+    canonical_name: &str,
+    requested_name: &str,
+    arguments: &Value,
+    outcome: crate::ledger::Outcome,
+    duration_ms: i64,
+    error: Option<&str>,
+) {
+    let raw_repo = arguments
+        .get("repo_path")
+        .and_then(Value::as_str)
+        .or_else(|| arguments.get("worktree_path").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(raw_repo) = raw_repo else {
+        return;
+    };
+    if !std::path::Path::new(raw_repo).exists() {
+        return;
+    }
+    let address = crate::ledger::bindings::repository_address(raw_repo).ok();
+    let ledger_repo = address
+        .as_ref()
+        .map(|a| a.anchor.clone())
+        .unwrap_or_else(|| raw_repo.to_string());
+    let worktree_path = address
+        .as_ref()
+        .and_then(|a| (a.worktree != a.anchor).then(|| a.worktree.clone()));
+    let task_id = address.and_then(|a| {
+        crate::ledger::bindings::resolve(&a.anchor, &a.worktree)
+            .ok()
+            .flatten()
+    });
+
+    // Build a bounded arguments summary; `ledger::prepare` redacts all secrets
+    // and enforces field size caps before SQLite insertion.
+    let mut args_summary = serde_json::to_string(arguments).unwrap_or_else(|_| "{}".to_string());
+    const MAX_ARGS_SUMMARY_BYTES: usize = 2048;
+    if args_summary.len() > MAX_ARGS_SUMMARY_BYTES {
+        let mut end = MAX_ARGS_SUMMARY_BYTES;
+        while end > 0 && !args_summary.is_char_boundary(end) {
+            end -= 1;
+        }
+        args_summary.truncate(end);
+        args_summary.push_str("...[truncated]");
+    }
+    let mut detail = serde_json::Map::new();
+    detail.insert("tool".to_string(), json!(canonical_name));
+    if requested_name != canonical_name {
+        detail.insert("requested_tool".to_string(), json!(requested_name));
+    }
+    detail.insert("arguments_summary".to_string(), json!(args_summary));
+    if let Some(err) = error {
+        detail.insert("error".to_string(), json!(err));
+    }
+
+    let _ = crate::ledger::record(crate::ledger::Draft {
+        repo_path: ledger_repo,
+        worktree_path,
+        actor_kind: Some(crate::ledger::ActorKind::Agent),
+        actor_id: Some("waylode-mcp".to_string()),
+        session_id: arguments
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        task_id,
+        action: "mcp.tool_call".to_string(),
+        object: Some(canonical_name.to_string()),
+        argv_json: None,
+        outcome: Some(outcome),
+        verdict_json: None,
+        before_ref: None,
+        after_ref: None,
+        duration_ms: Some(duration_ms),
+        detail_json: Some(Value::Object(detail).to_string()),
+        event_stamp: None,
+    });
+}
+
 pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String> {
-    // Read an alias as the listed name before anything keys on it: schema
-    // validation is skipped for a name the catalog does not list, so mapping
-    // later would let an aliased call past it.
+    let started = std::time::Instant::now();
     let canonical = canonical_tool_name(requested);
     let name = canonical.as_ref();
     if let Some(refusal) = crate::tool_config::mcp_tool_refusal(name) {
+        let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        record_mcp_tool_call(
+            name,
+            requested,
+            arguments,
+            crate::ledger::Outcome::Blocked,
+            duration_ms,
+            Some(&refusal),
+        );
         return Err(refusal);
     }
+    let result = handle_tool_call_inner(requested, name, arguments);
+    let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    match &result {
+        Ok(_) => record_mcp_tool_call(
+            name,
+            requested,
+            arguments,
+            crate::ledger::Outcome::Ok,
+            duration_ms,
+            None,
+        ),
+        Err(err) => record_mcp_tool_call(
+            name,
+            requested,
+            arguments,
+            crate::ledger::Outcome::Failed,
+            duration_ms,
+            Some(err),
+        ),
+    }
+    result
+}
+
+fn handle_tool_call_inner(requested: &str, name: &str, arguments: &Value) -> Result<Value, String> {
     let arguments = &*with_current_board_status(name, arguments);
     // The schema refuses what it can say (bounds, enums, unknown keys); `parse`
     // then reads the accepted call into the tool's struct, and refuses what the

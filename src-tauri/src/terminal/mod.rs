@@ -12,6 +12,7 @@ use crate::engine::process::{
 use crate::harness::{guard_command, PolicyVerdict};
 use crate::ipc_error::CommandError;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+pub mod command_audit;
 pub mod console_context;
 mod cursor_query;
 pub mod events;
@@ -514,7 +515,7 @@ impl OutputMessageCounters {
 /// Origin of a PTY write, used by the per-session input arbiter so only human
 /// keystrokes dismiss standing permission dialogs or latch active human drafts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InputOrigin {
+pub enum InputOrigin {
     Human,
     Orchestrator,
     // A peer wake is delivered through the Unix terminal host.
@@ -634,6 +635,8 @@ struct SessionEntry {
     /// Canonical repository root. `spawned.cwd` is where the process started,
     /// which may be a directory inside it.
     repo: std::path::PathBuf,
+    /// Per-session line accumulator for redacted `terminal.command` audit capture.
+    command_audit: Arc<Mutex<command_audit::CommandLineAccumulator>>,
     /// Where this session's keystrokes are written: one thread, in order, so a
     /// child that has stopped reading delays only its own input.
     input: Executor,
@@ -5599,6 +5602,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             isolation: effective_isolation.clone(),
         },
         repo: repo.clone(),
+        command_audit: Arc::new(Mutex::new(command_audit::CommandLineAccumulator::new())),
         input,
         geometry,
         events: events.clone(),
@@ -6595,7 +6599,7 @@ pub(in crate::terminal) fn engine_write_pty_bytes_with_origin(
             data.len()
         ));
     }
-    let (writer, dead, telemetry) = {
+    let (writer, dead, telemetry, master, command_audit, repo, shell) = {
         let guard = engine.lock_sessions();
         guard
             .get(session_id)
@@ -6604,11 +6608,29 @@ pub(in crate::terminal) fn engine_write_pty_bytes_with_origin(
                     session.writer.clone(),
                     session.dead.clone(),
                     session.telemetry.clone(),
+                    session.master.clone(),
+                    session.command_audit.clone(),
+                    session.repo.to_string_lossy().into_owned(),
+                    session.spawned.shell.clone(),
                 )
             })
             .ok_or_else(|| format!("Terminal session '{session_id}' not found"))?
     };
     note_erase_input(data);
+    // Capture submitted command lines only while slave TTY echo is enabled.
+    let echo_enabled = command_audit::pty_echo_enabled(&master);
+    let captured_commands = command_audit
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .feed(data, origin, echo_enabled);
+    for cmd in captured_commands {
+        command_audit::record_terminal_command(
+            repo.clone(),
+            shell.clone(),
+            session_id.to_string(),
+            cmd,
+        );
+    }
     // Only human keystrokes dismiss a standing permission dialog; agent/peer
     // writes are already refused while one is open and must never clear it.
     if origin == InputOrigin::Human && input_answers_prompt(data) {
@@ -7174,7 +7196,7 @@ pub(in crate::terminal) mod engine {
     pub(in crate::terminal) use super::{
         engine_hosted_session_snapshot as hosted_session_snapshot,
         engine_session_telemetry as session_telemetry, engine_start_unobserved as start_unobserved,
-        engine_write_pty_bytes as write_pty_bytes,
+        engine_write_pty_bytes_with_origin as write_pty_bytes_with_origin,
     };
 }
 

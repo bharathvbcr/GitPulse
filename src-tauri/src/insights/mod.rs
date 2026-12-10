@@ -1468,6 +1468,8 @@ fn complete_snapshot_with_codeintel(
                 error: error.to_string(),
                 error_code: error.code.to_string(),
                 freshness: crate::ledger::Freshness::unavailable(error.to_string()),
+                integrity: None,
+                storage_cap_warning: None,
             },
         };
         (ledger, elapsed_ms(ledger_began))

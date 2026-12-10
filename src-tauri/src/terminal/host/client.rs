@@ -956,6 +956,7 @@ impl HostClient {
             .call(
                 Request::Write {
                     session: session.to_owned(),
+                    origin: Some(crate::terminal::command_audit::origin_label(origin).to_string()),
                 },
                 bytes,
                 CALL_DEADLINE,
@@ -2166,6 +2167,7 @@ impl Inner {
             if !answering {
                 let request = Request::Write {
                     session: session.to_owned(),
+                    origin: None,
                 };
                 if let Err(error) = conn.send(request, &report, None) {
                     log::warn!(target: "terminal", "a hosted terminal's cursor report was not sent: {error}");

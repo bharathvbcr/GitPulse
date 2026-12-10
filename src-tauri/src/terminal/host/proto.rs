@@ -60,6 +60,8 @@ pub enum Request {
     /// The payload is the bytes to type.
     Write {
         session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
     },
     Resize {
         session: String,
@@ -445,6 +447,7 @@ mod tests {
             id: 7,
             request: Request::Write {
                 session: "term-1-a".into(),
+                origin: None,
             },
         };
         write_frame(&mut wire, &envelope, b"\x1b[A\xff").unwrap();
