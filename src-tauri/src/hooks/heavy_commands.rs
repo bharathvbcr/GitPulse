@@ -229,9 +229,10 @@ pub(super) const ROWS: &[Row] = &[
     },
 ];
 
-/// A program that makes the rest of its line exempt: the heavy-lane holder
-/// runs its command through it, so the lane is already booked.
-const HOLDERS: &[&str] = &["mac_heavy.sh"];
+/// Basename of the host heavy-lane wrapper script. Exemption requires a
+/// verified trusted wrapper path (`heavy_lane::is_trusted_wrapper_path`),
+/// never a basename-only match.
+const HOLDERS: &[&str] = &[super::heavy_lane::WRAPPER_NAME];
 
 /// Shells whose `-c` operand is a command line of its own.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh"];
@@ -566,7 +567,16 @@ fn classify_words(words: &[String], depth: usize, out: &mut Classified) {
         }
         let base = base_name(word);
         if HOLDERS.contains(&base) {
-            return;
+            if super::heavy_lane::is_trusted_wrapper_path(word) {
+                return;
+            }
+            // Untrusted or relative `mac_heavy.sh`: do not exempt; treat it as
+            // an ordinary command wrapper and keep classifying its arguments.
+            at = skip_options(words, at + 1, &[]);
+            if words.get(at).is_some_and(|w| w == "--") {
+                at += 1;
+            }
+            continue;
         }
         let wrapper = WRAPPERS.iter().find(|w| {
             w.name == base
@@ -597,17 +607,28 @@ fn classify_words(words: &[String], depth: usize, out: &mut Classified) {
         program
     };
     if SHELLS.contains(&program) {
-        if args
-            .first()
-            .is_some_and(|first| HOLDERS.contains(&base_name(first)))
-        {
-            return;
-        }
         if let Some(script) = shell_script(args) {
             if depth < MAX_SHELL_DEPTH {
                 scan(script, depth + 1, out);
             } else {
                 out.unreadable = true;
+            }
+        } else if let Some(script_idx) = shell_script_file_index(args) {
+            let script_path = &args[script_idx];
+            if HOLDERS.contains(&base_name(script_path)) {
+                if super::heavy_lane::is_trusted_wrapper_path(script_path) {
+                    return;
+                }
+                if depth < MAX_SHELL_DEPTH {
+                    let rest = &args[script_idx + 1..];
+                    let mut start = skip_options(rest, 0, &[]);
+                    if rest.get(start).is_some_and(|w| w == "--") {
+                        start += 1;
+                    }
+                    classify_words(&rest[start..], depth + 1, out);
+                } else {
+                    out.unreadable = true;
+                }
             }
         }
     }
@@ -852,6 +873,28 @@ fn shell_script(args: &[String]) -> Option<&str> {
         if word.starts_with('-') && word.contains('c') {
             return args.get(i + values).map(String::as_str);
         }
+        i += values;
+    }
+    None
+}
+
+/// Index of the script-file operand passed to a shell invocation when `-c` is
+/// not used (for example `sh /tmp/mac_heavy.sh cargo test` or
+/// `sh -e /tmp/mac_heavy.sh cargo test`).
+fn shell_script_file_index(args: &[String]) -> Option<usize> {
+    let mut i = 0;
+    while let Some(word) = args.get(i) {
+        if word == "--" {
+            return (i + 1 < args.len()).then_some(i + 1);
+        }
+        if !(word.starts_with('-') || word.starts_with('+')) || word.len() < 2 {
+            return Some(i);
+        }
+        i += 1;
+        if word.starts_with("--") {
+            continue;
+        }
+        let values = word.chars().filter(|c| matches!(c, 'o' | 'O')).count();
         i += values;
     }
     None

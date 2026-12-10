@@ -340,8 +340,33 @@ fn the_holder_of_the_heavy_lane_passes_silently() {
     let mut g = severe(dir.path());
     g.exempt = true;
     assert!(judged("cargo test", &g).is_silent());
-    // And by the wrapper, with the label unset.
-    assert!(judged("mac_heavy.sh cargo test", &severe(dir.path())).is_silent());
+
+    // Relative or untrusted `mac_heavy.sh` paths must NOT bypass refusal.
+    for bypass in [
+        "mac_heavy.sh cargo test",
+        "/tmp/mac_heavy.sh cargo test",
+        "sh /tmp/mac_heavy.sh cargo test",
+    ] {
+        let out = judged(bypass, &severe(dir.path()));
+        assert_eq!(
+            decision_of(&out),
+            Some(PermissionDecision::Deny),
+            "untrusted wrapper must be refused under severe load: {bypass}"
+        );
+    }
+
+    // An unbacked MAC_HEAVY_LABEL (no verified active lock) must NOT exempt.
+    let serial = crate::test_support::env::env_serial();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set("HOME", &home)
+        .set("XDG_CONFIG_HOME", home.join(".config"))
+        .set("MAC_HEAVY_LABEL", "unverified");
+    assert!(
+        !is_heavy_lane_exempt(),
+        "unbacked MAC_HEAVY_LABEL must not grant exemption"
+    );
 }
 
 #[test]

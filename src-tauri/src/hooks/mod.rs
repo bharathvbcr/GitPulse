@@ -59,6 +59,7 @@ use crate::insights::{self, same_path, CollisionRisk, InsightsSnapshot};
 pub mod advisory_once;
 pub mod deliver;
 mod heavy_commands;
+pub(crate) mod heavy_lane;
 pub mod lease_env;
 #[cfg(unix)]
 pub mod lease_wrapper;
