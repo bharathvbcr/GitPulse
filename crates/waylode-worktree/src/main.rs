@@ -40,9 +40,10 @@ use waylode_lib::engine::worktree::{
 };
 use waylode_lib::ipc_error::CommandError;
 use waylode_worktree::build_cache::{
-    inspect_or_prune_cache, resolve_build_cache_dir, resolve_repo_build_cache_dir,
-    resolve_waylode_rustc_bin, ENV_BUILD_CACHE_DIR, ENV_WORKTREE_ROOT, LEGACY_ENV_BUILD_CACHE_DIR,
-    LEGACY_ENV_WORKTREE_ROOT,
+    inspect_or_prune_cache, resolve_build_cache_dir, resolve_max_cache_bytes,
+    resolve_repo_build_cache_dir, resolve_waylode_rustc_bin, spawn_background_prune,
+    ENV_BUILD_CACHE_DIR, ENV_BUILD_CACHE_MAX_BYTES, ENV_WORKTREE_ROOT, LEGACY_ENV_BUILD_CACHE_DIR,
+    LEGACY_ENV_BUILD_CACHE_MAX_BYTES, LEGACY_ENV_WORKTREE_ROOT,
 };
 use waylode_worktree::campaign_formal::{
     audit_repo_campaign, CampaignController, LaneRole, LeaseMode, LeaseScope,
@@ -172,9 +173,10 @@ SUBCOMMANDS:
       -- <cargo args...> Cargo subcommand and flags (defaults to: build)
 
     cache-stats          Inspect or prune <git-common-dir>/gitpulse/build-cache
-      --repo <path>      Repository checkout path (required)
-      --prune            Evict oldest blobs and invalidated manifests above --max-bytes
-      --max-bytes <n>    Maximum retained blob bytes when --prune is set (default: 4 GiB)
+      --repo <path>      Repository checkout path (required unless --cache-dir is set)
+      --cache-dir <dir>  Explicit build-cache directory to inspect or prune
+      --prune            Evict oldest entries and stale temp files above --max-bytes
+      --max-bytes <n>    Maximum retained cache bytes when --prune is set (default: WAYLODE_BUILD_CACHE_MAX_BYTES or 4 GiB)
 
     campaign             Enforce formal multi-lane leases, SHA-256 BULLETIN & sole-integrator commits
       --repo <path>      Repository checkout path (required)
@@ -343,7 +345,8 @@ enum Subcommand {
         cargo_args: Vec<String>,
     },
     CacheStats {
-        repo: String,
+        repo: Option<String>,
+        cache_dir: Option<String>,
         prune: bool,
         max_bytes: Option<u64>,
     },
@@ -901,12 +904,16 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
         }
         "cache-stats" => {
             let mut repo = None;
+            let mut cache_dir = None;
             let mut prune = false;
             let mut max_bytes = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--repo" => repo = Some(take_val(rest, &mut i, "--repo").map_err(map_err)?),
+                    "--cache-dir" => {
+                        cache_dir = Some(take_val(rest, &mut i, "--cache-dir").map_err(map_err)?)
+                    }
                     "--prune" => prune = true,
                     "--max-bytes" => {
                         let raw = take_val(rest, &mut i, "--max-bytes").map_err(map_err)?;
@@ -921,8 +928,15 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                 }
                 i += 1;
             }
+            if repo.is_none() && cache_dir.is_none() {
+                return Err((
+                    json_mode,
+                    "missing required flag --repo (or --cache-dir) for `cache-stats`".to_string(),
+                ));
+            }
             Subcommand::CacheStats {
-                repo: require_flag(repo, "--repo", "cache-stats").map_err(map_err)?,
+                repo,
+                cache_dir,
                 prune,
                 max_bytes,
             }
@@ -1946,6 +1960,8 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 "MACOSX_DEPLOYMENT_TARGET",
                 "PKG_CONFIG_PATH",
                 "LIBCLANG_PATH",
+                ENV_BUILD_CACHE_MAX_BYTES,
+                LEGACY_ENV_BUILD_CACHE_MAX_BYTES,
             ] {
                 if let Ok(val) = std::env::var(inherited_key) {
                     if !val.trim().is_empty() {
@@ -1966,6 +1982,9 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             .map_err(CommandError::into_message)?;
 
             let after = inspect_or_prune_cache(&cache_dir, false, None)?;
+            if after.total_cache_bytes > resolve_max_cache_bytes(None) {
+                spawn_background_prune(&cache_dir, Some(Path::new(&repo)));
+            }
             let stdout = output.stdout_text();
             let stderr = output.stderr_text();
             if !output.success {
@@ -1998,21 +2017,31 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 "cache_counters": after.counters,
                 "blob_count": after.blob_count,
                 "total_blob_bytes": after.total_blob_bytes,
+                "total_manifest_bytes": after.total_manifest_bytes,
+                "total_temp_bytes": after.total_temp_bytes,
+                "total_cache_bytes": after.total_cache_bytes,
                 "stdout": stdout,
                 "stderr": stderr,
             }))
         }
         Subcommand::CacheStats {
             repo,
+            cache_dir,
             prune,
             max_bytes,
         } => {
-            waylode_lib::repository_trust::require(Path::new(&repo))
-                .map_err(CommandError::into_message)?;
-            let family =
-                resolve_worktree_family(&repo, &repo).map_err(CommandError::into_message)?;
-            let cache_dir = resolve_build_cache_dir(&family.worktree)?;
-            let report = inspect_or_prune_cache(&cache_dir, prune, max_bytes)?;
+            let resolved_cache_dir = if let Some(repo_path) = repo {
+                waylode_lib::repository_trust::require(Path::new(&repo_path))
+                    .map_err(CommandError::into_message)?;
+                let family = resolve_worktree_family(&repo_path, &repo_path)
+                    .map_err(CommandError::into_message)?;
+                resolve_build_cache_dir(&family.worktree)?
+            } else if let Some(explicit_dir) = cache_dir {
+                PathBuf::from(explicit_dir)
+            } else {
+                return Err("missing --repo or --cache-dir for cache-stats".to_string());
+            };
+            let report = inspect_or_prune_cache(&resolved_cache_dir, prune, max_bytes)?;
             Ok(json!({
                 "ok": true,
                 "report": report,
@@ -2936,9 +2965,31 @@ mod tests {
             Invocation::Command {
                 json: true,
                 cmd: Subcommand::CacheStats {
-                    repo: "/tmp/repo".to_string(),
+                    repo: Some("/tmp/repo".to_string()),
+                    cache_dir: None,
                     prune: true,
                     max_bytes: Some(1_048_576),
+                }
+            }
+        );
+
+        let stats_dir = parse_cli(&vec_str(&[
+            "cache-stats",
+            "--cache-dir",
+            "/tmp/cache",
+            "--prune",
+            "--json",
+        ]))
+        .expect("cache-stats --cache-dir");
+        assert_eq!(
+            stats_dir,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::CacheStats {
+                    repo: None,
+                    cache_dir: Some("/tmp/cache".to_string()),
+                    prune: true,
+                    max_bytes: None,
                 }
             }
         );

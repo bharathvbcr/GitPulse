@@ -493,7 +493,7 @@ fn build_shares_zero_copy_artifacts_across_worktrees_and_enforces_stage2_dep_inv
         "expected both concurrent lanes to hit shared_calc from cache: c={par_c}, d={par_d}"
     );
 
-    // 4. `cache-stats` inspection + `--prune --max-bytes 1` bounded eviction.
+    // 4. `cache-stats` inspection + 60s safety grace window + `--prune --max-bytes 1` bounded eviction.
     let stats_before = run_cli_json_ok(&home, &["cache-stats", "--repo", anchor_str, "--json"]);
     assert!(stats_before["report"]["blob_count"].as_u64().unwrap_or(0) >= 2);
     assert!(
@@ -502,6 +502,54 @@ fn build_shares_zero_copy_artifacts_across_worktrees_and_enforces_stage2_dep_inv
             .unwrap_or(0)
             >= 2
     );
+    assert!(
+        stats_before["report"]["total_manifest_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+
+    // Fresh entries within the 60-second safety grace window must never be evicted.
+    let stats_grace = run_cli_json_ok(
+        &home,
+        &[
+            "cache-stats",
+            "--repo",
+            anchor_str,
+            "--prune",
+            "--max-bytes",
+            "1",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        stats_grace["report"]["pruned_blobs"].as_u64().unwrap_or(99),
+        0,
+        "fresh blobs within 60s safety grace window must be preserved: {stats_grace}"
+    );
+
+    // Backdate cached blobs and manifests past the 60-second safety grace window so
+    // `--prune --max-bytes 1` evicts them cleanly.
+    let cache_dir = PathBuf::from(
+        stats_before["report"]["cache_dir"]
+            .as_str()
+            .expect("cache_dir string"),
+    );
+    let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+    for sub in ["blobs", "direct"] {
+        let dir = cache_dir.join(sub);
+        if dir.is_dir() {
+            for shard in fs::read_dir(&dir).unwrap().flatten() {
+                if shard.path().is_dir() {
+                    for entry in fs::read_dir(shard.path()).unwrap().flatten() {
+                        if let Ok(file) = fs::OpenOptions::new().write(true).open(entry.path()) {
+                            let _ = file.set_modified(old_mtime);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let stats_pruned = run_cli_json_ok(
         &home,
@@ -528,6 +576,12 @@ fn build_shares_zero_copy_artifacts_across_worktrees_and_enforces_stage2_dep_inv
     );
     assert!(
         stats_pruned["report"]["total_blob_bytes"]
+            .as_u64()
+            .unwrap_or(99)
+            <= 1
+    );
+    assert!(
+        stats_pruned["report"]["total_cache_bytes"]
             .as_u64()
             .unwrap_or(99)
             <= 1
@@ -961,5 +1015,106 @@ fn gitpulse_rustc_expands_response_files_and_claim_cli_isolates_caller_conflicts
         claim_c["claim_conflicts"].as_array().unwrap().len(),
         0,
         "lane-c claimed disjoint file and must not receive unrelated lane-a/lane-b conflicts: {claim_c}"
+    );
+}
+
+#[test]
+fn background_auto_prune_reduces_oversized_cache_to_low_watermark() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_dir = tmp.path().join("build-cache");
+    let blobs_shard = cache_dir.join("blobs/aa");
+    let direct_shard = cache_dir.join("direct/bb");
+    fs::create_dir_all(&blobs_shard).unwrap();
+    fs::create_dir_all(&direct_shard).unwrap();
+
+    let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    // Populate 10 blobs of 10 KiB each (100 KiB total) + a stale 5 KiB temp file.
+    for i in 0..10u8 {
+        let p = blobs_shard.join(format!("aa{:062x}", i));
+        fs::write(&p, vec![i; 10_000]).unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_modified(old_mtime + std::time::Duration::from_secs(u64::from(i) * 10))
+            .unwrap();
+    }
+    let stale_tmp = direct_shard.join(".manifest.json.gp-tmp-99999-1-0");
+    fs::write(&stale_tmp, vec![b't'; 5_000]).unwrap();
+    let tf = fs::OpenOptions::new().write(true).open(&stale_tmp).unwrap();
+    tf.set_modified(old_mtime).unwrap();
+
+    // Configure a 50 KiB cap via WAYLODE_BUILD_CACHE_MAX_BYTES; 80% low watermark is 40 KiB.
+    let cap_bytes = 50_000u64;
+    let low_watermark = (cap_bytes * 80) / 100;
+
+    let mut cmd = Command::new(worktree_bin());
+    cmd.args([
+        "cache-stats",
+        "--cache-dir",
+        cache_dir.to_str().unwrap(),
+        "--prune",
+        "--json",
+    ])
+    .env("WAYLODE_BUILD_CACHE_MAX_BYTES", cap_bytes.to_string());
+    let output = cmd.output().expect("spawn cache-stats --cache-dir --prune");
+    assert!(
+        output.status.success(),
+        "cache-stats --cache-dir --prune failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("valid json report");
+    assert_eq!(parsed["ok"], true);
+    let total_after = parsed["report"]["total_cache_bytes"].as_u64().unwrap();
+    assert!(
+        total_after <= low_watermark,
+        "expected total_cache_bytes ({total_after}) <= 80% low watermark ({low_watermark}): {parsed}"
+    );
+    assert_eq!(parsed["report"]["pruned_temp_files"].as_u64().unwrap(), 1);
+    assert!(!stale_tmp.exists());
+}
+
+#[test]
+fn spawn_background_prune_detaches_and_evicts_to_low_watermark() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_dir = tmp.path().join("build-cache");
+    let blobs_shard = cache_dir.join("blobs/cc");
+    fs::create_dir_all(&blobs_shard).unwrap();
+
+    let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for i in 0..8u8 {
+        let p = blobs_shard.join(format!("cc{:062x}", i));
+        fs::write(&p, vec![i; 10_000]).unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_modified(old_mtime + std::time::Duration::from_secs(u64::from(i) * 10))
+            .unwrap();
+    }
+
+    let cap_bytes = 40_000u64;
+    let low_watermark = (cap_bytes * 80) / 100;
+
+    // Set WAYLODE_WORKTREE_BIN and WAYLODE_BUILD_CACHE_MAX_BYTES for the detached child.
+    std::env::set_var("WAYLODE_WORKTREE_BIN", worktree_bin());
+    std::env::set_var("WAYLODE_BUILD_CACHE_MAX_BYTES", cap_bytes.to_string());
+    let spawned = waylode_worktree::build_cache::spawn_background_prune(&cache_dir, None);
+    std::env::remove_var("WAYLODE_BUILD_CACHE_MAX_BYTES");
+    std::env::remove_var("WAYLODE_WORKTREE_BIN");
+    assert!(spawned, "expected detached background prune to spawn");
+
+    // Poll briefly for the detached background process to finish pruning down to <= 80%.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut last_total = u64::MAX;
+    while std::time::Instant::now() < deadline {
+        if let Ok(report) =
+            waylode_worktree::build_cache::inspect_or_prune_cache(&cache_dir, false, None)
+        {
+            last_total = report.total_cache_bytes;
+            if last_total <= low_watermark {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        last_total <= low_watermark,
+        "expected detached background prune to reduce cache ({last_total}) to <= {low_watermark}"
     );
 }

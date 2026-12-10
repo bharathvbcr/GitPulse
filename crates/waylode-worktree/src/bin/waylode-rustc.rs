@@ -12,8 +12,9 @@ fn main() {
              RUSTC_WRAPPER=waylode-rustc cargo build\n    \
              waylode-rustc <path-to-rustc> [rustc-args...]\n\n\
              ENVIRONMENT:\n    \
-             WAYLODE_BUILD_CACHE_DIR    Explicit cache directory (defaults to <git-common-dir>/gitpulse/build-cache; also reads GITPULSE_BUILD_CACHE_DIR)\n    \
-             WAYLODE_WORKTREE_ROOT      Active worktree root for path normalization (also reads GITPULSE_WORKTREE_ROOT)"
+             WAYLODE_BUILD_CACHE_DIR        Explicit cache directory (defaults to <git-common-dir>/gitpulse/build-cache; also reads GITPULSE_BUILD_CACHE_DIR)\n    \
+             WAYLODE_BUILD_CACHE_MAX_BYTES  Maximum cache byte cap for background auto-pruning (defaults to 4 GiB; also reads GITPULSE_BUILD_CACHE_MAX_BYTES)\n    \
+             WAYLODE_WORKTREE_ROOT          Active worktree root for path normalization (also reads GITPULSE_WORKTREE_ROOT)"
         );
         std::process::exit(0);
     }
