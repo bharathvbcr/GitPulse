@@ -1046,5 +1046,13 @@ describe("isSupervisedAgentSession", () => {
     expect(isSupervisedAgentSession("shell", "   ")).toBe(false);
     expect(isSupervisedAgentSession("browser", "parent-session-1")).toBe(false);
     expect(isSupervisedAgentSession("file", "parent-session-1")).toBe(false);
+    for (const kind of ["claude", "manvi", "codex", "grok", "agy"] as const) {
+      expect(isSupervisedAgentSession(kind)).toBe(true);
+      expect(isSupervisedAgentSession(kind, null)).toBe(true);
+      expect(isSupervisedAgentSession(kind, "term-parent-1")).toBe(true);
+    }
+    expect(isSupervisedAgentSession("shell", "  term-parent-1  ")).toBe(true);
+    expect(isSupervisedAgentSession("shell")).toBe(false);
+    expect(isSupervisedAgentSession(undefined, "term-parent-1")).toBe(false);
   });
 });

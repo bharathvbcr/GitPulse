@@ -4457,7 +4457,10 @@ pub(in crate::terminal) fn engine_list_sessions(
                 shell: s.spawned.shell.clone(),
                 cwd: s.spawned.cwd.clone(),
                 repo: s.repo.to_string_lossy().into_owned(),
-                launcher: launcher_kind(&s.spawned.shell).map(str::to_owned),
+                launcher: s
+                    .child_launcher
+                    .clone()
+                    .or_else(|| launcher_kind(&s.spawned.shell).map(str::to_owned)),
                 run_id: s.tracked_run.clone(),
                 ending: s.dead.load(Ordering::Acquire),
                 // An ending session has no view to show it in: it is only ever

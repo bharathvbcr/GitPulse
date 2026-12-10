@@ -728,9 +728,10 @@ export function isHandoffCapableLauncher(kind: TabKind): kind is AgentLauncherKi
  * (`parentSessionId` present). Human-opened standalone shells return `false`.
  */
 export function isSupervisedAgentSession(
-  kind: TabKind,
+  kind: TabKind | undefined,
   parentSessionId?: string | null,
 ): boolean {
+  if (kind === undefined) return false;
   if (isHandoffCapableLauncher(kind)) return true;
   if (kind === "browser" || kind === "file") return false;
   return typeof parentSessionId === "string" && parentSessionId.trim().length > 0;

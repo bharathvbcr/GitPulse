@@ -11353,4 +11353,117 @@ pub(crate) mod tests {
         )
         .expect("owning Mavi thread authorized");
     }
+
+    #[test]
+    fn spawn_and_exec_use_orchestrator_origin_and_preserve_human_input_and_prompt() {
+        let (_trusted, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-91201-1";
+        let token = state
+            .orchestration
+            .register_test_parent(parent, Path::new(&repo));
+
+        let spawned = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: Some("echo origin-spawn".into()),
+                prompt: None,
+                title: None,
+                split: Some(false),
+                rows: Some(24),
+                cols: Some(80),
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .expect("spawn child");
+        let child_id = spawned["child_session_id"]
+            .as_str()
+            .expect("child_session_id")
+            .to_owned();
+
+        // Spawn's initial command must NOT stamp last_human_input_ms.
+        {
+            let inner = state.orchestration.lock();
+            let rec = inner.sessions.get(&child_id).expect("child record");
+            assert_eq!(
+                rec.last_human_input_ms, None,
+                "Spawn initial command must use InputOrigin::Orchestrator"
+            );
+            assert!(
+                rec.last_agent_input_ms.is_some(),
+                "Spawn initial command should record last_agent_input_ms"
+            );
+        }
+
+        // Plant a standing human permission prompt on the child, then run Exec.
+        {
+            let inner = state.orchestration.lock();
+            let rec = inner.sessions.get(&child_id).expect("child record");
+            let mut tel = rec
+                .telemetry
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tel.agent_prompt = Some(crate::terminal::AgentPrompt {
+                kind: "permission".into(),
+                detail: Some("Allow command?".into()),
+                since_ms: clock_ms(),
+            });
+        }
+
+        execute(
+            &state,
+            &ui,
+            OrchestrateCall::Exec {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token),
+                external_caller_id: None,
+                child_session_id: Some(child_id.clone()),
+                command: "echo origin-exec".into(),
+                cwd: None,
+                title: None,
+                split: Some(false),
+                timeout_ms: Some(5_000),
+                pattern: None,
+                max_lines: None,
+                keep_open: Some(true),
+            },
+        )
+        .expect("exec child");
+
+        {
+            let inner = state.orchestration.lock();
+            let rec = inner.sessions.get(&child_id).expect("child record");
+            assert_eq!(
+                rec.last_human_input_ms, None,
+                "Exec write must use InputOrigin::Orchestrator"
+            );
+            let tel = rec
+                .telemetry
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                tel.agent_prompt.is_some(),
+                "Exec write must not dismiss a standing human permission prompt"
+            );
+        }
+
+        let _ = crate::terminal::kill_session(&state, &child_id, KillOrigin::Unspecified);
+    }
 }
