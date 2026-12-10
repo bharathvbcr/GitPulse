@@ -222,28 +222,23 @@ jobs:
         shell: bash
         run: |
           bun install --frozen-lockfile --cwd packages/waylode-core
-          bun --cwd packages/waylode-core typecheck
-          bun --cwd packages/waylode-core test
+          bun run typecheck:core
+          bun run test:core
 
       - name: Mobile App Typecheck & Tests (apps/mobile)
         if: ${{ !cancelled() }}
         shell: bash
         run: |
           bun install --frozen-lockfile --cwd apps/mobile
-          bun --cwd apps/mobile typecheck
-          bun --cwd apps/mobile test
+          bun run typecheck:mobile
+          bun run test:mobile
 
       # tier1-feature-coverage.test.ts invokes Cargo and assumes sibling local
       # checkouts (DevCouncil), so hosted CI runs the portable tier2..tier5 E2E suites.
       - name: E2E Portable Suites (Vitest)
         if: ${{ !cancelled() }}
         shell: bash
-        run: |
-          bun x vitest run --config vitest.e2e.config.ts \
-            tests/e2e/tier2-boundary-corner.test.ts \
-            tests/e2e/tier3-cross-feature.test.ts \
-            tests/e2e/tier4-application-scenarios.test.ts \
-            tests/e2e/tier5-adversarial-hardening.test.ts
+        run: bun run test:e2e:portable
 
   # fmt and clippy of both Rust workspaces. Clippy builds `check` artifacts, not
   # the test profile's, so it shares nothing with the test job but dependencies,

@@ -112,6 +112,18 @@ Run the full local contributor gate before opening a pull request or committing 
   - `cargo test --manifest-path src-tauri/Cargo.toml`
 - Shell scripts: run `bun run check:shell` after editing any tracked shell script (`.sh` files, `.githooks/*`, or extensionless shell wrappers such as `scripts/bin/codesign` and `scripts/bin/lipo`); it runs `shellcheck -x` and is enforced in both CI and `bun run ci:local`.
 
+Run `bun run ci:local` from the repository root to execute the local verification gates (contract checks, Svelte/TypeScript checks, frontend unit/timezone/browser tests, Vite build, subpackage typechecks and tests, portable E2E suites, Rust checks/tests, and coverage floors). It continues past failures to report all issues in one pass and prints `Tested-tree: <id>` only when every gate passes on an unchanged working tree.
+
+To run the subpackage and portable E2E suites individually from the repository root:
+
+- `bun run typecheck:core` — TypeScript check for `packages/waylode-core`
+- `bun run test:core` — Vitest suite for `packages/waylode-core`
+- `bun run typecheck:mobile` — TypeScript check for `apps/mobile`
+- `bun run test:mobile` — Vitest suite for `apps/mobile`
+- `bun run test:e2e:portable` — Portable E2E Vitest suites (`tier2`–`tier5`; excludes local-only `tier1-feature-coverage.test.ts`)
+
+If subpackage dependencies are not yet installed in a fresh worktree, install them first with `bun install --frozen-lockfile --cwd packages/waylode-core` and `bun install --frozen-lockfile --cwd apps/mobile` (`bun run ci:local` never runs `bun install`).
+
 Standalone Rust crates (`crates/waylode-worktree`, `crates/waylode-gate-proxy`, `src-tauri/crates/waylode-vt`, `src-tauri/crates/waylode-protocol`) each use their own `Cargo.lock` and are not `src-tauri` Cargo workspace members. `bun run ci:local`, CI and release pre-flight check them together through `scripts/check-rust-crates.mjs`:
 
 - `bun run check:rust-crates:fmt`
