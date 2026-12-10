@@ -127,7 +127,6 @@
     type ManviFocusId,
   } from "../ui/manviFocus";
   import DevcouncilSuitePanel from "./DevcouncilSuitePanel.svelte";
-  import AgentIntegrationPanel from "./AgentIntegrationPanel.svelte";
   import AgentConnectPanel from "./AgentConnectPanel.svelte";
   import SessionAlertSettings from "./SessionAlertSettings.svelte";
   import AgentDefaultsSettings from "./AgentDefaultsSettings.svelte";
@@ -156,6 +155,11 @@
   import KeybindingsSettings from "./KeybindingsSettings.svelte";
   import CustomLaunchersEditor from "./settings/CustomLaunchersEditor.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
+  import TurnCheckpointsSetting from "./settings/TurnCheckpointsSetting.svelte";
+  import AgentRulesTab from "./settings/AgentRulesTab.svelte";
+  import McpFamiliesSetting from "./settings/McpFamiliesSetting.svelte";
+  import McpServersEditor from "./settings/McpServersEditor.svelte";
+  import McpPromptsTab from "./settings/McpPromptsTab.svelte";
 
   const loadWorkspaceImporter = () => import("./settings/WorkspaceImportModal.svelte");
   let workspaceImporterOpen = $state(false);
@@ -196,6 +200,53 @@
   const CLI_NAMES = { codeMap: "devmap", policy: "manvi" } as const;
 
   let activeSection = $state<SettingsSectionId>("appearance");
+
+  type AgentsTabId = "config" | "rules" | "mcp" | "prompts";
+  const AGENTS_TABS: readonly { id: AgentsTabId; label: string; settings: readonly string[] }[] = [
+    {
+      id: "config",
+      label: "Config",
+      settings: [
+        "agent-defaults",
+        "agent-isolation",
+        "turn-checkpoints",
+        "agent-setting-sources",
+        "agent-models",
+        "custom-launchers",
+        "agent-live-runs",
+        "terminal-sessions",
+        "keep-terminals",
+        "agent-shell-reads",
+        "session-alerts",
+        "bell-asks",
+        "workspace-importer",
+        "diagnostics-bundle",
+        "crash-reports",
+        "manvi-policy",
+        "local-model-servers",
+        "manvi-steward",
+        "apple-intelligence",
+        "lappi",
+        "host-load",
+        "idle-memory",
+        "host-load-swap",
+        "host-load-compressor",
+        "host-load-cpu",
+        "host-load-thermal",
+        "host-load-battery",
+        "host-load-disk",
+        "host-load-disk-fill",
+        "host-load-disk-coverage",
+        "watch-scope",
+        "trusted-folders",
+        "external-tools",
+      ],
+    },
+    { id: "rules", label: "Rules", settings: ["agent-rules"] },
+    { id: "mcp", label: "MCP", settings: ["mcp-plugin", "mcp-families", "mcp-servers"] },
+    { id: "prompts", label: "Prompts", settings: ["mcp-prompts"] },
+  ];
+  let activeAgentsTab = $state<AgentsTabId>("config");
 
   $effect(() => {
     const onOpenSettings = (event: Event) => {
@@ -402,6 +453,18 @@
     }
   });
 
+  // When searching while inside Agents, switch to the first tab with a match
+  // if the active tab has none so search results never hide behind another tab.
+  $effect(() => {
+    if (filter.all || activeSection !== "agents") return;
+    const current = AGENTS_TABS.find((t) => t.id === activeAgentsTab);
+    if (current && any(current.settings)) return;
+    const firstMatch = AGENTS_TABS.find((t) => any(t.settings));
+    if (firstMatch) {
+      untrack(() => { activeAgentsTab = firstMatch.id; });
+    }
+  });
+
 
   // --- Manvi deep links ----------------------------------------------------
   // A control elsewhere in the app that says "open Manvi" names a card, not a
@@ -467,6 +530,7 @@
     // A query that hides the card would leave the reader on an empty pane.
     query = "";
     activeSection = destination.section;
+    if (destination.section === "agents") activeAgentsTab = "config";
     await tick();
     // The card carries tabindex="-1", so it can take the focus.
     const card = document.getElementById(manviSectionId(id));
@@ -1082,7 +1146,7 @@
              (a sticky bar would sit under the scroller's edge fade). The pill
              for the group under the top of the view is marked current. One
              group alone is the whole page, so it gets no bar. -->
-        {#if activeGroups.length > 1}
+        {#if activeGroups.length > 1 && activeSection !== "agents"}
           <nav
             aria-label="On this page"
             class="shrink-0 px-8 pt-4 pb-1 flex flex-wrap items-center gap-1.5"
@@ -1730,399 +1794,486 @@
                   </section>
                 </div>
               {:else if entry.id === "agents"}
-                <div class="flex flex-col gap-4">
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-defaults"])}>
-                  <div data-setting="agent-defaults" hidden={!shown("agent-defaults")}>
-                    <AgentDefaultsSettings active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-isolation"])}>
-                  <div data-setting="agent-isolation" hidden={!shown("agent-isolation")}>
-                    <IsolationSettingsSection
-                      active={isOpen && activeSection === "agents"}
-                      repoPath={$repoStore.currentPath}
-                    />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads"])}>
-                  <h3 class="gp-label">Sessions and limits</h3>
-                  <div data-setting="agent-live-runs" hidden={!shown("agent-live-runs")}>
-                    <AgentLimitSetting
-                      field={LIMIT_FIELDS.liveRuns}
-                      label="Agents running at once"
-                      testid="agent-live-runs"
-                      max={MAX_LIVE_RUNS}
-                      fallback={DEFAULT_LIVE_RUNS}
-                      active={isOpen && activeSection === "agents"}
-                    >
-                      Task runs that may be live together, across every repository — up to {MAX_LIVE_RUNS}, {DEFAULT_LIVE_RUNS} unless you change it.
-                      Each checkout still runs one at a time; a busy one gives the next run its own worktree.
-                      Terminal runs also need a free terminal session.
-                    </AgentLimitSetting>
-                  </div>
-                  <div data-setting="terminal-sessions" hidden={!shown("terminal-sessions")}>
-                    <AgentLimitSetting
-                      field={LIMIT_FIELDS.terminalSessions}
-                      label="Terminal sessions open at once"
-                      testid="terminal-sessions"
-                      max={MAX_TERMINAL_SESSIONS}
-                      fallback={DEFAULT_TERMINAL_SESSIONS}
-                      active={isOpen && activeSection === "agents"}
-                    >
-                      Shells, agent tabs and task terminals that may be open together, across every repository — up to {MAX_TERMINAL_SESSIONS}, {DEFAULT_TERMINAL_SESSIONS} unless you change it.
-                      Applies to the next session. Lowering it closes nothing; new sessions wait until enough close.
-                    </AgentLimitSetting>
-                  </div>
-                  <div data-setting="keep-terminals" hidden={!shown("keep-terminals")}>
-                    <KeepTerminalsSetting active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="agent-shell-reads" hidden={!shown("agent-shell-reads")}>
-                    <AgentShellReadsSetting active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["session-alerts", "bell-asks"])}>
-                  <!-- Siblings of the external-tools wrapper, never inside it:
-                       a search that matched one of these but not the CLIs hid
-                       its parent and so hid it too, leaving an empty panel. -->
-                  <div data-setting="session-alerts" hidden={!shown("session-alerts")}>
-                    <SessionAlertSettings active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="bell-asks" hidden={!shown("bell-asks")}>
-                    <SettingToggle
-                      label="Count a terminal bell as waiting for you"
-                      description="Off by default: turn this on so a terminal bell from an agent without hooks (Codex, Cursor, or a shell program) counts as waiting on the board, the task pane, the Agents view and the menu-bar count. While off, the Agents view also stops listing a bell as a reason, so a row no longer shows that one rang. Requests an agent reports through its hooks, and errors, always count."
-                      ariaLabel="Count a terminal bell as waiting for you"
-                      checked={$interfaceStore.bellAsksForReader}
-                      onchange={(next) => interfaceStore.setBellAsksForReader(next)}
-                    />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-setting-sources", "agent-models"])}>
-                  <h3 class="gp-label">Settings files and models</h3>
-                  <div data-setting="agent-setting-sources" hidden={!shown("agent-setting-sources")}>
-                    <AgentSettingSourcesSetting active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="agent-models" hidden={!shown("agent-models")}>
-                    <AgentModelSettings active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["custom-launchers"])}>
-                  <div data-setting="custom-launchers" hidden={!shown("custom-launchers")}>
-                    <CustomLaunchersEditor active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "crash-reports"])}>
-                  <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
-                    <div>
-                      <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
-                      <p class="text-micro text-textMuted">
-                        Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Claude Code, or Codex.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      class="gp-btn"
-                      data-size="sm"
-                      onclick={() => (workspaceImporterOpen = true)}
-                      data-testid="open-workspace-importer-btn"
-                    >
-                      Import from Cursor / VS Code / GitKraken…
-                    </button>
-                  </div>
-                  <div data-setting="diagnostics-bundle" hidden={!shown("diagnostics-bundle")}>
-                    <DiagnosticsBundleCard />
-                  </div>
-                  <div data-setting="crash-reports" hidden={!shown("crash-reports")}>
-                    <SettingToggle
-                      label="Offer to report crashes"
-                      description="On by default. After a crash, the next launch shows what Waylode recorded, for you to edit. Nothing is sent unless you press a send button."
-                      ariaLabel="Offer to report crashes after Waylode quits unexpectedly"
-                      checked={$interfaceStore.offerCrashReports}
-                      onchange={(next) => interfaceStore.setOfferCrashReports(next)}
-                    />
-                  </div>
-                </section>
-                <div data-setting="manvi-policy" hidden={!shown("manvi-policy")}>
-                  <ManviConnection onNavigate={() => onClose?.()} />
-                </div>
-                <div data-setting="local-model-servers" hidden={!shown("local-model-servers")}>
-                  <LocalModelServers />
-                </div>
-                <div data-setting="manvi-steward" hidden={!shown("manvi-steward")}>
-                  <ManviStewardSettings active={isOpen && activeSection === "agents"} repoPath={$repoStore.currentPath} />
-                </div>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["apple-intelligence"])}>
-                  <h3 class="gp-label">Apple Intelligence</h3>
-                  <div data-setting="apple-intelligence" hidden={!shown("apple-intelligence")}>
-                    <p class="text-textMuted text-micro mb-2">
-                      Drafts task titles and descriptions with the on-device model. Nothing leaves
-                      this computer, and no local model server is needed. Choose it per task in
-                      the enhancement panel.
-                    </p>
-                    <div class="flex items-start gap-1.5 text-micro"
-                      class:text-warn={apple !== null && !appleReady(apple)}
-                      class:text-textMuted={apple === null || appleReady(apple)}>
-                      {#if apple !== null && !appleReady(apple)}
-                        <AlertTriangle size={12} class="shrink-0 mt-px" />
-                      {/if}
-                      <!-- Already specific to the cause. A build compiled without
-                           the bridge says exactly that, and never blames the Mac:
-                           this row is the only place that answer is ever shown,
-                           because the per-task control hides an option nothing in
-                           the app can enable. -->
-                      <span data-testid="apple-intelligence-status">
-                        {apple?.detail ?? "Checking whether Apple Intelligence is available…"}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onclick={() => void loadApple()}
-                      class="gp-btn mt-2" data-size="sm"
-                    >
-                      Refresh
-                    </button>
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["lappi"])}>
-                  <div data-setting="lappi" hidden={!shown("lappi")}>
-                    <LappiSettings active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["host-load"])}>
-                  <div data-setting="host-load" hidden={!shown("host-load")}>
-                    <HostLoadSetting active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["idle-memory"])}>
-                  <div data-setting="idle-memory" hidden={!shown("idle-memory")}>
-                    <IdleMemorySetting active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(HOST_LOAD_INPUT_ROWS)}>
-                  <h3 class="gp-label">Host load inputs</h3>
-                  <div data-setting="host-load-swap" hidden={!shown("host-load-swap")}>
-                    <HostLoadInputSetting input="swap" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-compressor" hidden={!shown("host-load-compressor")}>
-                    <HostLoadInputSetting input={COMPRESSOR_INPUT} active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-cpu" hidden={!shown("host-load-cpu")}>
-                    <HostLoadInputSetting input="load" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-thermal" hidden={!shown("host-load-thermal")}>
-                    <HostLoadInputSetting input="thermal" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-battery" hidden={!shown("host-load-battery")}>
-                    <HostLoadInputSetting input="battery" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-disk" hidden={!shown("host-load-disk")}>
-                    <HostLoadInputSetting input="disk" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-disk-fill" hidden={!shown("host-load-disk-fill")}>
-                    <HostLoadDiskGuardSetting guard="fill" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-disk-coverage" hidden={!shown("host-load-disk-coverage")}>
-                    <HostLoadDiskGuardSetting guard="coverage" active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["watch-scope"])}>
-                  <div data-setting="watch-scope" hidden={!shown("watch-scope")}>
-                    <WatchScopeSetting />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["trusted-folders"])}>
-                  <div data-setting="trusted-folders" hidden={!shown("trusted-folders")}>
-                    <TrustedFoldersSetting active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-plugin"])}>
-                  <h3 class="gp-label">MCP plugin</h3>
-                  <div data-setting="mcp-plugin" hidden={!shown("mcp-plugin")}>
-                    <p class="text-textMuted text-micro mb-2">
-                      Claude Code, Codex, Cursor, Antigravity, and OpenCode connect through the unified
-                      Waylode plugin package, which ships a manifest for each. The default copy below
-                      includes <code class="font-mono">.codex-plugin/plugin.json</code> +
-                      <code class="font-mono">.mcp.json</code> plus host configs; all of them speak
-                      MCP 2026-07-28. The Insights discovery surface is read-only by default (mutating
-                      tools require explicit invocation).
-                    </p>
-                    {#if mcpError}
-                      <div
-                        class="flex items-start gap-1.5 text-warn text-micro mb-2"
+                <div class="flex flex-col gap-4" data-testid="agents-hub">
+                  <div
+                    role="tablist"
+                    aria-label="Agents sections"
+                    class="flex flex-wrap items-center gap-1.5 pb-1"
+                    data-testid="agents-hub-tabs"
+                  >
+                    {#each AGENTS_TABS as tab (tab.id)}
+                      {@const isTabActive = activeAgentsTab === tab.id}
+                      {@const tabMatchCount = tab.settings.filter(shown).length}
+                      {@const tabHidden = !filter.all && tabMatchCount === 0}
+                      <button
+                        type="button"
+                        role="tab"
+                        id="agents-tab-{tab.id}"
+                        aria-selected={isTabActive}
+                        aria-controls="agents-panel-{tab.id}"
+                        hidden={tabHidden}
+                        onclick={() => (activeAgentsTab = tab.id)}
+                        data-testid="agents-tab-{tab.id}"
+                        class="gp-chip cursor-pointer transition-colors {isTabActive
+                          ? ''
+                          : 'text-textMuted hover:bg-surfaceHover hover:text-textPrimary'}"
+                        data-kind="label"
+                        data-tone={isTabActive ? "accent" : undefined}
                       >
-                        <AlertTriangle size={12} class="shrink-0 mt-px" />
-                        <span>{mcpError}</span>
+                        <span>{tab.label}</span>
+                        {#if !filter.all && tabMatchCount > 0}
+                          <span class="ml-1 opacity-75">({tabMatchCount})</span>
+                        {/if}
+                      </button>
+                    {/each}
+                  </div>
+
+                  <!-- Config tab -->
+                  <div
+                    id="agents-panel-config"
+                    role="tabpanel"
+                    aria-labelledby="agents-tab-config"
+                    hidden={activeAgentsTab !== "config"}
+                    class="flex flex-col gap-4"
+                    data-testid="agents-panel-config"
+                  >
+                    <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-defaults"])}>
+                      <div data-setting="agent-defaults" hidden={!shown("agent-defaults")}>
+                        <AgentDefaultsSettings active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
                       </div>
-                    {:else if !mcpInfo}
-                      <p class="text-textMuted text-micro mb-2" data-testid="mcp-info-pending">Reading plugin info…</p>
-                    {:else}
-                      <div class="space-y-1.5 rounded-xl border border-edge bg-surfaceHover/40 p-2.5">
-                        <div class="flex items-start gap-2">
-                          <Plug size={13} class="text-accent shrink-0 mt-0.5" />
-                          <div class="min-w-0">
-                            <div class="text-textPrimary text-meta font-medium">
-                              {mcpInfo.server_name} · MCP {mcpInfo.protocol_version}
-                            </div>
-                            <div class="text-textMuted text-micro font-mono break-all">
-                              {#if mcpInfo.binary_found}
-                                {mcpInfo.binary_path}
-                              {:else}
-                                {mcpInfo.binary_error}
-                              {/if}
-                            </div>
-                            <div class="text-textMuted text-micro font-mono break-all" data-testid="hook-binary-status">
-                              waylode-hook:
-                              {#if mcpInfo.hook_found}
-                                {mcpInfo.hook_path}
-                              {:else}
-                                not reachable. {mcpInfo.hook_error}
-                              {/if}
-                            </div>
-                            {#if !mcpInfo.binary_on_path || !mcpInfo.hook_on_path}
-                              <div class="text-warn text-micro mt-1" data-testid="path-status">
-                                {#if !mcpInfo.binary_on_path && !mcpInfo.hook_on_path}
-                                  <code class="font-mono">waylode-mcp</code> and <code class="font-mono">waylode-hook</code> are not on PATH, so the plugin's own manifests cannot start them.
-                                {:else if !mcpInfo.binary_on_path}
-                                  <code class="font-mono">waylode-mcp</code> is not on PATH, so the plugin's own manifest cannot start it.
-                                {:else}
-                                  <code class="font-mono">waylode-hook</code> is not on PATH, so the plugin's own hooks cannot start it and the collision guard and command gate are off.
-                                {/if}
-                                Copy the manifests below instead: they name the binaries by absolute path.
-                              </div>
-                            {/if}
-                            <div class="text-textMuted text-micro mt-1">
-                              {#if mcpInfo.plugin_found}
-                                Plugin: {mcpInfo.plugin_path}
-                                {#if mcpInfo.plugin_error.trim()}
-                                  <span class="text-warn break-all" data-testid="plugin-error">{mcpInfo.plugin_error.trim()}</span>
-                                {/if}
-                              {:else}
-                                {mcpInfo.plugin_error}
-                              {/if}
-                            </div>
-                          </div>
-                        </div>
-                        <div class="flex flex-wrap gap-1.5 pt-1">
-                          <button
-                            type="button"
-                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
-                            disabled={!mcpInfo.plugin_manifest_json}
-                            onclick={() => void copyMcp("plugin", mcpInfo?.plugin_manifest_json ?? "")}
-                          >
-                            {#if mcpCopied === "plugin"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            .codex-plugin/plugin.json
-                          </button>
-                          <button
-                            type="button"
-                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
-                            disabled={!mcpInfo.mcp_config_json}
-                            onclick={() => void copyMcp("mcp", mcpInfo?.mcp_config_json ?? "")}
-                          >
-                            {#if mcpCopied === "mcp"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            .mcp.json
-                          </button>
-                          <button
-                            type="button"
-                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
-                            disabled={!mcpInfo.hooks_config_json}
-                            onclick={() => void copyMcp("hooks", mcpInfo?.hooks_config_json ?? "")}
-                          >
-                            {#if mcpCopied === "hooks"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            hooks.json
-                          </button>
-                          <button
-                            type="button"
-                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
-                            disabled={!mcpInfo.binary_found}
-                            onclick={() => void copyMcp("cursor", buildHostMcpConfig("cursor", mcpInfo?.binary_path ?? ""))}
-                          >
-                            {#if mcpCopied === "cursor"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            Cursor mcp.json
-                          </button>
-                          <button
-                            type="button"
-                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
-                            disabled={!mcpInfo.binary_found}
-                            onclick={() => void copyMcp("antigravity", buildHostMcpConfig("antigravity", mcpInfo?.binary_path ?? ""))}
-                          >
-                            {#if mcpCopied === "antigravity"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            Antigravity MCP config
-                          </button>
-                          <button
-                            type="button"
-                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
-                            disabled={!mcpInfo.binary_found}
-                            onclick={() => void copyMcp("opencode", buildHostMcpConfig("opencode", mcpInfo?.binary_path ?? ""))}
-                          >
-                            {#if mcpCopied === "opencode"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            OpenCode opencode.json
-                          </button>
-                        </div>
-                        {#if mcpInfo.hooks_config_json}
-                          <p class="text-micro text-textMuted" data-testid="hooks-version-floor">
-                            On Windows the copied safety hooks block a call when waylode-hook cannot start only on Claude Code 2.1.295 or later; older versions let it through.
+                    </section>
+                    <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-isolation"])}>
+                      <div data-setting="agent-isolation" hidden={!shown("agent-isolation")}>
+                        <IsolationSettingsSection
+                          active={isOpen && activeSection === "agents" && activeAgentsTab === "config"}
+                          repoPath={$repoStore.currentPath}
+                        />
+                      </div>
+                    </section>
+                    <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["turn-checkpoints", "agent-setting-sources", "agent-models"])}>
+                      <h3 class="gp-label">Checkpoints, settings files, and models</h3>
+                      <div data-setting="turn-checkpoints" hidden={!shown("turn-checkpoints")}>
+                        <TurnCheckpointsSetting active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
+                      </div>
+                      <div data-setting="agent-setting-sources" hidden={!shown("agent-setting-sources")}>
+                        <AgentSettingSourcesSetting active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
+                      </div>
+                      <div data-setting="agent-models" hidden={!shown("agent-models")}>
+                        <AgentModelSettings active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
+                      </div>
+                    </section>
+                    <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["custom-launchers"])}>
+                      <div data-setting="custom-launchers" hidden={!shown("custom-launchers")}>
+                        <CustomLaunchersEditor active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
+                      </div>
+                    </section>
+                    <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads"])}>
+                      <h3 class="gp-label">Sessions and limits</h3>
+                      <div data-setting="agent-live-runs" hidden={!shown("agent-live-runs")}>
+                        <AgentLimitSetting
+                          field={LIMIT_FIELDS.liveRuns}
+                          label="Agents running at once"
+                          testid="agent-live-runs"
+                          max={MAX_LIVE_RUNS}
+                          fallback={DEFAULT_LIVE_RUNS}
+                          active={isOpen && activeSection === "agents" && activeAgentsTab === "config"}
+                        >
+                          Task runs that may be live together, across every repository — up to {MAX_LIVE_RUNS}, {DEFAULT_LIVE_RUNS} unless you change it.
+                          Each checkout still runs one at a time; a busy one gives the next run its own worktree.
+                          Terminal runs also need a free terminal session.
+                        </AgentLimitSetting>
+                      </div>
+                      <div data-setting="terminal-sessions" hidden={!shown("terminal-sessions")}>
+                        <AgentLimitSetting
+                          field={LIMIT_FIELDS.terminalSessions}
+                          label="Terminal sessions open at once"
+                          testid="terminal-sessions"
+                          max={MAX_TERMINAL_SESSIONS}
+                          fallback={DEFAULT_TERMINAL_SESSIONS}
+                          active={isOpen && activeSection === "agents" && activeAgentsTab === "config"}
+                        >
+                          Shells, agent tabs and task terminals that may be open together, across every repository — up to {MAX_TERMINAL_SESSIONS}, {DEFAULT_TERMINAL_SESSIONS} unless you change it.
+                          Applies to the next session. Lowering it closes nothing; new sessions wait until enough close.
+                        </AgentLimitSetting>
+                      </div>
+                      <div data-setting="keep-terminals" hidden={!shown("keep-terminals")}>
+                        <KeepTerminalsSetting active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
+                      </div>
+                      <div data-setting="agent-shell-reads" hidden={!shown("agent-shell-reads")}>
+                        <AgentShellReadsSetting active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
+                      </div>
+                    </section>
+                    <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["session-alerts", "bell-asks"])}>
+                      <div data-setting="session-alerts" hidden={!shown("session-alerts")}>
+                        <SessionAlertSettings active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
+                      </div>
+                      <div data-setting="bell-asks" hidden={!shown("bell-asks")}>
+                        <SettingToggle
+                          label="Count a terminal bell as waiting for you"
+                          description="Off by default: turn this on so a terminal bell from an agent without hooks (Codex, Cursor, or a shell program) counts as waiting on the board, the task pane, the Agents view and the menu-bar count. While off, the Agents view also stops listing a bell as a reason, so a row no longer shows that one rang. Requests an agent reports through its hooks, and errors, always count."
+                          ariaLabel="Count a terminal bell as waiting for you"
+                          checked={$interfaceStore.bellAsksForReader}
+                          onchange={(next) => interfaceStore.setBellAsksForReader(next)}
+                        />
+                      </div>
+                    </section>
+                    <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "crash-reports"])}>
+                      <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
+                        <div>
+                          <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
+                          <p class="text-micro text-textMuted">
+                            Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Claude Code, or Codex.
                           </p>
-                        {/if}
-                        {#if mcpInfo.tools.length > 0}
-                          <details class="pt-1">
-                            <summary class="cursor-pointer text-micro text-textMuted">
-                              {mcpInfo.tools.length} tools (start with {FIRST_AGENT_TOOL})
-                            </summary>
-                            <ul class="mt-1 space-y-0.5 max-h-32 overflow-y-auto">
-                              {#each mcpInfo.tools as tool, i (`${tool.name}#${i}`)}
-                                <li class="font-mono text-micro text-textPrimary">
-                                  {tool.name}
-                                  <span class="text-textMuted font-sans"> — {tool.title}</span>
-                                </li>
-                              {/each}
-                            </ul>
-                          </details>
-                        {/if}
+                        </div>
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          onclick={() => (workspaceImporterOpen = true)}
+                          data-testid="open-workspace-importer-btn"
+                        >
+                          Import from Cursor / VS Code / GitKraken…
+                        </button>
                       </div>
-                    {/if}
-                    <div class="pt-3">
-                      <AgentConnectPanel active={isOpen && activeSection === "agents"} />
+                      <div data-setting="diagnostics-bundle" hidden={!shown("diagnostics-bundle")}>
+                        <DiagnosticsBundleCard />
+                      </div>
+                      <div data-setting="crash-reports" hidden={!shown("crash-reports")}>
+                        <SettingToggle
+                          label="Offer to report crashes"
+                          description="On by default. After a crash, the next launch shows what Waylode recorded, for you to edit. Nothing is sent unless you press a send button."
+                          ariaLabel="Offer to report crashes after Waylode quits unexpectedly"
+                          checked={$interfaceStore.offerCrashReports}
+                          onchange={(next) => interfaceStore.setOfferCrashReports(next)}
+                        />
+                      </div>
+                    </section>
+                    <div data-setting="manvi-policy" hidden={!shown("manvi-policy")}>
+                      <ManviConnection onNavigate={() => onClose?.()} />
                     </div>
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["external-tools"])}>
-                  <div data-setting="external-tools" hidden={!shown("external-tools")} class="flex flex-col gap-2">
-                    <h4 class="gp-label">
-                      External CLIs
-                    </h4>
-                    <p class="text-textMuted text-micro">
-                      Install or update <span class="font-mono">{CLI_NAMES.codeMap}</span> (the code map) and
-                      <span class="font-mono">{CLI_NAMES.policy}</span> (policy checks) via the install ladder:
-                      PATH → prebuilt release → cargo/go install → local checkout. Env vars still win
-                      over saved config.
-                    </p>
-                    <button
-                      type="button"
-                      class="gp-btn" data-size="sm"
-                      onclick={runToolsSetup}
-                    >
-                      Run setup
-                    </button>
-                    <ExternalToolsPanel onInstalled={(tool) => { if (tool === "manvi") void harnessStore.reconnect(); }} />
-                    <div class="pt-3">
-                      <DevcouncilSuitePanel
-                        repoPath={$repoStore.currentPath}
-                        active={isOpen && activeSection === "agents"}
-                      />
+                    <div data-setting="local-model-servers" hidden={!shown("local-model-servers")}>
+                      <LocalModelServers />
                     </div>
+                    <div data-setting="manvi-steward" hidden={!shown("manvi-steward")}>
+                      <ManviStewardSettings active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} repoPath={$repoStore.currentPath} />
+                    </div>
+                    <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["apple-intelligence"])}>
+                      <h3 class="gp-label">Apple Intelligence</h3>
+                      <div data-setting="apple-intelligence" hidden={!shown("apple-intelligence")}>
+                        <p class="text-textMuted text-micro mb-2">
+                          Drafts task titles and descriptions with the on-device model. Nothing leaves
+                          this computer, and no local model server is needed. Choose it per task in
+                          the enhancement panel.
+                        </p>
+                        <div class="flex items-start gap-1.5 text-micro"
+                          class:text-warn={apple !== null && !appleReady(apple)}
+                          class:text-textMuted={apple === null || appleReady(apple)}>
+                          {#if apple !== null && !appleReady(apple)}
+                            <AlertTriangle size={12} class="shrink-0 mt-px" />
+                          {/if}
+                          <span data-testid="apple-intelligence-status">
+                            {apple?.detail ?? "Checking whether Apple Intelligence is available…"}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onclick={() => void loadApple()}
+                          class="gp-btn mt-2" data-size="sm"
+                        >
+                          Refresh
+                        </button>
+                      </div>
+                    </section>
+                    <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["lappi"])}>
+                      <div data-setting="lappi" hidden={!shown("lappi")}>
+                        <LappiSettings active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
+                      </div>
+                    </section>
+                    <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["host-load"])}>
+                      <div data-setting="host-load" hidden={!shown("host-load")}>
+                        <HostLoadSetting active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
+                      </div>
+                    </section>
+                    <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["idle-memory"])}>
+                      <div data-setting="idle-memory" hidden={!shown("idle-memory")}>
+                        <IdleMemorySetting active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
+                      </div>
+                    </section>
+                    <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(HOST_LOAD_INPUT_ROWS)}>
+                      <h3 class="gp-label">Host load inputs</h3>
+                      <div data-setting="host-load-swap" hidden={!shown("host-load-swap")}>
+                        <HostLoadInputSetting input="swap" active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
+                      </div>
+                      <div data-setting="host-load-compressor" hidden={!shown("host-load-compressor")}>
+                        <HostLoadInputSetting input={COMPRESSOR_INPUT} active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
+                      </div>
+                      <div data-setting="host-load-cpu" hidden={!shown("host-load-cpu")}>
+                        <HostLoadInputSetting input="load" active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
+                      </div>
+                      <div data-setting="host-load-thermal" hidden={!shown("host-load-thermal")}>
+                        <HostLoadInputSetting input="thermal" active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
+                      </div>
+                      <div data-setting="host-load-battery" hidden={!shown("host-load-battery")}>
+                        <HostLoadInputSetting input="battery" active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
+                      </div>
+                      <div data-setting="host-load-disk" hidden={!shown("host-load-disk")}>
+                        <HostLoadInputSetting input="disk" active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
+                      </div>
+                      <div data-setting="host-load-disk-fill" hidden={!shown("host-load-disk-fill")}>
+                        <HostLoadDiskGuardSetting guard="fill" active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
+                      </div>
+                      <div data-setting="host-load-disk-coverage" hidden={!shown("host-load-disk-coverage")}>
+                        <HostLoadDiskGuardSetting guard="coverage" active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
+                      </div>
+                    </section>
+                    <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["watch-scope"])}>
+                      <div data-setting="watch-scope" hidden={!shown("watch-scope")}>
+                        <WatchScopeSetting />
+                      </div>
+                    </section>
+                    <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["trusted-folders"])}>
+                      <div data-setting="trusted-folders" hidden={!shown("trusted-folders")}>
+                        <TrustedFoldersSetting active={isOpen && activeSection === "agents" && activeAgentsTab === "config"} />
+                      </div>
+                    </section>
+                    <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["external-tools"])}>
+                      <div data-setting="external-tools" hidden={!shown("external-tools")} class="flex flex-col gap-2">
+                        <h4 class="gp-label">
+                          External CLIs
+                        </h4>
+                        <p class="text-textMuted text-micro">
+                          Install or update <span class="font-mono">{CLI_NAMES.codeMap}</span> (the code map) and
+                          <span class="font-mono">{CLI_NAMES.policy}</span> (policy checks) via the install ladder:
+                          PATH → prebuilt release → cargo/go install → local checkout. Env vars still win
+                          over saved config.
+                        </p>
+                        <button
+                          type="button"
+                          class="gp-btn" data-size="sm"
+                          onclick={runToolsSetup}
+                        >
+                          Run setup
+                        </button>
+                        <ExternalToolsPanel onInstalled={(tool) => { if (tool === "manvi") void harnessStore.reconnect(); }} />
+                        <div class="pt-3">
+                          <DevcouncilSuitePanel
+                            repoPath={$repoStore.currentPath}
+                            active={isOpen && activeSection === "agents" && activeAgentsTab === "config"}
+                          />
+                        </div>
+                      </div>
+                    </section>
                   </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["external-tools"])}>
-                  <!-- Part of the external-tools entry (it has no catalog row of
-                       its own), so it follows that entry's visibility. -->
-                  <div hidden={!shown("external-tools")}>
-                    <AgentIntegrationPanel
-                      repoPath={isOpen && activeSection === "agents"
-                        ? $repoStore.currentPath
-                        : null}
-                    />
+
+                  <!-- Rules tab -->
+                  <div
+                    id="agents-panel-rules"
+                    role="tabpanel"
+                    aria-labelledby="agents-tab-rules"
+                    hidden={activeAgentsTab !== "rules"}
+                    class="flex flex-col gap-4"
+                    data-testid="agents-panel-rules"
+                  >
+                    <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-rules"])}>
+                      <div data-setting="agent-rules" hidden={!shown("agent-rules")}>
+                        <AgentRulesTab
+                          active={isOpen && activeSection === "agents" && activeAgentsTab === "rules"}
+                          repoPath={$repoStore.currentPath}
+                        />
+                      </div>
+                    </section>
                   </div>
-                </section>
+
+                  <!-- MCP tab -->
+                  <div
+                    id="agents-panel-mcp"
+                    role="tabpanel"
+                    aria-labelledby="agents-tab-mcp"
+                    hidden={activeAgentsTab !== "mcp"}
+                    class="flex flex-col gap-4"
+                    data-testid="agents-panel-mcp"
+                  >
+                    <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-plugin"])}>
+                      <h3 class="gp-label">MCP plugin</h3>
+                      <div data-setting="mcp-plugin" hidden={!shown("mcp-plugin")}>
+                        <p class="text-textMuted text-micro mb-2">
+                          Claude Code, Codex, Cursor, Antigravity, and OpenCode connect through the unified
+                          Waylode plugin package, which ships a manifest for each. The default copy below
+                          includes <code class="font-mono">.codex-plugin/plugin.json</code> +
+                          <code class="font-mono">.mcp.json</code> plus host configs; all of them speak
+                          MCP 2026-07-28. The Insights discovery surface is read-only by default (mutating
+                          tools require explicit invocation).
+                        </p>
+                        {#if mcpError}
+                          <div
+                            class="flex items-start gap-1.5 text-warn text-micro mb-2"
+                          >
+                            <AlertTriangle size={12} class="shrink-0 mt-px" />
+                            <span>{mcpError}</span>
+                          </div>
+                        {:else if !mcpInfo}
+                          <p class="text-textMuted text-micro mb-2" data-testid="mcp-info-pending">Reading plugin info…</p>
+                        {:else}
+                          <div class="space-y-1.5 rounded-xl border border-edge bg-surfaceHover/40 p-2.5">
+                            <div class="flex items-start gap-2">
+                              <Plug size={13} class="text-accent shrink-0 mt-0.5" />
+                              <div class="min-w-0">
+                                <div class="text-textPrimary text-meta font-medium">
+                                  {mcpInfo.server_name} · MCP {mcpInfo.protocol_version}
+                                </div>
+                                <div class="text-textMuted text-micro font-mono break-all">
+                                  {#if mcpInfo.binary_found}
+                                    {mcpInfo.binary_path}
+                                  {:else}
+                                    {mcpInfo.binary_error}
+                                  {/if}
+                                </div>
+                                <div class="text-textMuted text-micro font-mono break-all" data-testid="hook-binary-status">
+                                  waylode-hook:
+                                  {#if mcpInfo.hook_found}
+                                    {mcpInfo.hook_path}
+                                  {:else}
+                                    not reachable. {mcpInfo.hook_error}
+                                  {/if}
+                                </div>
+                                {#if !mcpInfo.binary_on_path || !mcpInfo.hook_on_path}
+                                  <div class="text-warn text-micro mt-1" data-testid="path-status">
+                                    {#if !mcpInfo.binary_on_path && !mcpInfo.hook_on_path}
+                                      <code class="font-mono">waylode-mcp</code> and <code class="font-mono">waylode-hook</code> are not on PATH, so the plugin's own manifests cannot start them.
+                                    {:else if !mcpInfo.binary_on_path}
+                                      <code class="font-mono">waylode-mcp</code> is not on PATH, so the plugin's own manifest cannot start it.
+                                    {:else}
+                                      <code class="font-mono">waylode-hook</code> is not on PATH, so the plugin's own hooks cannot start it and the collision guard and command gate are off.
+                                    {/if}
+                                    Copy the manifests below instead: they name the binaries by absolute path.
+                                  </div>
+                                {/if}
+                                <div class="text-textMuted text-micro mt-1">
+                                  {#if mcpInfo.plugin_found}
+                                    Plugin: {mcpInfo.plugin_path}
+                                    {#if mcpInfo.plugin_error.trim()}
+                                      <span class="text-warn break-all" data-testid="plugin-error">{mcpInfo.plugin_error.trim()}</span>
+                                    {/if}
+                                  {:else}
+                                    {mcpInfo.plugin_error}
+                                  {/if}
+                                </div>
+                              </div>
+                            </div>
+                            <div class="flex flex-wrap gap-1.5 pt-1">
+                              <button
+                                type="button"
+                                class="gp-btn inline-flex items-center gap-1" data-size="sm"
+                                disabled={!mcpInfo.plugin_manifest_json}
+                                onclick={() => void copyMcp("plugin", mcpInfo?.plugin_manifest_json ?? "")}
+                              >
+                                {#if mcpCopied === "plugin"}<Check size={10} />{:else}<Copy size={10} />{/if}
+                                .codex-plugin/plugin.json
+                              </button>
+                              <button
+                                type="button"
+                                class="gp-btn inline-flex items-center gap-1" data-size="sm"
+                                disabled={!mcpInfo.mcp_config_json}
+                                onclick={() => void copyMcp("mcp", mcpInfo?.mcp_config_json ?? "")}
+                              >
+                                {#if mcpCopied === "mcp"}<Check size={10} />{:else}<Copy size={10} />{/if}
+                                .mcp.json
+                              </button>
+                              <button
+                                type="button"
+                                class="gp-btn inline-flex items-center gap-1" data-size="sm"
+                                disabled={!mcpInfo.hooks_config_json}
+                                onclick={() => void copyMcp("hooks", mcpInfo?.hooks_config_json ?? "")}
+                              >
+                                {#if mcpCopied === "hooks"}<Check size={10} />{:else}<Copy size={10} />{/if}
+                                hooks.json
+                              </button>
+                              <button
+                                type="button"
+                                class="gp-btn inline-flex items-center gap-1" data-size="sm"
+                                disabled={!mcpInfo.binary_found}
+                                onclick={() => void copyMcp("cursor", buildHostMcpConfig("cursor", mcpInfo?.binary_path ?? ""))}
+                              >
+                                {#if mcpCopied === "cursor"}<Check size={10} />{:else}<Copy size={10} />{/if}
+                                Cursor mcp.json
+                              </button>
+                              <button
+                                type="button"
+                                class="gp-btn inline-flex items-center gap-1" data-size="sm"
+                                disabled={!mcpInfo.binary_found}
+                                onclick={() => void copyMcp("antigravity", buildHostMcpConfig("antigravity", mcpInfo?.binary_path ?? ""))}
+                              >
+                                {#if mcpCopied === "antigravity"}<Check size={10} />{:else}<Copy size={10} />{/if}
+                                Antigravity MCP config
+                              </button>
+                              <button
+                                type="button"
+                                class="gp-btn inline-flex items-center gap-1" data-size="sm"
+                                disabled={!mcpInfo.binary_found}
+                                onclick={() => void copyMcp("opencode", buildHostMcpConfig("opencode", mcpInfo?.binary_path ?? ""))}
+                              >
+                                {#if mcpCopied === "opencode"}<Check size={10} />{:else}<Copy size={10} />{/if}
+                                OpenCode opencode.json
+                              </button>
+                            </div>
+                            {#if mcpInfo.hooks_config_json}
+                              <p class="text-micro text-textMuted" data-testid="hooks-version-floor">
+                                On Windows the copied safety hooks block a call when waylode-hook cannot start only on Claude Code 2.1.295 or later; older versions let it through.
+                              </p>
+                            {/if}
+                            {#if mcpInfo.tools.length > 0}
+                              <details class="pt-1">
+                                <summary class="cursor-pointer text-micro text-textMuted">
+                                  {mcpInfo.tools.length} tools (start with {FIRST_AGENT_TOOL})
+                                </summary>
+                                <ul class="mt-1 space-y-0.5 max-h-32 overflow-y-auto">
+                                  {#each mcpInfo.tools as tool, i (`${tool.name}#${i}`)}
+                                    <li class="font-mono text-micro text-textPrimary">
+                                      {tool.name}
+                                      <span class="text-textMuted font-sans"> — {tool.title}</span>
+                                    </li>
+                                  {/each}
+                                </ul>
+                              </details>
+                            {/if}
+                          </div>
+                        {/if}
+                        <div class="pt-3">
+                          <AgentConnectPanel active={isOpen && activeSection === "agents" && activeAgentsTab === "mcp"} />
+                        </div>
+                      </div>
+                    </section>
+                    <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-families"])}>
+                      <div data-setting="mcp-families" hidden={!shown("mcp-families")}>
+                        <McpFamiliesSetting active={isOpen && activeSection === "agents" && activeAgentsTab === "mcp"} />
+                      </div>
+                    </section>
+                    <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-servers"])}>
+                      <div data-setting="mcp-servers" hidden={!shown("mcp-servers")}>
+                        <McpServersEditor
+                          active={isOpen && activeSection === "agents" && activeAgentsTab === "mcp"}
+                          repoPath={$repoStore.currentPath}
+                          onOpenImporter={() => (workspaceImporterOpen = true)}
+                        />
+                      </div>
+                    </section>
+                  </div>
+
+                  <!-- Prompts tab -->
+                  <div
+                    id="agents-panel-prompts"
+                    role="tabpanel"
+                    aria-labelledby="agents-tab-prompts"
+                    hidden={activeAgentsTab !== "prompts"}
+                    class="flex flex-col gap-4"
+                    data-testid="agents-panel-prompts"
+                  >
+                    <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-prompts"])}>
+                      <div data-setting="mcp-prompts" hidden={!shown("mcp-prompts")}>
+                        <McpPromptsTab active={isOpen && activeSection === "agents" && activeAgentsTab === "prompts"} />
+                      </div>
+                    </section>
+                  </div>
                 </div>
               {:else if entry.id === "permissions"}
                 <PermissionsSettings

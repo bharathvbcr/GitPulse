@@ -45,6 +45,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use tauri::{AppHandle, State};
 
+mod agent_hub;
 mod analysis;
 mod app;
 pub(crate) mod assist;
@@ -70,6 +71,7 @@ mod staging;
 mod terminals;
 mod worktrees;
 
+pub use agent_hub::*;
 pub use analysis::*;
 pub use app::*;
 pub use assist::*;

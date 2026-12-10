@@ -202,13 +202,14 @@ fn result_meta() -> Value {
 /// legacy `initialize` reply, and by the `gitpulse://server/manifest` document,
 /// so a capability can never be advertised in one place and missing in another.
 pub fn capabilities() -> Value {
-    // Every field is an empty object on purpose: `listChanged` and `subscribe`
-    // would promise notifications this server never sends, and a client that
-    // subscribed would wait forever for one.
+    // `prompts` advertises `listChanged` because user-defined prompts live in
+    // profile config and can be added, edited, or removed from Settings.
+    // `tools` and `resources` remain empty objects because this server does
+    // not push notifications for them.
     json!({
         "tools": {},
         "resources": {},
-        "prompts": {},
+        "prompts": prompts::capability(),
         "completions": {}
     })
 }
