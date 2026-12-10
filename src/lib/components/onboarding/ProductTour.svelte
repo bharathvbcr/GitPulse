@@ -786,7 +786,15 @@
           </p>
           <div class="flex flex-wrap gap-2">
             <button type="button" class="gp-btn" onclick={onSettings}>Open Settings</button>
-            <button type="button" class="gp-btn" onclick={openPermissionsPanel}>Open Privacy &amp; Permissions</button>
+            <button type="button" class="gp-btn" onclick={openPermissionsPanel}>Open Security &amp; Permissions</button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-testid="tour-open-security-wizard"
+              onclick={() => window.dispatchEvent(new CustomEvent("waylode:open-security-wizard"))}
+            >
+              Launch Security Setup Wizard
+            </button>
             {#if showAllowNotifications}
               <button type="button" class="gp-btn" disabled={requestingNotifications} onclick={() => void allowNotificationsAction()}>
                 <Bell size={14} /> {requestingNotifications ? "Requesting…" : "Allow Notifications"}

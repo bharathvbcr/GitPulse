@@ -17,13 +17,25 @@ import type {
 } from "../isolation/types";
 
 export const DEFAULT_ISOLATION_POLICY: IsolationPolicy = {
-  posture: "native",
+  posture: "contained",
   runtime: "auto",
   egress: {
-    mode: "open",
-    allowed_domains: [],
+    mode: "allowlist",
+    allowed_domains: [
+      "api.anthropic.com",
+      "api.openai.com",
+      "generativelanguage.googleapis.com",
+      "api.x.ai",
+      "github.com",
+      "api.github.com",
+    ],
     deny_raw_ips: true,
-    inject_credential_origins: [],
+    inject_credential_origins: [
+      "https://api.anthropic.com",
+      "https://api.openai.com",
+      "https://generativelanguage.googleapis.com",
+      "https://api.x.ai",
+    ],
     credential_bindings: [],
   },
   limits: {

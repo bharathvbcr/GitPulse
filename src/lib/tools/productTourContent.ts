@@ -48,9 +48,9 @@ export const TOUR_CHAPTERS: Readonly<Record<TourStepId, TourChapterMeta>> = {
   },
   permissions: {
     id: "permissions",
-    shortLabel: "Privacy",
+    shortLabel: "Security",
     title: "Access, on your terms",
-    eyebrow: "Step 7 · Privacy & Permissions",
+    eyebrow: "Step 7 · Security & Permissions",
   },
   tips: {
     id: "tips",

@@ -21,9 +21,9 @@ static POLICY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 #[serde(rename_all = "snake_case")]
 pub enum IsolationPosture {
     /// Host-native execution with existing Waylode command/hook gates only.
-    #[default]
     Native,
     /// Process-level OS or provider-native containment on the host.
+    #[default]
     Contained,
     /// Ephemeral OCI container, Apple microVM, or hardened remote SSH container.
     Container,
@@ -207,13 +207,7 @@ pub struct EgressPolicy {
 
 impl Default for EgressPolicy {
     fn default() -> Self {
-        Self {
-            mode: EgressMode::Open,
-            allowed_domains: Vec::new(),
-            deny_raw_ips: true,
-            inject_credential_origins: Vec::new(),
-            credential_bindings: Vec::new(),
-        }
+        Self::default_agent_allowlist()
     }
 }
 
@@ -1624,5 +1618,36 @@ mod tests {
 
         bundle.floor.min_posture = IsolationPosture::Native;
         assert!(bundle.verify(&vk, 1_500).is_err());
+    }
+
+    #[test]
+    fn default_policy_is_contained_with_agent_allowlist_and_preserves_saved_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = load_policy(dir.path()).unwrap();
+        assert_eq!(fresh.posture, IsolationPosture::Contained);
+        assert_eq!(fresh.egress.mode, EgressMode::Allowlist);
+        assert_eq!(fresh.egress, EgressPolicy::default_agent_allowlist());
+        assert!(fresh
+            .egress
+            .allowed_domains
+            .iter()
+            .any(|d| d == "api.anthropic.com"));
+
+        // An existing saved policy with Native + Open must load unchanged on upgrade.
+        let legacy_saved = IsolationPolicy {
+            posture: IsolationPosture::Native,
+            egress: EgressPolicy {
+                mode: EgressMode::Open,
+                allowed_domains: Vec::new(),
+                deny_raw_ips: true,
+                inject_credential_origins: Vec::new(),
+                credential_bindings: Vec::new(),
+            },
+            ..IsolationPolicy::default()
+        };
+        save_policy(dir.path(), &legacy_saved).unwrap();
+        let loaded = load_policy(dir.path()).unwrap();
+        assert_eq!(loaded.posture, IsolationPosture::Native);
+        assert_eq!(loaded.egress.mode, EgressMode::Open);
     }
 }

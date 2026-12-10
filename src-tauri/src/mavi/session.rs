@@ -121,6 +121,9 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// Effective runtime isolation posture & sandbox owner enforced for this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<crate::isolation::policy::EffectiveIsolation>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -234,7 +237,25 @@ pub(crate) struct Session {
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
     alert: Mutex<super::alerts::Tracker>,
+    /// Effective runtime isolation applied to this thread, if any.
+    isolation: Mutex<Option<crate::isolation::policy::EffectiveIsolation>>,
+    /// Optional cleanup hook (e.g. stopping a container lane or egress proxy)
+    /// executed when the session is dropped.
+    isolation_cleanup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     emit: Emit,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self
+            .isolation_cleanup
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            cleanup();
+        }
+    }
 }
 
 pub(crate) enum Msg {
@@ -358,6 +379,8 @@ impl Session {
                 turn_ends: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            isolation: Mutex::new(None),
+            isolation_cleanup: Mutex::new(None),
             emit,
         });
         // Earlier turns of a resumed conversation go first in the ring, so a
@@ -499,6 +522,8 @@ impl Session {
                 turn_ends: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            isolation: Mutex::new(None),
+            isolation_cleanup: Mutex::new(None),
             emit,
         });
         let (tx, rx) = mpsc::channel::<Msg>();
@@ -705,12 +730,33 @@ impl Session {
         }
     }
 
+    /// Records the effective isolation posture enforced for this session and
+    /// an optional cleanup callback (e.g. container lane teardown).
+    pub(crate) fn set_isolation(
+        &self,
+        effective: crate::isolation::policy::EffectiveIsolation,
+        cleanup: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        *self.isolation.lock().unwrap_or_else(|p| p.into_inner()) = Some(effective);
+        if let Some(cb) = cleanup {
+            *self
+                .isolation_cleanup
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(cb);
+        }
+    }
+
     pub(crate) fn summary(&self) -> MaviSummary {
         let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
         self.summary_of(&core)
     }
 
     fn summary_of(&self, core: &Core) -> MaviSummary {
+        let isolation = self
+            .isolation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         MaviSummary {
             id: self.id.clone(),
             backend: self.backend,
@@ -729,6 +775,7 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            isolation,
         }
     }
 

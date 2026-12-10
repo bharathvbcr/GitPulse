@@ -215,6 +215,26 @@
   {/if}
 
   {#if view.policy.posture !== "native"}
+    {@const hasReadyContainerBackend = view.backends.some((b) => b.available)}
+    {#if view.policy.posture === "container" && view.backends.length > 0 && !hasReadyContainerBackend}
+      <div
+        class="rounded border border-danger/35 bg-danger/10 px-2.5 py-2 text-micro text-textMain flex flex-col gap-1"
+        role="alert"
+        data-testid="isolation-fail-closed-banner"
+      >
+        <div class="flex items-center gap-1.5 font-medium text-danger">
+          <AlertTriangle size={12} />
+          <span>Fail-closed: no container backend is ready</span>
+        </div>
+        <p class="text-textMuted leading-snug">
+          New sessions under Container posture will refuse to launch until Docker, Podman, OrbStack, or Apple Container is installed and running, or until you explicitly confirm downgrading posture via the OS confirmation dialog.
+        </p>
+      </div>
+    {:else if view.policy.posture === "contained"}
+      <p class="text-micro text-textMuted leading-snug" data-testid="isolation-contained-note">
+        Contained runs provider-native sandboxes (Claude, Codex, Agy) directly without double-wrapping, and uses the host OS sandbox (Seatbelt / bwrap / AppContainer) for other runtimes. If no OS sandbox backend is available for a sandbox-less runtime, Waylode fails closed until one is installed or you explicitly confirm switching to Native via the OS confirmation dialog.
+      </p>
+    {/if}
     <div class="flex flex-col gap-2 pt-2">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <span class="text-xs text-textMain">Outbound network</span>

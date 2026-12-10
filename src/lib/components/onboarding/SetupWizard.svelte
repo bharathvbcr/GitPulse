@@ -876,6 +876,17 @@
             <button type="button" class="gp-btn text-meta" onclick={() => setWizardStep("connect")}>
               Connect your agent
             </button>
+            <button
+              type="button"
+              class="gp-btn text-meta"
+              data-testid="setup-open-security-wizard"
+              onclick={() => {
+                closeSetupWizard();
+                window.dispatchEvent(new CustomEvent("waylode:open-security-wizard"));
+              }}
+            >
+              Security Setup Wizard
+            </button>
             <button type="button" class="gp-btn gp-btn-primary text-meta" onclick={() => void finishSetup()}>Done</button>
           </div>
         {/if}

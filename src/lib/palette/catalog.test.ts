@@ -331,7 +331,7 @@ describe("command catalog and context", () => {
       expect(dispatchEvent.mock.lastCall?.[0].type).toBe(event);
     }
     const permissionsCmd = commands.find(command => command.id === "permissions");
-    expect(permissionsCmd?.label).toBe("Open Privacy & Permissions");
+    expect(permissionsCmd?.label).toBe("Open Security & Permissions");
     expect(permissionsCmd?.closeBefore).toBe(true);
     await permissionsCmd?.action();
     expect(dispatchEvent.mock.lastCall?.[0].type).toBe("waylode:open-settings");
