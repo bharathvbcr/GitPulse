@@ -30,13 +30,13 @@ describe("remote Mavi threads offer only the remote modes (spec 004 T-06)", () =
   });
 
   it("passes the thread's placement to every mode picker", () => {
-    const picker = read("..", "components", "mavi", "MaviModePicker.svelte");
+    const picker = read("..", "components", "mavi", "MaviSessionConfigPicker.svelte");
     expect(picker).toContain("let modes = $derived(maviModesFor(remote));");
     expect(picker).toContain("{#each modes as m (m.id)}");
     expect(picker).not.toContain("{#each MAVI_MODES as m");
     // The thread UI (composer, moved and resume cards) lives in each split pane.
     const view = read("..", "components", "mavi", "MaviPane.svelte");
-    expect(read("..", "components", "mavi", "MaviView.svelte")).not.toContain("<MaviModePicker");
+    expect(read("..", "components", "mavi", "MaviView.svelte")).not.toContain("<MaviSessionConfigPicker");
     expect(view.match(/remote=\{record\.target\.kind === "ssh"\}/g)?.length).toBe(3);
     // A remote thread saved in bypass is not offered bypass's acknowledgement on resume.
     expect(view).not.toContain('{#if record.mode === "bypass"}');

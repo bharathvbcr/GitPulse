@@ -14,6 +14,17 @@ export type MaviBackend = "claude" | "codex" | "acp";
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
 
+/** Live session configuration capabilities reported by the host (`MaviCapabilities` in session.rs). */
+export interface MaviCapabilities {
+  readonly live_mode: boolean;
+  readonly live_model: boolean;
+  readonly live_effort: boolean;
+  readonly allowed_modes: readonly string[];
+  readonly mode_note: string | null;
+  readonly model_note: string | null;
+  readonly effort_note: string | null;
+}
+
 /** `Summary` in session.rs: what the host keeps without a replay. */
 export interface MaviSummary {
   readonly id: string;
@@ -21,6 +32,8 @@ export interface MaviSummary {
   readonly target: MaviTarget;
   readonly mode: string;
   readonly model: string | null;
+  readonly effort?: string | null;
+  readonly capabilities?: MaviCapabilities;
   readonly phase: MaviPhase;
   readonly conversation_id: string | null;
   readonly pending: number;

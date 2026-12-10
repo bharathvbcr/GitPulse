@@ -575,6 +575,29 @@ function onMavi(state: ThreadState, line: Json): void {
       });
       break;
     }
+    case "mavi_config": {
+      const field = str(line.field);
+      const value = str(line.value);
+      if (field === "model") {
+        state.model = value || null;
+        push(state, {
+          kind: "notice",
+          id: `config:${uid(state)}`,
+          turn: state.turn,
+          tone: "info",
+          text: value ? `Model changed to ${value}.` : "Model reset to default.",
+        });
+      } else if (field === "effort") {
+        push(state, {
+          kind: "notice",
+          id: `config:${uid(state)}`,
+          turn: state.turn,
+          tone: "info",
+          text: value ? `Reasoning effort changed to ${value}.` : "Reasoning effort reset to default.",
+        });
+      }
+      break;
+    }
     case "mavi_interrupt":
       for (const item of state.items) {
         if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";

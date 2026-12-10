@@ -56,9 +56,18 @@ export interface StartRequest {
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
+  effort?: string;
   resume?: string;
   /** The page's `ThreadRecord.key`: names the thread that owns terminal tabs its agent starts. */
   threadKey?: string;
+}
+
+/** Patch sent to `cmd_mavi_update_config`. Empty string clears model/effort to default. */
+export interface SessionConfigPatch {
+  mode?: MaviModeId;
+  model?: string;
+  effort?: string;
+  acknowledged?: boolean;
 }
 
 export type Probe = MaviProbe;
@@ -73,8 +82,8 @@ export const maviClient = {
     invoke<MaviAttachmentInfo[]>("cmd_mavi_inspect_attachments", { paths }),
   answer: (id: string, requestId: string, decision: "allow" | "deny", message?: string) =>
     invoke<void>("cmd_mavi_answer", { id, requestId, decision, message: message ?? null }),
-  setMode: (id: string, mode: MaviModeId, acknowledged = false) =>
-    invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged }),
+  updateConfig: (id: string, patch: SessionConfigPatch) =>
+    invoke<MaviSummary>("cmd_mavi_update_config", { id, patch }),
   interrupt: (id: string) => invoke<void>("cmd_mavi_interrupt", { id }),
   stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),

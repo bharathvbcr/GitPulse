@@ -441,7 +441,7 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
       expect(found.has(idleCmd)).toBe(true);
     }
     expect(found.has("cmd_mavi_start")).toBe(true);
-    expect(found.has("cmd_mavi_set_mode")).toBe(true);
+    expect(found.has("cmd_mavi_update_config")).toBe(true);
     expect(found.has("cmd_mavi_summarize")).toBe(true);
     expect(found.has("cmd_terminal_set_title")).toBe(true);
     for (const steward of ["status", "save", "set_repo", "run_now"]) {

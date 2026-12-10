@@ -24,8 +24,10 @@ const host = vi.hoisted(() => {
     sent: [] as { id: string; text: string; attachments?: readonly MaviAttachmentInput[] }[],
     sendError: null as Error | null,
     modes: new Map<string, string>(),
-    setModes: [] as { id: string; mode: string; acknowledged: boolean }[],
-    setModeError: null as Error | null,
+    models: new Map<string, string | null>(),
+    efforts: new Map<string, string | null>(),
+    configUpdates: [] as { id: string; patch: { mode?: string; model?: string; effort?: string; acknowledged?: boolean } }[],
+    configError: null as Error | null,
   };
   return state;
 });
@@ -42,17 +44,23 @@ vi.mock("./client", () => ({
   },
   maviClient: {
     list: vi.fn(async () => host.live),
-    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => {
+    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; model?: string; effort?: string; resume?: string }) => {
       host.started.push(request);
       host.nextId += 1;
       const id = `s${host.nextId}`;
       host.modes.set(id, request.mode);
+      host.models.set(id, request.model ?? null);
+      host.efforts.set(id, request.effort ?? null);
       const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
-      return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
+      return summary(id, { target, mode: request.mode, model: request.model ?? null, effort: request.effort ?? null, conversation_id: request.resume ?? null });
     }),
     events: vi.fn(async (id: string) => ({
       entries: host.replays.get(id)?.entries ?? [],
-      summary: summary(id, { mode: host.modes.get(id) ?? "ask" }),
+      summary: summary(id, {
+        mode: host.modes.get(id) ?? "ask",
+        model: host.models.get(id) ?? null,
+        effort: host.efforts.get(id) ?? null,
+      }),
     })),
     send: vi.fn(async (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) => {
       if (host.sendError) throw host.sendError;
@@ -60,11 +68,18 @@ vi.mock("./client", () => ({
       return 1;
     }),
     answer: vi.fn(async () => {}),
-    setMode: vi.fn(async (id: string, mode: string, acknowledged = false) => {
-      if (host.setModeError) throw host.setModeError;
-      host.setModes.push({ id, mode, acknowledged });
-      host.modes.set(id, mode);
-      return summary(id, { mode, phase: "idle" });
+    updateConfig: vi.fn(async (id: string, patch: { mode?: string; model?: string; effort?: string; acknowledged?: boolean }) => {
+      if (host.configError) throw host.configError;
+      host.configUpdates.push({ id, patch });
+      if (patch.mode !== undefined) host.modes.set(id, patch.mode);
+      if (patch.model !== undefined) host.models.set(id, patch.model.trim() || null);
+      if (patch.effort !== undefined) host.efforts.set(id, patch.effort.trim() || null);
+      return summary(id, {
+        mode: host.modes.get(id) ?? "ask",
+        model: host.models.get(id) ?? null,
+        effort: host.efforts.get(id) ?? null,
+        phase: "idle",
+      });
     }),
     interrupt: vi.fn(async () => {}),
     stop: vi.fn(async () => {}),
@@ -87,6 +102,7 @@ function summary(id: string, extra: Record<string, unknown> = {}): MaviSummary {
     target: { kind: "local", root: "/repo" },
     mode: "ask",
     model: null,
+    effort: null,
     phase: "ready",
     conversation_id: null,
     pending: 0,
@@ -139,8 +155,10 @@ beforeEach(() => {
   host.sent = [];
   host.sendError = null;
   host.modes.clear();
-  host.setModes = [];
-  host.setModeError = null;
+  host.models.clear();
+  host.efforts.clear();
+  host.configUpdates = [];
+  host.configError = null;
 });
 
 afterEach(() => {
@@ -492,50 +510,60 @@ describe("maviStore", () => {
     expect(store.queuedAttachments[key]).toBeUndefined();
   });
 
-  it("updates permission mode live on running threads, locally on ended threads, and syncs from mavi-status", async () => {
+  it("updates session config live on running threads, locally on ended threads, and syncs from mavi-status", async () => {
     const { THREADS_STORAGE_KEY } = await import("./threads");
     const store = await freshStore();
-    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", effort: "medium", firstMessage: "go" });
+    expect(host.started.at(-1)).toMatchObject({ mode: "ask", effort: "medium" });
+    expect(store.record(key)?.effort).toBe("medium");
 
-    // Same-mode call is a no-op.
-    await store.setMode(key, "ask");
-    expect(host.setModes).toEqual([]);
+    // Same-config call is a no-op.
+    await store.updateConfig(key, { mode: "ask", effort: "medium" });
+    expect(host.configUpdates).toEqual([]);
 
-    // Live switch to edit and then bypass with explicit acknowledgement.
-    await store.setMode(key, "edit");
-    expect(host.setModes).toEqual([{ id: "s1", mode: "edit", acknowledged: false }]);
+    // Live switch to edit + model + effort, and then bypass with explicit acknowledgement.
+    await store.updateConfig(key, { mode: "edit", model: "opus", effort: "high" });
+    expect(host.configUpdates).toEqual([{ id: "s1", patch: { mode: "edit", model: "opus", effort: "high" } }]);
     expect(store.record(key)?.mode).toBe("edit");
+    expect(store.record(key)?.model).toBe("opus");
+    expect(store.record(key)?.effort).toBe("high");
     expect(store.summaries.s1?.mode).toBe("edit");
+    expect(store.summaries.s1?.model).toBe("opus");
+    expect(store.summaries.s1?.effort).toBe("high");
 
-    await store.setMode(key, "bypass", true);
-    expect(host.setModes.at(-1)).toEqual({ id: "s1", mode: "bypass", acknowledged: true });
+    await store.updateConfig(key, { mode: "bypass", acknowledged: true });
+    expect(host.configUpdates.at(-1)).toEqual({ id: "s1", patch: { mode: "bypass", acknowledged: true } });
     expect(store.record(key)?.mode).toBe("bypass");
     expect(JSON.parse(storage.getItem(THREADS_STORAGE_KEY)!)[0].mode).toBe("bypass");
 
     // Backend rejection leaves record.mode unchanged.
-    host.setModeError = new Error("Rejected by agent");
-    await expect(store.setMode(key, "inspect")).rejects.toThrow("Rejected by agent");
+    host.configError = new Error("Rejected by agent");
+    await expect(store.updateConfig(key, { mode: "inspect" })).rejects.toThrow("Rejected by agent");
     expect(store.record(key)?.mode).toBe("bypass");
-    host.setModeError = null;
+    host.configError = null;
 
-    // Status update from host syncs summary.mode into record.mode and persists.
-    host.status!(summary("s1", { phase: "idle", mode: "auto_review" }));
+    // Status update from host syncs summary.mode/model/effort into record and persists.
+    host.status!(summary("s1", { phase: "idle", mode: "auto_review", model: "sonnet", effort: "low" }));
     expect(store.record(key)?.mode).toBe("auto_review");
+    expect(store.record(key)?.model).toBe("sonnet");
+    expect(store.record(key)?.effort).toBe("low");
     expect(JSON.parse(storage.getItem(THREADS_STORAGE_KEY)!)[0].mode).toBe("auto_review");
 
-    // Ended thread updates record.mode locally without IPC, and resume uses the new mode.
+    // Ended thread updates record locally without IPC, and resume uses the new config.
     host.status!(summary("s1", { phase: "ended", mode: "auto_review", conversation_id: "c-9" }));
-    const callsBeforeEnded = host.setModes.length;
-    await store.setMode(key, "inspect");
-    expect(host.setModes).toHaveLength(callsBeforeEnded);
+    const callsBeforeEnded = host.configUpdates.length;
+    await store.updateConfig(key, { mode: "inspect", model: "haiku", effort: "max" });
+    expect(host.configUpdates).toHaveLength(callsBeforeEnded);
     expect(store.record(key)?.mode).toBe("inspect");
+    expect(store.record(key)?.model).toBe("haiku");
+    expect(store.record(key)?.effort).toBe("max");
     expect(JSON.parse(storage.getItem(THREADS_STORAGE_KEY)!)[0].mode).toBe("inspect");
 
     await store.resume(key);
-    expect(host.started.at(-1)).toMatchObject({ mode: "inspect", resume: "c-9" });
+    expect(host.started.at(-1)).toMatchObject({ mode: "inspect", model: "haiku", effort: "max", resume: "c-9" });
   });
 
-  it("preserves pre-resume mode across ended summaries, ignores stale setMode replies, reconciles mismatched live modes, and normalizes unknown stored modes", async () => {
+  it("preserves pre-resume mode across ended summaries, ignores stale updateConfig replies, reconciles mismatched live modes, and normalizes unknown stored modes", async () => {
     const { THREADS_STORAGE_KEY } = await import("./threads");
     storage.setItem(
       THREADS_STORAGE_KEY,
@@ -547,6 +575,7 @@ describe("maviStore", () => {
           target: { kind: "local", root: "/repo" },
           mode: "unknown_legacy_mode",
           model: null,
+          effort: "invalid_effort",
           conversationId: null,
           createdAt: 1,
           lastActivityAt: 1,
@@ -557,13 +586,14 @@ describe("maviStore", () => {
     );
     const store = await freshStore();
     expect(store.record("stale-mode")?.mode).toBe("ask");
+    expect(store.record("stale-mode")?.effort ?? null).toBeNull();
 
     const { maviClient } = await import("./client");
     const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
 
     // 1. Late ended summary must NOT overwrite a user's pre-resume mode selection.
     host.status!(summary("s1", { phase: "ended", mode: "ask", last_activity_ms: 10 }));
-    await store.setMode(key, "edit");
+    await store.updateConfig(key, { mode: "edit" });
     expect(store.record(key)?.mode).toBe("edit");
     host.status!(summary("s1", { phase: "ended", mode: "ask", last_activity_ms: 20 }));
     expect(store.record(key)?.mode).toBe("edit");
@@ -573,37 +603,37 @@ describe("maviStore", () => {
     expect(store.record(key)?.sessionId).toBe("s2");
     expect(store.record(key)?.mode).toBe("edit");
 
-    // 2. Mismatched record.mode vs live summary.mode must NOT short-circuit setMode.
+    // 2. Mismatched record.mode vs live summary.mode must NOT short-circuit updateConfig.
     store.summaries.s2 = summary("s2", { phase: "idle", mode: "ask", last_activity_ms: 30 });
-    const beforeCalls = host.setModes.length;
-    await store.setMode(key, "edit");
-    expect(host.setModes).toHaveLength(beforeCalls + 1);
-    expect(host.setModes.at(-1)).toEqual({ id: "s2", mode: "edit", acknowledged: false });
+    const beforeCalls = host.configUpdates.length;
+    await store.updateConfig(key, { mode: "edit" });
+    expect(host.configUpdates).toHaveLength(beforeCalls + 1);
+    expect(host.configUpdates.at(-1)).toEqual({ id: "s2", patch: { mode: "edit" } });
 
-    // 3. Stale setMode IPC reply arriving after phase="ended" must NOT resurrect the session or overwrite mode.
+    // 3. Stale updateConfig IPC reply arriving after phase="ended" must NOT resurrect the session or overwrite mode.
     let resolveStale!: (value: MaviSummary) => void;
-    vi.mocked(maviClient.setMode).mockImplementationOnce(
+    vi.mocked(maviClient.updateConfig).mockImplementationOnce(
       () => new Promise<MaviSummary>((resolve) => { resolveStale = resolve; }),
     );
-    const inFlight = store.setMode(key, "inspect");
+    const inFlight = store.updateConfig(key, { mode: "inspect" });
     host.status!(summary("s2", { phase: "ended", mode: "edit", last_activity_ms: 50 }));
-    await store.setMode(key, "auto_review");
+    await store.updateConfig(key, { mode: "auto_review" });
     expect(store.record(key)?.mode).toBe("auto_review");
     resolveStale(summary("s2", { phase: "idle", mode: "inspect", last_activity_ms: 40 }));
     await inFlight;
     expect(store.summaries.s2?.phase).toBe("ended");
     expect(store.record(key)?.mode).toBe("auto_review");
 
-    // 4. Stale setMode reply from an old session after resuming into s4 must NOT clobber s4's mode.
+    // 4. Stale updateConfig reply from an old session after resuming into s4 must NOT clobber s4's mode.
     await store.resume(key);
     expect(store.record(key)?.sessionId).toBe("s3");
     let resolveOldSession!: (value: MaviSummary) => void;
-    vi.mocked(maviClient.setMode).mockImplementationOnce(
+    vi.mocked(maviClient.updateConfig).mockImplementationOnce(
       () => new Promise<MaviSummary>((resolve) => { resolveOldSession = resolve; }),
     );
-    const oldInFlight = store.setMode(key, "inspect");
+    const oldInFlight = store.updateConfig(key, { mode: "inspect" });
     host.status!(summary("s3", { phase: "ended", mode: "auto_review", last_activity_ms: 60 }));
-    await store.setMode(key, "edit");
+    await store.updateConfig(key, { mode: "edit" });
     await store.resume(key);
     expect(store.record(key)?.sessionId).toBe("s4");
     expect(store.record(key)?.mode).toBe("edit");

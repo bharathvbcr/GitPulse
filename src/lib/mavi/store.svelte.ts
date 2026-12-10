@@ -21,7 +21,14 @@ import {
   type SharedContextKind,
 } from "./sharedContext";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
-import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
+import {
+  maviClient,
+  onMaviEvents,
+  onMaviStatus,
+  type MaviModeId,
+  type SessionConfigPatch,
+  type StartRequest,
+} from "./client";
 import {
   readThreadRecords,
   threadStatus,
@@ -190,6 +197,7 @@ export interface NewThreadOptions {
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
+  effort?: string;
   firstMessage: string;
   attachments?: readonly MaviAttachmentDraft[];
   /** The pane the thread opens in; the focused one when absent. */
@@ -440,6 +448,14 @@ class MaviStore {
         record.mode = summary.mode;
         changed = true;
       }
+      if (summary.phase !== "ended" && summary.model !== undefined && record.model !== summary.model) {
+        record.model = summary.model;
+        changed = true;
+      }
+      if (summary.phase !== "ended" && summary.effort !== undefined && (record.effort ?? null) !== summary.effort) {
+        record.effort = summary.effort;
+        changed = true;
+      }
       if (this.isShown(record.key)) {
         record.seenAt = Date.now();
         changed = true;
@@ -580,6 +596,7 @@ class MaviStore {
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
+    if (options.effort) request.effort = options.effort;
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
@@ -593,6 +610,7 @@ class MaviStore {
       target,
       mode: options.mode,
       model: options.model ?? null,
+      effort: options.effort ?? null,
       conversationId: null,
       createdAt: now,
       lastActivityAt: now,
@@ -630,6 +648,7 @@ class MaviStore {
         : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
+    if (record.effort) base.effort = record.effort;
     if (acknowledged) base.acknowledged = true;
     base.threadKey = key;
     delete this.errors[key];
@@ -713,7 +732,8 @@ class MaviStore {
         title: options.title?.trim() || "Continued from a terminal",
         target: summary.target,
         mode: options.mode,
-        model: null,
+        model: summary.model ?? null,
+        effort: summary.effort ?? null,
         conversationId: options.conversationId.toLowerCase(),
         createdAt: now,
         lastActivityAt: now,
@@ -874,14 +894,39 @@ class MaviStore {
     await maviClient.answer(record.sessionId, requestId, decision, message);
   }
 
-  async setMode(key: string, mode: MaviModeId, acknowledged = false): Promise<void> {
+  async updateConfig(key: string, patch: SessionConfigPatch): Promise<void> {
     const record = this.record(key);
     if (!record) return;
     const summary = this.summaryOf(record);
     const live = Boolean(record.sessionId && summary && summary.phase !== "ended");
-    if (record.mode === mode && (!live || summary?.mode === mode)) return;
+    const nextPatch: SessionConfigPatch = {};
+    let changed = false;
+
+    if (patch.mode !== undefined) {
+      if (record.mode !== patch.mode || (live && summary?.mode !== patch.mode)) {
+        nextPatch.mode = patch.mode;
+        changed = true;
+      }
+    }
+    const nextModel = patch.model !== undefined ? (patch.model.trim() || null) : undefined;
+    if (nextModel !== undefined) {
+      if (record.model !== nextModel || (live && (summary?.model ?? null) !== nextModel)) {
+        nextPatch.model = nextModel ?? "";
+        changed = true;
+      }
+    }
+    const nextEffort = patch.effort !== undefined ? (patch.effort.trim() || null) : undefined;
+    if (nextEffort !== undefined) {
+      if ((record.effort ?? null) !== nextEffort || (live && (summary?.effort ?? null) !== nextEffort)) {
+        nextPatch.effort = nextEffort ?? "";
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    if (patch.acknowledged !== undefined) nextPatch.acknowledged = patch.acknowledged;
+
     if (live && record.sessionId) {
-      const updated = await maviClient.setMode(record.sessionId, mode, acknowledged);
+      const updated = await maviClient.updateConfig(record.sessionId, nextPatch);
       const existing = this.summaries[updated.id];
       if (!existing || (existing.phase !== "ended" && updated.last_activity_ms >= existing.last_activity_ms)) {
         this.summaries[updated.id] = updated;
@@ -889,11 +934,16 @@ class MaviStore {
       const current = this.record(key);
       if (current && current.sessionId === updated.id && this.summaries[updated.id]?.phase !== "ended") {
         current.mode = updated.mode;
+        current.model = updated.model;
+        if (updated.effort !== undefined) current.effort = updated.effort;
         this.#persist();
       }
       return;
     }
-    record.mode = mode;
+
+    if (nextPatch.mode !== undefined) record.mode = nextPatch.mode;
+    if (nextModel !== undefined) record.model = nextModel;
+    if (nextEffort !== undefined) record.effort = nextEffort;
     this.#persist();
   }
 

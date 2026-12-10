@@ -523,7 +523,7 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
 }
 
 /// Control messages sent from synchronous `Session` methods (`send`, `answer`,
-/// `interrupt`, `stop`) to a Codex or ACP async driver task.
+/// `interrupt`, `update_config`, `stop`) to a Codex or ACP async driver task.
 pub(crate) enum BackendControl {
     SendTurn {
         text: String,
@@ -533,7 +533,37 @@ pub(crate) enum BackendControl {
         decision: super::wire::Decision,
     },
     Interrupt,
+    UpdateConfig {
+        patch: super::session::ResolvedConfigPatch,
+        reply: std::sync::mpsc::SyncSender<Result<(), String>>,
+    },
     Stop,
+}
+
+/// Formats a structured unsupported-capability error for non-Claude backends
+/// until Codex or ACP advertise live configuration updates.
+pub(crate) fn unsupported_config_error(
+    backend_name: &str,
+    patch: &super::session::ResolvedConfigPatch,
+) -> String {
+    let mut fields = Vec::new();
+    if patch.mode.is_some() {
+        fields.push("permission mode");
+    }
+    if patch.model.is_some() {
+        fields.push("model");
+    }
+    if patch.effort.is_some() {
+        fields.push("reasoning effort");
+    }
+    let summary = if fields.is_empty() {
+        "session settings".to_owned()
+    } else {
+        fields.join(", ")
+    };
+    format!(
+        "Unsupported capability: {backend_name} threads cannot change {summary} while running. Stop the thread and start or resume with the new settings."
+    )
 }
 
 /// Spawns a background driver thread running a `CodexAppServerClient` session
@@ -678,6 +708,9 @@ pub(crate) fn spawn_codex_driver(
                                 let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
                             }
                         }
+                    }
+                    BackendControl::UpdateConfig { patch, reply } => {
+                        let _ = reply.send(Err(unsupported_config_error("Codex", &patch)));
                     }
                     BackendControl::Stop => {
                         stopped = true;
@@ -857,6 +890,9 @@ pub(crate) fn spawn_acp_driver(
                     }
                     BackendControl::Interrupt => {
                         let _ = client.cancel(&session_id).await;
+                    }
+                    BackendControl::UpdateConfig { patch, reply } => {
+                        let _ = reply.send(Err(unsupported_config_error("ACP", &patch)));
                     }
                     BackendControl::Stop => {
                         stopped = true;
