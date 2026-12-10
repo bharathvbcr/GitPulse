@@ -221,7 +221,12 @@ class MaviStore {
    */
   viewing = $state(false);
   /** A request from elsewhere in the app to show the new-thread form. */
-  composeRequest = $state<{ id: number; message: string; newWorktree: boolean } | null>(null);
+  composeRequest = $state<{
+    id: number;
+    message: string;
+    newWorktree: boolean;
+    attachments?: readonly MaviAttachmentDraft[];
+  } | null>(null);
   errors = $state<Record<string, string>>({});
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
@@ -1054,11 +1059,15 @@ class MaviStore {
     if (changed) this.#persist();
   }
 
-  requestCompose(message: string, options: { newWorktree?: boolean } = {}): void {
+  requestCompose(
+    message: string,
+    options: { newWorktree?: boolean; attachments?: readonly MaviAttachmentDraft[] } = {},
+  ): void {
     this.composeRequest = {
       id: (this.composeRequest?.id ?? 0) + 1,
       message,
       newWorktree: options.newWorktree === true,
+      ...(options.attachments?.length ? { attachments: [...options.attachments] } : {}),
     };
   }
 

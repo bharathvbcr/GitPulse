@@ -59,9 +59,18 @@
   } from "../browser/browserSession";
   import {
     annotateSnapshotWithPicksBase64,
+    buildMaviScreenshotAttachment,
+    extractPngBase64FromDataUrl,
     formatRichElementPrompt,
+    liveTerminalPromptRecipient,
+    mergeMaviDraftText,
     type PickerCaptureMode,
+    type PickerSendTarget,
   } from "../browser/elementPicker";
+  import { MAX_MAVI_ATTACHMENTS, mergeAttachments } from "../mavi/attachments";
+  import { composeMaviThread, showMaviThread } from "../mavi/navigate";
+  import { maviStore } from "../mavi/store.svelte";
+  import { recipientChoice, recipientDirectory, recipientLabel } from "../terminal/recipient";
   import BrowserElementPicker from "./BrowserElementPicker.svelte";
 
   let {
@@ -96,6 +105,7 @@
   let inspecting = $state(false);
   let pickPreview = $state.raw<BrowserSnapshotPreview | null>(null);
   let pickSnapshotVersion = $state(0);
+  let lastPickTarget = $state<PickerSendTarget | undefined>(undefined);
   let error = $state<string | null>(null);
   /** Nothing answered at the last address (`unreachable`): Reload loads it again. */
   let unreachable = $state(false);
@@ -109,6 +119,15 @@
   let opening = false;
 
   const shown = $derived(paneShown({ opened, onscreen, occluded, picking, bounds }));
+  const liveTerminalAgent = $derived.by(() => {
+    const repo = $currentRepoPath;
+    const candidates = repo
+      ? ($recipientDirectory[repo] ?? [])
+      : Object.values($recipientDirectory).flat();
+    const stickyId = repo ? ($recipientChoice[repo] ?? null) : null;
+    return liveTerminalPromptRecipient(candidates, { checkout: repo ?? null, stickyId });
+  });
+  const terminalAgentLabel = $derived(liveTerminalAgent ? recipientLabel(liveTerminalAgent) : null);
 
   /**
    * Every command to this session's pane, in order. They are separate async
@@ -529,10 +548,106 @@
     captureMode: PickerCaptureMode;
     note: string;
     includeStyles: boolean;
-  }) {
-    const { picks, captureMode, note, includeStyles } = payload;
-    if (!onSendToAgent || picks.length === 0 || !pickPreview) return;
+    target: PickerSendTarget;
+  }): Promise<string | void> {
+    const { picks, captureMode, note, includeStyles, target } = payload;
+    if (picks.length === 0 || !pickPreview) return;
+    lastPickTarget = target;
     const snapshot = pickPreview;
+
+    if (target.kind === "mavi_thread") {
+      if (!maviStore.record(target.key)) {
+        return "That Mavi thread is no longer available. Choose another target.";
+      }
+      const existingAttachments = maviStore.draftAttachments[target.key] ?? [];
+      if (captureMode !== "none" && existingAttachments.length >= MAX_MAVI_ATTACHMENTS) {
+        return `Cannot attach screenshot: this Mavi thread already has ${MAX_MAVI_ATTACHMENTS} attachments.`;
+      }
+      inspecting = true;
+      error = null;
+      try {
+        let nextAttachments = existingAttachments;
+        if (captureMode !== "none") {
+          const encoded =
+            (captureMode === "annotated" || picks.length > 1
+              ? await annotateSnapshotWithPicksBase64(snapshot.data_url, picks)
+              : await cropSnapshotToElementBase64(snapshot.data_url, picks[0])) ??
+            extractPngBase64FromDataUrl(snapshot.data_url);
+          const draftAttachment = encoded ? buildMaviScreenshotAttachment(encoded, picks, captureMode) : null;
+          if (draftAttachment) {
+            const merged = mergeAttachments(existingAttachments, [draftAttachment], MAX_MAVI_ATTACHMENTS);
+            if (merged.dropped > 0) {
+              return `Cannot attach screenshot: this Mavi thread already has ${MAX_MAVI_ATTACHMENTS} attachments.`;
+            }
+            nextAttachments = merged.items;
+          }
+        }
+        const prompt = formatRichElementPrompt(null, picks, {
+          note,
+          includeStyles,
+          includeAncestors: includeStyles,
+        });
+        if (!disposed) {
+          if (nextAttachments !== existingAttachments) {
+            maviStore.setDraftAttachments(target.key, nextAttachments);
+          }
+          if (prompt) {
+            maviStore.setDraft(target.key, mergeMaviDraftText(maviStore.drafts[target.key], prompt));
+          }
+          cancelPickElement();
+          void showMaviThread(target.key);
+        }
+      } catch (cause) {
+        return `Couldn't stage selection for Mavi: ${describeError(cause, "browser")}`;
+      } finally {
+        if (!disposed) inspecting = false;
+      }
+      return;
+    }
+
+    if (target.kind === "mavi_new") {
+      inspecting = true;
+      error = null;
+      try {
+        let attachment = null;
+        if (captureMode !== "none") {
+          const encoded =
+            (captureMode === "annotated" || picks.length > 1
+              ? await annotateSnapshotWithPicksBase64(snapshot.data_url, picks)
+              : await cropSnapshotToElementBase64(snapshot.data_url, picks[0])) ??
+            extractPngBase64FromDataUrl(snapshot.data_url);
+          attachment = encoded ? buildMaviScreenshotAttachment(encoded, picks, captureMode) : null;
+        }
+        const prompt = formatRichElementPrompt(null, picks, {
+          note,
+          includeStyles,
+          includeAncestors: includeStyles,
+        }).trim();
+        if (!disposed) {
+          cancelPickElement();
+          composeMaviThread(prompt, {
+            ...(attachment ? { attachments: [attachment] } : {}),
+          });
+        }
+      } catch (cause) {
+        return `Couldn't stage selection for Mavi: ${describeError(cause, "browser")}`;
+      } finally {
+        if (!disposed) inspecting = false;
+      }
+      return;
+    }
+
+    if (!onSendToAgent) {
+      return "Terminal agent sending is unavailable in this view.";
+    }
+    const repo = get(currentRepoPath);
+    const directory = get(recipientDirectory);
+    const candidates = repo ? (directory[repo] ?? []) : Object.values(directory).flat();
+    const stickyId = repo ? (get(recipientChoice)[repo] ?? null) : null;
+    if (!liveTerminalPromptRecipient(candidates, { checkout: repo ?? null, stickyId })) {
+      return "No live terminal agent tab is open. Start Claude, Codex, Grok, or Antigravity, or choose a Mavi thread.";
+    }
+
     inspecting = true;
     error = null;
     try {
@@ -778,8 +893,12 @@
         preview={pickPreview}
         busy={capturing || inspecting}
         snapshotVersion={pickSnapshotVersion}
+        sendTarget={lastPickTarget}
+        onSelectTarget={(next) => (lastPickTarget = next)}
+        allowTerminalTarget={Boolean(onSendToAgent)}
+        {terminalAgentLabel}
         onInspectPoint={inspectPickPoint}
-        onConfirmSend={onSendToAgent ? confirmPickSend : undefined}
+        onConfirmSend={confirmPickSend}
         onRefreshSnapshot={refreshPickSnapshot}
         onCancel={cancelPickElement}
       />

@@ -39,6 +39,8 @@ describe("pastes that run before they are read", () => {
     expect(plan.question?.message).toContain("2 control characters");
     expect(plan.text).toBe("vim\x1b:q!\r\x03");
     expect(planPaste("\x7f", true).question?.message).toContain("1 control character,");
+    expect(planPaste("hello\x9b31mworld", true).question?.message).toContain("1 control character,");
+    expect(planPaste("\x80\x9d\x9f", false).question?.message).toContain("3 control characters");
   });
 
   it("treats tabs and Unicode as ordinary text", () => {

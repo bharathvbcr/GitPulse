@@ -150,13 +150,18 @@
   let composeId = $state(0);
 
   /** Shows the new-thread form prefilled; the page routes compose requests to the focused pane. */
-  export function compose(request: { id: number; message: string; newWorktree: boolean }) {
+  export function compose(request: {
+    id: number;
+    message: string;
+    newWorktree: boolean;
+    attachments?: readonly MaviAttachmentDraft[];
+  }) {
     composeId = Math.max(composeId + 1, request.id);
     prefill = request.message;
     preferWorktree = request.newWorktree;
     initialAgent = undefined;
     initialModel = undefined;
-    handoffAttachments = undefined;
+    handoffAttachments = request.attachments?.length ? [...request.attachments] : undefined;
     pendingHandoff = null;
     composing = true;
   }
