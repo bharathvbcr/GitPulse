@@ -6,7 +6,9 @@
    hidden, and the stand-ins the narrow rendering swaps in (the count badge on a
    surface icon, the "?" for an unknown agent state) stay. The selectors read the
    tier classes themselves, so moving a label to another tier moves this with it. */
-html[data-header-labels="icons"] .gp-repo-tabs [class*="@min-[1100px]:inline"] {
+html[data-header-labels="icons"] .gp-repo-tabs [class*="@min-[1100px]:inline"],
+html[data-header-labels="icons"] .gp-repo-tabs [class*="@min-[1200px]:inline"],
+html[data-header-labels="icons"] .gp-repo-tabs [class*="@min-[960px]:inline"] {
   display: none;
 }
 

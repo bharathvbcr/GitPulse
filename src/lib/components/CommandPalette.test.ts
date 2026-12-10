@@ -93,4 +93,17 @@ describe("CommandPalette", () => {
     expect(source).toContain("data-palette-notice");
     expect(source).toContain("data-palette-badge");
   });
+
+  it("renders all eight palette mode chips in a two-row grid without horizontal scrolling", () => {
+    expect(source).toContain('grid-template-columns:repeat(4, minmax(0, 1fr))');
+    expect(source).not.toContain("overflow-x:auto");
+    expect(source).toContain('"commands", "files", "symbols", "workspace"');
+    expect(source).toContain('"repositories", "branches", "commits", "help"');
+  });
+
+  it("exposes an inline Rank by relevance toggle for Workspace mode without requiring trailing ~", () => {
+    expect(source).toContain('data-testid="palette-semantic-toggle"');
+    expect(source).toContain("Rank by relevance");
+    expect(source).toContain('mode === "workspace" && (parsed.semantic || semanticToggle)');
+  });
 });
