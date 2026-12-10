@@ -21,7 +21,8 @@ describe("LazyMount (server render & contracts)", () => {
     const { body } = render(LazyMount, {
       props: { load: () => Promise.resolve({ default: FakeComponent }), name: "Settings" },
     });
-    expect(body.replace(/<!--[\s\S]*?-->/g, "").trim()).toBe("");
+    // Svelte 5 SSR emits only hydration anchor comments when nothing is rendered.
+    expect(body).toMatch(/^(?:\s|<!--[^<>]*-->)*$/);
   });
 
   it("tracks an internal retry counter matching LazyView's pattern", () => {
