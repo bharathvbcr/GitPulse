@@ -2335,6 +2335,9 @@ tool_args! {
             1,
             256,
         ),
+        include_remotes: Option<bool> = Spec::flag(
+            "Include a capped preview of remote-tracking branches (default false)",
+        ),
     }
 }
 
@@ -2777,6 +2780,34 @@ fn agents_output() -> Value {
     agents
 }
 
+/// Output schema for one compact remote-tracking branch summary shared by
+/// `waylode_status` (`refs.remote_branches`) and `waylode_stack_info`
+/// (`remote_branches`).
+fn remote_branch_summary_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": { "type": "string" },
+            "remote_name": { "type": ["string", "null"] },
+            "tip_commit_id": { "type": "string" },
+            "last_commit_timestamp": { "type": "integer" },
+            "last_author": { "type": "string" },
+            "last_summary": { "type": "string" },
+            "commits_ahead_of_base": { "type": "integer", "minimum": 0 },
+            "commits_behind_base": { "type": "integer", "minimum": 0 }
+        },
+        "required": [
+            "name",
+            "tip_commit_id",
+            "last_commit_timestamp",
+            "last_author",
+            "last_summary",
+            "commits_ahead_of_base",
+            "commits_behind_base"
+        ]
+    })
+}
+
 /// The shape of a facet that reports its own scan failure.
 fn ok_error_output(extra: Value, required: &[&str]) -> Value {
     let mut properties = json!({
@@ -2992,7 +3023,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_status",
             "Repository status",
-            "Inspect repository status, worktrees, ledger, and code graph availability",
+            "Inspect repository status, worktrees, Git ref summary, ledger, and code graph availability",
             RepoArgs::properties(),
             &RepoArgs::required(),
             json!({
@@ -3002,6 +3033,34 @@ fn build_tools() -> Vec<Value> {
                     "ledger": ledger_facet_output(),
                     "codeintel": { "type": "object" },
                     "worktrees": { "type": "object" },
+                    "refs": {
+                        "type": "object",
+                        "properties": {
+                            "ok": { "type": "boolean" },
+                            "error": { "type": "string" },
+                            "local_branch_count": { "type": "integer", "minimum": 0 },
+                            "remote_branch_count": { "type": "integer", "minimum": 0 },
+                            "tag_count": { "type": "integer", "minimum": 0 },
+                            "configured_remotes": {
+                                "type": "array",
+                                "items": { "type": "string" }
+                            },
+                            "truncated": { "type": "boolean" },
+                            "remote_branches": {
+                                "type": "array",
+                                "items": remote_branch_summary_schema()
+                            }
+                        },
+                        "required": [
+                            "ok",
+                            "local_branch_count",
+                            "remote_branch_count",
+                            "tag_count",
+                            "configured_remotes",
+                            "truncated",
+                            "remote_branches"
+                        ]
+                    },
                     "features": {
                         "type": "object",
                         "properties": {
@@ -3011,7 +3070,7 @@ fn build_tools() -> Vec<Value> {
                         "required": ["disabled", "unreadable"]
                     }
                 },
-                "required": ["repo_path", "ledger", "codeintel", "worktrees", "features"]
+                "required": ["repo_path", "ledger", "codeintel", "worktrees", "refs", "features"]
             }),
         ),
         tool(
@@ -4891,7 +4950,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_stack_info",
             "Inspect stacked branch hierarchy and restack status",
-            "Read-only view of the repository's stacked branch hierarchy (derived from commit ancestry, git config, and stacks.json metadata), optionally filtered to one branch and its stack lineage",
+            "Read-only view of the repository's stacked branch hierarchy (derived from commit ancestry, git config, and stacks.json metadata), optionally filtered to one branch and its stack lineage, with branch counts and optional capped remote-tracking branch summaries",
             StackInfoArgs::properties(),
             &StackInfoArgs::required(),
             json!({
@@ -4901,10 +4960,25 @@ fn build_tools() -> Vec<Value> {
                     "repo_path": { "type": "string" },
                     "default_branch": { "type": "string" },
                     "total_branches": { "type": "integer", "minimum": 0 },
+                    "local_branch_count": { "type": "integer", "minimum": 0 },
+                    "remote_branch_count": { "type": "integer", "minimum": 0 },
                     "truncated": { "type": "boolean" },
-                    "nodes": { "type": "array" }
+                    "nodes": { "type": "array" },
+                    "remote_branches": {
+                        "type": "array",
+                        "items": remote_branch_summary_schema()
+                    }
                 },
-                "required": ["ok", "repo_path", "default_branch", "total_branches", "truncated", "nodes"]
+                "required": [
+                    "ok",
+                    "repo_path",
+                    "default_branch",
+                    "total_branches",
+                    "local_branch_count",
+                    "remote_branch_count",
+                    "truncated",
+                    "nodes"
+                ]
             }),
         ),
         mutating_tool(
@@ -8319,6 +8393,7 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
 }
 
 fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
+    const STACK_COMMIT_HISTORY_LIMIT: usize = 500;
     // Owner decision (2026-11-30): a stack read answers for an inert
     // repository. Everything below is a Git read (`list_branches`, the commit
     // history, the config list: each admits `require_git_safe`) or the bounded
@@ -8330,6 +8405,7 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
     let branches = crate::engine::GitReader::list_branches(&a.repo_path)
         .map_err(CommandError::into_message)?;
     let locals: Vec<_> = branches.iter().filter(|b| !b.is_remote).collect();
+    let mut remotes: Vec<_> = branches.iter().filter(|b| b.is_remote).collect();
     let default_branch = locals
         .iter()
         .find(|b| b.is_default)
@@ -8341,8 +8417,13 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
     for b in &locals {
         branch_tips.insert(b.name.clone(), b.tip_commit_id.clone());
     }
-    let raw_commits =
-        crate::engine::GitReader::read_commit_history(&a.repo_path, 500, None).unwrap_or_default();
+    let raw_commits = crate::engine::GitReader::read_commit_history(
+        &a.repo_path,
+        STACK_COMMIT_HISTORY_LIMIT,
+        None,
+    )
+    .unwrap_or_default();
+    let history_truncated = raw_commits.len() >= STACK_COMMIT_HISTORY_LIMIT;
     let mut commit_parents = std::collections::HashMap::new();
     for c in raw_commits {
         commit_parents.insert(c.id, c.parent_ids);
@@ -8390,15 +8471,36 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
         nodes.retain(|n| keep.contains(&n.branch_name));
     }
 
-    let total_branches = locals.len();
-    Ok(json!({
+    let local_branch_count = locals.len();
+    let remote_branch_count = remotes.len();
+    let include_remotes = a.include_remotes.unwrap_or(false);
+    let remotes_truncated = include_remotes && remote_branch_count > resources::REMOTE_BRANCH_CAP;
+    let truncated = history_truncated || remotes_truncated;
+
+    let mut payload = json!({
         "ok": true,
         "repo_path": a.repo_path,
         "default_branch": default_branch,
-        "total_branches": total_branches,
-        "truncated": false,
+        "total_branches": local_branch_count,
+        "local_branch_count": local_branch_count,
+        "remote_branch_count": remote_branch_count,
+        "truncated": truncated,
         "nodes": nodes,
-    }))
+    });
+
+    if include_remotes {
+        resources::sort_remote_branches(&mut remotes);
+        let remote_branches: Vec<Value> = remotes
+            .into_iter()
+            .take(resources::REMOTE_BRANCH_CAP)
+            .map(resources::remote_branch_summary)
+            .collect();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("remote_branches".to_string(), Value::Array(remote_branches));
+        }
+    }
+
+    Ok(payload)
 }
 
 fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
@@ -18329,6 +18431,204 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn stack_info_reports_branch_counts_and_optional_capped_remote_branches() {
+        let repo = crate::test_support::git_repo();
+        let repo_p = repo.path();
+        let repo_path = repo_p.to_str().unwrap();
+
+        crate::engine::git_cli::git_text(
+            repo_p,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        )
+        .expect("initial commit");
+        let head = crate::engine::git_cli::git_text(repo_p, &["rev-parse", "HEAD"])
+            .expect("HEAD oid")
+            .trim()
+            .to_string();
+        crate::engine::git_cli::git_text(
+            repo_p,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/repo.git",
+            ],
+        )
+        .expect("add remote");
+        crate::engine::git_cli::git_text(repo_p, &["branch", "feat/stacked"])
+            .expect("create local branch");
+
+        // Create 66 remote-tracking refs (> REMOTE_BRANCH_CAP = 64).
+        let mut batch = String::new();
+        for i in 0..66 {
+            batch.push_str(&format!("update refs/remotes/origin/r-{i:02} {head}\n"));
+        }
+        let mut child = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_p)
+            .args(["update-ref", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn git update-ref");
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(batch.as_bytes())
+                .expect("write update-ref batch");
+        }
+        let out = child.wait_with_output().expect("wait git update-ref");
+        assert!(
+            out.status.success(),
+            "update-ref failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let stack_schema = catalog()
+            .into_iter()
+            .find(|t| t["name"] == "waylode_stack_info")
+            .expect("waylode_stack_info advertised")["outputSchema"]
+            .clone();
+
+        // Default call (include_remotes omitted): counts present, remote_branches omitted, not truncated.
+        let default_res =
+            handle_tool_call("waylode_stack_info", &json!({ "repo_path": repo_path }))
+                .expect("default waylode_stack_info");
+        assert_eq!(default_res["ok"], true, "{default_res}");
+        assert_eq!(default_res["total_branches"], 2, "{default_res}");
+        assert_eq!(default_res["local_branch_count"], 2, "{default_res}");
+        assert_eq!(default_res["remote_branch_count"], 66, "{default_res}");
+        assert_eq!(default_res["truncated"], false, "{default_res}");
+        assert!(
+            default_res.get("remote_branches").is_none(),
+            "remote_branches must be omitted when include_remotes is false: {default_res}"
+        );
+        assert!(
+            validate::validate(&default_res, &stack_schema).is_empty(),
+            "default payload violates outputSchema: {default_res}"
+        );
+
+        // Call with include_remotes: true returns capped preview and sets truncated: true.
+        let with_remotes = handle_tool_call(
+            "waylode_stack_info",
+            &json!({ "repo_path": repo_path, "include_remotes": true }),
+        )
+        .expect("waylode_stack_info with include_remotes");
+        assert_eq!(with_remotes["ok"], true, "{with_remotes}");
+        assert_eq!(with_remotes["local_branch_count"], 2, "{with_remotes}");
+        assert_eq!(with_remotes["remote_branch_count"], 66, "{with_remotes}");
+        assert_eq!(with_remotes["truncated"], true, "{with_remotes}");
+        let preview = with_remotes["remote_branches"]
+            .as_array()
+            .expect("remote_branches array");
+        assert_eq!(
+            preview.len(),
+            resources::REMOTE_BRANCH_CAP,
+            "{with_remotes}"
+        );
+        assert_eq!(preview[0]["remote_name"], "origin", "{preview:?}");
+        assert!(
+            validate::validate(&with_remotes, &stack_schema).is_empty(),
+            "include_remotes payload violates outputSchema: {with_remotes}"
+        );
+    }
+
+    #[test]
+    fn stack_info_marks_truncated_when_commit_history_reaches_500_commits() {
+        let repo = crate::test_support::git_repo();
+        let repo_p = repo.path();
+        let repo_path = repo_p.to_str().unwrap();
+
+        crate::engine::git_cli::git_text(
+            repo_p,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        )
+        .expect("initial commit");
+        let branch =
+            crate::engine::git_cli::git_text(repo_p, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .expect("current branch")
+                .trim()
+                .to_string();
+        let head = crate::engine::git_cli::git_text(repo_p, &["rev-parse", "HEAD"])
+            .expect("HEAD oid")
+            .trim()
+            .to_string();
+
+        // Build 505 commits on the current branch quickly via git fast-import.
+        let mut stream = String::new();
+        for i in 1..=505 {
+            let ts = 1_700_000_000 + i;
+            let msg = format!("commit {i}");
+            stream.push_str(&format!(
+                "commit refs/heads/{branch}\n\
+                 mark :{i}\n\
+                 committer Test <test@example.com> {ts} +0000\n\
+                 data {}\n\
+                 {msg}\n",
+                msg.len()
+            ));
+            if i == 1 {
+                stream.push_str(&format!("from {head}\n"));
+            }
+        }
+        stream.push_str("done\n");
+
+        let mut child = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_p)
+            .args(["fast-import", "--quiet", "--done"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn git fast-import");
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(stream.as_bytes())
+                .expect("write fast-import stream");
+        }
+        let out = child.wait_with_output().expect("wait git fast-import");
+        assert!(
+            out.status.success(),
+            "fast-import failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let res = handle_tool_call("waylode_stack_info", &json!({ "repo_path": repo_path }))
+            .expect("waylode_stack_info on 500+ commit repo");
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["local_branch_count"], 1, "{res}");
+        assert_eq!(res["remote_branch_count"], 0, "{res}");
+        assert_eq!(res["truncated"], true, "{res}");
     }
 }
 
