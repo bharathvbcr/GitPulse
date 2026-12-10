@@ -280,6 +280,7 @@
     type ReviewCommentSide,
   } from "../diff/reviewComments";
   import { toastStore } from "../stores/toastStore";
+  import { askConfirm } from "../stores/modalStore";
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
   import { isMacOS } from "../platform";
   import { reportFailure } from "../stores/mutationOutcome";
@@ -2719,10 +2720,11 @@
     const filePath = $repoStore.selectedFilePath;
     const patch = buildFilePatchForHunk(lines, filePath, hunkIndex);
     if (!patch) return;
+    // Capture the repository target before the confirmation dialog yields.
     const target = repoStore.captureTarget();
     const confirmed = await askConfirm({
       title: "Discard hunk",
-      message: `Permanently discard this hunk in ${filePath}? This cannot be undone.`,
+      message: `Discard this unstaged hunk in ${filePath}? A restore snapshot will be saved before modifying the working tree.`,
       confirmLabel: "Discard hunk",
       destructive: true,
     });
@@ -2771,10 +2773,11 @@
     const count = selectedLines.size;
     const patch = buildFilePatchFromLines(lines, filePath, selectedLines);
     if (!patch) return;
+    // Capture the repository target before the confirmation dialog yields.
     const target = repoStore.captureTarget();
     const confirmed = await askConfirm({
       title: "Discard selected lines",
-      message: `Permanently discard ${count} selected line${count === 1 ? "" : "s"} in ${filePath}? This cannot be undone.`,
+      message: `Discard ${count} selected line${count === 1 ? "" : "s"} in ${filePath}? A restore snapshot will be saved before modifying the working tree.`,
       confirmLabel: "Discard selected",
       destructive: true,
     });

@@ -98,9 +98,14 @@ pub async fn cmd_unstage_selective_patch(
     .await
 }
 
-/// Reverts only the selected lines/hunk of an unstaged file in the working tree
-/// via `git apply --reverse`. Validated and gated through both the file-write
-/// gate (`guard_file`) and command gate (`guard`).
+/// Discards selected unstaged hunks or lines from the working tree.
+///
+/// Validates the patch, checks both the file write gate (with the derived
+/// create/modify/delete operation) and the command gate on
+/// [`GitWriter::apply_patch_to_worktree_argv`], records a restorable pre-discard
+/// CAS snapshot under `refs/gitpulse/ops/`, and only then applies the reverse
+/// patch to the working tree. If snapshot creation fails, the working tree is
+/// left untouched.
 #[tauri::command(async)]
 pub async fn cmd_discard_selective_patch(
     repo_path: String,
@@ -108,22 +113,20 @@ pub async fn cmd_discard_selective_patch(
 ) -> Result<Guarded<()>, IpcError> {
     off_thread(move || {
         PatchBuilder::validate_file_patch(&file_patch)?;
-        let target_path = if file_patch.new_path != "/dev/null" {
-            file_patch.new_path.as_str()
-        } else {
-            file_patch.old_path.as_str()
-        };
-        let file_policy = guard_file(&repo_path, target_path, "modify")?;
-        let cmd_policy = guard(
+        let reverse = PatchBuilder::build_worktree_reverse_patch(&file_patch)?;
+        let file_policy = guard_file(&repo_path, &reverse.target_path, reverse.file_op)?;
+        let cmd_policy = guard(&repo_path, &GitWriter::apply_patch_to_worktree_argv())?;
+        let policy = strictest_verdict(file_policy, cmd_policy);
+        let op_label = format!("discard selective patch: {}", reverse.target_path);
+        GitWriter::record_op_snapshot(
             &repo_path,
-            &GitWriter::apply_patch_to_worktree_reverse_argv(),
+            &op_label,
+            None,
+            None,
+            &crate::engine::git_writer::OpAsk::default(),
         )?;
-        let patch = PatchBuilder::build_discard_patch(&file_patch);
-        GitWriter::apply_patch_to_worktree_reverse(&repo_path, &patch)?;
-        Ok(Guarded {
-            policy: strictest_verdict(file_policy, cmd_policy),
-            output: (),
-        })
+        GitWriter::apply_patch_to_worktree(&repo_path, &reverse.patch)?;
+        Ok(Guarded { policy, output: () })
     })
     .await
 }

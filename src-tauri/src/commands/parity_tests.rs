@@ -334,6 +334,23 @@ fn every_judged_writer_runs_the_line_its_command_judged() {
     let (result, seen) = fx.observe(cmd_unstage_selective_patch(repo.clone(), one_line_patch()));
     result.expect("unstage a selected line");
     seen.assert_run_as_judged("unstage selective patch", 1);
+
+    let (result, seen) = fx.observe(cmd_discard_selective_patch(repo.clone(), one_line_patch()));
+    result.expect("discard a selected line");
+    seen.assert_run_as_judged("discard selective patch", 1);
+    assert_eq!(
+        std::fs::read_to_string(fx.path().join("app.txt")).unwrap(),
+        "one\n",
+        "selected addition was discarded from worktree"
+    );
+    let op_refs = git_out(
+        fx.path(),
+        &["for-each-ref", "--format=%(refname)", "refs/gitpulse/ops/"],
+    );
+    assert!(
+        op_refs.lines().any(|r| r.starts_with("refs/gitpulse/ops/")),
+        "discard selective patch must record an undo snapshot under refs/gitpulse/ops/, got: {op_refs:?}"
+    );
 }
 
 /// A gate that says Blocked stops each command family before anything runs.
@@ -411,6 +428,27 @@ fn a_blocked_selective_patch_starts_no_mutating_child() {
     ));
     assert_blocked(result);
     seen.assert_nothing_mutated("unstage selective patch");
+
+    let (result, seen) = fx.observe(cmd_discard_selective_patch(
+        fx.repo.clone(),
+        one_line_patch(),
+    ));
+    assert_blocked(result);
+    seen.assert_nothing_mutated("discard selective patch");
+    assert_eq!(
+        std::fs::read_to_string(fx.path().join("app.txt")).unwrap(),
+        "one\ntwo\n",
+        "worktree stayed untouched when gate blocked selective discard"
+    );
+    assert!(
+        git_out(
+            fx.path(),
+            &["for-each-ref", "--format=%(refname)", "refs/gitpulse/ops/"]
+        )
+        .trim()
+        .is_empty(),
+        "no op snapshot recorded when gate blocked selective discard"
+    );
 
     assert!(
         git_out(fx.path(), &["diff", "--cached", "--name-only"])
