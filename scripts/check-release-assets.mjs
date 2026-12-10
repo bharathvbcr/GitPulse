@@ -16,7 +16,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { SOURCE_MAP_SCANNED_EXTENSIONS, hasSourceMapComment, isSourceMapDocument, isSourceMapPath } from "./build-evidence.mjs";
-import { isPrerelease, parseTag } from "./check-release-version.mjs";
+import { isPrerelease, macOSBundleVersion, parseTag } from "./check-release-version.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -554,19 +554,17 @@ export function parsePlistStrings(xml) {
 /** Expected Debian package name (`src-tauri/tauri.conf.json > productName`, lowercased). */
 export const EXPECTED_DEB_PACKAGE = "waylode";
 
+/** Period-separated integers required by Apple for `CFBundleVersion`. */
+export const NUMERIC_BUNDLE_VERSION_RE = /^\d+(?:\.\d+)*$/;
+
 /**
  * Validate `CFBundleShortVersionString`, `CFBundleVersion`, and `CFBundleIdentifier`
  * in an XML `Info.plist`.
  *
- * Both version keys carry the release version verbatim, prerelease suffix included:
- * the pinned bundler (`@tauri-apps/cli` 2.13.0) writes `tauri.conf.json > version` to
- * `CFBundleVersion` because the config sets no `bundle > macOS > bundleVersion`
- * (Tauri v2 config reference: `version` "is used as the default CFBundleVersion").
- * Measured on real bundles: 0.2.0-beta.1 (three builds) and 0.2.0-beta.2 carry the
- * suffixed value in both keys. Apple documents period-separated integers for
- * `CFBundleVersion`; this app ships ad-hoc signed outside the App Store, and
- * nothing here enforces that. If the config ever sets `bundleVersion`, this
- * expectation must follow it.
+ * `CFBundleShortVersionString` carries the full release version (prerelease
+ * suffix included), while `CFBundleVersion` must be numeric period-separated
+ * integers for Apple notarization (`bundle.macOS.bundleVersion` maps
+ * `X.Y.Z-beta.N` to `X.Y.Z.N`; stable `X.Y.Z` is already numeric).
  *
  * @param {string} plistText
  * @param {{ expectedVersion?: string, expectedIdentifier?: string }} expected
@@ -581,9 +579,12 @@ export function judgeInfoPlist(plistText, { expectedVersion, expectedIdentifier 
     if (got !== expectedVersion) {
       violations.push(`plist-version: expected ${expectedVersion}, found ${got ?? "<missing>"}`);
     }
+    const expectedBundleVersion = macOSBundleVersion(expectedVersion) ?? expectedVersion;
     const gotBundle = fields.get("CFBundleVersion");
-    if (gotBundle !== expectedVersion) {
-      violations.push(`plist-bundle-version: expected ${expectedVersion}, found ${gotBundle ?? "<missing>"}`);
+    if (gotBundle !== expectedBundleVersion) {
+      violations.push(`plist-bundle-version: expected ${expectedBundleVersion}, found ${gotBundle ?? "<missing>"}`);
+    } else if (!NUMERIC_BUNDLE_VERSION_RE.test(gotBundle)) {
+      violations.push(`plist-bundle-version: expected period-separated integers, found ${gotBundle}`);
     }
   }
   if (expectedIdentifier !== undefined) {

@@ -64,7 +64,7 @@ main_binary_name() {
 is_sign=0
 for arg in "$@"; do
   case "$arg" in
-    -s|--sign) is_sign=1 ;;
+    -s|--sign|--sign=*) is_sign=1 ;;
   esac
 done
 

@@ -60,6 +60,8 @@
   "bundle": {
     "active": true,
     "macOS": {
+      "bundleVersion": "0.2.0.2",
+      "hardenedRuntime": true,
       "signingIdentity": "-"
     },
     "windows": {

@@ -1263,11 +1263,16 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
     const appDir = path.join(parent, "Waylode.app");
     mkdirSync(path.join(appDir, "Contents", "MacOS"), { recursive: true });
     mkdirSync(path.join(appDir, "Contents", "Resources", "plugin"), { recursive: true });
+    const conf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8")) as {
+      version: string;
+      bundle?: { macOS?: { bundleVersion?: string } };
+    };
     writeFileSync(
       path.join(appDir, "Contents", "Info.plist"),
       infoPlist(
-        (JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8")) as { version: string }).version,
+        conf.version,
         "dev.vbcr.waylode",
+        conf.bundle?.macOS?.bundleVersion ?? conf.version,
       ),
     );
     writeFileSync(path.join(appDir, "Contents", "Resources", "plugin", "plugin.json"), '{"name":"waylode"}');
@@ -1298,23 +1303,22 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
       invalid: false,
       violations: [
         "plist-version: expected 1.2.3-beta.1, found 9.9.9",
-        "plist-bundle-version: expected 1.2.3-beta.1, found 8.8.8",
+        "plist-bundle-version: expected 1.2.3.1, found 8.8.8",
         "plist-identifier: expected dev.vbcr.waylode, found com.legacy.app",
       ],
     });
 
     const betaApp = makeApp((appDir) => {
-      writeFileSync(path.join(appDir, "Contents", "Info.plist"), infoPlist("1.2.3-beta.1"));
+      writeFileSync(path.join(appDir, "Contents", "Info.plist"), infoPlist("1.2.3-beta.1", "dev.vbcr.waylode", "1.2.3.1"));
     });
     expect(
       inspectAppBundle({ appPath: betaApp, binaries: BINS, expectedVersion: "1.2.3-beta.1", expectedIdentifier: "dev.vbcr.waylode" }),
     ).toEqual({ ok: true, invalid: false, violations: [] });
   });
 
-  // Info.plist of the real 0.2.0-beta.2 universal bundle (built from e7354a5d1 with
-  // @tauri-apps/cli 2.13.0), trimmed to the keys that matter plus the nested document
-  // types the parser must step over. The bundler wrote the suffixed version to BOTH keys;
-  // an earlier expectation that CFBundleVersion is "0.2.0" refused this very bundle.
+  // Info.plist shape for a notarized 0.2.0-beta.2 universal bundle:
+  // CFBundleShortVersionString carries the prerelease SemVer while CFBundleVersion
+  // carries period-separated integers from bundle.macOS.bundleVersion ("0.2.0.2").
   const REAL_BETA2_PLIST = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<plist version="1.0">',
@@ -1331,18 +1335,28 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
     "\t<key>CFBundleShortVersionString</key>",
     "\t<string>0.2.0-beta.2</string>",
     "\t<key>CFBundleVersion</key>",
-    "\t<string>0.2.0-beta.2</string>",
+    "\t<string>0.2.0.2</string>",
     "</dict>",
     "</plist>",
   ].join("\n");
 
-  it("accepts the real prerelease bundle plist, which carries the full suffixed version in both keys", () => {
+  it("accepts a prerelease bundle plist with numeric CFBundleVersion and rejects a suffixed CFBundleVersion", () => {
     const real = makeApp((appDir) => {
       writeFileSync(path.join(appDir, "Contents", "Info.plist"), REAL_BETA2_PLIST);
     });
     expect(
       inspectAppBundle({ appPath: real, binaries: BINS, expectedVersion: "0.2.0-beta.2", expectedIdentifier: "dev.vbcr.waylode" }),
     ).toEqual({ ok: true, invalid: false, violations: [] });
+
+    const suffixedBundleVersion = makeApp((appDir) => {
+      writeFileSync(
+        path.join(appDir, "Contents", "Info.plist"),
+        REAL_BETA2_PLIST.replace("<string>0.2.0.2</string>", "<string>0.2.0-beta.2</string>"),
+      );
+    });
+    expect(
+      inspectAppBundle({ appPath: suffixedBundleVersion, binaries: BINS, expectedVersion: "0.2.0-beta.2", expectedIdentifier: "dev.vbcr.waylode" }).violations,
+    ).toEqual(["plist-bundle-version: expected 0.2.0.2, found 0.2.0-beta.2"]);
   });
 
   it("still refuses a genuinely wrong version: a stable release carrying a beta, or a beta carrying the wrong number", () => {
@@ -1355,14 +1369,14 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
       }).violations;
     expect(check(REAL_BETA2_PLIST, "0.2.0")).toEqual([
       "plist-version: expected 0.2.0, found 0.2.0-beta.2",
-      "plist-bundle-version: expected 0.2.0, found 0.2.0-beta.2",
+      "plist-bundle-version: expected 0.2.0, found 0.2.0.2",
     ]);
     expect(check(REAL_BETA2_PLIST, "0.2.0-beta.3")).toEqual([
       "plist-version: expected 0.2.0-beta.3, found 0.2.0-beta.2",
-      "plist-bundle-version: expected 0.2.0-beta.3, found 0.2.0-beta.2",
+      "plist-bundle-version: expected 0.2.0.3, found 0.2.0.2",
     ]);
-    expect(check(REAL_BETA2_PLIST.replace("<string>0.2.0-beta.2</string>\n</dict>", "<string>0.2.0</string>\n</dict>"), "0.2.0-beta.2")).toEqual([
-      "plist-bundle-version: expected 0.2.0-beta.2, found 0.2.0",
+    expect(check(REAL_BETA2_PLIST.replace("<string>0.2.0.2</string>\n</dict>", "<string>0.2.0</string>\n</dict>"), "0.2.0-beta.2")).toEqual([
+      "plist-bundle-version: expected 0.2.0.2, found 0.2.0",
     ]);
   });
 
