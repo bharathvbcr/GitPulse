@@ -31,6 +31,7 @@
     nextStep,
     orderedActions,
     type OperationAction,
+    type OperationGuidanceContext,
     type OperationState,
   } from "../repos/operation";
   import { AlertTriangle, GitMerge, HelpCircle, Loader2 } from "@lucide/svelte";
@@ -58,12 +59,15 @@
   // declaration below into a store subscription.
   let {
     operationState,
+    /** Where the banner is mounted; changes next-step guidance wording. */
+    context = "overview",
     /** Injected in tests; defaults to the real store action. */
     run = (action: OperationAction) => repoStore.operationAction(action),
     /** Injected in tests; defaults to running `git bisect <verdict>` via `cmd_terminal_run`. */
     runBisect = defaultRunBisect,
   }: {
     operationState: OperationState;
+    context?: OperationGuidanceContext;
     run?: (action: OperationAction) => Promise<{ ok: boolean; error?: string }>;
     runBisect?: (verdict: BisectVerdict) => Promise<{ ok: boolean; output?: string; error?: string }>;
   } = $props();
@@ -172,7 +176,7 @@
           {headline(operation)}
         </p>
         <p class="mt-0.5 text-meta leading-relaxed text-textMuted">
-          {nextStep(operation)}
+          {nextStep(operation, context)}
         </p>
 
         {#if operation.incoming_ref}

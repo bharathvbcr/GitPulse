@@ -157,13 +157,12 @@ if(params.has("check")){
   check("drafts kept from the finished merge get a row, not the pane",()=>host.querySelector("[data-testid='work-retained-drafts']")&&!host.querySelector("[data-overview-layout='with-conflicts']"));
   [...host.querySelectorAll("button")].find(b=>b.textContent.trim()==="Review drafts").click();
   await waitFor(()=>host.querySelector(".resolve-page"));
-  // The editor has two .recovery-panel disclosures: Pure-ODB proposals (always there) and
-  // draft recovery (only with retained drafts). These checks are about the second.
-  const draftRecovery=()=>[...host.querySelectorAll(".recovery-panel")].find(panel=>panel.querySelector("summary")?.textContent.trim().startsWith("Draft recovery"));
+  // Draft recovery lives inside the WorkspaceInspectorDrawer Recovery tab, which
+  // auto-opens when reviewing retained drafts with no active conflicts.
+  const draftRecovery=()=>host.querySelector("[data-testid='conflict-inspector-drawer'] .recovery-list");
   check("reviewing drafts opens and focuses the editor above the same Overview",()=>host.querySelector(".work-overview")===overview&&draftRecovery()&&document.activeElement===host.querySelector("#work-conflicts"));
   // Discarding the retained draft inside ConflictEditor updates bar/Overview badges immediately,
   // keeps the editor open across a status refresh without dropping focus to BODY, and Hide returns cleanly.
-  draftRecovery().querySelector("summary").click();await settle();
   host.querySelector(".recovery-list button").click();await settle();
   [...host.querySelectorAll("button")].find(b=>b.textContent.trim()==="Discard retained draft").click();await settle();
   completePrompt(true);await settle();
@@ -258,7 +257,9 @@ if(params.has("check")){
   check("stage failure preserves written state and retry",()=>writes.at(-1).content===""&&root.textContent.includes("staging failed")&&root.textContent.includes("Fixture index locked")&&!button("Stage file again").disabled);
   const writtenBeforeRetry=writes.length;
   let releaseWrite;delayedWrite=callback=>releaseWrite=callback;await click("Stage file again");
+  root.querySelector("[data-testid='conflict-operation-pill']")?.click();await settle();
   check("save locks file choices and operation controls until write completes",()=>root.querySelector("select").disabled&&button("Accept ours").disabled&&root.querySelector(".operation").inert);
+  root.querySelector("[data-testid='conflict-operation-pill']")?.click();await settle();
   releaseWrite();await waitFor(()=>!files.includes("notes/empty.txt"));check("saved file leaves the rail",()=>!files.includes("notes/empty.txt"));check("stage-only retry never rewrites the working file",()=>writes.length===writtenBeforeRetry);
   await chooseFile("src/styles/theme.css");failedRead=true;await chooseFile("src/lib/workspace.ts");
   check("load failure has retry and no stale blocks",()=>root.textContent.includes("Fixture read failed")&&root.querySelectorAll("textarea").length===0);await click("Try again");
@@ -282,10 +283,13 @@ if(params.has("check")){
   const rapid=root.querySelector("textarea");for(let i=0;i<100;i++){rapid.value=`rapid ${i}`;rapid.dispatchEvent(new Event("input",{bubbles:true}));}
   await chooseFile("src/styles/theme.css");await chooseFile("src/lib/workspace.ts");await waitFor(()=>root.querySelector(".result-code")?.textContent.includes("rapid 99"));
   check("rapid typing survives a file switch before preview debounce",()=>root.querySelector("textarea").value==="rapid 99");
+  root.querySelector("[data-testid='conflict-tools-pill']")?.click();await settle();
+  root.querySelector("[data-testid='conflict-tab-whole-file']")?.click();await settle();
   check("the active draft can be exported before it is complete",()=>Boolean(button("Copy current draft")));
+  root.querySelector("[data-testid='conflict-tools-pill']")?.click();await settle();
   const binary="assets/conflicted.bin";files.push(binary);snapshotOverrides.set(binary,{file_path:binary,revision:"binary-fixture",operation:"fixture-merge",document:null,reason:"This file is binary. Whole-file choices preserve its bytes.",worktree_mode:"100644",stages:[{stage:2,mode:"100644",oid:"binary-current",size:4,text:null},{stage:3,mode:"100644",oid:"binary-incoming",size:6,text:null}]});
   await repoStore.refresh();await chooseFile(binary);
-  check("binary conflicts expose whole-file choices without text controls",()=>root.querySelector(".whole-file-actions details")?.open&&root.querySelectorAll("textarea").length===0&&button("Save & stage file").disabled);
+  check("binary conflicts expose whole-file choices without text controls",()=>Boolean(root.querySelector("[data-testid='conflict-inspector-drawer'] .whole-choices"))&&root.querySelectorAll("textarea").length===0&&button("Save & stage file").disabled);
   await click("Use the working file resolved externally");
   check("external binary resolution can be staged without rewriting",()=>button("Stage working file")&&!button("Stage working file").disabled);
   root.querySelectorAll(".whole-choices button")[1].click();await settle();

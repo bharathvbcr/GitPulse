@@ -132,19 +132,28 @@ function branchPreposition(kind: OperationKind): string {
   return kind === "Rebase" || kind === "RebaseApply" ? "rebasing" : "on";
 }
 
+/** Where the operation guidance is rendered, so copy names the right surface. */
+export type OperationGuidanceContext = "overview" | "conflict-editor";
+
 /**
  * What the user has to do next, in the imperative.
  *
  * This is the sentence a first-time user acts on, so it never names a control
  * file or a git flag — it names files and buttons.
  */
-export function nextStep(op: RepoOperation): string {
+export function nextStep(
+  op: RepoOperation,
+  context: OperationGuidanceContext = "overview",
+): string {
   if (op.kind === "Bisect") {
     return "Mark commits good or bad in a terminal, or end the bisect to return to where you started.";
   }
   const n = op.conflicted_total;
   if (n > 0) {
     const files = n === 1 ? "1 file" : `${n} files`;
+    if (context === "conflict-editor") {
+      return `Resolve ${files} in this workspace, save and stage each file, then continue.`;
+    }
     return `Resolve ${files} in ${describeDestination("work", "overview")}, stage the result, then continue.`;
   }
   if (op.available.includes("continue")) {

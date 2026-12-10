@@ -365,5 +365,23 @@ describe("ConflictEditor rendering", () => {
     const { body } = render(ConflictEditor);
     expect(body).toContain("No merge conflicts");
     expect(body).not.toContain("working tree is clean");
+    expect(body).toContain('data-testid="conflict-workspace-header"');
+    expect(body).toContain('data-testid="conflict-tools-pill"');
+  });
+
+  it("unifies top chrome with CodeWorkspaceHeader and hosts secondary tools in WorkspaceInspectorDrawer without ODB jargon", () => {
+    expect(source).toContain("<CodeWorkspaceHeader");
+    expect(source).toContain("<WorkspaceInspectorDrawer");
+    expect(source).toContain('<OperationBanner {operationState} context="conflict-editor" />');
+    expect(source).not.toContain("Pure-ODB");
+    expect(source).not.toContain("ODB tree");
+    expect(source).toContain("Build resolved tree");
+    expect(source).toContain("if (!parsedDoc || Boolean(wholeChoice))");
+    expect(source).toContain('inspectorTab = "whole-file"');
+    // Secondary panels live inside WorkspaceInspectorDrawer, not stacked above the code area.
+    const drawerStart = source.indexOf("<WorkspaceInspectorDrawer");
+    expect(drawerStart).toBeGreaterThan(-1);
+    expect(source.indexOf("<OperationBanner")).toBeGreaterThan(drawerStart);
+    expect(source.indexOf('data-testid="odb-proposal-panel"')).toBeGreaterThan(drawerStart);
   });
 });

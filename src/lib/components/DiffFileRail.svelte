@@ -266,10 +266,8 @@
   style="width: {width}px"
   aria-label="Files in this diff"
 >
-  <!-- Which tab, and which change is on screen. The change line answers
-       "what am I looking at" from either tab, so neither has to be opened to
-       find out. -->
-  <div class="gp-header">
+  <!-- Row 1: Tablist (Files + count, History, Turns) or heading + count, plus collapse button. -->
+  <div class="gp-header" title={changeLabel} data-rail-header-row>
     {#if history}
       <div class="gp-segmented p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="File rail">
         <button
@@ -347,6 +345,7 @@
     {:else}
       <FileCode size={12} class="shrink-0 text-accent" />
       <span class="text-meta font-semibold text-textPrimary">{filesHeading}</span>
+      <span class="text-micro tabular-nums text-textMuted">{rail.entries.length}</span>
     {/if}
     <span class="flex-1"></span>
     <button
@@ -361,84 +360,41 @@
     </button>
   </div>
 
-  <div
-    class="flex items-center gap-1.5 px-2.5 py-1 text-meta"
-    data-change-line
-  >
-    {#if comparing}
-      <GitCompareArrows size={11} class="shrink-0 text-accent" />
-      <span class="min-w-0 flex-1 truncate text-textPrimary" title="Comparing {comparing}">
-        Comparing <span class="font-mono">{comparing}</span>
-      </span>
-      {#if onExitCompare}
-        <button
-          type="button"
-          class="gp-icon-btn"
-          data-size="sm"
-          title="Stop comparing and show the newer commit alone"
-          aria-label="Stop comparing"
-          onclick={onExitCompare}
-          data-exit-compare
-        >
-          <X size={11} />
-        </button>
-      {/if}
-    {:else}
-      <GitCommitHorizontal size={11} class="shrink-0 text-accent" />
-      <span class="min-w-0 flex-1 truncate text-textMuted" title={changeLabel}>{changeLabel}</span>
-    {/if}
-  </div>
-
   {#if showingHistory && history}
+    <div class="flex items-center gap-1.5 px-2.5 py-1 text-meta" data-change-line data-rail-header-row>
+      {#if comparing}
+        <GitCompareArrows size={11} class="shrink-0 text-accent" />
+        <span class="min-w-0 flex-1 truncate text-textPrimary" title="Comparing {comparing}">
+          Comparing <span class="font-mono">{comparing}</span>
+        </span>
+        {#if onExitCompare}
+          <button
+            type="button"
+            class="gp-icon-btn"
+            data-size="sm"
+            title="Stop comparing and show the newer commit alone"
+            aria-label="Stop comparing"
+            onclick={onExitCompare}
+            data-exit-compare
+          >
+            <X size={11} />
+          </button>
+        {/if}
+      {:else}
+        <GitCommitHorizontal size={11} class="shrink-0 text-accent" />
+        <span class="min-w-0 flex-1 truncate text-textMuted" title={changeLabel}>{changeLabel}</span>
+      {/if}
+    </div>
     {@render history()}
   {:else if showingTurns && turns}
+    <div class="flex items-center gap-1.5 px-2.5 py-1 text-meta" data-change-line data-rail-header-row>
+      <GitCommitHorizontal size={11} class="shrink-0 text-accent" />
+      <span class="min-w-0 flex-1 truncate text-textMuted" title={changeLabel}>{changeLabel}</span>
+    </div>
     {@render turns()}
   {:else}
-  <div class="flex items-center gap-1.5 px-2.5 py-1.5">
-    <FileCode size={12} class="shrink-0 text-accent" />
-    <span class="text-meta font-semibold text-textPrimary">
-      {filesHeading}
-    </span>
-    <span class="ml-auto text-micro tabular-nums text-textMuted">{rail.entries.length}</span>
-    {#if viewedCount > 0 || collapseViewed}
-      <button
-        type="button"
-        class="gp-btn px-1.5! text-micro flex items-center gap-1 {collapseViewed ? 'border-accent bg-accent/10 text-accent' : 'text-textMuted'}"
-        data-size="sm"
-        aria-pressed={collapseViewed}
-        data-testid="rail-collapse-viewed"
-        title={collapseViewed ? "Show all viewed files" : "Collapse all viewed files"}
-        onclick={() => (collapseViewed = !collapseViewed)}
-      >
-        <EyeOff size={11} />
-        <span>{collapseViewed ? `Show viewed (${viewedCount})` : "Collapse all viewed"}</span>
-      </button>
-    {/if}
-    <div class="gp-segmented p-0.5!" role="group" aria-label="File list layout">
-      <button
-        type="button"
-        class="gp-seg-btn px-1.5!"
-        aria-pressed={mode === "list"}
-        data-active={mode === "list" ? "true" : "false"}
-        title="Flat list, in the order git reports"
-        onclick={() => (mode = "list")}
-      >
-        <Rows3 size={11} />
-      </button>
-      <button
-        type="button"
-        class="gp-seg-btn px-1.5!"
-        aria-pressed={mode === "tree"}
-        data-active={mode === "tree" ? "true" : "false"}
-        title="Group by directory"
-        onclick={() => (mode = "tree")}
-      >
-        <ListTree size={11} />
-      </button>
-    </div>
-  </div>
-
-  <div class="flex items-center gap-1 px-2 py-1">
+  <!-- Row 2: Compact filter + optional viewed toggle + list/tree layout switch. -->
+  <div class="flex items-center gap-1 px-2 py-1" data-rail-header-row>
     <Filter size={11} class="shrink-0 text-textMuted" />
     <input
       bind:value={query}
@@ -465,6 +421,55 @@
         <X size={11} />
       </button>
     {/if}
+    {#if comparing && onExitCompare}
+      <button
+        type="button"
+        class="gp-icon-btn shrink-0 text-accent"
+        data-size="sm"
+        title="Stop comparing {comparing} and show the newer commit alone"
+        aria-label="Stop comparing {comparing}"
+        onclick={onExitCompare}
+        data-exit-compare
+      >
+        <GitCompareArrows size={11} />
+      </button>
+    {/if}
+    {#if viewedCount > 0 || collapseViewed}
+      <button
+        type="button"
+        class="gp-btn px-1.5! text-micro flex shrink-0 items-center gap-1 {collapseViewed ? 'border-accent bg-accent/10 text-accent' : 'text-textMuted'}"
+        data-size="sm"
+        aria-pressed={collapseViewed}
+        data-testid="rail-collapse-viewed"
+        title={collapseViewed ? "Show all viewed files" : "Collapse all viewed files"}
+        onclick={() => (collapseViewed = !collapseViewed)}
+      >
+        <EyeOff size={11} />
+        <span class="tabular-nums">{collapseViewed ? viewedCount : ""}</span>
+      </button>
+    {/if}
+    <div class="gp-segmented shrink-0 p-0.5!" role="group" aria-label="File list layout">
+      <button
+        type="button"
+        class="gp-seg-btn px-1.5!"
+        aria-pressed={mode === "list"}
+        data-active={mode === "list" ? "true" : "false"}
+        title="Flat list, in the order git reports"
+        onclick={() => (mode = "list")}
+      >
+        <Rows3 size={11} />
+      </button>
+      <button
+        type="button"
+        class="gp-seg-btn px-1.5!"
+        aria-pressed={mode === "tree"}
+        data-active={mode === "tree" ? "true" : "false"}
+        title="Group by directory"
+        onclick={() => (mode = "tree")}
+      >
+        <ListTree size={11} />
+      </button>
+    </div>
   </div>
 
   <!-- A cut-short list must say so. Rendering the first fifty of three hundred

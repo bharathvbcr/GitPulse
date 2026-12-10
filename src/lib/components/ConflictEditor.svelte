@@ -121,7 +121,10 @@
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { LAYERS } from "../ui/layers";
+  import CodeWorkspaceHeader, { type HeaderStatusPill } from "./CodeWorkspaceHeader.svelte";
   import OperationBanner from "./OperationBanner.svelte";
+  import WorkspaceInspectorDrawer, { type InspectorDrawerTab } from "./WorkspaceInspectorDrawer.svelte";
+  import { kindTitle } from "../repos/operation";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { formatError } from "../ui/formatError";
   import { reportPanelError } from "../diagnostics/report";
@@ -164,7 +167,19 @@
   let recoveryOpen = $state(false);
   let recoveryFile = $state<string | null>(null);
   let recoveryVersion = $state(0);
-  let recoveryDraft = $derived.by(() => { sessionVersion; return recoveryOpen && recoveryFile && $repoStore.currentPath ? conflictSessions.get($repoStore.currentPath, recoveryFile) : null; });
+  type ConflictInspectorTab = "operation" | "whole-file" | "recovery" | "proposals";
+  let inspectorOpen = $state(false);
+  let inspectorTab = $state<ConflictInspectorTab>("operation");
+  /** Tracks the last auto-opened drawer state so manual close is respected. */
+  let lastAutoDrawerKey = "";
+  let retainedRecoveryItems = $derived(
+    retained.filter(item => item.recoveryCount || !conflictedFiles.some(file => file.path === item.file)),
+  );
+  let recoveryDraft = $derived.by(() => {
+    sessionVersion;
+    const active = recoveryOpen || (inspectorOpen && inspectorTab === "recovery");
+    return active && recoveryFile && $repoStore.currentPath ? conflictSessions.get($repoStore.currentPath, recoveryFile) : null;
+  });
   let recoveryVersions = $derived(recoveryDraft ? recoveryDraft.recovery.length ? recoveryDraft.recovery : [{ snapshot: recoveryDraft.snapshot, state: recoveryDraft.state }] : []);
   let recoveryText = $derived(recoveryVersions[recoveryVersion] ? JSON.stringify(recoveryVersions[recoveryVersion], null, 2) : "");
   $effect(() => conflictSessions.subscribeWarning(value => { storageNotice = value; }));
@@ -575,6 +590,131 @@
     }
   }
 
+  function toggleInspectorTab(tab: ConflictInspectorTab) {
+    if (inspectorOpen && inspectorTab === tab) {
+      inspectorOpen = false;
+      return;
+    }
+    inspectorTab = tab;
+    inspectorOpen = true;
+  }
+
+  function defaultToolsTab(): ConflictInspectorTab {
+    if (!parsedDoc || wholeChoice) return "whole-file";
+    if (retainedRecoveryItems.length > 0) return "recovery";
+    if (proposalRefs.length > 0) return "proposals";
+    return "whole-file";
+  }
+
+  const headerStatusPills = $derived.by<HeaderStatusPill[]>(() => {
+    const pills: HeaderStatusPill[] = [];
+    if (operationState.operation || operationState.probeFailed) {
+      const label = operationState.probeFailed
+        ? "State unknown"
+        : `${kindTitle(operationState.operation!.kind)} in progress`;
+      pills.push({
+        id: "operation",
+        label,
+        badge: conflictedFiles.length > 0 ? conflictedFiles.length : null,
+        tone: operationState.probeFailed ? "unknown" : conflictedFiles.length > 0 ? "warn" : "accent",
+        attention: operationState.probeFailed || conflictedFiles.length > 0,
+        active: inspectorOpen && inspectorTab === "operation",
+        testId: "conflict-operation-pill",
+        title: "Open merge operation controls",
+        onclick: () => toggleInspectorTab("operation"),
+      });
+    }
+    const toolsCount = (wholeChoice ? 1 : 0) + retainedRecoveryItems.length + proposalRefs.length;
+    pills.push({
+      id: "tools",
+      label: "Tools",
+      badge: toolsCount > 0 ? toolsCount : null,
+      tone: wholeChoice ? "accent" : toolsCount > 0 ? "warn" : "neutral",
+      attention: toolsCount > 0 || (!isLoading && Boolean(draft) && !parsedDoc),
+      active: inspectorOpen && inspectorTab !== "operation",
+      testId: "conflict-tools-pill",
+      title: "Open whole-file resolution, draft recovery, and conflict proposals",
+      onclick: () => {
+        if (inspectorOpen && inspectorTab !== "operation") {
+          inspectorOpen = false;
+        } else {
+          inspectorTab = defaultToolsTab();
+          inspectorOpen = true;
+        }
+      },
+    });
+    return pills;
+  });
+
+  const inspectorTabs = $derived.by<InspectorDrawerTab[]>(() => [
+    {
+      id: "operation",
+      label: operationState.operation ? kindTitle(operationState.operation.kind) : "Merge",
+      badge: conflictedFiles.length > 0 ? conflictedFiles.length : null,
+      attention: operationState.probeFailed || conflictedFiles.length > 0,
+      tone: operationState.probeFailed ? "unknown" : "warn",
+      testId: "conflict-tab-operation",
+    },
+    {
+      id: "whole-file",
+      label: "Whole-file",
+      badge: wholeChoice ? "1" : null,
+      attention: (!isLoading && Boolean(draft) && !parsedDoc) || Boolean(wholeChoice),
+      tone: wholeChoice ? "accent" : "warn",
+      testId: "conflict-tab-whole-file",
+    },
+    {
+      id: "recovery",
+      label: "Recovery",
+      badge: retainedRecoveryItems.length > 0 ? retainedRecoveryItems.length : null,
+      attention: retainedRecoveryItems.length > 0,
+      tone: "warn",
+      testId: "conflict-tab-recovery",
+    },
+    {
+      id: "proposals",
+      label: "Proposals",
+      badge: proposalRefs.length > 0 ? proposalRefs.length : null,
+      attention: proposalRefs.length > 0,
+      tone: "accent",
+      testId: "conflict-tab-proposals",
+    },
+  ]);
+
+  // Auto-open the inspector drawer on Whole-file when a conflicted file has no
+  // parseable text blocks or has an active whole-file choice, on Merge when
+  // the repository operation probe failed, and on Recovery when reviewing
+  // retained drafts with no active conflicts.
+  $effect(() => {
+    if (operationState.probeFailed) {
+      const key = "probe-failed";
+      if (lastAutoDrawerKey !== key) {
+        lastAutoDrawerKey = key;
+        inspectorTab = "operation";
+        inspectorOpen = true;
+      }
+      return;
+    }
+    if (conflictedFiles.length === 0 && retainedRecoveryItems.length > 0) {
+      const key = `recovery:${retainedRecoveryItems.map(item => item.file).join(",")}`;
+      if (lastAutoDrawerKey !== key) {
+        lastAutoDrawerKey = key;
+        inspectorTab = "recovery";
+        inspectorOpen = true;
+      }
+      return;
+    }
+    if (!draft || isLoading || loadError) return;
+    if (!parsedDoc || Boolean(wholeChoice)) {
+      const key = `whole:${selectedFile ?? ""}:${draft.snapshot.revision}:${Boolean(parsedDoc)}:${wholeChoice ?? ""}`;
+      if (lastAutoDrawerKey !== key) {
+        lastAutoDrawerKey = key;
+        inspectorTab = "whole-file";
+        inspectorOpen = true;
+      }
+    }
+  });
+
   $effect(() => {
     void reviewedRepository;
     untrack(() => {
@@ -589,295 +729,353 @@
 
 <svelte:window onkeydown={handleKeys} />
 <div class="resolve-page bg-background" bind:this={pageRoot}>
-  <header class="page-heading">
-    <div class="heading-copy">
-      <span class="heading-icon"><GitMerge size={19} /></span>
-      <div><h2>Resolve conflicts</h2><p>Compare changes, choose what to keep, then stage each file.</p></div>
-    </div>
-    {#if conflictedFiles.length > 0}<span class="file-count">{conflictedFiles.length} file{conflictedFiles.length === 1 ? "" : "s"} to resolve</span>{/if}
-  </header>
-  {#if storageNotice}<div class="source-notice" role="status">{storageNotice}</div>{/if}
-  <details class="recovery-panel" data-testid="odb-proposal-panel">
-    <summary>Pure-ODB conflict proposals{#if proposalRefs.length > 0} · {proposalRefs.length}{/if}</summary>
-    <div class="mt-2 flex flex-col gap-2">
-      <div class="flex flex-wrap items-center gap-1.5">
-        {#if proposalRefs.length > 0}
-          <select
-            class="gp-select"
-            data-testid="proposal-ref-select"
-            bind:value={selectedProposalRef}
-          >
-            {#each proposalRefs as refName (refName)}
-              <option value={refName}>{refName}</option>
+  <CodeWorkspaceHeader
+    title="Resolve conflicts"
+    subtitle={conflictedFiles.length > 0 ? (selectedFile ?? "") : ""}
+    titleTooltip={selectedFile ?? "Resolve conflicts"}
+    statusPills={headerStatusPills}
+    testId="conflict-workspace-header"
+  >
+    {#snippet icon()}
+      <GitMerge size={15} class="text-accent" />
+    {/snippet}
+
+    {#snippet meta()}
+      {#if conflictedFiles.length > 0}
+        <select class="gp-select mobile-file-select" aria-label="Conflicted file" bind:value={selectedFile} disabled={isSaving}>
+          {#each conflictedFiles as file (file.path)}<option value={file.path}>{file.path}</option>{/each}
+        </select>
+        <span class="file-count">{conflictedFiles.length} file{conflictedFiles.length === 1 ? "" : "s"}</span>
+      {/if}
+    {/snippet}
+
+    {#snippet actions()}
+      {#if conflictedFiles.length > 0}
+        <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving || isLoading} onclick={() => retryRevision += 1} title="Re-read and compare the source; retains previous drafts">Refresh source</button>
+        <button onclick={saveResolved} disabled={!canSave}
+          class="gp-btn shrink-0" data-variant="success" data-size="sm" title={hasUnresolved ? "Resolve every block in this file before saving" : "Write the resolved file and stage it"}>
+          {#if isSaving}<Loader2 size={13} class="animate-spin" />{:else}<Check size={13} />{/if}
+          {isSaving ? "Saving & staging…" : pendingStage ? "Stage file again" : wholeChoice === "WorkingTree" ? "Stage working file" : "Save & stage file"}
+        </button>
+      {/if}
+    {/snippet}
+  </CodeWorkspaceHeader>
+
+  <div class="resolve-body">
+    {#if storageNotice}<div class="source-notice" role="status">{storageNotice}</div>{/if}
+    {#if conflictedFiles.length === 0}
+      <EmptyState icon={Check} title={parked ? "All conflicts resolved" : "No merge conflicts"}
+        hint={parked ? "Review the staged changes below, then open the Merge drawer to continue the operation." : "No conflicted files are listed in this repository."} />
+      {#if parked}
+        <section class="staged-review" aria-label="Final staged review"><h3>Review staged changes</h3><p>Includes all staged files in this repository.</p>
+          <div class="review-files">{#each $repoStore.statuses.filter(file => file.is_staged) as file (file.path)}<button class="gp-btn" data-variant="ghost" data-size="sm" aria-pressed={reviewPath === file.path} onclick={() => reviewStaged(file.path)}>{file.path}</button>{/each}</div>
+          {#if reviewLoading}<p role="status">Loading staged diff…</p>{:else if reviewError}<p role="alert">{reviewError}</p><button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => reviewPath && reviewStaged(reviewPath)}>Try again</button>
+          {:else if reviewDiff}{#if reviewDiff.truncated}<p role="status">Partial staged diff: {reviewDiff.truncation_reason ?? "the display limit was reached"}. Review the complete diff in Git before continuing.</p>{/if}<pre class="source-code">{reviewDiff.text || "No textual changes for this file. Check its status and Git mode."}</pre>{/if}
+        </section>
+      {/if}
+    {:else}
+      <div class="resolve-workspace">
+        <aside class="file-rail gp-float-card" aria-label="Conflicted files">
+          <div class="rail-heading"><span>Files to resolve</span><span>{conflictedFiles.length}</span></div>
+          <label class="file-search"><Search size={13} /><input type="search" placeholder="Filter files…" aria-label="Filter conflicted files" bind:value={fileFilter} /></label>
+          <nav class="file-list" aria-label="Choose a conflicted file">
+            {#each visibleFiles as file (file.path)}
+              {@const saved = retained.find(item => item.file === file.path)}
+              <button class="file-row" class:current={selectedFile === file.path} disabled={isSaving}
+                aria-current={selectedFile === file.path ? "true" : undefined} title={file.path}
+                onclick={() => selectedFile = file.path}>
+                <FileCode2 size={15} />
+                <span class="file-name"><strong>{file.path.split("/").pop()}</strong><small>{file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : "Repository root"}</small></span>
+                {#if saved}<small>{saved.pending ? "Stage pending" : saved.whole ? "Side chosen" : `${saved.resolved}/${saved.total}`}</small>{:else}<span class="file-dot" aria-label="Unmerged"></span>{/if}
+              </button>
             {/each}
-          </select>
-        {/if}
-        <input
-          type="text"
-          class="gp-field min-w-56 flex-1 font-mono text-meta"
-          data-testid="proposal-ref-input"
-          bind:value={selectedProposalRef}
-          placeholder="refs/gitpulse/proposals/…"
-        />
-        <button
-          type="button"
-          class="gp-btn"
-          data-size="sm"
-          data-testid="proposal-refresh-btn"
-          onclick={() => void refreshProposalRefs(true)}
-        >Refresh refs</button>
-        <button
-          type="button"
-          class="gp-btn"
-          data-size="sm"
-          data-variant="primary"
-          data-testid="proposal-load-btn"
-          disabled={!selectedProposalRef.trim() || proposalLoading}
-          onclick={() => void inspectProposal()}
-        >{proposalLoading ? "Loading…" : "Load proposal"}</button>
-      </div>
-      {#if proposalError}
-        <div class="source-notice" role="alert" data-testid="proposal-error">{proposalError}</div>
-      {/if}
-      {#if proposalSnapshot}
-        <div data-testid="proposal-snapshot" class="flex flex-col gap-2 rounded-md border border-edge-soft p-2">
-          <div class="flex flex-wrap justify-between gap-2 text-meta">
-            <span><strong>{proposalSnapshot.proposal_ref}</strong> · resolver: {proposalSnapshot.resolver} · by: {proposalSnapshot.requested_by}</span>
-            <span class="font-mono text-textMuted">tip {proposalSnapshot.tip_oid.slice(0, 8)}</span>
-          </div>
-          {#each proposalSnapshot.files as pfile (pfile.file_path)}
-            {@const choice = proposalChoices[pfile.file_path]}
-            <div class="flex flex-col gap-1.5 rounded-md border border-edge-soft p-1.5" data-testid="proposal-file-row">
-              <div class="flex flex-wrap items-center justify-between gap-1.5">
-                <span class="font-mono text-meta">{pfile.file_path}</span>
-                <div class="flex items-center gap-1 text-micro">
-                  <span>{pfile.proposed_marker_free ? "Marker-free" : "Contains markers"}</span>
-                  <button
-                    type="button"
-                    class="gp-btn"
-                    data-size="sm"
-                    data-testid="proposal-choice-accept"
-                    aria-pressed={isAcceptProposal(choice)}
-                    onclick={() => setProposalFileChoice(pfile.file_path, "AcceptProposal")}
-                  >Accept proposal</button>
-                  <button
-                    type="button"
-                    class="gp-btn"
-                    data-size="sm"
-                    data-testid="proposal-choice-ours"
-                    aria-pressed={sessionChoiceOf(choice) === "Ours"}
-                    onclick={() => setProposalFileChoice(pfile.file_path, { SessionChoice: "Ours" })}
-                  >Ours</button>
-                  <button
-                    type="button"
-                    class="gp-btn"
-                    data-size="sm"
-                    data-testid="proposal-choice-theirs"
-                    aria-pressed={sessionChoiceOf(choice) === "Theirs"}
-                    onclick={() => setProposalFileChoice(pfile.file_path, { SessionChoice: "Theirs" })}
-                  >Theirs</button>
-                </div>
-              </div>
-              {#if pfile.proposed_text != null}
-                <pre class="m-0 max-h-28 overflow-auto rounded bg-surfaceHover/60 p-1.5 font-mono text-micro">{pfile.proposed_text}</pre>
-              {/if}
-            </div>
-          {/each}
-          <div class="flex items-center gap-2">
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              data-variant="primary"
-              data-testid="proposal-build-tree-btn"
-              disabled={proposalBuilding || proposalSnapshot.files.length === 0}
-              onclick={() => void buildProposalTree()}
-            >{proposalBuilding ? "Building ODB tree…" : "Build resolved ODB tree"}</button>
-          </div>
-        </div>
-      {/if}
-      {#if resolvedProposalTree}
-        <div class="source-notice" role="status" data-testid="proposal-resolved-tree">
-          Resolved ODB tree <code>{resolvedProposalTree.tree_oid}</code> ({resolvedProposalTree.resolved_files.length} file{resolvedProposalTree.resolved_files.length === 1 ? "" : "s"}).
-        </div>
-      {/if}
-    </div>
-  </details>
-  {#if retained.some(item => item.recoveryCount || !conflictedFiles.some(file => file.path === item.file))}
-    <details class="recovery-panel" bind:open={recoveryOpen}><summary>Draft recovery · retained choices</summary>
-      {#if recoveryOpen}<div class="recovery-list">
-        {#each retained.filter(item => item.recoveryCount || !conflictedFiles.some(file => file.path === item.file)) as item (item.file)}
-          <button class="gp-btn" data-variant="ghost" data-size="sm" aria-pressed={recoveryFile === item.file} onclick={() => { recoveryFile = item.file; recoveryVersion = Math.max(0, item.recoveryCount - 1); }}>{item.file} · {item.recoveryCount || 1} retained version{item.recoveryCount > 1 ? "s" : ""}</button>
-        {/each}
-        {#if recoveryDraft}
-          <p>These choices belong to an earlier source or operation. Compare them with the current file before copying a custom replacement.</p>
-          <select class="gp-select" aria-label="Retained source version" bind:value={recoveryVersion}>{#each recoveryVersions as version, index}<option value={index}>Version {index + 1} · {version.snapshot.revision.slice(0, 12)}</option>{/each}</select>
-          {#if recoveryText.length > 250_000}<p role="status">Showing 250,000 of {recoveryText.length.toLocaleString()} characters. Copy this version for the complete recovery.</p>{/if}
-          <pre class="source-code">{recoveryText.slice(0, 250_000)}</pre>
-          <button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => copyRecovery(recoveryVersions[recoveryVersion])}>Copy recovery version</button>
-          {#if recoveryFile === selectedFile && recoveryDraft.recovery.length}<button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving} onclick={reapplyLatestRecovery}>Reapply latest matching draft</button>{/if}
-          <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving} onclick={() => recoveryFile && discardRetained(recoveryFile)}>Discard retained draft</button>
-        {/if}
-      </div>{/if}
-    </details>
-  {/if}
-  {#if operationState.operation || operationState.probeFailed}
-    <div class="operation" inert={isSaving}><OperationBanner {operationState} /></div>
-  {/if}
-  {#if conflictedFiles.length === 0}
-    <EmptyState icon={Check} title={parked ? "All conflicts resolved" : "No merge conflicts"}
-      hint={parked ? "Review the staged changes below, then continue the operation above." : "No conflicted files are listed in this repository."} />
-    {#if parked}
-      <section class="staged-review" aria-label="Final staged review"><h3>Review staged changes</h3><p>Includes all staged files in this repository.</p>
-        <div class="review-files">{#each $repoStore.statuses.filter(file => file.is_staged) as file (file.path)}<button class="gp-btn" data-variant="ghost" data-size="sm" aria-pressed={reviewPath === file.path} onclick={() => reviewStaged(file.path)}>{file.path}</button>{/each}</div>
-        {#if reviewLoading}<p role="status">Loading staged diff…</p>{:else if reviewError}<p role="alert">{reviewError}</p><button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => reviewPath && reviewStaged(reviewPath)}>Try again</button>
-        {:else if reviewDiff}{#if reviewDiff.truncated}<p role="status">Partial staged diff: {reviewDiff.truncation_reason ?? "the display limit was reached"}. Review the complete diff in Git before continuing.</p>{/if}<pre class="source-code">{reviewDiff.text || "No textual changes for this file. Check its status and Git mode."}</pre>{/if}
-      </section>
-    {/if}
-  {:else}
-    <div class="resolve-workspace">
-      <aside class="file-rail gp-float-card" aria-label="Conflicted files">
-        <div class="rail-heading"><span>Files to resolve</span><span>{conflictedFiles.length}</span></div>
-        <label class="file-search"><Search size={13} /><input type="search" placeholder="Filter files…" aria-label="Filter conflicted files" bind:value={fileFilter} /></label>
-        <nav class="file-list" aria-label="Choose a conflicted file">
-          {#each visibleFiles as file (file.path)}
-            {@const saved = retained.find(item => item.file === file.path)}
-            <button class="file-row" class:current={selectedFile === file.path} disabled={isSaving}
-              aria-current={selectedFile === file.path ? "true" : undefined} title={file.path}
-              onclick={() => selectedFile = file.path}>
-              <FileCode2 size={15} />
-              <span class="file-name"><strong>{file.path.split("/").pop()}</strong><small>{file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : "Repository root"}</small></span>
-              {#if saved}<small>{saved.pending ? "Stage pending" : saved.whole ? "Side chosen" : `${saved.resolved}/${saved.total}`}</small>{:else}<span class="file-dot" aria-label="Unmerged"></span>{/if}
-            </button>
-          {/each}
-          {#if visibleFiles.length === 0}<p class="rail-empty">No matching files.<button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => fileFilter = ""}>Clear filter</button></p>{/if}
-        </nav>
-        <p class="rail-note">Drafts survive view changes. {platformChord("⌘S", "Ctrl+S", $hostPlatform.os)} saves; Alt ↑/↓ navigates. Add Shift to skip resolved blocks.</p>
-      </aside>
-      <main class="editor-main">
-        <div class="file-toolbar">
-          <div class="file-title"><FileCode2 size={15} /><span title={selectedFile ?? ""}>{selectedFile}</span></div>
-          <select class="gp-select mobile-file-select" aria-label="Conflicted file" bind:value={selectedFile} disabled={isSaving}>
-            {#each conflictedFiles as file (file.path)}<option value={file.path}>{file.path}</option>{/each}
-          </select>
-          <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving || isLoading} onclick={() => retryRevision += 1} title="Re-read and compare the source; retains previous drafts">Refresh source</button>
-          <button onclick={saveResolved} disabled={!canSave}
-            class="gp-btn shrink-0" data-variant="success" data-size="md" title={hasUnresolved ? "Resolve every block in this file before saving" : "Write the resolved file and stage it"}>
-            {#if isSaving}<Loader2 size={14} class="animate-spin" />{:else}<Check size={14} />{/if}
-            {isSaving ? "Saving & staging…" : pendingStage ? "Stage file again" : wholeChoice === "WorkingTree" ? "Stage working file" : "Save & stage file"}
-          </button>
-        </div>
-        {#if saveError}<div class="error-notice" role="alert"><AlertTriangle size={14} /><span>{saveError}</span></div>{/if}
-        {#if sourceNotice}<div class="source-notice" role="status"><AlertTriangle size={14} /><span>{sourceNotice}</span></div>{/if}
-        {#if draft && !isLoading && !loadError}
-          <div class="whole-file-actions">
-            {#if hasResolution(draft)}<button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => draft && copyRecovery({ snapshot: draft.snapshot, state: draft.state })}>Copy current draft</button>{/if}
-            <details open={!parsedDoc || Boolean(wholeChoice)}><summary>Whole-file resolution {wholeChoice ? "· side chosen" : ""}</summary>
-              <p>{draft.snapshot.reason ?? "A complete side replaces this file, including changes outside the text conflict blocks. Git modes and binary bytes are preserved."}</p>
-              <div class="whole-choices">{#each ["Ours", "Theirs"] as side (side)}
-                {@const stage = draft.snapshot.stages.find(stage => stage.stage === (side === "Ours" ? 2 : 3))}
-                <button class="gp-btn" disabled={isSaving || Boolean(stage && stage.size > 16 * 1024 * 1024)} aria-pressed={wholeChoice === side} onclick={() => chooseWhole(side === "Ours" ? "Ours" : "Theirs")}>
-                  {side === "Ours" ? "Use current file" : "Use incoming file"}{stage ? ` · ${stage.mode} · ${stage.size.toLocaleString()} bytes` : " · keep deletion"}
-                </button>
-              {/each}</div>
-              {#if wholeChoice && wholeChoice !== "WorkingTree"}
-                {@const selected = draft.snapshot.stages.find(stage => stage.stage === (wholeChoice === "Ours" ? 2 : 3))}
-                <p role="status">{selected ? `Selected ${wholeChoice === "Ours" ? "current" : "incoming"} Git object ${selected.oid}. This complete side will replace the working file.` : "The selected side deleted this path. Saving will keep the deletion."}</p>
-                {#if selected?.text !== null && selected?.text !== undefined}<pre class="source-code">{selected.text || "(Empty file)"}</pre>{/if}
-              {/if}
-            </details>
-            {#if chunks.length === 0 && diagnostics.length === 0 && draft.snapshot.worktree_mode !== "160000"}<button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving} aria-pressed={wholeChoice === "WorkingTree"} onclick={() => chooseWhole("WorkingTree")}>Use the working file resolved externally</button>{/if}
-            {#if wholeChoice === "WorkingTree"}<p role="status">Working file selected. Staging preserves the bytes and file type loaded with this source.</p>{/if}
-          </div>
-          {#if diagnostics.length}<div class="error-notice" role="alert"><span>{diagnostics.join(" · ")}. Repair these markers externally and refresh the source, or choose a complete side.</span></div>{/if}
-        {/if}
-        {#if isLoading}
-          <div class="editor-state" role="status"><Skeleton variant="code-lines" count={6} class="max-w-md" /><h3>Loading conflicts…</h3><p>Reading the selected file.</p></div>
-        {:else if loadError}
-          <div class="editor-state" role="alert"><AlertTriangle size={24} /><h3>Couldn't load this file</h3><p>{loadError}</p><button class="gp-btn" data-size="md" onclick={() => retryRevision += 1}><RotateCcw size={13} />Try again</button></div>
-        {:else if parsedDoc}
-          <div class="resolution-toolbar">
-            <div class="progress-copy" role="status"><span class:all-resolved={!hasUnresolved}>{resolvedCount} / {chunks.length} resolved</span><progress max={Math.max(1, chunks.length)} value={resolvedCount} aria-label="Conflicts resolved in this file"></progress></div>
-            <div class="chunk-navigation" role="group" aria-label="Conflict navigation">
-              <button class="gp-icon-btn" data-size="sm" title="Previous conflict" aria-label="Previous conflict" disabled={chunks.length === 0} onclick={() => jumpToConflict(-1)}><ChevronUp size={14} /></button>
-              <button class="gp-icon-btn" data-size="sm" title="Next conflict" aria-label="Next conflict" disabled={chunks.length === 0} onclick={() => jumpToConflict(1)}><ChevronDown size={14} /></button>
-              <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={remaining === 0} onclick={() => jumpToConflict(1, true)}>Next unresolved <span>{remaining}</span></button>
-            </div>
-            <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving || !draft?.undo.length} onclick={() => travel("undo")}>Undo</button>
-            <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving || !draft?.redo.length} onclick={() => travel("redo")}>Redo</button>
-            <details class="bulk-actions"><summary>Resolve all…</summary><div class="bulk-menu gp-menu" style="z-index: {LAYERS.STICKY}">
-              <p>Applies to unresolved blocks. Existing choices are preserved.</p>
-              <button class="gp-menu-item" disabled={isSaving} onclick={() => resolveAll("AcceptOurs")}>Accept all current (ours)</button>
-              <button class="gp-menu-item" disabled={isSaving} onclick={() => resolveAll("AcceptTheirs")}>Accept all incoming (theirs)</button>
-              <button class="gp-menu-item" disabled={isSaving} onclick={() => resolveAll("Unresolved")}>Reset all choices</button>
-              <button class="gp-menu-item" disabled={isSaving} onclick={() => resolveAll("AcceptOurs", true)}>Replace every choice with current</button>
-              <button class="gp-menu-item" disabled={isSaving} onclick={() => resolveAll("AcceptTheirs", true)}>Replace every choice with incoming</button>
-            </div></details>
-          </div>
-          {#if operationState.operation?.kind === "Rebase" || operationState.operation?.kind === "RebaseApply"}
-            <p class="rebase-note">During a rebase, Current is the branch being rebased onto; Incoming is the commit being replayed. Check the labels below.</p>
+            {#if visibleFiles.length === 0}<p class="rail-empty">No matching files.<button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => fileFilter = ""}>Clear filter</button></p>{/if}
+          </nav>
+          <p class="rail-note">Drafts survive view changes. {platformChord("⌘S", "Ctrl+S", $hostPlatform.os)} saves; Alt ↑/↓ navigates. Add Shift to skip resolved blocks.</p>
+        </aside>
+        <main class="editor-main">
+          {#if saveError}<div class="error-notice" role="alert"><AlertTriangle size={14} /><span>{saveError}</span></div>{/if}
+          {#if sourceNotice}<div class="source-notice" role="status"><AlertTriangle size={14} /><span>{sourceNotice}</span></div>{/if}
+          {#if draft && !isLoading && !loadError && diagnostics.length}
+            <div class="error-notice" role="alert"><span>{diagnostics.join(" · ")}. Repair these markers externally and refresh the source, or choose a complete side in Tools.</span></div>
           {/if}
-          {#if chunks.length > PAGE_SIZE}<div class="resolution-toolbar"><span>Showing conflicts {blockPage * PAGE_SIZE + 1}–{Math.min(chunks.length, (blockPage + 1) * PAGE_SIZE)} of {chunks.length}</span><button class="gp-btn" data-variant="ghost" data-size="sm" disabled={blockPage === 0} onclick={() => blockPage -= 1}>Previous blocks</button><button class="gp-btn" data-variant="ghost" data-size="sm" disabled={(blockPage + 1) * PAGE_SIZE >= chunks.length} onclick={() => blockPage += 1}>Next blocks</button></div>{/if}
-          <div class="editor-panes" class:preview-expanded={previewExpanded}>
-            <div class="conflict-inspector" bind:this={inspector}>
-              {#if chunks.length === 0}<div class="source-notice">No text conflict blocks were found. Review the file result carefully before staging; this may be a conflict resolved outside Waylode.</div>{/if}
-              {#each parsedDoc.segments.filter(segment => segment.Conflict ? Math.floor(segment.Conflict.chunk_index / PAGE_SIZE) === blockPage : blockPage === 0) as segment, segmentIndex (segmentIndex)}
-                {#if segment.Conflict}
-                  {@const chunk = segment.Conflict}
-                  <section class="conflict-block" class:active-block={activeChunk === chunk.chunk_index} class:resolved-block={chunk.resolution !== "Unresolved"}
-                    data-conflict-index={chunk.chunk_index} tabindex="-1" aria-label={`Conflict ${chunk.chunk_index + 1}`}>
-                    <div class="block-heading">
-                      <div><strong>Conflict {chunk.chunk_index + 1}</strong><span class="line-range">Lines {chunk.start_line}–{chunk.end_line}</span></div>
-                      <div><span class="choice-status" class:resolved={chunk.resolution !== "Unresolved"}>{#if chunk.resolution !== "Unresolved"}<Check size={12} />{/if}{resolutionLabel(chunk.resolution)}</span>
-                        <button class="gp-icon-btn" data-size="sm" title="Reset this conflict" aria-label={`Reset conflict ${chunk.chunk_index + 1}`} disabled={isSaving || chunk.resolution === "Unresolved"} onclick={() => setChunkResolution(chunk.chunk_index, "Unresolved")}><RotateCcw size={12} /></button></div>
-                    </div>
-                    <ConflictComparison {chunk} disabled={isSaving} choose={(choice) => setChunkResolution(chunk.chunk_index, choice)} />
-                    {#if chunk.base_content !== undefined && chunk.base_content !== null}<details class="base-context"><summary>Common ancestor</summary><pre class="source-code">{chunk.base_content || "(Empty ancestor)"}</pre></details>{/if}
-                    <details class="custom-resolution" open={typeof chunk.resolution === "object"}>
-                      <summary>Custom resolution <span>Write the exact replacement</span></summary>
-                      <div class="custom-body"><textarea class="gp-field-multi" rows={4} maxlength={1024 * 1024} aria-label={`Custom resolution for conflict ${chunk.chunk_index + 1}`} placeholder="Type the exact content this conflict should resolve to…" disabled={isSaving}
-                        value={customText(chunk)} oninput={(event) => onCustomInput(chunk.chunk_index, event.currentTarget.value)}></textarea>
-                        <div class="custom-footer"><span>Empty content removes this block. Reset clears your choice.</span><button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving} onclick={() => setChunkResolution(chunk.chunk_index, { Custom: "" })}>Use empty resolution</button></div>
-                      </div>
-                    </details>
-                  </section>
-                {:else if segment.Normal !== undefined && segment.Normal !== ""}
-                  <details class="unchanged-context"><summary>Unchanged context <span>{segment.Normal.split("\n").length} lines</span></summary><pre class="source-code">{segment.Normal}</pre></details>
-                {/if}
-              {/each}
+          {#if isLoading}
+            <div class="editor-state" role="status"><Skeleton variant="code-lines" count={6} class="max-w-md" /><h3>Loading conflicts…</h3><p>Reading the selected file.</p></div>
+          {:else if loadError}
+            <div class="editor-state" role="alert"><AlertTriangle size={24} /><h3>Couldn't load this file</h3><p>{loadError}</p><button class="gp-btn" data-size="md" onclick={() => retryRevision += 1}><RotateCcw size={13} />Try again</button></div>
+          {:else if parsedDoc}
+            <div class="resolution-toolbar" data-testid="conflict-resolution-toolbar">
+              <div class="progress-copy" role="status"><span class:all-resolved={!hasUnresolved}>{resolvedCount} / {chunks.length} resolved</span><progress max={Math.max(1, chunks.length)} value={resolvedCount} aria-label="Conflicts resolved in this file"></progress></div>
+              <div class="chunk-navigation" role="group" aria-label="Conflict navigation">
+                <button class="gp-icon-btn" data-size="sm" title="Previous conflict" aria-label="Previous conflict" disabled={chunks.length === 0} onclick={() => jumpToConflict(-1)}><ChevronUp size={14} /></button>
+                <button class="gp-icon-btn" data-size="sm" title="Next conflict" aria-label="Next conflict" disabled={chunks.length === 0} onclick={() => jumpToConflict(1)}><ChevronDown size={14} /></button>
+                <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={remaining === 0} onclick={() => jumpToConflict(1, true)}>Next unresolved <span>{remaining}</span></button>
+              </div>
+              <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving || !draft?.undo.length} onclick={() => travel("undo")}>Undo</button>
+              <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving || !draft?.redo.length} onclick={() => travel("redo")}>Redo</button>
+              <details class="bulk-actions"><summary>Resolve all…</summary><div class="bulk-menu gp-menu" style="z-index: {LAYERS.STICKY}">
+                <p>Applies to unresolved blocks. Existing choices are preserved.</p>
+                <button class="gp-menu-item" disabled={isSaving} onclick={() => resolveAll("AcceptOurs")}>Accept all current (ours)</button>
+                <button class="gp-menu-item" disabled={isSaving} onclick={() => resolveAll("AcceptTheirs")}>Accept all incoming (theirs)</button>
+                <button class="gp-menu-item" disabled={isSaving} onclick={() => resolveAll("Unresolved")}>Reset all choices</button>
+                <button class="gp-menu-item" disabled={isSaving} onclick={() => resolveAll("AcceptOurs", true)}>Replace every choice with current</button>
+                <button class="gp-menu-item" disabled={isSaving} onclick={() => resolveAll("AcceptTheirs", true)}>Replace every choice with incoming</button>
+              </div></details>
             </div>
-            <section class="result-pane" aria-label="Resolved file preview">
-              <div class="result-heading"><div><span class="eyebrow">File result</span><strong>Resolved preview</strong></div><button class="gp-btn" data-variant="ghost" data-size="sm" aria-pressed={previewExpanded} onclick={() => previewExpanded = !previewExpanded}>{previewExpanded ? "Split view" : "Expand"}</button></div>
-              <p class="result-description">{wholeChoice ? "A whole-file choice is selected above. This block preview is retained for comparison." : diagnostics.length ? "Malformed markers block text resolution." : hasUnresolved ? "Unresolved blocks still include conflict markers." : "Review this result, then save and stage the file."}</p>
-              {#if isPreviewing}<div class="preview-state" role="status">Updating preview…</div>
-              {:else if previewError}<div class="error-notice" role="alert"><span>Couldn't update the preview. {previewError}</span><button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => parsedDoc && updatePreview(parsedDoc)}>Try again</button></div>
-              {:else if resolvedPreview === ""}<div class="preview-state">Empty file — this resolution removes all content.</div>
-              {:else if resolvedPreview !== null}<div class="result-code" role="textbox" aria-readonly="true" aria-multiline="true" tabindex="0" aria-label="Resolved file content">{resolvedPreview}</div>{/if}
-              <div class="result-footer"><span>{parsedDoc.crlf ? "Contains CRLF" : "LF"} · {parsedDoc.trailing_newline ? "Final newline" : "No final newline"}</span><span>{isPreviewing ? "Updating…" : previewError ? "Preview unavailable" : hasUnresolved ? `${remaining} remaining` : "Ready to stage"}</span></div>
-            </section>
+            {#if operationState.operation?.kind === "Rebase" || operationState.operation?.kind === "RebaseApply"}
+              <p class="rebase-note">During a rebase, Current is the branch being rebased onto; Incoming is the commit being replayed. Check the labels below.</p>
+            {/if}
+            {#if chunks.length > PAGE_SIZE}<div class="resolution-toolbar"><span>Showing conflicts {blockPage * PAGE_SIZE + 1}–{Math.min(chunks.length, (blockPage + 1) * PAGE_SIZE)} of {chunks.length}</span><button class="gp-btn" data-variant="ghost" data-size="sm" disabled={blockPage === 0} onclick={() => blockPage -= 1}>Previous blocks</button><button class="gp-btn" data-variant="ghost" data-size="sm" disabled={(blockPage + 1) * PAGE_SIZE >= chunks.length} onclick={() => blockPage += 1}>Next blocks</button></div>{/if}
+            <div class="editor-panes" class:preview-expanded={previewExpanded}>
+              <div class="conflict-inspector" bind:this={inspector}>
+                {#if chunks.length === 0}<div class="source-notice">No text conflict blocks were found. Review the file result carefully before staging; this may be a conflict resolved outside Waylode.</div>{/if}
+                {#each parsedDoc.segments.filter(segment => segment.Conflict ? Math.floor(segment.Conflict.chunk_index / PAGE_SIZE) === blockPage : blockPage === 0) as segment, segmentIndex (segmentIndex)}
+                  {#if segment.Conflict}
+                    {@const chunk = segment.Conflict}
+                    <section class="conflict-block" class:active-block={activeChunk === chunk.chunk_index} class:resolved-block={chunk.resolution !== "Unresolved"}
+                      data-conflict-index={chunk.chunk_index} tabindex="-1" aria-label={`Conflict ${chunk.chunk_index + 1}`}>
+                      <div class="block-heading">
+                        <div><strong>Conflict {chunk.chunk_index + 1}</strong><span class="line-range">Lines {chunk.start_line}–{chunk.end_line}</span></div>
+                        <div><span class="choice-status" class:resolved={chunk.resolution !== "Unresolved"}>{#if chunk.resolution !== "Unresolved"}<Check size={12} />{/if}{resolutionLabel(chunk.resolution)}</span>
+                          <button class="gp-icon-btn" data-size="sm" title="Reset this conflict" aria-label={`Reset conflict ${chunk.chunk_index + 1}`} disabled={isSaving || chunk.resolution === "Unresolved"} onclick={() => setChunkResolution(chunk.chunk_index, "Unresolved")}><RotateCcw size={12} /></button></div>
+                      </div>
+                      <ConflictComparison {chunk} disabled={isSaving} choose={(choice) => setChunkResolution(chunk.chunk_index, choice)} />
+                      {#if chunk.base_content !== undefined && chunk.base_content !== null}<details class="base-context"><summary>Common ancestor</summary><pre class="source-code">{chunk.base_content || "(Empty ancestor)"}</pre></details>{/if}
+                      <details class="custom-resolution" open={typeof chunk.resolution === "object"}>
+                        <summary>Custom resolution <span>Write the exact replacement</span></summary>
+                        <div class="custom-body"><textarea class="gp-field-multi" rows={4} maxlength={1024 * 1024} aria-label={`Custom resolution for conflict ${chunk.chunk_index + 1}`} placeholder="Type the exact content this conflict should resolve to…" disabled={isSaving}
+                          value={customText(chunk)} oninput={(event) => onCustomInput(chunk.chunk_index, event.currentTarget.value)}></textarea>
+                          <div class="custom-footer"><span>Empty content removes this block. Reset clears your choice.</span><button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving} onclick={() => setChunkResolution(chunk.chunk_index, { Custom: "" })}>Use empty resolution</button></div>
+                        </div>
+                      </details>
+                    </section>
+                  {:else if segment.Normal !== undefined && segment.Normal !== ""}
+                    <details class="unchanged-context"><summary>Unchanged context <span>{segment.Normal.split("\n").length} lines</span></summary><pre class="source-code">{segment.Normal}</pre></details>
+                  {/if}
+                {/each}
+              </div>
+              <section class="result-pane" aria-label="Resolved file preview">
+                <div class="result-heading"><div><span class="eyebrow">File result</span><strong>Resolved preview</strong></div><button class="gp-btn" data-variant="ghost" data-size="sm" aria-pressed={previewExpanded} onclick={() => previewExpanded = !previewExpanded}>{previewExpanded ? "Split view" : "Expand"}</button></div>
+                <p class="result-description">{wholeChoice ? "A whole-file choice is selected in the Tools drawer. This block preview is retained for comparison." : diagnostics.length ? "Malformed markers block text resolution." : hasUnresolved ? "Unresolved blocks still include conflict markers." : "Review this result, then save and stage the file."}</p>
+                {#if isPreviewing}<div class="preview-state" role="status">Updating preview…</div>
+                {:else if previewError}<div class="error-notice" role="alert"><span>Couldn't update the preview. {previewError}</span><button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => parsedDoc && updatePreview(parsedDoc)}>Try again</button></div>
+                {:else if resolvedPreview === ""}<div class="preview-state">Empty file — this resolution removes all content.</div>
+                {:else if resolvedPreview !== null}<div class="result-code" role="textbox" aria-readonly="true" aria-multiline="true" tabindex="0" aria-label="Resolved file content">{resolvedPreview}</div>{/if}
+                <div class="result-footer"><span>{parsedDoc.crlf ? "Contains CRLF" : "LF"} · {parsedDoc.trailing_newline ? "Final newline" : "No final newline"}</span><span>{isPreviewing ? "Updating…" : previewError ? "Preview unavailable" : hasUnresolved ? `${remaining} remaining` : "Ready to stage"}</span></div>
+              </section>
+            </div>
+          {:else if draft && !isLoading && !loadError}
+            <div class="editor-state" role="status">
+              <FileCode2 size={24} />
+              <h3>Whole-file resolution required</h3>
+              <p>{draft.snapshot.reason ?? "This conflict does not contain editable text blocks. Choose a complete side in the Whole-file panel to resolve it."}</p>
+              <button class="gp-btn" data-variant="primary" data-size="sm" onclick={() => { inspectorTab = "whole-file"; inspectorOpen = true; }}>Open Whole-file panel</button>
+            </div>
+          {/if}
+        </main>
+      </div>
+    {/if}
+
+    <WorkspaceInspectorDrawer
+      bind:open={inspectorOpen}
+      bind:activeTab={inspectorTab}
+      title="Conflict tools"
+      tabs={inspectorTabs}
+      testId="conflict-inspector-drawer"
+    >
+      {#snippet children(tab)}
+        {#if tab === "operation"}
+          {#if operationState.operation || operationState.probeFailed}
+            <div class="operation" inert={isSaving}>
+              <OperationBanner {operationState} context="conflict-editor" />
+            </div>
+          {:else}
+            <p class="text-meta text-textMuted">No merge, rebase, or cherry-pick operation is currently in progress.</p>
+          {/if}
+        {:else if tab === "whole-file"}
+          {#if draft && !isLoading && !loadError}
+            <div class="whole-file-actions">
+              {#if hasResolution(draft)}
+                <div class="mb-2">
+                  <button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => draft && copyRecovery({ snapshot: draft.snapshot, state: draft.state })}>Copy current draft</button>
+                </div>
+              {/if}
+              <details open={!parsedDoc || Boolean(wholeChoice)}><summary>Whole-file resolution {wholeChoice ? "· side chosen" : ""}</summary>
+                <p>{draft.snapshot.reason ?? "A complete side replaces this file, including changes outside the text conflict blocks. Git modes and binary bytes are preserved."}</p>
+                <div class="whole-choices">{#each ["Ours", "Theirs"] as side (side)}
+                  {@const stage = draft.snapshot.stages.find(stage => stage.stage === (side === "Ours" ? 2 : 3))}
+                  <button class="gp-btn" disabled={isSaving || Boolean(stage && stage.size > 16 * 1024 * 1024)} aria-pressed={wholeChoice === side} onclick={() => chooseWhole(side === "Ours" ? "Ours" : "Theirs")}>
+                    {side === "Ours" ? "Use current file" : "Use incoming file"}{stage ? ` · ${stage.mode} · ${stage.size.toLocaleString()} bytes` : " · keep deletion"}
+                  </button>
+                {/each}</div>
+                {#if wholeChoice && wholeChoice !== "WorkingTree"}
+                  {@const selected = draft.snapshot.stages.find(stage => stage.stage === (wholeChoice === "Ours" ? 2 : 3))}
+                  <p role="status">{selected ? `Selected ${wholeChoice === "Ours" ? "current" : "incoming"} Git object ${selected.oid}. This complete side will replace the working file.` : "The selected side deleted this path. Saving will keep the deletion."}</p>
+                  {#if selected?.text !== null && selected?.text !== undefined}<pre class="source-code">{selected.text || "(Empty file)"}</pre>{/if}
+                {/if}
+              </details>
+              {#if chunks.length === 0 && diagnostics.length === 0 && draft.snapshot.worktree_mode !== "160000"}
+                <div class="mt-2">
+                  <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving} aria-pressed={wholeChoice === "WorkingTree"} onclick={() => chooseWhole("WorkingTree")}>Use the working file resolved externally</button>
+                </div>
+              {/if}
+              {#if wholeChoice === "WorkingTree"}<p role="status">Working file selected. Staging preserves the bytes and file type loaded with this source.</p>{/if}
+            </div>
+          {:else}
+            <p class="text-meta text-textMuted">Select a conflicted file to choose a complete side or export the current draft.</p>
+          {/if}
+        {:else if tab === "recovery"}
+          {#if retainedRecoveryItems.length > 0}
+            <div class="recovery-panel">
+              <div class="recovery-list">
+                {#each retainedRecoveryItems as item (item.file)}
+                  <button class="gp-btn" data-variant="ghost" data-size="sm" aria-pressed={recoveryFile === item.file} onclick={() => { recoveryOpen = true; recoveryFile = item.file; recoveryVersion = Math.max(0, item.recoveryCount - 1); }}>{item.file} · {item.recoveryCount || 1} retained version{item.recoveryCount > 1 ? "s" : ""}</button>
+                {/each}
+                {#if recoveryDraft}
+                  <p>These choices belong to an earlier source or operation. Compare them with the current file before copying a custom replacement.</p>
+                  <select class="gp-select" aria-label="Retained source version" bind:value={recoveryVersion}>{#each recoveryVersions as version, index}<option value={index}>Version {index + 1} · {version.snapshot.revision.slice(0, 12)}</option>{/each}</select>
+                  {#if recoveryText.length > 250_000}<p role="status">Showing 250,000 of {recoveryText.length.toLocaleString()} characters. Copy this version for the complete recovery.</p>{/if}
+                  <pre class="source-code">{recoveryText.slice(0, 250_000)}</pre>
+                  <div class="mt-2 flex flex-wrap gap-1.5">
+                    <button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => copyRecovery(recoveryVersions[recoveryVersion])}>Copy recovery version</button>
+                    {#if recoveryFile === selectedFile && recoveryDraft.recovery.length}<button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving} onclick={reapplyLatestRecovery}>Reapply latest matching draft</button>{/if}
+                    <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving} onclick={() => recoveryFile && discardRetained(recoveryFile)}>Discard retained draft</button>
+                  </div>
+                {/if}
+              </div>
+            </div>
+          {:else}
+            <p class="text-meta text-textMuted">No retained conflict drafts are stored for this repository.</p>
+          {/if}
+        {:else if tab === "proposals"}
+          <div class="recovery-panel" data-testid="odb-proposal-panel">
+            <p class="mt-0 text-meta text-textMuted">
+              Inspect saved conflict proposals and build a resolved tree without modifying the working directory.
+            </p>
+            <div class="mt-2 flex flex-col gap-2">
+              <div class="flex flex-wrap items-center gap-1.5">
+                {#if proposalRefs.length > 0}
+                  <select
+                    class="gp-select"
+                    data-testid="proposal-ref-select"
+                    bind:value={selectedProposalRef}
+                  >
+                    {#each proposalRefs as refName (refName)}
+                      <option value={refName}>{refName}</option>
+                    {/each}
+                  </select>
+                {/if}
+                <input
+                  type="text"
+                  class="gp-field min-w-44 flex-1 font-mono text-meta"
+                  data-testid="proposal-ref-input"
+                  bind:value={selectedProposalRef}
+                  placeholder="refs/gitpulse/proposals/…"
+                />
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  data-testid="proposal-refresh-btn"
+                  onclick={() => void refreshProposalRefs(true)}
+                >Refresh refs</button>
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  data-variant="primary"
+                  data-testid="proposal-load-btn"
+                  disabled={!selectedProposalRef.trim() || proposalLoading}
+                  onclick={() => void inspectProposal()}
+                >{proposalLoading ? "Loading…" : "Load proposal"}</button>
+              </div>
+              {#if proposalError}
+                <div class="source-notice" role="alert" data-testid="proposal-error">{proposalError}</div>
+              {/if}
+              {#if proposalSnapshot}
+                <div data-testid="proposal-snapshot" class="flex flex-col gap-2 rounded-md border border-edge-soft p-2">
+                  <div class="flex flex-wrap justify-between gap-2 text-meta">
+                    <span><strong>{proposalSnapshot.proposal_ref}</strong> · resolver: {proposalSnapshot.resolver} · by: {proposalSnapshot.requested_by}</span>
+                    <span class="font-mono text-textMuted">tip {proposalSnapshot.tip_oid.slice(0, 8)}</span>
+                  </div>
+                  {#each proposalSnapshot.files as pfile (pfile.file_path)}
+                    {@const choice = proposalChoices[pfile.file_path]}
+                    <div class="flex flex-col gap-1.5 rounded-md border border-edge-soft p-1.5" data-testid="proposal-file-row">
+                      <div class="flex flex-wrap items-center justify-between gap-1.5">
+                        <span class="font-mono text-meta">{pfile.file_path}</span>
+                        <div class="flex items-center gap-1 text-micro">
+                          <span>{pfile.proposed_marker_free ? "Marker-free" : "Contains markers"}</span>
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-size="sm"
+                            data-testid="proposal-choice-accept"
+                            aria-pressed={isAcceptProposal(choice)}
+                            onclick={() => setProposalFileChoice(pfile.file_path, "AcceptProposal")}
+                          >Accept proposal</button>
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-size="sm"
+                            data-testid="proposal-choice-ours"
+                            aria-pressed={sessionChoiceOf(choice) === "Ours"}
+                            onclick={() => setProposalFileChoice(pfile.file_path, { SessionChoice: "Ours" })}
+                          >Ours</button>
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-size="sm"
+                            data-testid="proposal-choice-theirs"
+                            aria-pressed={sessionChoiceOf(choice) === "Theirs"}
+                            onclick={() => setProposalFileChoice(pfile.file_path, { SessionChoice: "Theirs" })}
+                          >Theirs</button>
+                        </div>
+                      </div>
+                      {#if pfile.proposed_text != null}
+                        <pre class="m-0 max-h-28 overflow-auto rounded bg-surfaceHover/60 p-1.5 font-mono text-micro">{pfile.proposed_text}</pre>
+                      {/if}
+                    </div>
+                  {/each}
+                  <div class="flex items-center gap-2">
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-variant="primary"
+                      data-testid="proposal-build-tree-btn"
+                      disabled={proposalBuilding || proposalSnapshot.files.length === 0}
+                      onclick={() => void buildProposalTree()}
+                    >{proposalBuilding ? "Building resolved tree…" : "Build resolved tree"}</button>
+                  </div>
+                </div>
+              {/if}
+              {#if resolvedProposalTree}
+                <div class="source-notice" role="status" data-testid="proposal-resolved-tree">
+                  Resolved tree <code>{resolvedProposalTree.tree_oid}</code> ({resolvedProposalTree.resolved_files.length} file{resolvedProposalTree.resolved_files.length === 1 ? "" : "s"}).
+                </div>
+              {/if}
+            </div>
           </div>
         {/if}
-      </main>
-    </div>
-  {/if}
+      {/snippet}
+    </WorkspaceInspectorDrawer>
+  </div>
 </div>
 
 <style>
   .resolve-page { container-type: inline-size; display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; color: rgb(var(--c-text)); font-size: var(--text-xs); }
-  .page-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 20px 22px 16px; flex-shrink: 0; }
-  .heading-copy { display: flex; align-items: center; gap: 12px; min-width: 0; }
-  .heading-icon { display: grid; place-items: center; width: 38px; height: 38px; border-radius: var(--gp-r-md); color: rgb(var(--c-accent)); background: rgb(var(--c-accent) / .1); }
-  h2 { margin: 0; font-size: var(--text-lg); font-weight: 600; }
-  .heading-copy p, .rail-note { margin: 4px 0 0; color: rgb(var(--c-text-muted)); font-size: var(--text-meta); line-height: 1.6; }
-  .file-count { border-radius: var(--gp-r-full); padding: 6px 10px; background: rgb(var(--c-surface-hover) / .7); color: rgb(var(--c-text-muted)); white-space: nowrap; font-size: var(--text-meta); }
-  .operation { padding: 0 16px 12px; }
-  .whole-file-actions, .recovery-panel, .staged-review { padding: 10px 18px; background: var(--mac-fill-surface, rgb(var(--c-surface))); font-size: var(--text-meta); }
+  .resolve-body { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
+  .rail-note { margin: 4px 0 0; color: rgb(var(--c-text-muted)); font-size: var(--text-meta); line-height: 1.6; }
+  .file-count { border-radius: var(--gp-r-full); padding: 2px 8px; background: rgb(var(--c-surface-hover) / .7); color: rgb(var(--c-text-muted)); white-space: nowrap; font-size: var(--text-micro); }
+  .operation { padding: 0; }
+  .whole-file-actions, .recovery-panel, .staged-review { padding: 0; font-size: var(--text-meta); }
+  .staged-review { padding: 10px 18px; background: var(--mac-fill-surface, rgb(var(--c-surface))); }
   .whole-file-actions p, .recovery-panel p, .staged-review p { color: rgb(var(--c-text-muted)); line-height: 1.6; margin: 8px 0; }
   .whole-choices, .review-files { display: flex; flex-wrap: wrap; gap: 8px; }
   .whole-choices button[aria-pressed="true"] { outline: 2px solid rgb(var(--c-accent)); }
   .whole-file-actions pre { max-height: 160px; }
-  .recovery-list { overflow: auto; max-height: 220px; }
-  .recovery-list pre { max-height: 140px; }
+  .recovery-list { display: flex; flex-direction: column; gap: 6px; overflow: auto; }
+  .recovery-list pre { max-height: 160px; }
   .staged-review { flex: 1; min-height: 160px; overflow: auto; }
   .resolve-workspace { display: flex; flex: 1; min-height: 0; }
   .file-rail { width: 210px; flex-shrink: 0; display: flex; flex-direction: column; padding: 16px 10px; }
@@ -898,11 +1096,8 @@
   .rail-note { padding: 14px 6px 0; font-size: var(--text-micro); }
   .rail-empty { padding: 10px; line-height: 1.8; color: rgb(var(--c-text-muted)); }
   .editor-main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
-  .file-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 13px 18px; background: rgb(var(--c-surface) / .4); }
-  .file-title { display: flex; gap: 8px; align-items: center; min-width: 0; flex: 1; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--text-meta); }
-  .file-title span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .mobile-file-select { display: none; }
-  .resolution-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 10px 18px; font-size: var(--text-meta); }
+  .resolution-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 6px 14px; font-size: var(--text-meta); border-bottom: 1px solid var(--gp-edge-soft); }
   .progress-copy { display: flex; gap: 10px; align-items: center; font-variant-numeric: tabular-nums; }
   progress { width: 62px; height: 4px; border: 0; border-radius: var(--gp-r-xs); overflow: hidden; appearance: none; }
   progress::-webkit-progress-bar { background: var(--gp-edge); }
@@ -968,13 +1163,9 @@
   }
   @container (max-width: 760px) {
     .file-rail { display: none; }
-    .file-title { display: none; }
     .mobile-file-select { display: block; min-width: 0; flex: 1; max-width: 100%; }
-    .page-heading { padding: 14px; }
-    .heading-copy p { display: none; }
-    .heading-icon { width: 30px; height: 30px; }
     .file-count { font-size: var(--text-micro); }
-    .file-toolbar, .resolution-toolbar { padding: 10px 12px; }
+    .resolution-toolbar { padding: 6px 12px; }
   }
   @container (max-width: 480px) {
     .file-count { display: none; }
