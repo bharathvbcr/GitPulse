@@ -10,6 +10,10 @@
 //! reconciles remote marker / remote state before ever creating or updating an
 //! issue on GitHub.
 
+// `sweep_delivering_on_startup` runs in production; `poll` and `deliver`
+// remain gated behind `#[cfg(test)]` until the UI workflow is wired.
+#![cfg_attr(not(test), allow(dead_code))]
+
 use super::{is_record_id, query, WorkbenchError, WorkbenchState};
 use crate::github::{
     discover_github_remote, execute_outbox_create_issue, execute_outbox_update_issue,

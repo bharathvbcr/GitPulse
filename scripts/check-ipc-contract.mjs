@@ -795,6 +795,11 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
     for (const review of hostCalls.manualReviews) {
       violations.push(`workbench-manual-review: ${review.file}:${review.line} ${review.detail}`);
     }
+    for (const { method, file } of unwiredConsumerMethods) {
+      violations.push(
+        `workbench-unwired: "${method}" is only called from unwired module ${file} (0 production importers)`,
+      );
+    }
 
     hostWorkbench = {
       source: hostRel,
@@ -911,6 +916,10 @@ export function formatReport(result, libLabel) {
     detail("missing workbench methods", hw.missing);
     detail("orphaned workbench methods", hw.orphans);
     detail("unimplemented workbench methods", hw.unimplemented ?? []);
+    detail(
+      "unwired workbench methods",
+      hw.unwiredConsumerMethods.map((entry) => `${entry.method} (${entry.file})`),
+    );
     detail("workbench manual-review sites", hw.manualReviews.map((r) => `${r.file}:${r.line} ${r.detail}`));
   }
   // Anything else the check objected to. Without this a failing run printed
@@ -920,7 +929,7 @@ export function formatReport(result, libLabel) {
     "other violations",
     (result.violations ?? []).filter(
       (v) =>
-        !/^(missing|orphan|unregistered|ungranted|workbench-missing|workbench-orphan|workbench-unimplemented|workbench-manual-review):/.test(
+        !/^(missing|orphan|unregistered|ungranted|workbench-missing|workbench-orphan|workbench-unimplemented|workbench-unwired|workbench-manual-review):/.test(
           v,
         ),
     ),

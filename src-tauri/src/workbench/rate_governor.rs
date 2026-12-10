@@ -216,6 +216,7 @@ impl RateGovernor {
         state.config.default_max_concurrent.max(1)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn effective_cap(&self, provider: &str) -> usize {
         let key = Self::canonical_provider(provider);
         let guard = self
@@ -419,6 +420,7 @@ impl RateGovernor {
         self.inner.changed.notify_all();
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn backoff_remaining(&self, provider: &str) -> Option<Duration> {
         let key = Self::canonical_provider(provider);
         let now = Instant::now();

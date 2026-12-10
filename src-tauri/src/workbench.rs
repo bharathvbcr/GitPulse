@@ -662,12 +662,28 @@ impl WorkbenchState {
             .is_ok()
     }
 
+    /// Returns `true` for workbench sub-commands whose UI workflows are not
+    /// wired into the renderer and must be rejected in non-test builds.
+    #[cfg_attr(test, allow(dead_code))]
+    fn is_unwired_renderer_method(method: &str) -> bool {
+        method.starts_with("queue.")
+            || method.starts_with("github_sync.")
+            || method.starts_with("outbox.")
+    }
+
     pub(crate) fn request(&self, method: &str, input: &str) -> Result<Value, WorkbenchError> {
         self.check_open()?;
         if input.len() > MAX_INPUT || method.len() > 64 {
             return Err(WorkbenchError::new(
                 "invalid_input",
                 "Task request exceeds the size limit.",
+            ));
+        }
+        #[cfg(not(test))]
+        if Self::is_unwired_renderer_method(method) {
+            return Err(WorkbenchError::new(
+                "host_only",
+                "Unwired queue, GitHub sync, and outbox methods are disabled for renderer requests.",
             ));
         }
         if method.starts_with("notifications.native.") {
@@ -721,17 +737,20 @@ impl WorkbenchState {
         if method == "runs.prepare_terminal" {
             return terminal_launch::prepare(self, input);
         }
-        if method == "queue.enqueue_host" {
-            return queue_driver::enqueue_host(self, input);
-        }
-        if method == "queue.verify_combined" {
-            return queue_driver::verify_combined(self, input);
-        }
-        if method == "github_sync.poll" {
-            return github_sync::poll(self, input);
-        }
-        if method == "outbox.deliver" {
-            return github_sync::deliver(self, input);
+        #[cfg(test)]
+        {
+            if method == "queue.enqueue_host" {
+                return queue_driver::enqueue_host(self, input);
+            }
+            if method == "queue.verify_combined" {
+                return queue_driver::verify_combined(self, input);
+            }
+            if method == "github_sync.poll" {
+                return github_sync::poll(self, input);
+            }
+            if method == "outbox.deliver" {
+                return github_sync::deliver(self, input);
+            }
         }
         if method == "runs.prepare_managed" {
             return terminal_launch::prepare_managed(self, input);
@@ -2835,5 +2854,48 @@ done
             .register(reclone.to_str().unwrap(), "unused", "register-2")
             .unwrap();
         assert_eq!(again["repository"]["id"], "repo-1");
+    }
+
+    #[test]
+    fn unwired_renderer_method_gate_blocks_queue_github_sync_and_outbox_only() {
+        for blocked in [
+            "queue.enqueue_host",
+            "queue.acquire",
+            "queue.get",
+            "queue.list",
+            "queue.member.update",
+            "queue.verify_combined",
+            "queue.sweep",
+            "queue.cancel",
+            "github_sync.link",
+            "github_sync.get",
+            "github_sync.list",
+            "github_sync.poll",
+            "github_sync.accept",
+            "github_sync.dismiss",
+            "outbox.preview",
+            "outbox.enqueue",
+            "outbox.get",
+            "outbox.list",
+            "outbox.deliver",
+            "outbox.cancel",
+        ] {
+            assert!(
+                WorkbenchState::is_unwired_renderer_method(blocked),
+                "{blocked} should be gated for renderer requests"
+            );
+        }
+        for allowed in [
+            "items.readiness",
+            "items.list",
+            "items.get",
+            "runs.prepare_terminal",
+            "repositories.list",
+        ] {
+            assert!(
+                !WorkbenchState::is_unwired_renderer_method(allowed),
+                "{allowed} must remain reachable"
+            );
+        }
     }
 }
