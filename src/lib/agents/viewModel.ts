@@ -5,7 +5,7 @@
 import { countAgentRows, applyAgentTree, type AgentFilter, type AgentRow, type AttentionReason } from "./plane";
 import { displayName, identityKey, type PathIdentityOptions } from "../repos/paths";
 import { agentKindLabel } from "../work/agentWorktree";
-import type { MaviAgentRow } from "../mavi/agentsRows";
+import { matchesMaviFilter, type MaviAgentRow } from "../mavi/agentsRows";
 
 export type AgentGroupMode = "auto" | "repo" | "flat";
 
@@ -104,6 +104,10 @@ export function searchMaviRows(rows: readonly MaviAgentRow[], query: string): Ma
   });
 }
 
+export type AttentionTrayItem =
+  | { readonly kind: "plane"; readonly id: string; readonly row: AgentRow }
+  | { readonly kind: "mavi"; readonly id: string; readonly row: MaviAgentRow };
+
 function rowAttentionTier(row: AgentRow): 0 | 1 | 2 | null {
   if (row.attentionUrgency === "error" || row.attention.includes("error")) return 0;
   if (row.attentionUrgency === "blocking" || row.attention.some((reason) => BLOCKING_REASONS.has(reason))) return 1;
@@ -111,26 +115,71 @@ function rowAttentionTier(row: AgentRow): 0 | 1 | 2 | null {
   return null;
 }
 
+function maviAttentionTier(row: MaviAgentRow): 0 | 1 | 2 | null {
+  if (row.status === "failed") return 0;
+  if (row.status === "needs_you" || row.status === "review") return 1;
+  if (row.status === "done") return 2;
+  return null;
+}
+
+function isAttentionTrayItem(item: AgentRow | AttentionTrayItem): item is AttentionTrayItem {
+  return "row" in item;
+}
+
+function trayItemTier(item: AgentRow | AttentionTrayItem): 0 | 1 | 2 | null {
+  if (isAttentionTrayItem(item)) {
+    return item.kind === "plane" ? rowAttentionTier(item.row) : maviAttentionTier(item.row);
+  }
+  return rowAttentionTier(item);
+}
+
+function trayItemTimestamp(item: AttentionTrayItem): number {
+  return item.kind === "plane" ? (item.row.attentionAt ?? 0) : item.row.lastActivityAt;
+}
+
+function trayItemSortRepo(item: AttentionTrayItem): string {
+  return item.kind === "plane" ? item.row.repoLabel : item.row.where;
+}
+
+function trayItemSortName(item: AttentionTrayItem): string {
+  return item.kind === "plane" ? item.row.session : item.row.title;
+}
+
 /**
- * Walks `roots` and all descendants, collecting every row whose own attention
- * has a blocking/error reason or a done/notification reason (`finished`,
- * `idle-waiting`, `notice`), sorted urgency-first (error -> blocking ->
- * finished/idle-waiting/notice), then most recent `attentionAt` descending,
- * then `repoLabel` and `session`.
+ * Walks `roots` and all descendants, collecting every plane row whose own
+ * attention has a blocking/error reason or a done/notification reason
+ * (`finished`, `idle-waiting`, `notice`), plus actionable and unseen finished
+ * `maviRows` (`failed`, `needs_you`, `review`, `done`). Sorted urgency-first
+ * (error/failed -> blocking/needs_you/review -> finished/idle-waiting/notice/done),
+ * then most recent activity descending, then repository/target and name.
  */
-export function collectAttentionAndDoneRows(roots: readonly AgentRow[]): AgentRow[] {
-  const collected: AgentRow[] = [];
+export function collectAttentionAndDoneRows(
+  roots: readonly AgentRow[],
+  maviRows: readonly MaviAgentRow[] = [],
+): AttentionTrayItem[] {
+  const collected: AttentionTrayItem[] = [];
   const walk = (row: AgentRow): void => {
-    if (rowAttentionTier(row) !== null) collected.push(row);
+    if (rowAttentionTier(row) !== null) {
+      collected.push({ kind: "plane", id: row.id, row });
+    }
     row.children.forEach(walk);
   };
   roots.forEach(walk);
+  for (const row of maviRows) {
+    if (maviAttentionTier(row) !== null) {
+      collected.push({ kind: "mavi", id: `mavi:${row.key}`, row });
+    }
+  }
   collected.sort((a, b) => {
-    const tierDiff = (rowAttentionTier(a) ?? 9) - (rowAttentionTier(b) ?? 9);
+    const tierDiff = (trayItemTier(a) ?? 9) - (trayItemTier(b) ?? 9);
     if (tierDiff !== 0) return tierDiff;
-    const atDiff = (b.attentionAt ?? 0) - (a.attentionAt ?? 0);
+    const atDiff = trayItemTimestamp(b) - trayItemTimestamp(a);
     if (atDiff !== 0) return atDiff;
-    return a.repoLabel.localeCompare(b.repoLabel) || a.session.localeCompare(b.session) || a.id.localeCompare(b.id);
+    return (
+      trayItemSortRepo(a).localeCompare(trayItemSortRepo(b)) ||
+      trayItemSortName(a).localeCompare(trayItemSortName(b)) ||
+      a.id.localeCompare(b.id)
+    );
   });
   return collected;
 }
@@ -138,11 +187,11 @@ export function collectAttentionAndDoneRows(roots: readonly AgentRow[]): AgentRo
 /**
  * Dynamic heading for the ungrouped Attention & Done tray.
  */
-export function attentionTrayHeading(rows: readonly AgentRow[]): string {
+export function attentionTrayHeading(rows: readonly (AgentRow | AttentionTrayItem)[]): string {
   let hasBlocking = false;
   let hasDone = false;
   for (const row of rows) {
-    const tier = rowAttentionTier(row);
+    const tier = trayItemTier(row);
     if (tier === 0 || tier === 1) hasBlocking = true;
     else if (tier === 2) hasDone = true;
   }
@@ -241,12 +290,17 @@ const ALL_FILTERS: readonly AgentFilter[] = [
 ];
 
 /**
- * Computes visible row counts per filter tab from the currently scoped roots.
+ * Computes visible row counts per filter tab from the currently scoped roots
+ * and scoped Mavi thread rows.
  */
-export function countAgentFilters(scoped: readonly AgentRow[]): Record<AgentFilter, number> {
+export function countAgentFilters(
+  scoped: readonly AgentRow[],
+  maviScoped: readonly MaviAgentRow[] = [],
+): Record<AgentFilter, number> {
   const counts = {} as Record<AgentFilter, number>;
   for (const filter of ALL_FILTERS) {
-    counts[filter] = countAgentRows(applyAgentTree(scoped, filter));
+    const maviCount = maviScoped.filter((row) => matchesMaviFilter(row, filter)).length;
+    counts[filter] = countAgentRows(applyAgentTree(scoped, filter)) + maviCount;
   }
   return counts;
 }

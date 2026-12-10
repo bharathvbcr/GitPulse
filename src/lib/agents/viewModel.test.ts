@@ -200,6 +200,30 @@ describe("countAgentFilters", () => {
       parallel: 2,
     });
   });
+
+  it("merges scoped Mavi rows into filter counts while contributing zero to gaps and parallel", () => {
+    const scoped = [
+      makeRow({ id: "r1", presence: "live", attention: ["needs-you"], parallelCount: 2 }),
+      makeRow({ id: "r2", presence: "live", attention: ["finished"], parallelCount: 2 }),
+      makeRow({ id: "r3", presence: "on-disk", attention: ["unmeasured"], parallelCount: 1 }),
+    ];
+    const maviScoped = [
+      makeMavi({ key: "m-ask", live: true, status: "needs_you", attention: "Needs you", needsAction: true }),
+      makeMavi({ key: "m-fail", live: false, status: "failed", attention: "Failed", needsAction: true }),
+      makeMavi({ key: "m-review", live: true, status: "review", attention: "Ready for review", needsAction: true }),
+      makeMavi({ key: "m-done", live: true, status: "done", attention: "Done", needsAction: false }),
+      makeMavi({ key: "m-work", live: true, status: "working", attention: "", needsAction: false }),
+      makeMavi({ key: "m-idle", live: false, status: "not_running", attention: "", needsAction: false }),
+    ];
+    expect(countAgentFilters(scoped, maviScoped)).toEqual({
+      all: 9,
+      attention: 5,
+      notifications: 2,
+      gaps: 1,
+      live: 6,
+      parallel: 2,
+    });
+  });
 });
 
 describe("collectAttentionAndDoneRows and attentionTrayHeading", () => {
@@ -253,5 +277,76 @@ describe("collectAttentionAndDoneRows and attentionTrayHeading", () => {
     expect(attentionTrayHeading(collected)).toBe("Needs attention & finished");
     expect(attentionTrayHeading([rootErr, childBlocked])).toBe("Needs attention");
     expect(attentionTrayHeading([rootDoneNewer, rootDoneOlder])).toBe("Finished");
+  });
+
+  it("merges failed, blocked, review-ready, and unseen finished Mavi rows into the attention tray", () => {
+    const planeBlocked = makeRow({
+      id: "plane-ask",
+      repoLabel: "Alpha",
+      session: "ask-1",
+      attention: ["needs-you"],
+      attentionUrgency: "blocking",
+      attentionAt: 250,
+    });
+    const maviFailed = makeMavi({
+      key: "m-fail",
+      title: "Failing build",
+      status: "failed",
+      attention: "Failed",
+      needsAction: true,
+      live: false,
+      lastActivityAt: 150,
+    });
+    const maviBlocked = makeMavi({
+      key: "m-ask",
+      title: "Approve migration",
+      status: "needs_you",
+      attention: "Needs you",
+      needsAction: true,
+      live: true,
+      lastActivityAt: 400,
+    });
+    const maviReview = makeMavi({
+      key: "m-review",
+      title: "Review PR diff",
+      status: "review",
+      attention: "Ready for review",
+      needsAction: true,
+      live: true,
+      lastActivityAt: 100,
+    });
+    const maviDone = makeMavi({
+      key: "m-done",
+      title: "Finished cleanup",
+      status: "done",
+      attention: "Done",
+      needsAction: false,
+      live: true,
+      lastActivityAt: 350,
+    });
+    const maviWorking = makeMavi({
+      key: "m-work",
+      title: "Still running",
+      status: "working",
+      attention: "",
+      needsAction: false,
+      live: true,
+      lastActivityAt: 999,
+    });
+
+    const collected = collectAttentionAndDoneRows(
+      [planeBlocked],
+      [maviWorking, maviDone, maviReview, maviBlocked, maviFailed],
+    );
+    expect(collected.map((item) => item.id)).toEqual([
+      "mavi:m-fail",
+      "mavi:m-ask",
+      "plane-ask",
+      "mavi:m-review",
+      "mavi:m-done",
+    ]);
+    expect(attentionTrayHeading(collected)).toBe("Needs attention & finished");
+    expect(attentionTrayHeading(collectAttentionAndDoneRows([], [maviDone]))).toBe("Finished");
+    expect(attentionTrayHeading(collectAttentionAndDoneRows([], [maviBlocked]))).toBe("Needs attention");
   });
 });

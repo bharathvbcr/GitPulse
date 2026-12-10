@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { maviAgentRows, maviHeadline } from "./agentsRows";
+import { matchesMaviFilter, maviAgentRows, maviHeadline } from "./agentsRows";
+import { countAgentFilters } from "../agents/viewModel";
+import type { AgentFilter, AgentRow } from "../agents/plane";
 import type { ThreadRecord, ThreadStatus } from "./threads";
 import type { MaviPhase } from "./types";
 
@@ -62,6 +64,103 @@ describe("maviAgentRows", () => {
       sameRepo: same,
     });
     expect(row!.presence).toBe("In a terminal tab");
+  });
+
+  it("supports all six filter modes including notifications (done) and empty gaps/parallel", () => {
+    const extraPhases: Record<string, MaviPhase | null> = {
+      ...phases,
+      f: "idle",
+      g: "idle",
+    };
+    const extraStatuses: Record<string, ThreadStatus> = {
+      ...statuses,
+      f: "done",
+      g: "review",
+    };
+    const allRecords = [
+      ...records,
+      record("f", { lastActivityAt: 10 }),
+      record("g", { lastActivityAt: 8 }),
+    ];
+    const extraSummaryOf = (r: ThreadRecord) => (extraPhases[r.key] ? { phase: extraPhases[r.key]!, touched: [] } : null);
+    const extraStatusOf = (r: ThreadRecord) => extraStatuses[r.key] ?? "not_running";
+    const keys = (filter: AgentFilter) =>
+      maviAgentRows(allRecords, extraSummaryOf, extraStatusOf, { filter, scope: null, sameRepo: same }).map((r) => r.key);
+
+    expect(keys("all")).toEqual(["a", "b", "c", "g", "f", "e", "d", "s"]);
+    expect(keys("attention")).toEqual(["a", "c", "g"]);
+    expect(keys("notifications")).toEqual(["f"]);
+    expect(keys("gaps")).toEqual([]);
+    expect(keys("live")).toEqual(["a", "b", "g", "f", "e"]);
+    expect(keys("parallel")).toEqual([]);
+
+    const doneRow = maviAgentRows(allRecords, extraSummaryOf, extraStatusOf, { filter: "notifications", scope: null, sameRepo: same })[0]!;
+    expect(doneRow).toMatchObject({ key: "f", status: "done", attention: "Done", needsAction: false });
+    expect(matchesMaviFilter(doneRow, "notifications")).toBe(true);
+    expect(matchesMaviFilter(doneRow, "gaps")).toBe(false);
+    expect(matchesMaviFilter(doneRow, "parallel")).toBe(false);
+  });
+
+  it("contributes combined filter badge counts across all six filters", () => {
+    const extraPhases: Record<string, MaviPhase | null> = { ...phases, f: "idle", g: "idle" };
+    const extraStatuses: Record<string, ThreadStatus> = { ...statuses, f: "done", g: "review" };
+    const allRecords = [...records, record("f"), record("g")];
+    const scopedMavi = maviAgentRows(
+      allRecords,
+      (r) => (extraPhases[r.key] ? { phase: extraPhases[r.key]!, touched: [] } : null),
+      (r) => extraStatuses[r.key] ?? "not_running",
+      { filter: "all", scope: null, sameRepo: same },
+    );
+    const planeRow = (id: string, over: Partial<AgentRow>): AgentRow => ({
+      id,
+      parentId: null,
+      children: [],
+      rollup: { descendants: 0, live: 0, attention: [], unobserved: 0, subagents: 0 },
+      attentionObserved: true,
+      repoPath: "/code/app",
+      repoLabel: "app",
+      kind: "claude",
+      launcher: "claude",
+      session: id,
+      checkout: `agent/${id}`,
+      worktreePath: `/code/app/.claude/worktrees/${id}`,
+      checkoutPath: `/code/app/.claude/worktrees/${id}`,
+      origin: "checkout",
+      presence: "live",
+      presenceDetail: "Live",
+      attention: [],
+      attentionLabel: "",
+      attentionUrgency: null,
+      attentionEvent: null,
+      attentionChannel: null,
+      attentionDetail: null,
+      attentionAt: null,
+      sessionId: null,
+      fullyIdle: false,
+      providerSessionId: null,
+      parallelCount: 1,
+      parallelFloor: false,
+      dirtyFiles: 0,
+      dirtyKnown: true,
+      liveKey: null,
+      taskRunId: null,
+      outsideSessions: 0,
+      activeSubagents: [],
+      ...over,
+    });
+    const scopedPlane = [
+      planeRow("p-ask", { presence: "live", attention: ["needs-you"], parallelCount: 2 }),
+      planeRow("p-gap", { presence: "on-disk", attention: ["unmeasured"], parallelCount: 2 }),
+    ];
+
+    expect(countAgentFilters(scopedPlane, scopedMavi)).toEqual({
+      all: 10,
+      attention: 5,
+      notifications: 1,
+      gaps: 1,
+      live: 6,
+      parallel: 2,
+    });
   });
 });
 

@@ -597,5 +597,94 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     interfaceStore.setAgentsGroupByRepo("invalid" as never);
     expect(get(interfaceStore).agentsGroupByRepo).toBe("auto");
   });
+
+  it("unifies Mavi threads into the attention tray, filter counts, and single treegrid table", async () => {
+    const { maviStore } = await import("../mavi/store.svelte");
+    const savedRecords = [...maviStore.records];
+    const summarySpy = vi.spyOn(maviStore, "summaryOf").mockImplementation((record) => {
+      if (record.key === "m-blocked") return { id: "s1", backend: "claude" as const, target: record.target, mode: "ask", model: null, phase: "approval" as const, conversation_id: null, pending: 1, turns: 1, cost_usd: 0, touched: ["a.ts"], background_tasks: 0, started_at_ms: 1, last_activity_ms: 200, exit: null, exit_ok: false, last_turn: "ok" };
+      if (record.key === "m-done") return { id: "s2", backend: "claude" as const, target: record.target, mode: "ask", model: null, phase: "idle" as const, conversation_id: null, pending: 0, turns: 1, cost_usd: 0, touched: [], background_tasks: 0, started_at_ms: 1, last_activity_ms: 300, exit: null, exit_ok: true, last_turn: "ok" };
+      return null;
+    });
+    const statusSpy = vi.spyOn(maviStore, "status").mockImplementation((record) => {
+      if (record.key === "m-blocked") return "needs_you";
+      if (record.key === "m-done") return "done";
+      return "not_running";
+    });
+    maviStore.records = [
+      {
+        key: "m-blocked",
+        sessionId: "s1",
+        title: "Approve schema change",
+        target: { kind: "local", root: "/repo/f11" },
+        mode: "ask",
+        model: null,
+        conversationId: null,
+        createdAt: 1,
+        lastActivityAt: 200,
+        seenAt: 0,
+        movedToTerminalAt: null,
+      },
+      {
+        key: "m-done",
+        sessionId: "s2",
+        title: "Summarize release notes",
+        target: { kind: "ssh", host: "gpu", dir: "~/docs" },
+        mode: "ask",
+        model: null,
+        conversationId: null,
+        createdAt: 1,
+        lastActivityAt: 300,
+        seenAt: 0,
+        movedToTerminalAt: null,
+      },
+    ];
+    try {
+      addTerminal({ key: "k-plane", label: "Claude Code", launcher: "claude", title: "plane-worker", sessionId: "s-plane-worker", repoPath: "/repo/f11" });
+      sessionActivity.output("s-plane-worker");
+
+      interfaceStore.setAgentsGroupByRepo("auto");
+      interfaceStore.setAgentsFilter("all");
+      const allHtml = render(AgentsView).body;
+      // Single treegrid table with one thead and collapsible Mavi group row inside it.
+      expect((allHtml.match(/<table\b/g) ?? []).length).toBe(1);
+      expect((allHtml.match(/<thead\b/g) ?? []).length).toBe(1);
+      expect(allHtml).toContain('role="treegrid"');
+      expect(allHtml).toContain('data-testid="agents-mavi-group"');
+      expect(allHtml).toContain('data-testid="agents-mavi-row"');
+      expect(allHtml).toContain("New Mavi thread");
+      // Blocked and unseen finished Mavi threads appear in the attention tray with Open and End controls.
+      expect(allHtml).toContain('data-testid="agents-attention-tray"');
+      expect(allHtml).toContain('data-row-id="mavi:m-blocked"');
+      expect(allHtml).toContain('data-row-id="mavi:m-done"');
+      expect(allHtml).toContain('data-action="mavi-open"');
+      expect(allHtml).toContain('data-action="mavi-end"');
+      // Filter badges include Mavi rows (All: 1 plane + 2 mavi = 3, Needs action: 1, Notifications: 1, Live: 3).
+      expect(allHtml).toMatch(/data-testid="agents-filter-all"[\s\S]*?>3<\/span>/);
+      expect(allHtml).toMatch(/data-testid="agents-filter-attention"[\s\S]*?>1<\/span>/);
+      expect(allHtml).toMatch(/data-testid="agents-filter-notifications"[\s\S]*?>1<\/span>/);
+
+      // Notifications shows only unseen finished Mavi thread.
+      interfaceStore.setAgentsFilter("notifications");
+      const notifHtml = render(AgentsView).body;
+      expect(notifHtml).toContain("Summarize release notes");
+      expect(notifHtml).not.toContain("Approve schema change");
+
+      // Gaps and Parallel hide all Mavi rows cleanly.
+      interfaceStore.setAgentsFilter("gaps");
+      const gapsHtml = render(AgentsView).body;
+      expect(gapsHtml).not.toContain('data-testid="agents-mavi-group"');
+      expect(gapsHtml).not.toContain('data-testid="agents-mavi-row"');
+
+      interfaceStore.setAgentsFilter("parallel");
+      const parallelHtml = render(AgentsView).body;
+      expect(parallelHtml).not.toContain('data-testid="agents-mavi-group"');
+      expect(parallelHtml).not.toContain('data-testid="agents-mavi-row"');
+    } finally {
+      summarySpy.mockRestore();
+      statusSpy.mockRestore();
+      maviStore.records = savedRecords;
+    }
+  });
 });
 

@@ -1,11 +1,22 @@
 <script lang="ts">
   /**
-   * Mavi threads in the Agents window, under the plane's own rows and in its
-   * columns, so the window counts every agent at work. Kept out of the plane's
-   * treegrid on purpose: a thread is neither a PTY nor a worktree, and the
-   * plane's projection is about those (see `mavi/agentsRows.ts`).
+   * Collapsible Mavi threads group row and child rows rendered inside the main
+   * Agents `role="treegrid"` table so Mavi threads share the sticky column
+   * header, column visibility toggles, row density, and roving keyboard focus
+   * while remaining in their own dedicated section.
    */
-  import { MessagesSquare, Square, ArrowUpRight, Loader2, Plus, AlertCircle, ShieldAlert, CheckCircle2 } from "@lucide/svelte";
+  import {
+    MessagesSquare,
+    Square,
+    ArrowUpRight,
+    Loader2,
+    Plus,
+    AlertCircle,
+    ShieldAlert,
+    CheckCircle2,
+    ChevronDown,
+    ChevronRight,
+  } from "@lucide/svelte";
   import type { MaviAgentRow } from "../../mavi/agentsRows";
   import { maviStore } from "../../mavi/store.svelte";
   import { composeMaviThread, showMaviThread } from "../../mavi/navigate";
@@ -17,15 +28,40 @@
     rows,
     compact = false,
     columnVisible,
+    visibleColumnCount = 6,
+    expanded = true,
+    groupId = "mavi-group",
+    groupPosInSet = 1,
+    groupSetSize = 1,
+    activeId = null,
+    onToggle,
+    onFocusId,
+    onGroupKey,
+    onRowKey,
   }: {
     rows: readonly MaviAgentRow[];
     compact?: boolean;
     columnVisible: (key: "checkout" | "presence" | "attention" | "parallel" | "changes") => boolean;
+    visibleColumnCount?: number;
+    expanded?: boolean;
+    groupId?: string;
+    groupPosInSet?: number;
+    groupSetSize?: number;
+    activeId?: string | null;
+    onToggle?: () => void;
+    onFocusId?: (id: string) => void;
+    onGroupKey?: (event: KeyboardEvent) => void;
+    onRowKey?: (event: KeyboardEvent, row: MaviAgentRow, rowIndex: number) => void;
   } = $props();
 
-  function attentionChipTone(status: ThreadStatus): "warn" | "danger" | "ok" {
+  const runningCount = $derived(rows.filter((r) => r.live).length);
+  const attentionCount = $derived(rows.filter((r) => r.needsAction).length);
+  const doneCount = $derived(rows.filter((r) => r.status === "done").length);
+
+  function attentionChipTone(status: ThreadStatus): "warn" | "danger" | "ok" | "info" {
     if (status === "failed") return "danger";
     if (status === "needs_you") return "warn";
+    if (status === "done") return "info";
     return "ok";
   }
 
@@ -38,125 +74,178 @@
   }
 </script>
 
-<section class="mt-6" aria-label="Mavi threads">
-  <div class="flex items-center gap-2 px-4 pb-2">
-    <MessagesSquare size={14} class="text-textMuted shrink-0" aria-hidden="true" />
-    <h2 class="m-0 text-xs font-semibold text-textPrimary">Mavi threads</h2>
-    <span class="gp-chip" data-kind="count" data-tone="neutral">{rows.length}</span>
-    <button
-      type="button"
-      class="gp-btn ml-auto"
-      data-size="sm"
-      title="Start a new Mavi thread"
-      onclick={() => composeMaviThread()}
+<tr
+  class="bg-surface/60 hover:bg-surfaceHover/60 cursor-pointer focus-visible:outline-2 focus-visible:outline-accent"
+  data-testid="agents-mavi-group"
+  data-row-id={groupId}
+  aria-level={1}
+  aria-posinset={groupPosInSet}
+  aria-setsize={groupSetSize}
+  aria-expanded={expanded}
+  tabindex={groupId === activeId ? 0 : -1}
+  onclick={() => onToggle?.()}
+  onfocus={(event) => {
+    if (event.target === event.currentTarget) onFocusId?.(groupId);
+  }}
+  onkeydown={(event) => onGroupKey?.(event)}
+>
+  <td colspan={visibleColumnCount} class="px-4 py-1.5">
+    <div class="flex flex-wrap items-center gap-2 min-w-0">
+      <button
+        type="button"
+        class="gp-icon-btn shrink-0"
+        data-size="sm"
+        tabindex="-1"
+        aria-label="{expanded ? 'Collapse' : 'Expand'} Mavi threads"
+        title={expanded ? "Collapse" : "Expand"}
+        data-testid="agents-mavi-group-toggle"
+        onclick={(event) => {
+          event.stopPropagation();
+          onToggle?.();
+        }}
+      >
+        {#if expanded}<ChevronDown size={12} />{:else}<ChevronRight size={12} />{/if}
+      </button>
+      <MessagesSquare size={14} class="text-textMuted shrink-0" aria-hidden="true" />
+      <span class="font-semibold text-textPrimary truncate">Mavi threads</span>
+      <span class="gp-chip" data-kind="count" data-tone="neutral">{rows.length}</span>
+      {#if runningCount > 0}
+        <span class="gp-chip" data-tone="accent" data-testid="agents-mavi-group-running">
+          <Loader2 size={11} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
+          <span>{runningCount} running</span>
+        </span>
+      {/if}
+      {#if attentionCount > 0}
+        <span class="gp-chip" data-tone="warn" data-testid="agents-mavi-group-attention">
+          <ShieldAlert size={11} aria-hidden="true" />
+          <span>{attentionCount} {attentionCount === 1 ? "needs" : "need"} attention</span>
+        </span>
+      {/if}
+      {#if doneCount > 0}
+        <span class="gp-chip" data-tone="info" data-testid="agents-mavi-group-done">
+          <CheckCircle2 size={11} class="text-ok shrink-0" aria-hidden="true" />
+          <span>{doneCount} done</span>
+        </span>
+      {/if}
+      <button
+        type="button"
+        class="gp-btn ml-auto"
+        data-size="sm"
+        title="Start a new Mavi thread"
+        onclick={(event) => {
+          event.stopPropagation();
+          composeMaviThread();
+        }}
+      >
+        <Plus size={11} aria-hidden="true" />
+        <span>New Mavi thread</span>
+      </button>
+    </div>
+  </td>
+</tr>
+{#if expanded}
+  {#each rows as row, rowIndex (row.key)}
+    {@const tone = statusTone(row.status)}
+    {@const cellPad = compact ? "py-1.5" : "py-2"}
+    {@const rowId = `mavi:${row.key}`}
+    <tr
+      class="hover:bg-surfaceHover/60 focus-visible:outline-2 focus-visible:outline-accent"
+      data-testid="agents-mavi-row"
+      data-thread={row.key}
+      data-row-id={rowId}
+      data-level={2}
+      aria-level={2}
+      aria-posinset={rowIndex + 1}
+      aria-setsize={rows.length}
+      tabindex={rowId === activeId ? 0 : -1}
+      onfocus={(event) => {
+        if (event.target === event.currentTarget) onFocusId?.(rowId);
+      }}
+      onkeydown={(event) => onRowKey?.(event, row, rowIndex)}
     >
-      <Plus size={11} aria-hidden="true" />
-      <span>New Mavi thread</span>
-    </button>
-  </div>
-  <table
-    class="w-full text-left border-collapse {compact ? 'text-meta' : 'text-xs'}"
-    data-testid="agents-mavi"
-    aria-label="Mavi threads"
-  >
-    <thead class="text-textMuted">
-      <tr>
-        <th scope="col" class="px-4 py-2 font-medium">Agent</th>
-        {#if columnVisible("checkout")}<th scope="col" class="px-3 py-2 font-medium">Checkout</th>{/if}
-        {#if columnVisible("presence")}<th scope="col" class="px-3 py-2 font-medium">Presence</th>{/if}
-        {#if columnVisible("attention")}<th scope="col" class="px-3 py-2 font-medium">Attention</th>{/if}
-        {#if columnVisible("parallel")}<th scope="col" class="px-3 py-2 font-medium">Parallel</th>{/if}
-        {#if columnVisible("changes")}<th scope="col" class="px-3 py-2 font-medium">Changes</th>{/if}
-      </tr>
-    </thead>
-    <tbody>
-      {#each rows as row (row.key)}
-        {@const tone = statusTone(row.status)}
-        {@const cellPad = compact ? "py-2" : "py-2.5"}
-        <tr class="hover:bg-surfaceHover/60" data-testid="agents-mavi-row" data-thread={row.key}>
-          <th scope="row" class="{cellPad} pl-4 pr-4 font-normal text-left align-top">
-            <div class="flex items-center gap-2 min-w-0">
-              <span class="mavi-status-dot shrink-0" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>
-              <span class="font-medium text-textPrimary truncate">{row.title}</span>
-            </div>
-            <div class="mt-1 flex items-center gap-1.5 text-textMuted min-w-0 pl-4">
-              {#if row.root}
-                <RepoLogo path={row.root} name={row.where} size={14} />
-              {/if}
-              <span class="truncate">Mavi thread{row.ssh ? " · SSH host" : ""}{!columnVisible("checkout") && row.where ? ` · ${row.where}` : ""}</span>
-            </div>
-            <div class="mt-1.5 flex flex-wrap items-center gap-1.5 pl-4">
-              <button
-                type="button"
-                class="gp-btn"
-                data-size="sm"
-                aria-label="Open Mavi thread {row.title}"
-                title="Open this conversation in Mavi"
-                onclick={() => void showMaviThread(row.key)}
-              >
-                <ArrowUpRight size={11} aria-hidden="true" /> <span>Open</span>
-              </button>
-              {#if row.live}
-                <button
-                  type="button"
-                  class="gp-btn"
-                  data-size="sm"
-                  aria-label="End Mavi thread {row.title}"
-                  title="End this thread's agent; the conversation can be resumed"
-                  onclick={() => void end(row)}
-                >
-                  <Square size={11} aria-hidden="true" /> <span>End</span>
-                </button>
-              {/if}
-            </div>
-          </th>
-          {#if columnVisible("checkout")}
-            <td class="px-3 {cellPad} align-top text-textSecondary">{row.where}</td>
+      <th scope="row" class="{cellPad} pr-4 font-normal text-left align-top" style:padding-left="36px">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="mavi-status-dot shrink-0" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>
+          <span class="font-medium text-textPrimary truncate">{row.title}</span>
+        </div>
+        <div class="mt-1 flex items-center gap-1.5 text-textMuted min-w-0 pl-4">
+          {#if row.root}
+            <RepoLogo path={row.root} name={row.where} size={14} />
           {/if}
-          {#if columnVisible("presence")}
-            <td class="px-3 {cellPad} align-top">
-              {#if row.presence === "Working" || row.status === "working"}
-                <span class="inline-flex items-center gap-1.5 text-accent font-medium" data-testid="mavi-running-indicator">
-                  <Loader2 size={11} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
-                  <span>{row.presence}</span>
-                </span>
+          <span class="truncate">Mavi thread{row.ssh ? " · SSH host" : ""}{!columnVisible("checkout") && row.where ? ` · ${row.where}` : ""}</span>
+        </div>
+        <div class="mt-1.5 flex flex-wrap items-center gap-1.5 pl-4">
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            aria-label="Open Mavi thread {row.title}"
+            title="Open this conversation in Mavi"
+            onclick={() => void showMaviThread(row.key)}
+          >
+            <ArrowUpRight size={11} aria-hidden="true" /> <span>Open</span>
+          </button>
+          {#if row.live}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              aria-label="End Mavi thread {row.title}"
+              title="End this thread's agent; the conversation can be resumed"
+              onclick={() => void end(row)}
+            >
+              <Square size={11} aria-hidden="true" /> <span>End</span>
+            </button>
+          {/if}
+        </div>
+      </th>
+      {#if columnVisible("checkout")}
+        <td class="px-3 {cellPad} align-top text-textSecondary">{row.where}</td>
+      {/if}
+      {#if columnVisible("presence")}
+        <td class="px-3 {cellPad} align-top">
+          {#if row.presence === "Working" || row.status === "working"}
+            <span class="inline-flex items-center gap-1.5 text-accent font-medium" data-testid="mavi-running-indicator">
+              <Loader2 size={11} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
+              <span>{row.presence}</span>
+            </span>
+          {:else}
+            <span class="text-textSecondary">{row.presence}</span>
+          {/if}
+        </td>
+      {/if}
+      {#if columnVisible("attention")}
+        <td class="px-3 {cellPad} align-top">
+          {#if row.attention}
+            {@const attTone = attentionChipTone(row.status)}
+            <span class="gp-chip font-medium" data-tone={attTone}>
+              {#if attTone === "danger"}
+                <AlertCircle size={11} aria-hidden="true" />
+              {:else if attTone === "warn"}
+                <ShieldAlert size={11} aria-hidden="true" />
+              {:else if attTone === "info"}
+                <CheckCircle2 size={11} class="text-ok shrink-0" aria-hidden="true" />
               {:else}
-                <span class="text-textSecondary">{row.presence}</span>
+                <CheckCircle2 size={11} aria-hidden="true" />
               {/if}
-            </td>
+              <span>{row.attention}</span>
+            </span>
+          {:else}
+            <span class="text-textMuted">—</span>
           {/if}
-          {#if columnVisible("attention")}
-            <td class="px-3 {cellPad} align-top">
-              {#if row.attention}
-                {@const attTone = attentionChipTone(row.status)}
-                <span class="gp-chip font-medium" data-tone={attTone}>
-                  {#if attTone === "danger"}
-                    <AlertCircle size={11} aria-hidden="true" />
-                  {:else if attTone === "warn"}
-                    <ShieldAlert size={11} aria-hidden="true" />
-                  {:else}
-                    <CheckCircle2 size={11} aria-hidden="true" />
-                  {/if}
-                  <span>{row.attention}</span>
-                </span>
-              {:else}
-                <span class="text-textMuted">—</span>
-              {/if}
-            </td>
-          {/if}
-          {#if columnVisible("parallel")}
-            <td class="px-3 {cellPad} align-top text-textMuted" title="Mavi runs one thread per worktree, so a thread never shares its checkout">—</td>
-          {/if}
-          {#if columnVisible("changes")}
-            <td class="px-3 {cellPad} align-top tabular-nums {row.edited === null ? 'text-textMuted' : 'text-textSecondary'}" title="Files the agent edited with its own tools">
-              {row.edited === null ? "Not read" : `${row.edited} edited`}
-            </td>
-          {/if}
-        </tr>
-      {/each}
-    </tbody>
-  </table>
-</section>
+        </td>
+      {/if}
+      {#if columnVisible("parallel")}
+        <td class="px-3 {cellPad} align-top text-textMuted" title="Mavi runs one thread per worktree, so a thread never shares its checkout">—</td>
+      {/if}
+      {#if columnVisible("changes")}
+        <td class="px-3 {cellPad} align-top tabular-nums {row.edited === null ? 'text-textMuted' : 'text-textSecondary'}" title="Files the agent edited with its own tools">
+          {row.edited === null ? "Not read" : `${row.edited} edited`}
+        </td>
+      {/if}
+    </tr>
+  {/each}
+{/if}
 
 <style>
   .mavi-status-dot {
