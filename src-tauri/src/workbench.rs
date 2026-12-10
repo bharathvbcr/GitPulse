@@ -45,6 +45,7 @@ mod receipts;
 mod reconcile;
 pub(crate) mod retention;
 pub mod review;
+pub(crate) mod routine_scheduler;
 mod send_to_agent;
 pub(crate) mod store_probe;
 mod suggest;
@@ -712,6 +713,8 @@ impl WorkbenchState {
                 | "outbox.preflight"
                 | "outbox.complete"
                 | "outbox.fail"
+                | "routines.advance"
+                | "routines.runs.record"
         ) {
             return Err(WorkbenchError::new(
                 "host_only",
@@ -732,6 +735,12 @@ impl WorkbenchState {
         }
         if method == "outbox.deliver" {
             return github_sync::deliver(self, input);
+        }
+        if method == "routines.run_now" {
+            return routine_scheduler::run_now(self, input);
+        }
+        if method == "routines.status" {
+            return routine_scheduler::status(self, input);
         }
         if method == "runs.prepare_managed" {
             return terminal_launch::prepare_managed(self, input);

@@ -447,6 +447,11 @@ pub fn run() {
                 workbench::ci_watch::install(
                     app.state::<workbench::WorkbenchState>().inner().clone(),
                 );
+                // Recurring cron and GitHub-triggered workbench routines run
+                // through the same host-owned trust and RateGovernor gates.
+                workbench::routine_scheduler::install(
+                    app.state::<workbench::WorkbenchState>().inner().clone(),
+                );
             }
             // A crash or force-quit leaves its task runs holding their
             // checkouts with no owner left to end them. Release the ones whose

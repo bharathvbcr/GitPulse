@@ -119,7 +119,9 @@ pub(super) fn compact(input: &Input<'_>, now: i64) -> Result<String> {
            AND NOT EXISTS(SELECT 1 FROM work_outbox o WHERE v.entity_type='outbox'
                              AND o.id=v.entity_id AND o.state IN {ACTIVE_OUTBOX})
            AND NOT EXISTS(SELECT 1 FROM work_issue_sync s WHERE v.entity_type='issue_sync'
-                             AND s.id=v.entity_id AND json_type(s.body,'$.pending_proposal') IS NOT NULL)"
+                             AND s.id=v.entity_id AND json_type(s.body,'$.pending_proposal') IS NOT NULL)
+           AND NOT EXISTS(SELECT 1 FROM work_routine_runs rr WHERE v.entity_type='routine_run'
+                             AND rr.id=v.entity_id AND rr.status IN ('queued','running'))"
     );
     let revisions_eligible: i64 = conn.query_row(
         &format!("SELECT count(*) {revision_rule}"),

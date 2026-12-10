@@ -293,6 +293,152 @@ fn request_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
     }
 }
 
+/// Pull request metadata read by the workbench routine scheduler so GitHub PR
+/// triggers can filter by base branch, author, and labels without changing the
+/// existing `PullRequestInfo` IPC payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutinePullRequestInfo {
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub head_ref: String,
+    pub base_ref: String,
+    pub url: String,
+    pub author: String,
+    pub labels: Vec<String>,
+    pub updated_at: String,
+    pub head_sha: String,
+}
+
+/// Bounded open-PR listing for the workbench routine scheduler.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitHubRoutinePrsReport {
+    pub checked: bool,
+    pub owner: String,
+    pub repo: String,
+    pub pull_requests: Vec<RoutinePullRequestInfo>,
+    pub error: Option<String>,
+}
+
+impl GitHubRoutinePrsReport {
+    fn unavailable(remote: Option<&GitHubRepoRef>, error: String) -> Self {
+        Self {
+            checked: false,
+            owner: remote.map(|r| r.owner.clone()).unwrap_or_default(),
+            repo: remote.map(|r| r.name.clone()).unwrap_or_default(),
+            pull_requests: Vec::new(),
+            error: Some(error),
+        }
+    }
+}
+
+/// Polls open pull requests for a trusted repository using the same bounded
+/// `gh` client as `watch_workflow_runs_report`.
+pub fn watch_pull_requests_for_routines(repo_path: &str) -> GitHubRoutinePrsReport {
+    let gh = probe_gh_cli();
+    let remote = match discover_github_remote(repo_path) {
+        Ok(Some(remote)) => remote,
+        Ok(None) => {
+            return GitHubRoutinePrsReport::unavailable(
+                None,
+                "No GitHub remote configured".to_string(),
+            );
+        }
+        Err(error) => return GitHubRoutinePrsReport::unavailable(None, error.into_message()),
+    };
+    if let Some(reason) = gh_unavailable_reason(&gh) {
+        return GitHubRoutinePrsReport::unavailable(Some(&remote), reason);
+    }
+    let fetch_limit = PR_DISPLAY_LIMIT.to_string();
+    let stdout = match run_gh(
+        &remote,
+        &[
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--limit",
+            &fetch_limit,
+            "--json",
+            "number,title,state,headRefName,baseRefName,url,author,labels,updatedAt,headRefOid",
+        ],
+        Duration::from_secs(45),
+        None,
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return GitHubRoutinePrsReport::unavailable(Some(&remote), error.into_message())
+        }
+    };
+    #[derive(Deserialize)]
+    struct GhActor {
+        #[serde(default)]
+        login: String,
+    }
+    #[derive(Deserialize)]
+    struct GhLabel {
+        #[serde(default)]
+        name: String,
+    }
+    #[derive(Deserialize)]
+    struct GhRoutinePr {
+        number: u64,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        state: String,
+        #[serde(rename = "headRefName", default)]
+        head_ref_name: String,
+        #[serde(rename = "baseRefName", default)]
+        base_ref_name: String,
+        #[serde(default)]
+        url: String,
+        author: Option<GhActor>,
+        #[serde(default)]
+        labels: Vec<GhLabel>,
+        #[serde(rename = "updatedAt", default)]
+        updated_at: String,
+        #[serde(rename = "headRefOid", default)]
+        head_ref_oid: String,
+    }
+    let parsed: Vec<GhRoutinePr> = match serde_json::from_slice(&stdout) {
+        Ok(items) => items,
+        Err(error) => {
+            return GitHubRoutinePrsReport::unavailable(
+                Some(&remote),
+                format!("could not parse gh pull-request output: {error}"),
+            );
+        }
+    };
+    let pull_requests = parsed
+        .into_iter()
+        .map(|pr| RoutinePullRequestInfo {
+            number: pr.number,
+            title: sanitize_gh_title(&pr.title),
+            state: pr.state,
+            head_ref: pr.head_ref_name,
+            base_ref: pr.base_ref_name,
+            url: pr.url,
+            author: pr.author.map(|a| a.login).unwrap_or_default(),
+            labels: pr
+                .labels
+                .into_iter()
+                .map(|l| l.name)
+                .filter(|n| !n.is_empty())
+                .collect(),
+            updated_at: pr.updated_at,
+            head_sha: pr.head_ref_oid,
+        })
+        .collect();
+    GitHubRoutinePrsReport {
+        checked: true,
+        owner: remote.owner,
+        repo: remote.name,
+        pull_requests,
+        error: None,
+    }
+}
+
 /// One open Dependabot alert, shaped for the Health view.
 ///
 /// Severities keep GitHub's own vocabulary (`medium`, not npm's `moderate`);

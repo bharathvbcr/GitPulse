@@ -134,12 +134,12 @@
             <div class="summary">
               <strong>{item.title}</strong>
               {#if item.signal}
-                <span data-notice-signal>{item.signal.workflow} · {item.signal.branch} · {item.signal.conclusion}{item.signal.source === "ci_local" ? " (local)" : ""}</span>
+                <span data-notice-signal>{item.signal.workflow} · {item.signal.branch} · {item.signal.conclusion}{item.signal.source === "ci_local" ? " (local)" : item.signal.source === "routine" ? " (routine)" : ""}</span>
               {/if}
               <span>{formatRelativeTime(item.created_at)}</span>
             </div>
             <button type="button" class="gp-btn" onclick={() => open(item)} disabled={busy || item.target_status === "task_deleted" || item.target_status === "unavailable"}>Open</button>
-            {#if item.signal && item.target_type === "run" && item.signal.kind !== "ci_passed" && item.target_status !== "task_deleted" && item.target_status !== "unavailable"}
+            {#if item.signal && item.signal.source !== "routine" && item.target_type === "run" && item.signal.kind !== "ci_passed" && item.target_status !== "task_deleted" && item.target_status !== "unavailable"}
               <!-- Puts this result back into the agent that pushed the branch: previewed, then confirmed. Never automatic. -->
               <SendToAgent runId={item.target_id} signal={item.signal} />
             {/if}

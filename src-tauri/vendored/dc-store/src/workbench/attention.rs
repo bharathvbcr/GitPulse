@@ -124,6 +124,21 @@ pub(super) fn record_event(
             "run_ci_cancelled",
             "Coding agent branch CI was cancelled",
         ),
+        ("signals.record", "routine_completed") => (
+            "run",
+            "run_routine_completed",
+            "Routine run completed",
+        ),
+        ("signals.record", "routine_failed") => (
+            "run",
+            "run_routine_failed",
+            "Routine run failed",
+        ),
+        ("signals.record", "routine_skipped") => (
+            "run",
+            "run_routine_skipped",
+            "Routine run skipped",
+        ),
         ("enhancements.complete", "ready") => (
             "enhancement",
             "enhancement_ready",
