@@ -1,0 +1,38 @@
+name: Setup Bun (cached)
+description: Install Bun pinned by package.json and cache the Bun package download cache.
+
+inputs:
+  lockfiles:
+    description: Newline-separated lockfile paths/globs hashed into the Bun cache key.
+    required: false
+    default: bun.lock
+  save-cache:
+    description: Whether to save the Bun cache on a miss ('true' or 'false').
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Bun
+      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      with:
+        bun-version-file: package.json
+
+    - name: Cache Bun packages
+      if: inputs.save-cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.bun/install/cache
+        key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(inputs.lockfiles) }}
+        restore-keys: |
+          bun-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Restore Bun packages (read-only)
+      if: inputs.save-cache != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.bun/install/cache
+        key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(inputs.lockfiles) }}
+        restore-keys: |
+          bun-${{ runner.os }}-${{ runner.arch }}-

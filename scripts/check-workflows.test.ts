@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import { GATES } from "./ci-local.mjs";
 import {
   INSTALL_HINT,
+  actionFiles,
   checkoutsPersistingCredentials,
   installActionsWithoutTool,
   hasWorkflowLevelPermissions,
@@ -140,9 +141,46 @@ describe("check:workflows", () => {
     expect(checkoutsPersistingCredentials(yaml)).toEqual([0, 2]);
   });
 
-  it("holds every workflow in this repository to every rule", () => {
+  it("holds every workflow and local composite action in this repository to every rule", () => {
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
+    const actionsDir = fileURLToPath(new URL("../.github/actions", import.meta.url));
+    expect(actionFiles(actionsDir)).toContain("setup-bun-cached/action.yml");
     expect(workflowPolicyFindings(dir)).toEqual([]);
+  });
+
+  it("audits .github/actions/**/action.yml for unpinned uses and piped downloads", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "waylode-actions-policy-"));
+    try {
+      const wfDir = path.join(root, "workflows");
+      const actDir = path.join(root, "actions", "bad-action");
+      mkdirSync(wfDir, { recursive: true });
+      mkdirSync(actDir, { recursive: true });
+      writeFileSync(
+        path.join(wfDir, "ci.yml"),
+        "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/bad-action\n",
+      );
+      writeFileSync(
+        path.join(actDir, "action.yml"),
+        [
+          "name: Bad Action",
+          "runs:",
+          "  using: composite",
+          "  steps:",
+          "    - uses: oven-sh/setup-bun@v2",
+          "    - shell: bash",
+          "      run: curl -fsSL https://example.com/install.sh | bash",
+        ].join("\n"),
+      );
+      const findings = workflowPolicyFindings(wfDir);
+      expect(findings).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining("actions/bad-action/action.yml: oven-sh/setup-bun@v2 is not pinned"),
+          expect.stringContaining("actions/bad-action/action.yml: runs a download without checking it"),
+        ]),
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("finds a download piped or process-substituted into a shell, and ignores comments", () => {
@@ -566,6 +604,18 @@ describe("check:workflows", () => {
         expect(step, `${wfName} setup-bun must not hardcode bun-version`).not.toMatch(/^\s+bun-version:/m);
       }
     }
+    const actionsDir = fileURLToPath(new URL("../.github/actions", import.meta.url));
+    let compositeBunSteps = 0;
+    for (const rel of actionFiles(actionsDir)) {
+      const text = readFileSync(path.join(actionsDir, rel), "utf8");
+      const bunSteps = text.split(/\n(?=[ \t]*- )/).filter((step) => step.includes("oven-sh/setup-bun@"));
+      for (const step of bunSteps) {
+        compositeBunSteps += 1;
+        expect(step, `actions/${rel} setup-bun must pin via package.json`).toContain("bun-version-file: package.json");
+        expect(step, `actions/${rel} setup-bun must not hardcode bun-version`).not.toMatch(/^\s+bun-version:/m);
+      }
+    }
+    expect(compositeBunSteps).toBeGreaterThan(0);
 
     // Node major version between Containerfile.linux-test and core workflows.
     const cfNodeMajor = /^ARG NODE_VERSION=(\d+)\.\d+\.\d+$/m.exec(containerfile)?.[1];
@@ -640,6 +690,32 @@ describe("check:workflows", () => {
         expect(block, name).toContain("$GITHUB_ENV");
       }
     }
+  });
+
+  it("centralizes Bun caching and closes Rust and Go cache gaps across workflows", () => {
+    const readWf = (name: string) =>
+      readFileSync(fileURLToPath(new URL(`../.github/workflows/${name}`, import.meta.url)), "utf8");
+
+    for (const name of ["ci.yml", "coverage.yml", "e2e-desktop.yml", "test-parallel.yml", "benches.yml", "release.yml"]) {
+      expect(readWf(name), `${name} should use ./.github/actions/setup-bun-cached`).toContain(
+        "uses: ./.github/actions/setup-bun-cached",
+      );
+    }
+
+    const deepChecks = readWf("deep-checks.yml");
+    expect(deepChecks).toContain("crates/waylode-worktree");
+    expect(deepChecks).toContain("cache-on-failure: true");
+
+    expect(readWf("benches.yml")).toContain("cache-on-failure: true");
+    expect(readWf("fuzz.yml")).toContain("cache-on-failure: true");
+
+    const ci = readWf("ci.yml");
+    const gusset = ci.slice(ci.indexOf("\n  gusset:"), ci.indexOf("\n  fixture-authors:"));
+    expect(gusset).toContain("cache: true");
+    expect(gusset).toContain("cache-dependency-path:");
+    expect(gusset).toContain("go/go.mod");
+    expect(gusset).toContain("third_party/DevCouncil/backend/go_orchestrator/go.mod");
+    expect(gusset).toContain("third_party/gusset/go.mod");
   });
 });
 

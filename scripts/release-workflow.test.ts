@@ -310,8 +310,15 @@ it("supports hosted runners without an external devmap CLI and reports that abse
 });
 
 it("pins third-party actions to the commit their tag resolved to", () => {
-  const uses = [...workflow.matchAll(/^\s*uses:\s+(\S+)/gm)].map((match) => match[1]);
-  const floating = uses.filter((use) => !/@[0-9a-f]{40}$/.test(use));
+  const setupBunAction = readFileSync(
+    new URL("../.github/actions/setup-bun-cached/action.yml", import.meta.url),
+    "utf8",
+  );
+  const uses = [
+    ...[...workflow.matchAll(/^\s*uses:\s+(\S+)/gm)].map((match) => match[1]),
+    ...[...setupBunAction.matchAll(/^\s*uses:\s+(\S+)/gm)].map((match) => match[1]),
+  ];
+  const floating = uses.filter((use) => !use.startsWith("./") && !/@[0-9a-f]{40}$/.test(use));
   expect(floating).toEqual([]);
   for (const pin of [
     // The stable branch's head. That branch's action.yml defaults `toolchain`
@@ -326,6 +333,13 @@ it("pins third-party actions to the commit their tag resolved to", () => {
     "anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
   ]) {
     expect(workflow).toContain(`uses: ${pin}`);
+  }
+  for (const pin of [
+    "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2",
+    "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0",
+    "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0",
+  ]) {
+    expect(setupBunAction).toContain(`uses: ${pin}`);
   }
 });
 
@@ -620,15 +634,21 @@ it("gives the tests job at least 150 minutes, more than 25% over the longest run
   expect(limit).toBeLessThanOrEqual(360);
 });
 
-it("never lets a manual dispatch write the Rust cache from a tagged commit it built", () => {
+it("never lets a manual dispatch write the Rust or Bun cache from a tagged commit it built", () => {
   // A workflow_dispatch run belongs to the default branch's cache scope, so a cache saved
   // while building an arbitrary tag would be restored by CI on main (CodeQL
   // actions/cache-poisoning/poisonable-step). Only a tag push, scoped to its own ref, saves.
-  const steps = workflow.split("uses: Swatinem/rust-cache@").slice(1);
-  expect(steps.length).toBeGreaterThanOrEqual(2);
-  for (const step of steps) {
+  const rustSteps = workflow.split("uses: Swatinem/rust-cache@").slice(1);
+  expect(rustSteps.length).toBeGreaterThanOrEqual(2);
+  for (const step of rustSteps) {
     const block = step.split("\n      - name:")[0];
     expect(block).toContain("save-if: ${{ github.event_name == 'push' }}");
+  }
+  const bunSteps = workflow.split("uses: ./.github/actions/setup-bun-cached").slice(1);
+  expect(bunSteps.length).toBeGreaterThanOrEqual(6);
+  for (const step of bunSteps) {
+    const block = step.split("\n      - name:")[0];
+    expect(block).toContain("save-cache: ${{ github.event_name == 'push' }}");
   }
 });
 
