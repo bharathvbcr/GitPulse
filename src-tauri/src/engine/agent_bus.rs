@@ -19,7 +19,8 @@
 //!    merge conflicts across worktree `HEAD`s in an isolated scratch object store.
 
 use crate::codeintel::worktree_overlay::{
-    compute_worktree_dirty_nodes_readonly, open_worktree_or_anchor_csr, DirtyNodeScan,
+    compute_worktree_dirty_nodes_readonly_with_shared_csr, open_worktree_or_anchor_csr_with_path,
+    DirtyNodeScan,
 };
 use crate::engine::git_cli::{resolve_git_common_dir, validate_repo, validate_repo_git_safe};
 use crate::engine::object_quarantine::MergeCandidate;
@@ -7226,9 +7227,9 @@ pub fn scan_parallel_agent_radar(
         truncated = true;
     }
 
-    let csr_opt = open_worktree_or_anchor_csr(&anchor_path);
+    let csr_opt = open_worktree_or_anchor_csr_with_path(&anchor_path);
     let csr_graph_available = csr_opt.is_some();
-    let csr_generation = csr_opt.as_ref().map(|(_, g)| *g);
+    let csr_generation = csr_opt.as_ref().map(|c| c.generation);
 
     let OverlayScan {
         scanned: worktrees_scanned,
@@ -7237,13 +7238,17 @@ pub fn scan_parallel_agent_radar(
         errors: overlay_errors,
         overlays,
     } = scan_worktree_overlays_within(&non_bare, Some(overlay_deadline), |wt| {
-        compute_worktree_dirty_nodes_readonly(&wt.path, Some(&anchor_path))
+        compute_worktree_dirty_nodes_readonly_with_shared_csr(
+            &wt.path,
+            Some(&anchor_path),
+            csr_opt.as_ref(),
+        )
     });
     scan_errors.extend(overlay_errors);
     truncated |= overlays_truncated;
 
     let mut semantic_conflicts = match csr_opt.as_ref() {
-        Some((csr, _)) => compute_semantic_conflicts(&overlays, csr),
+        Some(csr) => compute_semantic_conflicts(&overlays, &csr.reader),
         None => Vec::new(),
     };
     if semantic_conflicts.len() > MAX_RADAR_CONFLICTS_PER_LAYER {
@@ -7715,6 +7720,105 @@ mod tests {
                 .iter()
                 .any(|c| c.relation == "caller_callee_1hop" && c.caller_callee_linked_nodes >= 1),
             "expected in-memory 1-hop caller/callee collision without delta.sqlite on disk, got: {radar:?}"
+        );
+    }
+
+    #[test]
+    fn parallel_agent_radar_caches_csr_lookup_across_worktrees_and_polls() {
+        let dir = seed_clean_indexed_anchor_with_csr();
+        let anchor = dir.path();
+
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_a = wt_parent.path().join("wt-a");
+        let wt_b = wt_parent.path().join("wt-b");
+        let wt_c = wt_parent.path().join("wt-c");
+        let wt_d = wt_parent.path().join("wt-d");
+        let wt_clean = wt_parent.path().join("wt-clean");
+        git(
+            anchor,
+            &["worktree", "add", "-b", "rad/a", wt_a.to_str().unwrap()],
+        );
+        git(
+            anchor,
+            &["worktree", "add", "-b", "rad/b", wt_b.to_str().unwrap()],
+        );
+        git(
+            anchor,
+            &["worktree", "add", "-b", "rad/c", wt_c.to_str().unwrap()],
+        );
+        git(
+            anchor,
+            &["worktree", "add", "-b", "rad/d", wt_d.to_str().unwrap()],
+        );
+        git(
+            anchor,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "rad/clean",
+                wt_clean.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&wt_a);
+        crate::test_support::trust_repo(&wt_b);
+        crate::test_support::trust_repo(&wt_c);
+        crate::test_support::trust_repo(&wt_d);
+        crate::test_support::trust_repo(&wt_clean);
+        provision_worktree_devmap_zero_copy(anchor, &wt_a).unwrap();
+        provision_worktree_devmap_zero_copy(anchor, &wt_b).unwrap();
+        // Leave wt_c, wt_d, and wt_clean unprovisioned so wt_c and wt_d share the anchor CSR
+        // via fallback_anchor while wt_clean stays completely clean.
+
+        fs::write(
+            wt_a.join("src/caller.rs"),
+            "pub fn probe_caller() { probe_callee(1); }\n",
+        )
+        .unwrap();
+        fs::write(
+            wt_b.join("src/callee.rs"),
+            "pub fn probe_callee(x: i32) {}\n",
+        )
+        .unwrap();
+        fs::write(
+            wt_c.join("src/caller.rs"),
+            "pub fn probe_caller() { probe_callee(2); }\n",
+        )
+        .unwrap();
+        fs::write(
+            wt_d.join("src/callee.rs"),
+            "pub fn probe_callee(y: i32) {}\n",
+        )
+        .unwrap();
+
+        crate::codeintel::worktree_overlay::reset_csr_digest_lookup_cache_for_test();
+        let cold_report = scan_parallel_agent_radar(anchor.to_str().unwrap()).unwrap();
+        let cold_builds = crate::codeintel::worktree_overlay::csr_digest_lookup_build_count();
+        // Distinct CSR sidecars touched: wt_a's base.sqlite.csr, wt_b's base.sqlite.csr, and
+        // anchor's devmap.sqlite.csr (shared between wt_c and wt_d; clean worktrees skip builds).
+        assert_eq!(
+            cold_builds, 3,
+            "expected exactly 1 build per distinct CSR sidecar across 4 dirty + 2 clean worktrees (got {cold_builds})"
+        );
+        assert!(
+            cold_report
+                .semantic_conflicts
+                .iter()
+                .any(|c| c.relation == "caller_callee_1hop"),
+            "expected caller_callee_1hop collision on cold scan: {cold_report:?}"
+        );
+
+        // Second radar poll against unchanged CSR sidecars must perform 0 additional builds.
+        let warm_report = scan_parallel_agent_radar(anchor.to_str().unwrap()).unwrap();
+        let warm_builds =
+            crate::codeintel::worktree_overlay::csr_digest_lookup_build_count() - cold_builds;
+        assert_eq!(
+            warm_builds, 0,
+            "warm radar scan against unchanged CSR must perform 0 additional builds"
+        );
+        assert_eq!(
+            warm_report.semantic_conflicts.len(),
+            cold_report.semantic_conflicts.len()
         );
     }
 

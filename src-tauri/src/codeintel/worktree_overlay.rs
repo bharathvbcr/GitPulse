@@ -28,12 +28,13 @@ use crate::ipc_error::CommandError;
 use devmap_query::WorktreeOverlay;
 use devmap_store::{IncrementalDigestEngine, Store};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Instant, SystemTime};
 
 /// Marker written above `.git/info/exclude` entries when seeding a DevMap state directory.
 const DEVMAP_EXCLUDE_MARKER: &str =
@@ -963,6 +964,137 @@ pub(super) fn collect_worktree_deltas(
     Ok((sorted, truncated))
 }
 
+/// Maximum number of CSR sidecar digest lookups retained in the process-wide LRU cache.
+const CSR_DIGEST_LOOKUP_CACHE_CAPACITY: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CsrDigestLookupKey {
+    canonical_csr_path: PathBuf,
+    generation_id: u64,
+    file_len: u64,
+    modified_time: SystemTime,
+    node_count: usize,
+    edge_count: usize,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl CsrDigestLookupKey {
+    fn from_path_and_reader(
+        csr_path: &Path,
+        reader: &devmap_store::CsrGraphReader,
+    ) -> Option<Self> {
+        let canonical_csr_path = fs::canonicalize(csr_path).ok()?;
+        let meta = fs::metadata(&canonical_csr_path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        let modified_time = meta.modified().ok()?;
+        #[cfg(unix)]
+        let (dev, ino, ctime, ctime_nsec) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+        };
+        Some(Self {
+            canonical_csr_path,
+            generation_id: reader.generation(),
+            file_len: meta.len(),
+            modified_time,
+            node_count: reader.node_count(),
+            edge_count: reader.edge_count(),
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+            #[cfg(unix)]
+            ctime,
+            #[cfg(unix)]
+            ctime_nsec,
+        })
+    }
+}
+
+struct CsrDigestLookupCache {
+    capacity: usize,
+    entries: VecDeque<(CsrDigestLookupKey, Arc<CsrDigestLookup>)>,
+}
+
+impl CsrDigestLookupCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: VecDeque::with_capacity(capacity.max(1)),
+        }
+    }
+
+    fn get(&mut self, key: &CsrDigestLookupKey) -> Option<Arc<CsrDigestLookup>> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos)?;
+        let val = Arc::clone(&entry.1);
+        self.entries.push_back(entry);
+        Some(val)
+    }
+
+    fn insert(&mut self, key: CsrDigestLookupKey, value: Arc<CsrDigestLookup>) {
+        // Evict any prior entry for the same CSR file (stale generation or file metadata)
+        // so re-indexing one repository never displaces other active repositories.
+        self.entries
+            .retain(|(k, _)| k.canonical_csr_path != key.canonical_csr_path);
+        while self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, value));
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+static CSR_DIGEST_LOOKUP_CACHE: OnceLock<Mutex<CsrDigestLookupCache>> = OnceLock::new();
+
+fn csr_digest_lookup_cache() -> &'static Mutex<CsrDigestLookupCache> {
+    CSR_DIGEST_LOOKUP_CACHE
+        .get_or_init(|| Mutex::new(CsrDigestLookupCache::new(CSR_DIGEST_LOOKUP_CACHE_CAPACITY)))
+}
+
+#[cfg(test)]
+static CSR_DIGEST_LOOKUP_BUILDS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn csr_digest_lookup_build_count() -> u64 {
+    CSR_DIGEST_LOOKUP_BUILDS.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn csr_digest_lookup_cache_len() -> usize {
+    csr_digest_lookup_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len()
+}
+
+#[cfg(test)]
+pub(crate) fn reset_csr_digest_lookup_cache_for_test() {
+    let mut guard = csr_digest_lookup_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.clear();
+    CSR_DIGEST_LOOKUP_BUILDS.store(0, Ordering::Relaxed);
+}
+
 struct CsrDigestLookup {
     by_name_hash: HashMap<u64, Vec<u32>>,
     by_file_hash: HashMap<u64, Vec<u32>>,
@@ -970,6 +1102,8 @@ struct CsrDigestLookup {
 
 impl CsrDigestLookup {
     fn from_reader(reader: &devmap_store::CsrGraphReader) -> Self {
+        #[cfg(test)]
+        CSR_DIGEST_LOOKUP_BUILDS.fetch_add(1, Ordering::Relaxed);
         let mut by_name_hash: HashMap<u64, Vec<u32>> = HashMap::new();
         let mut by_file_hash: HashMap<u64, Vec<u32>> = HashMap::new();
         for idx in 0..reader.node_count() {
@@ -1009,6 +1143,32 @@ impl CsrDigestLookup {
         }
         ids
     }
+}
+
+/// Fetches a cached `Arc<CsrDigestLookup>` for a file-backed CSR sidecar or builds one
+/// outside the global cache mutex on a miss. In-memory CSR buffers (`csr_path == None`)
+/// bypass the cache.
+fn get_or_build_csr_digest_lookup(
+    reader: &devmap_store::CsrGraphReader,
+    csr_path: Option<&Path>,
+) -> Arc<CsrDigestLookup> {
+    let key = csr_path.and_then(|path| CsrDigestLookupKey::from_path_and_reader(path, reader));
+    if let Some(ref cache_key) = key {
+        let mut guard = csr_digest_lookup_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(hit) = guard.get(cache_key) {
+            return hit;
+        }
+    }
+    let built = Arc::new(CsrDigestLookup::from_reader(reader));
+    if let Some(cache_key) = key {
+        let mut guard = csr_digest_lookup_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(cache_key, Arc::clone(&built));
+    }
+    built
 }
 
 pub(super) fn read_bounded_file(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, CommandError> {
@@ -1197,12 +1357,20 @@ fn file_scoped_symbol_id(rel_path: &str, sym: &str) -> String {
 fn enrich_stacked_overlay_with_csr(
     overlay: &mut WorktreeOverlay,
     base_store: &Store,
-    csr_reader: Option<&devmap_store::CsrGraphReader>,
+    csr_reader: Option<(&devmap_store::CsrGraphReader, Option<&Path>)>,
+) {
+    let csr_lookup = csr_reader
+        .filter(|(r, _)| r.generation() == overlay.generation)
+        .map(|(r, path)| get_or_build_csr_digest_lookup(r, path));
+    enrich_stacked_overlay_with_lookup(overlay, base_store, csr_lookup.as_deref());
+}
+
+fn enrich_stacked_overlay_with_lookup(
+    overlay: &mut WorktreeOverlay,
+    base_store: &Store,
+    csr_lookup: Option<&CsrDigestLookup>,
 ) {
     overlay.dirty_nodes = devmap_query::RoaringBitmap::new();
-    let csr_lookup = csr_reader
-        .filter(|r| r.generation() == overlay.generation)
-        .map(CsrDigestLookup::from_reader);
 
     let modified_paths: Vec<String> = overlay
         .modified_files
@@ -1236,7 +1404,7 @@ fn enrich_stacked_overlay_with_csr(
                 qnames.push(row.qualified_name.clone());
             }
         }
-        if let Some(ref lookup) = csr_lookup {
+        if let Some(lookup) = csr_lookup {
             for nid in lookup.matching_nodes(rel_path, &qnames) {
                 overlay.dirty_nodes.insert(nid);
             }
@@ -1281,7 +1449,7 @@ fn enrich_stacked_overlay_with_csr(
                 qnames.push(row.qualified_name.clone());
             }
         }
-        if let Some(ref lookup) = csr_lookup {
+        if let Some(lookup) = csr_lookup {
             for nid in lookup.matching_nodes(rel_path, &qnames) {
                 overlay.dirty_nodes.insert(nid);
             }
@@ -1652,30 +1820,93 @@ pub(super) fn open_verified_stacked_csr(
         .map_err(|e| CommandError::from(format!("Failed to open CSR graph: {e}")))
 }
 
+/// Opened CSR graph paired with its generation and optional on-disk backing sidecar path
+/// so callers (such as `scan_parallel_agent_radar`) can share both the mmap reader and
+/// the process-wide `CsrDigestLookup` cache across worktrees.
+pub(crate) struct SharedCsrGraph {
+    pub reader: devmap_store::CsrGraphReader,
+    pub generation: u64,
+    pub csr_path: Option<PathBuf>,
+    canonical_csr_path: Option<PathBuf>,
+}
+
+impl SharedCsrGraph {
+    fn new(reader: devmap_store::CsrGraphReader, csr_path: Option<PathBuf>) -> Self {
+        let generation = reader.generation();
+        let canonical_csr_path = csr_path.as_deref().and_then(|p| fs::canonicalize(p).ok());
+        Self {
+            reader,
+            generation,
+            csr_path,
+            canonical_csr_path,
+        }
+    }
+}
+
+/// Opens a store's latest CSR graph, returning the on-disk `.csr` path only when the
+/// returned reader was mapped directly from that sidecar file (in-memory fallbacks
+/// return `None` for the path so they bypass the file-keyed lookup cache).
+fn open_store_csr_with_path(
+    store: &Store,
+) -> Option<(devmap_store::CsrGraphReader, Option<PathBuf>)> {
+    let current = store.latest_generation_id().ok().flatten()?;
+    if let Some(db_path) = store.path() {
+        let csr_path = Store::csr_sidecar_path(db_path);
+        if csr_path.is_file() {
+            if let Ok(reader) = devmap_store::CsrGraphReader::open_mmap(&csr_path) {
+                if reader.generation() == u64::from(current) {
+                    return Some((reader, Some(csr_path)));
+                }
+            }
+        }
+    }
+    store
+        .open_latest_csr_sidecar()
+        .ok()
+        .flatten()
+        .map(|reader| (reader, None))
+}
+
+fn store_matches_shared_csr(store: &Store, shared: &SharedCsrGraph) -> bool {
+    let Some(shared_canon) = shared.canonical_csr_path.as_deref() else {
+        return false;
+    };
+    let Some(db_path) = store.path() else {
+        return false;
+    };
+    let Some(current_gen) = store.latest_generation_id().ok().flatten() else {
+        return false;
+    };
+    if u64::from(current_gen) != shared.generation {
+        return false;
+    }
+    let csr_path = Store::csr_sidecar_path(db_path);
+    let Ok(canon) = fs::canonicalize(&csr_path) else {
+        return false;
+    };
+    canon == shared_canon && shared.reader.ensure_unchanged().is_ok()
+}
+
 /// Opens the mmap [`devmap_store::CsrGraphReader`] for `repo`, preferring the
-/// verified `StackedStore` base snapshot in sparse checkouts (`F2`).
-pub(crate) fn open_worktree_or_anchor_csr(
-    repo: &Path,
-) -> Option<(devmap_store::CsrGraphReader, u64)> {
+/// verified `StackedStore` base snapshot in sparse checkouts (`F2`), and retaining
+/// the backing `.csr` path for lookup caching and cross-worktree sharing.
+pub(crate) fn open_worktree_or_anchor_csr_with_path(repo: &Path) -> Option<SharedCsrGraph> {
     let prefer_stacked = is_sparse_worktree(repo) && has_stack_lease_or_legacy_ref(repo);
     if !prefer_stacked {
         if let Ok(store) = super::open_local_indexed_store(repo) {
-            if let Ok(Some(reader)) = store.open_latest_csr_sidecar() {
-                let gen = reader.generation();
-                return Some((reader, gen));
+            if let Some((reader, csr_path)) = open_store_csr_with_path(&store) {
+                return Some(SharedCsrGraph::new(reader, csr_path));
             }
         }
     }
     if let Ok(Some((base_store, meta, stacked))) = open_verified_stacked_store(repo) {
         match open_verified_stacked_csr(&meta, &stacked) {
             Ok(Some(reader)) => {
-                let gen = reader.generation();
-                return Some((reader, gen));
+                return Some(SharedCsrGraph::new(reader, meta.base_csr_path));
             }
             Ok(None) => {
-                if let Ok(Some(reader)) = base_store.open_latest_csr_sidecar() {
-                    let gen = reader.generation();
-                    return Some((reader, gen));
+                if let Some((reader, csr_path)) = open_store_csr_with_path(&base_store) {
+                    return Some(SharedCsrGraph::new(reader, csr_path));
                 }
             }
             Err(_) => return None,
@@ -1683,13 +1914,21 @@ pub(crate) fn open_worktree_or_anchor_csr(
     }
     if prefer_stacked {
         if let Ok(store) = super::open_local_indexed_store(repo) {
-            if let Ok(Some(reader)) = store.open_latest_csr_sidecar() {
-                let gen = reader.generation();
-                return Some((reader, gen));
+            if let Some((reader, csr_path)) = open_store_csr_with_path(&store) {
+                return Some(SharedCsrGraph::new(reader, csr_path));
             }
         }
     }
     None
+}
+
+/// Opens the mmap [`devmap_store::CsrGraphReader`] for `repo`, preferring the
+/// verified `StackedStore` base snapshot in sparse checkouts (`F2`).
+#[cfg(test)]
+pub(crate) fn open_worktree_or_anchor_csr(
+    repo: &Path,
+) -> Option<(devmap_store::CsrGraphReader, u64)> {
+    open_worktree_or_anchor_csr_with_path(repo).map(|shared| (shared.reader, shared.generation))
 }
 
 /// Explicitly synchronizes a stacked worktree's `delta.sqlite` using real
@@ -1797,8 +2036,12 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
         let (reopened_base, reopened_meta, reopened_stacked) = open_verified_stacked_store(&repo)?
             .ok_or_else(|| CommandError::from("stacked store missing after sync"))?;
         let mut ov = reopened_stacked.overlay().clone();
-        let csr_opt = open_worktree_or_anchor_csr(&repo);
-        enrich_stacked_overlay_with_csr(&mut ov, &reopened_base, csr_opt.as_ref().map(|(r, _)| r));
+        let csr_opt = open_worktree_or_anchor_csr_with_path(&repo);
+        enrich_stacked_overlay_with_csr(
+            &mut ov,
+            &reopened_base,
+            csr_opt.as_ref().map(|c| (&c.reader, c.csr_path.as_deref())),
+        );
 
         return Ok(WorktreeOverlayReport {
             overlay_path: delta_path.to_string_lossy().into_owned(),
@@ -1831,8 +2074,8 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
     } else {
         local_store
             .as_ref()
-            .and_then(|s| s.open_latest_csr_sidecar().ok().flatten())
-            .map(|reader| CsrDigestLookup::from_reader(&reader))
+            .and_then(open_store_csr_with_path)
+            .map(|(reader, csr_path)| get_or_build_csr_digest_lookup(&reader, csr_path.as_deref()))
     };
 
     let mut modified_files = 0usize;
@@ -1922,8 +2165,12 @@ pub fn load_worktree_overlay(repo_path: &str) -> Result<Option<WorktreeOverlay>,
         return Ok(None);
     }
     let mut ov = stacked.overlay().clone();
-    let csr_opt = open_worktree_or_anchor_csr(&repo);
-    enrich_stacked_overlay_with_csr(&mut ov, &base_store, csr_opt.as_ref().map(|(r, _)| r));
+    let csr_opt = open_worktree_or_anchor_csr_with_path(&repo);
+    enrich_stacked_overlay_with_csr(
+        &mut ov,
+        &base_store,
+        csr_opt.as_ref().map(|c| (&c.reader, c.csr_path.as_deref())),
+    );
     Ok(Some(ov))
 }
 
@@ -1939,9 +2186,21 @@ pub(crate) struct DirtyNodeScan {
 /// Computes live [`RoaringBitmap`] CSR `dirty_nodes` for `repo_path` purely in memory
 /// without modifying `.git/info/exclude`, creating `.devmap`/`.devcouncil` directories,
 /// or touching `delta.sqlite` (`Owner Stop #1`, `readOnlyHint: true`).
+#[cfg(test)]
 pub(crate) fn compute_worktree_dirty_nodes_readonly(
     repo_path: &str,
     fallback_anchor: Option<&Path>,
+) -> Result<DirtyNodeScan, CommandError> {
+    compute_worktree_dirty_nodes_readonly_with_shared_csr(repo_path, fallback_anchor, None)
+}
+
+/// Same as [`compute_worktree_dirty_nodes_readonly`], optionally reusing an already-opened
+/// anchor [`SharedCsrGraph`] when `repo_path`'s resolved store points at the same CSR
+/// sidecar and generation.
+pub(crate) fn compute_worktree_dirty_nodes_readonly_with_shared_csr(
+    repo_path: &str,
+    fallback_anchor: Option<&Path>,
+    shared_anchor_csr: Option<&SharedCsrGraph>,
 ) -> Result<DirtyNodeScan, CommandError> {
     let repo = crate::engine::validate_repo_git_safe(repo_path)?;
     refuse_legacy_base_store_ref(&repo)?;
@@ -1977,24 +2236,10 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
     let Some(store) = active_store else {
         return Ok(DirtyNodeScan::default());
     };
-    let Some(csr_reader) = store.open_latest_csr_sidecar().ok().flatten() else {
-        return Ok(DirtyNodeScan::default());
-    };
 
-    let mut dirty = devmap_query::RoaringBitmap::new();
-    if let Some((ref base_store, _, ref stacked)) = stacked_open {
-        if stacked.delta_present() {
-            let mut ov = stacked.overlay().clone();
-            enrich_stacked_overlay_with_csr(&mut ov, base_store, Some(&csr_reader));
-            if ov.generation == csr_reader.generation() {
-                for nid in ov.dirty_nodes.to_vec() {
-                    dirty.insert(nid);
-                }
-            }
-        }
-    }
-
-    let csr_lookup = CsrDigestLookup::from_reader(&csr_reader);
+    let has_stacked_delta = stacked_open
+        .as_ref()
+        .is_some_and(|(_, _, stacked)| stacked.delta_present());
     let base_head_sha = store
         .latest_generation_head_sha()
         .ok()
@@ -2006,24 +2251,68 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
         });
 
     let (deltas, truncated) = collect_worktree_deltas(&repo, base_head_sha.as_deref())?;
-    for (rel_path, _kind) in deltas {
-        let indexed_symbols: Vec<String> = store
-            .latest_symbols_for_file(&rel_path)
-            .ok()
-            .flatten()
-            .map(|page| {
-                let mut names = Vec::with_capacity(page.rows.len() * 2);
-                for r in page.rows {
-                    if r.qualified_name != r.name {
-                        names.push(r.qualified_name);
-                    }
-                    names.push(r.name);
+    if deltas.is_empty() && !has_stacked_delta {
+        return Ok(DirtyNodeScan {
+            dirty_nodes: devmap_query::RoaringBitmap::new(),
+            truncated,
+        });
+    }
+
+    let owned_csr;
+    let (csr_reader, csr_path): (&devmap_store::CsrGraphReader, Option<&Path>) =
+        if let Some(shared) = shared_anchor_csr.filter(|s| store_matches_shared_csr(store, s)) {
+            (&shared.reader, shared.csr_path.as_deref())
+        } else if let Some(opened) = open_store_csr_with_path(store) {
+            owned_csr = opened;
+            (&owned_csr.0, owned_csr.1.as_deref())
+        } else {
+            return Ok(DirtyNodeScan::default());
+        };
+
+    let mut dirty = devmap_query::RoaringBitmap::new();
+    let mut cached_lookup: Option<Arc<CsrDigestLookup>> = None;
+
+    if let Some((ref base_store, _, ref stacked)) = stacked_open {
+        if stacked.delta_present() {
+            let mut ov = stacked.overlay().clone();
+            let lookup_for_ov = if csr_reader.generation() == ov.generation {
+                cached_lookup
+                    .get_or_insert_with(|| get_or_build_csr_digest_lookup(csr_reader, csr_path));
+                cached_lookup.as_deref()
+            } else {
+                None
+            };
+            enrich_stacked_overlay_with_lookup(&mut ov, base_store, lookup_for_ov);
+            if ov.generation == csr_reader.generation() {
+                for nid in ov.dirty_nodes.to_vec() {
+                    dirty.insert(nid);
                 }
-                names
-            })
-            .unwrap_or_default();
-        for nid in csr_lookup.matching_nodes(&rel_path, &indexed_symbols) {
-            dirty.insert(nid);
+            }
+        }
+    }
+
+    if !deltas.is_empty() {
+        let csr_lookup = cached_lookup
+            .get_or_insert_with(|| get_or_build_csr_digest_lookup(csr_reader, csr_path));
+        for (rel_path, _kind) in deltas {
+            let indexed_symbols: Vec<String> = store
+                .latest_symbols_for_file(&rel_path)
+                .ok()
+                .flatten()
+                .map(|page| {
+                    let mut names = Vec::with_capacity(page.rows.len() * 2);
+                    for r in page.rows {
+                        if r.qualified_name != r.name {
+                            names.push(r.qualified_name);
+                        }
+                        names.push(r.name);
+                    }
+                    names
+                })
+                .unwrap_or_default();
+            for nid in csr_lookup.matching_nodes(&rel_path, &indexed_symbols) {
+                dirty.insert(nid);
+            }
         }
     }
     Ok(DirtyNodeScan {
@@ -3716,5 +4005,305 @@ mod tests {
             csr_err.message().contains("CSR") || csr_err.message().contains("sha256"),
             "unexpected CSR verification error: {csr_err:?}"
         );
+    }
+
+    fn write_synthetic_csr(path: &Path, generation: u64, entries: &[(&str, &str)]) {
+        let mut builder = devmap_store::csr::CsrGraphWriter::new(generation);
+        for (file_path, sym_name) in entries {
+            builder.add_node(devmap_store::csr::CsrNodeRecord {
+                name_hash: IncrementalDigestEngine::hash_bytes(sym_name.as_bytes()),
+                file_path_hash: IncrementalDigestEngine::hash_bytes(file_path.as_bytes()),
+                ..Default::default()
+            });
+        }
+        builder.write_to_file(path).expect("write synthetic CSR");
+    }
+
+    #[test]
+    fn csr_digest_lookup_cache_hits_invalidates_and_evicts_lru() {
+        reset_csr_digest_lookup_cache_for_test();
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. In-memory CsrGraphReader (no backing file path) must bypass the cache.
+        let mut mem_builder = devmap_store::csr::CsrGraphWriter::new(1);
+        mem_builder.add_node(devmap_store::csr::CsrNodeRecord {
+            name_hash: IncrementalDigestEngine::hash_bytes(b"in_mem_fn"),
+            file_path_hash: IncrementalDigestEngine::hash_bytes(b"src/mem.rs"),
+            ..Default::default()
+        });
+        let mem_reader = devmap_store::CsrGraphReader::from_bytes(mem_builder.build()).unwrap();
+        let _ = get_or_build_csr_digest_lookup(&mem_reader, None);
+        let _ = get_or_build_csr_digest_lookup(&mem_reader, None);
+        assert_eq!(csr_digest_lookup_build_count(), 2);
+        assert_eq!(csr_digest_lookup_cache_len(), 0);
+
+        // 2. File-backed CSR sidecar hits cache on repeated lookups.
+        let csr_a = dir.path().join("repo_a.csr");
+        write_synthetic_csr(&csr_a, 1, &[("src/alpha.rs", "alpha_fn")]);
+        let reader_a = devmap_store::CsrGraphReader::open_mmap(&csr_a).unwrap();
+        let l1 = get_or_build_csr_digest_lookup(&reader_a, Some(&csr_a));
+        let l2 = get_or_build_csr_digest_lookup(&reader_a, Some(&csr_a));
+        assert!(
+            Arc::ptr_eq(&l1, &l2),
+            "expected identical cached Arc on hit"
+        );
+        assert_eq!(csr_digest_lookup_build_count(), 3);
+        assert_eq!(csr_digest_lookup_cache_len(), 1);
+        assert!(!l1.matching_nodes("src/alpha.rs", &[]).is_empty());
+
+        // 3. Replacing the .csr file at the SAME generation ID must invalidate the prior key.
+        write_synthetic_csr(&csr_a, 1, &[("src/beta.rs", "beta_fn")]);
+        let reader_a_replaced = devmap_store::CsrGraphReader::open_mmap(&csr_a).unwrap();
+        let l3 = get_or_build_csr_digest_lookup(&reader_a_replaced, Some(&csr_a));
+        assert!(!Arc::ptr_eq(&l1, &l3), "replaced CSR file must miss cache");
+        assert_eq!(csr_digest_lookup_build_count(), 4);
+        assert_eq!(
+            csr_digest_lookup_cache_len(),
+            1,
+            "stale entry for replaced CSR path must be evicted"
+        );
+        assert!(l3.matching_nodes("src/alpha.rs", &[]).is_empty());
+        assert!(!l3.matching_nodes("src/beta.rs", &[]).is_empty());
+
+        // 4. Upgrading to a new generation ID must invalidate and evict the old generation.
+        write_synthetic_csr(&csr_a, 2, &[("src/gamma.rs", "gamma_fn")]);
+        let reader_a_gen2 = devmap_store::CsrGraphReader::open_mmap(&csr_a).unwrap();
+        let l4 = get_or_build_csr_digest_lookup(&reader_a_gen2, Some(&csr_a));
+        assert_eq!(csr_digest_lookup_build_count(), 5);
+        assert_eq!(csr_digest_lookup_cache_len(), 1);
+        assert!(!l4.matching_nodes("src/gamma.rs", &[]).is_empty());
+
+        // 5. LRU eviction past CSR_DIGEST_LOOKUP_CACHE_CAPACITY (8).
+        reset_csr_digest_lookup_cache_for_test();
+        let mut paths = Vec::new();
+        let mut readers = Vec::new();
+        for i in 0..=CSR_DIGEST_LOOKUP_CACHE_CAPACITY {
+            let p = dir.path().join(format!("repo_{i}.csr"));
+            write_synthetic_csr(&p, 1, &[(format!("src/f{i}.rs").as_str(), "sym")]);
+            readers.push(devmap_store::CsrGraphReader::open_mmap(&p).unwrap());
+            paths.push(p);
+        }
+        // Populate slots 0..CAPACITY.
+        for i in 0..CSR_DIGEST_LOOKUP_CACHE_CAPACITY {
+            let _ = get_or_build_csr_digest_lookup(&readers[i], Some(&paths[i]));
+        }
+        assert_eq!(
+            csr_digest_lookup_cache_len(),
+            CSR_DIGEST_LOOKUP_CACHE_CAPACITY
+        );
+        assert_eq!(
+            csr_digest_lookup_build_count(),
+            CSR_DIGEST_LOOKUP_CACHE_CAPACITY as u64
+        );
+
+        // Touch slot 0 so it becomes MRU and slot 1 becomes LRU.
+        let _ = get_or_build_csr_digest_lookup(&readers[0], Some(&paths[0]));
+        assert_eq!(
+            csr_digest_lookup_build_count(),
+            CSR_DIGEST_LOOKUP_CACHE_CAPACITY as u64
+        );
+
+        // Insert slot CAPACITY -> must evict slot 1 (LRU), keeping cache bounded.
+        let _ = get_or_build_csr_digest_lookup(
+            &readers[CSR_DIGEST_LOOKUP_CACHE_CAPACITY],
+            Some(&paths[CSR_DIGEST_LOOKUP_CACHE_CAPACITY]),
+        );
+        assert_eq!(
+            csr_digest_lookup_cache_len(),
+            CSR_DIGEST_LOOKUP_CACHE_CAPACITY
+        );
+        assert_eq!(
+            csr_digest_lookup_build_count(),
+            (CSR_DIGEST_LOOKUP_CACHE_CAPACITY + 1) as u64
+        );
+
+        // Slot 0 must still be a cache hit (0 additional builds).
+        let before_slot0 = csr_digest_lookup_build_count();
+        let _ = get_or_build_csr_digest_lookup(&readers[0], Some(&paths[0]));
+        assert_eq!(csr_digest_lookup_build_count(), before_slot0);
+
+        // Slot 1 was evicted, so querying it must rebuild (+1 build).
+        let before_slot1 = csr_digest_lookup_build_count();
+        let _ = get_or_build_csr_digest_lookup(&readers[1], Some(&paths[1]));
+        assert_eq!(csr_digest_lookup_build_count(), before_slot1 + 1);
+    }
+
+    #[test]
+    fn clean_worktrees_skip_csr_lookup_and_dirty_worktrees_share_cache() {
+        reset_csr_digest_lookup_cache_for_test();
+        let (dir, _head) = seed_fresh_anchor_for_zero_copy();
+        let anchor = dir.path();
+        Store::open(&devmap_query::paths::store_path(anchor))
+            .unwrap()
+            .write_latest_csr_sidecar()
+            .unwrap();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_a = wt_parent.path().join("wt-a");
+        let wt_b = wt_parent.path().join("wt-b");
+        git(
+            anchor,
+            &["worktree", "add", "-b", "cache/a", wt_a.to_str().unwrap()],
+        );
+        git(
+            anchor,
+            &["worktree", "add", "-b", "cache/b", wt_b.to_str().unwrap()],
+        );
+        crate::test_support::trust_repo(&wt_a);
+        crate::test_support::trust_repo(&wt_b);
+
+        let shared_csr = open_worktree_or_anchor_csr_with_path(anchor).expect("anchor CSR");
+
+        // Clean worktrees must skip cache lookup and index builds completely.
+        let clean_anchor = compute_worktree_dirty_nodes_readonly_with_shared_csr(
+            anchor.to_str().unwrap(),
+            Some(anchor),
+            Some(&shared_csr),
+        )
+        .unwrap();
+        let clean_a = compute_worktree_dirty_nodes_readonly_with_shared_csr(
+            wt_a.to_str().unwrap(),
+            Some(anchor),
+            Some(&shared_csr),
+        )
+        .unwrap();
+        assert!(clean_anchor.dirty_nodes.is_empty());
+        assert!(clean_a.dirty_nodes.is_empty());
+        assert_eq!(
+            csr_digest_lookup_build_count(),
+            0,
+            "clean worktrees must not build CsrDigestLookup"
+        );
+        assert_eq!(csr_digest_lookup_cache_len(), 0);
+
+        // Make both worktrees dirty and scan with the shared anchor CSR.
+        fs::write(
+            wt_a.join("src/caller.rs"),
+            "pub fn probe_caller() { probe_callee(); /* edit a */ }\n",
+        )
+        .unwrap();
+        fs::write(
+            wt_b.join("src/callee.rs"),
+            "pub fn probe_callee() { /* edit b */ }\n",
+        )
+        .unwrap();
+
+        let dirty_a_cold = compute_worktree_dirty_nodes_readonly_with_shared_csr(
+            wt_a.to_str().unwrap(),
+            Some(anchor),
+            Some(&shared_csr),
+        )
+        .unwrap();
+        let dirty_b_cold = compute_worktree_dirty_nodes_readonly_with_shared_csr(
+            wt_b.to_str().unwrap(),
+            Some(anchor),
+            Some(&shared_csr),
+        )
+        .unwrap();
+        assert!(!dirty_a_cold.dirty_nodes.is_empty());
+        assert!(!dirty_b_cold.dirty_nodes.is_empty());
+        assert_eq!(
+            csr_digest_lookup_build_count(),
+            1,
+            "cold scan across 2 dirty worktrees sharing anchor CSR must build lookup once"
+        );
+
+        // Warm re-scan must perform 0 additional builds and produce identical dirty nodes.
+        let dirty_a_warm = compute_worktree_dirty_nodes_readonly_with_shared_csr(
+            wt_a.to_str().unwrap(),
+            Some(anchor),
+            Some(&shared_csr),
+        )
+        .unwrap();
+        let dirty_b_warm = compute_worktree_dirty_nodes_readonly_with_shared_csr(
+            wt_b.to_str().unwrap(),
+            Some(anchor),
+            Some(&shared_csr),
+        )
+        .unwrap();
+        assert_eq!(
+            dirty_a_warm.dirty_nodes.to_vec(),
+            dirty_a_cold.dirty_nodes.to_vec()
+        );
+        assert_eq!(
+            dirty_b_warm.dirty_nodes.to_vec(),
+            dirty_b_cold.dirty_nodes.to_vec()
+        );
+        assert_eq!(
+            csr_digest_lookup_build_count(),
+            1,
+            "warm scan against unchanged CSR must perform 0 additional builds"
+        );
+    }
+
+    #[test]
+    fn csr_digest_lookup_cache_benchmark_cold_vs_warm() {
+        let dir = tempfile::tempdir().unwrap();
+        let csr_path = dir.path().join("bench.csr");
+        let node_count = 20_000usize;
+        let worktrees = 8usize;
+
+        let mut builder = devmap_store::csr::CsrGraphWriter::new(1);
+        for i in 0..node_count {
+            let file = format!("src/mod_{}/file_{}.rs", i / 100, i % 100);
+            let sym = format!("sym_{i}");
+            builder.add_node(devmap_store::csr::CsrNodeRecord {
+                name_hash: IncrementalDigestEngine::hash_bytes(sym.as_bytes()),
+                file_path_hash: IncrementalDigestEngine::hash_bytes(file.as_bytes()),
+                ..Default::default()
+            });
+        }
+        builder.write_to_file(&csr_path).unwrap();
+        let reader = devmap_store::CsrGraphReader::open_mmap(&csr_path).unwrap();
+
+        // Baseline (uncached): rebuilds CsrDigestLookup::from_reader once per worktree on every scan.
+        reset_csr_digest_lookup_cache_for_test();
+        let uncached_cold_start = Instant::now();
+        for w in 0..worktrees {
+            let lookup = CsrDigestLookup::from_reader(&reader);
+            let hits = lookup.matching_nodes(&format!("src/mod_0/file_{w}.rs"), &[]);
+            assert!(!hits.is_empty());
+        }
+        let uncached_cold = uncached_cold_start.elapsed();
+        let uncached_cold_builds = csr_digest_lookup_build_count();
+
+        let uncached_warm_start = Instant::now();
+        for w in 0..worktrees {
+            let lookup = CsrDigestLookup::from_reader(&reader);
+            let hits = lookup.matching_nodes(&format!("src/mod_0/file_{w}.rs"), &[]);
+            assert!(!hits.is_empty());
+        }
+        let uncached_warm = uncached_warm_start.elapsed();
+        let uncached_warm_builds = csr_digest_lookup_build_count() - uncached_cold_builds;
+
+        // Cached: builds once on cold scan across W worktrees, 0 times on warm scan.
+        reset_csr_digest_lookup_cache_for_test();
+        let cached_cold_start = Instant::now();
+        for w in 0..worktrees {
+            let lookup = get_or_build_csr_digest_lookup(&reader, Some(&csr_path));
+            let hits = lookup.matching_nodes(&format!("src/mod_0/file_{w}.rs"), &[]);
+            assert!(!hits.is_empty());
+        }
+        let cached_cold = cached_cold_start.elapsed();
+        let cached_cold_builds = csr_digest_lookup_build_count();
+
+        let cached_warm_start = Instant::now();
+        for w in 0..worktrees {
+            let lookup = get_or_build_csr_digest_lookup(&reader, Some(&csr_path));
+            let hits = lookup.matching_nodes(&format!("src/mod_0/file_{w}.rs"), &[]);
+            assert!(!hits.is_empty());
+        }
+        let cached_warm = cached_warm_start.elapsed();
+        let cached_warm_builds = csr_digest_lookup_build_count() - cached_cold_builds;
+
+        eprintln!(
+            "CSR lookup benchmark (V={node_count}, W={worktrees}):\n  \
+             uncached: cold={uncached_cold:?} (builds={uncached_cold_builds}), warm={uncached_warm:?} (builds={uncached_warm_builds})\n  \
+             cached:   cold={cached_cold:?} (builds={cached_cold_builds}), warm={cached_warm:?} (builds={cached_warm_builds})"
+        );
+
+        assert_eq!(uncached_cold_builds, worktrees as u64);
+        assert_eq!(uncached_warm_builds, worktrees as u64);
+        assert_eq!(cached_cold_builds, 1);
+        assert_eq!(cached_warm_builds, 0);
     }
 }
