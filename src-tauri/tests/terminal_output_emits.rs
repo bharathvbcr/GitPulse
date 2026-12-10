@@ -11,17 +11,21 @@
 //! MockRuntime supplies only the event sink; shells, PTYs and children are
 //! real. The listener runs on the emitting (reader) thread, so each call is
 //! exactly one emit.
-#![cfg(unix)]
+#[cfg(unix)]
 use base64::engine::general_purpose::STANDARD;
+#[cfg(unix)]
 use base64::Engine;
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 use tauri::Listener;
 use waylode_lib::procguard::LockedSpawn;
-use waylode_lib::terminal::{
-    acknowledge_output, spawn_session, write_to_session, TerminalSessions, OUTPUT_CHUNK_BYTES,
-};
+use waylode_lib::terminal::{acknowledge_output, spawn_session, TerminalSessions};
+#[cfg(unix)]
+use waylode_lib::terminal::{write_to_session, OUTPUT_CHUNK_BYTES};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -54,6 +58,7 @@ fn repo() -> tempfile::TempDir {
 }
 
 /// What one session's events came to.
+#[cfg(unix)]
 #[derive(Default, Clone)]
 struct Tally {
     emits: usize,
@@ -66,15 +71,18 @@ struct Tally {
     credit: Vec<usize>,
 }
 
+#[cfg(unix)]
 type Tallies = Arc<Mutex<HashMap<String, Tally>>>;
 
 /// Records and acknowledges every event, so flow control never intervenes.
+#[cfg(unix)]
 fn counting(app: &tauri::App<tauri::test::MockRuntime>, state: &TerminalSessions) -> Tallies {
     counting_with(app, state, true)
 }
 
 /// `strict` makes a refused acknowledgement fail the test; a test that detaches
 /// a view mid-stream legitimately acknowledges credit the new view never held.
+#[cfg(unix)]
 fn counting_with(
     app: &tauri::App<tauri::test::MockRuntime>,
     state: &TerminalSessions,
@@ -110,6 +118,7 @@ fn counting_with(
     tallies
 }
 
+#[cfg(unix)]
 fn exits(app: &tauri::App<tauri::test::MockRuntime>) -> mpsc::Receiver<serde_json::Value> {
     let (send, receive) = mpsc::channel();
     app.listen("terminal-exit", move |event| {
@@ -121,6 +130,7 @@ fn exits(app: &tauri::App<tauri::test::MockRuntime>) -> mpsc::Receiver<serde_jso
 /// A TUI repaint: `writes_per_frame` separate `write(2)`s of about 46 bytes
 /// (cursor move, erase line, text), `frames` times at 60 Hz. Ink, ncurses and
 /// every agent CLI redraw this way: a frame is many small writes, not one.
+#[cfg(unix)]
 fn tui_command(frames: usize, writes_per_frame: usize) -> Vec<String> {
     let script = format!(
         r#"use Time::HiRes qw(sleep time); my $next = time;
@@ -132,6 +142,7 @@ for my $f (1..{frames}) {{
     vec!["-c".into(), format!("perl -e '{script}'")]
 }
 
+#[cfg(unix)]
 fn spawn(
     app: &tauri::App<tauri::test::MockRuntime>,
     state: &TerminalSessions,
@@ -153,6 +164,7 @@ fn spawn(
     .id
 }
 
+#[cfg(unix)]
 fn run_tui(sessions: usize, frames: usize, writes: usize) -> (Vec<Tally>, Duration) {
     let app = tauri::test::mock_builder()
         .build(waylode_lib::context())
@@ -182,10 +194,13 @@ fn run_tui(sessions: usize, frames: usize, writes: usize) -> (Vec<Tally>, Durati
     (per_session, elapsed)
 }
 
+#[cfg(unix)]
 const FRAMES: usize = 120;
+#[cfg(unix)]
 const WRITES: usize = 8;
 /// Bytes one TUI session writes: per line `ESC [ row ; 1 H` (5 bytes plus the
 /// row's digits), `ESC [ 2 K` (4) and 40 columns.
+#[cfg(unix)]
 fn expected_tui_bytes(frames: usize, writes: usize) -> usize {
     frames
         * (1..=writes)
@@ -196,6 +211,7 @@ fn expected_tui_bytes(frames: usize, writes: usize) -> usize {
 /// The defect: the reader emitted once per `read(2)`, and a 60 Hz repaint made
 /// of eight small writes arrives as eight reads. Every one of those is a script
 /// evaluated on the main thread.
+#[cfg(unix)]
 #[test]
 fn a_60hz_repaint_costs_about_one_event_per_frame_not_one_per_write() {
     let _serial = serial();
@@ -226,6 +242,7 @@ fn a_60hz_repaint_costs_about_one_event_per_frame_not_one_per_write() {
 
 /// Sixteen agent sessions repainting at once: the aggregate is what the main
 /// thread sees.
+#[cfg(unix)]
 #[test]
 fn sixteen_repainting_sessions_stay_far_below_one_event_per_write() {
     let _serial = serial();
@@ -250,15 +267,18 @@ fn sixteen_repainting_sessions_stay_far_below_one_event_per_write() {
 }
 
 /// The bytes a 1 MiB burst is made of.
+#[cfg(unix)]
 fn pattern(total: usize) -> Vec<u8> {
     (0..total).map(|i| b'A' + (i % 26) as u8).collect()
 }
 
+#[cfg(unix)]
 fn burst_command(total: usize) -> Vec<String> {
     burst_command_then(total, "sleep 30")
 }
 
 /// The burst, then `tail` run by the same shell.
+#[cfg(unix)]
 fn burst_command_then(total: usize, tail: &str) -> Vec<String> {
     vec![
         "-c".into(),
@@ -271,6 +291,7 @@ fn burst_command_then(total: usize, tail: &str) -> Vec<String> {
 
 /// A 1 MiB burst arrives byte-exact in a fraction of the 256 events that 4 KiB
 /// reads would make, and every event's credit is repaid exactly once.
+#[cfg(unix)]
 #[test]
 fn a_one_megabyte_burst_is_byte_exact_in_few_events_with_exact_credit() {
     let _serial = serial();
@@ -334,6 +355,7 @@ fn a_one_megabyte_burst_is_byte_exact_in_few_events_with_exact_credit() {
     .unwrap();
 }
 
+#[cfg(unix)]
 fn wait_for(within: Duration, mut done: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + within;
     while Instant::now() < deadline {
@@ -345,6 +367,7 @@ fn wait_for(within: Duration, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
+#[cfg(unix)]
 fn received(tallies: &Tallies, id: &str) -> usize {
     tallies.lock().unwrap().get(id).map_or(0, |t| t.bytes)
 }
@@ -352,6 +375,7 @@ fn received(tallies: &Tallies, id: &str) -> usize {
 /// Output that looks like the front of a stream is held briefly for more. When
 /// no more comes it must still be sent, long before the next byte could push
 /// it out, and a prompt-sized write must not be held at all.
+#[cfg(unix)]
 #[test]
 fn output_that_stops_after_looking_like_a_stream_is_still_delivered() {
     let _serial = serial();
@@ -408,6 +432,7 @@ fn output_that_stops_after_looking_like_a_stream_is_still_delivered() {
 
 /// What a program prints just before it exits is output too: it reaches the
 /// view before the exit does, not after and not never.
+#[cfg(unix)]
 #[test]
 fn output_gathered_when_the_process_exits_is_delivered_before_the_exit() {
     let _serial = serial();
@@ -454,10 +479,12 @@ fn output_gathered_when_the_process_exits_is_delivered_before_the_exit() {
 
 /// Events a view has been sent and not yet repaid: session, reserved length,
 /// the bytes.
+#[cfg(unix)]
 type Unrepaid = Arc<Mutex<Vec<(String, usize, Vec<u8>)>>>;
 
 /// The view that never acknowledges is sent at most its window, told once, and
 /// the process keeps running. Once it repays, delivery resumes.
+#[cfg(unix)]
 #[test]
 fn a_view_that_never_acknowledges_gets_one_window_then_one_notice_then_resumes() {
     let _serial = serial();
@@ -561,6 +588,7 @@ fn a_view_that_never_acknowledges_gets_one_window_then_one_notice_then_resumes()
 /// A view that goes away mid-stream stops being sent to; the process keeps
 /// running; a view that takes it over is sent to again, with credit it can
 /// repay.
+#[cfg(unix)]
 #[test]
 fn detaching_and_reattaching_mid_stream_stops_and_restarts_delivery() {
     let _serial = serial();
@@ -629,8 +657,10 @@ fn detaching_and_reattaching_mid_stream_stops_and_restarts_delivery() {
 
 /// When each `#` a session printed was heard, per session, acknowledging
 /// every event as the view does.
+#[cfg(unix)]
 type Arrivals = Arc<Mutex<HashMap<String, Vec<Instant>>>>;
 
+#[cfg(unix)]
 fn hearing_marks(app: &tauri::App<tauri::test::MockRuntime>, state: &TerminalSessions) -> Arrivals {
     let arrivals: Arrivals = Arc::default();
     let record = arrivals.clone();
@@ -654,12 +684,14 @@ fn hearing_marks(app: &tauri::App<tauri::test::MockRuntime>, state: &TerminalSes
     arrivals
 }
 
+#[cfg(unix)]
 fn percentile(sorted: &[Duration], p: f64) -> Duration {
     sorted[((sorted.len() - 1) as f64 * p).round() as usize]
 }
 
 /// Types `keys` single `#` keystrokes into `id`, each once the last echo came
 /// back, and returns how long each echo took to be emitted, sorted.
+#[cfg(unix)]
 fn echo_latencies(
     state: &TerminalSessions,
     arrivals: &Arrivals,
@@ -693,6 +725,7 @@ fn echo_latencies(
 /// once: a flood on another session does not hold it at all (each session has
 /// its own reader), and a flood on the same session holds it at most for the
 /// gather bound, never for the flood.
+#[cfg(unix)]
 #[test]
 fn a_typed_keys_echo_is_not_held_by_a_flood_on_another_session_or_its_own() {
     const KEYS: usize = 60;
@@ -834,6 +867,7 @@ fn a_typed_keys_echo_is_not_held_by_a_flood_on_another_session_or_its_own() {
 /// still arrive exactly, each event within its bound, and the boundaries must
 /// really have fallen inside characters and sequences for this to mean
 /// anything.
+#[cfg(unix)]
 #[test]
 fn characters_and_escape_sequences_split_across_events_arrive_byte_exact() {
     let _serial = serial();
@@ -943,6 +977,7 @@ fn characters_and_escape_sequences_split_across_events_arrive_byte_exact() {
 /// acknowledgement for many events, sent on a timer. It stalls long enough to
 /// be shed, then repays everything it held. Every acknowledgement is accepted,
 /// nothing is owed at the end, and delivery resumes.
+#[cfg(unix)]
 #[test]
 fn coalesced_late_acknowledgements_across_a_shed_keep_credit_exact() {
     let _serial = serial();
@@ -1177,10 +1212,12 @@ impl Viewer {
         *self.id.lock().unwrap() = Some(session.to_owned());
     }
 
+    #[cfg(unix)]
     fn bytes(&self) -> usize {
         self.received.lock().unwrap().bytes.len()
     }
 
+    #[cfg(unix)]
     fn messages(&self) -> usize {
         self.received.lock().unwrap().messages.len()
     }
@@ -1196,6 +1233,7 @@ impl Drop for Viewer {
     }
 }
 
+#[cfg(unix)]
 fn spawn_for(
     app: &tauri::App<tauri::test::MockRuntime>,
     state: &TerminalSessions,
@@ -1218,11 +1256,58 @@ fn spawn_for(
     .id
 }
 
+/// Cross-platform check that `OutputSink::channel` delivers output bytes, then
+/// the `END_OF_OUTPUT` marker, strictly before `terminal-exit`.
+#[test]
+fn channel_delivers_output_and_end_marker_before_exit_event() {
+    let _serial = serial();
+    let app = tauri::test::mock_builder()
+        .build(waylode_lib::context())
+        .unwrap();
+    let state = common::terminals();
+    let _cleanup = TerminalCleanup(state.clone());
+    let dir = repo();
+    let (viewer, sink) = Viewer::new(&state, true);
+    let (exit_sent, exited) = mpsc::channel();
+    {
+        let seen = viewer.received.clone();
+        app.listen("terminal-exit", move |_| {
+            let ended = seen.lock().unwrap().ended_after.is_some();
+            let _ = exit_sent.send(ended);
+        });
+    }
+    let (prog, args) = common::pty_fixture::echo_cmd("CHANNEL-OK");
+    let spawned = spawn_session(
+        app.handle(),
+        &state,
+        dir.path().to_str().unwrap(),
+        24,
+        80,
+        prog,
+        args,
+        None,
+        sink,
+    )
+    .unwrap();
+    viewer.bind(&spawned.id);
+    let ended_before_exit = exited.recv_timeout(Duration::from_secs(30)).expect("exit");
+    let seen = viewer.received.lock().unwrap();
+    assert!(
+        String::from_utf8_lossy(&seen.bytes).contains("CHANNEL-OK"),
+        "channel output missing marker: {:?}",
+        String::from_utf8_lossy(&seen.bytes)
+    );
+    assert_eq!(seen.ended_after, Some(seen.messages.len()));
+    assert_eq!(seen.after_end, 0);
+    assert!(ended_before_exit, "terminal-exit overtook END_OF_OUTPUT");
+}
+
 /// The defect: output reached a view as a global event per read, base64
 /// encoded, and the end of a session was an event that could overtake bytes
 /// still being fetched. A view's channel gets the raw bytes in order, in
 /// messages of up to `OUTPUT_CHUNK_BYTES`, and a marker after the last byte
 /// that arrives before the exit event does.
+#[cfg(unix)]
 #[test]
 fn a_views_channel_gets_raw_bytes_in_order_then_one_end_marker_before_the_exit() {
     let _serial = serial();
@@ -1323,6 +1408,7 @@ fn a_views_channel_gets_raw_bytes_in_order_then_one_end_marker_before_the_exit()
 /// A reloaded page's replacement brings a channel of its own. Output goes to
 /// it from the attach on; the channel of the page that went away is not sent
 /// to again (its messages would run in a page that no longer has the callback).
+#[cfg(unix)]
 #[test]
 fn attaching_a_view_moves_the_output_to_its_channel() {
     let _serial = serial();
@@ -1368,6 +1454,7 @@ fn attaching_a_view_moves_the_output_to_its_channel() {
 /// A5. A session on a tab nobody is looking at is sent a few times a second
 /// instead of at frame rate, with every byte still delivered and no notice
 /// that anything was skipped: its credit is repaid, only later.
+#[cfg(unix)]
 #[test]
 fn a_hidden_sessions_output_is_batched_at_least_ten_times_harder_and_still_whole() {
     let _serial = serial();

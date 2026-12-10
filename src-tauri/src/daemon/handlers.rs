@@ -477,7 +477,7 @@ fn probe_devmap() -> ToolAvailability {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn probe_ptyd(config: &DaemonConfig) -> PtydAvailability {
     use crate::terminal::host::{
         default_dir, socket_name, BINARY, BINARY_ENV, LEGACY_BINARY_ENV, PROTOCOL,
@@ -505,14 +505,14 @@ fn probe_ptyd(config: &DaemonConfig) -> PtydAvailability {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn probe_ptyd(_config: &DaemonConfig) -> PtydAvailability {
     PtydAvailability {
         available: false,
         binary: None,
         socket_dir: None,
         socket_exists: false,
-        reason: Some("waylode-ptyd Unix socket host is not used on this platform".to_string()),
+        reason: Some("waylode-ptyd host is not used on this platform".to_string()),
     }
 }
 

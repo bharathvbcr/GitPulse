@@ -16,6 +16,10 @@ use super::proto::{
 };
 use super::receipts::Receipts;
 use super::transcripts::{ArmError, Limits, Transcripts};
+use super::transport::{
+    private_dir, AcceptResult, HostListener, HostStream, HostTransport, HostWake, IpcStream,
+    PlatformTransport,
+};
 use crate::terminal::{
     engine, Engine, OutputSink, Place, SessionEnded, SessionEvents, TerminalLossPayload,
     TranscriptRead,
@@ -23,8 +27,6 @@ use crate::terminal::{
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::BufReader;
-use std::os::unix::io::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -47,9 +49,6 @@ const HANDOFF_GRACE: Duration = Duration::from_millis(250);
 /// The default for how long a host with no app and no sessions waits before it
 /// exits.
 pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(30);
-/// Socket send buffer asked for: a few output messages, so a burst does not
-/// make the reader wait on the app's read loop for each one.
-const SEND_BUFFER_BYTES: libc::c_int = 1024 * 1024;
 
 /// How `serve` was started.
 #[derive(Debug, Clone)]
@@ -116,18 +115,18 @@ pub mod exit_code {
 
 /// The one app connection.
 struct Conn {
-    writer: Mutex<UnixStream>,
+    writer: Mutex<IpcStream>,
     /// Kept to shut the connection down from any thread, which ends its read
     /// loop as well.
-    control: UnixStream,
+    control: IpcStream,
     closed: AtomicBool,
 }
 
 impl Conn {
-    fn new(stream: &UnixStream) -> std::io::Result<Self> {
+    fn new(stream: &IpcStream) -> std::io::Result<Self> {
         Ok(Self {
-            writer: Mutex::new(stream.try_clone()?),
-            control: stream.try_clone()?,
+            writer: Mutex::new(stream.try_clone_stream()?),
+            control: stream.try_clone_stream()?,
             closed: AtomicBool::new(false),
         })
     }
@@ -164,7 +163,7 @@ impl Conn {
 
     fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
-            let _ = self.control.shutdown(std::net::Shutdown::Both);
+            let _ = self.control.shutdown_both();
         }
     }
 
@@ -260,7 +259,7 @@ impl Link {
             let Some(prev) = state.current.as_ref() else {
                 return state;
             };
-            if prev.is_closed() || crate::local_socket::peer_hung_up_silently(&prev.control) {
+            if prev.is_closed() || prev.control.peer_hung_up_silently() {
                 prev.close();
                 break;
             }
@@ -388,7 +387,7 @@ struct Host {
     /// Wakes the accept loop when `retire` is set, when an introduction ends
     /// and when an app leaves, which it would otherwise find only at its next
     /// look.
-    wake: crate::local_socket::Wake,
+    wake: HostWake,
     /// Set by the signal hook before it stops every session, so their exits
     /// say the system stopped them ([`HOST_SIGNALLED`]).
     signalled: Arc<AtomicBool>,
@@ -707,8 +706,8 @@ fn json(value: impl Serialize) -> Result<serde_json::Value, String> {
 }
 
 /// Serves one connection until it ends.
-fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducing) {
-    if let Err(error) = prepare(&stream) {
+fn serve_connection(host: Arc<Host>, stream: IpcStream, introducing: Introducing) {
+    if let Err(error) = stream.prepare_for_server(WRITE_DEADLINE) {
         log::warn!(target: "terminal_host", "a connection could not be set up: {error}");
         return;
     }
@@ -759,7 +758,7 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
 pub(super) const RETIRING: &str = "This terminal host is retiring.";
 
 /// The first frame: `hello` (become the connected app) or `retire`.
-fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStream>) -> bool {
+fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<IpcStream>) -> bool {
     let _ = reader.get_ref().set_read_timeout(Some(HELLO_DEADLINE));
     let first = proto::read_frame(reader)
         .ok()
@@ -832,25 +831,6 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
     }
 }
 
-fn prepare(stream: &UnixStream) -> std::io::Result<()> {
-    stream.set_nonblocking(false)?;
-    stream.set_write_timeout(Some(WRITE_DEADLINE))?;
-    // SAFETY: a valid descriptor, a correctly sized int option.
-    let rc = unsafe {
-        libc::setsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            (&SEND_BUFFER_BYTES as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        log::debug!(target: "terminal_host", "the send buffer was left at its default: {}", std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// Runs the host until it is idle long enough, retired, or signalled. Returns
 /// the process exit code.
 pub fn serve(config: ServeConfig) -> i32 {
@@ -863,7 +843,7 @@ pub(in crate::terminal) fn serve_for_unit_test(config: ServeConfig, engine: Engi
 }
 
 fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) -> i32 {
-    if let Err(error) = crate::local_socket::private_dir(&config.dir) {
+    if let Err(error) = private_dir(&config.dir) {
         eprintln!("waylode-ptyd: {error}");
         return exit_code::FAILED;
     }
@@ -906,14 +886,14 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         log::warn!(target: "terminal_host", "{recovered} session(s) outlived by an earlier host were recorded as ended with it");
     }
     let socket = config.dir.join(super::socket_name(PROTOCOL));
-    let listener = match crate::local_socket::bind_private(&socket, "terminal host socket") {
+    let listener = match PlatformTransport::bind(&socket, "terminal host socket") {
         Ok(listener) => listener,
         Err(error) => {
             eprintln!("waylode-ptyd: {error}");
             return exit_code::FAILED;
         }
     };
-    let wake = match crate::local_socket::Wake::new() {
+    let wake = match HostWake::new() {
         Ok(wake) => wake,
         Err(error) => {
             eprintln!("waylode-ptyd: {error}");
@@ -948,8 +928,6 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         });
     }
     log::info!(target: "terminal_host", "terminal host (protocol {PROTOCOL}, build {}) listening", crate::updates::CURRENT_VERSION);
-    // SAFETY: `getuid` reads this process's real user id and cannot fail.
-    let own = unsafe { libc::getuid() };
     let mut clock = IdleClock {
         since: Some(Instant::now()),
         visits_seen: 0,
@@ -973,23 +951,15 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             break exit_code::IDLE;
         }
         let wait = accept_wait(idle_for, config.idle_exit);
-        let ready = crate::local_socket::wait_readable_or_woken_within(
-            listener.as_raw_fd(),
-            host.wake.reader_fd(),
-            Some(wait),
-        );
+        let ready = listener.wait_or_woken(&host.wake, Some(wait));
         if ready.woken {
             host.wake.drain();
         }
         if !ready.listener {
             continue;
         }
-        match crate::procguard::with_inheritance_lock(|| listener.accept()) {
-            Ok((stream, _)) => {
-                if crate::local_socket::peer_uid(&stream) != Some(own) {
-                    log::warn!(target: "terminal_host", "a connection from another user was refused");
-                    continue;
-                }
+        match listener.accept_verified() {
+            Ok(AcceptResult::Accepted(stream)) => {
                 // Counted before the next look at the idle clock; if the thread
                 // cannot start, the closure drops the count with it.
                 let introducing = Introducing::begin(&host);
@@ -1002,11 +972,10 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
                     log::warn!(target: "terminal_host", "a connection could not be served: {error}");
                 }
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) => {}
+            Ok(AcceptResult::RefusedPeer) => {
+                log::warn!(target: "terminal_host", "a connection from another user was refused");
+            }
+            Ok(AcceptResult::WouldBlock) => {}
             Err(error) => {
                 log::error!(target: "terminal_host", "the terminal host stopped accepting: {error}");
                 break exit_code::FAILED;
@@ -1022,7 +991,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     // Only a socket, and only ours: a successor binding the path after this
     // host decided to go must keep it, and nothing but this host binds it
     // while the lock is held.
-    let _ = std::fs::remove_file(&socket);
+    PlatformTransport::cleanup(&socket);
     code
 }
 
@@ -1141,8 +1110,8 @@ mod tests {
     /// moment the app left. The clock now restarts for every visit.
     #[test]
     fn an_app_visit_inside_one_idle_sleep_restarts_the_idle_clock() {
+        use super::{HostTransport, PlatformTransport};
         use crate::terminal::host::proto::{decode, read_frame, write_frame, Envelope, Request};
-        use std::os::unix::net::UnixStream;
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
         let dir = tempfile::Builder::new()
@@ -1178,7 +1147,7 @@ mod tests {
         // Three quarters of the idle limit pass before the visit.
         std::thread::sleep(Duration::from_millis(1500));
         {
-            let mut stream = UnixStream::connect(&socket).unwrap();
+            let mut stream = PlatformTransport::connect(&socket).unwrap();
             let hello = Envelope {
                 id: 1,
                 request: Request::Hello {
@@ -1241,7 +1210,7 @@ mod tests {
         let laps = Arc::new(AtomicU64::new(0));
         // Long enough that the loop's own look is ACTIVE_LOOK away.
         let host = start_host(Duration::from_secs(60), Some(laps.clone()));
-        let mut stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        let mut stream = super::PlatformTransport::connect(&host.socket).unwrap();
         send_hello(&mut stream);
         assert!(read_reply(&mut stream).is_some_and(|r| r.get("ok").is_some()));
         // The laps the connection itself caused have happened by now; the next
@@ -1291,9 +1260,9 @@ mod tests {
     /// whole idle limit. The grant now wakes the loop, and the host ends at once.
     #[test]
     fn a_granted_retire_ends_a_host_asleep_until_its_idle_exit() {
+        use super::{HostTransport, PlatformTransport};
         use crate::terminal::host::proto::{decode, read_frame, write_frame, Envelope, Request};
         use crate::test_support::env::{coverage_relaxed, wait_until};
-        use std::os::unix::net::UnixStream;
         use std::sync::mpsc;
         use std::time::Duration;
         let dir = tempfile::Builder::new()
@@ -1325,7 +1294,7 @@ mod tests {
             wait_until(Duration::from_secs(10), || socket.exists()),
             "the host never bound its socket"
         );
-        let mut stream = UnixStream::connect(&socket).unwrap();
+        let mut stream = PlatformTransport::connect(&socket).unwrap();
         write_frame(
             &mut stream,
             &Envelope {
@@ -1392,7 +1361,7 @@ mod tests {
         }
     }
 
-    fn send_hello(stream: &mut std::os::unix::net::UnixStream) {
+    fn send_hello(stream: &mut super::IpcStream) {
         use crate::terminal::host::proto::{write_frame, Envelope, Request};
         let hello = Envelope {
             id: 1,
@@ -1405,7 +1374,7 @@ mod tests {
         let _ = write_frame(stream, &hello, &[]);
     }
 
-    fn read_reply(stream: &mut std::os::unix::net::UnixStream) -> Option<serde_json::Value> {
+    fn read_reply(stream: &mut super::IpcStream) -> Option<serde_json::Value> {
         use crate::terminal::host::proto::{decode, read_frame};
         read_frame(stream)
             .ok()
@@ -1420,12 +1389,13 @@ mod tests {
     /// the moment it is accepted.
     #[test]
     fn a_connection_still_introducing_itself_keeps_the_host_alive_past_its_idle_exit() {
+        use super::HostTransport;
         use crate::test_support::env::wait_until;
         use std::sync::mpsc::TryRecvError;
         use std::time::Duration;
         let idle_exit = Duration::from_millis(300);
         let host = start_host(idle_exit, None);
-        let mut stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        let mut stream = super::PlatformTransport::connect(&host.socket).unwrap();
         // Several idle limits pass between the connect and the hello. Not
         // scaled: it is a delay, and the hello must still beat HELLO_DEADLINE.
         std::thread::sleep(Duration::from_millis(1500));
@@ -1455,13 +1425,14 @@ mod tests {
     /// answered OK. A retired host admits no app.
     #[test]
     fn a_hello_after_a_granted_retire_is_refused() {
+        use super::HostTransport;
         use crate::terminal::host::proto::{write_frame, Envelope, Request};
         use crate::test_support::env::coverage_relaxed;
         use std::time::Duration;
         let host = start_host(Duration::from_secs(120), None);
         // Accepted first (the backlog is in order), then silent.
-        let mut late = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
-        let mut retirer = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        let mut late = super::PlatformTransport::connect(&host.socket).unwrap();
+        let mut retirer = super::PlatformTransport::connect(&host.socket).unwrap();
         write_frame(
             &mut retirer,
             &Envelope {

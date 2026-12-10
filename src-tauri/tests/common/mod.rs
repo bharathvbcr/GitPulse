@@ -24,6 +24,7 @@ use waylode_lib::procguard::LockedSpawn;
 /// already needs; `tests/hermetic_contract.rs` fails a suite that has neither.
 #[path = "../../src/test_support/env.rs"]
 pub mod env;
+pub mod pty_fixture;
 use std::process::Command;
 
 /// Lifts the spawn rate cap for this test process, so a fixture that reaches
@@ -88,7 +89,7 @@ pub fn trust_repo(repo: &Path) {
 /// host of its own, in a directory of its own, so suites running side by side
 /// never share sessions.
 pub fn terminals() -> waylode_lib::terminal::TerminalSessions {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let base = std::env::temp_dir().canonicalize().expect("temp dir");
         // Kept for the life of the test process: the host exits on its own
@@ -108,7 +109,7 @@ pub fn terminals() -> waylode_lib::terminal::TerminalSessions {
             },
         )
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         waylode_lib::terminal::TerminalSessions::default()
     }

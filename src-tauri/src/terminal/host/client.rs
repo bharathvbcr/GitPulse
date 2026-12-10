@@ -16,6 +16,7 @@
 use super::proto::{
     self, Envelope, Hello, HostFrame, Request, Retired, SpawnReply, WireEnded, PROTOCOL,
 };
+use super::transport::{HostStream, HostTransport, IpcStream, PlatformTransport};
 use crate::terminal::executor::Executor;
 use crate::terminal::sink::OutputSlot;
 use crate::terminal::{
@@ -25,7 +26,6 @@ use crate::terminal::{
 use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::BufReader;
-use std::os::unix::net::UnixStream;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -137,8 +137,8 @@ pub(crate) type Adopter = Arc<dyn Fn(&str) -> Option<Arc<dyn SessionObserver>> +
 
 /// One open connection to the host.
 struct Connection {
-    writer: Mutex<UnixStream>,
-    control: UnixStream,
+    writer: Mutex<IpcStream>,
+    control: IpcStream,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, (Instant, Waiter)>>,
     closed: AtomicBool,
@@ -170,10 +170,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Connection {
     /// A connection over `stream`, with nothing pending and no sweeper yet.
-    fn over(stream: &UnixStream) -> Result<Arc<Self>, String> {
+    fn over(stream: &IpcStream) -> Result<Arc<Self>, String> {
         Ok(Arc::new(Self {
-            writer: Mutex::new(stream.try_clone().map_err(|e| e.to_string())?),
-            control: stream.try_clone().map_err(|e| e.to_string())?,
+            writer: Mutex::new(stream.try_clone_stream().map_err(|e| e.to_string())?),
+            control: stream.try_clone_stream().map_err(|e| e.to_string())?,
             next_id: AtomicU64::new(1),
             pending: Mutex::default(),
             closed: AtomicBool::new(false),
@@ -336,7 +336,7 @@ impl Connection {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        let _ = self.control.shutdown(std::net::Shutdown::Both);
+        let _ = self.control.shutdown_both();
         let pending: Vec<Waiter> = lock(&self.pending).drain().map(|(_, (_, w))| w).collect();
         // After the lock above: a sweeper that read `closed` as false still
         // held it, so it is waiting by now and hears this.
@@ -1519,7 +1519,7 @@ impl Inner {
             return Ok(conn);
         }
         let socket = self.config.dir.join(super::socket_name(PROTOCOL));
-        let stream = match UnixStream::connect(&socket) {
+        let stream = match PlatformTransport::connect(&socket) {
             Ok(stream) => stream,
             Err(error)
                 if matches!(
@@ -1564,7 +1564,7 @@ impl Inner {
                 } else {
                     // Could not retire (e.g. a session started meanwhile, or the
                     // idle host exited on its own between close and retire).
-                    match UnixStream::connect(&socket) {
+                    match PlatformTransport::connect(&socket) {
                         Ok(retry_stream) => {
                             conn = self.open_with_hello(retry_stream)?.0;
                         }
@@ -1650,7 +1650,7 @@ impl Inner {
     /// trouble for a refusal that was never about this app.
     fn open_with_hello(
         self: &Arc<Self>,
-        stream: UnixStream,
+        stream: IpcStream,
     ) -> Result<(Arc<Connection>, Hello), String> {
         let result = match self.hello_on(stream) {
             Err(HelloFailure::Retiring) => {
@@ -1673,7 +1673,7 @@ impl Inner {
     /// One attempt at [`Self::open_with_hello`]: no trouble is recorded here.
     fn hello_on(
         self: &Arc<Self>,
-        stream: UnixStream,
+        stream: IpcStream,
     ) -> Result<(Arc<Connection>, Hello), HelloFailure> {
         stream
             .set_write_timeout(Some(super::server::WRITE_DEADLINE))
@@ -2349,18 +2349,44 @@ impl Inner {
             )
             .map_err(|error| format!("The terminal host could not start: {error}"))?,
         };
-        crate::local_socket::private_dir(&self.config.dir)?;
+        super::transport::private_dir(&self.config.dir)?;
         let log_path = self.config.dir.join("ptyd.log");
         let log = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&log_path)
-                .map_err(|e| format!("{}: {e}", log_path.display()))?
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&log_path)
+                    .map_err(|e| format!("{}: {e}", log_path.display()))?
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+                const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+                if let Ok(meta) = std::fs::symlink_metadata(&log_path) {
+                    if meta.file_type().is_symlink()
+                        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    {
+                        return Err(format!(
+                            "{}: refusing to follow reparse point",
+                            log_path.display()
+                        ));
+                    }
+                }
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&log_path)
+                    .map_err(|e| format!("{}: {e}", log_path.display()))?
+            }
         };
         let mut command = std::process::Command::new(&binary);
         command.arg("--dir").arg(&self.config.dir);
@@ -2376,6 +2402,7 @@ impl Inner {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(log);
+        #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             // SAFETY: `setsid` is async-signal-safe and touches nothing but
@@ -2388,6 +2415,13 @@ impl Inner {
                     Ok(())
                 });
             }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
         }
         // Under the inheritance lock, and not registered with procguard: its
         // quit sweep must never reach the host.
@@ -2416,10 +2450,10 @@ impl Inner {
         Ok(())
     }
 
-    fn wait_for_socket(&self, socket: &std::path::Path) -> Result<UnixStream, String> {
+    fn wait_for_socket(&self, socket: &std::path::Path) -> Result<IpcStream, String> {
         let deadline = Instant::now() + START_DEADLINE;
         loop {
-            match UnixStream::connect(socket) {
+            match PlatformTransport::connect(socket) {
                 Ok(stream) => return Ok(stream),
                 Err(error) if Instant::now() >= deadline => {
                     let log = std::fs::read_to_string(self.config.dir.join("ptyd.log"))
@@ -2608,7 +2642,7 @@ impl HelloFailure {
 fn wait_for_socket_gone(socket: &std::path::Path) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        if UnixStream::connect(socket).is_err() {
+        if PlatformTransport::connect(socket).is_err() {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -2647,7 +2681,7 @@ fn skew(
 
 /// One request on a connection of its own, for a host this app will not use.
 fn probe(path: &std::path::Path, request: Request) -> Result<serde_json::Value, String> {
-    let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
+    let mut stream = PlatformTransport::connect(path).map_err(|e| e.to_string())?;
     stream
         .set_read_timeout(Some(PROBE_DEADLINE))
         .map_err(|e| e.to_string())?;
@@ -2677,7 +2711,7 @@ fn probe(path: &std::path::Path, request: Request) -> Result<serde_json::Value, 
 /// that answers output with a call to the host (an acknowledgement, a write)
 /// then waits on a reply this thread is free to read; done here, it would wait
 /// on itself.
-fn read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<UnixStream>) {
+fn read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<IpcStream>) {
     let (deliver, deliveries) = mpsc::channel::<(HostFrame, Vec<u8>)>();
     let delivering = {
         let (inner, conn) = (inner.clone(), conn.clone());
@@ -2786,8 +2820,8 @@ mod sweep_tests {
     use super::*;
 
     /// A connection to a peer that never answers, with its sweeper running.
-    fn silent_connection() -> (Arc<Connection>, UnixStream) {
-        let (ours, peer) = UnixStream::pair().expect("socket pair");
+    fn silent_connection() -> (Arc<Connection>, IpcStream) {
+        let (ours, peer) = PlatformTransport::pair().expect("socket pair");
         let conn = Connection::over(&ours).expect("connection");
         let sweeping = conn.clone();
         crate::supervisor::spawn_one_of_many(

@@ -8,7 +8,6 @@
 //!
 //! Real shells and real PTYs through the production functions; MockRuntime
 //! supplies only the event sink.
-#![cfg(unix)]
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -17,10 +16,11 @@ use std::time::{Duration, Instant};
 use tauri::Listener;
 use waylode_lib::procguard::LockedSpawn;
 use waylode_lib::terminal::{
-    acknowledge_output, attach_session, detach_session, kill_session, list_sessions,
-    session_transcript, spawn_session, KillOrigin, OutputSink, TerminalSessions, TranscriptRead,
-    RING_BYTES,
+    acknowledge_output, attach_session, detach_session, kill_session, list_sessions, spawn_session,
+    KillOrigin, TerminalSessions,
 };
+#[cfg(unix)]
+use waylode_lib::terminal::{session_transcript, OutputSink, TranscriptRead, RING_BYTES};
 
 mod common;
 
@@ -156,38 +156,59 @@ impl View {
     }
 
     /// A shell that floods output forever and records its pid.
-    fn flood(&self, dir: &std::path::Path, name: &str) -> (String, i32) {
+    fn flood(&self, dir: &std::path::Path, name: &str) -> (String, u32) {
         let pidfile = dir.join(format!("{name}.pid"));
-        let script = format!(
-            "echo $$ > '{}'; while :; do printf '%04096d\\n' 0; done",
-            pidfile.display()
+        #[cfg(unix)]
+        let (prog, args) = (
+            Some("/bin/sh".into()),
+            Some(vec![
+                "-c".into(),
+                format!(
+                    "echo $$ > '{}'; while :; do printf '%04096d\\n' 0; done",
+                    pidfile.display()
+                ),
+            ]),
         );
+        #[cfg(windows)]
+        let (prog, args) = {
+            let escaped = pidfile.to_string_lossy().replace('\'', "''");
+            (
+                Some("powershell.exe".into()),
+                Some(vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    format!(
+                        "[IO.File]::WriteAllText('{escaped}', $PID); $line = ('0' * 4096) + \"`n\"; while ($true) {{ [Console]::Out.Write($line) }}"
+                    ),
+                ]),
+            )
+        };
         let session = spawn_session(
             self.app.handle(),
             &self.state,
             dir.to_str().unwrap(),
             24,
             80,
-            Some("/bin/sh".into()),
-            Some(vec!["-c".into(), script]),
+            prog,
+            args,
             None,
             waylode_lib::terminal::OutputSink::events(self.app.handle()),
         )
         .unwrap();
-        (session.id, read_pid(&pidfile, Duration::from_secs(5)))
+        (session.id, read_pid(&pidfile, Duration::from_secs(10)))
     }
 }
 
-fn alive(pid: i32) -> bool {
-    // SAFETY: signal 0 only probes for existence and permission.
-    unsafe { libc::kill(pid, 0) == 0 }
+fn alive(pid: u32) -> bool {
+    common::pty_fixture::process_alive(pid)
 }
 
-fn read_pid(path: &std::path::Path, within: Duration) -> i32 {
+fn read_pid(path: &std::path::Path, within: Duration) -> u32 {
     let deadline = Instant::now() + within;
     loop {
         if let Ok(text) = std::fs::read_to_string(path) {
-            if let Ok(pid) = text.trim().parse::<i32>() {
+            if let Ok(pid) = text.trim().parse::<u32>() {
                 return pid;
             }
         }
@@ -348,7 +369,7 @@ fn stalls_detaches_and_attaches_under_load_never_end_a_session() {
     let view = View::new(Duration::from_millis(50));
     let _cleanup = TerminalCleanup(view.state.clone());
     let dir = repo();
-    let sessions: Vec<(String, i32)> = (0..SESSIONS)
+    let sessions: Vec<(String, u32)> = (0..SESSIONS)
         .map(|n| view.flood(dir.path(), &format!("s{n}")))
         .collect();
 
@@ -388,6 +409,7 @@ fn stalls_detaches_and_attaches_under_load_never_end_a_session() {
     assert!(list_sessions(&view.state).unwrap().is_empty());
 }
 
+#[cfg(unix)]
 fn transcript_ends_with(state: &TerminalSessions, id: &str, suffix: &[u8]) -> bool {
     match session_transcript(state, id, 65_536, false, None) {
         Ok(TranscriptRead::Found(tail)) => STANDARD
@@ -401,6 +423,7 @@ fn transcript_ends_with(state: &TerminalSessions, id: &str, suffix: &[u8]) -> bo
 /// S2-11 (under RING_BYTES): a non-repainting process that prints while no view
 /// holds the session replays the exact bytes on reattach and emits no loss
 /// notice.
+#[cfg(unix)]
 #[test]
 fn detached_non_repainting_output_under_ring_replays_exact_bytes_without_loss() {
     let _serial = serial();
@@ -494,6 +517,7 @@ fn detached_non_repainting_output_under_ring_replays_exact_bytes_without_loss() 
 /// S2-11 (past RING_BYTES): when detached output overflows the ring, reattach
 /// replays the newest `RING_BYTES` tail ending cleanly and emits the
 /// `"Output while detached was not kept"` `terminal-loss` event.
+#[cfg(unix)]
 #[test]
 fn detached_non_repainting_output_past_ring_replays_tail_and_emits_loss() {
     let _serial = serial();

@@ -228,10 +228,10 @@ describe("the headless gates cover what the manifest and workflow claim", () => 
     expect(runs, "no ci.yml step combines --no-default-features with --test trust_cli_process").toBe(true);
   });
 
-  it("the Linux-only Headless Tests step runs a script that requires a headless test to have executed", () => {
+  it("the Headless Tests step runs on Linux and Windows and requires a headless test to have executed", () => {
     const script = readFileSync(path.join(REPO_ROOT, "scripts", "check-headless-tests.mjs"), "utf8");
     expect(script).toContain("--no-default-features");
     expect(script).toContain("headless_build::");
-    expect(ci).toMatch(/name: Headless Tests\s+if: \$\{\{ !cancelled\(\) && runner\.os == 'Linux' \}\}\s+run: bun run check:headless-tests/);
+    expect(ci).toMatch(/name: Headless Tests\s+if: \$\{\{ !cancelled\(\) && runner\.os != 'macOS' \}\}\s+run: bun run check:headless-tests/);
   });
 });

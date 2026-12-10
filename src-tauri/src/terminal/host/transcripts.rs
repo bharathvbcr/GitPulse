@@ -57,7 +57,6 @@ use base64::Engine;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -298,7 +297,7 @@ impl Transcripts {
     /// The store in `dir`, created private and refused if it is a link, with
     /// what the limits no longer allow already deleted.
     pub(super) fn open(dir: PathBuf, limits: Limits) -> Result<Self, String> {
-        crate::local_socket::private_dir(&dir)?;
+        super::transport::private_dir(&dir)?;
         let limits = Limits {
             segment_bytes: limits.segment_bytes.max(MIN_SEGMENT_BYTES),
             ..limits
@@ -683,32 +682,19 @@ impl Inner {
         lock(&self.failures).contains_key(session)
     }
 
-    /// A segment file: appended to, `0600`, never through a link, and ours.
+    /// A segment file: appended to, private, never through a link, and ours.
     ///
-    /// `O_NONBLOCK` is for the open alone: a named pipe planted by the same
-    /// user would otherwise block it for ever. It does nothing to a regular
-    /// file, and a pipe is refused by the check below.
+    /// On Unix, `O_NONBLOCK` is for the open alone: a named pipe planted by
+    /// the same user would otherwise block it for ever. On Windows,
+    /// `FILE_FLAG_OPEN_REPARSE_POINT` prevents following links/junctions.
     fn create_file(path: &Path) -> Result<File, String> {
         let mut options = OpenOptions::new();
-        options
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.append(true).create(true);
+        configure_no_follow(&mut options, true);
         let file = options
             .open(path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        // SAFETY: `getuid` reads this process's real user id and cannot fail.
-        if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
-            return Err(format!("{} is not a file this host owns", path.display()));
-        }
-        if meta.permissions().mode() & 0o777 != 0o600 {
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-        }
+        verify_owned_file(&file, path, true, "is not a file this host owns")?;
         Ok(file)
     }
 
@@ -739,25 +725,15 @@ impl Inner {
     }
 
     /// Replaces the small file at `path` with the first `max` bytes of `text`
-    /// (cut on a character boundary): `0600`, never through a link, and ours.
+    /// (cut on a character boundary): private, never through a link, and ours.
     fn write_small(path: &Path, text: &str, max: usize) -> Result<(), String> {
         let mut options = OpenOptions::new();
-        options
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.write(true).create(true).truncate(true);
+        configure_no_follow(&mut options, true);
         let mut file = options
             .open(path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        // SAFETY: `getuid` reads this process's real user id and cannot fail.
-        if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
-            return Err(format!("{} is not a file this host owns", path.display()));
-        }
+        verify_owned_file(&file, path, false, "is not a file this host owns")?;
         let mut end = text.len().min(max);
         while !text.is_char_boundary(end) {
             end -= 1;
@@ -772,17 +748,14 @@ impl Inner {
     /// cannot be read (a link, a file of another user, a failed read).
     fn read_small(path: &Path, max: usize) -> Result<Option<String>, String> {
         let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.read(true);
+        configure_no_follow(&mut options, false);
         let file = match options.open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.to_string()),
         };
-        let meta = file.metadata().map_err(|e| e.to_string())?;
-        // SAFETY: `getuid` reads this process's real user id and cannot fail.
-        if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
+        if verify_owned_file(&file, path, false, "is not a file this host wrote").is_err() {
             return Err("it is not a file this host wrote".to_owned());
         }
         let mut bytes = Vec::new();
@@ -1338,9 +1311,7 @@ impl Inner {
             let (from, to) = (at.max(start), (at + segment.effective).min(retained));
             if from < to {
                 let mut part = vec![0u8; (to - from) as usize];
-                segment
-                    .file
-                    .read_exact_at(&mut part, segment.skip + (from - at))
+                read_exact_at(&segment.file, &mut part, segment.skip + (from - at))
                     .map_err(|e| format!("{}: {e}", segment.path.display()))?;
                 bytes.extend_from_slice(&part);
             }
@@ -1367,13 +1338,18 @@ struct RawTail {
     ended: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    volume: u64,
+    index: u64,
+}
+
 /// One segment opened to be read.
 struct Segment {
     file: File,
     path: PathBuf,
     /// Which file this is, to tell it from whatever the name points to later.
-    device: u64,
-    inode: u64,
+    id: FileId,
     /// Bytes of continuation line at its head, which the read leaves out.
     skip: u64,
     /// Bytes it contributes to the output.
@@ -1385,43 +1361,28 @@ struct Segment {
 
 impl Segment {
     fn open(path: &Path) -> Result<Option<Self>, String> {
-        // `O_NONBLOCK` keeps a named pipe planted here from holding the open
-        // for ever; it does nothing to a regular file, and the check below
-        // refuses anything that is not one.
         let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.read(true);
+        configure_no_follow(&mut options, false);
         let file = match options.open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
-                // `O_NOFOLLOW` on a link is ELOOP; say what it means.
-                let why = if error.raw_os_error() == Some(libc::ELOOP) {
-                    "it is a symbolic link, which the host never follows".to_owned()
-                } else {
-                    error.to_string()
-                };
+                let why = open_error_reason(&error);
                 return Err(format!("{}: {why}", path.display()));
             }
         };
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        // SAFETY: `getuid` reads this process's real user id and cannot fail.
-        if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
-            return Err(format!("{} is not a file this host wrote", path.display()));
-        }
+        let meta = verify_owned_file(&file, path, false, "is not a file this host wrote")?;
+        let id = file_id_of(&file, &meta, path)?;
         let len = meta.len();
         let mut head = vec![0u8; CONTINUED.len().min(len as usize)];
-        file.read_exact_at(&mut head, 0)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        read_exact_at(&file, &mut head, 0).map_err(|e| format!("{}: {e}", path.display()))?;
         let continued = head == CONTINUED;
         let skip = if continued { CONTINUED.len() as u64 } else { 0 };
         let mut ended = false;
         if len - skip >= ENDED.len() as u64 {
             let mut last = vec![0u8; ENDED.len()];
-            file.read_exact_at(&mut last, len - ENDED.len() as u64)
+            read_exact_at(&file, &mut last, len - ENDED.len() as u64)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             ended = last == ENDED;
         }
@@ -1429,8 +1390,7 @@ impl Segment {
         Ok(Some(Self {
             file,
             path: path.to_owned(),
-            device: meta.dev(),
-            inode: meta.ino(),
+            id,
             skip,
             effective: len - skip - marker,
             continued,
@@ -1442,15 +1402,195 @@ impl Segment {
     /// file, when none was opened). A file unlinked since it was opened is
     /// still a whole, consistent snapshot, so that counts.
     fn is_current(opened: &Option<Self>, path: &Path) -> Result<bool, String> {
-        match (std::fs::symlink_metadata(path), opened) {
-            (Ok(meta), Some(segment)) => {
-                Ok(meta.dev() == segment.device && meta.ino() == segment.inode)
-            }
-            (Ok(_), None) => Ok(false),
-            (Err(error), _) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        match (path_file_id(path), opened) {
+            (Ok(Some(id)), Some(segment)) => Ok(id == segment.id),
+            (Ok(Some(_)), None) => Ok(false),
+            (Ok(None), _) => Ok(true),
             (Err(error), _) => Err(format!("{}: {error}", path.display())),
         }
     }
+}
+
+fn configure_no_follow(options: &mut OpenOptions, create_private: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if create_private {
+            options.mode(0o600);
+        }
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _ = create_private;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+}
+
+fn open_error_reason(error: &std::io::Error) -> String {
+    #[cfg(unix)]
+    {
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return "it is a symbolic link, which the host never follows".to_owned();
+        }
+    }
+    error.to_string()
+}
+
+fn verify_owned_file(
+    file: &File,
+    path: &Path,
+    enforce_private_mode: bool,
+    reject_reason: &str,
+) -> Result<std::fs::Metadata, String> {
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: `getuid` reads this process's real user id and cannot fail.
+        if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
+            return Err(format!("{} {reject_reason}", path.display()));
+        }
+        if enforce_private_mode && meta.permissions().mode() & 0o777 != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::io::AsRawHandle;
+        let _ = enforce_private_mode;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(format!(
+                "{}: it is a symbolic link, which the host never follows",
+                path.display()
+            ));
+        }
+        if !meta.is_file()
+            || !crate::win_private::sys::of_handle(file.as_raw_handle())
+                .is_some_and(|sec| sec.owned_by_me())
+        {
+            return Err(format!("{} {reject_reason}", path.display()));
+        }
+    }
+    Ok(meta)
+}
+
+#[cfg_attr(unix, allow(unused_mut))]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            match file.seek_read(buf, offset) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    offset += n as u64;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn file_id_of(_file: &File, meta: &std::fs::Metadata, _path: &Path) -> Result<FileId, String> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(FileId {
+        volume: meta.dev(),
+        index: meta.ino(),
+    })
+}
+
+#[cfg(unix)]
+fn path_file_id(path: &Path) -> std::io::Result<Option<FileId>> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(FileId {
+            volume: meta.dev(),
+            index: meta.ino(),
+        })),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn file_id_of(file: &File, _meta: &std::fs::Metadata, path: &Path) -> Result<FileId, String> {
+    use std::os::windows::io::AsRawHandle;
+    windows_file_id(file.as_raw_handle()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(windows)]
+fn path_file_id(path: &Path) -> std::io::Result<Option<FileId>> {
+    use std::os::windows::io::AsRawHandle;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    configure_no_follow(&mut options, false);
+    match options.open(path) {
+        Ok(file) => windows_file_id(file.as_raw_handle()).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn windows_file_id(handle: std::os::windows::io::RawHandle) -> std::io::Result<FileId> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            file: *mut std::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    let mut info = ByHandleFileInformation::default();
+    // SAFETY: `handle` is a live open file handle and `info` is valid for writes.
+    if unsafe { GetFileInformationByHandle(handle.cast(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(FileId {
+        volume: u64::from(info.volume_serial_number),
+        index: (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low),
+    })
 }
 
 /// One session's files on disk.

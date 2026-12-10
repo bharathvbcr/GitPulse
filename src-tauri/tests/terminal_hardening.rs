@@ -7,17 +7,19 @@
 //!
 //! The tests share one process, whose descriptor, thread and memory counts are
 //! the measurement, so they run one at a time behind `SERIAL`.
-#![cfg(unix)]
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::Listener;
 use waylode_lib::procguard::LockedSpawn;
+#[cfg(unix)]
+use waylode_lib::terminal::list_sessions;
 use waylode_lib::terminal::{
-    acknowledge_output, kill_session, list_sessions, resize_session, spawn_session,
-    write_to_session, KillOrigin, TerminalSessions,
+    acknowledge_output, kill_session, resize_session, spawn_session, write_to_session, KillOrigin,
+    TerminalSessions,
 };
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -52,6 +54,7 @@ fn repo() -> tempfile::TempDir {
     dir
 }
 
+#[cfg(unix)]
 fn wait_until(within: Duration, mut done: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + within;
     while Instant::now() < deadline {
@@ -63,6 +66,7 @@ fn wait_until(within: Duration, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
+#[cfg(unix)]
 fn open_descriptors() -> usize {
     std::fs::read_dir("/dev/fd")
         .or_else(|_| std::fs::read_dir("/proc/self/fd"))
@@ -70,6 +74,7 @@ fn open_descriptors() -> usize {
         .count()
 }
 
+#[cfg(unix)]
 fn threads() -> usize {
     if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
         return tasks.count();
@@ -82,6 +87,7 @@ fn threads() -> usize {
     String::from_utf8_lossy(&out.stdout).lines().count() - 1
 }
 
+#[cfg(unix)]
 fn rss_bytes() -> u64 {
     let out = std::process::Command::new("ps")
         .args(["-o", "rss=", "-p", &std::process::id().to_string()])
@@ -119,6 +125,7 @@ fn collecting(
 /// thread they took. Each is a PTY pair, a duplicated writer descriptor and a
 /// reader thread; a leak per session is invisible in one test and fatal after
 /// a week of agents.
+#[cfg(unix)]
 #[test]
 fn a_hundred_concurrent_sessions_open_and_close_without_leaking_descriptors_or_threads() {
     let _serial = serial();
@@ -194,6 +201,7 @@ fn a_hundred_concurrent_sessions_open_and_close_without_leaking_descriptors_or_t
 /// A session printing to a view that never reads it costs this process no
 /// memory: the reader drains the PTY, sheds what the window cannot hold, and
 /// keeps nothing. This is the window hidden or minimised for a night.
+#[cfg(unix)]
 #[test]
 fn sixty_four_megabytes_nobody_reads_keep_memory_bounded_and_the_session_alive() {
     unread_flood(64 * 1024 * 1024, Duration::from_secs(50));
@@ -202,12 +210,14 @@ fn sixty_four_megabytes_nobody_reads_keep_memory_bounded_and_the_session_alive()
 /// The same at 500 MB, which a debug build drains in minutes (every byte
 /// passes the alert scanner). Run with:
 /// `cargo test --manifest-path src-tauri/Cargo.toml --test terminal_hardening half_a_gigabyte -- --ignored`
+#[cfg(unix)]
 #[test]
 #[ignore = "minutes in a debug build; see the doc comment for the command"]
 fn half_a_gigabyte_nobody_reads_keeps_memory_bounded_and_the_session_alive() {
     unread_flood(500 * 1024 * 1024, Duration::from_secs(600));
 }
 
+#[cfg(unix)]
 fn unread_flood(total: usize, budget: Duration) {
     let _serial = serial();
     let app = tauri::test::mock_builder()
@@ -278,6 +288,7 @@ fn unread_flood(total: usize, budget: Duration) {
 /// Output is bytes, not text. Invalid UTF-8, and multi-byte sequences cut at
 /// every alignment against the 4 KiB read size, reach the view exactly as the
 /// program wrote them: nothing is dropped, replaced or panicked on.
+#[cfg(unix)]
 #[test]
 fn invalid_utf8_and_split_multibyte_sequences_arrive_byte_exact_at_every_alignment() {
     let _serial = serial();
@@ -335,6 +346,7 @@ fn invalid_utf8_and_split_multibyte_sequences_arrive_byte_exact_at_every_alignme
 /// Ten thousand resizes, among them 0x0 and the largest values a `u16` holds,
 /// are all answered without error and leave the session usable at the last
 /// size asked for.
+#[cfg(unix)]
 #[test]
 fn a_resize_storm_with_degenerate_sizes_leaves_the_session_usable() {
     let _serial = serial();
@@ -397,14 +409,15 @@ fn writing_to_a_dead_pty_fails_fast_and_never_wedges() {
     let _cleanup = TerminalCleanup(state.clone());
     let (_output, exits) = collecting(&app, &state);
     let dir = repo();
+    let (exit_prog, exit_args) = common::pty_fixture::exit_code_cmd(0);
     let spawned = spawn_session(
         app.handle(),
         &state,
         dir.path().to_str().unwrap(),
         24,
         80,
-        Some("/bin/sh".into()),
-        Some(vec!["-c".into(), "exit 0".into()]),
+        exit_prog,
+        exit_args,
         None,
         waylode_lib::terminal::OutputSink::events(app.handle()),
     )
@@ -424,14 +437,15 @@ fn writing_to_a_dead_pty_fails_fast_and_never_wedges() {
     );
 
     // And while the process is being torn down rather than already gone.
+    let (sleep_prog, sleep_args) = common::pty_fixture::sleep_cmd(300);
     let live = spawn_session(
         app.handle(),
         &state,
         dir.path().to_str().unwrap(),
         24,
         80,
-        Some("/bin/sh".into()),
-        Some(vec!["-c".into(), "sleep 300".into()]),
+        sleep_prog,
+        sleep_args,
         None,
         waylode_lib::terminal::OutputSink::events(app.handle()),
     )

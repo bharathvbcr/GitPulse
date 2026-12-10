@@ -6,7 +6,6 @@
 //! `HOST_TEST_CHILD`: it starts sessions in the host and then waits to be
 //! killed. The parent is the next app: it connects to the same host directory
 //! and must find what the dead one left.
-#![cfg(unix)]
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use std::path::{Path, PathBuf};
@@ -86,14 +85,15 @@ fn trust_is_checked_in_the_host_and_a_session_grant_does_not_reach_it() {
     waylode_lib::repository_trust::grant(path, &preview.identity, false).unwrap();
     let app = App::new(dir.path());
     let _stop = Stop(app.state.clone());
+    let (prog, args) = common::pty_fixture::exit_code_cmd(0);
     let refused = spawn_session(
         app.app.handle(),
         &app.state,
         path,
         24,
         80,
-        Some("/bin/sh".into()),
-        Some(vec!["-c".into(), "exit 0".into()]),
+        prog,
+        args,
         None,
         app.sink(),
     )
@@ -159,20 +159,43 @@ impl App {
         OutputSink::events(self.app.handle())
     }
 
-    fn shell(&self, repo: &Path, script: &str) -> String {
+    fn run_cmd(&self, repo: &Path, program: Option<String>, args: Option<Vec<String>>) -> String {
         spawn_session(
             self.app.handle(),
             &self.state,
             repo.to_str().unwrap(),
             24,
             80,
-            Some("/bin/sh".into()),
-            Some(vec!["-c".into(), script.into()]),
+            program,
+            args,
             None,
             self.sink(),
         )
         .unwrap()
         .id
+    }
+
+    #[cfg(unix)]
+    fn shell(&self, repo: &Path, script: &str) -> String {
+        self.run_cmd(
+            repo,
+            Some("/bin/sh".into()),
+            Some(vec!["-c".into(), script.into()]),
+        )
+    }
+
+    #[cfg(windows)]
+    fn powershell(&self, repo: &Path, script: &str) -> String {
+        self.run_cmd(
+            repo,
+            Some("powershell.exe".into()),
+            Some(vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                script.into(),
+            ]),
+        )
     }
 
     fn text(&self, session: &str) -> String {
@@ -227,16 +250,25 @@ fn a_shell_in_the_host_is_typed_into_and_reports_its_real_exit() {
     let app = App::new(dir.path());
     let _stop = Stop(app.state.clone());
     assert_eq!(app.state.backend(), "host");
+    #[cfg(unix)]
     let id = app.shell(
         repo.path(),
         "printf 'ready\\n'; read line; printf 'got-%s\\n' \"$line\"; exit 7",
+    );
+    #[cfg(windows)]
+    let id = app.powershell(
+        repo.path(),
+        "Write-Output 'ready'; $line = [Console]::In.ReadLine(); Write-Output ('got-' + $line); exit 7",
     );
     assert!(
         wait_for(Duration::from_secs(10), || app.text(&id).contains("ready")),
         "{:?}",
         app.text(&id)
     );
+    #[cfg(unix)]
     write_to_session(&app.state, &id, "abc\n").unwrap();
+    #[cfg(windows)]
+    write_to_session(&app.state, &id, "abc\r\n").unwrap();
     let exit = app.exit_of(&id, Duration::from_secs(10));
     assert!(app.text(&id).contains("got-abc"), "{:?}", app.text(&id));
     assert_eq!(exit["exit_code"], 7);
@@ -244,6 +276,7 @@ fn a_shell_in_the_host_is_typed_into_and_reports_its_real_exit() {
     assert!(list_sessions(&app.state).unwrap().is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn the_host_socket_and_its_directory_are_the_users_alone() {
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -281,11 +314,20 @@ fn crash_child_app() {
     // A shell that never repaints, printing a marker before and after the
     // app dies, then waiting for input; and one that exits on its own, with
     // a code, while no app is there.
+    #[cfg(unix)]
     let talker = app.shell(
         &repo,
         "printf 'before-crash\\n'; sleep 1.5; printf 'after-crash\\n'; read line; printf 'typed-%s\\n' \"$line\"; read again",
     );
+    #[cfg(windows)]
+    let talker = app.powershell(
+        &repo,
+        "Write-Output 'before-crash'; Start-Sleep -Milliseconds 1500; Write-Output 'after-crash'; $line = [Console]::In.ReadLine(); Write-Output ('typed-' + $line); Start-Sleep -Seconds 300",
+    );
+    #[cfg(unix)]
     let quitter = app.shell(&repo, "sleep 1.5; exit 42");
+    #[cfg(windows)]
+    let quitter = app.powershell(&repo, "Start-Sleep -Milliseconds 1500; exit 42");
     assert!(wait_for(Duration::from_secs(10), || app
         .text(&talker)
         .contains("before-crash")));
@@ -370,9 +412,8 @@ fn sessions_outlive_a_sigkilled_app_and_the_next_app_takes_them_over() {
     let dir = host_dir();
     let repo = repo();
     let (mut child, talker, quitter) = start_child_app(dir.path(), repo.path());
-    // SIGKILL: no teardown, no goodbye, no flush.
-    // SAFETY: a pid this test spawned and has not reaped.
-    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGKILL) }, 0);
+    // SIGKILL / TerminateProcess: no teardown, no goodbye, no flush.
+    assert!(common::pty_fixture::force_kill_pid(child.id()));
     child.wait().unwrap();
     // Long enough for the talker to print after the crash and the quitter
     // to exit while no app is connected.
@@ -401,7 +442,10 @@ fn sessions_outlive_a_sigkilled_app_and_the_next_app_takes_them_over() {
         text.find("before-crash") < text.find("after-crash"),
         "replayed in order: {text:?}"
     );
+    #[cfg(unix)]
     write_to_session(&app.state, &talker, "hello\n").unwrap();
+    #[cfg(windows)]
+    write_to_session(&app.state, &talker, "hello\r\n").unwrap();
     assert!(
         wait_for(Duration::from_secs(10), || app
             .text(&talker)
@@ -424,7 +468,8 @@ fn a_quit_that_leaves_sessions_running_disconnects_and_the_next_app_finds_them()
     let dir = host_dir();
     let repo = repo();
     let first = App::new(dir.path());
-    let id = first.shell(repo.path(), "printf 'still-here\\n'; read x");
+    let (prog, args) = common::pty_fixture::echo_and_sleep_cmd("still-here", 300);
+    let id = first.run_cmd(repo.path(), prog, args);
     assert!(wait_for(Duration::from_secs(10), || first
         .text(&id)
         .contains("still-here")));
@@ -452,7 +497,8 @@ fn a_quit_that_stops_sessions_stops_them() {
     let dir = host_dir();
     let repo = repo();
     let app = App::new(dir.path());
-    let id = app.shell(repo.path(), "read x");
+    let (prog, args) = common::pty_fixture::sleep_cmd(300);
+    let id = app.run_cmd(repo.path(), prog, args);
     app.state.set_leave_running(false);
     assert!(!app.state.leaves_sessions_running());
     waylode_lib::teardown::close_terminals(&app.state);
@@ -469,12 +515,11 @@ fn fake_host(dir: &Path, protocol: u32, sessions: usize) -> Arc<Mutex<Vec<String
     use waylode_lib::terminal::host::proto;
     let path = dir.join(waylode_lib::terminal::host::socket_name(protocol));
     std::fs::create_dir_all(dir).unwrap();
-    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let listener = common::pty_fixture::bind_test_endpoint(&path);
     let asked: Arc<Mutex<Vec<String>>> = Arc::default();
     let record = asked.clone();
     std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
+        while let Ok(mut stream) = listener.accept_blocking() {
             let Ok(Some((header, _))) = proto::read_frame(&mut stream) else {
                 continue;
             };
@@ -534,10 +579,9 @@ fn a_host_that_answers_with_another_protocol_is_refused_by_name() {
         let path = dir
             .path()
             .join(waylode_lib::terminal::host::socket_name(protocol));
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let listener = common::pty_fixture::bind_test_endpoint(&path);
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
+            while let Ok(mut stream) = listener.accept_blocking() {
                 let Ok(Some((header, _))) = proto::read_frame(&mut stream) else {
                     continue;
                 };
@@ -581,9 +625,15 @@ fn a_finished_sessions_output_is_read_back_after_the_app_and_the_host_restart() 
     let dir = host_dir();
     let repo = repo();
     let first = App::new(dir.path());
+    #[cfg(unix)]
     let id = first.shell(
         repo.path(),
         "printf 'line-one\\n'; printf 'line-two\\n'; exit 3",
+    );
+    #[cfg(windows)]
+    let id = first.powershell(
+        repo.path(),
+        "Write-Output 'line-one'; Write-Output 'line-two'; exit 3",
     );
     let exit = first.exit_of(&id, Duration::from_secs(10));
     assert_eq!(exit["exit_code"], 3);
@@ -604,8 +654,7 @@ fn a_finished_sessions_output_is_read_back_after_the_app_and_the_host_restart() 
     let host = first.state.host_pid().expect("a host");
     waylode_lib::teardown::close_terminals(&first.state);
     drop(first);
-    // SAFETY: signal 0 only asks whether the process exists.
-    let gone = || unsafe { libc::kill(host as i32, 0) } != 0;
+    let gone = || !common::pty_fixture::process_alive(host);
     assert!(
         wait_for(Duration::from_secs(20), gone),
         "the idle host should have exited"
@@ -638,6 +687,7 @@ fn output_printed_while_no_app_was_there_is_in_the_transcript() {
     // at how long that takes.
     let (go, printed) = (dir.path().join("go"), dir.path().join("printed"));
     let first = App::new(dir.path());
+    #[cfg(unix)]
     let id = first.shell(
         repo.path(),
         &format!(
@@ -647,6 +697,18 @@ fn output_printed_while_no_app_was_there_is_in_the_transcript() {
             printed.display()
         ),
     );
+    #[cfg(windows)]
+    let id = {
+        let go_esc = go.to_string_lossy().replace('\'', "''");
+        let printed_esc = printed.to_string_lossy().replace('\'', "''");
+        first.powershell(
+            repo.path(),
+            &format!(
+                "Write-Output 'before'; while (-not (Test-Path '{go_esc}')) {{ Start-Sleep -Milliseconds 50 }}; \
+                 Write-Output 'while-away'; [IO.File]::WriteAllText('{printed_esc}', ''); Start-Sleep -Seconds 300"
+            ),
+        )
+    };
     assert!(wait_for(Duration::from_secs(10), || first
         .text(&id)
         .contains("before")));

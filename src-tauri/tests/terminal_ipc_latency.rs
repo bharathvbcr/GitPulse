@@ -12,21 +12,34 @@
 //! against real PTYs while the pool tokio gives `spawn_blocking` is full. They
 //! share one process whose thread and descriptor counts are part of the
 //! measurement, so they run one at a time behind `SERIAL`.
-#![cfg(unix)]
+#[cfg(unix)]
 use base64::engine::general_purpose::STANDARD;
+#[cfg(unix)]
 use base64::Engine;
+#[cfg(unix)]
 use std::collections::{HashMap, VecDeque};
+#[cfg(unix)]
 use std::future::Future;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::Mutex;
+#[cfg(unix)]
+use std::sync::{mpsc, Arc, Condvar};
+#[cfg(unix)]
 use std::task::{Context, Poll, Waker};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
-use tauri::{Listener, Manager};
+#[cfg(unix)]
+use tauri::Listener;
+use tauri::Manager;
 use waylode_lib::commands::{cmd_terminal_resize, cmd_terminal_write};
+#[cfg(unix)]
 use waylode_lib::procguard::LockedSpawn;
+use waylode_lib::terminal::TerminalSessions;
+#[cfg(unix)]
 use waylode_lib::terminal::{
     acknowledge_output, hold_master, kill_session, list_sessions, spawn_session, KillOrigin,
-    TerminalSessions, GEOMETRY_QUEUE_CAPACITY, INPUT_QUEUE_CAPACITY,
+    GEOMETRY_QUEUE_CAPACITY, INPUT_QUEUE_CAPACITY,
 };
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -38,16 +51,20 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Tokio's default `max_blocking_threads`, which is what Tauri's runtime uses.
+#[cfg(unix)]
 const BLOCKING_POOL: usize = 512;
 
 /// How long a keystroke or a resize may take with the blocking pool full.
 /// Before the fix the answer was "until the pool drains"; this only has to be
 /// far from that, and loose enough for a loaded CI host.
+#[cfg(unix)]
 fn prompt() -> Duration {
     common::env::coverage_relaxed(Duration::from_secs(1))
 }
 
+#[cfg(unix)]
 struct TerminalCleanup(TerminalSessions);
+#[cfg(unix)]
 impl Drop for TerminalCleanup {
     fn drop(&mut self) {
         if let Err(error) = waylode_lib::terminal::shutdown_sessions(&self.0) {
@@ -56,6 +73,7 @@ impl Drop for TerminalCleanup {
     }
 }
 
+#[cfg(unix)]
 fn repo() -> tempfile::TempDir {
     waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let dir = tempfile::tempdir().unwrap();
@@ -69,6 +87,7 @@ fn repo() -> tempfile::TempDir {
     dir
 }
 
+#[cfg(unix)]
 fn wait_until(within: Duration, mut done: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + within;
     while Instant::now() < deadline {
@@ -80,6 +99,7 @@ fn wait_until(within: Duration, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
+#[cfg(unix)]
 fn open_descriptors() -> usize {
     std::fs::read_dir("/dev/fd")
         .or_else(|_| std::fs::read_dir("/proc/self/fd"))
@@ -87,10 +107,12 @@ fn open_descriptors() -> usize {
         .count()
 }
 
+#[cfg(unix)]
 fn threads() -> usize {
     threads_of(std::process::id())
 }
 
+#[cfg(unix)]
 fn threads_of(pid: u32) -> usize {
     if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
         return tasks.count();
@@ -105,6 +127,7 @@ fn threads_of(pid: u32) -> usize {
 
 /// Descriptors another process holds: `/proc` on Linux, `lsof` on macOS (one
 /// header line, then one line per descriptor).
+#[cfg(unix)]
 fn open_descriptors_of(pid: u32) -> usize {
     if pid == std::process::id() {
         return open_descriptors();
@@ -124,6 +147,7 @@ fn open_descriptors_of(pid: u32) -> usize {
 
 /// The process whose readers and PTYs a registry's sessions use: the terminal
 /// host when there is one, else this one.
+#[cfg(unix)]
 fn engine_pid(state: &TerminalSessions) -> u32 {
     state.host_pid().unwrap_or_else(std::process::id)
 }
@@ -131,10 +155,12 @@ fn engine_pid(state: &TerminalSessions) -> u32 {
 /// Every thread of `tauri::async_runtime`'s blocking pool, occupied until
 /// dropped: what a burst of slow git commands does to the pool a terminal
 /// command used to queue on.
+#[cfg(unix)]
 struct SaturatedPool {
     release: Arc<(Mutex<bool>, Condvar)>,
 }
 
+#[cfg(unix)]
 impl SaturatedPool {
     fn new() -> Self {
         let release = Arc::new((Mutex::new(false), Condvar::new()));
@@ -180,6 +206,7 @@ impl SaturatedPool {
     }
 }
 
+#[cfg(unix)]
 impl Drop for SaturatedPool {
     fn drop(&mut self) {
         self.release();
@@ -189,6 +216,7 @@ impl Drop for SaturatedPool {
 /// A session that echoes nothing and hands back every byte it is given: the
 /// tty is raw and `cat` copies stdin to stdout. `READY` is printed once the
 /// tty is configured, so nothing is typed into a cooked line.
+#[cfg(unix)]
 fn cat_args() -> Option<Vec<String>> {
     Some(vec![
         "-c".into(),
@@ -198,6 +226,7 @@ fn cat_args() -> Option<Vec<String>> {
 
 /// Everything each session printed, keyed by session id. Acknowledges as it
 /// goes, like the view does.
+#[cfg(unix)]
 fn collecting(
     app: &tauri::App<tauri::test::MockRuntime>,
     state: &TerminalSessions,
@@ -221,6 +250,7 @@ fn collecting(
 }
 
 /// What `id` printed after its `READY` line, once there is one.
+#[cfg(unix)]
 fn after_ready(output: &Mutex<HashMap<String, Vec<u8>>>, id: &str) -> Option<Vec<u8>> {
     let guard = output.lock().unwrap();
     let bytes = guard.get(id)?;
@@ -235,6 +265,7 @@ fn mock_app(state: &TerminalSessions) -> tauri::App<tauri::test::MockRuntime> {
         .unwrap()
 }
 
+#[cfg(unix)]
 fn start_cat(
     app: &tauri::App<tauri::test::MockRuntime>,
     state: &TerminalSessions,
@@ -251,6 +282,7 @@ fn start_cat(
 /// when two readers emit together one of the events is parked and delivered
 /// later, after its session's next one. That reorders what a listener sees, not
 /// what the PTY carried, so the bytes under test are read from a file instead.
+#[cfg(unix)]
 fn start_cat_to_file(
     app: &tauri::App<tauri::test::MockRuntime>,
     state: &TerminalSessions,
@@ -271,6 +303,7 @@ fn start_cat_to_file(
     )
 }
 
+#[cfg(unix)]
 fn start(
     app: &tauri::App<tauri::test::MockRuntime>,
     state: &TerminalSessions,
@@ -301,6 +334,7 @@ fn start(
 /// Runs `cmd_terminal_write` the way the IPC bridge does, on a thread of its
 /// own, and reports how long it took, or `None` if it had not answered by
 /// `within`.
+#[cfg(unix)]
 fn timed_write(
     handle: &tauri::AppHandle<tauri::test::MockRuntime>,
     id: &str,
@@ -324,6 +358,7 @@ fn timed_write(
 /// full (git commands holding every thread, as the log shows on a loaded host:
 /// `cmd_terminal_write queue_ms=1165`) it waited for a git command to finish
 /// before it touched the PTY.
+#[cfg(unix)]
 #[test]
 fn a_keystroke_is_delivered_while_the_blocking_pool_is_full() {
     let _serial = serial();
@@ -359,6 +394,7 @@ fn a_keystroke_is_delivered_while_the_blocking_pool_is_full() {
 /// inline, so a busy master lock parked a Tauri async-runtime worker. The
 /// future is polled once by hand on this thread, which is the worker's job;
 /// if the poll itself waits for the lock, this thread waits with it.
+#[cfg(unix)]
 #[test]
 fn a_resize_does_not_block_the_thread_that_polls_it() {
     let _serial = serial();
@@ -399,6 +435,7 @@ fn a_resize_does_not_block_the_thread_that_polls_it() {
 
 /// Polls `call` once with no waker, as the runtime does the first time it sees
 /// a command's future. Queueing happens in that poll.
+#[cfg(unix)]
 fn poll_once<F: Future>(call: &mut std::pin::Pin<Box<F>>) -> Poll<F::Output> {
     call.as_mut().poll(&mut Context::from_waker(Waker::noop()))
 }
@@ -409,6 +446,7 @@ fn poll_once<F: Future>(call: &mut std::pin::Pin<Box<F>>) -> Poll<F::Output> {
 /// The master lock is held, so the session's one geometry thread is stuck in
 /// its (bounded) wait and every later resize queues behind it. Capacity is the
 /// bound: the call past it is refused on the spot, never parked.
+#[cfg(unix)]
 #[test]
 fn a_full_resize_queue_is_refused_at_once_and_what_was_accepted_still_completes() {
     let _serial = serial();
@@ -487,6 +525,7 @@ fn a_full_resize_queue_is_refused_at_once_and_what_was_accepted_still_completes(
 /// Calls whose futures are dropped (a webview that went away mid-command)
 /// leave the lane serving: their jobs are skipped or finish unheard, and the
 /// next call is answered.
+#[cfg(unix)]
 #[test]
 fn dropped_calls_do_not_wedge_a_lane() {
     let _serial = serial();
@@ -557,6 +596,7 @@ fn a_write_or_resize_to_a_missing_session_is_refused_by_name() {
 
 /// A child that never reads its input, so a large write spins on a full tty
 /// for its two-second budget, and that exits by itself after `exit_after`.
+#[cfg(unix)]
 fn deaf_args(exit_after: &str) -> Option<Vec<String>> {
     Some(vec![
         "-c".into(),
@@ -565,6 +605,7 @@ fn deaf_args(exit_after: &str) -> Option<Vec<String>> {
 }
 
 /// How a session can end under a write.
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug)]
 enum Ending {
     /// The user's Close.
@@ -583,6 +624,7 @@ enum Ending {
 ///
 /// The child never reads, so the first (64 KiB) write is spinning on a full
 /// tty when the session ends and the others are queued behind it on the lane.
+#[cfg(unix)]
 #[test]
 fn writes_queued_or_in_flight_when_a_session_ends_are_answered_as_gone() {
     let _serial = serial();
@@ -660,13 +702,16 @@ fn writes_queued_or_in_flight_when_a_session_ends_are_answered_as_gone() {
 }
 
 /// Counts one worker down when it ends, however it ends.
+#[cfg(unix)]
 struct Decrement<'a>(&'a AtomicUsize);
+#[cfg(unix)]
 impl Drop for Decrement<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
+#[cfg(unix)]
 fn token(session: usize, n: usize) -> String {
     format!("[{session}:{n}]")
 }
@@ -675,6 +720,7 @@ fn token(session: usize, n: usize) -> String {
 /// blocking pool full the whole time: every byte arrives, in order, per
 /// session; every call is answered; no queue overflows; and when the sessions
 /// are closed the process has the descriptors and threads it started with.
+#[cfg(unix)]
 #[test]
 fn thirty_two_sessions_keep_every_byte_in_order_with_the_blocking_pool_full() {
     const SESSIONS: usize = 32;
@@ -856,6 +902,7 @@ fn thirty_two_sessions_keep_every_byte_in_order_with_the_blocking_pool_full() {
 
 /// A child that reads nothing for `pause` seconds and then copies its input to
 /// `file`: writes made before then fill the tty and wait on the lane.
+#[cfg(unix)]
 fn start_late_cat_to_file(
     app: &tauri::App<tauri::test::MockRuntime>,
     state: &TerminalSessions,
@@ -879,6 +926,7 @@ fn start_late_cat_to_file(
 
 /// `[writer:n]` tokens in `bytes`, in the order they appear. Panics on bytes
 /// that are not a whole number of tokens: a torn or interleaved write.
+#[cfg(unix)]
 fn tokens_in(bytes: &[u8]) -> Vec<(usize, usize)> {
     let text = String::from_utf8(bytes.to_vec()).expect("tokens are ASCII");
     let text = text.trim_end_matches('.');
@@ -894,6 +942,7 @@ fn tokens_in(bytes: &[u8]) -> Vec<(usize, usize)> {
         .collect()
 }
 
+#[cfg(unix)]
 fn write_now(
     handle: &tauri::AppHandle<tauri::test::MockRuntime>,
     id: &str,
@@ -910,6 +959,7 @@ fn write_now(
 /// Several callers write to one session at once: the lane serves them one at
 /// a time in the order they were queued, so each caller's own writes arrive in
 /// its order, every byte arrives once, and no write is torn by another.
+#[cfg(unix)]
 #[test]
 fn concurrent_writers_to_one_session_keep_each_callers_order_and_every_byte() {
     const WRITERS: usize = 4;
@@ -964,6 +1014,7 @@ fn concurrent_writers_to_one_session_keep_each_callers_order_and_every_byte() {
 /// future was dropped before its job started is skipped (its bytes never
 /// reach the PTY), one that had started finishes once, the queue slots the
 /// dropped ones held come back, and the lane keeps serving.
+#[cfg(unix)]
 #[test]
 fn dropped_write_futures_are_skipped_or_run_once_and_give_their_slots_back() {
     let _serial = serial();
@@ -1135,6 +1186,7 @@ fn dropped_write_futures_are_skipped_or_run_once_and_give_their_slots_back() {
 /// Views attach and detach (a reload, a tab moved to another window) while
 /// keystrokes are queued behind a write the child has not read yet. Neither
 /// touches the input lane: every queued write is delivered once, in order.
+#[cfg(unix)]
 #[test]
 fn attach_and_detach_while_writes_are_queued_keep_every_byte_in_order() {
     const WRITERS: usize = 3;
@@ -1212,6 +1264,7 @@ fn attach_and_detach_while_writes_are_queued_keep_every_byte_in_order() {
 /// A storm of resizes from many callers, then a run of resizes queued in order
 /// behind a busy master: the PTY ends at the size requested last, never at a
 /// stale one that was applied after it.
+#[cfg(unix)]
 #[test]
 fn a_resize_storm_leaves_the_pty_at_the_last_size_requested() {
     let _serial = serial();
@@ -1272,6 +1325,7 @@ fn a_resize_storm_leaves_the_pty_at_the_last_size_requested() {
 /// The control pool (context, close, attach) can be full — every thread busy
 /// and its queue at capacity — without a keystroke or a resize waiting on it,
 /// and what is refused is refused at once.
+#[cfg(unix)]
 #[test]
 fn a_full_control_pool_does_not_hold_up_writes_or_resizes_and_refuses_at_once() {
     use waylode_lib::commands::cmd_terminal_context;
@@ -1430,6 +1484,7 @@ fn a_full_control_pool_does_not_hold_up_writes_or_resizes_and_refuses_at_once() 
 /// threads end after their idle time while the sessions stay open, and closing
 /// them all (application exit) is bounded and gives back every thread and
 /// descriptor.
+#[cfg(unix)]
 #[test]
 fn the_session_caps_worth_of_lanes_retire_when_idle_and_all_end_at_shutdown() {
     let sessions = waylode_lib::terminal::MAX_PTY_SESSIONS;

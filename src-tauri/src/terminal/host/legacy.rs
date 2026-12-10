@@ -22,9 +22,9 @@
 //! answer.
 
 use super::compat_v4 as v4;
+use super::transport::{HostStream, HostTransport, IpcStream, PlatformTransport};
 use serde::Serialize;
 use std::io::{self, Read};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -300,7 +300,7 @@ fn inspect_with(dir: &Path, protocol: u32, deadline: Duration) -> LegacyStatus {
 
 /// A connection to a host of an earlier protocol.
 pub struct LegacyHost {
-    stream: UnixStream,
+    stream: IpcStream,
     info: LegacyHostInfo,
     next_id: u64,
     broken: bool,
@@ -310,7 +310,7 @@ pub struct LegacyHost {
 /// Reads from a socket until an absolute instant, however slowly the peer
 /// sends: each read is given only the time that is left.
 struct UntilDeadline<'a> {
-    stream: &'a UnixStream,
+    stream: &'a mut IpcStream,
     end: Instant,
 }
 
@@ -325,8 +325,7 @@ impl Read for UntilDeadline<'_> {
         // closed. The read below then returns what it sent, or the end, at
         // once, so the timeout it would have bounded is not needed.
         let _ = self.stream.set_read_timeout(Some(left));
-        let mut stream = self.stream;
-        stream.read(buf)
+        self.stream.read(buf)
     }
 }
 
@@ -342,7 +341,7 @@ impl LegacyHost {
             return Err(LegacyError::NoCompat(protocol));
         }
         let path = dir.join(super::socket_name(protocol));
-        let stream = UnixStream::connect(&path)
+        let stream = PlatformTransport::connect(&path)
             .map_err(|error| LegacyError::Unreachable(format!("{}: {error}", path.display())))?;
         let mut host = Self {
             stream,
@@ -455,8 +454,7 @@ impl LegacyHost {
         // Refused as in `UntilDeadline::read` when the peer is already gone;
         // the write then fails or the read reports the end, both at once.
         let _ = self.stream.set_write_timeout(Some(deadline));
-        let mut stream = &self.stream;
-        let sent = v4::write_frame(&mut stream, &v4::Envelope { id, request }, &[]);
+        let sent = v4::write_frame(&mut self.stream, &v4::Envelope { id, request }, &[]);
         if let Err(error) = sent {
             self.broken = true;
             return Err(io_error("sending the request", error));
@@ -464,7 +462,7 @@ impl LegacyHost {
         let mut skipped = 0;
         loop {
             let mut input = UntilDeadline {
-                stream: &self.stream,
+                stream: &mut self.stream,
                 end,
             };
             let frame = match v4::read_frame(&mut input) {

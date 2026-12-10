@@ -1,16 +1,18 @@
 //! Real OS PTYs through the production spawn/write/resize/kill functions.
 //! MockRuntime supplies only the event sink; shells and PTYs are real.
-#![cfg(unix)]
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 use tauri::Listener;
 use waylode_lib::procguard::LockedSpawn;
 use waylode_lib::terminal::{
-    acknowledge_output, kill_session, resize_session, spawn_session, write_to_session, KillOrigin,
-    TerminalSessions,
+    acknowledge_output, kill_session, spawn_session, KillOrigin, TerminalSessions,
 };
+#[cfg(unix)]
+use waylode_lib::terminal::{resize_session, write_to_session};
 
 /// A session registry whose sessions record to the ledger through the library's
 /// spawn gate (`session-spawn-ledger`, 14 spawns in this suite), which this
@@ -83,24 +85,40 @@ fn immediate_output_and_exit_status_survive_spawn() {
         send.send(event.payload().to_string()).unwrap();
     });
     let dir = repo();
+    #[cfg(unix)]
+    let (prog, args) = (
+        Some("/bin/sh".into()),
+        Some(vec!["-c".into(), "printf '世界 hello'; exit 37".into()]),
+    );
+    #[cfg(windows)]
+    let (prog, args) = (
+        Some("powershell.exe".into()),
+        Some(vec![
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Out.Write('世界 hello'); exit 37".into(),
+        ]),
+    );
     spawn_session(
         app.handle(),
         &state,
         dir.path().to_str().unwrap(),
         24,
         80,
-        Some("/bin/sh".into()),
-        Some(vec!["-c".into(), "printf '世界 hello'; exit 37".into()]),
+        prog,
+        args,
         None,
         waylode_lib::terminal::OutputSink::events(app.handle()),
     )
     .unwrap();
     let exit: serde_json::Value =
-        serde_json::from_str(&receive.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
-    assert_eq!(
-        String::from_utf8(output.lock().unwrap().clone()).unwrap(),
-        "世界 hello"
-    );
+        serde_json::from_str(&receive.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+    let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+    #[cfg(unix)]
+    assert_eq!(text, "世界 hello");
+    #[cfg(windows)]
+    assert!(text.contains("世界 hello"), "ConPTY output: {text:?}");
     assert_eq!(exit["exit_code"], 37);
     assert!(exit["error"].is_null());
 }
@@ -108,6 +126,7 @@ fn immediate_output_and_exit_status_survive_spawn() {
 /// A shell that crashes or is killed has no exit code. Reporting portable-pty's
 /// stand-in 1 made a killed agent's run read "exit 1", like a command that
 /// failed on its own.
+#[cfg(unix)]
 #[test]
 fn a_shell_killed_by_a_signal_reports_the_signal_and_no_exit_code() {
     let app = tauri::test::mock_builder()
@@ -154,6 +173,7 @@ fn a_shell_killed_by_a_signal_reports_the_signal_and_no_exit_code() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn output_flood_is_backpressured_then_drains_without_loss() {
     let app = tauri::test::mock_builder()
@@ -224,6 +244,7 @@ fn output_flood_is_backpressured_then_drains_without_loss() {
     exit_receive.recv_timeout(Duration::from_secs(5)).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn interactive_round_trips_do_not_accumulate_polling_delays() {
     let app = tauri::test::mock_builder()
@@ -262,6 +283,7 @@ fn interactive_round_trips_do_not_accumulate_polling_delays() {
     assert!(exit["error"].is_null());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_blocked_writer_does_not_block_other_sessions_or_close() {
     let app = tauri::test::mock_builder()
@@ -325,6 +347,7 @@ fn a_blocked_writer_does_not_block_other_sessions_or_close() {
     blocked.join().unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_nonreading_terminal_bounds_input_wait_without_requiring_close() {
     let app = tauri::test::mock_builder()
@@ -367,6 +390,7 @@ fn a_nonreading_terminal_bounds_input_wait_without_requiring_close() {
     kill_session(&state, &session.id, KillOrigin::Unspecified).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn close_terminates_a_hup_ignoring_foreground_process_and_is_idempotent() {
     let app = tauri::test::mock_builder()
@@ -413,14 +437,15 @@ fn full_capacity_can_close_and_immediately_replace_without_a_false_limit() {
     let _cleanup = TerminalCleanup(state.clone());
     let dir = repo();
     let launch = || {
+        let (prog, args) = common::pty_fixture::sleep_cmd(30);
         spawn_session(
             app.handle(),
             &state,
             dir.path().to_str().unwrap(),
             24,
             80,
-            Some("/bin/sh".into()),
-            Some(vec!["-c".into(), "sleep 30".into()]),
+            prog,
+            args,
             None,
             waylode_lib::terminal::OutputSink::events(app.handle()),
         )
@@ -443,6 +468,7 @@ fn full_capacity_can_close_and_immediately_replace_without_a_false_limit() {
     waylode_lib::terminal::shutdown_sessions(&state).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn closing_after_stdio_eof_still_reaps_the_live_child() {
     let app = tauri::test::mock_builder()
@@ -470,6 +496,7 @@ fn closing_after_stdio_eof_still_reaps_the_live_child() {
     waylode_lib::terminal::shutdown_sessions(&state).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn binary_mouse_input_reaches_the_pty_without_utf8_reencoding() {
     let app = tauri::test::mock_builder()
@@ -529,6 +556,7 @@ fn binary_mouse_input_reaches_the_pty_without_utf8_reencoding() {
     waylode_lib::terminal::shutdown_sessions(&state).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn close_wakes_a_reader_blocked_on_a_full_output_window() {
     let app = tauri::test::mock_builder()

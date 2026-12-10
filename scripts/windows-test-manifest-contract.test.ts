@@ -29,10 +29,21 @@ describe("Windows test binaries and the lib cdylib share the comctl32 manifest",
     expect(buildRs).not.toMatch(/tauri_build::build\s*\(\s*\)/);
     expect(buildRs).toContain("tests.manifest");
     expect(buildRs).toContain('println!("cargo:rustc-link-arg=/MANIFEST:EMBED")');
-    expect(buildRs).toContain("cargo:rustc-link-arg=/MANIFESTINPUT:");
+    expect(buildRs).toContain('cargo:rustc-link-arg=/MANIFESTINPUT:\\"{path}\\"');
     expect(buildRs).not.toMatch(/println!\("cargo:rustc-link-arg-tests=/);
     expect(buildRs).not.toMatch(/println!\("cargo:rustc-link-arg-bins=/);
     expect(buildRs).not.toMatch(/println!\("cargo:rustc-cdylib-link-arg=/);
+  });
+
+  it("declares Common Controls v6, trustInfo asInvoker, Windows 10/11 supportedOS, and longPathAware", () => {
+    expect(manifest).toContain('name="Microsoft.Windows.Common-Controls"');
+    expect(manifest).toContain('version="6.0.0.0"');
+    expect(manifest).toContain("<trustInfo");
+    expect(manifest).toContain('level="asInvoker"');
+    expect(manifest).toContain("<compatibility");
+    expect(manifest).toContain("{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}");
+    expect(manifest).toContain("<longPathAware");
+    expect(manifest).toContain(">true</longPathAware>");
   });
 
   it("keeps XML comments free of -- so mt.exe can parse the manifest", () => {

@@ -2427,12 +2427,12 @@ fn check_pty_host_locks(base_dir: &Path, label: &str) -> Result<Option<String>, 
         let name_str = name.to_string_lossy();
         if name_str.starts_with("ptyd-v") && name_str.ends_with(".lock") {
             if let Some(owner) = crate::daemon_lock::running_named(&pty_host_dir, &name_str)? {
-                // Only the Unix retire below can clear its pid.
-                #[cfg(unix)]
+                // Only the host retire below can clear its pid.
+                #[cfg(any(unix, windows))]
                 let mut owner = owner;
                 // An idle ptyd can be asked to retire cleanly so it does not
                 // permanently block first-run profile migration.
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 if let Some(stem) = name_str.strip_suffix(".lock") {
                     let sock = pty_host_dir.join(format!("{stem}.sock"));
                     if sock.exists() && crate::terminal::host::client::try_retire_idle_socket(&sock)

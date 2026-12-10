@@ -4,9 +4,12 @@
 //! Real shells and real PTYs through the production spawn path; MockRuntime
 //! supplies only the event sink. Only the explicit pids this test started are
 //! signalled.
-#![cfg(unix)]
+#[cfg(unix)]
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
+#[cfg(unix)]
 use tauri::Listener;
 use waylode_lib::procguard::LockedSpawn;
 use waylode_lib::terminal::{kill_session, spawn_session, KillOrigin};
@@ -28,6 +31,7 @@ fn repo() -> tempfile::TempDir {
 /// files are left out: the ledger's SQLite connection (database, -wal, -shm)
 /// is opened once per process on the spawn-record thread, which can land
 /// after the baseline under load and read as three leaked descriptors.
+#[cfg(unix)]
 fn open_fds() -> usize {
     std::fs::read_dir("/dev/fd").map_or(0, |entries| {
         entries
@@ -37,6 +41,7 @@ fn open_fds() -> usize {
     })
 }
 
+#[cfg(unix)]
 fn read_pid(path: &std::path::Path) -> i32 {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -52,6 +57,7 @@ fn read_pid(path: &std::path::Path) -> i32 {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn four_sessions_sigtermed_from_outside_are_one_incident_and_leave_nothing_behind() {
     let app = tauri::test::mock_builder()
@@ -192,14 +198,15 @@ fn sessions_closed_through_gitpulse_are_never_an_incident() {
     let dir = repo();
     let mut ids = Vec::new();
     for _ in 0..4 {
+        let (prog, args) = common::pty_fixture::sleep_cmd(600);
         let spawned = spawn_session(
             app.handle(),
             &state,
             dir.path().to_str().unwrap(),
             24,
             80,
-            Some("/bin/sh".into()),
-            Some(vec!["-c".into(), "exec sleep 600".into()]),
+            prog,
+            args,
             None,
             waylode_lib::terminal::OutputSink::events(app.handle()),
         )

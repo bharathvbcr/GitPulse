@@ -11,10 +11,98 @@ mod hermetic_env;
 mod nextest_list;
 
 #[cfg(target_os = "windows")]
+fn verify_embedded_manifest(binary: &std::path::Path) {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const LOAD_LIBRARY_AS_DATAFILE: u32 = 0x0000_0002;
+    const RT_MANIFEST: *const u16 = 24 as *const u16;
+    const CREATEPROCESS_MANIFEST_RESOURCE_ID: *const u16 = 1 as *const u16;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn FreeLibrary(module: *mut c_void) -> i32;
+        fn FindResourceW(module: *mut c_void, name: *const u16, r#type: *const u16) -> *mut c_void;
+        fn LoadResource(module: *mut c_void, res: *mut c_void) -> *mut c_void;
+        fn LockResource(res_data: *mut c_void) -> *const u8;
+        fn SizeofResource(module: *mut c_void, res: *mut c_void) -> u32;
+    }
+
+    let wide: Vec<u16> = binary
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is NUL-terminated; `LOAD_LIBRARY_AS_DATAFILE` maps the image read-only.
+    let module = unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_AS_DATAFILE,
+        )
+    };
+    assert!(
+        !module.is_null(),
+        "failed to load {} as datafile to inspect RT_MANIFEST",
+        binary.display()
+    );
+    let manifest = (|| {
+        // SAFETY: `module` is a live datafile module; resource IDs use MAKEINTRESOURCEW integers.
+        let res = unsafe { FindResourceW(module, CREATEPROCESS_MANIFEST_RESOURCE_ID, RT_MANIFEST) };
+        assert!(
+            !res.is_null(),
+            "{} is missing embedded RT_MANIFEST resource (ID 1)",
+            binary.display()
+        );
+        let size = unsafe { SizeofResource(module, res) } as usize;
+        assert!(
+            size > 0,
+            "{} has empty RT_MANIFEST resource",
+            binary.display()
+        );
+        let loaded = unsafe { LoadResource(module, res) };
+        assert!(
+            !loaded.is_null(),
+            "LoadResource failed for {}",
+            binary.display()
+        );
+        let ptr = unsafe { LockResource(loaded) };
+        assert!(
+            !ptr.is_null(),
+            "LockResource failed for {}",
+            binary.display()
+        );
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, size) };
+        String::from_utf8_lossy(bytes).into_owned()
+    })();
+    // SAFETY: matches `LoadLibraryExW` above.
+    unsafe {
+        FreeLibrary(module);
+    }
+    for required in [
+        "Microsoft.Windows.Common-Controls",
+        "6.0.0.0",
+        "asInvoker",
+        "{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}",
+        "longPathAware",
+    ] {
+        assert!(
+            manifest.contains(required),
+            "{} RT_MANIFEST is missing {required:?}:\n{manifest}",
+            binary.display()
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn main() {
     if nextest_list::answer_list("windows_runtime", true) {
         return;
     }
+    verify_embedded_manifest(std::path::Path::new(env!("CARGO_BIN_EXE_waylode")));
+    verify_embedded_manifest(std::path::Path::new(env!("CARGO_BIN_EXE_waylode-ptyd")));
+    println!("windows_runtime: verified embedded RT_MANIFEST on waylode.exe and waylode-ptyd.exe");
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
