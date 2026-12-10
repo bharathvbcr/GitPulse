@@ -206,6 +206,28 @@ The session scope is not limited by the configured roots: scratchpads live in
 the system temp directory. Exclusions still apply to every agent candidate, in
 the preview as in the run.
 
+### Internal Git ref retention (`refs/gitpulse/*`)
+
+Every hygiene run also invokes Waylode's unified internal ref lifecycle registry
+(`src-tauri/src/engine/ref_retention.rs`) across discovered trusted repositories
+to prune expired or over-cap internal refs without touching `refs/heads/*`,
+`refs/tags/*`, `HEAD`, working trees, or indexes:
+
+| Namespace | Retention TTL | Count cap | Scope |
+| --- | --- | --- | --- |
+| `refs/gitpulse/ops/*` | 7 days | 50 refs | Global per repository (serialized under `repo_mutation_lock`) |
+| `refs/gitpulse/turns/*` | 7 days | 50 refs | Per worktree key |
+| `refs/gitpulse/proposals/*` | 7 days | 20 refs | Per target branch hash |
+| `refs/gitpulse/backups/*` | 7 days | 50 refs | Global per repository (aged by backup creation timestamp) |
+
+Active repositories enforce these same policies on write (best-effort, 5-second
+budget), while scheduled hygiene sweeps reclaim leftover refs in idle
+repositories. Every deletion uses CAS-safe `git update-ref --no-deref --stdin -z`
+plumbing so concurrent updates are never clobbered. Automatic
+`git gc --aggressive` or repacking is intentionally out of scope. You can also
+trigger a repository-wide sweep on demand with
+`waylode-worktree sweep-refs --repo <path>`.
+
 ### Long-lived data (report only)
 
 When the disk is full and the cleaner finds little, the space is usually in

@@ -1888,7 +1888,7 @@ fn create_conflict_proposal_best_effort(
     } else {
         requested_by
     };
-    if let Err(err) = create_proposal(
+    match create_proposal(
         repo,
         &CreateProposalRequest {
             branch: target_branch.to_string(),
@@ -1900,11 +1900,27 @@ fn create_conflict_proposal_best_effort(
             expected_old_oid: None,
         },
     ) {
-        log::warn!(
-            target: "land_queue",
-            "failed to persist conflict proposal for {target_branch}/{source_oid}: {}",
-            err.message()
-        );
+        Ok(summary) => {
+            // Best-effort bounded write-time sweep (7-day TTL, 20 per branch, 5s budget)
+            // so conflict proposal refs stay bounded without blocking land queue callers.
+            if let Err(err) = crate::engine::land_proposals::ProposalSweeper::default()
+                .sweep_branch_protecting(repo, target_branch, Some(&summary.ref_name))
+            {
+                log::warn!(
+                    target: "land_queue",
+                    "conflict proposal {} persisted but write-time sweep failed: {}",
+                    summary.ref_name,
+                    err.message()
+                );
+            }
+        }
+        Err(err) => {
+            log::warn!(
+                target: "land_queue",
+                "failed to persist conflict proposal for {target_branch}/{source_oid}: {}",
+                err.message()
+            );
+        }
     }
 }
 
@@ -4517,5 +4533,92 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
         assert!(err.to_string().contains("symlink"), "{err:?}");
+    }
+
+    #[test]
+    fn conflict_proposal_write_time_sweep_prunes_expired_and_over_cap_proposals() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        let oid_ours = make_branch_commit(repo, "ours-lane", "shared.txt", "ours\n", &base);
+        let oid_theirs = make_branch_commit(repo, "theirs-lane", "shared.txt", "theirs\n", &base);
+
+        let now = crate::engine::ref_retention::now_unix_secs();
+        let tree = git(repo, &["rev-parse", "HEAD^{tree}"]);
+        let make_dated_commit = |msg: &str, unix_ts: i64| -> String {
+            let date = format!("{unix_ts} +0000");
+            let out = std::process::Command::new("git")
+                .current_dir(repo)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .env("GIT_AUTHOR_DATE", &date)
+                .env("GIT_COMMITTER_DATE", &date)
+                .args(["commit-tree", &tree, "-p", &base, "-m", msg])
+                .output()
+                .expect("commit-tree");
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let branch_hash = crate::engine::land_proposals::branch_proposal_hash("main").unwrap();
+        let expired_oid = make_dated_commit(
+            "expired-proposal",
+            now - (crate::engine::land_proposals::PROPOSAL_TTL_SECS as i64) - 600,
+        );
+        let expired_ref = format!(
+            "{}{branch_hash}/{expired_oid}",
+            crate::engine::land_proposals::PROPOSAL_REF_PREFIX
+        );
+        git(repo, &["update-ref", &expired_ref, &expired_oid]);
+
+        // Seed PROPOSAL_MAX_PER_BRANCH + 2 fresh proposals so the next conflict
+        // triggers write-time eviction while preserving the newly created proposal.
+        let seed_count = crate::engine::land_proposals::PROPOSAL_MAX_PER_BRANCH + 2;
+        for i in 0..seed_count {
+            let oid = make_dated_commit(&format!("seed-{i}"), now - 500 + i as i64);
+            let r = format!(
+                "{}{branch_hash}/{oid}",
+                crate::engine::land_proposals::PROPOSAL_REF_PREFIX
+            );
+            git(repo, &["update-ref", &r, &oid]);
+        }
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        registry
+            .submit(LandRequest::new(repo, "ours-lane", "main", oid_ours))
+            .expect("first lane lands cleanly");
+
+        let conflict_res = registry
+            .submit(LandRequest::new(repo, "theirs-lane", "main", &oid_theirs))
+            .expect_err("conflicting lane must return Conflict");
+        assert!(matches!(conflict_res, LandError::Conflict { .. }));
+
+        let prefix = format!(
+            "{}{branch_hash}/",
+            crate::engine::land_proposals::PROPOSAL_REF_PREFIX
+        );
+        let remaining: Vec<String> = git(repo, &["for-each-ref", "--format=%(refname)", &prefix])
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        let expected_new_ref = format!("{prefix}{oid_theirs}");
+
+        assert!(
+            !remaining.contains(&expired_ref),
+            "expired proposal ref must be pruned on write"
+        );
+        assert!(
+            remaining.contains(&expected_new_ref),
+            "newly created conflict proposal {expected_new_ref} must be preserved"
+        );
+        assert_eq!(
+            remaining.len(),
+            crate::engine::land_proposals::PROPOSAL_MAX_PER_BRANCH,
+            "proposal refs must be bounded to PROPOSAL_MAX_PER_BRANCH on write"
+        );
     }
 }

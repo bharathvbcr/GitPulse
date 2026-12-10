@@ -1075,6 +1075,7 @@ fn empty_inventory() -> super::super::global::CleanerInventory {
         shed_repos: 0,
         unchecked_folders: 0,
         scopes_complete: true,
+        discovered_repos: BTreeSet::new(),
     }
 }
 

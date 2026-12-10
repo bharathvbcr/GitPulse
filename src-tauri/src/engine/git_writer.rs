@@ -5551,62 +5551,64 @@ fn prune_op_snapshots_locked(
     expiry_secs: u64,
     keep_seq: Option<u64>,
 ) -> Result<usize, CommandError> {
-    let tips = list_op_ref_tips(repo)?;
-    let mut survivors: Vec<(u64, String, String)> = Vec::new();
-    let mut removed = 0usize;
+    let report = prune_op_snapshots_report_locked(repo, now_secs, max_ops, expiry_secs, keep_seq)?;
+    Ok(report.total_deleted())
+}
 
-    for (seq, op_ref, snapshot_oid) in tips {
-        let is_kept = keep_seq == Some(seq) && max_ops > 0;
-        let expired = if is_kept {
-            false
-        } else {
-            match read_op_payload(repo, seq, &op_ref, &snapshot_oid) {
-                Ok(payload) => {
-                    now_secs > payload.created_at
-                        && (now_secs - payload.created_at) as u64 > expiry_secs
-                }
-                // Corrupt/unparseable op ref is cleaned up on prune only when expired isn't known? Keep readable-only expiry, avoid silent data loss unless unreadable? Wait: don't delete valid newer refs on transient read errors; only delete verified expired ones.
-                Err(_) => false,
-            }
+pub(crate) fn prune_op_snapshots_report_locked(
+    repo: &Path,
+    now_secs: i64,
+    max_ops: usize,
+    expiry_secs: u64,
+    keep_seq: Option<u64>,
+) -> Result<crate::engine::ref_retention::PruneReport, CommandError> {
+    use crate::engine::ref_retention::{
+        prune_with_classifier, Candidate, ClassifyOutcome, PruneOptions, RetentionPolicy,
+        DEFAULT_SWEEP_BUDGET,
+    };
+
+    let policy = RetentionPolicy::new(OP_REF_PREFIX, expiry_secs, max_ops, false);
+    let kept_ref = keep_seq
+        .filter(|_| max_ops > 0)
+        .map(|seq| format!("{OP_REF_PREFIX}{seq}"));
+    let protected_slice: [&str; 1];
+    let protected_refs: &[&str] = match kept_ref.as_deref() {
+        Some(r) => {
+            protected_slice = [r];
+            &protected_slice
+        }
+        None => &[],
+    };
+    let opts = PruneOptions {
+        now_unix: now_secs,
+        protected_refs,
+        cap_only_subkey: None,
+        budget: DEFAULT_SWEEP_BUDGET,
+    };
+
+    prune_with_classifier(repo, &policy, &opts, |entry| {
+        let Some(suffix) = entry.ref_name.strip_prefix(OP_REF_PREFIX) else {
+            return ClassifyOutcome::Skip;
         };
-        if expired {
-            let run = git_captured(repo, &["update-ref", "-d", &op_ref, &snapshot_oid])?;
-            if !run.success {
-                return Err(format!(
-                    "Failed to prune expired snapshot {op_ref}: {}",
-                    String::from_utf8_lossy(&run.stderr).trim()
-                )
-                .into());
-            }
-            removed += 1;
-        } else {
-            survivors.push((seq, op_ref, snapshot_oid));
+        let Ok(seq) = suffix.parse::<u64>() else {
+            return ClassifyOutcome::Skip;
+        };
+        if validate_oid(&entry.oid).is_err() {
+            return ClassifyOutcome::Skip;
         }
-    }
-
-    if survivors.len() > max_ops {
-        let mut excess = survivors.len() - max_ops;
-        for (seq, op_ref, snapshot_oid) in survivors {
-            if excess == 0 {
-                break;
-            }
-            if keep_seq == Some(seq) && max_ops > 0 {
-                continue;
-            }
-            let run = git_captured(repo, &["update-ref", "-d", &op_ref, &snapshot_oid])?;
-            if !run.success {
-                return Err(format!(
-                    "Failed to evict oldest snapshot {op_ref}: {}",
-                    String::from_utf8_lossy(&run.stderr).trim()
-                )
-                .into());
-            }
-            removed += 1;
-            excess -= 1;
-        }
-    }
-
-    Ok(removed)
+        // Only expire refs whose payload is readable; preserve unreadable ones
+        // against TTL expiry while still ordering them by `seq` for the cap.
+        let timestamp_secs = read_op_payload(repo, seq, &entry.ref_name, &entry.oid)
+            .ok()
+            .map(|payload| payload.created_at);
+        ClassifyOutcome::Keep(Candidate {
+            ref_name: entry.ref_name,
+            oid: entry.oid,
+            subkey: None,
+            timestamp_secs,
+            sort_key: seq as i64,
+        })
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
