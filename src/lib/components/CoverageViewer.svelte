@@ -23,7 +23,11 @@
       a.language === b.language &&
       a.lines_found === b.lines_found &&
       a.lines_hit === b.lines_hit &&
-      a.percentage === b.percentage
+      a.percentage === b.percentage &&
+      (a.branches_found ?? 0) === (b.branches_found ?? 0) &&
+      (a.branches_hit ?? 0) === (b.branches_hit ?? 0) &&
+      (a.functions_found ?? 0) === (b.functions_found ?? 0) &&
+      (a.functions_hit ?? 0) === (b.functions_hit ?? 0)
     );
   }
 </script>
@@ -50,6 +54,10 @@
     ShieldCheck,
     ShieldAlert,
     ChevronUp,
+    Folder,
+    FolderOpen,
+    List,
+    FolderTree,
   } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { formatError, isMissingFileError } from "../ui/formatError";
@@ -126,7 +134,20 @@
   import CoverageAgentPrompt from "./CoverageAgentPrompt.svelte";
   import CoverageDiagnosticsDrawer from "./CoverageDiagnosticsDrawer.svelte";
   import Checkbox from "./Checkbox.svelte";
-  import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus, type CoverageFilter, type CoverageSort } from "../coverage/explorer";
+  import {
+    filterCoverageFiles,
+    flattenCoverageTree,
+    metricCounts,
+    missedLineBlocks,
+    moveMissedBlock,
+    coverageScanReasons,
+    coverageScanStatus,
+    type CoverageFilter,
+    type CoverageMetric,
+    type CoverageSort,
+    type CoverageTreeRow,
+    type CoverageViewMode,
+  } from "../coverage/explorer";
   import { isImeComposition } from "../keyboard/imeGuard";
 
   let report: CoverageReport | null = $state(null);
@@ -156,6 +177,9 @@
   let languageFilter = $state("");
   let coverageFilter = $state<CoverageFilter>("all");
   let fileSort = $state<CoverageSort>("missed");
+  let activeMetric = $state<CoverageMetric>("lines");
+  let viewMode = $state<CoverageViewMode>("flat");
+  let expandedDirs = $state<Set<string>>(new Set());
   let fileScrollTop = $state(0);
   let sourceScrollTop = $state(0);
   let activeMissed = $state<number | null>(null);
@@ -172,6 +196,7 @@
     void artifactsRepo;
     artifactsExpanded = false;
     diagnosticsOpen = false;
+    expandedDirs = new Set();
   });
   const effectiveGateEvaluation = $derived.by(() =>
     resolveEffectiveGateEvaluation(report, $interfaceStore.coveragePassThreshold),
@@ -200,8 +225,27 @@
       fileSort,
       effectiveGateEvaluation,
       $interfaceStore.coveragePassThreshold,
+      activeMetric,
     ),
   );
+  const sidebarRows = $derived.by<CoverageTreeRow[]>(() => {
+    if (viewMode === "tree") {
+      return flattenCoverageTree(
+        visibleFiles,
+        fileSort,
+        activeMetric,
+        expandedDirs,
+        fileQuery.trim().length > 0,
+      );
+    }
+    return visibleFiles.map((file) => ({
+      kind: "file" as const,
+      key: `file:${file.path}`,
+      depth: 0,
+      file,
+    }));
+  });
+  const metricNoun = $derived(activeMetric === "branches" ? "branches" : activeMetric === "functions" ? "functions" : "lines");
   const coverageDelta = $derived<CoverageDeltaSummary | null>(computeCoverageDelta(baselineReport, report));
   const filterLanguages = $derived.by(() => [...new Set(sidebarFiles.map(file => file.language))].sort());
   const selectedLiveFile = $derived.by(() => report?.files.find(file => samePath(file.path, selectedPath)));
@@ -247,8 +291,16 @@
     fileSort = "coverage";
   }
 
+  function toggleDir(dirPath: string) {
+    const next = new Set(expandedDirs);
+    if (next.has(dirPath)) next.delete(dirPath);
+    else next.add(dirPath);
+    expandedDirs = next;
+  }
+
   $effect(() => {
     void visibleFiles;
+    void viewMode;
     untrack(() => {
       if (fileScrollTop !== 0) fileScrollTop = 0;
     });
@@ -1700,14 +1752,40 @@
   >
     {#snippet meta()}
       {#if report && report.overall.lines_found > 0}
-        <div class="flex items-baseline gap-2 shrink-0">
-          <span
-            class="text-sm font-semibold tabular-nums"
-            style="color: {coverageBarColor(report.overall.percentage, overallColorThresholds)}"
-          >{formatCoveragePercent(report.overall.percentage)}</span>
-          <span class="text-textMuted tabular-nums">
-            {report.overall.lines_hit.toLocaleString()} / {report.overall.lines_found.toLocaleString()} lines
-          </span>
+        <div class="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 shrink-0">
+          <div class="flex items-baseline gap-1.5 shrink-0">
+            <span
+              class="text-sm font-semibold tabular-nums"
+              style="color: {coverageBarColor(report.overall.percentage, overallColorThresholds)}"
+            >{formatCoveragePercent(report.overall.percentage)}</span>
+            <span class="text-textMuted tabular-nums">
+              {report.overall.lines_hit.toLocaleString()} / {report.overall.lines_found.toLocaleString()} lines
+            </span>
+          </div>
+          {#if (report.overall.branches_found ?? 0) > 0}
+            {@const overallBranches = metricCounts(report.overall, "branches")}
+            <div data-coverage-overall-branches class="flex items-baseline gap-1.5 shrink-0" title="{overallBranches.hit.toLocaleString()} of {overallBranches.found.toLocaleString()} branches hit">
+              <span
+                class="text-xs font-semibold tabular-nums"
+                style="color: {coverageBarColor(overallBranches.percentage ?? 0)}"
+              >{formatCoveragePercent(overallBranches.percentage ?? 0)}</span>
+              <span class="text-textMuted tabular-nums">
+                {overallBranches.hit.toLocaleString()} / {overallBranches.found.toLocaleString()} branches
+              </span>
+            </div>
+          {/if}
+          {#if (report.overall.functions_found ?? 0) > 0}
+            {@const overallFunctions = metricCounts(report.overall, "functions")}
+            <div data-coverage-overall-functions class="flex items-baseline gap-1.5 shrink-0" title="{overallFunctions.hit.toLocaleString()} of {overallFunctions.found.toLocaleString()} functions hit">
+              <span
+                class="text-xs font-semibold tabular-nums"
+                style="color: {coverageBarColor(overallFunctions.percentage ?? 0)}"
+              >{formatCoveragePercent(overallFunctions.percentage ?? 0)}</span>
+              <span class="text-textMuted tabular-nums">
+                {overallFunctions.hit.toLocaleString()} / {overallFunctions.found.toLocaleString()} functions
+              </span>
+            </div>
+          {/if}
         </div>
       {:else if report}
         <!-- No artifact contributed a line record. Painting a red 0.0% here
@@ -2087,7 +2165,14 @@
            80.2% Go paint near-identical fills: the one comparison this row
            exists to support was the one it could not be read for. -->
       {#each report.languages as lang (lang.language)}
-        <div class="shrink-0 w-44" title="{lang.language}: {lang.lines_hit.toLocaleString()} of {lang.lines_found.toLocaleString()} lines across {lang.files} {lang.files === 1 ? 'file' : 'files'}">
+        {@const langBranches = metricCounts(lang, "branches")}
+        {@const langFunctions = metricCounts(lang, "functions")}
+        {@const langTitle = [
+          `${lang.language}: ${lang.lines_hit.toLocaleString()} of ${lang.lines_found.toLocaleString()} lines across ${lang.files} ${lang.files === 1 ? "file" : "files"}`,
+          langBranches.found > 0 ? `${formatCoveragePercent(langBranches.percentage ?? 0)} branches (${langBranches.hit.toLocaleString()}/${langBranches.found.toLocaleString()})` : "",
+          langFunctions.found > 0 ? `${formatCoveragePercent(langFunctions.percentage ?? 0)} functions (${langFunctions.hit.toLocaleString()}/${langFunctions.found.toLocaleString()})` : "",
+        ].filter(Boolean).join(" · ")}
+        <div class="shrink-0 w-44" title={langTitle}>
           <div class="flex items-center justify-between gap-2 mb-1">
             <span class="flex items-center gap-1.5 min-w-0">
               <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {lang.color_hex}"></span>
@@ -2102,6 +2187,16 @@
               style="width: {Math.min(100, Math.max(0, lang.percentage))}%; background-color: {colorForLanguage(lang.language, lang.percentage)};"
             ></div>
           </div>
+          {#if langBranches.found > 0 || langFunctions.found > 0}
+            <div class="mt-0.5 flex items-center gap-2 text-micro text-textMuted tabular-nums">
+              {#if langBranches.found > 0}
+                <span>Br {formatCoveragePercent(langBranches.percentage ?? 0)}</span>
+              {/if}
+              {#if langFunctions.found > 0}
+                <span>Fn {formatCoveragePercent(langFunctions.percentage ?? 0)}</span>
+              {/if}
+            </div>
+          {/if}
         </div>
       {/each}
       {#if regenerableFoundViews.length > 0}
@@ -2271,16 +2366,49 @@
              of why this pane read as unfinished next to the rest. -->
         <div class="p-1 space-y-1.5 font-sans shrink-0">
           <input type="search" aria-label="Search coverage files" placeholder="Search files…" bind:value={fileQuery} class="gp-field w-full" />
+          <div class="flex items-center gap-1">
+            <div class="inline-flex items-center gap-0.5 shrink-0" role="group" aria-label="Coverage view mode">
+              <button
+                type="button"
+                class="gp-icon-btn"
+                data-size="sm"
+                class:text-accent={viewMode === "flat"}
+                aria-label="Flat file list"
+                title="Flat file list"
+                aria-pressed={viewMode === "flat"}
+                onclick={() => (viewMode = "flat")}
+              >
+                <List size={12} />
+              </button>
+              <button
+                type="button"
+                class="gp-icon-btn"
+                data-size="sm"
+                class:text-accent={viewMode === "tree"}
+                aria-label="Directory tree"
+                title="Directory tree"
+                aria-pressed={viewMode === "tree"}
+                onclick={() => (viewMode = "tree")}
+              >
+                <FolderTree size={12} />
+              </button>
+            </div>
+            <select aria-label="Coverage metric" bind:value={activeMetric} class="gp-select flex-1 min-w-0">
+              <option value="lines">Metric: lines</option>
+              <option value="branches">Metric: branches</option>
+              <option value="functions">Metric: functions</option>
+            </select>
+          </div>
           <div class="flex gap-1">
             <select aria-label="Filter coverage language" bind:value={languageFilter} class="gp-select flex-1 min-w-0">
               <option value="">All languages</option>{#each filterLanguages as language}<option value={language}>{language}</option>{/each}
             </select>
             <select aria-label="Filter coverage gaps" bind:value={coverageFilter} class="gp-select flex-1 min-w-0">
-              <option value="all">All files</option><option value="failing_gate">Failing coverage gate</option><option value="missed">With missed lines</option><option value="below80">Below 80%</option>
+              <option value="all">All files</option><option value="failing_gate">Failing coverage gate</option><option value="missed">With missed {metricNoun}</option><option value="below80">Below 80%</option>
             </select>
           </div>
           <select aria-label="Sort coverage files" bind:value={fileSort} class="gp-select w-full">
-            <option value="missed">Sort: most missed lines</option><option value="coverage">Sort: lowest coverage</option><option value="path">Sort: file path</option>
+            <option value="missed">Sort: most missed {metricNoun}</option><option value="coverage">Sort: lowest coverage</option><option value="path">Sort: file path</option>
           </select>
           <div class="flex flex-wrap items-center justify-between gap-1 px-1 text-micro text-textMuted">
             <span role="status">Showing {visibleFiles.length} of {sidebarFiles.length} scanned files{staleFilesList.length > 0 ? ` · ${staleFilesList.length} stale` : ""}{report.truncated ? " · partial scan" : ""}</span>
@@ -2292,29 +2420,60 @@
         {/if}
         <!-- Virtualized: the scan cap allows 4,000 files, and a keyed each of
              that size mounts ~20k nodes and re-diffs them on every selection. -->
-        <VirtualList items={visibleFiles} bind:scrollTop={fileScrollTop} rowHeight={rowHeight("coverageFile", $densityStore)} overscan={20} class="flex-1">
-          {#snippet row(file)}
-            {#if file}
+        <VirtualList items={sidebarRows} bind:scrollTop={fileScrollTop} rowHeight={rowHeight("coverageFile", $densityStore)} overscan={20} class="flex-1">
+          {#snippet row(item)}
+            {#if item && item.kind === "dir"}
+              {@const dir = item.dir}
+              {@const counts = metricCounts(dir, activeMetric)}
+              <button
+                type="button"
+                data-coverage-dir={dir.path}
+                onclick={() => toggleDir(dir.path)}
+                aria-expanded={item.expanded}
+                aria-label={`${dir.path}, ${counts.found > 0 && counts.percentage !== null ? formatCoveragePercent(counts.percentage) : "unmeasured"}, ${counts.missed} missed ${metricNoun}, ${dir.fileCount} ${dir.fileCount === 1 ? "file" : "files"}`}
+                style:height={`${rowHeight("coverageFile", $densityStore)}px`}
+                style:padding-left={`${10 + item.depth * 12}px`}
+                class="w-full pr-2.5 rounded-full text-left flex items-center gap-1.5 transition-colors hover:bg-surfaceHover"
+              >
+                {#if item.expanded}
+                  <ChevronDown size={11} class="shrink-0 text-textMuted" />
+                  <FolderOpen size={12} class="shrink-0 text-textMuted" />
+                {:else}
+                  <ChevronRight size={11} class="shrink-0 text-textMuted" />
+                  <Folder size={12} class="shrink-0 text-textMuted" />
+                {/if}
+                <span class="min-w-0 flex-1 truncate font-mono text-meta text-textPrimary" title={`${dir.path} (${dir.fileCount} ${dir.fileCount === 1 ? "file" : "files"})`}
+                  >{dir.name}<span class="ml-1.5 text-micro text-faint">{dir.fileCount}</span></span
+                >
+                {#if counts.found > 0 && counts.percentage !== null}
+                  <span class="tabular-nums shrink-0" title={`${counts.hit}/${counts.found} ${metricNoun} (${counts.missed} missed)`} style="color: {coverageBarColor(counts.percentage)}">{formatCoveragePercent(counts.percentage)}</span>
+                {:else}
+                  <span class="tabular-nums shrink-0 text-textMuted" title={`No ${metricNoun} measured`}>—</span>
+                {/if}
+              </button>
+            {:else if item && item.kind === "file"}
+              {@const file = item.file}
               {@const label = pathLabel(file.path)}
               {@const isSelected = samePath(selectedPath, file.path)}
               {@const measured = file.lines_found > 0}
-              {@const missed = Math.max(0, file.lines_found - file.lines_hit)}
               {@const fileGate = fileGateForPath(effectiveGateEvaluation, file.path)}
               {@const fileDelta = coverageDelta?.files.get(file.path.toLowerCase())}
               {@const isStaleRow = stalePathSet.has(file.path.toLowerCase())}
+              {@const counts = metricCounts(file, activeMetric)}
               <button
                 type="button"
                 onclick={() => selectFile(file.path)}
                 aria-label={isStaleRow
                   ? `${file.path}, stale, prior ${measured ? formatCoveragePercent(file.percentage) : 'unmeasured'}`
-                  : measured ? `${file.path}, ${formatCoveragePercent(file.percentage)}, ${missed} missed lines` : `${file.path}, unmeasured`}
+                  : counts.found > 0 && counts.percentage !== null ? `${file.path}, ${formatCoveragePercent(counts.percentage)}, ${counts.missed} missed ${metricNoun}` : `${file.path}, unmeasured`}
                 aria-current={isSelected ? "true" : undefined}
                 style:height={`${rowHeight("coverageFile", $densityStore)}px`}
-                class="w-full px-2.5 rounded-full text-left flex items-center gap-2 transition-colors {isSelected ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
+                style:padding-left={viewMode === "tree" ? `${10 + item.depth * 12}px` : undefined}
+                class="w-full {viewMode === 'tree' ? 'pr-2.5' : 'px-2.5'} rounded-full text-left flex items-center gap-2 transition-colors {isSelected ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
               >
                 <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {file.color_hex}"></span>
                 <span class="min-w-0 flex-1 truncate font-mono text-meta text-textPrimary" title={file.path}
-                  >{label.name}{#if label.dir}<span class="ml-1.5 text-micro text-textMuted"
+                  >{label.name}{#if viewMode === "flat" && label.dir}<span class="ml-1.5 text-micro text-textMuted"
                       >{label.dir}</span
                     >{/if}</span
                 >
@@ -2335,16 +2494,16 @@
                         : `${fileDelta.previousPercentage !== null ? formatCoveragePercent(fileDelta.previousPercentage) : "unmeasured"} → ${formatCoveragePercent(fileDelta.currentPercentage)} (${formatLinesDelta(fileDelta.linesHitDelta)})`}
                     >{fileDelta.isNew ? "new" : fileDelta.percentageDelta !== null && fileDelta.percentageDelta !== 0 ? formatPercentDelta(fileDelta.percentageDelta) : formatLinesDelta(fileDelta.linesHitDelta)}</span>
                   {/if}
-                  {#if measured}
+                  {#if counts.found > 0 && counts.percentage !== null}
                     <span
                       class="tabular-nums shrink-0"
-                      title={fileGate
-                        ? `${missed} missed lines · gate ${formatThresholdPercent(fileGate.required)} (${formatCoverageDelta(fileGate.delta)})`
-                        : `${missed} missed lines`}
-                      style="color: {colorForFile(file)}"
-                    >{formatCoveragePercent(file.percentage)}</span>
+                      title={activeMetric === "lines" && fileGate
+                        ? `${counts.missed} missed lines · gate ${formatThresholdPercent(fileGate.required)} (${formatCoverageDelta(fileGate.delta)})`
+                        : `${counts.missed} missed ${metricNoun}`}
+                      style="color: {activeMetric === 'lines' ? colorForFile(file) : coverageBarColor(counts.percentage)}"
+                    >{formatCoveragePercent(counts.percentage)}</span>
                   {:else}
-                    <span class="tabular-nums shrink-0 text-textMuted" title="No coverage data">—</span>
+                    <span class="tabular-nums shrink-0 text-textMuted" title={activeMetric === "lines" ? "No coverage data" : `No ${metricNoun} measured`}>—</span>
                   {/if}
                 {/if}
               </button>

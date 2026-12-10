@@ -145,6 +145,28 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
                 families: [...measured.families, ojasReport().families[0]],
               };
             }
+            if (mode === "branch-tree") return {
+              families: [
+                { family: "javascript", languages: ["TypeScript"], color_hex: "#3178c6", expected_formats: ["lcov", "istanbul"], expected_paths: ["coverage/lcov.info"], found: true, suggested_commands: ["npm run coverage"], setup_commands: [], tool_ready: true, tool_detail: "", duration_hint: "" },
+                { family: "go", languages: ["Go"], color_hex: "#00ADD8", expected_formats: ["go_cover"], expected_paths: ["coverage.out"], found: true, suggested_commands: ["go test ./... -coverprofile=coverage.out"], setup_commands: [], tool_ready: true, tool_detail: "", duration_hint: "" },
+              ],
+              files: [
+                { path: "src/api/auth.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 40, lines_hit: 12, percentage: 30, branches_found: 12, branches_hit: 3, branch_percentage: 25, functions_found: 6, functions_hit: 2, function_percentage: 33.3 },
+                { path: "src/api/users.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 60, lines_hit: 48, percentage: 80, branches_found: 16, branches_hit: 12, branch_percentage: 75, functions_found: 8, functions_hit: 7, function_percentage: 87.5 },
+                { path: "src/ui/CoverageViewer.svelte", language: "TypeScript", color_hex: "#3178c6", lines_found: 100, lines_hit: 92, percentage: 92, branches_found: 20, branches_hit: 16, branch_percentage: 80, functions_found: 10, functions_hit: 9, function_percentage: 90 },
+                { path: "pkg/server/main.go", language: "Go", color_hex: "#00ADD8", lines_found: 50, lines_hit: 40, percentage: 80, branches_found: 0, branches_hit: 0, branch_percentage: null, functions_found: 0, functions_hit: 0, function_percentage: null },
+              ],
+              languages: [
+                { language: "TypeScript", color_hex: "#3178c6", files: 3, lines_found: 200, lines_hit: 152, percentage: 76, branches_found: 48, branches_hit: 31, branch_percentage: 64.6, functions_found: 24, functions_hit: 18, function_percentage: 75 },
+                { language: "Go", color_hex: "#00ADD8", files: 1, lines_found: 50, lines_hit: 40, percentage: 80, branches_found: 0, branches_hit: 0, branch_percentage: null, functions_found: 0, functions_hit: 0, function_percentage: null },
+              ],
+              artifacts: [
+                { path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped: false, totals: { lines_found: 200, lines_hit: 152, percentage: 76, branches_found: 48, branches_hit: 31, branch_percentage: 64.6, functions_found: 24, functions_hit: 18, function_percentage: 75 } },
+                { path: "coverage.out", format: "go_cover", family: "go", skipped: false, totals: { lines_found: 50, lines_hit: 40, percentage: 80, branches_found: 0, branches_hit: 0, branch_percentage: null, functions_found: 0, functions_hit: 0, function_percentage: null } },
+              ],
+              overall: { lines_found: 250, lines_hit: 192, percentage: 76.8, branches_found: 48, branches_hit: 31, branch_percentage: 64.6, functions_found: 24, functions_hit: 18, function_percentage: 75 },
+              truncated: false,
+            };
             return report(mode === "measured" || mode === "redistributed");
           }
           case "cmd_manvi_run_action": runs.push(args); return new Promise((resolve, reject) => setTimeout(() => {

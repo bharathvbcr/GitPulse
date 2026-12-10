@@ -943,6 +943,12 @@ mod tests {
             lines_found: totals.lines_found,
             lines_hit: totals.lines_hit,
             percentage: totals.percentage,
+            branches_found: totals.branches_found,
+            branches_hit: totals.branches_hit,
+            branch_percentage: totals.branch_percentage,
+            functions_found: totals.functions_found,
+            functions_hit: totals.functions_hit,
+            function_percentage: totals.function_percentage,
         }
     }
 

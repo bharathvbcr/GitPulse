@@ -871,6 +871,29 @@ export async function runCoverageChecks(ctx) {
           && text.includes("npx --no-install vitest run --coverage")
           && text.includes("Add @vitest/coverage-v8");
       }, promptText);
+    // ---- Branch/function metrics & collapsible directory tree ----
+    resetKnobs();
+    setMode("branch-tree");
+    await switchTo("Other"); await switchTo("GitPulse");
+    await until(() => header().includes("76.8%") && idle());
+    ok("header shows overall branch and function percentages when reported",
+      () => header().includes("64.6%") && header().includes("31 / 48 branches") && header().includes("75.0%") && header().includes("18 / 24 functions"), () => header());
+    button("Directory tree").click(); await wait();
+    const dirBtn = (prefix) => [...region().querySelectorAll("button[aria-expanded]")].find(b => (b.getAttribute("aria-label") ?? "").startsWith(`${prefix},`));
+    const fileBtn = (prefix) => [...region().querySelectorAll("button:not([aria-expanded])")].find(b => (b.getAttribute("aria-label") ?? "").startsWith(`${prefix},`));
+    ok("tree view collapses into directory rollup rows",
+      () => !!dirBtn("src") && !!dirBtn("pkg") && !fileBtn("src/ui/CoverageViewer.svelte"));
+    dirBtn("src").click(); await wait();
+    ok("clicking a folder expands its child subdirectories",
+      () => !!dirBtn("src/api") && !!dirBtn("src/ui"));
+    const metricSelect = region().querySelector('select[aria-label="Coverage metric"]');
+    metricSelect.value = "branches"; metricSelect.dispatchEvent(new Event("change", { bubbles: true })); await wait();
+    ok("branch metric renders neutral dash for line-only Go directories",
+      () => !!dirBtn("pkg") && dirBtn("pkg").textContent.includes("—"));
+    metricSelect.value = "lines"; metricSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    button("Flat file list").click(); await wait();
+    ok("switching back to flat view restores individual file rows",
+      () => !!fileBtn("src/api/auth.ts") && !!fileBtn("pkg/server/main.go"));
   } finally {
     // Leaves the page for the checks that follow in coverage.html.
   }

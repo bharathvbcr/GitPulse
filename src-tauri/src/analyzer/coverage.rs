@@ -30,6 +30,65 @@ use std::time::Duration;
 type HitMap = BTreeMap<usize, u64>;
 type FileHitMaps = HashMap<String, HitMap>;
 
+/// File-level branch and function totals carried alongside [`FileHitMaps`]
+/// without storing per-line branch maps inside [`HitMap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct FileMetricCounters {
+    branches_found: usize,
+    branches_hit: usize,
+    functions_found: usize,
+    functions_hit: usize,
+}
+
+impl FileMetricCounters {
+    fn is_empty(self) -> bool {
+        self.branches_found == 0 && self.functions_found == 0
+    }
+
+    fn merge_max(&mut self, other: Self) {
+        self.branches_found = self.branches_found.max(other.branches_found);
+        self.branches_hit = self
+            .branches_hit
+            .max(other.branches_hit)
+            .min(self.branches_found);
+        self.functions_found = self.functions_found.max(other.functions_found);
+        self.functions_hit = self
+            .functions_hit
+            .max(other.functions_hit)
+            .min(self.functions_found);
+    }
+
+    fn add_assign(&mut self, other: Self) {
+        self.branches_found = self.branches_found.saturating_add(other.branches_found);
+        self.branches_hit = self
+            .branches_hit
+            .saturating_add(other.branches_hit)
+            .min(self.branches_found);
+        self.functions_found = self.functions_found.saturating_add(other.functions_found);
+        self.functions_hit = self
+            .functions_hit
+            .saturating_add(other.functions_hit)
+            .min(self.functions_found);
+    }
+}
+
+type FileCounterMap = HashMap<String, FileMetricCounters>;
+
+#[derive(Default)]
+struct ParsedArtifact {
+    lines: FileHitMaps,
+    counters: FileCounterMap,
+}
+
+fn metric_percentage(found: usize, hit: usize) -> Option<f64> {
+    if found == 0 {
+        None
+    } else {
+        let clamped_hit = hit.min(found);
+        Some(((clamped_hit as f64 / found as f64) * 1000.0).round() / 10.0)
+    }
+}
+
 const MAX_LINE_NO: usize = 2_000_000;
 const MAX_DIR_ENTRIES: usize = 64;
 /// Cap on how many `ls-files` entries family detection classifies. Giant
@@ -170,26 +229,69 @@ pub struct CoverageTotals {
     pub lines_found: usize,
     pub lines_hit: usize,
     pub percentage: f64,
+    #[serde(default)]
+    pub branches_found: usize,
+    #[serde(default)]
+    pub branches_hit: usize,
+    #[serde(default)]
+    pub branch_percentage: Option<f64>,
+    #[serde(default)]
+    pub functions_found: usize,
+    #[serde(default)]
+    pub functions_hit: usize,
+    #[serde(default)]
+    pub function_percentage: Option<f64>,
 }
 
 impl CoverageTotals {
     pub(crate) fn from_counts(found: usize, hit: usize) -> Self {
-        let percentage = if found == 0 {
+        Self::from_all_counts(found, hit, 0, 0, 0, 0)
+    }
+
+    fn from_all_counts(
+        lines_found: usize,
+        lines_hit: usize,
+        branches_found: usize,
+        branches_hit: usize,
+        functions_found: usize,
+        functions_hit: usize,
+    ) -> Self {
+        let clamped_lines_hit = lines_hit.min(lines_found);
+        let percentage = if lines_found == 0 {
             0.0
         } else {
-            ((hit as f64 / found as f64) * 1000.0).round() / 10.0
+            ((clamped_lines_hit as f64 / lines_found as f64) * 1000.0).round() / 10.0
         };
+        let clamped_branches_hit = branches_hit.min(branches_found);
+        let clamped_functions_hit = functions_hit.min(functions_found);
         Self {
-            lines_found: found,
-            lines_hit: hit,
+            lines_found,
+            lines_hit: clamped_lines_hit,
             percentage,
+            branches_found,
+            branches_hit: clamped_branches_hit,
+            branch_percentage: metric_percentage(branches_found, clamped_branches_hit),
+            functions_found,
+            functions_hit: clamped_functions_hit,
+            function_percentage: metric_percentage(functions_found, clamped_functions_hit),
         }
     }
 
     fn from_map(lines: &BTreeMap<usize, u64>) -> Self {
+        Self::from_map_and_counters(lines, FileMetricCounters::default())
+    }
+
+    fn from_map_and_counters(lines: &BTreeMap<usize, u64>, counters: FileMetricCounters) -> Self {
         let found = lines.len();
         let hit = lines.values().filter(|h| **h > 0).count();
-        Self::from_counts(found, hit)
+        Self::from_all_counts(
+            found,
+            hit,
+            counters.branches_found,
+            counters.branches_hit,
+            counters.functions_found,
+            counters.functions_hit,
+        )
     }
 }
 
@@ -292,6 +394,18 @@ pub struct FileCoverageSummary {
     pub lines_found: usize,
     pub lines_hit: usize,
     pub percentage: f64,
+    #[serde(default)]
+    pub branches_found: usize,
+    #[serde(default)]
+    pub branches_hit: usize,
+    #[serde(default)]
+    pub branch_percentage: Option<f64>,
+    #[serde(default)]
+    pub functions_found: usize,
+    #[serde(default)]
+    pub functions_hit: usize,
+    #[serde(default)]
+    pub function_percentage: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -440,6 +554,18 @@ pub struct CoverageLanguageSplit {
     pub lines_found: usize,
     pub lines_hit: usize,
     pub percentage: f64,
+    #[serde(default)]
+    pub branches_found: usize,
+    #[serde(default)]
+    pub branches_hit: usize,
+    #[serde(default)]
+    pub branch_percentage: Option<f64>,
+    #[serde(default)]
+    pub functions_found: usize,
+    #[serde(default)]
+    pub functions_hit: usize,
+    #[serde(default)]
+    pub function_percentage: Option<f64>,
 }
 
 // Test instrumentation: how many artifact parses this thread's scan pipeline
@@ -631,7 +757,18 @@ impl CoverageScanner {
             }
         }
         let lang = LanguageDetector::detect_from_path(&rel);
-        let totals = CoverageTotals::from_map(&lines_map);
+        let summary_counters = report
+            .files
+            .iter()
+            .find(|f| f.path == rel || f.path.eq_ignore_ascii_case(&rel))
+            .map(|f| FileMetricCounters {
+                branches_found: f.branches_found,
+                branches_hit: f.branches_hit,
+                functions_found: f.functions_found,
+                functions_hit: f.functions_hit,
+            })
+            .unwrap_or_default();
+        let totals = CoverageTotals::from_map_and_counters(&lines_map, summary_counters);
         let mut lines: Vec<CoveredLine> = lines_map
             .into_iter()
             .map(|(line_no, hits)| CoveredLine { line_no, hits })
@@ -807,6 +944,7 @@ impl CoverageScanner {
         let mut artifacts = Vec::new();
         let mut merged: FileHitMaps = HashMap::new();
         let mut stale_merged: FileHitMaps = HashMap::new();
+        let mut merged_counters: FileCounterMap = HashMap::new();
         let mut budget = EntryBudget::new(limits.max_total_entries);
         // Stale hit maps use their own entry budget so edited files never steal
         // capacity from live coverage records.
@@ -863,7 +1001,7 @@ impl CoverageScanner {
                     // Reusing the global budget for both phases charged every
                     // unique line twice and could drop an exact-fit artifact.
                     let mut artifact_budget = EntryBudget::new(limits.max_total_entries);
-                    let parsed = parse_artifact(
+                    let parsed = parse_artifact_with_counters(
                         cand.format,
                         &text,
                         &repo,
@@ -880,7 +1018,10 @@ impl CoverageScanner {
                         probes_refused += refused;
                     }
                     match parsed {
-                        Ok(map) => {
+                        Ok(ParsedArtifact {
+                            lines: map,
+                            mut counters,
+                        }) => {
                             if artifact_budget.dropped() {
                                 truncated = true;
                             }
@@ -903,6 +1044,7 @@ impl CoverageScanner {
                             if !stale_map.is_empty() {
                                 let _ = merge_into(&mut stale_merged, stale_map, &mut stale_budget);
                             }
+                            counters.retain(|path, _| map.contains_key(path));
                             // A parse that yields no records is not "0%
                             // covered" data — it's an artifact we understood
                             // but found nothing usable in (empty file,
@@ -931,8 +1073,9 @@ impl CoverageScanner {
                             // parse time; budget-driven drops during merge are
                             // reported via `truncated` instead of rewriting
                             // per-artifact rows retroactively.
-                            let totals = totals_of(&map);
+                            let totals = totals_of_with_counters(&map, &counters);
                             let exhausted = merge_into(&mut merged, map, &mut budget);
+                            merge_counters_into(&mut merged_counters, counters, &merged);
                             artifacts.push(CoverageArtifact {
                                 path: cand.rel,
                                 format: cand.format.as_str().to_string(),
@@ -1016,6 +1159,7 @@ impl CoverageScanner {
             let excess = merged.len() - limits.max_files;
             for (_, path) in ranked.into_iter().take(excess) {
                 merged.remove(&path);
+                merged_counters.remove(&path);
             }
         }
 
@@ -1023,7 +1167,8 @@ impl CoverageScanner {
             .iter()
             .map(|(path, lines)| {
                 let lang = LanguageDetector::detect_from_path(path);
-                let totals = CoverageTotals::from_map(lines);
+                let counters = merged_counters.get(path).copied().unwrap_or_default();
+                let totals = CoverageTotals::from_map_and_counters(lines, counters);
                 FileCoverageSummary {
                     path: path.clone(),
                     language: lang.name.to_string(),
@@ -1031,6 +1176,12 @@ impl CoverageScanner {
                     lines_found: totals.lines_found,
                     lines_hit: totals.lines_hit,
                     percentage: totals.percentage,
+                    branches_found: totals.branches_found,
+                    branches_hit: totals.branches_hit,
+                    branch_percentage: totals.branch_percentage,
+                    functions_found: totals.functions_found,
+                    functions_hit: totals.functions_hit,
+                    function_percentage: totals.function_percentage,
                 }
             })
             .collect();
@@ -1055,7 +1206,18 @@ impl CoverageScanner {
         let overall = {
             let found = files.iter().map(|f| f.lines_found).sum();
             let hit = files.iter().map(|f| f.lines_hit).sum();
-            CoverageTotals::from_counts(found, hit)
+            let branches_found = files.iter().map(|f| f.branches_found).sum();
+            let branches_hit = files.iter().map(|f| f.branches_hit).sum();
+            let functions_found = files.iter().map(|f| f.functions_found).sum();
+            let functions_hit = files.iter().map(|f| f.functions_hit).sum();
+            CoverageTotals::from_all_counts(
+                found,
+                hit,
+                branches_found,
+                branches_hit,
+                functions_found,
+                functions_hit,
+            )
         };
 
         let mut family_list: Vec<CoverageFamilyStatus> = families.into_values().collect();
@@ -1113,6 +1275,12 @@ impl CoverageScanner {
                     lines_found: totals.lines_found,
                     lines_hit: totals.lines_hit,
                     percentage: totals.percentage,
+                    branches_found: totals.branches_found,
+                    branches_hit: totals.branches_hit,
+                    branch_percentage: totals.branch_percentage,
+                    functions_found: totals.functions_found,
+                    functions_hit: totals.functions_hit,
+                    function_percentage: totals.function_percentage,
                 }
             })
             .collect();
@@ -4852,6 +5020,7 @@ fn read_artifact(repo: &Path, rel: &str, max_bytes: u64) -> ArtifactRead {
     }
 }
 
+#[cfg(test)]
 fn parse_artifact(
     format: CoverageFormat,
     text: &str,
@@ -4860,51 +5029,148 @@ fn parse_artifact(
     budget: &mut EntryBudget,
     go_expansion_capped: &mut bool,
 ) -> Result<HashMap<String, BTreeMap<usize, u64>>, String> {
+    parse_artifact_with_counters(format, text, repo, module_dir, budget, go_expansion_capped)
+        .map(|parsed| parsed.lines)
+}
+
+fn parse_artifact_with_counters(
+    format: CoverageFormat,
+    text: &str,
+    repo: &Path,
+    module_dir: &str,
+    budget: &mut EntryBudget,
+    go_expansion_capped: &mut bool,
+) -> Result<ParsedArtifact, String> {
     begin_resolution(module_dir);
     let text = text.trim_start_matches('\u{feff}');
     match format {
-        CoverageFormat::Lcov => Ok(parse_lcov(text, repo, budget)),
-        CoverageFormat::Cobertura => Ok(parse_cobertura(text, repo, budget)),
-        CoverageFormat::GoCover => Ok(parse_go_cover(text, repo, budget, go_expansion_capped)),
+        CoverageFormat::Lcov => Ok(parse_lcov_with_counters(text, repo, budget)),
+        CoverageFormat::Cobertura => Ok(parse_cobertura_with_counters(text, repo, budget)),
+        CoverageFormat::GoCover => Ok(ParsedArtifact {
+            lines: parse_go_cover(text, repo, budget, go_expansion_capped),
+            counters: HashMap::new(),
+        }),
         CoverageFormat::Istanbul | CoverageFormat::SimpleCov => {
-            parse_json_coverage(text, repo, budget)
+            parse_json_coverage_with_counters(text, repo, budget)
         }
-        CoverageFormat::Jacoco => Ok(parse_jacoco(text, repo, budget)),
-        CoverageFormat::Clover => Ok(parse_clover(text, repo, budget)),
+        CoverageFormat::Jacoco => Ok(parse_jacoco_with_counters(text, repo, budget)),
+        CoverageFormat::Clover => Ok(ParsedArtifact {
+            lines: parse_clover(text, repo, budget),
+            counters: HashMap::new(),
+        }),
         CoverageFormat::CoveragePyDb => Err("binary coverage.py database".into()),
     }
 }
 
+#[cfg(test)]
 fn parse_lcov(
     text: &str,
     repo: &Path,
     budget: &mut EntryBudget,
 ) -> HashMap<String, BTreeMap<usize, u64>> {
+    parse_lcov_with_counters(text, repo, budget).lines
+}
+
+fn parse_lcov_fn_name(raw: &str) -> Option<&str> {
+    let (_, rest) = raw.split_once(',')?;
+    // llvm-cov emits `FN:<start>,<end>,<name>`; classic lcov emits `FN:<line>,<name>`.
+    let name = match rest.split_once(',') {
+        Some((maybe_end, tail))
+            if !maybe_end.is_empty() && maybe_end.trim().bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            tail
+        }
+        _ => rest,
+    };
+    let trimmed = name.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn parse_lcov_with_counters(text: &str, repo: &Path, budget: &mut EntryBudget) -> ParsedArtifact {
+    #[derive(Default)]
+    struct LcovRecord {
+        lines: BTreeMap<usize, u64>,
+        brda_found: usize,
+        brda_hit: usize,
+        brf: Option<usize>,
+        brh: Option<usize>,
+        fn_declared: HashSet<String>,
+        fn_hit: HashSet<String>,
+        fnf: Option<usize>,
+        fnh: Option<usize>,
+    }
+
+    impl LcovRecord {
+        fn clear(&mut self) {
+            self.lines.clear();
+            self.brda_found = 0;
+            self.brda_hit = 0;
+            self.brf = None;
+            self.brh = None;
+            self.fn_declared.clear();
+            self.fn_hit.clear();
+            self.fnf = None;
+            self.fnh = None;
+        }
+
+        fn build_counters(&self) -> FileMetricCounters {
+            // Authoritative BRF/BRH and FNF/FNH summaries win over raw
+            // BRDA/FNDA rows (matching scripts/check-coverage-floor.mjs).
+            let (branches_found, branches_hit) = match (self.brf, self.brh) {
+                (Some(found), Some(hit)) => (found, hit.min(found)),
+                _ if self.brda_found > 0 => (self.brda_found, self.brda_hit.min(self.brda_found)),
+                _ => (0, 0),
+            };
+            let (functions_found, functions_hit) = match (self.fnf, self.fnh) {
+                (Some(found), Some(hit)) => (found, hit.min(found)),
+                _ if !self.fn_declared.is_empty() => (
+                    self.fn_declared.len(),
+                    self.fn_hit.len().min(self.fn_declared.len()),
+                ),
+                _ => (0, 0),
+            };
+            FileMetricCounters {
+                branches_found,
+                branches_hit,
+                functions_found,
+                functions_hit,
+            }
+        }
+    }
+
     fn flush_record(
-        out: &mut HashMap<String, BTreeMap<usize, u64>>,
+        out: &mut ParsedArtifact,
         current: &mut Option<String>,
-        lines: &mut BTreeMap<usize, u64>,
+        rec: &mut LcovRecord,
         budget: &mut EntryBudget,
     ) {
         if let Some(path) = current.take() {
-            if !lines.is_empty() {
-                merge_file(out, path, std::mem::take(lines), budget);
-            } else {
-                lines.clear();
+            if !rec.lines.is_empty() {
+                let counters = rec.build_counters();
+                merge_file(
+                    &mut out.lines,
+                    path.clone(),
+                    std::mem::take(&mut rec.lines),
+                    budget,
+                );
+                if !counters.is_empty() && out.lines.contains_key(&path) {
+                    out.counters.entry(path).or_default().merge_max(counters);
+                }
             }
-        } else {
-            lines.clear();
         }
+        rec.clear();
     }
-    let mut out = HashMap::new();
+
+    let mut out = ParsedArtifact::default();
     let mut current: Option<String> = None;
-    let mut lines = BTreeMap::new();
+    let mut rec = LcovRecord::default();
     for raw in text.lines() {
+        let raw = raw.trim_end_matches('\r');
         if let Some(sf) = raw.strip_prefix("SF:") {
-            flush_record(&mut out, &mut current, &mut lines, budget);
+            flush_record(&mut out, &mut current, &mut rec, budget);
             current = relativize_or_suffix(repo, sf.trim());
         } else if raw.trim() == "end_of_record" {
-            flush_record(&mut out, &mut current, &mut lines, budget);
+            flush_record(&mut out, &mut current, &mut rec, budget);
         } else if let Some(da) = raw.strip_prefix("DA:") {
             // DA:<line>,<hits>[,<checksum>] — the optional checksum must be
             // ignored rather than glued onto the hits field.
@@ -4912,12 +5178,62 @@ fn parse_lcov(
             if let (Some(ln), Some(hits)) = (parts.next(), parts.next()) {
                 if let (Ok(ln), Ok(hits)) = (ln.trim().parse::<usize>(), hits.trim().parse::<u64>())
                 {
-                    record_hit_unbudgeted(&mut lines, ln, hits);
+                    record_hit_unbudgeted(&mut rec.lines, ln, hits);
                 }
+            }
+        } else if let Some(brda) = raw.strip_prefix("BRDA:") {
+            let mut parts = brda.split(',');
+            if let (Some(line), Some(block), Some(branch), Some(taken), None) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) {
+                if !line.trim().is_empty() && !block.trim().is_empty() && !branch.trim().is_empty()
+                {
+                    rec.brda_found = rec.brda_found.saturating_add(1);
+                    let taken = taken.trim();
+                    if taken != "-" && taken.parse::<u64>().is_ok_and(|n| n > 0) {
+                        rec.brda_hit = rec.brda_hit.saturating_add(1);
+                    }
+                }
+            }
+        } else if let Some(brf) = raw.strip_prefix("BRF:") {
+            if let Ok(found) = brf.trim().parse::<usize>() {
+                rec.brf = Some(found);
+            }
+        } else if let Some(brh) = raw.strip_prefix("BRH:") {
+            if let Ok(hit) = brh.trim().parse::<usize>() {
+                rec.brh = Some(hit);
+            }
+        } else if let Some(fn_line) = raw.strip_prefix("FN:") {
+            if let Some(name) = parse_lcov_fn_name(fn_line) {
+                rec.fn_declared.insert(name.to_string());
+            }
+        } else if let Some(fnda) = raw.strip_prefix("FNDA:") {
+            if let Some((hits, name)) = fnda.split_once(',') {
+                let name = name.trim();
+                if !name.is_empty() {
+                    if let Ok(count) = hits.trim().parse::<u64>() {
+                        rec.fn_declared.insert(name.to_string());
+                        if count > 0 {
+                            rec.fn_hit.insert(name.to_string());
+                        }
+                    }
+                }
+            }
+        } else if let Some(fnf) = raw.strip_prefix("FNF:") {
+            if let Ok(found) = fnf.trim().parse::<usize>() {
+                rec.fnf = Some(found);
+            }
+        } else if let Some(fnh) = raw.strip_prefix("FNH:") {
+            if let Ok(hit) = fnh.trim().parse::<usize>() {
+                rec.fnh = Some(hit);
             }
         }
     }
-    flush_record(&mut out, &mut current, &mut lines, budget);
+    flush_record(&mut out, &mut current, &mut rec, budget);
     out
 }
 
@@ -4931,42 +5247,193 @@ fn strip_tag<'a>(fragment: &'a str, name: &str) -> Option<&'a str> {
     }
 }
 
+fn is_self_closing_tag(fragment: &str) -> bool {
+    let head = fragment.split('>').next().unwrap_or(fragment).trim_end();
+    head.ends_with('/')
+}
+
+/// Parses Cobertura's `condition-coverage="50% (1/2)"` into `(found, hit)`.
+fn parse_cobertura_condition_coverage(value: &str) -> Option<(usize, usize)> {
+    let open = value.find('(')?;
+    let close = value[open + 1..].find(')')?;
+    let inside = &value[open + 1..open + 1 + close];
+    let (hit_str, found_str) = inside.split_once('/')?;
+    let hit = hit_str.trim().parse::<usize>().ok()?;
+    let found = found_str.trim().parse::<usize>().ok()?;
+    Some((found, hit.min(found)))
+}
+
+#[cfg(test)]
 fn parse_cobertura(
     text: &str,
     repo: &Path,
     budget: &mut EntryBudget,
 ) -> HashMap<String, BTreeMap<usize, u64>> {
-    let mut out = HashMap::new();
+    parse_cobertura_with_counters(text, repo, budget).lines
+}
+
+fn parse_cobertura_with_counters(
+    text: &str,
+    repo: &Path,
+    budget: &mut EntryBudget,
+) -> ParsedArtifact {
+    #[derive(Default)]
+    struct CoberturaRecord {
+        lines: BTreeMap<usize, u64>,
+        class_branches_found: usize,
+        class_branches_hit: usize,
+        method_branches_found: usize,
+        method_branches_hit: usize,
+        functions_found: usize,
+        functions_hit: usize,
+        in_methods: bool,
+        in_method: bool,
+        method_hit: bool,
+    }
+
+    impl CoberturaRecord {
+        fn finish_method(&mut self) {
+            if self.in_method {
+                if self.method_hit {
+                    self.functions_hit = self.functions_hit.saturating_add(1);
+                }
+                self.in_method = false;
+                self.method_hit = false;
+            }
+        }
+
+        fn clear(&mut self) {
+            self.lines.clear();
+            self.class_branches_found = 0;
+            self.class_branches_hit = 0;
+            self.method_branches_found = 0;
+            self.method_branches_hit = 0;
+            self.functions_found = 0;
+            self.functions_hit = 0;
+            self.in_methods = false;
+            self.in_method = false;
+            self.method_hit = false;
+        }
+
+        fn build_counters(&mut self) -> FileMetricCounters {
+            self.finish_method();
+            // Standard Cobertura repeats `<line>` tags in both `<methods>` and
+            // `<class><lines>`. Prefer class-level branches when present to
+            // avoid double-counting.
+            let (branches_found, branches_hit) = if self.class_branches_found > 0 {
+                (
+                    self.class_branches_found,
+                    self.class_branches_hit.min(self.class_branches_found),
+                )
+            } else {
+                (
+                    self.method_branches_found,
+                    self.method_branches_hit.min(self.method_branches_found),
+                )
+            };
+            FileMetricCounters {
+                branches_found,
+                branches_hit,
+                functions_found: self.functions_found,
+                functions_hit: self.functions_hit.min(self.functions_found),
+            }
+        }
+    }
+
+    fn flush_record(
+        out: &mut ParsedArtifact,
+        current: &mut Option<String>,
+        rec: &mut CoberturaRecord,
+        budget: &mut EntryBudget,
+    ) {
+        if let Some(path) = current.take() {
+            let counters = rec.build_counters();
+            merge_file(
+                &mut out.lines,
+                path.clone(),
+                std::mem::take(&mut rec.lines),
+                budget,
+            );
+            if !counters.is_empty() && out.lines.contains_key(&path) {
+                // Multiple `<class>` elements inside one Cobertura artifact can
+                // share a `filename` (e.g. inner classes); accumulate them.
+                out.counters.entry(path).or_default().add_assign(counters);
+            }
+        }
+        rec.clear();
+    }
+
+    let mut out = ParsedArtifact::default();
     let mut current: Option<String> = None;
-    let mut lines = BTreeMap::new();
+    let mut rec = CoberturaRecord::default();
     for piece in strip_xml_comments(text).split('<') {
         let trimmed = piece.trim();
         if let Some(root) = trimmed.strip_prefix("source>") {
             add_source_root(repo, root);
         } else if strip_tag(trimmed, "class").is_some() || strip_tag(trimmed, "file").is_some() {
-            if let Some(path) = current.take() {
-                merge_file(&mut out, path, std::mem::take(&mut lines), budget);
-            }
+            flush_record(&mut out, &mut current, &mut rec, budget);
             let reported = xml_attr(trimmed, "filename")
                 .or_else(|| xml_attr(trimmed, "name"))
                 .map(decode_xml_entities)
                 .unwrap_or_default();
             current = relativize_or_suffix(repo, &reported);
         } else if current.is_some() {
-            if let Some(rest) = strip_tag(trimmed, "line") {
+            if strip_tag(trimmed, "methods").is_some() {
+                if !is_self_closing_tag(trimmed) {
+                    rec.in_methods = true;
+                }
+            } else if strip_tag(trimmed, "/methods").is_some() {
+                rec.finish_method();
+                rec.in_methods = false;
+            } else if let Some(rest) = strip_tag(trimmed, "method") {
+                rec.finish_method();
+                rec.functions_found = rec.functions_found.saturating_add(1);
+                let rate_hit = xml_attr(rest, "line-rate")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .is_some_and(|r| r > 0.0);
+                let hits_hit = xml_attr(rest, "hits")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|h| h > 0);
+                let hit = rate_hit || hits_hit;
+                if is_self_closing_tag(trimmed) {
+                    if hit {
+                        rec.functions_hit = rec.functions_hit.saturating_add(1);
+                    }
+                } else {
+                    rec.in_method = true;
+                    rec.method_hit = hit;
+                }
+            } else if strip_tag(trimmed, "/method").is_some() {
+                rec.finish_method();
+            } else if let Some(rest) = strip_tag(trimmed, "line") {
                 let ln = xml_attr(rest, "number").or_else(|| xml_attr(rest, "nr"));
                 let hits = xml_attr(rest, "hits").or_else(|| xml_attr(rest, "count"));
                 if let (Some(ln), Some(hits)) = (ln, hits) {
                     if let (Ok(ln), Ok(hits)) = (ln.parse::<usize>(), hits.parse::<u64>()) {
-                        record_hit_unbudgeted(&mut lines, ln, hits);
+                        record_hit_unbudgeted(&mut rec.lines, ln, hits);
+                        if rec.in_method && hits > 0 {
+                            rec.method_hit = true;
+                        }
+                    }
+                }
+                if xml_attr(rest, "branch").is_some_and(|b| b.eq_ignore_ascii_case("true")) {
+                    if let Some((bf, bh)) = xml_attr(rest, "condition-coverage")
+                        .and_then(parse_cobertura_condition_coverage)
+                    {
+                        if rec.in_methods {
+                            rec.method_branches_found =
+                                rec.method_branches_found.saturating_add(bf);
+                            rec.method_branches_hit = rec.method_branches_hit.saturating_add(bh);
+                        } else {
+                            rec.class_branches_found = rec.class_branches_found.saturating_add(bf);
+                            rec.class_branches_hit = rec.class_branches_hit.saturating_add(bh);
+                        }
                     }
                 }
             }
         }
     }
-    if let Some(path) = current.take() {
-        merge_file(&mut out, path, lines, budget);
-    }
+    flush_record(&mut out, &mut current, &mut rec, budget);
     out
 }
 
@@ -5072,16 +5539,28 @@ fn parse_go_cover(
 /// per-file statement maps, and SimpleCov's `{"coverage": {file: {"lines":
 /// [...]}}}` (the JSON formatter) or `{suite: {"coverage": ...}}` (the
 /// `.resultset.json`). The content, not the file name, says which.
+#[cfg(test)]
 fn parse_json_coverage(
     text: &str,
     repo: &Path,
     budget: &mut EntryBudget,
 ) -> Result<HashMap<String, BTreeMap<usize, u64>>, String> {
+    parse_json_coverage_with_counters(text, repo, budget).map(|parsed| parsed.lines)
+}
+
+fn parse_json_coverage_with_counters(
+    text: &str,
+    repo: &Path,
+    budget: &mut EntryBudget,
+) -> Result<ParsedArtifact, String> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
     match simplecov_suites(&value) {
-        Some(suites) => Ok(parse_simplecov(&suites, repo, budget)),
-        None => parse_istanbul_value(&value, repo, budget),
+        Some(suites) => Ok(ParsedArtifact {
+            lines: parse_simplecov(&suites, repo, budget),
+            counters: HashMap::new(),
+        }),
+        None => parse_istanbul_value_with_counters(&value, repo, budget),
     }
 }
 
@@ -5138,15 +5617,23 @@ fn parse_simplecov(
     out
 }
 
-fn parse_istanbul_value(
+fn istanbul_hit_count(value: &serde_json::Value) -> u64 {
+    value
+        .as_f64()
+        .map(|f| if f > 0.0 { f.round() as u64 } else { 0 })
+        .or_else(|| value.as_u64())
+        .unwrap_or(0)
+}
+
+fn parse_istanbul_value_with_counters(
     value: &serde_json::Value,
     repo: &Path,
     budget: &mut EntryBudget,
-) -> Result<HashMap<String, BTreeMap<usize, u64>>, String> {
+) -> Result<ParsedArtifact, String> {
     let obj = value
         .as_object()
         .ok_or_else(|| "istanbul root must be an object".to_string())?;
-    let mut out = HashMap::new();
+    let mut out = ParsedArtifact::default();
     for (key, file) in obj {
         let reported = file
             .get("path")
@@ -5155,69 +5642,161 @@ fn parse_istanbul_value(
         let Some(path) = relativize_or_suffix(repo, reported) else {
             continue;
         };
-        let dest = out.entry(path).or_default();
+        let dest = out.lines.entry(path.clone()).or_default();
         if let Some(lines) = file.get("l").and_then(|v| v.as_object()) {
             for (ln, hits) in lines {
                 if let Ok(ln) = ln.parse::<usize>() {
-                    let hits = hits
-                        .as_f64()
-                        .map(|f| f.round() as u64)
-                        .or_else(|| hits.as_u64())
-                        .unwrap_or(0);
-                    record_hit(dest, ln, hits, budget);
+                    record_hit(dest, ln, istanbul_hit_count(hits), budget);
                 }
             }
-            continue;
+        } else if let (Some(s), Some(map)) = (
+            file.get("s").and_then(|v| v.as_object()),
+            file.get("statementMap").and_then(|v| v.as_object()),
+        ) {
+            for (id, hits) in s {
+                let Some(ln) = map
+                    .get(id)
+                    .and_then(|stmt| stmt.get("start"))
+                    .and_then(|s| s.get("line"))
+                    .and_then(|v| v.as_u64())
+                else {
+                    continue;
+                };
+                // Istanbul records fractional hits for partial statement
+                // coverage; round to nearest so 0.5 counts as hit (genhtml-style)
+                // instead of truncating to "uncovered".
+                record_hit(dest, ln as usize, istanbul_hit_count(hits), budget);
+            }
         }
-        let Some(s) = file.get("s").and_then(|v| v.as_object()) else {
-            continue;
-        };
-        let Some(map) = file.get("statementMap").and_then(|v| v.as_object()) else {
-            continue;
-        };
-        for (id, hits) in s {
-            let Some(ln) = map
-                .get(id)
-                .and_then(|stmt| stmt.get("start"))
-                .and_then(|s| s.get("line"))
-                .and_then(|v| v.as_u64())
-            else {
-                continue;
-            };
-            // Istanbul records fractional hits for partial statement
-            // coverage; round to nearest so 0.5 counts as hit (genhtml-style)
-            // instead of truncating to "uncovered".
-            let hits = hits
-                .as_f64()
-                .map(|f| f.round() as u64)
-                .or_else(|| hits.as_u64())
-                .unwrap_or(0);
-            record_hit(dest, ln as usize, hits, budget);
+
+        let mut counters = FileMetricCounters::default();
+        let b_map = file.get("b").and_then(|v| v.as_object());
+        if let Some(b) = b_map {
+            for counts in b.values() {
+                if let Some(arms) = counts.as_array() {
+                    for arm in arms {
+                        counters.branches_found = counters.branches_found.saturating_add(1);
+                        if istanbul_hit_count(arm) > 0 {
+                            counters.branches_hit = counters.branches_hit.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(branch_map) = file.get("branchMap").and_then(|v| v.as_object()) {
+            for (id, meta) in branch_map {
+                if b_map.is_some_and(|b| b.contains_key(id)) {
+                    continue;
+                }
+                if let Some(locations) = meta.get("locations").and_then(|v| v.as_array()) {
+                    counters.branches_found =
+                        counters.branches_found.saturating_add(locations.len());
+                }
+            }
+        }
+
+        let f_map = file.get("f").and_then(|v| v.as_object());
+        if let Some(f) = f_map {
+            for hits in f.values() {
+                counters.functions_found = counters.functions_found.saturating_add(1);
+                if istanbul_hit_count(hits) > 0 {
+                    counters.functions_hit = counters.functions_hit.saturating_add(1);
+                }
+            }
+        }
+        if let Some(fn_map) = file.get("fnMap").and_then(|v| v.as_object()) {
+            for id in fn_map.keys() {
+                if f_map.is_some_and(|f| f.contains_key(id)) {
+                    continue;
+                }
+                counters.functions_found = counters.functions_found.saturating_add(1);
+            }
+        }
+
+        if !counters.is_empty() && !dest.is_empty() {
+            out.counters.entry(path).or_default().merge_max(counters);
         }
     }
     Ok(out)
 }
 
+#[cfg(test)]
 fn parse_jacoco(
     text: &str,
     repo: &Path,
     budget: &mut EntryBudget,
 ) -> HashMap<String, BTreeMap<usize, u64>> {
-    let mut out = HashMap::new();
+    parse_jacoco_with_counters(text, repo, budget).lines
+}
+
+fn parse_jacoco_with_counters(text: &str, repo: &Path, budget: &mut EntryBudget) -> ParsedArtifact {
+    #[derive(Default)]
+    struct JacocoRecord {
+        lines: BTreeMap<usize, u64>,
+        line_mb: usize,
+        line_cb: usize,
+        counter_branch: Option<(usize, usize)>,
+        counter_method: Option<(usize, usize)>,
+    }
+
+    impl JacocoRecord {
+        fn clear(&mut self) {
+            self.lines.clear();
+            self.line_mb = 0;
+            self.line_cb = 0;
+            self.counter_branch = None;
+            self.counter_method = None;
+        }
+
+        fn build_counters(&self) -> FileMetricCounters {
+            let (branches_found, branches_hit) = self
+                .counter_branch
+                .unwrap_or((self.line_mb.saturating_add(self.line_cb), self.line_cb));
+            let (functions_found, functions_hit) = self.counter_method.unwrap_or((0, 0));
+            FileMetricCounters {
+                branches_found,
+                branches_hit: branches_hit.min(branches_found),
+                functions_found,
+                functions_hit: functions_hit.min(functions_found),
+            }
+        }
+    }
+
+    fn flush_record(
+        out: &mut ParsedArtifact,
+        current: &mut Option<String>,
+        rec: &mut JacocoRecord,
+        budget: &mut EntryBudget,
+    ) {
+        if let Some(path) = current.take() {
+            let counters = rec.build_counters();
+            merge_file(
+                &mut out.lines,
+                path.clone(),
+                std::mem::take(&mut rec.lines),
+                budget,
+            );
+            if !counters.is_empty() && out.lines.contains_key(&path) {
+                out.counters.entry(path).or_default().merge_max(counters);
+            }
+        }
+        rec.clear();
+    }
+
+    let mut out = ParsedArtifact::default();
     let mut package = String::new();
     let mut current: Option<String> = None;
-    let mut lines = BTreeMap::new();
+    let mut rec = JacocoRecord::default();
     for piece in strip_xml_comments(text).split('<') {
         let trimmed = piece.trim();
         if strip_tag(trimmed, "package").is_some() {
+            flush_record(&mut out, &mut current, &mut rec, budget);
             package = xml_attr(trimmed, "name")
                 .map(decode_xml_entities)
                 .unwrap_or_default()
                 .replace('.', "/");
         } else if strip_tag(trimmed, "sourcefile").is_some() {
-            if let Some(path) = current.take() {
-                merge_file(&mut out, path, std::mem::take(&mut lines), budget);
-            }
+            flush_record(&mut out, &mut current, &mut rec, budget);
             let name = xml_attr(trimmed, "name")
                 .map(decode_xml_entities)
                 .unwrap_or_default();
@@ -5227,25 +5806,50 @@ fn parse_jacoco(
                 format!("{package}/{name}")
             };
             current = relativize_or_suffix(repo, &reported);
-        } else if current.is_some() && strip_tag(trimmed, "line").is_some() {
-            let ln = xml_attr(trimmed, "nr");
-            let ci = xml_attr(trimmed, "ci")
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
-            let mi = xml_attr(trimmed, "mi")
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
-            if ci.saturating_add(mi) == 0 {
-                continue;
-            }
-            if let Some(ln) = ln.and_then(|v| v.parse::<usize>().ok()) {
-                record_hit_unbudgeted(&mut lines, ln, ci);
+        } else if strip_tag(trimmed, "/sourcefile").is_some() {
+            // Flush on closing `</sourcefile>` so package- and report-level
+            // `<counter>` tags are never attributed to the last source file.
+            flush_record(&mut out, &mut current, &mut rec, budget);
+        } else if current.is_some() {
+            if let Some(rest) = strip_tag(trimmed, "line") {
+                let mb = xml_attr(rest, "mb")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let cb = xml_attr(rest, "cb")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                rec.line_mb = rec.line_mb.saturating_add(mb);
+                rec.line_cb = rec.line_cb.saturating_add(cb);
+
+                let ln = xml_attr(rest, "nr");
+                let ci = xml_attr(rest, "ci")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let mi = xml_attr(rest, "mi")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                if ci.saturating_add(mi) == 0 {
+                    continue;
+                }
+                if let Some(ln) = ln.and_then(|v| v.parse::<usize>().ok()) {
+                    record_hit_unbudgeted(&mut rec.lines, ln, ci);
+                }
+            } else if let Some(rest) = strip_tag(trimmed, "counter") {
+                let kind = xml_attr(rest, "type");
+                let missed = xml_attr(rest, "missed").and_then(|v| v.parse::<usize>().ok());
+                let covered = xml_attr(rest, "covered").and_then(|v| v.parse::<usize>().ok());
+                if let (Some(kind), Some(missed), Some(covered)) = (kind, missed, covered) {
+                    let total = missed.saturating_add(covered);
+                    if kind.eq_ignore_ascii_case("BRANCH") {
+                        rec.counter_branch = Some((total, covered));
+                    } else if kind.eq_ignore_ascii_case("METHOD") {
+                        rec.counter_method = Some((total, covered));
+                    }
+                }
             }
         }
     }
-    if let Some(path) = current.take() {
-        merge_file(&mut out, path, lines, budget);
-    }
+    flush_record(&mut out, &mut current, &mut rec, budget);
     out
 }
 
@@ -5486,13 +6090,44 @@ fn merge_into(
     exhausted
 }
 
-fn totals_of(map: &HashMap<String, BTreeMap<usize, u64>>) -> CoverageTotals {
+fn merge_counters_into(dest: &mut FileCounterMap, src: FileCounterMap, kept_lines: &FileHitMaps) {
+    for (path, counters) in src {
+        if counters.is_empty() || !kept_lines.contains_key(&path) {
+            continue;
+        }
+        dest.entry(path).or_default().merge_max(counters);
+    }
+}
+
+fn totals_of_with_counters(
+    map: &HashMap<String, BTreeMap<usize, u64>>,
+    counters: &FileCounterMap,
+) -> CoverageTotals {
     let found = map.values().map(|l| l.len()).sum();
     let hit = map
         .values()
         .map(|l| l.values().filter(|h| **h > 0).count())
         .sum();
-    CoverageTotals::from_counts(found, hit)
+    let mut branches_found = 0usize;
+    let mut branches_hit = 0usize;
+    let mut functions_found = 0usize;
+    let mut functions_hit = 0usize;
+    for path in map.keys() {
+        if let Some(c) = counters.get(path) {
+            branches_found = branches_found.saturating_add(c.branches_found);
+            branches_hit = branches_hit.saturating_add(c.branches_hit);
+            functions_found = functions_found.saturating_add(c.functions_found);
+            functions_hit = functions_hit.saturating_add(c.functions_hit);
+        }
+    }
+    CoverageTotals::from_all_counts(
+        found,
+        hit,
+        branches_found,
+        branches_hit,
+        functions_found,
+        functions_hit,
+    )
 }
 
 fn skip_source(path: &str) -> bool {
@@ -5780,29 +6415,65 @@ fn rel_parent_dir(rel: &str) -> String {
 /// Sorted by volume (lines found, descending) so the UI lists the dominant
 /// language first; ties break alphabetically for stable output.
 fn language_split(files: &[FileCoverageSummary]) -> Vec<CoverageLanguageSplit> {
+    struct LangAcc {
+        files: usize,
+        lines_found: usize,
+        lines_hit: usize,
+        branches_found: usize,
+        branches_hit: usize,
+        functions_found: usize,
+        functions_hit: usize,
+        color_hex: String,
+    }
     let mut order: Vec<String> = Vec::new();
-    // (files, lines_found, lines_hit, first-seen color)
-    let mut acc: HashMap<String, (usize, usize, usize, String)> = HashMap::new();
+    let mut acc: HashMap<String, LangAcc> = HashMap::new();
     for file in files {
         let entry = acc.entry(file.language.clone()).or_insert_with(|| {
             order.push(file.language.clone());
-            (0, 0, 0, file.color_hex.clone())
+            LangAcc {
+                files: 0,
+                lines_found: 0,
+                lines_hit: 0,
+                branches_found: 0,
+                branches_hit: 0,
+                functions_found: 0,
+                functions_hit: 0,
+                color_hex: file.color_hex.clone(),
+            }
         });
-        entry.0 += 1;
-        entry.1 += file.lines_found;
-        entry.2 += file.lines_hit;
+        entry.files += 1;
+        entry.lines_found = entry.lines_found.saturating_add(file.lines_found);
+        entry.lines_hit = entry.lines_hit.saturating_add(file.lines_hit);
+        entry.branches_found = entry.branches_found.saturating_add(file.branches_found);
+        entry.branches_hit = entry.branches_hit.saturating_add(file.branches_hit);
+        entry.functions_found = entry.functions_found.saturating_add(file.functions_found);
+        entry.functions_hit = entry.functions_hit.saturating_add(file.functions_hit);
     }
     let mut split: Vec<CoverageLanguageSplit> = order
         .into_iter()
         .map(|language| {
-            let (files, found, hit, color_hex) = acc[&language].clone();
+            let entry = &acc[&language];
+            let totals = CoverageTotals::from_all_counts(
+                entry.lines_found,
+                entry.lines_hit,
+                entry.branches_found,
+                entry.branches_hit,
+                entry.functions_found,
+                entry.functions_hit,
+            );
             CoverageLanguageSplit {
                 language,
-                color_hex,
-                files,
-                lines_found: found,
-                lines_hit: hit,
-                percentage: CoverageTotals::from_counts(found, hit).percentage,
+                color_hex: entry.color_hex.clone(),
+                files: entry.files,
+                lines_found: totals.lines_found,
+                lines_hit: totals.lines_hit,
+                percentage: totals.percentage,
+                branches_found: totals.branches_found,
+                branches_hit: totals.branches_hit,
+                branch_percentage: totals.branch_percentage,
+                functions_found: totals.functions_found,
+                functions_hit: totals.functions_hit,
+                function_percentage: totals.function_percentage,
             }
         })
         .collect();
@@ -12017,5 +12688,243 @@ mod mapping_tests {
         }"#;
         let report: CoverageReport = serde_json::from_str(report_json).unwrap();
         assert!(report.stale_files.is_empty());
+    }
+
+    #[test]
+    fn parse_lcov_extracts_authoritative_and_fallback_branch_function_counters() {
+        // Record 1: authoritative BRF/BRH and FNF/FNH take precedence over raw BRDA/FNDA
+        // (matches scripts/check-coverage-floor.mjs).
+        // Record 2: no summary tags — falls back to BRDA and FN/FNDA.
+        let lcov = "\
+TN:
+SF:src/authoritative.ts
+FN:1,alpha
+FN:10,beta
+FNDA:2,alpha
+FNDA:0,beta
+FNF:3
+FNH:2
+DA:1,2
+DA:2,0
+BRDA:2,0,0,1
+BRDA:2,0,1,0
+BRF:4
+BRH:3
+end_of_record
+SF:src/fallback.ts
+FN:1,one
+FN:5,two
+FNDA:1,one
+FNDA:0,two
+DA:1,1
+DA:5,0
+BRDA:2,0,0,1
+BRDA:2,0,1,-
+BRDA:2,0,2,0
+end_of_record
+";
+        let parsed =
+            parse_lcov_with_counters(lcov, Path::new("/repo"), &mut EntryBudget::new(1024));
+        let auth = parsed.counters.get("src/authoritative.ts").expect("auth");
+        assert_eq!(auth.branches_found, 4);
+        assert_eq!(auth.branches_hit, 3);
+        assert_eq!(auth.functions_found, 3);
+        assert_eq!(auth.functions_hit, 2);
+
+        let fb = parsed.counters.get("src/fallback.ts").expect("fallback");
+        assert_eq!(fb.branches_found, 3);
+        assert_eq!(fb.branches_hit, 1);
+        assert_eq!(fb.functions_found, 2);
+        assert_eq!(fb.functions_hit, 1);
+    }
+
+    #[test]
+    fn parse_cobertura_extracts_branch_conditions_and_methods() {
+        let xml = r#"<?xml version="1.0" ?>
+<coverage version="7.6">
+  <packages>
+    <package name="pkg">
+      <classes>
+        <class name="A" filename="src/service.py">
+          <methods>
+            <method name="init" signature="()">
+              <lines><line number="2" hits="1"/></lines>
+            </method>
+            <method name="unused" signature="()">
+              <lines><line number="8" hits="0"/></lines>
+            </method>
+          </methods>
+          <lines>
+            <line number="2" hits="1" branch="true" condition-coverage="50% (1/2)"/>
+            <line number="3" hits="1" branch="false"/>
+            <line number="8" hits="0" branch="true" condition-coverage="0% (0/2)"/>
+          </lines>
+        </class>
+      </classes>
+    </package>
+  </packages>
+</coverage>"#;
+        let parsed =
+            parse_cobertura_with_counters(xml, Path::new("/repo"), &mut EntryBudget::new(1024));
+        let c = parsed.counters.get("src/service.py").expect("service.py");
+        assert_eq!(c.branches_found, 4);
+        assert_eq!(c.branches_hit, 1);
+        assert_eq!(c.functions_found, 2);
+        assert_eq!(c.functions_hit, 1);
+    }
+
+    #[test]
+    fn parse_istanbul_extracts_branch_and_function_maps() {
+        let json = r#"{
+          "src/app.ts": {
+            "path": "src/app.ts",
+            "statementMap": { "0": { "start": { "line": 1 } }, "1": { "start": { "line": 2 } } },
+            "s": { "0": 1, "1": 0 },
+            "fnMap": { "0": { "name": "ok" }, "1": { "name": "miss" } },
+            "f": { "0": 3, "1": 0 },
+            "branchMap": { "0": { "type": "if" } },
+            "b": { "0": [2, 0, 1] }
+          }
+        }"#;
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        let parsed = parse_istanbul_value_with_counters(
+            &value,
+            Path::new("/repo"),
+            &mut EntryBudget::new(1024),
+        )
+        .expect("istanbul");
+        let c = parsed.counters.get("src/app.ts").expect("app.ts");
+        assert_eq!(c.branches_found, 3);
+        assert_eq!(c.branches_hit, 2);
+        assert_eq!(c.functions_found, 2);
+        assert_eq!(c.functions_hit, 1);
+    }
+
+    #[test]
+    fn parse_jacoco_extracts_sourcefile_branch_and_method_counters_without_package_leak() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<report name="demo">
+  <package name="com/example">
+    <sourcefile name="Calc.java">
+      <line nr="10" mi="0" ci="3" mb="1" cb="3"/>
+      <line nr="14" mi="2" ci="0" mb="2" cb="0"/>
+      <counter type="BRANCH" missed="3" covered="3"/>
+      <counter type="METHOD" missed="1" covered="2"/>
+    </sourcefile>
+    <counter type="BRANCH" missed="99" covered="1"/>
+    <counter type="METHOD" missed="88" covered="2"/>
+  </package>
+  <counter type="BRANCH" missed="500" covered="0"/>
+</report>"#;
+        let parsed =
+            parse_jacoco_with_counters(xml, Path::new("/repo"), &mut EntryBudget::new(1024));
+        let c = parsed
+            .counters
+            .get("com/example/Calc.java")
+            .expect("Calc.java");
+        assert_eq!(c.branches_found, 6);
+        assert_eq!(c.branches_hit, 3);
+        assert_eq!(c.functions_found, 3);
+        assert_eq!(c.functions_hit, 2);
+    }
+
+    #[test]
+    fn multi_artifact_merge_and_mixed_line_only_language_preserve_absent_metrics() {
+        let repo = git_repo();
+        write(
+            repo.path(),
+            "src/app.ts",
+            "export const a = 1;\nexport const b = 2;\n",
+        );
+        write(repo.path(), "pkg/main.go", "package main\nfunc main() {}\n");
+        // Two LCOV artifacts covering the same TS file with complementary branch/function hits.
+        write(
+            repo.path(),
+            "coverage/lcov.info",
+            "TN:\nSF:src/app.ts\nDA:1,1\nDA:2,0\nFNF:2\nFNH:1\nBRF:4\nBRH:1\nend_of_record\n",
+        );
+        write(
+            repo.path(),
+            "lcov.info",
+            "TN:\nSF:src/app.ts\nDA:1,0\nDA:2,1\nFNF:2\nFNH:2\nBRF:4\nBRH:3\nend_of_record\n",
+        );
+        // Line-only Go coverprofile.
+        write(
+            repo.path(),
+            "coverage.out",
+            "mode: set\npkg/main.go:1.1,2.1 1 1\n",
+        );
+
+        let report = CoverageScanner::scan(repo.path().to_str().unwrap()).expect("scan");
+
+        let ts_file = report
+            .files
+            .iter()
+            .find(|f| f.path == "src/app.ts")
+            .expect("src/app.ts");
+        assert_eq!(ts_file.branches_found, 4);
+        assert_eq!(ts_file.branches_hit, 3);
+        assert_eq!(ts_file.branch_percentage, Some(75.0));
+        assert_eq!(ts_file.functions_found, 2);
+        assert_eq!(ts_file.functions_hit, 2);
+        assert_eq!(ts_file.function_percentage, Some(100.0));
+
+        let go_file = report
+            .files
+            .iter()
+            .find(|f| f.path == "pkg/main.go")
+            .expect("pkg/main.go");
+        assert_eq!(go_file.branches_found, 0);
+        assert_eq!(go_file.branch_percentage, None);
+        assert_eq!(go_file.functions_found, 0);
+        assert_eq!(go_file.function_percentage, None);
+
+        let go_lang = report
+            .languages
+            .iter()
+            .find(|l| l.language == "Go")
+            .expect("Go language split");
+        assert_eq!(go_lang.branch_percentage, None);
+        assert_eq!(go_lang.function_percentage, None);
+
+        let ts_lang = report
+            .languages
+            .iter()
+            .find(|l| l.language == "TypeScript")
+            .expect("TypeScript language split");
+        assert_eq!(ts_lang.branch_percentage, Some(75.0));
+        assert_eq!(ts_lang.function_percentage, Some(100.0));
+
+        assert_eq!(report.overall.branches_found, 4);
+        assert_eq!(report.overall.branches_hit, 3);
+        assert_eq!(report.overall.branch_percentage, Some(75.0));
+        assert_eq!(report.overall.functions_found, 2);
+        assert_eq!(report.overall.functions_hit, 2);
+        assert_eq!(report.overall.function_percentage, Some(100.0));
+    }
+
+    #[test]
+    fn legacy_coverage_json_deserializes_with_default_branch_and_function_fields() {
+        let totals: CoverageTotals =
+            serde_json::from_str(r#"{"lines_found":10,"lines_hit":8,"percentage":80.0}"#)
+                .expect("legacy CoverageTotals");
+        assert_eq!(totals.branches_found, 0);
+        assert_eq!(totals.branch_percentage, None);
+        assert_eq!(totals.functions_found, 0);
+        assert_eq!(totals.function_percentage, None);
+
+        let file: FileCoverageSummary = serde_json::from_str(
+            r##"{"path":"src/a.rs","language":"Rust","lines_found":10,"lines_hit":8,"percentage":80.0,"color_hex":"#dea584"}"##,
+        )
+        .expect("legacy FileCoverageSummary");
+        assert_eq!(file.branches_found, 0);
+        assert_eq!(file.branch_percentage, None);
+
+        let lang: CoverageLanguageSplit = serde_json::from_str(
+            r##"{"language":"Rust","files":1,"lines_found":10,"lines_hit":8,"percentage":80.0,"color_hex":"#dea584"}"##,
+        )
+        .expect("legacy CoverageLanguageSplit");
+        assert_eq!(lang.functions_found, 0);
+        assert_eq!(lang.function_percentage, None);
     }
 }

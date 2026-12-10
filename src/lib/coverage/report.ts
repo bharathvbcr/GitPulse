@@ -1,4 +1,5 @@
 import { formatCoveragePercent } from "./format";
+import { summarizeCoverageDirectories } from "./explorer";
 import { formatCoverageDelta, formatThresholdPercent } from "./gates";
 import { coverageCommandMode } from "./scripts";
 import { observedTotal } from "../scan/limits";
@@ -15,6 +16,7 @@ import type {
 } from "./types";
 
 const MAX_FILES_LISTED = 30;
+const MAX_DIRECTORIES_LISTED = 15;
 const MAX_ARTIFACTS_LISTED = 40;
 const MAX_ISSUE_BODY_BYTES = 60 * 1024;
 const ISSUE_CLIP_NOTE = "\n\n[Waylode clipped this draft to stay below GitHub's body limit.]";
@@ -227,6 +229,37 @@ function appendGateEvaluationSection(
   }
 }
 
+function formatOptionalMetrics(source: {
+  branches_found?: number;
+  branches_hit?: number;
+  branch_percentage?: number | null;
+  functions_found?: number;
+  functions_hit?: number;
+  function_percentage?: number | null;
+} | undefined): string[] {
+  if (!source) return [];
+  const parts: string[] = [];
+  const branchesFound = safeCount(source.branches_found);
+  if (branchesFound > 0) {
+    const branchesHit = Math.min(safeCount(source.branches_hit), branchesFound);
+    const pct =
+      typeof source.branch_percentage === "number" && Number.isFinite(source.branch_percentage)
+        ? source.branch_percentage
+        : Math.round((branchesHit / branchesFound) * 1000) / 10;
+    parts.push(`${safePercent(pct)} (${branchesHit}/${branchesFound} branches)`);
+  }
+  const functionsFound = safeCount(source.functions_found);
+  if (functionsFound > 0) {
+    const functionsHit = Math.min(safeCount(source.functions_hit), functionsFound);
+    const pct =
+      typeof source.function_percentage === "number" && Number.isFinite(source.function_percentage)
+        ? source.function_percentage
+        : Math.round((functionsHit / functionsFound) * 1000) / 10;
+    parts.push(`${safePercent(pct)} (${functionsHit}/${functionsFound} functions)`);
+  }
+  return parts;
+}
+
 export function formatCoverageReport(
   report: CoverageReport,
   repoPath: string,
@@ -243,6 +276,7 @@ export function formatCoverageReport(
 
   const linesFound = safeCount(data.overall?.lines_found);
   const linesHit = Math.min(safeCount(data.overall?.lines_hit), linesFound);
+  const overallExtra = formatOptionalMetrics(data.overall);
   // "0.0% (0/0 lines)" is what a repo with no parsable artifact produced and
   // what a repo whose every line is uncovered produced — the same sentence for
   // "we could not measure" and "we measured, it is bad". Only the second is a
@@ -251,7 +285,9 @@ export function formatCoverageReport(
   let overall =
     linesFound === 0
       ? NO_COVERAGE_DATA
-      : `${safePercent(data.overall?.percentage)} (${linesHit}/${linesFound} lines)`;
+      : `${safePercent(data.overall?.percentage)} (${linesHit}/${linesFound} lines)${
+          overallExtra.length > 0 ? ` · ${overallExtra.join(" · ")}` : ""
+        }`;
   // A capped scan must say so in the same breath as its totals.
   if (data.truncated === true) overall += " [SCAN TRUNCATED — results partial]";
   // So must a run that only completed on narrower terms than it was asked for.
@@ -298,9 +334,30 @@ export function formatCoverageReport(
     out.push("", "PER-LANGUAGE");
     for (const lang of languageRows as CoverageLanguageSplit[]) {
       if (!lang || typeof lang !== "object") continue;
+      const langExtra = formatOptionalMetrics(lang);
       out.push(
         `${safeText(lang.language)}: ${safePercent(lang.percentage)} ` +
-          `(${safeCount(lang.lines_hit)}/${safeCount(lang.lines_found)} lines, ${safeCount(lang.files)} files)`,
+          `(${safeCount(lang.lines_hit)}/${safeCount(lang.lines_found)} lines, ${safeCount(lang.files)} files)` +
+          `${langExtra.length > 0 ? ` · ${langExtra.join(" · ")}` : ""}`,
+      );
+    }
+  }
+
+  const validFiles = (fileRows as FileCoverageSummary[]).filter(
+    (file): file is FileCoverageSummary => !!file && typeof file === "object" && typeof file.path === "string",
+  );
+  const directories = summarizeCoverageDirectories(validFiles, "coverage", "lines");
+  if (directories.length > 0) {
+    out.push(
+      "",
+      `LOWEST-COVERED DIRECTORIES (worst first, showing ${Math.min(directories.length, MAX_DIRECTORIES_LISTED)} of ${directories.length})`,
+    );
+    for (const dir of directories.slice(0, MAX_DIRECTORIES_LISTED)) {
+      const dirExtra = formatOptionalMetrics(dir);
+      out.push(
+        `${safeText(dir.path)}/ (${dir.fileCount} ${dir.fileCount === 1 ? "file" : "files"}): ` +
+          `${safePercent(dir.percentage)} (${dir.lines_hit}/${dir.lines_found} lines)` +
+          `${dirExtra.length > 0 ? ` · ${dirExtra.join(" · ")}` : ""}`,
       );
     }
   }
