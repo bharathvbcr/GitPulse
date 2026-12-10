@@ -79,6 +79,38 @@ it.each(["AGENTS.md", "CLAUDE.md"])("%s lists the five DevMap skills and all twe
   }
 });
 
+it.each(["AGENTS.md", "CLAUDE.md"])(
+  "%s documents local CI verification commands that match package.json scripts",
+  (name) => {
+    const guide = readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+      scripts?: Record<string, string>;
+    };
+    const scripts = pkg.scripts ?? {};
+
+    const requiredCommands = [
+      "bun run ci:local",
+      "bun run check",
+      "bun run test",
+      "cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
+      "cargo test --manifest-path src-tauri/Cargo.toml",
+    ];
+    for (const command of requiredCommands) {
+      expect(guide, `${name} omits ${command}`).toContain(command);
+    }
+    expect(guide, `${name} omits CONTRIBUTING.md link`).toContain("CONTRIBUTING.md");
+
+    const bunRunMatches = [...guide.matchAll(/\bbun run ([A-Za-z0-9:_-]+)/g)];
+    expect(bunRunMatches.length, `${name} should document bun run scripts`).toBeGreaterThanOrEqual(3);
+    for (const [, scriptName] of bunRunMatches) {
+      expect(
+        Object.prototype.hasOwnProperty.call(scripts, scriptName),
+        `package.json is missing script "${scriptName}" documented in ${name}`,
+      ).toBe(true);
+    }
+  },
+);
+
 // Antigravity loads only the first 24000 bytes of a skill body and `agy plugin
 // validate --strict` rejects a longer one, so the staged plugin bundle fails to
 // validate. The file size bounds the body size from above.

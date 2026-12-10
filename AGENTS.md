@@ -100,6 +100,19 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Local verification
+
+Run `bun run ci:local` for the full local CI gate before committing or opening a pull request. `scripts/ci-local.mjs` runs every local gate without stopping at the first failure so all issues surface in a single pass.
+
+Core targeted checks while iterating:
+
+- `bun run check` — Svelte and TypeScript checks (`svelte-check` and `tsc` on `tsconfig.node.json`)
+- `bun run test` — Vitest frontend unit, integration, and contract test suite
+- `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` — Rust linting with warnings treated as errors
+- `cargo test --manifest-path src-tauri/Cargo.toml` — Rust backend test suite
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full pre-commit verification table and specialized contract checks.
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.
