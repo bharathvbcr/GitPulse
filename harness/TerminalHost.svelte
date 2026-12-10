@@ -1,6 +1,7 @@
 <script lang="ts">
   import TerminalDock from "../src/lib/components/TerminalDock.svelte";
   import CodeViewer from "../src/lib/components/files/CodeViewer.svelte";
+  import { interfaceStore } from "../src/lib/stores/interfaceStore";
   import { repoStore } from "../src/lib/stores/repoStore";
   import { themeStore } from "../src/lib/stores/themeStore";
   const load = () => import("../src/lib/components/TerminalPanel.svelte");
@@ -33,7 +34,7 @@
       <button class="gp-btn" onclick={() => repoStore.activateTab(tab.id)}>Repository {tab.name}</button>
     {/each}
   </div>
-  <div class="flex-1 min-h-0 flex flex-col border border-border rounded-lg overflow-hidden">
+  <div class="relative flex-1 min-h-0 flex {$interfaceStore.terminalDockPosition === 'right' ? 'flex-row' : 'flex-col'} border border-border rounded-lg overflow-hidden">
     <!-- The view above the dock, in the shape App gives it: `.gp-view` around
          Work's 36px section bar and the surface under it. An expanded dock
          leaves this no room, and what is positioned inside it must not show

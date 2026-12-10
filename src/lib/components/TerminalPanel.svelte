@@ -5278,6 +5278,11 @@
     onToggleSessionList={toggleSessionList}
     {dockMode}
     onToggleDockMode={onToggleDockMode}
+    dockPosition={$interfaceStore.terminalDockPosition}
+    onToggleDockPosition={() =>
+      interfaceStore.setTerminalDockPosition(
+        $interfaceStore.terminalDockPosition === "right" ? "bottom" : "right",
+      )}
     canTabOptions={Boolean(activeId) && section === "shell"}
     tabOptionsOpen={tabOptions}
     onTabOptions={showTabOptions}

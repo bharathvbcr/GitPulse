@@ -12,13 +12,23 @@ import { clampPaneHeight, fitPaneHeight, type PaneBounds } from "../ui/paneHeigh
 export const TERMINAL_DOCK_MIN_HEIGHT = 200;
 export const TERMINAL_DOCK_MAX_HEIGHT = 2400;
 export const TERMINAL_DOCK_DEFAULT_HEIGHT = 280;
-/** Keyboard resize step for the dock separator (ArrowUp/ArrowDown). */
+export const TERMINAL_DOCK_MIN_WIDTH = 300;
+export const TERMINAL_DOCK_MAX_WIDTH = 2400;
+export const TERMINAL_DOCK_DEFAULT_WIDTH = 440;
+export const TERMINAL_DOCK_MIN_VIEW_WIDTH = 240;
+/** Keyboard resize step for the dock separator (ArrowUp/ArrowDown or ArrowLeft/ArrowRight). */
 export const TERMINAL_DOCK_RESIZE_STEP = 24;
 
 export const TERMINAL_DOCK_BOUNDS: PaneBounds = {
   min: TERMINAL_DOCK_MIN_HEIGHT,
   max: TERMINAL_DOCK_MAX_HEIGHT,
   fallback: TERMINAL_DOCK_DEFAULT_HEIGHT,
+};
+
+export const TERMINAL_DOCK_WIDTH_BOUNDS: PaneBounds = {
+  min: TERMINAL_DOCK_MIN_WIDTH,
+  max: TERMINAL_DOCK_MAX_WIDTH,
+  fallback: TERMINAL_DOCK_DEFAULT_WIDTH,
 };
 
 /**
@@ -87,4 +97,49 @@ export function renderedTerminalDockCssHeight(
 ): string {
   if (expanded) return terminalDockCssHeight(TERMINAL_DOCK_MAX_HEIGHT, 0);
   return terminalDockCssHeight(dragHeight !== null ? dragHeight : storedHeight);
+}
+
+/**
+ * Clamp a requested right-dock width to the supported range. A non-finite value
+ * falls back to the default; the rest is `clampPaneHeight`.
+ */
+export function clampTerminalDockWidth(px: number): number {
+  return clampPaneHeight(px, TERMINAL_DOCK_WIDTH_BOUNDS);
+}
+
+/**
+ * The widest right dock that still leaves the workspace view beside it usable.
+ */
+export function fitTerminalDockWidth(
+  requested: number,
+  containerWidth: number,
+  minViewWidth = TERMINAL_DOCK_MIN_VIEW_WIDTH,
+): number {
+  return fitPaneHeight(requested, containerWidth, minViewWidth, TERMINAL_DOCK_WIDTH_BOUNDS);
+}
+
+/**
+ * `fitTerminalDockWidth` as a CSS length, for the right-docked box's `width`.
+ *
+ * Mirrors `terminalDockCssHeight` on the horizontal axis so window resizes
+ * resolve width in one layout pass without a second PTY fit.
+ */
+export function terminalDockCssWidth(
+  requested: number,
+  minViewWidth = TERMINAL_DOCK_MIN_VIEW_WIDTH,
+): string {
+  const wanted = clampTerminalDockWidth(requested);
+  return `max(${TERMINAL_DOCK_MIN_WIDTH}px, min(${wanted}px, calc(100% - ${minViewWidth}px)))`;
+}
+
+/**
+ * The CSS width the right-docked box is given: the one owner of which source wins.
+ */
+export function renderedTerminalDockCssWidth(
+  expanded: boolean,
+  dragWidth: number | null,
+  storedWidth: number,
+): string {
+  if (expanded) return terminalDockCssWidth(TERMINAL_DOCK_MAX_WIDTH, 0);
+  return terminalDockCssWidth(dragWidth !== null ? dragWidth : storedWidth);
 }

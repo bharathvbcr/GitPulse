@@ -307,3 +307,63 @@ describe("DockHeader overflow menu", () => {
     expect(source).toContain("use:portal={\"body\"}");
   });
 });
+
+describe("DockHeader right-docked two-tier layout and placement toggle", () => {
+  it("renders a two-row header in right placement with always-visible repository context and section labels", () => {
+    const body = html({ dockPosition: "right", onClose: () => {} });
+    expect(tagOf(body, 'data-testid="dock-header"')).toContain('data-dock-header-layout="two-tier"');
+    expect(body).toContain('data-testid="dock-header-context-row"');
+    expect(body).toContain('data-testid="dock-header-sections-row"');
+    // Repository context and all four section labels stay visible (no @max-[34rem] collapse).
+    expect(tagOf(body, 'data-testid="terminal-checkout-pill"')).not.toContain("@max-[34rem]:hidden");
+    expect(body).toContain("gitpulse · feature-x · main");
+    for (const label of ["Shell", "Agents", "Console", "Explorer"]) {
+      expect(body).toContain(`<span>${label}</span>`);
+    }
+    expect(body).not.toContain("@max-[34rem]:sr-only");
+    // Hide button uses ChevronRight in right placement instead of ChevronDown.
+    expect(body).toContain("lucide-chevron-right");
+    expect(body).not.toContain("lucide-chevron-down");
+  });
+
+  it("shows column-oriented overlay tooltip copy in right placement", () => {
+    const rightOverlay = html({
+      dockPosition: "right",
+      dockMode: "overlay",
+      menuOpen: true,
+      onToggleDockMode: () => {},
+    });
+    expect(tagOf(rightOverlay, "data-terminal-dock-mode-toggle")).toContain(
+      "Give the dock its own column beside the view",
+    );
+    const bottomOverlay = html({
+      dockPosition: "bottom",
+      dockMode: "overlay",
+      menuOpen: true,
+      onToggleDockMode: () => {},
+    });
+    expect(tagOf(bottomOverlay, "data-terminal-dock-mode-toggle")).toContain(
+      "Give the dock its own row under the view",
+    );
+  });
+
+  it("offers Dock to right when at bottom and Dock to bottom when on the right", () => {
+    const bottomMenu = html({
+      dockPosition: "bottom",
+      menuOpen: true,
+      onToggleDockPosition: () => {},
+    });
+    expect(bottomMenu).toContain('data-testid="dock-menu-position-toggle"');
+    expect(bottomMenu).toContain("Dock to right");
+    expect(bottomMenu).not.toContain("Dock to bottom");
+
+    const rightMenu = html({
+      dockPosition: "right",
+      menuOpen: true,
+      onToggleDockPosition: () => {},
+    });
+    expect(rightMenu).toContain('data-testid="dock-menu-position-toggle"');
+    expect(rightMenu).toContain("Dock to bottom");
+    expect(rightMenu).not.toContain("Dock to right");
+  });
+});
