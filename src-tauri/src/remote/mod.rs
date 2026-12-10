@@ -21,6 +21,13 @@ pub mod workspace_broker;
 #[cfg(test)]
 mod tests;
 
+#[cfg(unix)]
+use crate::alerts::approval_broker::ApprovalBrokerServer;
+use crate::alerts::approval_broker::{
+    default_presence_provider, ApprovalBroker, TrustedApprovalKeyStore,
+    SOCKET_NAME as APPROVAL_BROKER_SOCKET,
+};
+use crate::alerts::control_plane::{ControlPlaneLock, ControlPlaneOwnerMode};
 use crate::runner::transport::supervisor::{DisconnectCause, MachineSupervisor};
 use config::{
     acquire_relay_lock, discover_trusted_repositories, evaluate_relay_gate, EffectiveRelayConfig,
@@ -42,10 +49,12 @@ use tokio::sync::{mpsc, watch};
 use tunnel::{
     approve_relay_enrollment, build_relay_http_client, fetch_pending_enrollments,
     fetch_signed_revocation_list, now_unix_ms, now_unix_secs, relay_ws_to_http_base,
-    run_host_tunnel_once, write_remote_approval_state, ControlPlaneEvent, EnrollmentApprover,
-    HostNoiseManager, HostTunnelParams, InboxSnapshotProvider, ReconnectBackoff, RelayWireMessage,
-    RemoteApprovalState, StaticInboxSnapshotProvider, TunnelSessionEnd,
+    run_host_tunnel_once, run_host_tunnel_once_with_refresh_interval, write_remote_approval_state,
+    ControlPlaneEvent, EnrollmentApprover, HostNoiseManager, HostTunnelParams,
+    InboxSnapshotProvider, ReconnectBackoff, RelayWireMessage, RemoteApprovalState,
+    StaticInboxSnapshotProvider, TunnelSessionEnd, DEFAULT_REVOCATION_REFRESH_INTERVAL,
 };
+
 /// Local Unix control socket filename under `<config_dir>/wayloded/` that
 /// accepts [`control_socket::RelayControlRequest`] (and bare
 /// `TakeoverPtydRequest`) JSON lines from Waylode Desktop.
@@ -207,6 +216,106 @@ pub async fn run_relay_runtime_with_components(
     handoff: Arc<PtydHandoffCoordinator>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> i32 {
+    run_relay_runtime_with_broker_keys(
+        config_dir,
+        effective,
+        trust,
+        revocations,
+        noise_mgr,
+        snapshot_provider,
+        handoff,
+        shutdown_rx,
+        Arc::new(TrustedApprovalKeyStore::new()),
+        DEFAULT_REVOCATION_REFRESH_INTERVAL,
+    )
+    .await
+}
+
+/// Synchronizes [`TrustedApprovalKeyStore`] with the pinned Account `IdentityKey`
+/// and the latest verified [`SignedRevocationList`] from [`RevocationCache`].
+pub fn sync_broker_trusted_keys(
+    broker_keys: &TrustedApprovalKeyStore,
+    rev_cache: &RevocationCache,
+    now_secs: i64,
+) {
+    broker_keys.set_identity_pub_ed25519(*rev_cache.identity_pub_ed25519());
+    if let Some(list) = rev_cache.current_list() {
+        if let Err(err) = broker_keys.install_revocation_list(list.clone(), now_secs) {
+            log::warn!(target: "wayloded", "broker revocation sync rejected: {err}");
+        }
+    }
+}
+
+/// Fetches the relay `SignedRevocationList` once with the shared relay HTTP
+/// client, ingests it into `revocations`, evicts revoked Noise sessions and
+/// re-synchronizes `broker_keys`. Returns `true` when a new list was accepted.
+async fn refresh_revocations_from_relay(
+    rev_http: &Result<(String, reqwest::Client), String>,
+    host_device_id: &str,
+    host_seed: &[u8; 32],
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+    broker_keys: &TrustedApprovalKeyStore,
+) -> bool {
+    let (http_base, http) = match rev_http {
+        Ok(pair) => pair,
+        Err(err) => {
+            log::warn!(target: "wayloded", "revocation refresh unavailable: {err}");
+            return false;
+        }
+    };
+    let list = match fetch_signed_revocation_list(http, http_base, host_device_id, host_seed).await
+    {
+        Ok(list) => list,
+        Err(err) => {
+            log::warn!(target: "wayloded", "revocation refresh failed: {err}");
+            return false;
+        }
+    };
+    let now_s = now_unix_secs();
+    let mut rev = revocations
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Err(err) = rev.update(list, now_s) {
+        log::warn!(target: "wayloded", "revocation refresh rejected: {err}");
+        return false;
+    }
+    sync_broker_trusted_keys(broker_keys, &rev, now_s);
+    let evicted = noise_mgr
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .evict_revoked(&rev);
+    if !evicted.is_empty() {
+        log::info!(target: "wayloded", "evicted revoked Noise sessions: {evicted:?}");
+    }
+    true
+}
+
+/// [`run_relay_runtime_with_components`] with an explicit
+/// [`TrustedApprovalKeyStore`] and SRL refresh interval (tests pass short
+/// intervals and inspect the key store).
+///
+/// On top of the tunnel loop this:
+/// - synchronizes `broker_keys` with the pinned `IdentityKey` and the verified SRL;
+/// - runs the local [`ApprovalBroker`] / `ApprovalBrokerServer` when it acquires
+///   `control-plane.lock`;
+/// - fetches the SRL from the relay when the cache is missing or stale, then
+///   polls it every `revocation_refresh_interval`, evicting revoked sessions and,
+///   once stale past TTL, dropping every Noise session and releasing remote
+///   approval holds to `ReleasedToNative { reason: "revocation_list_stale" }`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_relay_runtime_with_broker_keys(
+    config_dir: &Path,
+    effective: &EffectiveRelayConfig,
+    trust: &dyn TrustAnchorProvider,
+    revocations: Arc<Mutex<RevocationCache>>,
+    noise_mgr: Arc<Mutex<HostNoiseManager>>,
+    snapshot_provider: &dyn InboxSnapshotProvider,
+    handoff: Arc<PtydHandoffCoordinator>,
+    shutdown_rx: watch::Receiver<bool>,
+    broker_keys: Arc<TrustedApprovalKeyStore>,
+    revocation_refresh_interval: Duration,
+) -> i32 {
     let host_device_id = noise_mgr
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -250,9 +359,126 @@ pub async fn run_relay_runtime_with_components(
     #[cfg(not(unix))]
     let _ = (&handoff, &merged_shutdown_tx);
 
+    {
+        let rev = revocations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sync_broker_trusted_keys(&broker_keys, &rev, now_unix_secs());
+    }
+
+    // Run the local ApprovalBroker only when this daemon owns control-plane.lock.
+    let broker_sock = config_dir.join(APPROVAL_BROKER_SOCKET);
+    let cp_lock =
+        ControlPlaneLock::try_acquire(config_dir, ControlPlaneOwnerMode::Daemon, &broker_sock)
+            .ok()
+            .flatten();
+    let approval_broker = cp_lock.as_ref().map(|_| {
+        let broker = Arc::new(ApprovalBroker::new(
+            host_device_id.clone(),
+            config_dir.join("agent-mailbox"),
+            default_presence_provider(),
+            Arc::clone(&broker_keys),
+        ));
+        broker.set_remote_approval_active(true);
+        broker
+    });
+    #[cfg(unix)]
+    let broker_server = approval_broker.as_ref().and_then(|broker| {
+        ApprovalBrokerServer::bind_and_start(broker_sock.clone(), Arc::clone(broker)).ok()
+    });
+
+    // One relay HTTP client (`build_relay_http_client`) for SRL refreshes.
+    let rev_http = relay_ws_to_http_base(&effective.relay_url)
+        .and_then(|base| build_relay_http_client(&base).map(|client| (base, client)));
+    let host_seed = trust.host_device_ed25519_seed().ok();
+
+    // Fetch the SRL before the first tunnel when the cache is missing or stale.
+    if let Some(seed) = host_seed.as_ref() {
+        let stale = revocations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .should_bypass_remote_holds(now_unix_secs());
+        if stale {
+            refresh_revocations_from_relay(
+                &rev_http,
+                &host_device_id,
+                seed,
+                &revocations,
+                &noise_mgr,
+                &broker_keys,
+            )
+            .await;
+        }
+    }
+
+    // Background periodic SRL refresh + broker sync + fail-closed staleness guard.
+    let rev_task = host_seed.map(|seed| {
+        let rev_http = relay_ws_to_http_base(&effective.relay_url)
+            .and_then(|base| build_relay_http_client(&base).map(|client| (base, client)));
+        let dev_id = host_device_id.clone();
+        let rev_arc = Arc::clone(&revocations);
+        let mgr_arc = Arc::clone(&noise_mgr);
+        let keys_arc = Arc::clone(&broker_keys);
+        let broker_opt = approval_broker.clone();
+        let state_dir = config_dir.to_path_buf();
+        let mut rev_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + revocation_refresh_interval,
+                revocation_refresh_interval,
+            );
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = rev_shutdown.changed() => {
+                        if *rev_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let updated = refresh_revocations_from_relay(
+                            &rev_http,
+                            &dev_id,
+                            &seed,
+                            &rev_arc,
+                            &mgr_arc,
+                            &keys_arc,
+                        )
+                        .await;
+                        let is_stale = rev_arc
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .should_bypass_remote_holds(now_unix_secs());
+                        if is_stale {
+                            mgr_arc
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clear_sessions();
+                            if let Some(b) = &broker_opt {
+                                b.release_all_holds("revocation_list_stale");
+                                b.set_remote_approval_active(false);
+                            }
+                            let _ = write_remote_approval_state(
+                                &state_dir,
+                                &RemoteApprovalState::ReleasedToNative {
+                                    reason: "revocation_list_stale".into(),
+                                    updated_at_ms: now_unix_ms(),
+                                },
+                            );
+                        } else if updated {
+                            if let Some(b) = &broker_opt {
+                                b.set_remote_approval_active(true);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    });
+
     let params = HostTunnelParams {
         relay_url: effective.relay_url.clone(),
-        host_device_id,
+        host_device_id: host_device_id.clone(),
         state_dir: config_dir.to_path_buf(),
         after_epoch: 0,
         after_seq: 0,
@@ -273,7 +499,7 @@ pub async fn run_relay_runtime_with_components(
             break 0;
         }
 
-        let end = run_host_tunnel_once(
+        let end = run_host_tunnel_once_with_refresh_interval(
             &params,
             trust,
             &revocations,
@@ -281,7 +507,9 @@ pub async fn run_relay_runtime_with_components(
             snapshot_provider,
             None,
             None,
+            None,
             shutdown_rx.clone(),
+            revocation_refresh_interval,
         )
         .await;
 
@@ -301,6 +529,10 @@ pub async fn run_relay_runtime_with_components(
                     target: "wayloded",
                     "relay closed with 4003 (revoked/downgraded): {reason}; remote holds released"
                 );
+                if let Some(b) = &approval_broker {
+                    b.release_all_holds("relay_close_4003");
+                    b.set_remote_approval_active(false);
+                }
                 break EXIT_CODE_FREE_OR_DISABLED;
             }
             TunnelSessionEnd::KeychainLocked(reason) => {
@@ -308,6 +540,10 @@ pub async fn run_relay_runtime_with_components(
                     target: "wayloded",
                     "trust anchor/keychain locked during relay session: {reason}; remote holds released"
                 );
+                if let Some(b) = &approval_broker {
+                    b.release_all_holds("keychain_locked");
+                    b.set_remote_approval_active(false);
+                }
                 break EXIT_CODE_FREE_OR_DISABLED;
             }
             TunnelSessionEnd::GoingAway(reason) => {
@@ -357,6 +593,10 @@ pub async fn run_relay_runtime_with_components(
                 }
             }
             TunnelSessionEnd::RevocationStale => {
+                if let Some(b) = &approval_broker {
+                    b.release_all_holds("revocation_list_stale");
+                    b.set_remote_approval_active(false);
+                }
                 let delay = backoff.next_delay();
                 log::warn!(
                     target: "wayloded",
@@ -366,6 +606,26 @@ pub async fn run_relay_runtime_with_components(
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {
                         try_load_cached_revocations(config_dir, &revocations);
+                        let refreshed = match host_seed.as_ref() {
+                            Some(seed) => {
+                                refresh_revocations_from_relay(
+                                    &rev_http,
+                                    &params.host_device_id,
+                                    seed,
+                                    &revocations,
+                                    &noise_mgr,
+                                    &broker_keys,
+                                )
+                                .await
+                            }
+                            None => false,
+                        };
+                        if refreshed {
+                            if let Some(b) = &approval_broker {
+                                b.set_remote_approval_active(true);
+                            }
+                            backoff.reset();
+                        }
                     }
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
@@ -385,8 +645,16 @@ pub async fn run_relay_runtime_with_components(
     };
 
     shutdown_forwarder.abort();
+    if let Some(task) = rev_task {
+        task.abort();
+    }
     #[cfg(unix)]
     drop(control_server);
+    #[cfg(unix)]
+    if let Some(mut srv) = broker_server {
+        srv.shutdown();
+    }
+    drop(cp_lock);
 
     exit_code
 }
@@ -804,7 +1072,26 @@ pub fn run_relay_with_trust_anchor(
     rt.block_on(async move {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let signal_task = tokio::spawn(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{signal, SignalKind};
+                let mut sigterm = signal(SignalKind::terminate()).ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = async {
+                        match sigterm.as_mut() {
+                            Some(s) => {
+                                let _ = s.recv().await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+            }
             let _ = shutdown_tx.send(true);
         });
         let exit_code = run_relay_runtime_with_components(

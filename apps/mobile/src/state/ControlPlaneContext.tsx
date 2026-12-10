@@ -27,6 +27,7 @@ import {
   createNoiseRelayTransport,
   type PairedRelayHost,
 } from "../client/noiseRelayTransport";
+import { createSecureRevocationVersionStore } from "../client/revocationStore";
 import {
   enrollMobileDevice,
   type PairingStatus,
@@ -410,6 +411,12 @@ export function ControlPlaneProvider({
   const activeRelayWsUrl = pairedHostState?.relayUrl ?? relayWsBaseUrl;
   assertSecureRelayUrl(activeRelayWsUrl);
 
+  const revocationVersionStore = useMemo(() => createSecureRevocationVersionStore(), []);
+
+  const accountKey =
+    pairedHostState?.accountId ??
+    (pairedHostState ? `host:${pairedHostState.hostId}` : undefined);
+
   const relayTransport = useMemo(
     () =>
       createNoiseRelayTransport({
@@ -417,8 +424,12 @@ export function ControlPlaneProvider({
         getDeviceId: () => deviceIdRef.current,
         getPairedHost: () => pairedHostRef.current,
         getHostEpoch: () => hostEpochRef.current,
+        getAccountKey: () =>
+          pairedHostRef.current?.accountId ??
+          (pairedHostRef.current ? `host:${pairedHostRef.current.hostId}` : `device:${deviceIdRef.current}`),
+        revocationVersionStore,
       }),
-    [activeRelayWsUrl],
+    [activeRelayWsUrl, revocationVersionStore],
   );
 
   const client = useMemo(
@@ -426,9 +437,11 @@ export function ControlPlaneProvider({
       new ControlPlaneClient({
         relayWsBaseUrl: activeRelayWsUrl,
         deviceId: deviceKeys?.device_id ?? "mobile-pending",
+        accountKey,
         transport: relayTransport,
+        revocationVersionStore,
       }),
-    [activeRelayWsUrl, deviceKeys?.device_id, relayTransport],
+    [activeRelayWsUrl, deviceKeys?.device_id, accountKey, relayTransport, revocationVersionStore],
   );
 
   const [state, setState] = useState<ControlPlaneState>(() => client.getState());
@@ -539,6 +552,7 @@ export function ControlPlaneProvider({
               getDeviceId: () => deviceIdRef.current,
               getPairedHost: () => pairedHostRef.current,
               getHostEpoch: () => hostEpochRef.current,
+              revocationVersionStore,
             });
 
       if (!enrollmentTransport.fetchJson) {
@@ -605,7 +619,7 @@ export function ControlPlaneProvider({
         }
       }
     },
-    [activeRelayWsUrl, deviceKeys, relayTransport, storage],
+    [activeRelayWsUrl, deviceKeys, relayTransport, revocationVersionStore, storage],
   );
 
   const unpairHost = useCallback(async () => {

@@ -640,6 +640,10 @@ impl RevocationCache {
         self.current_version
     }
 
+    pub fn current_list(&self) -> Option<&SignedRevocationList> {
+        self.current_list.as_ref()
+    }
+
     /// Ingests a freshly fetched [`SignedRevocationList`] via
     /// `waylode_protocol::crypto::verify_revocation_list`, enforcing strict
     /// Ed25519 verification, monotonic version progression, and expiry bounds.

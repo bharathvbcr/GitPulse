@@ -101,6 +101,9 @@ pub const RECONNECT_BACKOFF_MIN: Duration = Duration::from_millis(250);
 /// Maximum reconnect backoff delay (`15s`).
 pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(15);
 
+/// Default interval between periodic SRL refresh & staleness checks inside an active host tunnel.
+pub const DEFAULT_REVOCATION_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Maximum per-epoch cached msg1 digests in [`EpochHandshakeReplayGuard`].
 const MSG1_REPLAY_GUARD_CAPACITY: usize = 256;
 
@@ -1198,6 +1201,16 @@ impl HostNoiseManager {
         })
     }
 
+    /// Drops all active Noise sessions (used when failing closed on stale SRL).
+    pub fn clear_sessions(&mut self) {
+        self.sessions.clear();
+    }
+
+    /// Returns the number of active paired Noise sessions.
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
     /// Encrypts a [`ControlPlaneEvent`] into `GPTF` v1 [`OuterFrame`]s for
     /// every active paired mobile session using `TunnelSession::encrypt`.
     pub fn broadcast_event(
@@ -1259,17 +1272,33 @@ impl HostNoiseManager {
     }
 
     /// Decrypts an inbound `GPTF` v1 [`OuterFrame`] from `frame.from_device`
-    /// via `TunnelSession::decrypt` (1024-bit sliding replay window + Poly1305 AEAD).
+    /// via `TunnelSession::decrypt` (1024-bit sliding replay window + Poly1305 AEAD),
+    /// failing closed if `revocations` is stale past `DEFAULT_REVOCATION_STALE_TTL`.
     pub fn open_from_mobile(
         &mut self,
         frame: &OuterFrame,
         revocations: &RevocationCache,
+    ) -> Result<ControlPlaneEvent, ProtocolError> {
+        self.open_from_mobile_at(frame, revocations, now_unix_secs())
+    }
+
+    /// Deterministic timestamp variant of [`Self::open_from_mobile`].
+    pub fn open_from_mobile_at(
+        &mut self,
+        frame: &OuterFrame,
+        revocations: &RevocationCache,
+        now_secs: i64,
     ) -> Result<ControlPlaneEvent, ProtocolError> {
         if frame.v != GPTF_VERSION {
             return Err(ProtocolError::Malformed(format!(
                 "unsupported GPTF version {}",
                 frame.v
             )));
+        }
+        if revocations.is_stale(now_secs) {
+            return Err(ProtocolError::Expired(
+                "revocation list missing or stale past TTL; failing closed".into(),
+            ));
         }
         if revocations.is_revoked(&frame.from_device) {
             self.sessions.remove(&frame.from_device);
@@ -1594,9 +1623,40 @@ pub async fn run_host_tunnel_once_with_tickets(
     noise_mgr: &Arc<Mutex<HostNoiseManager>>,
     snapshot_provider: &dyn InboxSnapshotProvider,
     inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
+    outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
+    ticket_opened_rx: Option<&mut broadcast::Receiver<ApprovalTicketSummary>>,
+    shutdown: watch::Receiver<bool>,
+) -> TunnelSessionEnd {
+    run_host_tunnel_once_with_refresh_interval(
+        params,
+        trust,
+        revocations,
+        noise_mgr,
+        snapshot_provider,
+        inbound_tx,
+        outbound_rx,
+        ticket_opened_rx,
+        shutdown,
+        DEFAULT_REVOCATION_REFRESH_INTERVAL,
+    )
+    .await
+}
+
+/// Same as [`run_host_tunnel_once_with_tickets`] with an explicit periodic SRL
+/// refresh/staleness interval (used by tests to exercise TTL expiry without
+/// waiting 60 seconds).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_host_tunnel_once_with_refresh_interval(
+    params: &HostTunnelParams,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+    snapshot_provider: &dyn InboxSnapshotProvider,
+    inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
     mut outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
     mut ticket_opened_rx: Option<&mut broadcast::Receiver<ApprovalTicketSummary>>,
     mut shutdown: watch::Receiver<bool>,
+    revocation_refresh_interval: Duration,
 ) -> TunnelSessionEnd {
     match trust.keychain_status() {
         KeychainStatus::KeychainLocked { reason } => {
@@ -1755,6 +1815,16 @@ pub async fn run_host_tunnel_once_with_tickets(
     let read_deadline = tokio::time::sleep(read_timeout);
     tokio::pin!(read_deadline);
 
+    // Periodic in-tunnel SRL refresh & staleness guard, using the single relay
+    // HTTP client (`build_relay_http_client`, preconfigured rustls).
+    let rev_http = relay_ws_to_http_base(&params.relay_url)
+        .and_then(|base| build_relay_http_client(&base).map(|client| (base, client)));
+    let mut rev_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + revocation_refresh_interval,
+        revocation_refresh_interval,
+    );
+    rev_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
@@ -1774,6 +1844,60 @@ pub async fn run_host_tunnel_once_with_tickets(
                 let _ = ws_sink.send(Message::Close(None)).await;
                 release_remote_approvals(&params.state_dir, "ws_heartbeat_timeout");
                 return TunnelSessionEnd::TransportError("ws heartbeat timeout".into());
+            }
+            _ = rev_interval.tick() => {
+                let fetched = match &rev_http {
+                    Ok((http_base, http)) => {
+                        fetch_signed_revocation_list(
+                            http,
+                            http_base,
+                            &params.host_device_id,
+                            &seed,
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err.clone()),
+                };
+                match fetched {
+                    Ok(list) => {
+                        let now_s = now_unix_secs();
+                        let mut rev = revocations
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Err(err) = rev.update(list, now_s) {
+                            log::warn!(target: "wayloded", "periodic SRL update rejected: {err}");
+                        } else {
+                            let mut mgr = noise_mgr
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let evicted = mgr.evict_revoked(&rev);
+                            if !evicted.is_empty() {
+                                log::info!(
+                                    target: "wayloded",
+                                    "evicted revoked Noise sessions: {evicted:?}"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!(target: "wayloded", "periodic SRL refresh failed: {err}");
+                    }
+                }
+                let is_stale = {
+                    let rev = revocations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    rev.should_bypass_remote_holds(now_unix_secs())
+                };
+                if is_stale {
+                    noise_mgr
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear_sessions();
+                    let _ = ws_sink.send(Message::Close(None)).await;
+                    release_remote_approvals(&params.state_dir, "revocation_list_stale");
+                    return TunnelSessionEnd::RevocationStale;
+                }
             }
             maybe_out = async {
                 match outbound_rx.as_mut() {
@@ -2121,15 +2245,31 @@ pub async fn run_host_tunnel_once_with_tickets(
                                                 }
                                                 continue;
                                             }
-                                            let opened = {
+                                            let (opened, stale_now) = {
                                                 let rev = revocations
                                                     .lock()
                                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                                 let mut mgr = noise_mgr
                                                     .lock()
                                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                                mgr.open_from_mobile(&outer, &rev)
+                                                let res = mgr.open_from_mobile(&outer, &rev);
+                                                let stale = rev.should_bypass_remote_holds(now_unix_secs());
+                                                (res, stale)
                                             };
+                                            if stale_now && matches!(opened, Err(ProtocolError::Expired(_))) {
+                                                // Mid-session SRL staleness: fail closed, drop every
+                                                // Noise session and release holds to native prompts.
+                                                noise_mgr
+                                                    .lock()
+                                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                    .clear_sessions();
+                                                let _ = ws_sink.send(Message::Close(None)).await;
+                                                release_remote_approvals(
+                                                    &params.state_dir,
+                                                    "revocation_list_stale",
+                                                );
+                                                return TunnelSessionEnd::RevocationStale;
+                                            }
                                             if let Ok(event) = opened {
                                                 if let ControlPlaneEvent::Ping { ts_ms } = &event {
                                                     let pong_frame = {

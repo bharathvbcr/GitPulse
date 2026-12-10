@@ -22,6 +22,7 @@ import {
   type SignedSteeringConfirm,
 } from "../src/protocol/types";
 import { resolveVerifiedHostId } from "../src/state/ControlPlaneContext";
+import { createMemoryRevocationVersionStore } from "../src/client/revocationStore";
 
 const MOBILE_ROOT = path.resolve(__dirname, "..");
 
@@ -91,6 +92,10 @@ function createControllableHarness(options?: {
   const client = new ControlPlaneClient({
     relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
     deviceId: "ios-device-1",
+    // Test-only SRL verifier; the real client verifies through native waylode-crypto.
+    revocationVersionStore: createMemoryRevocationVersionStore(),
+    verifyRevocationList: async (params) =>
+      (JSON.parse(params.revocations_json) as { version: number }).version,
     mutationTimeoutMs: options?.mutationTimeoutMs ?? 15_000,
     now: () => 1_700_000_000_000,
     random: () => 0.5,
@@ -382,6 +387,7 @@ describe("Unified host-confirmed mutation state machine", () => {
         identity_sig_b64: "sig==",
       },
     });
+    await client.flushPendingRevocationChecks();
     expect(client.getState().pairedDevices[0]?.revoked).toBe(true);
   });
 

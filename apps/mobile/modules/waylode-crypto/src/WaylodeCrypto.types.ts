@@ -272,6 +272,12 @@ export interface VerifyApprovalDecisionParams {
   readonly now_sec: number;
 }
 
+export interface VerifyRevocationListParams {
+  readonly revocations_json: string;
+  readonly min_revocation_version: number;
+  readonly now_sec: number;
+}
+
 export interface TunnelInitiatorParams {
   readonly remote_cert_json: string;
   readonly revocations_json: string;
@@ -332,6 +338,9 @@ export interface NativeWaylodeCryptoBinding {
   ): Promise<NativeStopSheetOutcome>;
   signDenyDecision(request: DenyOnlySignRequest): Promise<SignedApprovalDecision>;
   verifyApprovalDecision(params: VerifyApprovalDecisionParams): Promise<ApprovalDecisionKind>;
+  verifyRevocationList(params: VerifyRevocationListParams): Promise<number>;
+  getMinRevocationVersion?(accountKey: string): Promise<number>;
+  setMinRevocationVersion?(accountKey: string, version: number): Promise<void>;
   authenticateBiometricStepUp(reason: string): Promise<BiometricStepUpResult>;
 }
 
