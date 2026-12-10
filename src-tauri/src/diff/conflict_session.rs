@@ -4,17 +4,20 @@
 
 use super::conflict::{ConflictDocument, ConflictResolutionChoice, ConflictResolver, FileSegment};
 use crate::engine::git_cli::{
-    git, git_captured_with_stdin, git_text, git_with_index, git_with_stdin, resolve_git_dir,
-    sandbox_join, validate_repo,
+    git, git_captured, git_captured_with_stdin, git_text, git_with_index, git_with_stdin,
+    read_objects_batch, resolve_git_dir, sandbox_join, validate_repo, BatchObject,
 };
 use crate::engine::git_writer::{absent_oid_for_len, repo_mutation_lock};
 use crate::engine::land_proposals::{self, ConflictFileKey};
+use crate::engine::process::MAX_OUTPUT_BYTES;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
@@ -694,6 +697,24 @@ thread_local! {
 const LINK_LIMITATION: &str =
     "This conflict involves a symbolic link, which Waylode cannot write into a Windows working tree. Choose a side that is not a link, or resolve and stage the link externally.";
 
+fn merged_regular_mode_from_entries(stages: &[land_proposals::MergeStageEntry]) -> Option<&str> {
+    let mode_of = |number: u8| {
+        stages
+            .iter()
+            .find(|stage| stage.stage == number)
+            .map(|stage| stage.mode.as_str())
+            .filter(|mode| matches!(*mode, "100644" | "100755"))
+    };
+    match (mode_of(2), mode_of(3)) {
+        (Some(ours), Some(theirs)) if ours != theirs => match mode_of(1) {
+            Some(base) if base == ours => Some(theirs),
+            _ => Some(ours),
+        },
+        (Some(mode), _) | (None, Some(mode)) => Some(mode),
+        (None, None) => None,
+    }
+}
+
 /// The regular-file mode Git would record for a merge of the two sides: the
 /// side that changed it from the base wins, and ours wins when both changed it
 /// (or there is no base). A side that is absent or not a regular file abstains.
@@ -1129,35 +1150,281 @@ pub struct ResolvedProposalTree {
 
 const PROPOSAL_INDEX_FLAGS: [&str; 4] =
     ["-c", "core.fsmonitor=false", "-c", "core.splitIndex=false"];
+const STAGE_HYDRATE_MAX_BYTES: u64 = 128 * 1024;
+const STAGE_BATCH_BYTE_BUDGET: usize = 48 * 1024 * 1024;
+const STAGE_BATCH_HEADER_OVERHEAD: usize = 128;
+const DIFF_CHECK_PATHSPEC_CHUNK: usize = 256;
+const HASH_OBJECT_MAX_WORKERS: usize = 4;
 
-fn hydrate_conflict_stages(
+fn parse_marker_size_attr(value: &str) -> Result<usize, CommandError> {
+    if matches!(value, "unspecified" | "unset" | "set") {
+        return Ok(7);
+    }
+    value
+        .parse()
+        .map_err(|_| "Invalid conflict-marker-size attribute".into())
+}
+
+fn batch_check_attrs(
     repo: &Path,
-    raw_stages: &[land_proposals::MergeStageEntry],
-) -> Result<Vec<ConflictStage>, CommandError> {
-    let mut stages = Vec::with_capacity(raw_stages.len());
-    for entry in raw_stages {
-        let mut stage = ConflictStage {
-            stage: entry.stage,
-            mode: entry.mode.clone(),
-            oid: entry.oid.clone(),
-            size: 0,
-            text: None,
-        };
-        if stage.mode != "160000" {
-            stage.size = git_text(repo, &["cat-file", "-s", &stage.oid])?
-                .trim()
-                .parse()
-                .map_err(|_| "Invalid Git object size")?;
-            if stage.size <= 128 * 1024 {
-                let bytes = git(repo, &["cat-file", "blob", &stage.oid])?;
-                if !bytes.contains(&0) {
-                    stage.text = String::from_utf8(bytes).ok();
+    paths: &[&str],
+    attrs: &[&str],
+) -> Result<HashMap<String, HashMap<String, String>>, CommandError> {
+    if paths.is_empty() || attrs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut stdin_buf = Vec::new();
+    for path in paths {
+        stdin_buf.extend_from_slice(path.as_bytes());
+        stdin_buf.push(0);
+    }
+    let mut args: Vec<&str> = Vec::with_capacity(3 + attrs.len());
+    args.extend(["check-attr", "-z", "--stdin"]);
+    args.extend(attrs.iter().copied());
+    let run =
+        git_captured_with_stdin(repo, &args, &stdin_buf)?.require_complete("git check-attr")?;
+    if !run.success {
+        return Err(format!(
+            "git check-attr failed: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        )
+        .into());
+    }
+
+    let fields: Vec<&[u8]> = run.stdout.split(|&b| b == 0).collect();
+    let expected_triples = paths.len().saturating_mul(attrs.len());
+    if fields.len() != expected_triples.saturating_mul(3).saturating_add(1)
+        || !fields.last().is_some_and(|tail| tail.is_empty())
+    {
+        return Err("Could not determine the repository's git attributes".into());
+    }
+
+    let mut result: HashMap<String, HashMap<String, String>> = HashMap::with_capacity(paths.len());
+    for triple in fields[..expected_triples * 3].chunks_exact(3) {
+        let path = std::str::from_utf8(triple[0])
+            .map_err(|e| format!("Invalid UTF-8 in check-attr path: {e}"))?;
+        let attr = std::str::from_utf8(triple[1])
+            .map_err(|e| format!("Invalid UTF-8 in check-attr name: {e}"))?;
+        let value = std::str::from_utf8(triple[2])
+            .map_err(|e| format!("Invalid UTF-8 in check-attr value: {e}"))?;
+        result
+            .entry(path.to_string())
+            .or_default()
+            .insert(attr.to_string(), value.to_string());
+    }
+    Ok(result)
+}
+
+#[derive(Default)]
+struct RepoEolConfig {
+    autocrlf: String,
+    eol: String,
+}
+
+fn read_repo_eol_config(repo: &Path) -> Result<RepoEolConfig, CommandError> {
+    let run = git_captured(repo, &["config", "--get-regexp", r"^core\.(autocrlf|eol)$"])?
+        .require_complete("git config")?;
+    if run.status_code == 1 {
+        return Ok(RepoEolConfig::default());
+    }
+    if !run.success {
+        return Err(format!(
+            "git config failed: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        )
+        .into());
+    }
+    let mut cfg = RepoEolConfig::default();
+    let text = String::from_utf8_lossy(&run.stdout);
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let (key, val) = line.split_once(' ').unwrap_or((line, "true"));
+        if key.eq_ignore_ascii_case("core.autocrlf") {
+            cfg.autocrlf = val.trim().to_string();
+        } else if key.eq_ignore_ascii_case("core.eol") {
+            cfg.eol = val.trim().to_string();
+        }
+    }
+    Ok(cfg)
+}
+
+fn path_has_clean_or_eol_transform(
+    attrs: Option<&HashMap<String, String>>,
+    eol_config: &RepoEolConfig,
+) -> bool {
+    let attr = |name: &str| -> &str {
+        attrs
+            .and_then(|map| map.get(name))
+            .map(String::as_str)
+            .unwrap_or("unspecified")
+    };
+    let is_active = |val: &str| !matches!(val, "unspecified" | "unset");
+
+    if is_active(attr("filter"))
+        || is_active(attr("ident"))
+        || is_active(attr("working-tree-encoding"))
+        || is_active(attr("eol"))
+        || is_active(attr("crlf"))
+        || is_active(attr("text"))
+    {
+        return true;
+    }
+
+    if attr("text") == "unset" {
+        return false;
+    }
+
+    let autocrlf_active =
+        !eol_config.autocrlf.is_empty() && !eol_config.autocrlf.eq_ignore_ascii_case("false");
+    let eol_active = !eol_config.eol.is_empty();
+    autocrlf_active || eol_active
+}
+
+fn batch_hydrate_conflict_stages(
+    repo: &Path,
+    conflicts: &[land_proposals::ExtractedConflictFile],
+) -> Result<Vec<Vec<ConflictStage>>, CommandError> {
+    let mut unique_oids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for conflict in conflicts {
+        for entry in &conflict.stages {
+            if entry.mode == "160000" {
+                continue;
+            }
+            let lower = entry.oid.to_ascii_lowercase();
+            if seen.insert(lower.clone()) {
+                unique_oids.push(lower);
+            }
+        }
+    }
+
+    let mut sizes: HashMap<String, u64> = HashMap::with_capacity(unique_oids.len());
+    let mut texts: HashMap<String, Option<String>> = HashMap::new();
+
+    if !unique_oids.is_empty() {
+        let mut query = String::new();
+        for oid in &unique_oids {
+            query.push_str(oid);
+            query.push('\n');
+        }
+        let check_run = git_captured_with_stdin(
+            repo,
+            &[
+                "cat-file",
+                "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+            ],
+            query.as_bytes(),
+        )?
+        .require_complete("git cat-file --batch-check")?;
+        if !check_run.success {
+            return Err(format!(
+                "git cat-file --batch-check failed: {}",
+                String::from_utf8_lossy(&check_run.stderr).trim()
+            )
+            .into());
+        }
+
+        let stdout = String::from_utf8_lossy(&check_run.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        if lines.len() != unique_oids.len() {
+            return Err("git cat-file --batch-check returned unexpected line count".into());
+        }
+
+        let mut to_fetch: Vec<(String, usize)> = Vec::new();
+        for (expected_oid, line) in unique_oids.iter().zip(lines) {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            match parts.as_slice() {
+                [oid, _obj_type, size_str] if oid == expected_oid => {
+                    let size: u64 = size_str.parse().map_err(|_| "Invalid Git object size")?;
+                    sizes.insert((*oid).to_string(), size);
+                    if size <= STAGE_HYDRATE_MAX_BYTES {
+                        to_fetch.push(((*oid).to_string(), size as usize));
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "Failed reading stage object metadata for {expected_oid}: {line}"
+                    )
+                    .into());
                 }
             }
         }
-        stages.push(stage);
+
+        // Pack small stage blobs into chunks safely below MAX_OUTPUT_BYTES.
+        let mut chunks: Vec<Vec<String>> = Vec::new();
+        let mut current: Vec<String> = Vec::new();
+        let mut current_bytes: usize = 0;
+        for (oid, size) in to_fetch {
+            let cost = size.saturating_add(STAGE_BATCH_HEADER_OVERHEAD);
+            if !current.is_empty() && current_bytes.saturating_add(cost) > STAGE_BATCH_BYTE_BUDGET {
+                chunks.push(std::mem::take(&mut current));
+                current_bytes = 0;
+            }
+            current.push(oid);
+            current_bytes = current_bytes.saturating_add(cost);
+        }
+        if !current.is_empty() {
+            chunks.push(current);
+        }
+
+        for chunk in chunks {
+            let answers = read_objects_batch(
+                repo,
+                &chunk,
+                BatchObject {
+                    kind: "blob",
+                    noun: "conflict stage blob",
+                },
+                MAX_OUTPUT_BYTES,
+                &|bytes| {
+                    if bytes.contains(&0) {
+                        None
+                    } else {
+                        std::str::from_utf8(bytes).ok().map(str::to_string)
+                    }
+                },
+            );
+            for oid in chunk {
+                let text = answers
+                    .get(&oid)
+                    .ok_or_else(|| format!("Missing batch answer for stage blob {oid}"))?
+                    .clone()?;
+                texts.insert(oid, text);
+            }
+        }
     }
-    Ok(stages)
+
+    let mut all_stages = Vec::with_capacity(conflicts.len());
+    for conflict in conflicts {
+        let mut stages = Vec::with_capacity(conflict.stages.len());
+        for entry in &conflict.stages {
+            let lower = entry.oid.to_ascii_lowercase();
+            let (size, text) = if entry.mode == "160000" {
+                (0, None)
+            } else {
+                let size = *sizes
+                    .get(&lower)
+                    .ok_or_else(|| format!("Missing stage object size for {}", entry.oid))?;
+                let text = if size <= STAGE_HYDRATE_MAX_BYTES {
+                    texts.get(&lower).cloned().flatten()
+                } else {
+                    None
+                };
+                (size, text)
+            };
+            stages.push(ConflictStage {
+                stage: entry.stage,
+                mode: entry.mode.clone(),
+                oid: entry.oid.clone(),
+                size,
+                text,
+            });
+        }
+        all_stages.push(stages);
+    }
+    Ok(all_stages)
 }
 
 fn proposal_file_revision(
@@ -1167,26 +1434,29 @@ fn proposal_file_revision(
     key: &ConflictFileKey,
     proposed_oid: Option<&str>,
 ) -> Result<String, CommandError> {
-    hash(
-        repo,
-        &serde_json::to_vec(&(
-            repo.to_string_lossy(),
-            proposal_ref,
-            proposal_commit_oid,
-            key,
-            proposed_oid,
-        ))
-        .map_err(|e| e.to_string())?,
-    )
+    let payload = serde_json::to_vec(&(
+        repo.to_string_lossy(),
+        proposal_ref,
+        proposal_commit_oid,
+        key,
+        proposed_oid,
+    ))
+    .map_err(|e| e.to_string())?;
+    let digest = Sha256::digest(&payload);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
 }
 
 fn parse_conflict_document_from_bytes(
-    repo: &Path,
     file_path: &str,
     mode: &str,
     bytes: Option<&[u8]>,
+    marker_size: usize,
 ) -> Result<(Option<ConflictDocument>, Option<String>), CommandError> {
-    let marker_size = conflict_marker_size(repo, file_path)?;
     match (bytes, mode) {
         (Some(raw), "100644" | "100755") if !raw.contains(&0) => match std::str::from_utf8(raw) {
             Ok(text) => match ConflictResolver::parse_checked_with_marker_size(
@@ -1237,18 +1507,34 @@ pub fn load_proposal_for_session(
         &pkg.summary.source_commit_oid,
     )?;
 
+    let hydrated_stages = batch_hydrate_conflict_stages(&repo, &inspection.conflicts)?;
+    let conflict_paths: Vec<&str> = inspection
+        .conflicts
+        .iter()
+        .map(|c| c.key.path.as_str())
+        .collect();
+    let attrs_by_path = batch_check_attrs(&repo, &conflict_paths, &["conflict-marker-size"])?;
+    let proposed_by_path: HashMap<&str, &land_proposals::ProposedFileEntry> =
+        pkg.files.iter().map(|f| (f.path.as_str(), f)).collect();
+
     let mut files = Vec::with_capacity(inspection.conflicts.len());
-    for conflict in &inspection.conflicts {
-        let stages = hydrate_conflict_stages(&repo, &conflict.stages)?;
+    for (conflict, stages) in inspection.conflicts.iter().zip(hydrated_stages) {
+        let marker_attr = attrs_by_path
+            .get(&conflict.key.path)
+            .and_then(|m| m.get("conflict-marker-size"))
+            .map(String::as_str)
+            .unwrap_or("unspecified");
+        let marker_size = parse_marker_size_attr(marker_attr)?;
+
         let blob_mode = conflict.conflict_blob_mode.as_deref().unwrap_or("100644");
         let (document, reason) = parse_conflict_document_from_bytes(
-            &repo,
             &conflict.key.path,
             blob_mode,
             conflict.conflict_blob_bytes.as_deref(),
+            marker_size,
         )?;
 
-        let proposed = pkg.files.iter().find(|f| f.path == conflict.key.path);
+        let proposed = proposed_by_path.get(conflict.key.path.as_str()).copied();
         let proposed_mode = proposed.map(|f| f.mode.clone());
         let proposed_oid = proposed.map(|f| f.blob_oid.clone());
         let proposed_text = proposed.and_then(|f| {
@@ -1261,10 +1547,7 @@ pub fn load_proposal_for_session(
         let proposed_marker_free = match proposed {
             Some(f) if f.mode != "120000" && !f.bytes.contains(&0) => {
                 match std::str::from_utf8(&f.bytes) {
-                    Ok(text) => {
-                        let marker_size = conflict_marker_size(&repo, &conflict.key.path)?;
-                        ConflictResolver::validate_marker_free(text, marker_size).is_ok()
-                    }
+                    Ok(text) => ConflictResolver::validate_marker_free(text, marker_size).is_ok(),
                     Err(_) => true,
                 }
             }
@@ -1342,31 +1625,40 @@ pub fn build_resolved_proposal_tree(
         return Err(format!("Invalid target_tip_oid: {target_tip_oid:?}").into());
     }
 
+    let mut has_chunks = false;
+    let mut has_accept_proposal = false;
     // Validate chunk limits up front just like `save_with_gate`.
     for res in &request.resolutions {
-        if let ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Chunks(choices)) =
-            &res.choice
-        {
-            let bytes = choices.iter().fold(0usize, |sum, choice| {
-                sum.saturating_add(match choice {
-                    ConflictResolutionChoice::Custom(text) => text.len(),
-                    _ => 0,
-                })
-            });
-            if choices.len() > super::conflict::MAX_CONFLICT_CHUNKS
-                || bytes > super::conflict::MAX_CONFLICT_TEXT_BYTES
-            {
-                return Err("Resolution choices exceed the editor limit".into());
+        match &res.choice {
+            ProposalResolutionChoice::AcceptProposal => {
+                has_accept_proposal = true;
             }
+            ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Chunks(choices)) => {
+                has_chunks = true;
+                let bytes = choices.iter().fold(0usize, |sum, choice| {
+                    sum.saturating_add(match choice {
+                        ConflictResolutionChoice::Custom(text) => text.len(),
+                        _ => 0,
+                    })
+                });
+                if choices.len() > super::conflict::MAX_CONFLICT_CHUNKS
+                    || bytes > super::conflict::MAX_CONFLICT_TEXT_BYTES
+                {
+                    return Err("Resolution choices exceed the editor limit".into());
+                }
+            }
+            _ => {}
         }
     }
 
     // Inspect conflicts in quarantine first so invalid/missing resolutions fail
-    // before writing anything to the repository ODB.
-    let inspection = land_proposals::inspect_merge_conflicts_quarantined(
+    // before writing anything to the repository ODB. Skip reading merged conflict
+    // blobs when no resolution uses `Chunks`.
+    let inspection = land_proposals::inspect_merge_conflicts_quarantined_with_blobs(
         &repo,
         target_tip_oid,
         &pkg.summary.source_commit_oid,
+        has_chunks,
     )?;
 
     let recorded_keys: Option<Vec<ConflictFileKey>> = if target_tip_oid != pkg.summary.tip_oid {
@@ -1379,13 +1671,43 @@ pub fn build_resolved_proposal_tree(
         None
     };
 
-    let mut res_by_path: std::collections::HashMap<&str, &ProposalFileResolution> =
-        std::collections::HashMap::with_capacity(request.resolutions.len());
+    let mut res_by_path: HashMap<&str, &ProposalFileResolution> =
+        HashMap::with_capacity(request.resolutions.len());
     for res in &request.resolutions {
         if res_by_path.insert(res.file_path.as_str(), res).is_some() {
             return Err(format!("Duplicate resolution for {}", res.file_path).into());
         }
     }
+
+    let conflict_paths: Vec<&str> = inspection
+        .conflicts
+        .iter()
+        .map(|c| c.key.path.as_str())
+        .collect();
+    let attrs_by_path = if has_accept_proposal || has_chunks {
+        batch_check_attrs(
+            &repo,
+            &conflict_paths,
+            &[
+                "conflict-marker-size",
+                "filter",
+                "text",
+                "eol",
+                "crlf",
+                "ident",
+                "working-tree-encoding",
+            ],
+        )?
+    } else {
+        HashMap::new()
+    };
+    let eol_config = if has_accept_proposal && !conflict_paths.is_empty() {
+        read_repo_eol_config(&repo)?
+    } else {
+        RepoEolConfig::default()
+    };
+    let proposed_by_path: HashMap<&str, &land_proposals::ProposedFileEntry> =
+        pkg.files.iter().map(|f| (f.path.as_str(), f)).collect();
 
     // Prepare every conflicted file's resolved bytes/oid/mode before mutating the ODB.
     struct PreparedResolution {
@@ -1403,7 +1725,7 @@ pub fn build_resolved_proposal_tree(
             .remove(path.as_str())
             .ok_or_else(|| format!("Missing resolution for conflicted file {path}"))?;
 
-        let proposed = pkg.files.iter().find(|f| f.path == *path);
+        let proposed = proposed_by_path.get(path.as_str()).copied();
         if let Some(expected_rev) = &res.revision {
             let actual_rev = proposal_file_revision(
                 &repo,
@@ -1420,8 +1742,16 @@ pub fn build_resolved_proposal_tree(
             }
         }
 
-        let stages = hydrate_conflict_stages(&repo, &conflict.stages)?;
-        let marker_size = conflict_marker_size(&repo, path)?;
+        let path_attrs = attrs_by_path.get(path.as_str());
+        let marker_size = if has_accept_proposal || has_chunks {
+            let raw = path_attrs
+                .and_then(|m| m.get("conflict-marker-size"))
+                .map(String::as_str)
+                .unwrap_or("unspecified");
+            parse_marker_size_attr(raw)?
+        } else {
+            7
+        };
 
         let item = match &res.choice {
             ProposalResolutionChoice::AcceptProposal => {
@@ -1444,10 +1774,17 @@ pub fn build_resolved_proposal_tree(
                         ConflictResolver::validate_marker_free(text, marker_size)?;
                     }
                 }
+                let oid_or_bytes = if entry.mode == "120000"
+                    || !path_has_clean_or_eol_transform(path_attrs, &eol_config)
+                {
+                    Some(Ok(entry.blob_oid.clone()))
+                } else {
+                    Some(Err((entry.mode.clone(), entry.bytes.clone())))
+                };
                 PreparedResolution {
                     path: path.clone(),
                     mode: entry.mode.clone(),
-                    oid_or_bytes: Some(Err((entry.mode.clone(), entry.bytes.clone()))),
+                    oid_or_bytes,
                 }
             }
             ProposalResolutionChoice::SessionChoice(ConflictFileChoice::WorkingTree)
@@ -1467,7 +1804,7 @@ pub fn build_resolved_proposal_tree(
                 } else {
                     3
                 };
-                match stages.iter().find(|s| s.stage == side) {
+                match conflict.stages.iter().find(|s| s.stage == side) {
                     Some(stage) => PreparedResolution {
                         path: path.clone(),
                         mode: stage.mode.clone(),
@@ -1483,10 +1820,10 @@ pub fn build_resolved_proposal_tree(
             ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Chunks(choices)) => {
                 let blob_mode = conflict.conflict_blob_mode.as_deref().unwrap_or("100644");
                 let (doc_opt, reason) = parse_conflict_document_from_bytes(
-                    &repo,
                     path,
                     blob_mode,
                     conflict.conflict_blob_bytes.as_deref(),
+                    marker_size,
                 )?;
                 let mut doc = doc_opt.ok_or_else(|| {
                     reason.unwrap_or_else(|| "This file cannot be resolved as UTF-8 text".into())
@@ -1502,7 +1839,7 @@ pub fn build_resolved_proposal_tree(
                     }
                 }
                 let bytes = ConflictResolver::render_resolved(&doc)?.into_bytes();
-                let mode = merged_regular_mode(&stages)
+                let mode = merged_regular_mode_from_entries(&conflict.stages)
                     .unwrap_or(blob_mode)
                     .to_string();
                 PreparedResolution {
@@ -1570,39 +1907,97 @@ pub fn build_resolved_proposal_tree(
     read_tree_args.extend(["read-tree", &merged_tree_oid]);
     git_with_index(&repo, &private_index.path, &read_tree_args, b"")?;
 
+    // Hash remaining filtered or chunk-rendered blobs with bounded parallelism
+    // under the existing process gate.
+    let hash_indices: Vec<usize> = prepared
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| matches!(item.oid_or_bytes, Some(Err(_))).then_some(idx))
+        .collect();
+
+    let hash_one = |item: &PreparedResolution| -> Result<String, CommandError> {
+        let Some(Err((mode, bytes))) = &item.oid_or_bytes else {
+            unreachable!("hash_one called only for unhashed items");
+        };
+        let filter_arg = if mode == "120000" {
+            "--no-filters".to_string()
+        } else {
+            format!("--path={}", item.path)
+        };
+        let oid_bytes =
+            git_with_stdin(&repo, &["hash-object", "-w", &filter_arg, "--stdin"], bytes)?;
+        let oid = String::from_utf8(oid_bytes)
+            .map_err(|e| e.to_string())?
+            .trim()
+            .to_string();
+        if !land_proposals::is_full_lowercase_oid(&oid) {
+            return Err(format!("hash-object returned invalid OID {oid:?}").into());
+        }
+        Ok(oid)
+    };
+
+    let mut hashed_oids: HashMap<usize, String> = HashMap::with_capacity(hash_indices.len());
+    if hash_indices.len() == 1 {
+        let idx = hash_indices[0];
+        hashed_oids.insert(idx, hash_one(&prepared[idx])?);
+    } else if hash_indices.len() > 1 {
+        let worker_count = hash_indices.len().min(HASH_OBJECT_MAX_WORKERS);
+        let next_task = AtomicUsize::new(0);
+        let results: Vec<std::sync::Mutex<Option<Result<String, CommandError>>>> = (0
+            ..hash_indices.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let pos = next_task.fetch_add(1, Ordering::Relaxed);
+                    if pos >= hash_indices.len() {
+                        break;
+                    }
+                    let idx = hash_indices[pos];
+                    let res = hash_one(&prepared[idx]);
+                    *results[pos]
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
+                });
+            }
+        });
+
+        for (pos, &idx) in hash_indices.iter().enumerate() {
+            let res = results[pos]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .ok_or_else(|| CommandError::plain("Missing hash-object worker result"))??;
+            hashed_oids.insert(idx, res);
+        }
+    }
+
     let zero = absent_oid_for_len(target_tip_oid.len());
+    let mut index_info = String::new();
     let mut resolved_files = Vec::with_capacity(prepared.len());
 
-    for item in prepared {
-        let blob_oid = match item.oid_or_bytes {
+    for (idx, item) in prepared.iter().enumerate() {
+        let blob_oid = match &item.oid_or_bytes {
             None => None,
-            Some(Ok(existing_oid)) => Some(existing_oid),
-            Some(Err((mode, bytes))) => {
-                let filter_arg = if mode == "120000" {
-                    "--no-filters".to_string()
-                } else {
-                    format!("--path={}", item.path)
-                };
-                let oid_bytes = git_with_stdin(
-                    &repo,
-                    &["hash-object", "-w", &filter_arg, "--stdin"],
-                    &bytes,
-                )?;
-                let oid = String::from_utf8(oid_bytes)
-                    .map_err(|e| e.to_string())?
-                    .trim()
-                    .to_string();
-                if !land_proposals::is_full_lowercase_oid(&oid) {
-                    return Err(format!("hash-object returned invalid OID {oid:?}").into());
-                }
-                Some(oid)
-            }
+            Some(Ok(existing_oid)) => Some(existing_oid.as_str()),
+            Some(Err(_)) => Some(
+                hashed_oids
+                    .get(&idx)
+                    .map(String::as_str)
+                    .ok_or_else(|| format!("Missing hashed OID for {}", item.path))?,
+            ),
         };
 
-        let mut index_info = format!("0 {zero}\t{}\0", item.path);
-        if let Some(oid) = &blob_oid {
+        index_info.push_str(&format!("0 {zero}\t{}\0", item.path));
+        if let Some(oid) = blob_oid {
             index_info.push_str(&format!("{} {oid}\t{}\0", item.mode, item.path));
         }
+        resolved_files.push(item.path.clone());
+    }
+
+    if !index_info.is_empty() {
         let mut update_args: Vec<&str> = PROPOSAL_INDEX_FLAGS.to_vec();
         update_args.extend(["update-index", "-z", "--index-info"]);
         git_with_index(
@@ -1611,29 +2006,49 @@ pub fn build_resolved_proposal_tree(
             &update_args,
             index_info.as_bytes(),
         )?;
+    }
 
-        let literal = format!(":(literal){}", item.path);
-        let mut check_args: Vec<&str> = PROPOSAL_INDEX_FLAGS.to_vec();
-        check_args.extend([
-            "-c",
-            "core.whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab,-indent-with-non-tab,-tab-in-indent,cr-at-eol",
-            "diff",
-            "--cached",
-            "--check",
-            "--no-ext-diff",
-            "--no-color",
-            "--",
-            &literal,
-        ]);
-        git_with_index(&repo, &private_index.path, &check_args, b"").map_err(|error| {
-            error.wrap(|msg| {
-                format!(
-                    "Prepared proposal object for {} failed staged integrity check: {msg}",
-                    item.path
-                )
-            })
-        })?;
-        resolved_files.push(item.path);
+    const DIFF_CHECK_BASE_ARGS: [&str; 8] = [
+        "-c",
+        "core.whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab,-indent-with-non-tab,-tab-in-indent,cr-at-eol",
+        "diff",
+        "--cached",
+        "--check",
+        "--no-ext-diff",
+        "--no-color",
+        "--",
+    ];
+    for chunk in prepared.chunks(DIFF_CHECK_PATHSPEC_CHUNK) {
+        let literals: Vec<String> = chunk
+            .iter()
+            .map(|item| format!(":(literal){}", item.path))
+            .collect();
+        let mut check_args: Vec<&str> = Vec::with_capacity(
+            PROPOSAL_INDEX_FLAGS.len() + DIFF_CHECK_BASE_ARGS.len() + literals.len(),
+        );
+        check_args.extend(PROPOSAL_INDEX_FLAGS);
+        check_args.extend(DIFF_CHECK_BASE_ARGS);
+        for literal in &literals {
+            check_args.push(literal.as_str());
+        }
+        if let Err(batch_err) = git_with_index(&repo, &private_index.path, &check_args, b"") {
+            for (item, literal) in chunk.iter().zip(&literals) {
+                let mut single_args: Vec<&str> =
+                    Vec::with_capacity(PROPOSAL_INDEX_FLAGS.len() + DIFF_CHECK_BASE_ARGS.len() + 1);
+                single_args.extend(PROPOSAL_INDEX_FLAGS);
+                single_args.extend(DIFF_CHECK_BASE_ARGS);
+                single_args.push(literal.as_str());
+                git_with_index(&repo, &private_index.path, &single_args, b"").map_err(|error| {
+                    error.wrap(|msg| {
+                        format!(
+                            "Prepared proposal object for {} failed staged integrity check: {msg}",
+                            item.path
+                        )
+                    })
+                })?;
+            }
+            return Err(batch_err);
+        }
     }
 
     let mut unmerged_args: Vec<&str> = PROPOSAL_INDEX_FLAGS.to_vec();
@@ -2372,6 +2787,778 @@ mod tests {
         assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index_before);
 
         assert!(drop_proposal(&repo, "main", &feat_oid).unwrap());
+    }
+
+    #[test]
+    fn proposal_session_and_tree_build_meet_spawn_ceilings_on_32_files_and_20_proposals() {
+        use crate::engine::land_proposals::{
+            create_proposal, list_proposals_report, read_proposal_by_ref, CreateProposalRequest,
+            ProposedFileInput,
+        };
+        use crate::engine::process::spawn_log;
+        use std::time::Instant;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = temp.path().canonicalize().unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo, &["config", "user.name", "Test"]);
+        crate::test_support::git_in(&repo, &["config", "user.email", "test@example.com"]);
+        crate::test_support::git_in(&repo, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::trust_repo(&repo);
+
+        const FILE_COUNT: usize = 32;
+        const PROPOSAL_COUNT: usize = 20;
+
+        for i in 0..FILE_COUNT {
+            let dir = repo.join(format!("pkg_{}", i % 4));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join(format!("file_{i:02}.txt")),
+                format!("top\nbase-{i}\nbottom\n"),
+            )
+            .unwrap();
+        }
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "base"]);
+
+        crate::test_support::git_in(&repo, &["checkout", "-q", "-b", "feat"]);
+        for i in 0..FILE_COUNT {
+            fs::write(
+                repo.join(format!("pkg_{}/file_{i:02}.txt", i % 4)),
+                format!("top\ntheirs-{i}\nbottom\n"),
+            )
+            .unwrap();
+        }
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "feat"]);
+        let feat_oid = git_text(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(&repo, &["checkout", "-q", "main"]);
+        for i in 0..FILE_COUNT {
+            fs::write(
+                repo.join(format!("pkg_{}/file_{i:02}.txt", i % 4)),
+                format!("top\nours-{i}\nbottom\n"),
+            )
+            .unwrap();
+        }
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "ours"]);
+        let tip_oid = git_text(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let proposed_files: Vec<ProposedFileInput> = (0..FILE_COUNT)
+            .map(|i| ProposedFileInput {
+                path: format!("pkg_{}/file_{i:02}.txt", i % 4),
+                mode: "100644".to_string(),
+                bytes: format!("top\nproposed-{i}\nbottom\n").into_bytes(),
+            })
+            .collect();
+        let summary = create_proposal(
+            &repo,
+            &CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: tip_oid.clone(),
+                source_commit_oid: feat_oid.clone(),
+                resolver: "bench".to_string(),
+                requested_by: "tester".to_string(),
+                files: proposed_files,
+                expected_old_oid: None,
+            },
+        )
+        .unwrap();
+
+        for i in 1..PROPOSAL_COUNT {
+            crate::test_support::git_in(
+                &repo,
+                &["checkout", "-q", "-b", &format!("prop-{i}"), &tip_oid],
+            );
+            fs::write(repo.join("extra.txt"), format!("extra-{i}\n")).unwrap();
+            crate::test_support::git_in(&repo, &["add", "extra.txt"]);
+            crate::test_support::git_in(&repo, &["commit", "-q", "-m", &format!("extra-{i}")]);
+            let src = git_text(&repo, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string();
+            create_proposal(
+                &repo,
+                &CreateProposalRequest {
+                    branch: "main".to_string(),
+                    tip_oid: tip_oid.clone(),
+                    source_commit_oid: src,
+                    resolver: "bench".to_string(),
+                    requested_by: format!("agent-{i}"),
+                    files: vec![ProposedFileInput {
+                        path: "extra.txt".to_string(),
+                        mode: "100644".to_string(),
+                        bytes: format!("resolved-extra-{i}\n").into_bytes(),
+                    }],
+                    expected_old_oid: None,
+                },
+            )
+            .unwrap();
+        }
+        crate::test_support::git_in(&repo, &["checkout", "-q", "main"]);
+        let repo_str = repo.to_str().unwrap();
+
+        let median_ms = |mut samples: Vec<u128>| -> u128 {
+            samples.sort_unstable();
+            samples[samples.len() / 2]
+        };
+
+        // 1. list_proposals_report (P = 20): <= 2 spawns.
+        let mut list_times = Vec::new();
+        let mut list_spawns = 0;
+        for _ in 0..5 {
+            let before = spawn_log::spawns_in(&repo).len();
+            let t0 = Instant::now();
+            let report = list_proposals_report(&repo, None).unwrap();
+            list_times.push(t0.elapsed().as_millis());
+            list_spawns = spawn_log::spawns_in(&repo).len() - before;
+            assert_eq!(report.proposals.len(), PROPOSAL_COUNT);
+            assert_eq!(report.skipped, 0);
+        }
+        assert!(
+            list_spawns <= 2,
+            "list_proposals_report(P=20) spawned {list_spawns} (ceiling: 2)"
+        );
+
+        // 2. read_proposal_by_ref (N = 32): <= 4 spawns.
+        let mut read_times = Vec::new();
+        let mut read_spawns = 0;
+        for _ in 0..5 {
+            let before = spawn_log::spawns_in(&repo).len();
+            let t0 = Instant::now();
+            let pkg = read_proposal_by_ref(&repo, &summary.ref_name)
+                .unwrap()
+                .unwrap();
+            read_times.push(t0.elapsed().as_millis());
+            read_spawns = spawn_log::spawns_in(&repo).len() - before;
+            assert_eq!(pkg.files.len(), FILE_COUNT);
+        }
+        assert!(
+            read_spawns <= 4,
+            "read_proposal_by_ref(N=32) spawned {read_spawns} (ceiling: 4)"
+        );
+
+        // 3. load_proposal_for_session (N = 32): <= 12 spawns.
+        let mut load_times = Vec::new();
+        let mut load_spawns = 0;
+        let mut loaded = None;
+        for _ in 0..5 {
+            let before = spawn_log::spawns_in(&repo).len();
+            let t0 = Instant::now();
+            let session = load_proposal_for_session(repo_str, &summary.ref_name).unwrap();
+            load_times.push(t0.elapsed().as_millis());
+            load_spawns = spawn_log::spawns_in(&repo).len() - before;
+            assert_eq!(session.files.len(), FILE_COUNT);
+            loaded = Some(session);
+        }
+        assert!(
+            load_spawns <= 12,
+            "load_proposal_for_session(N=32) spawned {load_spawns} (ceiling: 12)"
+        );
+        let session = loaded.unwrap();
+
+        // 4. build_resolved_proposal_tree (N = 32, AcceptProposal unfiltered): <= 14 spawns.
+        let accept_resolutions: Vec<ProposalFileResolution> = session
+            .files
+            .iter()
+            .map(|f| ProposalFileResolution {
+                file_path: f.file_path.clone(),
+                revision: Some(f.snapshot.revision.clone()),
+                choice: ProposalResolutionChoice::AcceptProposal,
+            })
+            .collect();
+        let mut accept_times = Vec::new();
+        let mut accept_spawns = 0;
+        let mut accept_tree_oid = String::new();
+        for _ in 0..5 {
+            let before = spawn_log::spawns_in(&repo).len();
+            let t0 = Instant::now();
+            let resolved = build_resolved_proposal_tree(
+                repo_str,
+                &BuildProposalTreeRequest {
+                    proposal_ref: summary.ref_name.clone(),
+                    expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                    target_tip_oid: None,
+                    resolutions: accept_resolutions.clone(),
+                },
+            )
+            .unwrap();
+            accept_times.push(t0.elapsed().as_millis());
+            accept_spawns = spawn_log::spawns_in(&repo).len() - before;
+            assert_eq!(resolved.resolved_files.len(), FILE_COUNT);
+            accept_tree_oid = resolved.tree_oid;
+        }
+        assert!(
+            accept_spawns <= 14,
+            "build_resolved_proposal_tree(AcceptProposal, N=32) spawned {accept_spawns} (ceiling: 14)"
+        );
+        assert_eq!(
+            git_text(
+                &repo,
+                &[
+                    "cat-file",
+                    "blob",
+                    &format!("{accept_tree_oid}:pkg_0/file_00.txt")
+                ]
+            )
+            .unwrap(),
+            "top\nproposed-0\nbottom\n"
+        );
+
+        // 5. build_resolved_proposal_tree (N = 32, Chunks).
+        let chunk_resolutions: Vec<ProposalFileResolution> = session
+            .files
+            .iter()
+            .map(|f| ProposalFileResolution {
+                file_path: f.file_path.clone(),
+                revision: Some(f.snapshot.revision.clone()),
+                choice: ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Chunks(vec![
+                    ConflictResolutionChoice::AcceptBothOursFirst,
+                ])),
+            })
+            .collect();
+        let mut chunk_times = Vec::new();
+        let mut chunk_spawns = 0;
+        let mut chunk_tree_oid = String::new();
+        for _ in 0..5 {
+            let before = spawn_log::spawns_in(&repo).len();
+            let t0 = Instant::now();
+            let resolved = build_resolved_proposal_tree(
+                repo_str,
+                &BuildProposalTreeRequest {
+                    proposal_ref: summary.ref_name.clone(),
+                    expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                    target_tip_oid: None,
+                    resolutions: chunk_resolutions.clone(),
+                },
+            )
+            .unwrap();
+            chunk_times.push(t0.elapsed().as_millis());
+            chunk_spawns = spawn_log::spawns_in(&repo).len() - before;
+            assert_eq!(resolved.resolved_files.len(), FILE_COUNT);
+            chunk_tree_oid = resolved.tree_oid;
+        }
+        assert_eq!(
+            git_text(
+                &repo,
+                &[
+                    "cat-file",
+                    "blob",
+                    &format!("{chunk_tree_oid}:pkg_0/file_00.txt")
+                ]
+            )
+            .unwrap(),
+            "top\nours-0\ntheirs-0\nbottom\n"
+        );
+
+        eprintln!(
+            "BENCH_METRICS list_spawns={list_spawns} list_med_ms={} read_spawns={read_spawns} read_med_ms={} load_spawns={load_spawns} load_med_ms={} accept_spawns={accept_spawns} accept_med_ms={} chunk_spawns={chunk_spawns} chunk_med_ms={}",
+            median_ms(list_times),
+            median_ms(read_times),
+            median_ms(load_times),
+            median_ms(accept_times),
+            median_ms(chunk_times),
+        );
+    }
+
+    #[test]
+    fn proposal_session_respects_custom_conflict_marker_size_in_gitattributes() {
+        use crate::engine::land_proposals::{
+            create_proposal, CreateProposalRequest, ProposedFileInput,
+        };
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = temp.path().canonicalize().unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo, &["config", "user.name", "Test"]);
+        crate::test_support::git_in(&repo, &["config", "user.email", "test@example.com"]);
+        crate::test_support::git_in(&repo, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::trust_repo(&repo);
+
+        fs::write(
+            repo.join(".gitattributes"),
+            "custom.txt conflict-marker-size=12\n",
+        )
+        .unwrap();
+        fs::write(repo.join("custom.txt"), "top\nbase\nbottom\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "base"]);
+
+        crate::test_support::git_in(&repo, &["checkout", "-q", "-b", "feat"]);
+        fs::write(repo.join("custom.txt"), "top\ntheirs\nbottom\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "custom.txt"]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "feat"]);
+        let feat_oid = git_text(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(&repo, &["checkout", "-q", "main"]);
+        fs::write(repo.join("custom.txt"), "top\nours\nbottom\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "custom.txt"]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "ours"]);
+        let tip_oid = git_text(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Proposal containing a 12-char conflict marker should be flagged as NOT marker-free.
+        let dirty_summary = create_proposal(
+            &repo,
+            &CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: tip_oid.clone(),
+                source_commit_oid: feat_oid.clone(),
+                resolver: "test".to_string(),
+                requested_by: "alice".to_string(),
+                files: vec![ProposedFileInput {
+                    path: "custom.txt".to_string(),
+                    mode: "100644".to_string(),
+                    bytes: b"<<<<<<<<<<<< ours\nours\n============\ntheirs\n>>>>>>>>>>>> theirs\n"
+                        .to_vec(),
+                }],
+                expected_old_oid: None,
+            },
+        )
+        .unwrap();
+
+        let repo_str = repo.to_str().unwrap();
+        let session = load_proposal_for_session(repo_str, &dirty_summary.ref_name).unwrap();
+        assert_eq!(session.files.len(), 1);
+        let f = &session.files[0];
+        assert!(!f.proposed_marker_free);
+        let doc = f
+            .snapshot
+            .document
+            .as_ref()
+            .expect("12-char conflict document must parse");
+        assert_eq!(doc.total_conflicts, 1);
+
+        // Resolving via Chunks with custom marker width succeeds cleanly.
+        let tree = build_resolved_proposal_tree(
+            repo_str,
+            &BuildProposalTreeRequest {
+                proposal_ref: dirty_summary.ref_name.clone(),
+                expected_proposal_commit_oid: Some(dirty_summary.proposal_commit_oid.clone()),
+                target_tip_oid: None,
+                resolutions: vec![ProposalFileResolution {
+                    file_path: "custom.txt".to_string(),
+                    revision: Some(f.snapshot.revision.clone()),
+                    choice: ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Chunks(
+                        vec![ConflictResolutionChoice::AcceptTheirs],
+                    )),
+                }],
+            },
+        )
+        .unwrap();
+        let content = git_text(
+            &repo,
+            &["cat-file", "blob", &format!("{}:custom.txt", tree.tree_oid)],
+        )
+        .unwrap();
+        assert_eq!(content, "top\ntheirs\nbottom\n");
+    }
+
+    #[test]
+    fn accept_proposal_applies_clean_filter_and_core_autocrlf() {
+        use crate::engine::land_proposals::{
+            create_proposal, CreateProposalRequest, ProposedFileInput,
+        };
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = temp.path().canonicalize().unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo, &["config", "user.name", "Test"]);
+        crate::test_support::git_in(&repo, &["config", "user.email", "test@example.com"]);
+        crate::test_support::git_in(&repo, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::git_in(&repo, &["config", "core.autocrlf", "true"]);
+        crate::test_support::git_in(&repo, &["config", "filter.upperclean.clean", "tr a-z A-Z"]);
+        crate::test_support::trust_repo(&repo);
+
+        fs::write(
+            repo.join(".gitattributes"),
+            "filtered.txt filter=upperclean\n",
+        )
+        .unwrap();
+        fs::write(repo.join("filtered.txt"), "BASE\n").unwrap();
+        fs::write(repo.join("crlf.txt"), "base\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "base"]);
+
+        crate::test_support::git_in(&repo, &["checkout", "-q", "-b", "feat"]);
+        fs::write(repo.join("filtered.txt"), "THEIRS\n").unwrap();
+        fs::write(repo.join("crlf.txt"), "theirs\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "feat"]);
+        let feat_oid = git_text(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(&repo, &["checkout", "-q", "main"]);
+        fs::write(repo.join("filtered.txt"), "OURS\n").unwrap();
+        fs::write(repo.join("crlf.txt"), "ours\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "ours"]);
+        let tip_oid = git_text(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let summary = create_proposal(
+            &repo,
+            &CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: tip_oid.clone(),
+                source_commit_oid: feat_oid.clone(),
+                resolver: "filter-test".to_string(),
+                requested_by: "alice".to_string(),
+                files: vec![
+                    ProposedFileInput {
+                        path: "filtered.txt".to_string(),
+                        mode: "100644".to_string(),
+                        bytes: b"proposed lowercase\n".to_vec(),
+                    },
+                    ProposedFileInput {
+                        path: "crlf.txt".to_string(),
+                        mode: "100644".to_string(),
+                        bytes: b"line1\r\nline2\r\n".to_vec(),
+                    },
+                ],
+                expected_old_oid: None,
+            },
+        )
+        .unwrap();
+
+        let repo_str = repo.to_str().unwrap();
+        let tree = build_resolved_proposal_tree(
+            repo_str,
+            &BuildProposalTreeRequest {
+                proposal_ref: summary.ref_name.clone(),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                target_tip_oid: None,
+                resolutions: vec![
+                    ProposalFileResolution {
+                        file_path: "filtered.txt".to_string(),
+                        revision: None,
+                        choice: ProposalResolutionChoice::AcceptProposal,
+                    },
+                    ProposalFileResolution {
+                        file_path: "crlf.txt".to_string(),
+                        revision: None,
+                        choice: ProposalResolutionChoice::AcceptProposal,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let filtered_blob = git(
+            &repo,
+            &[
+                "cat-file",
+                "blob",
+                &format!("{}:filtered.txt", tree.tree_oid),
+            ],
+        )
+        .unwrap();
+        assert_eq!(filtered_blob, b"PROPOSED LOWERCASE\n");
+
+        let crlf_blob = git(
+            &repo,
+            &["cat-file", "blob", &format!("{}:crlf.txt", tree.tree_oid)],
+        )
+        .unwrap();
+        assert_eq!(crlf_blob, b"line1\nline2\n");
+    }
+
+    #[test]
+    fn proposal_session_handles_binary_symlink_and_submodule_conflicts() {
+        use crate::engine::land_proposals::{
+            create_proposal, CreateProposalRequest, ProposedFileInput,
+        };
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = temp.path().canonicalize().unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo, &["config", "user.name", "Test"]);
+        crate::test_support::git_in(&repo, &["config", "user.email", "test@example.com"]);
+        crate::test_support::git_in(&repo, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::trust_repo(&repo);
+
+        let sub_base = "1".repeat(40);
+        let sub_ours = "2".repeat(40);
+        let sub_theirs = "3".repeat(40);
+
+        fs::write(repo.join("bin.dat"), b"\x00\x01base\x00").unwrap();
+        std::os::unix::fs::symlink("target-base", repo.join("link.sym")).unwrap();
+        crate::test_support::git_in(&repo, &["add", "bin.dat", "link.sym"]);
+        crate::test_support::git_in(
+            &repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sub_base},submod"),
+            ],
+        );
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "base"]);
+
+        crate::test_support::git_in(&repo, &["checkout", "-q", "-b", "feat"]);
+        fs::write(repo.join("bin.dat"), b"\x00\x02theirs\x00").unwrap();
+        fs::remove_file(repo.join("link.sym")).unwrap();
+        std::os::unix::fs::symlink("target-theirs", repo.join("link.sym")).unwrap();
+        crate::test_support::git_in(&repo, &["add", "bin.dat", "link.sym"]);
+        crate::test_support::git_in(
+            &repo,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("160000,{sub_theirs},submod"),
+            ],
+        );
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "feat"]);
+        let feat_oid = git_text(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(&repo, &["checkout", "-q", "main"]);
+        fs::write(repo.join("bin.dat"), b"\x00\x03ours\x00").unwrap();
+        fs::remove_file(repo.join("link.sym")).unwrap();
+        std::os::unix::fs::symlink("target-ours", repo.join("link.sym")).unwrap();
+        crate::test_support::git_in(&repo, &["add", "bin.dat", "link.sym"]);
+        crate::test_support::git_in(
+            &repo,
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("160000,{sub_ours},submod"),
+            ],
+        );
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "ours"]);
+        let tip_oid = git_text(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let summary = create_proposal(
+            &repo,
+            &CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: tip_oid.clone(),
+                source_commit_oid: feat_oid.clone(),
+                resolver: "special-types".to_string(),
+                requested_by: "alice".to_string(),
+                files: vec![
+                    ProposedFileInput {
+                        path: "bin.dat".to_string(),
+                        mode: "100644".to_string(),
+                        bytes: b"\x00\x04proposed-bin\x00".to_vec(),
+                    },
+                    ProposedFileInput {
+                        path: "link.sym".to_string(),
+                        mode: "120000".to_string(),
+                        bytes: b"target-proposed".to_vec(),
+                    },
+                ],
+                expected_old_oid: None,
+            },
+        )
+        .unwrap();
+
+        let repo_str = repo.to_str().unwrap();
+        let session = load_proposal_for_session(repo_str, &summary.ref_name).unwrap();
+        assert_eq!(session.files.len(), 3);
+
+        let bin = session
+            .files
+            .iter()
+            .find(|f| f.file_path == "bin.dat")
+            .unwrap();
+        assert!(bin.snapshot.document.is_none());
+        assert!(bin
+            .snapshot
+            .stages
+            .iter()
+            .all(|s| s.text.is_none() && s.size > 0));
+
+        let sym = session
+            .files
+            .iter()
+            .find(|f| f.file_path == "link.sym")
+            .unwrap();
+        assert!(sym.snapshot.document.is_none());
+        assert_eq!(sym.proposed_mode.as_deref(), Some("120000"));
+
+        let sub = session
+            .files
+            .iter()
+            .find(|f| f.file_path == "submod")
+            .unwrap();
+        assert!(sub.snapshot.document.is_none());
+        assert!(sub
+            .snapshot
+            .stages
+            .iter()
+            .all(|s| s.mode == "160000" && s.size == 0 && s.text.is_none()));
+
+        let tree = build_resolved_proposal_tree(
+            repo_str,
+            &BuildProposalTreeRequest {
+                proposal_ref: summary.ref_name.clone(),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                target_tip_oid: None,
+                resolutions: vec![
+                    ProposalFileResolution {
+                        file_path: "bin.dat".to_string(),
+                        revision: Some(bin.snapshot.revision.clone()),
+                        choice: ProposalResolutionChoice::AcceptProposal,
+                    },
+                    ProposalFileResolution {
+                        file_path: "link.sym".to_string(),
+                        revision: Some(sym.snapshot.revision.clone()),
+                        choice: ProposalResolutionChoice::AcceptProposal,
+                    },
+                    ProposalFileResolution {
+                        file_path: "submod".to_string(),
+                        revision: Some(sub.snapshot.revision.clone()),
+                        choice: ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Theirs),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            git(
+                &repo,
+                &["cat-file", "blob", &format!("{}:bin.dat", tree.tree_oid)]
+            )
+            .unwrap(),
+            b"\x00\x04proposed-bin\x00"
+        );
+        let ls = git_text(&repo, &["ls-tree", &tree.tree_oid]).unwrap();
+        assert!(ls.contains("120000 blob"), "symlink mode missing: {ls}");
+        assert!(
+            ls.contains(&format!("160000 commit {sub_theirs}\tsubmod")),
+            "submodule entry missing: {ls}"
+        );
+    }
+
+    #[test]
+    fn batched_diff_check_attributes_exact_failing_file_on_leftover_marker() {
+        use crate::engine::land_proposals::{
+            create_proposal, CreateProposalRequest, ProposedFileInput,
+        };
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = temp.path().canonicalize().unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo, &["config", "user.name", "Test"]);
+        crate::test_support::git_in(&repo, &["config", "user.email", "test@example.com"]);
+        crate::test_support::git_in(&repo, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::trust_repo(&repo);
+
+        for i in 0..4 {
+            fs::write(
+                repo.join(format!("file_{i:02}.txt")),
+                format!("top\nbase-{i}\nbottom\n"),
+            )
+            .unwrap();
+        }
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "base"]);
+
+        crate::test_support::git_in(&repo, &["checkout", "-q", "-b", "feat"]);
+        for i in 0..4 {
+            let content = if i == 2 {
+                "top\n<<<<<<< stray-marker\ntheirs-2\nbottom\n".to_string()
+            } else {
+                format!("top\ntheirs-{i}\nbottom\n")
+            };
+            fs::write(repo.join(format!("file_{i:02}.txt")), content).unwrap();
+        }
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "feat"]);
+        let feat_oid = git_text(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(&repo, &["checkout", "-q", "main"]);
+        for i in 0..4 {
+            fs::write(
+                repo.join(format!("file_{i:02}.txt")),
+                format!("top\nours-{i}\nbottom\n"),
+            )
+            .unwrap();
+        }
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "ours"]);
+        let tip_oid = git_text(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let summary = create_proposal(
+            &repo,
+            &CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: tip_oid.clone(),
+                source_commit_oid: feat_oid.clone(),
+                resolver: "marker-check".to_string(),
+                requested_by: "alice".to_string(),
+                files: (0..4)
+                    .map(|i| ProposedFileInput {
+                        path: format!("file_{i:02}.txt"),
+                        mode: "100644".to_string(),
+                        bytes: format!("top\nresolved-{i}\nbottom\n").into_bytes(),
+                    })
+                    .collect(),
+                expected_old_oid: None,
+            },
+        )
+        .unwrap();
+
+        // Choosing Theirs for file_02.txt stages its stray conflict marker,
+        // exercising the batched `diff --cached --check` fallback attribution.
+        let repo_str = repo.to_str().unwrap();
+        let err = build_resolved_proposal_tree(
+            repo_str,
+            &BuildProposalTreeRequest {
+                proposal_ref: summary.ref_name.clone(),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                target_tip_oid: None,
+                resolutions: (0..4)
+                    .map(|i| ProposalFileResolution {
+                        file_path: format!("file_{i:02}.txt"),
+                        revision: None,
+                        choice: if i == 2 {
+                            ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Theirs)
+                        } else {
+                            ProposalResolutionChoice::AcceptProposal
+                        },
+                    })
+                    .collect(),
+            },
+        )
+        .unwrap_err();
+
+        assert!(
+            err.message().contains(
+                "Prepared proposal object for file_02.txt failed staged integrity check:"
+            ),
+            "unexpected error message: {}",
+            err.message()
+        );
     }
 }
 
