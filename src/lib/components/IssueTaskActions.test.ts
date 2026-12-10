@@ -121,4 +121,12 @@ describe("IssueTaskActions task integration", () => {
     expect(source).toContain("<span>Try again</span>");
     expect(source).toContain("Task import paused");
   });
+
+  it("receives repoSlug from GitHubPanel and links imported tasks via linkGitHubIssue", () => {
+    expect(panel).toContain('repoSlug={ctx.owner && ctx.repo ? `${ctx.owner}/${ctx.repo}` : ""}');
+    expect(source).toContain("repoSlug = \"\"");
+    expect(source).toContain("linkGitHubIssue");
+    expect(source).toContain("issueSnapshotFromInfo");
+    expect(source).toContain("linkCreatedTask");
+  });
 });

@@ -37,6 +37,16 @@
   import { cardsById, contextMenuAnchor, duplicateTitle, flattenVisibleIds, isContextMenuKey, rangeSelect, taskMenuItems, toggleSelection, type TaskMenuItem } from "../workbench/taskMenu";
   import { checkoutCandidates, handoffFromTarget, type HandoffSettings } from "../workbench/taskHandoff";
   import { linkTaskToIssue, MAX_TASK_ISSUE_BATCH, prepareTaskIssues, runTaskIssues, summarizeTaskIssues, taskIssuesConfirmation, type TaskIssueResult, type TaskIssueTarget } from "../workbench/taskIssue";
+  import {
+    deliverOutboxEntry,
+    enqueueOutboxWrite,
+    listGitHubIssueSync,
+    listOutboxEntries,
+    previewOutboxWrite,
+    type IssueSyncLink,
+    type OutboxEntry,
+  } from "../workbench/githubSync";
+  import { repoSlugFromRepository, syncCardBadge } from "../workbench/githubSyncHelpers";
   import { askConfirm } from "../stores/modalStore";
   import { openExternal } from "../desktop/openExternal";
   import { cardMatchesQuery, dueRangeFilter, parseTaskQuery, queryChips, queryControlValue, queryHas, removeQueryTerm, repositoryMatches, setQueryControl, toggleQueryTerm, QUERY_HELP, type QueryContext, type SuggestionSources } from "../workbench/taskQuery";
@@ -91,6 +101,7 @@
   import { childProgressLabel, getBoardLineage, sameLineage, withLineage, type CardLineage } from "../workbench/lineage";
   import { mergeEligibility } from "../workbench/taskMerge";
   import TaskEditor from "./TaskEditor.svelte";
+  import TaskGitHubSyncPanel from "./TaskGitHubSyncPanel.svelte";
   import WorkspaceEditor from "./WorkspaceEditor.svelte";
   import AutomaticEnhancements from "./AutomaticEnhancements.svelte";
   import AttentionInbox from "./AttentionInbox.svelte";
@@ -142,6 +153,10 @@
   let lineageError = $state("");
   /** DAG dependency readiness for loaded cards (`items.readiness`). */
   let readiness = $state<ReadonlyMap<string, ReadinessCheck>>(new Map());
+  /** Linked GitHub issue sync records (`github_sync.list`), keyed by task_id. */
+  let syncLinks = $state<ReadonlyMap<string, IssueSyncLink>>(new Map());
+  /** Outbox entries (`outbox.list`), grouped by task_id for recovery badges and detail controls. */
+  let outboxByTask = $state<ReadonlyMap<string, OutboxEntry[]>>(new Map());
   let search = $state(""); let initialized = $state(false); let loading = $state(false);
   let error = $state(""); let catalogError = $state(""); let liveNotice = $state(""); let announce = $state("");
   let taskTabs = $state<TaskTabState>(emptyTaskTabs());
@@ -1071,12 +1086,35 @@
       if (generation === revision && !disposed) readiness = new Map();
     }
   }
+  async function loadSyncAndOutbox(generation: number) {
+    try {
+      const [syncPage, outboxPage] = await Promise.all([
+        listGitHubIssueSync({ limit: 200 }),
+        listOutboxEntries({ limit: 200 }),
+      ]);
+      if (generation !== revision || disposed) return;
+      const nextSync = new Map<string, IssueSyncLink>();
+      for (const item of syncPage.items) nextSync.set(item.task_id, item);
+      syncLinks = nextSync;
+
+      const nextOutbox = new Map<string, OutboxEntry[]>();
+      for (const entry of outboxPage.items) {
+        const list = nextOutbox.get(entry.task_id) ?? [];
+        list.push(entry);
+        nextOutbox.set(entry.task_id, list);
+      }
+      outboxByTask = nextOutbox;
+    } catch {
+      // Non-fatal: board remains usable if the host does not support sync/outbox reads.
+    }
+  }
   /** Everything a card shows that the card list does not carry: its verdict and its place in a task tree. */
   function loadCardReads(ids: string[], generation: number) {
     cardRun = Promise.all([
       loadVerdicts(ids, generation),
       loadLineage(ids, generation),
       loadReadiness(ids, generation),
+      loadSyncAndOutbox(generation),
     ]).then(() => undefined);
   }
   /**
@@ -2489,25 +2527,38 @@
     if (!repository) return "its repository is not loaded, so there is no remote to file on";
     const checkout = checkoutCandidates(repository.id, repositories, openTabRefs, pathOpts)[0];
     if (!checkout) return `no working checkout of ${repository.name} is known; open it in Waylode first`;
-    return { repositoryName: repository.name, checkout: checkout.path, derived: checkout.source === "derived" };
+    return {
+      repositoryName: repository.name,
+      checkout: checkout.path,
+      derived: checkout.source === "derived",
+      repoSlug: repoSlugFromRepository(repository),
+    };
+  }
+  /** Resolve checkout path and repo_slug for an open task's GitHub sync panel. */
+  function taskSyncContext(task: Task): { checkoutPath: string | null; repoSlug: string | null } {
+    const repositoryId = task.primary_repository_id || task.repository_ids[0] || "";
+    const repository = repositories.find((repo) => repo.id === repositoryId);
+    const checkout = repository
+      ? checkoutCandidates(repository.id, repositories, openTabRefs, pathOpts)[0]?.path ?? null
+      : null;
+    const repoSlug = repoSlugFromRepository(repository, task);
+    return { checkoutPath: checkout, repoSlug };
   }
   /** Carry a freshly linked task into the editor tab that has it open. */
-  function adoptLinked(task: Task) {
+  function adoptLinked(task: Task, remountEditor = false) {
     if (session?.value?.id !== task.id) return;
-    session = { ...session, value: task, status: task.status };
+    session = {
+      ...session,
+      value: task,
+      status: task.status,
+      pane: remountEditor ? `${task.id}:${task.revision}` : session.pane,
+    };
     taskTabs = updateTaskTab(taskTabs, task.id, { title: task.title, status: task.status });
   }
   /**
-   * File saved tasks as issues on their repositories' GitHub remotes, linking
-   * each task to its issue.
-   *
-   * Each remote is read from a working checkout of the task's own repository,
-   * which need not be the repository open in the window — resolved the way a
-   * handoff resolves it, and named in the one confirmation the run asks for.
-   * `taskIssue.ts` owns the run itself: creations go through the guarded
-   * issue owner one at a time, and the run stops at the first task that does
-   * not end linked, so a refusal, an unknown outcome or a lost link is
-   * reported against that task instead of repeated down the selection.
+   * File saved tasks as issues on their repositories' GitHub remotes through
+   * the confirmed durable outbox (`outbox.preview` -> `outbox.enqueue` ->
+   * `outbox.deliver`), linking each task to its issue.
    */
   async function fileTaskIssues(cards: TaskCard[]) {
     if (busy || !cards.length) return;
@@ -2520,6 +2571,7 @@
         resolve: issueTarget,
         read: getTask,
         unlinked: (id) => relinks.find((entry) => entry.taskId === id)?.number ?? null,
+        preview: previewOutboxWrite,
       });
       if (disposed) return;
       if (!ready.length) { error = summarizeTaskIssues([], skipped, false).message; return; }
@@ -2531,7 +2583,8 @@
       });
       if (!confirmed || disposed) return;
       const results = await runTaskIssues(ready, {
-        create: (entry) => repoStore.reportIssue(entry.draft.title, entry.draft.body, [], { repoPath: entry.target.checkout }),
+        enqueue: enqueueOutboxWrite,
+        deliver: deliverOutboxEntry,
         stopped: () => issueStop || disposed,
         progress: (index, total, title) => { issueProgress = { index, total, title }; announce = `Filing issue ${index} of ${total}: ${title}`; },
       });
@@ -2547,6 +2600,9 @@
         taskWritten();
         for (const result of linked) adoptLinked(result.task);
         await loadBoard();
+        if (disposed) return;
+      } else {
+        await loadSyncAndOutbox(revision);
         if (disposed) return;
       }
       if (summary.ok) { announce = summary.message; toastStore.success(summary.message, open); }
@@ -2744,6 +2800,7 @@
     {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{/if}
     {@render lineageMarks(card)}
     {@render readinessMark(card)}
+    {@render syncMark(card)}
     {#if face.repo && cardFields.has("repo")}<div class="card-repos">{face.repo}{chrome.extraRepos ? ` +${chrome.extraRepos}` : ""}</div>{/if}
     {#if (chrome.kind && cardFields.has("type")) || (chrome.owner && cardFields.has("owner")) || (dueLabel(chrome.due) && cardFields.has("due"))}
       <div class="card-extra">
@@ -2785,12 +2842,21 @@
     {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{/if}
     {@render lineageMarks(card)}
     {@render readinessMark(card)}
+    {@render syncMark(card)}
     {#if openCardIds.has(card.id)}<span class="gp-chip open-mark" data-kind="label" data-tone="accent">Open</span>{/if}
     {#if face.repo && cardFields.has("repo")}<span class="muted">{face.repo}{chrome.extraRepos ? ` +${chrome.extraRepos}` : ""}</span>{/if}
     {#if chrome.owner && cardFields.has("owner")}<span class="muted">{chrome.owner}</span>{/if}
     {#if dueLabel(chrome.due) && cardFields.has("due")}<span class="gp-chip due" data-kind="label" data-tone={chrome.due === "overdue" ? "danger" : "warn"} data-due={chrome.due}>{dueLabel(chrome.due)}</span>{/if}
     {@render matchHint(card)}
   </button>
+{/snippet}
+{#snippet syncMark(card: TaskCard)}
+  {@const badge = syncCardBadge(syncLinks.get(card.id), outboxByTask.get(card.id))}
+  {#if badge}
+    <span class="gp-chip" data-kind="label" data-tone={badge.tone} data-testid="card-github-sync" title={badge.title}>
+      {badge.label}
+    </span>
+  {/if}
 {/snippet}
 {#snippet readinessMark(card: TaskCard)}
   {@const check = readiness.get(card.id)}
@@ -3612,6 +3678,22 @@
       {#if session}
         {#key session.pane}
           <div id={TASK_EDITOR_PANE_ID} role="tabpanel" class="task-panel">
+            {#if session.value}
+              {@const syncCtx = taskSyncContext(session.value)}
+              <TaskGitHubSyncPanel
+                task={session.value}
+                syncLink={syncLinks.get(session.value.id) ?? null}
+                outboxEntries={outboxByTask.get(session.value.id) ?? []}
+                checkoutPath={syncCtx.checkoutPath}
+                repoSlug={syncCtx.repoSlug}
+                onSyncChanged={() => void loadSyncAndOutbox(revision)}
+                onTaskReloaded={(fresh) => {
+                  taskWritten();
+                  adoptLinked(fresh, true);
+                  void loadBoard();
+                }}
+              />
+            {/if}
             <TaskEditor bind:this={editorHandle} active={active && !actionDialog} value={session.value} seed={session.seed ?? null} initialStatus={session.status ?? "backlog"} {repositories} {workspaces} openTabs={openTabRefs} primary={creation.seed.primaryRepositoryId} home={creation.seed.homeWorkspaceId} onSaved={onEditorSaved} onClose={onEditorClose} />
           </div>
         {/key}

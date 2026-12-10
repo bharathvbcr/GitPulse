@@ -218,7 +218,7 @@ Customizations are at the heart of Waylode, adapting the workspace from a full m
 These are not in the app today.
 
 - The Land Queue's batch-landing UI and MCP tool (the engine, desktop command and CLI are on `main`).
-- Two-way GitHub issue sync with an opt-in, confirmed outbox (the engine is in beta.1 and `main`; nothing in the app calls it yet).
+- Two-way GitHub issue sync with an opt-in, confirmed outbox is wired into Remote issue import and the Tasks board (manual pull, accept/dismiss proposals, and confirmed outbox filing/push).
 - A cross-repository execution queue and DAG task planning.
 - Notifications on Windows and Linux, and CI and due-date reminders.
 - Browser pane element-to-source mapping, then a Chromium driver.

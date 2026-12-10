@@ -174,6 +174,7 @@ impl From<ForgeIssue> for IssueInfo {
         Self {
             number: issue.number,
             title: issue.title,
+            body: String::new(),
             state: issue.state,
             url: issue.url,
             labels: issue.labels,

@@ -195,6 +195,10 @@ export function formatAgentDescription(issue: Partial<IssueInfo>, guidance?: str
     ? issue.labels.filter((l): l is string => typeof l === "string").join(", ")
     : "";
 
+  const body = typeof issue.body === "string"
+    ? issue.body.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]+/g, "").trim()
+    : "";
+
   const sections: string[] = [];
 
   sections.push(`## GitHub Issue #${num}: ${title}`);
@@ -211,6 +215,12 @@ export function formatAgentDescription(issue: Partial<IssueInfo>, guidance?: str
   sections.push(
     `This task was imported from GitHub issue #${num} via Remote's issue import so autonomous coding agents can resolve it.`,
   );
+
+  if (body) {
+    sections.push("");
+    sections.push("### Issue Description");
+    sections.push(body);
+  }
 
   if (guidance?.trim()) {
     sections.push("");

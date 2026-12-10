@@ -102,6 +102,8 @@ pub struct WorkflowRunInfo {
 pub struct IssueInfo {
     pub number: u64,
     pub title: String,
+    #[serde(default)]
+    pub body: String,
     pub state: String,
     pub url: String,
     pub labels: Vec<String>,
@@ -900,6 +902,8 @@ struct GhAuthor {
 struct GhIssue {
     number: u64,
     title: String,
+    #[serde(default)]
+    body: String,
     state: String,
     url: String,
     #[serde(default)]
@@ -922,7 +926,7 @@ fn list_issues(remote: &GitHubRepoRef) -> Result<(Vec<IssueInfo>, bool), Command
             "--limit",
             &fetch_limit,
             "--json",
-            "number,title,state,url,labels,updatedAt,author",
+            "number,title,body,state,url,labels,updatedAt,author",
         ],
         Duration::from_secs(45),
         None,
@@ -940,6 +944,7 @@ fn parse_issue_list(stdout: &[u8], display_limit: usize) -> Result<(Vec<IssueInf
         .map(|issue| IssueInfo {
             number: issue.number,
             title: sanitize_gh_title(&issue.title),
+            body: strip_outbox_marker(&sanitize_gh_body(&issue.body)),
             state: issue.state,
             url: issue.url,
             labels: issue.labels.into_iter().map(|label| label.name).collect(),
@@ -4460,6 +4465,7 @@ mod tests {
         let issue_list = serde_json::json!([{
             "number": 10,
             "title": "Issue \u{2067}list\u{0000}",
+            "body": "Steps:\n1. Open \u{202E}app\u{0007}\n\n<!-- gitpulse-outbox-idempotency: key-12345678 -->",
             "state": "OPEN",
             "url": "https://github.com/acme/gitpulse/issues/10",
             "labels": [],
@@ -4467,6 +4473,7 @@ mod tests {
         }]);
         let (issues, _) = parse_issue_list(issue_list.to_string().as_bytes(), 50).unwrap();
         assert_eq!(issues[0].title, "Issue list");
+        assert_eq!(issues[0].body, "Steps:\n1. Open app");
     }
 
     /// Both gated executors render their line from one shared builder that

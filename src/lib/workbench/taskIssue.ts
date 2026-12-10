@@ -20,6 +20,14 @@
 import { outcomeUnknown } from "../async/deferral";
 import { clipUtf8 } from "../terminal/agentPromptText";
 import { explainError, putTask, taskDraft, taskWrite, type Task, type TaskCard } from "./client";
+import {
+  deliverOutboxEntry,
+  enqueueOutboxWrite,
+  previewOutboxWrite,
+  type OutboxEntry,
+  type OutboxPreview,
+} from "./githubSync";
+import { outboxIdempotencyKey } from "./githubSyncHelpers";
 import { issueLinkLabel, linkedIssueNumber } from "./issueTask";
 import { bounded, MAX_TASK_LABELS } from "./taskActions";
 
@@ -195,6 +203,8 @@ export interface TaskIssueTarget {
   repositoryName: string;
   checkout: string;
   derived: boolean;
+  /** Optional `owner/repo` slug used by the confirmed durable outbox. */
+  repoSlug?: string | null;
 }
 
 /** A task read, drafted and ready to file. */
@@ -202,6 +212,8 @@ export interface PreparedTaskIssue {
   task: Task;
   target: TaskIssueTarget;
   draft: TaskIssueDraft;
+  /** Read-only outbox preview when prepared for durable outbox filing. */
+  preview?: OutboxPreview;
 }
 
 /** A task the run will not file, and why — said in the confirmation and the summary. */
@@ -230,6 +242,12 @@ export async function prepareTaskIssues(
      * file it a second time.
      */
     unlinked?: (id: string) => number | null;
+    /**
+     * Optional read-only outbox preview. When supplied, every candidate is
+     * previewed via `outbox.preview` so confirmation shows the exact payload
+     * and digest before `outbox.enqueue`.
+     */
+    preview?: typeof previewOutboxWrite;
   },
 ): Promise<{ ready: PreparedTaskIssue[]; skipped: SkippedTaskIssue[] }> {
   const ready: PreparedTaskIssue[] = [];
@@ -253,7 +271,25 @@ export async function prepareTaskIssues(
     }
     const linked = linkedIssueNumber(task);
     if (linked !== null) { skipped.push({ title: task.title, reason: `already linked to #${linked}` }); continue; }
-    ready.push({ task, target, draft: taskIssueDraft(task) });
+    let preview: OutboxPreview | undefined;
+    if (io.preview) {
+      const slug = target.repoSlug?.trim();
+      if (!slug) {
+        skipped.push({ title: task.title, reason: `no GitHub owner/repo remote is recorded for ${target.repositoryName}` });
+        continue;
+      }
+      try {
+        preview = await bounded(io.preview({ task_id: task.id, op: "create_issue", repo_slug: slug }));
+      } catch (cause) {
+        skipped.push({ title: task.title, reason: `couldn't preview outbox payload: ${explainError(cause)}` });
+        continue;
+      }
+      if (!preview.can_enqueue) {
+        skipped.push({ title: task.title, reason: "outbox preflight refused this task (resolve conflicts or opt-in first)" });
+        continue;
+      }
+    }
+    ready.push({ task, target, draft: taskIssueDraft(task), preview });
   }
   return { ready, skipped };
 }
@@ -266,13 +302,17 @@ export async function prepareTaskIssues(
 export function taskIssuesConfirmation(ready: readonly PreparedTaskIssue[], skipped: readonly SkippedTaskIssue[]): string {
   if (ready.length === 1 && skipped.length === 0) {
     const [only] = ready;
-    return taskIssueConfirmation({ draft: only.draft, ...only.target });
+    const base = taskIssueConfirmation({ draft: only.draft, ...only.target });
+    if (!only.preview) return base;
+    const shortDigest = only.preview.payload_digest.slice(0, 12);
+    return `${base}\n\nTarget remote: ${only.preview.repo_slug} (digest ${shortDigest}…)`;
   }
   const groups = new Map<string, { target: TaskIssueTarget; titles: string[] }>();
   for (const entry of ready) {
     const key = `${entry.target.repositoryName}\u0000${entry.target.checkout}`;
     const group = groups.get(key) ?? { target: entry.target, titles: [] };
-    group.titles.push(entry.draft.title);
+    const suffix = entry.preview ? ` [${entry.preview.repo_slug} · ${entry.preview.payload_digest.slice(0, 8)}…]` : "";
+    group.titles.push(`${entry.draft.title}${suffix}`);
     groups.set(key, group);
   }
   const lines = [ready.length === 1 ? "Create 1 issue on GitHub?" : `Create ${ready.length} issues on GitHub?`];
@@ -310,11 +350,14 @@ export type TaskIssueResult =
 
 export interface TaskIssueRunIO {
   /**
-   * The guarded creation. Deliberately not wrapped in a frontend timeout here:
-   * one shorter than gh's own deadline would fire first, carry no timeout
-   * marker, and call an issue that may exist "refused".
+   * Optional direct creation hook for legacy/unit-test callers. When omitted
+   * (the default production path from TaskBoard), `runTaskIssues` routes every
+   * creation through `enqueueOutboxWrite` and `deliverOutboxEntry`.
    */
-  create: (entry: PreparedTaskIssue) => Promise<{ ok: boolean; error?: string; output?: string }>;
+  create?: (entry: PreparedTaskIssue) => Promise<{ ok: boolean; error?: string; output?: string }>;
+  enqueue?: typeof enqueueOutboxWrite;
+  deliver?: typeof deliverOutboxEntry;
+  idempotencyKey?: (entry: PreparedTaskIssue) => string;
   link?: typeof linkTaskToIssue;
   /** Checked before each creation; a creation already running finishes first. */
   stopped?: () => boolean;
@@ -324,39 +367,117 @@ export interface TaskIssueRunIO {
 /**
  * File the prepared tasks in order, linking each as it is created.
  *
+ * Production callers route through the confirmed durable outbox
+ * (`enqueueOutboxWrite` -> `deliverOutboxEntry`), which records an idempotency
+ * marker on GitHub and creates the `work_issue_sync` link atomically on
+ * completion. Legacy `issue-N` labels are also written onto the task so
+ * Remote import deduplication stays consistent.
+ *
  * Stops at the first task that does not end linked — refused, unknown, or
- * created but not linked — and reports the rest as not attempted. Continuing
- * past an anomaly would multiply it (an unauthenticated `gh` refuses every
- * task the same way) or bury it; stopping keeps every outcome attributable,
- * and because linked tasks are skipped, re-running the same selection resumes
- * from where this run stopped.
+ * created but not linked — and reports the rest as not attempted.
  */
-export async function runTaskIssues(entries: readonly PreparedTaskIssue[], io: TaskIssueRunIO): Promise<TaskIssueResult[]> {
+export async function runTaskIssues(entries: readonly PreparedTaskIssue[], io: TaskIssueRunIO = {}): Promise<TaskIssueResult[]> {
   const link = io.link ?? linkTaskToIssue;
+  const enqueue = io.enqueue ?? enqueueOutboxWrite;
+  const deliver = io.deliver ?? deliverOutboxEntry;
   const results: TaskIssueResult[] = [];
   let halted = false;
   for (const [index, entry] of entries.entries()) {
     const title = entry.task.title;
     if (halted || io.stopped?.()) { halted = true; results.push({ state: "not_attempted", title }); continue; }
     io.progress?.(index + 1, entries.length, title);
-    let outcome: { ok: boolean; error?: string; output?: string };
-    try {
-      outcome = await io.create(entry);
-    } catch (cause) {
-      outcome = { ok: false, error: explainError(cause) };
+
+    if (io.create) {
+      let outcome: { ok: boolean; error?: string; output?: string };
+      try {
+        outcome = await io.create(entry);
+      } catch (cause) {
+        outcome = { ok: false, error: explainError(cause) };
+      }
+      if (!outcome.ok) {
+        const reason = outcome.error?.trim() || "GitHub did not say why.";
+        results.push(outcomeUnknown(reason)
+          ? { state: "unknown", title, issueTitle: entry.draft.title, reason }
+          : { state: "refused", title, reason });
+        halted = true;
+        continue;
+      }
+      const number = issueNumberFromOutput(outcome.output);
+      const url = issueUrlFromOutput(outcome.output);
+      if (number === null) {
+        results.push({ state: "unlinked", title, taskId: entry.task.id, number: null, url, reason: "GitHub's reply did not name the new issue's number" });
+        halted = true;
+        continue;
+      }
+      const linked = await link(entry.task, number);
+      if (!linked.ok) {
+        results.push({ state: "unlinked", title, taskId: entry.task.id, number, url, reason: linked.reason });
+        halted = true;
+        continue;
+      }
+      results.push({ state: "linked", title, number, url, task: linked.task });
+      continue;
     }
-    if (!outcome.ok) {
-      const reason = outcome.error?.trim() || "GitHub did not say why.";
+
+    const preview = entry.preview;
+    if (!preview) {
+      results.push({ state: "refused", title, reason: "Missing outbox preview; re-preview before filing." });
+      halted = true;
+      continue;
+    }
+
+    let delivered: OutboxEntry;
+    try {
+      const key = io.idempotencyKey
+        ? io.idempotencyKey(entry)
+        : outboxIdempotencyKey("create_issue", entry.task.id, preview.payload_digest);
+      const queued = await enqueue({
+        task_id: entry.task.id,
+        op: "create_issue",
+        repo_slug: preview.repo_slug,
+        fields: preview.payload.fields,
+        outbound_opt_in: true,
+        confirmed: true,
+        confirm_payload_digest: preview.payload_digest,
+        idempotency_key: key,
+      });
+      delivered = await deliver({
+        id: queued.id,
+        repo_path: entry.target.checkout,
+      });
+    } catch (cause) {
+      const reason = explainError(cause);
       results.push(outcomeUnknown(reason)
-        ? { state: "unknown", title, issueTitle: entry.draft.title, reason }
+        ? { state: "unknown", title, issueTitle: preview.payload.title || entry.draft.title, reason }
         : { state: "refused", title, reason });
       halted = true;
       continue;
     }
-    const number = issueNumberFromOutput(outcome.output);
-    const url = issueUrlFromOutput(outcome.output);
+
+    if (delivered.state === "outcome_unknown") {
+      results.push({
+        state: "unknown",
+        title,
+        issueTitle: delivered.payload.title || entry.draft.title,
+        reason: delivered.last_error || "Delivery outcome is unknown; open the task to reconcile via marker search.",
+      });
+      halted = true;
+      continue;
+    }
+
+    if (delivered.state !== "delivered") {
+      const reason = delivered.last_error?.trim() || `Outbox delivery ended in state "${delivered.state}".`;
+      results.push({ state: "refused", title, reason });
+      halted = true;
+      continue;
+    }
+
+    const number = typeof delivered.issue_number === "number" && delivered.issue_number > 0
+      ? delivered.issue_number
+      : null;
+    const url = number !== null ? `https://github.com/${delivered.repo_slug}/issues/${number}` : null;
     if (number === null) {
-      results.push({ state: "unlinked", title, taskId: entry.task.id, number: null, url, reason: "GitHub's reply did not name the new issue's number" });
+      results.push({ state: "unlinked", title, taskId: entry.task.id, number: null, url: null, reason: "Outbox completed without an issue number" });
       halted = true;
       continue;
     }

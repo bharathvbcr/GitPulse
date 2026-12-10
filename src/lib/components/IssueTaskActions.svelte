@@ -18,9 +18,12 @@
     batchCreateTasksFromIssues,
     createTaskFromIssue,
     findTaskForIssue,
+    linkedIssueNumber,
     listAllRepositoryTasks,
     TASK_CATALOG_UNREAD_MESSAGE,
   } from "../workbench/issueTask";
+  import { linkGitHubIssue } from "../workbench/githubSync";
+  import { isValidRepoSlug, issueSnapshotFromInfo } from "../workbench/githubSyncHelpers";
 
   /**
    * The issue-to-task half of the Remote pane's Open issues block: report an
@@ -34,11 +37,14 @@
    */
   let {
     issues,
+    repoSlug = "",
     onReported,
     children,
   }: {
     /** Every open issue the pane fetched, not the filtered rows. */
     issues: IssueInfo[];
+    /** Active GitHub repository slug (`owner/repo`) for two-way sync links. */
+    repoSlug?: string;
     /** An issue was filed; the pane re-reads GitHub so the new one shows up. */
     onReported: () => void;
     /** The issue block, given the per-issue control to draw in each row. */
@@ -159,6 +165,23 @@
     }
   }
 
+  async function linkCreatedTask(taskId: string, issue: IssueInfo, slug: string): Promise<string | null> {
+    if (!isValidRepoSlug(slug)) return null;
+    try {
+      await linkGitHubIssue({
+        task_id: taskId,
+        repo_slug: slug.trim(),
+        issue_number: issue.number,
+        issue_url: issue.url || undefined,
+        outbound_opt_in: false,
+        last_seen: issueSnapshotFromInfo(issue),
+      });
+      return null;
+    } catch (err) {
+      return failure("link", `issue #${issue.number} for sync`, err);
+    }
+  }
+
   async function addIssueToTask(issue: IssueInfo) {
     const repoPath = $repoStore.currentPath;
     if (!repoPath) {
@@ -174,10 +197,15 @@
     notice = null;
     try {
       const saved = await createTaskFromIssue(issue, repoPath);
+      const linkWarning = await linkCreatedTask(saved.id, issue, repoSlug);
       if ($repoStore.currentPath === repoPath) {
         repoTasks = [saved, ...(repoTasks ?? []).filter((t) => t.id !== saved.id)];
         toastStore.success(`Created task for issue #${issue.number}`);
-        say(`Task [#${issue.number}] created. Available on the Tasks board for agent handoff.`, { tasks: true });
+        if (linkWarning) {
+          say(`Task [#${issue.number}] created, but sync linking failed (${linkWarning}). You can link it from the Tasks board.`, { tone: "danger", tasks: true });
+        } else {
+          say(`Task [#${issue.number}] created. Available on the Tasks board for agent handoff.`, { tasks: true });
+        }
       }
     } catch (err) {
       if ($repoStore.currentPath === repoPath) say(failure("create", "the task", err), { tone: "danger" });
@@ -210,6 +238,15 @@
     notice = null;
     try {
       const result = await batchCreateTasksFromIssues(pending, repoPath, repoTasks);
+      const byNumber = new Map(pending.map((item) => [item.number, item]));
+      const linkErrors: string[] = [];
+      for (const saved of result.created) {
+        const num = linkedIssueNumber(saved);
+        const sourceIssue = num !== null ? byNumber.get(num) : undefined;
+        if (!sourceIssue) continue;
+        const linkWarning = await linkCreatedTask(saved.id, sourceIssue, repoSlug);
+        if (linkWarning) linkErrors.push(linkWarning);
+      }
       if ($repoStore.currentPath === repoPath) {
         repoTasks = [...result.created, ...(repoTasks ?? [])];
         if (result.created.length > 0) {
@@ -220,6 +257,8 @@
         }
         if (result.errors.length > 0) {
           say(`Added ${result.created.length} tasks. Couldn't add ${result.errors.length}. ${result.errors[0].error}`, { tone: "danger", tasks: result.created.length > 0 });
+        } else if (linkErrors.length > 0) {
+          say(`Added ${result.created.length} task${result.created.length === 1 ? "" : "s"}, but ${linkErrors.length} failed to link for sync. ${linkErrors[0]}`, { tone: "danger", tasks: true });
         }
       }
     } catch (err) {

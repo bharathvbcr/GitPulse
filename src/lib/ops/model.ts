@@ -79,6 +79,7 @@ export interface CommitReviewReport {
 export interface IssueInfo {
   number: number;
   title: string;
+  body?: string;
   state: string;
   url: string;
   labels: string[];
