@@ -26,6 +26,7 @@ import { isPermissionMode, type PermissionMode } from "../terminal/agentDefaults
 import { repoStore } from "../stores/repoStore";
 import { maviStore } from "./store.svelte";
 import { maviClient, type MaviModeId } from "./client";
+import { formatMaviError } from "./errors";
 import type { ThreadRecord } from "./threads";
 
 /** The host's own bound on live threads (`MAX_LIVE` in src-tauri/src/mavi/mod.rs). */
@@ -140,7 +141,7 @@ export async function continueInTerminal(key: string): Promise<HandoffResult> {
     await launched;
   } catch (error) {
     maviStore.markMoved(key, false);
-    const why = error instanceof Error ? error.message : String(error);
+    const why = formatMaviError(error);
     return { ok: false, reason: `Couldn't start it in the terminal: ${why} The conversation is intact; resume it here.` };
   }
   return { ok: true };
@@ -158,7 +159,7 @@ export async function bringBackToMavi(key: string, acknowledged = false): Promis
   try {
     await maviStore.resume(key, acknowledged);
   } catch (error) {
-    return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+    return { ok: false, reason: formatMaviError(error) };
   }
   maviStore.markMoved(key, false);
   return { ok: true };
@@ -176,7 +177,7 @@ export async function openShellHere(key: string): Promise<HandoffResult> {
     await launched;
     return { ok: true };
   } catch (error) {
-    return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+    return { ok: false, reason: formatMaviError(error) };
   }
 }
 
@@ -243,7 +244,7 @@ export async function continueInMavi(
   if ("reason" in found) return { ok: false, reason: found.reason };
   const check = await maviClient.conversationCheck(found.cwd, found.conversationId).catch((error: unknown) => ({
     state: "unknown" as const,
-    reason: error instanceof Error ? error.message : String(error),
+    reason: formatMaviError(error, "cmd_mavi_conversation_check"),
     root: null,
   }));
   if (check.state !== "found" || !check.root) {
@@ -272,7 +273,7 @@ export async function continueInMavi(
   try {
     await record?.close();
   } catch (error) {
-    return { ok: false, reason: `Couldn't end the terminal session: ${error instanceof Error ? error.message : String(error)}` };
+    return { ok: false, reason: `Couldn't end the terminal session: ${formatMaviError(error)}` };
   }
   if (!(await waitForTabEnd(tabKey, found.conversationId))) {
     return {
@@ -291,7 +292,7 @@ export async function continueInMavi(
     });
     return { ok: true, key };
   } catch (error) {
-    const why = error instanceof Error ? error.message : String(error);
+    const why = formatMaviError(error);
     return {
       ok: false,
       reason: `Couldn't start it in Mavi: ${why} The conversation is intact; resume it in a Claude Code tab with its id ${found.conversationId}.`,

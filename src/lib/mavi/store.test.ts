@@ -169,7 +169,9 @@ describe("maviStore", () => {
     const key = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/x" }, mode: "ask", firstMessage: "Profile it" });
     expect(store.records).toHaveLength(1);
     expect(store.drafts[key]).toBe("Profile it");
-    expect(store.errors[key]).toBe("The agent has ended.");
+    expect(store.errors[key]?.copy.headline).toBe("Couldn't send your message.");
+    expect(store.errors[key]?.copy.detail).toBe("The agent has ended.");
+    expect(store.errors[key]?.retryKey).toBe("send");
   });
 
   it("queues while a turn runs, sends the queue as one turn when idle, and restores it if refused", async () => {
@@ -184,7 +186,8 @@ describe("maviStore", () => {
 
     host.sendError = new Error("A turn is still running; send this when it ends.");
     host.status!(summary("s1", { phase: "idle", last_activity_ms: 50 }));
-    await vi.waitFor(() => expect(store.errors[key]).toContain("still running"));
+    await vi.waitFor(() => expect(store.errors[key]?.copy.detail).toContain("still running"));
+    expect(store.errors[key]?.retryKey).toBe("flush_queue");
     expect(store.queues[key]).toEqual(["one", "two"]);
 
     host.sendError = null;
@@ -402,7 +405,7 @@ describe("maviStore", () => {
     });
     expect(store.drafts[key2]).toBeUndefined();
     expect(store.draftAttachments[key2]).toEqual([img]);
-    expect(store.errors[key2]).toBe("Agent ended");
+    expect(store.errors[key2]?.copy.detail).toBe("Agent ended");
 
     store.setDraftAttachments(key2, []);
     expect(store.draftAttachments[key2]).toBeUndefined();
@@ -456,7 +459,7 @@ describe("maviStore", () => {
     // Flush failure restores both queues and queuedAttachments in lockstep.
     host.sendError = new Error("Still busy");
     host.status!(summary("s1", { phase: "idle", last_activity_ms: 50 }));
-    await vi.waitFor(() => expect(store.errors[key]).toBe("Still busy"));
+    await vi.waitFor(() => expect(store.errors[key]?.copy.detail).toBe("Still busy"));
     expect(store.queues[key]).toEqual(["", "third"]);
     expect(store.queuedAttachments[key]).toEqual([[fileB], [fileC, fileA]]);
 

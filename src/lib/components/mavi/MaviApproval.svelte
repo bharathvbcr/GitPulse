@@ -13,6 +13,7 @@
   import { onDestroy, tick } from "svelte";
   import { ShieldQuestion, Check, X, Copy, LoaderCircle } from "@lucide/svelte";
   import type { ToolItem } from "../../mavi/types";
+  import { formatMaviError } from "../../mavi/errors";
   import { hunksFromInput } from "../../mavi/changes";
   import { describeTool, isEditTool } from "../../mavi/rows";
   import { createCopyFlash } from "../../desktop/clipboard";
@@ -62,7 +63,7 @@
     try {
       await onAnswer(decision, decision === "deny" ? note : undefined);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = formatMaviError(e, "cmd_mavi_answer");
     } finally {
       busy = false;
       pendingDecision = null;

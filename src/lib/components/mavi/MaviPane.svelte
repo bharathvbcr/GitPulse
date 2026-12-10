@@ -45,6 +45,9 @@
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { maviClient, type MaviModeId } from "../../mavi/client";
+  import { formatMaviError, formatMaviFailureLine } from "../../mavi/errors";
+  import Skeleton from "../Skeleton.svelte";
+  import MaviFailureCard from "./MaviFailureCard.svelte";
   import {
     MAX_MAVI_ATTACHMENTS,
     attachmentDraftFromInfo,
@@ -333,7 +336,7 @@
         picked.map((info) => attachmentDraftFromInfo(info, targetRoot)),
       );
     } catch (e) {
-      toastStore.warning(`Couldn't pick files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(formatMaviFailureLine({ verb: "pick", object: "files" }, e, "cmd_mavi_pick_files"));
     }
   }
 
@@ -356,7 +359,7 @@
         skipped,
       );
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(formatMaviFailureLine({ verb: "attach", object: "files" }, e, "cmd_mavi_inspect_attachments"));
     }
   }
 
@@ -365,7 +368,7 @@
       const drafts = await readBrowserFiles(files);
       mergeDraftAttachments(key, drafts);
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(formatMaviFailureLine({ verb: "attach", object: "files" }, e));
     }
   }
 
@@ -552,7 +555,7 @@
         resumeAck = false;
       }
     } catch (e) {
-      resumeError = e instanceof Error ? e.message : String(e);
+      resumeError = formatMaviError(e, "cmd_mavi_start");
     } finally {
       resuming = false;
     }
@@ -738,7 +741,9 @@
         </div>
       </div>
     {:else if record && !thread}
-      <p class="flex-1 text-xs text-textMuted text-center py-8" role="status">Loading the conversation…</p>
+      <div class="flex-1 flex flex-col gap-3 mavi-lane w-full py-6" aria-label="Loading conversation" data-testid="mavi-pane-skeleton">
+        <Skeleton variant="card" count={3} />
+      </div>
     {:else if record && thread}
       {#key record.key}
         <MaviTimeline
@@ -767,7 +772,15 @@
         />
       {/key}
       {#if maviStore.errors[record.key]}
-        <p class="gp-notice gp-notice-error text-meta" role="alert">{maviStore.errors[record.key]}</p>
+        <div class="mavi-lane w-full py-1.5">
+          <MaviFailureCard
+            failure={maviStore.errors[record.key]!}
+            variant="compact"
+            onRetry={() => void maviStore.retryError(record.key)}
+            onDismiss={() => maviStore.dismissError(record.key)}
+            testId="mavi-pane-failure-card"
+          />
+        </div>
       {/if}
       {#if thread}
         <MaviProgress {thread} />
@@ -825,7 +838,7 @@
                     resumeAck = false;
                     resumeError = null;
                     return maviStore.setMode(record.key, next, false).catch((e) => {
-                      resumeError = e instanceof Error ? e.message : String(e);
+                      resumeError = formatMaviError(e, "cmd_mavi_set_mode");
                     });
                   }}
                 />
@@ -858,7 +871,7 @@
                     resumeAck = false;
                     resumeError = null;
                     return maviStore.setMode(record.key, next, false).catch((e) => {
-                      resumeError = e instanceof Error ? e.message : String(e);
+                      resumeError = formatMaviError(e, "cmd_mavi_set_mode");
                     });
                   }}
                 />

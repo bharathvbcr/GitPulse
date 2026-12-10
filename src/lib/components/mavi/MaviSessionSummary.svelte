@@ -4,9 +4,11 @@
    * Uses the shared clipboard seam (`createCopyFlash`) and `MarkdownBody`.
    */
   import { onDestroy } from "svelte";
-  import { Check, Copy, LoaderCircle, RotateCcw, Sparkles, TriangleAlert, X } from "@lucide/svelte";
+  import { Check, Copy, LoaderCircle, RotateCcw, Sparkles, X } from "@lucide/svelte";
   import MarkdownBody from "../MarkdownBody.svelte";
+  import MaviFailureCard from "./MaviFailureCard.svelte";
   import { createCopyFlash } from "../../desktop/clipboard";
+  import type { MaviFailureState } from "../../mavi/errors";
   import type { ThreadWorkSummary } from "../../mavi/types";
 
   let {
@@ -18,7 +20,7 @@
   }: {
     summary: ThreadWorkSummary | null;
     loading: boolean;
-    error: string | null;
+    error: MaviFailureState | null;
     onRegenerate: () => void;
     onDismiss: () => void;
   } = $props();
@@ -88,11 +90,13 @@
           <span>Summarizing session work with a small model…</span>
         </div>
       {:else if error}
-        <div class="gp-notice flex items-center gap-2" data-tone="danger" role="alert">
-          <TriangleAlert size={13} class="text-danger shrink-0" aria-hidden="true" />
-          <span class="text-meta flex-1 min-w-0">{error}</span>
-          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onRegenerate}>Try again</button>
-        </div>
+        <MaviFailureCard
+          failure={error}
+          variant="compact"
+          onRetry={onRegenerate}
+          onDismiss={onDismiss}
+          testId="mavi-summary-failure-card"
+        />
       {:else if summary}
         <MarkdownBody source={summary.text} class="text-xs text-textPrimary select-text" />
         {#if summary.truncated || summary.warnings?.length}

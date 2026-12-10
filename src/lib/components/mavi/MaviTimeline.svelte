@@ -50,6 +50,7 @@
     type ScrollMetrics,
   } from "../../mavi/scrollPin";
   import { LAYERS } from "../../ui/layers";
+  import type { MaviFailureState } from "../../mavi/errors";
   import type { ThreadState, ThreadWorkSummary, TurnEndItem } from "../../mavi/types";
 
   let {
@@ -83,7 +84,7 @@
     messageStyle?: "bubbles" | "editorial";
     workSummary?: ThreadWorkSummary | null;
     summarizing?: boolean;
-    summaryError?: string | null;
+    summaryError?: MaviFailureState | null;
     onAnswer: (requestId: string, decision: "allow" | "deny", message?: string) => Promise<void>;
     onShowTurn: (turn: number) => void;
     onOpenFile: (path: string) => void;
@@ -107,7 +108,7 @@
   let tailKey = $derived.by(() => {
     const last = thread.items[thread.items.length - 1];
     const size = last && (last.kind === "assistant" || last.kind === "thinking") ? last.text.length : 0;
-    return `${thread.items.length}:${size}:${working}:${summarizing}:${workSummary?.createdAt ?? 0}:${workSummary?.text.length ?? 0}:${summaryError ?? ""}`;
+    return `${thread.items.length}:${size}:${working}:${summarizing}:${workSummary?.createdAt ?? 0}:${workSummary?.text.length ?? 0}:${summaryError?.copy.detail ?? summaryError?.copy.headline ?? ""}`;
   });
 
   let prevTailKey = "";

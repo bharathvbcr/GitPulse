@@ -12,6 +12,7 @@
    */
   import { MessageCircleQuestion, Check, X } from "@lucide/svelte";
   import type { ToolItem } from "../../mavi/types";
+  import { formatMaviError } from "../../mavi/errors";
   import { answersFromResult, buildAnswers, parseQuestions, type Pick } from "../../mavi/questions";
 
   let {
@@ -59,7 +60,7 @@
     try {
       await action();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = formatMaviError(e, "cmd_mavi_answer");
     } finally {
       busy = false;
     }

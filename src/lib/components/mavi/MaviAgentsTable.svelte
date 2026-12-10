@@ -8,6 +8,7 @@
   import { MessagesSquare, Square, ArrowUpRight, Loader2, Plus, AlertCircle, ShieldAlert, CheckCircle2 } from "@lucide/svelte";
   import type { MaviAgentRow } from "../../mavi/agentsRows";
   import { maviStore } from "../../mavi/store.svelte";
+  import { formatMaviFailureLine } from "../../mavi/errors";
   import { composeMaviThread, showMaviThread } from "../../mavi/navigate";
   import { statusTone, type ThreadStatus } from "../../mavi/threads";
   import { toastStore } from "../../stores/toastStore";
@@ -33,7 +34,7 @@
     try {
       await maviStore.stop(row.key);
     } catch (error) {
-      toastStore.warning(`Couldn't end “${row.title}”: ${error instanceof Error ? error.message : String(error)}`);
+      toastStore.warning(formatMaviFailureLine({ verb: "end", object: `“${row.title}”` }, error, "cmd_mavi_stop"));
     }
   }
 </script>

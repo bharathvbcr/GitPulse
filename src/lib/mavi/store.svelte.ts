@@ -23,6 +23,14 @@ import {
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
 import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
 import {
+  MAVI_STARTUP_MAX_RETRIES,
+  createMaviFailure,
+  shouldAutoRetryStartup,
+  startupRetryDelayMs,
+  toMaviError,
+  type MaviFailureState,
+} from "./errors";
+import {
   readThreadRecords,
   threadStatus,
   titleFrom,
@@ -222,26 +230,128 @@ class MaviStore {
   viewing = $state(false);
   /** A request from elsewhere in the app to show the new-thread form. */
   composeRequest = $state<{ id: number; message: string; newWorktree: boolean } | null>(null);
-  errors = $state<Record<string, string>>({});
+  initError = $state<MaviFailureState | null>(null);
+  initRetrying = $state(false);
+  errors = $state<Record<string, MaviFailureState>>({});
   summarizing = $state<Record<string, boolean>>({});
-  summaryErrors = $state<Record<string, string>>({});
+  summaryErrors = $state<Record<string, MaviFailureState>>({});
   #started = false;
   #buffer = new Map<string, MaviEntry[]>();
   #loading = new Set<string>();
   #flushing = new Set<string>();
   #loads = new Map<string, Promise<void>>();
   #init: Promise<void> | null = null;
+  #initRetryAttempts = 0;
+  #initRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** Cancels any scheduled automatic startup retry timer. */
+  cancelInitRetry(): void {
+    if (this.#initRetryTimer !== null) {
+      clearTimeout(this.#initRetryTimer);
+      this.#initRetryTimer = null;
+    }
+  }
 
   /**
    * Starts listening and reads what the host already runs. Idempotent; a
-   * failed start can be tried again, and every caller sees its error.
+   * failed start can be tried again, schedules bounded exponential backoff for
+   * transient/host-unavailable errors (up to 3 attempts), and every caller sees
+   * the typed `MaviError`.
    */
   init(): Promise<void> {
-    this.#init ??= this.#start().catch((error) => {
-      this.#init = null;
-      throw error;
-    });
+    if (!this.#init) {
+      this.cancelInitRetry();
+      if (this.initError) this.initRetrying = true;
+      this.#init = this.#start()
+        .then(() => {
+          this.cancelInitRetry();
+          this.#initRetryAttempts = 0;
+          this.initError = null;
+          this.initRetrying = false;
+        })
+        .catch((error: unknown) => {
+          this.#init = null;
+          this.initRetrying = false;
+          const maviErr = toMaviError(error, "cmd_mavi_list");
+          let nextRetryAt: number | null = null;
+          if (shouldAutoRetryStartup(maviErr.kind, this.#initRetryAttempts)) {
+            const nextAttempt = this.#initRetryAttempts + 1;
+            const delayMs = startupRetryDelayMs(nextAttempt);
+            if (delayMs !== null) {
+              nextRetryAt = Date.now() + delayMs;
+              this.#initRetryTimer = setTimeout(() => {
+                this.#initRetryTimer = null;
+                this.#initRetryAttempts = nextAttempt;
+                void this.init().catch(() => {});
+              }, delayMs);
+            }
+          }
+          this.initError = createMaviFailure({ verb: "reach", object: "the Mavi host" }, maviErr, {
+            retryKey: "init",
+            command: maviErr.command ?? "cmd_mavi_list",
+            attempts: this.#initRetryAttempts,
+            maxAttempts: MAVI_STARTUP_MAX_RETRIES,
+            nextRetryAt,
+          });
+          throw maviErr;
+        });
+    }
     return this.#init;
+  }
+
+  /** Immediately retries host startup, resetting the automatic backoff counter. */
+  retryInit(): Promise<void> {
+    this.cancelInitRetry();
+    this.#initRetryAttempts = 0;
+    if (this.initError) {
+      this.initError = { ...this.initError, nextRetryAt: null };
+    }
+    return this.init();
+  }
+
+  /** Clears a thread's inline failure notice without disturbing drafts or queued messages. */
+  dismissError(key: string): void {
+    delete this.errors[key];
+  }
+
+  /** Re-runs the failed action recorded in `errors[key]`. */
+  async retryError(key: string): Promise<void> {
+    const failure = this.errors[key];
+    const record = this.record(key);
+    if (!failure || !record) return;
+    const retryKey = failure.retryKey;
+    delete this.errors[key];
+    if (retryKey === "replay") {
+      await this.#load(record);
+      return;
+    }
+    if (retryKey === "flush_queue") {
+      await this.#flushQueue(key);
+      return;
+    }
+    if (retryKey === "send") {
+      const draft = this.drafts[key]?.trim() ?? "";
+      const attachments = this.draftAttachments[key] ?? [];
+      if (!draft && attachments.length === 0) return;
+      try {
+        await this.send(key, draft, attachments);
+        if ((this.drafts[key]?.trim() ?? "") === draft) delete this.drafts[key];
+        if (attachments.length > 0) delete this.draftAttachments[key];
+        this.#saveUnsent();
+      } catch (error) {
+        if (this.record(key)) {
+          this.errors[key] = createMaviFailure({ verb: "send", object: "your message" }, error, {
+            retryKey: "send",
+            command: "cmd_mavi_send",
+            attempts: failure.attempts + 1,
+          });
+        }
+      }
+      return;
+    }
+    if (retryKey === "summarize") {
+      await this.summarize(key);
+    }
   }
 
   async #start(): Promise<void> {
@@ -557,11 +667,17 @@ class MaviStore {
       this.timelines[record.key] = timeline;
       const live = this.timelines[record.key]!;
       for (const entry of replay.entries) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
+      delete this.errors[record.key];
       this.#onSummary(replay.summary);
     } catch (error) {
       if (!this.record(record.key)) return;
       this.timelines[record.key] = timeline;
-      this.errors[record.key] = error instanceof Error ? error.message : String(error);
+      const prev = this.errors[record.key];
+      this.errors[record.key] = createMaviFailure({ verb: "load", object: "the conversation" }, error, {
+        retryKey: "replay",
+        command: "cmd_mavi_events",
+        attempts: prev?.retryKey === "replay" ? prev.attempts + 1 : 0,
+      });
     } finally {
       this.#loading.delete(record.key);
       const buffered = this.#buffer.get(record.key) ?? [];
@@ -615,7 +731,10 @@ class MaviStore {
       if (options.firstMessage) this.drafts[record.key] = options.firstMessage;
       if (options.attachments?.length) this.draftAttachments[record.key] = [...options.attachments];
       this.#saveUnsent();
-      this.errors[record.key] = error instanceof Error ? error.message : String(error);
+      this.errors[record.key] = createMaviFailure({ verb: "send", object: "your message" }, error, {
+        retryKey: "send",
+        command: "cmd_mavi_send",
+      });
     }
     return record.key;
   }
@@ -755,6 +874,7 @@ class MaviStore {
     const inputs = toAttachmentInputs(items);
     if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
     else await maviClient.send(record.sessionId, outgoing);
+    delete this.errors[key];
     this.#dropDelivered(key, shared);
   }
 
@@ -862,7 +982,12 @@ class MaviStore {
       const restoredAtts = queue.map((_, i) => queuedAtts[i] ?? []);
       this.queuedAttachments[key] = [...restoredAtts, ...(this.queuedAttachments[key] ?? [])];
       this.#saveUnsent();
-      this.errors[key] = error instanceof Error ? error.message : String(error);
+      const prev = this.errors[key];
+      this.errors[key] = createMaviFailure({ verb: "send", object: "queued messages" }, error, {
+        retryKey: "flush_queue",
+        command: "cmd_mavi_send",
+        attempts: prev?.retryKey === "flush_queue" ? prev.attempts + 1 : 0,
+      });
     } finally {
       this.#flushing.delete(key);
     }
@@ -953,7 +1078,10 @@ class MaviStore {
       return workSummary;
     } catch (error) {
       if (this.record(key)) {
-        this.summaryErrors[key] = error instanceof Error ? error.message : String(error);
+        this.summaryErrors[key] = createMaviFailure({ verb: "summarize", object: "this session" }, error, {
+          retryKey: "summarize",
+          command: "cmd_mavi_summarize",
+        });
       }
       return null;
     } finally {

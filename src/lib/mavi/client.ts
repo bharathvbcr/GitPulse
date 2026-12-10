@@ -4,6 +4,7 @@
  */
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
+import { toMaviError } from "./errors";
 import type {
   MaviAttachmentInfo,
   MaviAttachmentInput,
@@ -63,34 +64,50 @@ export interface StartRequest {
 
 export type Probe = MaviProbe;
 
+function guard<T>(command: string, run: () => Promise<T>): Promise<T> {
+  try {
+    return run().catch((err: unknown) => {
+      throw toMaviError(err, command);
+    });
+  } catch (err) {
+    return Promise.reject(toMaviError(err, command));
+  }
+}
+
 export const maviClient = {
-  start: (request: StartRequest) => invoke<MaviSummary>("cmd_mavi_start", { request }),
+  start: (request: StartRequest) => guard("cmd_mavi_start", () => invoke<MaviSummary>("cmd_mavi_start", { request })),
   send: (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) =>
-    invoke<number>("cmd_mavi_send", attachments?.length ? { id, text, attachments } : { id, text }),
+    guard("cmd_mavi_send", () =>
+      invoke<number>("cmd_mavi_send", attachments?.length ? { id, text, attachments } : { id, text }),
+    ),
   pickFiles: (defaultDir?: string | null) =>
-    invoke<MaviAttachmentInfo[]>("cmd_mavi_pick_files", { defaultDir: defaultDir ?? null }),
+    guard("cmd_mavi_pick_files", () => invoke<MaviAttachmentInfo[]>("cmd_mavi_pick_files", { defaultDir: defaultDir ?? null })),
   inspectAttachments: (paths: readonly string[]) =>
-    invoke<MaviAttachmentInfo[]>("cmd_mavi_inspect_attachments", { paths }),
+    guard("cmd_mavi_inspect_attachments", () => invoke<MaviAttachmentInfo[]>("cmd_mavi_inspect_attachments", { paths })),
   answer: (id: string, requestId: string, decision: "allow" | "deny", message?: string) =>
-    invoke<void>("cmd_mavi_answer", { id, requestId, decision, message: message ?? null }),
+    guard("cmd_mavi_answer", () => invoke<void>("cmd_mavi_answer", { id, requestId, decision, message: message ?? null })),
   setMode: (id: string, mode: MaviModeId, acknowledged = false) =>
-    invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged }),
-  interrupt: (id: string) => invoke<void>("cmd_mavi_interrupt", { id }),
-  stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
-  list: () => invoke<MaviSummary[]>("cmd_mavi_list"),
-  events: (id: string, after: number) => invoke<MaviReplay>("cmd_mavi_events", { id, after }),
-  fileDiff: (id: string, path: string) => invoke<MaviFileDiff>("cmd_mavi_file_diff", { id, path }),
-  sshHosts: () => invoke<string[]>("cmd_mavi_ssh_hosts"),
-  sshProbe: (host: string, dir: string) => invoke<MaviProbe>("cmd_mavi_ssh_probe", { host, dir }),
+    guard("cmd_mavi_set_mode", () => invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged })),
+  interrupt: (id: string) => guard("cmd_mavi_interrupt", () => invoke<void>("cmd_mavi_interrupt", { id })),
+  stop: (id: string) => guard("cmd_mavi_stop", () => invoke<void>("cmd_mavi_stop", { id })),
+  list: () => guard("cmd_mavi_list", () => invoke<MaviSummary[]>("cmd_mavi_list")),
+  events: (id: string, after: number) => guard("cmd_mavi_events", () => invoke<MaviReplay>("cmd_mavi_events", { id, after })),
+  fileDiff: (id: string, path: string) => guard("cmd_mavi_file_diff", () => invoke<MaviFileDiff>("cmd_mavi_file_diff", { id, path })),
+  sshHosts: () => guard("cmd_mavi_ssh_hosts", () => invoke<string[]>("cmd_mavi_ssh_hosts")),
+  sshProbe: (host: string, dir: string) => guard("cmd_mavi_ssh_probe", () => invoke<MaviProbe>("cmd_mavi_ssh_probe", { host, dir })),
   conversationCheck: (repoPath: string, conversationId: string) =>
-    invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
-  summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
+    guard("cmd_mavi_conversation_check", () => invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId })),
+  summarize: (request: SummarizeRequest) => guard("cmd_mavi_summarize", () => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request })),
 };
 
 export function onMaviEvents(handler: (id: string, entries: MaviEntry[]) => void): Promise<UnlistenFn> {
-  return listen<MaviEventPayload>(MAVI_EVENT, (event) => handler(event.payload.id, event.payload.entries));
+  return guard("mavi-event", () =>
+    listen<MaviEventPayload>(MAVI_EVENT, (event) => handler(event.payload.id, event.payload.entries)),
+  );
 }
 
 export function onMaviStatus(handler: (summary: MaviSummary) => void): Promise<UnlistenFn> {
-  return listen<MaviSummary>(MAVI_STATUS_EVENT, (event) => handler(event.payload));
+  return guard("mavi-status", () =>
+    listen<MaviSummary>(MAVI_STATUS_EVENT, (event) => handler(event.payload)),
+  );
 }
