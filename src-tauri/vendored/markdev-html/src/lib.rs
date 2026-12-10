@@ -19,9 +19,9 @@ use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
-use pulldown_cmark::{html, CodeBlockKind, CowStr, Event, LinkType, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Parser, Tag, TagEnd, html};
 
-use markdev_md::model::{BlockKind, CalloutKind, SpanKind, Utf16Mapper, CALLOUT_FOLD_COLLAPSED};
+use markdev_md::model::{BlockKind, CALLOUT_FOLD_COLLAPSED, CalloutKind, SpanKind, Utf16Mapper};
 use markdev_md::obsidian;
 use markdev_md::parse::{
     display_math_is_valid, inline_math_is_valid, options, parse_checked, scan_tags,
@@ -550,7 +550,7 @@ const MAX_MATH_NESTING: usize = 48;
 #[cfg(feature = "mathml")]
 fn render_math(latex: &str, display: bool) -> Option<String> {
     use pulldown_latex::config::DisplayMode;
-    use pulldown_latex::{push_mathml, Parser as LatexParser, RenderConfig, Storage};
+    use pulldown_latex::{Parser as LatexParser, RenderConfig, Storage, push_mathml};
 
     if latex.trim().is_empty() || latex.len() > MAX_MATH_BYTES {
         return None;
@@ -1490,11 +1490,28 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                         end += 1;
                     }
                     self.skip = Some(task.marker.start..end);
-                    let status = escape_html(&task.status.to_string());
-                    self.html(format!(
-                        "<input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"{status}\"/>\n"
-                    ));
+                    // In a loose list or definition-list item, pulldown-cmark
+                    // opens `<p>` or `<dl><dt>` before the item's text. Emit
+                    // those container starts first so the checkbox and its
+                    // `<label>` stay inside the phrasing container.
+                    while let Some((next_event, next_range)) = self.pull() {
+                        if matches!(
+                            next_event,
+                            Event::Start(
+                                Tag::Paragraph | Tag::DefinitionList | Tag::DefinitionListTitle
+                            )
+                        ) {
+                            self.pending.push_back(next_event);
+                        } else {
+                            self.replay.push_front((next_event, next_range));
+                            break;
+                        }
+                    }
+                    self.emit_task_checkbox(true, Some(task.status));
                 }
+            }
+            Event::TaskListMarker(checked) => {
+                self.emit_task_checkbox(checked, None);
             }
             Event::Start(Tag::Image {
                 link_type,
@@ -1615,6 +1632,119 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             }
             other => self.pending.push_back(other),
         }
+    }
+
+    /// Emits a disabled task checkbox with an accessible label.
+    ///
+    /// Wraps the `<input>` and the task item's inline content in
+    /// `<label class="task-item">…</label>`, closing `</label>` before any
+    /// nested block element (`<ul>`, `<ol>`, `<p>`, `<blockquote>`, etc.) or
+    /// `</p>` / `</li>` end tag. When the inline content contains an
+    /// interactive link (`<a>`, footnote reference, or WikiLink embed) or has
+    /// no text, falls back to `aria-label` on `<input>` so `<label>` never
+    /// wraps interactive links or renders empty.
+    fn emit_task_checkbox(&mut self, checked: bool, data_task: Option<char>) {
+        let mut inline_events: Vec<(Event<'a>, Range<usize>)> = Vec::new();
+        let mut boundary: Option<(Event<'a>, Range<usize>)> = None;
+        let mut inline_depth = 0usize;
+        let mut has_interactive_or_embed = false;
+        let mut raw_text = String::new();
+
+        while let Some((event, range)) = self.pull() {
+            if inline_depth == 0 && matches!(&event, Event::End(_)) {
+                self.skip = None;
+                boundary = Some((event, range));
+                break;
+            }
+            let Some((event, range)) = self.apply_skip(event, range) else {
+                continue;
+            };
+            if inline_depth == 0 {
+                let is_boundary = match &event {
+                    Event::End(_) | Event::Rule | Event::DisplayMath(_) => true,
+                    Event::Start(tag) => !is_task_inline_tag(tag),
+                    _ => false,
+                };
+                if is_boundary {
+                    self.skip = None;
+                    boundary = Some((event, range));
+                    break;
+                }
+            }
+            match &event {
+                Event::Start(tag) => {
+                    inline_depth += 1;
+                    if matches!(
+                        tag,
+                        Tag::Link { .. }
+                            | Tag::Image {
+                                link_type: LinkType::WikiLink { .. },
+                                ..
+                            }
+                    ) {
+                        has_interactive_or_embed = true;
+                    }
+                }
+                Event::End(_) => {
+                    inline_depth = inline_depth.saturating_sub(1);
+                }
+                Event::FootnoteReference(_) => {
+                    has_interactive_or_embed = true;
+                }
+                Event::Text(value) | Event::Code(value) => raw_text.push_str(value),
+                Event::InlineMath(latex) => raw_text.push_str(latex),
+                Event::SoftBreak | Event::HardBreak => raw_text.push(' '),
+                _ => {}
+            }
+            inline_events.push((event, range));
+        }
+
+        let plain = self.plain_text(&raw_text);
+        let label_text: String = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+        let use_label_wrapper = !has_interactive_or_embed && !label_text.is_empty();
+
+        let mut input = String::from("<input disabled=\"\" type=\"checkbox\"");
+        if checked {
+            input.push_str(" checked=\"\"");
+        }
+        if let Some(status) = data_task {
+            input.push_str(" data-task=\"");
+            input.push_str(&escape_html(&status.to_string()));
+            input.push('"');
+        }
+        if !use_label_wrapper {
+            let aria = if label_text.is_empty() {
+                "Task".to_owned()
+            } else {
+                escape_html(&label_text)
+            };
+            input.push_str(" aria-label=\"");
+            input.push_str(&aria);
+            input.push('"');
+        }
+        input.push_str("/>\n");
+
+        if use_label_wrapper {
+            self.html(format!("<label class=\"task-item\">{input}"));
+        } else {
+            self.html(input);
+        }
+
+        // Process only the buffered inline events while keeping `boundary` and
+        // any previously queued replay events out of reach of inner `pull()`
+        // loops (e.g. `Tag::Image`).
+        let saved_replay = std::mem::take(&mut self.replay);
+        self.replay.extend(inline_events);
+        while let Some((ev, r)) = self.replay.pop_front() {
+            self.handle(ev, r);
+        }
+        if use_label_wrapper {
+            self.html("</label>".to_owned());
+        }
+        if let Some(b) = boundary {
+            self.replay.push_back(b);
+        }
+        self.replay.extend(saved_replay);
     }
 
     /// Plain text, with `==highlights==`, `#tags`, and a trailing
@@ -2184,8 +2314,15 @@ fn is_inline_end(end: &TagEnd) -> bool {
     )
 }
 
+/// Whether a tag may stay inside a task item's `<label class="task-item">`
+/// inline run (phrasing content only, never block-level elements).
+fn is_task_inline_tag(tag: &Tag<'_>) -> bool {
+    is_inline_tag(tag) || matches!(tag, Tag::Image { .. })
+}
+
 /// Whether markup this module wrote is block-level (a callout, an embed,
-/// display math), and so cannot sit inside a `<mark>`.
+/// display math) or a task-item control boundary, and so cannot sit inside a
+/// `<mark>`.
 fn is_block_markup(markup: &str) -> bool {
     let markup = markup.trim_start();
     [
@@ -2198,6 +2335,9 @@ fn is_block_markup(markup: &str) -> bool {
         "<p>",
         "<p ",
         "</p>",
+        "<label",
+        "</label",
+        "<input",
     ]
     .iter()
     .any(|prefix| markup.starts_with(prefix))
@@ -2789,7 +2929,7 @@ hr { height: 1px; margin: 2em 0; border: 0; background: var(--border); }
 ul, ol { padding-inline-start: 1.8em; }
 li + li { margin-top: .25em; }
 li > ul, li > ol { margin-bottom: 0; }
-li:has(> input[type="checkbox"]) { list-style: none; margin-inline-start: -1.4em; }
+li:has(> input[type="checkbox"], > label > input[type="checkbox"], > p > input[type="checkbox"], > p > label > input[type="checkbox"]) { list-style: none; margin-inline-start: -1.4em; }
 input[type="checkbox"] { width: 1em; height: 1em; margin: 0 .45em 0 0; vertical-align: -.1em; accent-color: var(--accent); }
 dt { font-weight: 650; margin-top: .6em; }
 dd { margin-inline-start: 1.5em; }
@@ -2838,8 +2978,8 @@ details.callout:not([open]) { padding-bottom: .7em; }
 .pdf-embed::before { content: "PDF · "; color: var(--muted); font-size: .8em; font-weight: 650; }
 .media-embed { display: block; max-width: 100%; margin: .5em 0; }
 main p:empty { display: none; }
-li:has(> input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked) { color: var(--muted); text-decoration: line-through; }
-li:has(> input[type="checkbox"]:checked) li { color: var(--text); text-decoration: none; }
+li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked) { color: var(--muted); text-decoration: line-through; }
+li:has(> input[type="checkbox"]:checked, > label > input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked, > p > label > input[type="checkbox"]:checked) li { color: var(--text); text-decoration: none; }
 .block-id { scroll-margin-top: 1rem; }
 table { display: block; width: max-content; max-width: 100%; overflow-x: auto; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { padding: .45rem .8rem; border: 1px solid var(--border); text-align: start; vertical-align: top; }
