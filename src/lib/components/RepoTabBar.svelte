@@ -81,6 +81,7 @@
   import { liveAgentCount, plural } from "../agents/plane";
   import { agentDirectories } from "../agents/cwd";
   import { headerAgentPlane } from "../agents/headerPlane";
+  import { agentAlertStore } from "../agents/alertStore.svelte";
   import { repoAgentPill, type RepoAgentPill } from "../agents/repoAttention";
   import { tabCardRows } from "../repos/tabCard";
   import { markEnter, markExit, popupEnter, tabEnter, tabExit } from "../ui/headerMotion";
@@ -179,6 +180,7 @@
         collapsedInactiveGroups: $collapsedInactiveGroups,
         expandedGroups: $explicitlyExpandedGroups,
         keepActiveShells: !$interfaceStore.collapseInactiveIncludeShells,
+        repoAlerts: agentAlertStore.byRepo,
       },
     ),
   );
@@ -256,8 +258,11 @@
       : info.collapsedInactiveCount > 0
         ? `, ${info.collapsedInactiveCount} inactive collapsed`
         : "";
+    const alerts = info.alertCount > 0
+      ? `, ${info.alertCount} ${info.alertCount === 1 ? "agent alert" : "agent alerts"}`
+      : "";
     const color = info.color ? `, ${TAB_COLOR_LABEL[info.color]}` : "";
-    return `Group ${info.label}, ${count}${collapsed}${pinnedShownNote(info, ", ")}${color}`;
+    return `Group ${info.label}, ${count}${collapsed}${alerts}${pinnedShownNote(info, ", ")}${color}`;
   }
 
   /**
@@ -278,8 +283,12 @@
       info.terminalCount > 0
         ? ` · ${info.terminalCount} active shell${info.terminalCount === 1 ? "" : "s"}`
         : "";
+    const alertsNote =
+      info.alertCount > 0
+        ? ` · ${info.alertCount} agent alert${info.alertCount === 1 ? "" : "s"}`
+        : "";
     const action = info.isCollapsed || info.collapsedInactiveCount > 0 ? "expand" : "collapse";
-    return `Group: ${info.label} (${info.tabCount} ${info.tabCount === 1 ? 'repository' : 'repositories'}${inactiveNote}${shellsNote}${pinnedShownNote(info, " · ")})\nClick to ${action} · Right-click for options · F2 to rename · Delete to close`;
+    return `Group: ${info.label} (${info.tabCount} ${info.tabCount === 1 ? 'repository' : 'repositories'}${inactiveNote}${shellsNote}${alertsNote}${pinnedShownNote(info, " · ")})\nClick to ${action} · Right-click for options · F2 to rename · Delete to close`;
   }
 
   function onGroupHeadClick(info: GroupHeaderItem) {
@@ -342,6 +351,17 @@
   );
 
   function agentRequest(path: string): RepoAgentPill | null {
+    const unified = agentAlertStore.forRepo(path);
+    if (unified && unified.count > 0) {
+      return {
+        state: "attention",
+        live: agentStates.get(path)?.live ?? 0,
+        reason: unified.topReason ?? (unified.severity === "danger" ? "error" : "needs-you"),
+        tone: unified.severity,
+        phrase: unified.topLabel,
+        why: "",
+      };
+    }
     const state = agentStates.get(path);
     return state?.state === "attention" ? state : null;
   }
@@ -1421,6 +1441,19 @@
         {/if}
         {#if info.conflictedCount > 0}
           <span class="text-warn text-micro font-mono shrink-0" title="{info.conflictedCount} conflicted files in {info.label}">{info.conflictedCount}</span>
+        {/if}
+        {#if info.alertCount > 0 && info.alertSeverity}
+          <span
+            class="gp-chip px-1! py-0! text-micro! shrink-0 inline-flex items-center gap-0.5 tabular-nums"
+            data-tone={info.alertSeverity}
+            data-testid="group-alert-badge"
+            data-group-alert-severity={info.alertSeverity}
+            title={`${info.alertCount} urgent agent ${info.alertCount === 1 ? "alert" : "alerts"} in ${info.label}`}
+          >
+            <BellRing size={10} aria-hidden="true" />
+            <span>{info.alertCount}</span>
+            <span class="sr-only">{info.alertCount} urgent agent {info.alertCount === 1 ? "alert" : "alerts"}</span>
+          </span>
         {/if}
         {#if info.terminalCount > 0}
           <span

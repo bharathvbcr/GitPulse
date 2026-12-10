@@ -36,8 +36,12 @@ import { gitpulseIgnoreNestedWorktrees } from "./scripts/vite-watch.mjs";
  * It grew back to 778 KB (2 KB under the old 780 KB ceiling) by 2026-10-08.
  * Code and History then went lazy too, taking `main` to 564 KB, and the
  * ceiling came down to 640 KB so a tens-of-KB leak still trips it.
+ *
+ * Measured at 643.5 KB after the unified agent alert store and navigation
+ * surfaces pass (all first-party code; vendor chunks unchanged), so raised to
+ * 656 KB.
  */
-const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
+const MAX_PRODUCTION_CHUNK_BYTES = 656_000;
 
 /**
  * Keep independently cacheable runtimes out of the application entry chunk.

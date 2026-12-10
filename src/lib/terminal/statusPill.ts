@@ -8,6 +8,7 @@
  * when the host said the foreground is busy.
  */
 
+import { formatPillAlertSummary, type AgentAlertSeverity } from "../agents/alerts";
 import { displayName, isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
 import { describeCheckout, groupSessionsByRepository, type CheckoutTab } from "./checkoutLabel";
 import { waitingLabel } from "../health/leases";
@@ -73,12 +74,25 @@ export interface PillSessionView extends PillSession {
   where: string | null;
 }
 
+export interface TerminalPillAlerts {
+  total: number;
+  failed: number;
+  waiting: number;
+  highestSeverity: AgentAlertSeverity | null;
+}
+
 export interface TerminalPillView {
   /**
    * Text after the Dock label. Null when the dock is closed and no
    * session is published — the pill stays a control, not a status fiction.
    */
   summary: string | null;
+  /** Compact high-contrast alert counter ("1 failed", "2 alerts") when urgent alerts exist, or null. */
+  alertSummary: string | null;
+  /** Total deduplicated urgent alerts across PTY sessions, agent plane, and Mavi threads. */
+  alertCount: number;
+  /** Highest urgency tone across active alerts, or null when no alerts exist. */
+  alertTone: AgentAlertSeverity | null;
   /** Launcher kind of the single or highlighted session shown in `summary`, or null. */
   highlightedLauncher: TabKind | null;
   /** Lead line in the hover menu. */
@@ -212,6 +226,8 @@ export function terminalPillView(
     openTabs?: number;
     /** Open repository tabs, used to resolve canonical repository & worktree names. */
     checkouts?: readonly CheckoutTab[];
+    /** Unified urgent alert counts from `agentAlertStore`. */
+    alerts?: TerminalPillAlerts | null;
   },
 ): TerminalPillView {
   const identity = input.identity ?? { caseInsensitive: isCaseInsensitiveFs() };
@@ -298,13 +314,40 @@ export function terminalPillView(
       ...place,
     };
   });
+  const alertCount = Math.max(0, Math.trunc(input.alerts?.total ?? 0));
+  const alertFailed = Math.max(0, Math.trunc(input.alerts?.failed ?? 0));
+  const alertTone: AgentAlertSeverity | null =
+    alertCount > 0
+      ? (input.alerts?.highestSeverity ?? (alertFailed > 0 ? "danger" : "warn"))
+      : null;
+  const alertSummary =
+    alertCount > 0 ? formatPillAlertSummary({ total: alertCount, failedCount: alertFailed }) : null;
+
   const focusKey = views.length === 1 && views[0].canReveal ? views[0].key : null;
+  if (alertSummary && alertTone) {
+    const sessionPart =
+      views.length > 0 ? ` · ${views.length} ${views.length === 1 ? "session" : "sessions"}` : "";
+    return {
+      summary: alertSummary,
+      alertSummary,
+      alertCount,
+      alertTone,
+      highlightedLauncher: null,
+      detail: `${alertSummary}${sessionPart}`,
+      alive: views.length,
+      sessions: views,
+      focusKey,
+    };
+  }
   if (views.length === 0) {
     const openCount = Math.max(0, Math.trunc(input.openTabs ?? 0));
     if (openCount > 0) {
       const tabsLabel = openCount === 1 ? "1 tab" : `${openCount} tabs`;
       return {
         summary: input.open ? tabsLabel : null,
+        alertSummary: null,
+        alertCount: 0,
+        alertTone: null,
         highlightedLauncher: null,
         detail: input.open ? tabsLabel : `${tabsLabel} · dock closed`,
         alive: 0,
@@ -314,6 +357,9 @@ export function terminalPillView(
     }
     return {
       summary: input.open ? "No shell" : null,
+      alertSummary: null,
+      alertCount: 0,
+      alertTone: null,
       highlightedLauncher: null,
       detail: input.open ? "No shell" : "No shell · dock closed",
       alive: 0,
@@ -326,6 +372,9 @@ export function terminalPillView(
     const summary = line(only.name, only.attention || only.phrase);
     return {
       summary,
+      alertSummary: null,
+      alertCount: 0,
+      alertTone: null,
       highlightedLauncher: only.launcherKind,
       detail: summary,
       alive: 1,
@@ -346,6 +395,9 @@ export function terminalPillView(
     : `${views.length} sessions`;
   return {
     summary,
+    alertSummary: null,
+    alertCount: 0,
+    alertTone: null,
     highlightedLauncher: highlighted?.launcherKind ?? null,
     detail,
     alive: views.length,

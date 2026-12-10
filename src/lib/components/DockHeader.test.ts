@@ -111,19 +111,43 @@ describe("DockHeader section switcher", () => {
     expect(html({ agentAttention: 3 })).toContain("3 agents need you");
   });
 
-  it("shows a running spinner on Agents when agents are running and none need attention", () => {
+  it("shows a running spinner on Agents alongside failure and waiting counts without hiding the running indicator", () => {
     expect(html({ agentsRunning: 0 })).not.toContain("dock-agents-running");
     const running = html({ agentsRunning: 2, agentAttention: 0 });
     expect(running).toContain("dock-agents-running");
     expect(running).toContain('data-testid="dock-agents-running-count">2<');
     expect(running).toContain("2 agents running");
     expect(tagOf(running, 'data-testid="dock-section-agents"')).toContain("2 running");
-    // Attention dot takes precedence over the running indicator.
+
+    // Alert badges and running indicator render side by side.
     const both = html({ agentsRunning: 2, agentAttention: 1 });
     expect(both).toContain("dock-agents-attention");
-    expect(both).not.toContain("dock-agents-running");
+    expect(both).toContain('data-testid="dock-agents-waiting"');
+    expect(both).toContain("1 waiting");
+    expect(both).toContain("dock-agents-running");
+    expect(both).toContain('data-testid="dock-agents-running-count">2<');
     expect(both).toContain("1 agent needs you, 2 running");
     expect(tagOf(both, 'data-testid="dock-section-agents"')).toContain("1 needs you, 2 running");
+
+    // Failed + waiting + running all render together with distinct severity tones.
+    const mixed = html({ agentsRunning: 3, agentFailed: 1, agentWaiting: 2, agentAttention: 3 });
+    expect(tagOf(mixed, 'data-testid="dock-agents-failed"')).toContain('data-tone="danger"');
+    expect(mixed).toContain("1 failed");
+    expect(tagOf(mixed, 'data-testid="dock-agents-waiting"')).toContain('data-tone="warn"');
+    expect(mixed).toContain("2 waiting");
+    expect(mixed).toContain('data-testid="dock-agents-running-count">3<');
+  });
+
+  it("renders a Next alert jump control when an alert exists in another tab", () => {
+    expect(html()).not.toContain("dock-next-alert");
+    const body = html({
+      nextAlert: { label: "Claude (Failed)", repository: "alpha", severity: "danger" },
+      onNextAlert: () => {},
+    });
+    const chip = tagOf(body, 'data-testid="dock-next-alert"');
+    expect(chip).toContain('data-tone="danger"');
+    expect(chip).toContain("Jump to Claude (Failed) in alpha");
+    expect(body).toContain("Next alert");
   });
 });
 
