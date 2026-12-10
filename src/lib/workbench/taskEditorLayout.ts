@@ -209,7 +209,11 @@ export function assistDisclosure(input: { saved?: unknown; opened?: unknown }): 
  * reactive tick while attention is true would fight a reader who hid a long
  * review to look at the logs. Only the false→true edge forces open.
  */
-export function riseAssistOpen(prevAttention: unknown, attention: unknown, opened: unknown): boolean {
+export function riseAssistOpen(
+  prevAttention: unknown,
+  attention: unknown,
+  opened: unknown,
+): boolean {
   const was = prevAttention === true;
   const now = attention === true;
   if (now && !was) return true;

@@ -59,7 +59,11 @@ const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
  * @param {Record<string, string | undefined>} [env]
  * @param {string} [repoRoot]
  */
-export function defaultAppBinary(platform = process.platform, env = process.env, repoRoot = REPO_ROOT) {
+export function defaultAppBinary(
+  platform = process.platform,
+  env = process.env,
+  repoRoot = REPO_ROOT,
+) {
   const exe = platform === "win32" ? "waylode.exe" : "waylode";
   const targetDir = env.CARGO_TARGET_DIR
     ? path.resolve(repoRoot, env.CARGO_TARGET_DIR)
@@ -73,7 +77,11 @@ export function defaultAppBinary(platform = process.platform, env = process.env,
  * @param {Record<string, string | undefined>} [env]
  * @param {string} [repoRoot]
  */
-export function defaultSeedBinary(platform = process.platform, env = process.env, repoRoot = REPO_ROOT) {
+export function defaultSeedBinary(
+  platform = process.platform,
+  env = process.env,
+  repoRoot = REPO_ROOT,
+) {
   const exe = platform === "win32" ? "e2e_seed_trust.exe" : "e2e_seed_trust";
   const targetDir = env.CARGO_TARGET_DIR
     ? path.resolve(repoRoot, env.CARGO_TARGET_DIR)
@@ -233,7 +241,9 @@ export class WebDriverClient {
       try {
         payload = text ? JSON.parse(text) : {};
       } catch {
-        throw new Error(`WebDriver ${method} ${endpoint} returned non-JSON HTTP ${response.status}: ${text.slice(0, 200)}`);
+        throw new Error(
+          `WebDriver ${method} ${endpoint} returned non-JSON HTTP ${response.status}: ${text.slice(0, 200)}`,
+        );
       }
       if (!response.ok) {
         const errName = payload?.value?.error ?? `HTTP ${response.status}`;
@@ -280,7 +290,12 @@ export class WebDriverClient {
   /** @param {string} script @param {unknown[]} [args] @param {number} [timeoutMs] */
   async executeScript(script, args = [], timeoutMs = 30_000) {
     if (!this.sessionId) throw new Error("No active WebDriver session");
-    return this.request("POST", `/session/${this.sessionId}/execute/sync`, { script, args }, timeoutMs);
+    return this.request(
+      "POST",
+      `/session/${this.sessionId}/execute/sync`,
+      { script, args },
+      timeoutMs,
+    );
   }
 
   /**
@@ -297,14 +312,26 @@ export class WebDriverClient {
    * @param {number} [timeoutMs]
    * @param {(ms: number) => Promise<void>} [pause]
    */
-  async waitForAppDocument(timeoutMs = 20_000, pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))) {
+  async waitForAppDocument(
+    timeoutMs = 20_000,
+    pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  ) {
     const deadline = Date.now() + timeoutMs;
     let last = "nothing answered";
     while (Date.now() < deadline) {
       try {
-        const state = await this.executeScript("return { href: location.href, ready: document.readyState };", [], 5_000);
+        const state = await this.executeScript(
+          "return { href: location.href, ready: document.readyState };",
+          [],
+          5_000,
+        );
         last = JSON.stringify(state);
-        if (state && typeof state.href === "string" && /^(https?|tauri):/i.test(state.href) && state.ready !== "loading") {
+        if (
+          state &&
+          typeof state.href === "string" &&
+          /^(https?|tauri):/i.test(state.href) &&
+          state.ready !== "loading"
+        ) {
           return state;
         }
       } catch (error) {
@@ -313,19 +340,31 @@ export class WebDriverClient {
       }
       await pause(150);
     }
-    throw new Error(`the app's page did not load in the webview within ${timeoutMs} ms (last: ${last})`);
+    throw new Error(
+      `the app's page did not load in the webview within ${timeoutMs} ms (last: ${last})`,
+    );
   }
 
   /** @param {string} script @param {unknown[]} [args] @param {number} [timeoutMs] */
   async executeAsyncScript(script, args = [], timeoutMs = 35_000) {
     if (!this.sessionId) throw new Error("No active WebDriver session");
-    return this.request("POST", `/session/${this.sessionId}/execute/async`, { script, args }, timeoutMs);
+    return this.request(
+      "POST",
+      `/session/${this.sessionId}/execute/async`,
+      { script, args },
+      timeoutMs,
+    );
   }
 
   /** @param {string} destPath */
   async captureScreenshot(destPath) {
     if (!this.sessionId) throw new Error("No active WebDriver session");
-    const encoded = await this.request("GET", `/session/${this.sessionId}/screenshot`, undefined, 30_000);
+    const encoded = await this.request(
+      "GET",
+      `/session/${this.sessionId}/screenshot`,
+      undefined,
+      30_000,
+    );
     const png = decodeAndVerifyPng(String(encoded ?? ""));
     mkdirSync(path.dirname(destPath), { recursive: true });
     writeFileSync(destPath, png);
@@ -349,9 +388,16 @@ export class WebDriverClient {
 export function parseArgs(argv, platform = process.platform, env = process.env) {
   /** @type {SmokeOptions} */
   const opts = {
-    binary: env.GITPULSE_E2E_BINARY ? path.resolve(env.GITPULSE_E2E_BINARY) : defaultAppBinary(platform, env),
-    seedBin: env.GITPULSE_E2E_SEED_BIN ? path.resolve(env.GITPULSE_E2E_SEED_BIN) : defaultSeedBinary(platform, env),
-    artifactsDir: path.resolve(env.GITPULSE_E2E_ARTIFACTS_DIR || path.join(REPO_ROOT, ".gitpulse", "scratch", "e2e-artifacts")),
+    binary: env.GITPULSE_E2E_BINARY
+      ? path.resolve(env.GITPULSE_E2E_BINARY)
+      : defaultAppBinary(platform, env),
+    seedBin: env.GITPULSE_E2E_SEED_BIN
+      ? path.resolve(env.GITPULSE_E2E_SEED_BIN)
+      : defaultSeedBinary(platform, env),
+    artifactsDir: path.resolve(
+      env.GITPULSE_E2E_ARTIFACTS_DIR ||
+        path.join(REPO_ROOT, ".gitpulse", "scratch", "e2e-artifacts"),
+    ),
     driver: env.TAURI_DRIVER_BIN || "tauri-driver",
     nativeDriver: env.TAURI_NATIVE_DRIVER_BIN || null,
     port: null,
@@ -378,11 +424,13 @@ export function parseArgs(argv, platform = process.platform, env = process.env) 
     else if (arg === "--native-driver") opts.nativeDriver = next();
     else if (arg === "--port") {
       const port = Number(next());
-      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("--port must be an integer 1..65535");
+      if (!Number.isInteger(port) || port < 1 || port > 65535)
+        throw new Error("--port must be an integer 1..65535");
       opts.port = port;
     } else if (arg === "--timeout") {
       const timeout = Number(next());
-      if (!Number.isFinite(timeout) || timeout < 30 || timeout > 900) throw new Error("--timeout must be between 30 and 900 seconds");
+      if (!Number.isFinite(timeout) || timeout < 30 || timeout > 900)
+        throw new Error("--timeout must be between 30 and 900 seconds");
       opts.timeoutSeconds = timeout;
     } else {
       throw new Error(`Unknown option: ${arg}`);
@@ -394,19 +442,42 @@ export function parseArgs(argv, platform = process.platform, env = process.env) 
 export function usage() {
   return formatUsage({
     name: "e2e-driver-smoke",
-    summary: "Run the real-binary tauri-driver E2E smoke and screenshot suite on Linux (X11/Wayland) and Windows.",
+    summary:
+      "Run the real-binary tauri-driver E2E smoke and screenshot suite on Linux (X11/Wayland) and Windows.",
     flags: [
-      { flag: "--binary <path>", description: "Path to the compiled gitpulse executable (default: debug target)" },
-      { flag: "--seed-bin <path>", description: "Path to the compiled e2e_seed_trust example binary" },
+      {
+        flag: "--binary <path>",
+        description: "Path to the compiled gitpulse executable (default: debug target)",
+      },
+      {
+        flag: "--seed-bin <path>",
+        description: "Path to the compiled e2e_seed_trust example binary",
+      },
       { flag: "--artifacts <dir>", description: "Directory for PNG screenshots and summary.json" },
-      { flag: "--driver <path>", description: "Path to tauri-driver binary (default: tauri-driver on PATH)" },
-      { flag: "--native-driver <path>", description: "Explicit WebKitWebDriver or msedgedriver path" },
-      { flag: "--port <n>", description: "Loopback port for tauri-driver (default: ephemeral free port)" },
-      { flag: "--timeout <sec>", description: "Overall smoke timeout in seconds, 30..900 (default: 180)" },
-      { flag: "--keep-temp", description: "Preserve the isolated profile and fixture repos after exit" },
+      {
+        flag: "--driver <path>",
+        description: "Path to tauri-driver binary (default: tauri-driver on PATH)",
+      },
+      {
+        flag: "--native-driver <path>",
+        description: "Explicit WebKitWebDriver or msedgedriver path",
+      },
+      {
+        flag: "--port <n>",
+        description: "Loopback port for tauri-driver (default: ephemeral free port)",
+      },
+      {
+        flag: "--timeout <sec>",
+        description: "Overall smoke timeout in seconds, 30..900 (default: 180)",
+      },
+      {
+        flag: "--keep-temp",
+        description: "Preserve the isolated profile and fixture repos after exit",
+      },
       { flag: "--help, -h", description: "Show this message" },
     ],
-    exits: "0 all E2E checks passed · 1 an E2E assertion failed · 2 missing prerequisite or unsupported OS",
+    exits:
+      "0 all E2E checks passed · 1 an E2E assertion failed · 2 missing prerequisite or unsupported OS",
   });
 }
 
@@ -437,15 +508,20 @@ function mustExec(command, args, options = {}) {
   });
   if (result.error) throw new Error(`${command} failed to launch: ${result.error.message}`);
   if (result.status !== 0) {
-    throw new Error(`${command} ${args.join(" ")} exited ${result.status}: ${String(result.stderr || result.stdout).trim()}`);
+    throw new Error(
+      `${command} ${args.join(" ")} exited ${result.status}: ${String(result.stderr || result.stdout).trim()}`,
+    );
   }
   return String(result.stdout ?? "");
 }
 
 /** @param {string} program */
 function commandAvailable(program) {
-  if (path.isAbsolute(program) || program.includes("/") || program.includes("\\")) return existsSync(program);
-  const probe = spawnSync(process.platform === "win32" ? "where" : "which", [program], { stdio: "ignore" });
+  if (path.isAbsolute(program) || program.includes("/") || program.includes("\\"))
+    return existsSync(program);
+  const probe = spawnSync(process.platform === "win32" ? "where" : "which", [program], {
+    stdio: "ignore",
+  });
   return probe.status === 0;
 }
 
@@ -459,7 +535,12 @@ function commandAvailable(program) {
  * @param {Record<string, string | undefined>} [env]
  * @returns {string[]}
  */
-export function buildPtyProbeCommand(prefix, suffix, platform = process.platform, env = process.env) {
+export function buildPtyProbeCommand(
+  prefix,
+  suffix,
+  platform = process.platform,
+  env = process.env,
+) {
   if (platform === "win32") {
     // The app's own default (`default_shell`): COMSPEC, else PowerShell. Windows
     // spells it `ComSpec`, and a copied environment object is not
@@ -500,7 +581,14 @@ export function ptyProbeForShell(prefix, suffix, platform, shell) {
  */
 function initFixtureRepo(dir, fileName, content, env) {
   mkdirSync(dir, { recursive: true });
-  const gitArgs = ["-c", "user.name=GitPulse E2E", "-c", "user.email=e2e@gitpulse.local", "-c", "commit.gpgsign=false"];
+  const gitArgs = [
+    "-c",
+    "user.name=GitPulse E2E",
+    "-c",
+    "user.email=e2e@gitpulse.local",
+    "-c",
+    "commit.gpgsign=false",
+  ];
   mustExec("git", [...gitArgs, "init", "-b", "main"], { cwd: dir, env });
   mustExec("git", ["config", "--local", "user.name", "GitPulse E2E"], { cwd: dir, env });
   mustExec("git", ["config", "--local", "user.email", "e2e@gitpulse.local"], { cwd: dir, env });
@@ -522,14 +610,28 @@ function killProcessTree(child, signal) {
   if (typeof child.pid === "number" && child.pid > 1) {
     if (process.platform === "win32") {
       try {
-        const res = spawnSync("taskkill", ["/T", "/F", "/PID", String(child.pid)], { stdio: "ignore", timeout: 5_000 });
+        const res = spawnSync("taskkill", ["/T", "/F", "/PID", String(child.pid)], {
+          stdio: "ignore",
+          timeout: 5_000,
+        });
         if (res.status === 0) return;
-      } catch { /* fall through */ }
+      } catch {
+        /* fall through */
+      }
     } else {
-      try { process.kill(-child.pid, signal); return; } catch { /* fall through */ }
+      try {
+        process.kill(-child.pid, signal);
+        return;
+      } catch {
+        /* fall through */
+      }
     }
   }
-  try { child.kill(signal); } catch { /* already exited */ }
+  try {
+    child.kill(signal);
+  } catch {
+    /* already exited */
+  }
 }
 
 /**
@@ -543,7 +645,9 @@ async function waitForPortReady(url, deadlineMs, driverProc, getDriverOutput) {
   while (Date.now() - start < deadlineMs) {
     if (driverProc && (driverProc.exitCode !== null || driverProc.signalCode !== null)) {
       const detail = getDriverOutput?.().trim();
-      throw new Error(`tauri-driver exited prematurely (${driverProc.exitCode ?? driverProc.signalCode})${detail ? `: ${detail}` : ""}`);
+      throw new Error(
+        `tauri-driver exited prematurely (${driverProc.exitCode ?? driverProc.signalCode})${detail ? `: ${detail}` : ""}`,
+      );
     }
     try {
       const response = await fetch(`${url}/status`, { signal: AbortSignal.timeout(1500) });
@@ -597,7 +701,8 @@ function windowsAttachProcesses() {
   // PowerShell 7 (pwsh, on every GitHub Windows image) exposes CommandLine on
   // Get-Process, which starts far faster than a CIM query: the CIM form ran
   // past its 15 s bound on a runner and showed nothing.
-  const ps = "Get-Process -Name msedgedriver,gitpulse,msedgewebview2 -ErrorAction SilentlyContinue | Select-Object -First 24 | ForEach-Object { \"$($_.Id) $($_.ProcessName) parent=$($_.Parent.Id) $($_.CommandLine)\" }";
+  const ps =
+    'Get-Process -Name msedgedriver,gitpulse,msedgewebview2 -ErrorAction SilentlyContinue | Select-Object -First 24 | ForEach-Object { "$($_.Id) $($_.ProcessName) parent=$($_.Parent.Id) $($_.CommandLine)" }';
   const res = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", ps], {
     encoding: "utf8",
     timeout: 45_000,
@@ -612,7 +717,11 @@ function windowsAttachProcesses() {
   // silenced, so a non-zero status with rows is still an answer. Only one
   // with nothing printed is reported as the query failing.
   if (rows.length === 0 && res.status !== 0) {
-    return [`(process query found nothing; exit ${res.status}: ${String(res.stderr ?? "").trim().slice(0, 300)})`];
+    return [
+      `(process query found nothing; exit ${res.status}: ${String(res.stderr ?? "")
+        .trim()
+        .slice(0, 300)})`,
+    ];
   }
   return rows;
 }
@@ -626,7 +735,10 @@ function windowsAttachProcesses() {
 function windowsAppEvents() {
   const ps =
     "Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-15)} -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'gitpulse' } | Select-Object -First 6 | ForEach-Object { \"$($_.TimeCreated.ToString('s')) $($_.ProviderName) $($_.Id): $($_.Message -replace '\\s+',' ')\" }";
-  const res = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", timeout: 45_000 });
+  const res = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", ps], {
+    encoding: "utf8",
+    timeout: 45_000,
+  });
   if (res.error) return [`(event query failed: ${res.error.message.slice(0, 300)})`];
   return String(res.stdout ?? "")
     .split(/\r?\n/)
@@ -681,7 +793,10 @@ function logTails(dir) {
   return names.flatMap((name) => {
     try {
       const lines = readFileSync(path.join(dir, name), "utf8").split(/\r?\n/).filter(Boolean);
-      return [`--- ${name} (${lines.length} lines, last 40)`, ...lines.slice(-40).map((l) => (l.length > 400 ? `${l.slice(0, 400)}…` : l))];
+      return [
+        `--- ${name} (${lines.length} lines, last 40)`,
+        ...lines.slice(-40).map((l) => (l.length > 400 ? `${l.slice(0, 400)}…` : l)),
+      ];
     } catch (error) {
       return [`--- ${name}: ${error instanceof Error ? error.message : String(error)}`];
     }
@@ -691,33 +806,44 @@ function logTails(dir) {
 /** @param {SmokeOptions} opts */
 async function runSmoke(opts) {
   if (process.platform === "darwin") {
-    console.error("FAIL: tauri-driver E2E smoke is supported on Linux and Windows only (macOS uses WKWebView via `bun run test:webkit:all`).");
+    console.error(
+      "FAIL: tauri-driver E2E smoke is supported on Linux and Windows only (macOS uses WKWebView via `bun run test:webkit:all`).",
+    );
     return 2;
   }
   const display = detectDisplayBackend(process.platform, process.env);
   if (process.platform === "linux" && display === "none") {
-    console.error("FAIL: Linux E2E smoke requires an X11 (xvfb-run) or Wayland (weston --backend=headless-backend.so) display.");
+    console.error(
+      "FAIL: Linux E2E smoke requires an X11 (xvfb-run) or Wayland (weston --backend=headless-backend.so) display.",
+    );
     return 2;
   }
   if (!commandAvailable(opts.driver)) {
-    console.error(`FAIL: tauri-driver not found (${opts.driver}). Install with: cargo install --locked tauri-driver`);
+    console.error(
+      `FAIL: tauri-driver not found (${opts.driver}). Install with: cargo install --locked tauri-driver`,
+    );
     return 2;
   }
   const defaultNative = process.platform === "win32" ? "msedgedriver" : "WebKitWebDriver";
   const nativeDriver = opts.nativeDriver ?? defaultNative;
   if (!commandAvailable(nativeDriver)) {
-    const hint = process.platform === "win32"
-      ? "Install msedgedriver matching the installed Edge/WebView2 version and add it to PATH (or pass --native-driver)."
-      : "Install webkit2gtk-driver (`sudo apt-get install -y webkit2gtk-driver`) or pass --native-driver.";
+    const hint =
+      process.platform === "win32"
+        ? "Install msedgedriver matching the installed Edge/WebView2 version and add it to PATH (or pass --native-driver)."
+        : "Install webkit2gtk-driver (`sudo apt-get install -y webkit2gtk-driver`) or pass --native-driver.";
     console.error(`FAIL: native WebDriver not found (${nativeDriver}). ${hint}`);
     return 2;
   }
   if (!existsSync(opts.binary)) {
-    console.error(`FAIL: waylode binary not found at ${opts.binary}. Build it with: cargo build --manifest-path src-tauri/Cargo.toml --locked --bin waylode`);
+    console.error(
+      `FAIL: waylode binary not found at ${opts.binary}. Build it with: cargo build --manifest-path src-tauri/Cargo.toml --locked --bin waylode`,
+    );
     return 2;
   }
   if (!existsSync(opts.seedBin)) {
-    console.error(`FAIL: e2e_seed_trust helper not found at ${opts.seedBin}. Build it with: cargo build --manifest-path src-tauri/Cargo.toml --locked --example e2e_seed_trust`);
+    console.error(
+      `FAIL: e2e_seed_trust helper not found at ${opts.seedBin}. Build it with: cargo build --manifest-path src-tauri/Cargo.toml --locked --example e2e_seed_trust`,
+    );
     return 2;
   }
 
@@ -775,7 +901,11 @@ async function runSmoke(opts) {
   const emergencyCleanup = () => {
     killProcessTree(driverProc, "SIGKILL");
     if (!opts.keepTemp) {
-      try { rmSync(workRoot, { recursive: true, force: true, maxRetries: 3 }); } catch { /* best-effort */ }
+      try {
+        rmSync(workRoot, { recursive: true, force: true, maxRetries: 3 });
+      } catch {
+        /* best-effort */
+      }
     }
   };
   const onSignal = (/** @type {NodeJS.Signals} */ sig) => {
@@ -810,7 +940,12 @@ async function runSmoke(opts) {
     const t0 = Date.now();
     try {
       const detail = await fn();
-      summary.scenarios.push({ name, ok: true, ms: Date.now() - t0, ...(detail ? { detail } : {}) });
+      summary.scenarios.push({
+        name,
+        ok: true,
+        ms: Date.now() - t0,
+        ...(detail ? { detail } : {}),
+      });
       console.log(`PASS [${name}] (${Date.now() - t0}ms)${detail ? ` — ${detail}` : ""}`);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -837,11 +972,8 @@ async function runSmoke(opts) {
   void overallTimeout.catch(() => {});
 
   const runScenarios = async () => {
-    await waitForPortReady(
-      baseUrl,
-      remainingBudgetMs(overallDeadlineMs, 20_000),
-      driverProc,
-      () => [driverStderr, driverStdout].filter(Boolean).join("\n"),
+    await waitForPortReady(baseUrl, remainingBudgetMs(overallDeadlineMs, 20_000), driverProc, () =>
+      [driverStderr, driverStdout].filter(Boolean).join("\n"),
     );
 
     await step("cold-start", async () => {
@@ -1104,7 +1236,8 @@ async function runSmoke(opts) {
           }
         })();
       `);
-      if (!listenerArmed?.ok) throw new Error(listenerArmed?.error ?? "Failed to subscribe to gitpulse-open-repo");
+      if (!listenerArmed?.ok)
+        throw new Error(listenerArmed?.error ?? "Failed to subscribe to gitpulse-open-repo");
 
       // Spawn a second copy of the real gitpulse binary targeting repoBeta under the exact same isolated profile.
       const second = spawnSync(opts.binary, [repoBeta], {
@@ -1113,10 +1246,16 @@ async function runSmoke(opts) {
         timeout: 15_000,
       });
       if (second.error) {
-        throw new Error(`Second instance failed or hung (single-instance did not exit): ${second.error.message}`);
+        throw new Error(
+          `Second instance failed or hung (single-instance did not exit): ${second.error.message}`,
+        );
       }
       if (second.status !== 0) {
-        throw new Error(`Second instance exited ${second.status}: ${String(second.stderr || second.stdout).trim().slice(0, 300)}`);
+        throw new Error(
+          `Second instance exited ${second.status}: ${String(second.stderr || second.stdout)
+            .trim()
+            .slice(0, 300)}`,
+        );
       }
 
       const handoff = await client.executeAsyncScript(
@@ -1157,7 +1296,8 @@ async function runSmoke(opts) {
         `,
         ["repo-beta"],
       );
-      if (!handoff?.ok) throw new Error(handoff?.error ?? "Single-instance handoff was not observed");
+      if (!handoff?.ok)
+        throw new Error(handoff?.error ?? "Single-instance handoff was not observed");
       await snap("04-single-instance-handoff");
       return `handoff=${handoff.received}`;
     });
@@ -1165,7 +1305,8 @@ async function runSmoke(opts) {
     await step("clean-shutdown", async () => {
       await client.deleteSession();
       const isPtyHost = (/** @type {string} */ line) => /\b(?:waylode|gitpulse)-ptyd\b/.test(line);
-      const exitDeadline = Date.now() + Math.min(5_000, Math.max(1_000, overallDeadlineMs - Date.now()));
+      const exitDeadline =
+        Date.now() + Math.min(5_000, Math.max(1_000, overallDeadlineMs - Date.now()));
       let remaining = findOrphanProcesses(workRoot);
       let leaked = remaining.filter((line) => !isPtyHost(line));
       while (leaked.length > 0 && Date.now() < exitDeadline) {
@@ -1183,7 +1324,11 @@ async function runSmoke(opts) {
       for (const line of ptyHosts) {
         const pid = Number(line.trim().split(/\s+/)[0]);
         if (Number.isInteger(pid) && pid > 1) {
-          try { process.kill(pid, "SIGTERM"); } catch { /* already exited */ }
+          try {
+            process.kill(pid, "SIGTERM");
+          } catch {
+            /* already exited */
+          }
         }
       }
       if (ptyHosts.length > 0) {
@@ -1222,10 +1367,16 @@ async function runSmoke(opts) {
       // line on stderr: say whether Windows recorded it crashing, and what
       // the app's own log files hold.
       const events = windowsAppEvents();
-      console.error(`Application event log, gitpulse (${events.length}):\n${events.join("\n") || "(none)"}`);
-      console.error(`App log files:\n${logTails(path.join(profileRoot, "logs")).join("\n") || "(none)"}`);
+      console.error(
+        `Application event log, gitpulse (${events.length}):\n${events.join("\n") || "(none)"}`,
+      );
+      console.error(
+        `App log files:\n${logTails(path.join(profileRoot, "logs")).join("\n") || "(none)"}`,
+      );
       if (driverForTauri !== opts.nativeDriver) {
-        console.error(`Edge WebDriver log (last 60 lines):\n${tailFile(edgeDriverLog, 60).join("\n") || "(empty)"}`);
+        console.error(
+          `Edge WebDriver log (last 60 lines):\n${tailFile(edgeDriverLog, 60).join("\n") || "(empty)"}`,
+        );
       }
     }
     if (error instanceof Error) console.error(`E2E smoke failed: ${error.message}`);
@@ -1248,15 +1399,21 @@ async function runSmoke(opts) {
     driverProc.stdout?.destroy();
     driverProc.stderr?.destroy();
     summary.exitCode = exitCode;
-    summary.ok = exitCode === 0 && summary.scenarios.length > 0 && summary.scenarios.every((s) => s.ok);
+    summary.ok =
+      exitCode === 0 && summary.scenarios.length > 0 && summary.scenarios.every((s) => s.ok);
     writeFileSync(path.join(opts.artifactsDir, "summary.json"), JSON.stringify(summary, null, 2));
     if (!opts.keepTemp) {
       try {
         rmSync(workRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
       } catch (error) {
         const code = /** @type {NodeJS.ErrnoException} */ (error)?.code;
-        if (process.platform === "win32" && (code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY")) {
-          console.warn(`Warning: could not fully remove E2E work root ${workRoot} (${code}); continuing.`);
+        if (
+          process.platform === "win32" &&
+          (code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY")
+        ) {
+          console.warn(
+            `Warning: could not fully remove E2E work root ${workRoot} (${code}); continuing.`,
+          );
         } else {
           // eslint-disable-next-line no-unsafe-finally -- propagate non-Windows cleanup failure
           throw error;
@@ -1286,7 +1443,12 @@ export async function main(argv = process.argv.slice(2)) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().then(
-    (code) => { process.exitCode = code; },
-    (error) => { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; },
+    (code) => {
+      process.exitCode = code;
+    },
+    (error) => {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    },
   );
 }

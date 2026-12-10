@@ -75,11 +75,30 @@
       const transcript = await readLegacyTranscript(protocol, session.id);
       const label = legacySessionLabel(session);
       if (transcript.kind === "found") {
-        shown = { key, label, body: transcriptPlainText(transcript.text), notices: transcriptNotices(transcript) };
+        shown = {
+          key,
+          label,
+          body: transcriptPlainText(transcript.text),
+          notices: transcriptNotices(transcript),
+        };
       } else if (transcript.kind === "missing") {
-        shown = { key, label, body: "", notices: ["The host has no saved output for this session."] };
+        shown = {
+          key,
+          label,
+          body: "",
+          notices: ["The host has no saved output for this session."],
+        };
       } else {
-        shown = { key, label, body: "", notices: [transcript.kind === "unavailable" ? transcript.reason : `The output could not be read: ${transcript.reason}`] };
+        shown = {
+          key,
+          label,
+          body: "",
+          notices: [
+            transcript.kind === "unavailable"
+              ? transcript.reason
+              : `The output could not be read: ${transcript.reason}`,
+          ],
+        };
       }
     } finally {
       showing = null;
@@ -88,7 +107,12 @@
 </script>
 
 {#if view.rows.length > 0 || view.problems.length > 0}
-  <div class="legacy" data-testid="legacy-sessions" role="group" aria-label="Sessions in the previous Waylode version's terminal host">
+  <div
+    class="legacy"
+    data-testid="legacy-sessions"
+    role="group"
+    aria-label="Sessions in the previous Waylode version's terminal host"
+  >
     <div class="legacy-head" data-testid="legacy-sessions-head">
       <Archive size={14} aria-hidden="true" />
       <span class="font-medium">Running in the previous Waylode version's terminal host</span>
@@ -101,9 +125,15 @@
       <div class="legacy-row" data-testid="legacy-session-row">
         <span class="min-w-0 truncate">
           <span class="font-medium text-textPrimary">{legacySessionLabel(row.session)}</span>
-          <span class="text-textMuted"> · {row.session.ending ? "Ending — its process has not exited" : "Still running — cannot be shown here"}</span>
+          <span class="text-textMuted">
+            · {row.session.ending
+              ? "Ending — its process has not exited"
+              : "Still running — cannot be shown here"}
+          </span>
         </span>
-        <span class="legacy-path truncate font-mono text-textMuted" title={row.session.repo}>{row.session.repo}</span>
+        <span class="legacy-path truncate font-mono text-textMuted" title={row.session.repo}>
+          {row.session.repo}
+        </span>
         <span class="flex items-center gap-1 shrink-0">
           <button
             type="button"
@@ -113,7 +143,9 @@
             aria-expanded={shown?.key === row.key}
             disabled={showing === row.key}
             onclick={() => void showOutput(row.protocol, row.session, row.key)}
-          >{shown?.key === row.key ? "Hide output" : "Show output"}</button>
+          >
+            {shown?.key === row.key ? "Hide output" : "Show output"}
+          </button>
           <button
             type="button"
             class="gp-btn"
@@ -122,7 +154,9 @@
             data-testid="legacy-session-stop"
             disabled={stopping === row.key}
             onclick={() => void stop(row.protocol, row.session, row.key)}
-          >Stop</button>
+          >
+            Stop
+          </button>
         </span>
         {#if shown?.key === row.key}
           <div class="legacy-output" data-testid="legacy-session-output-view">
@@ -130,7 +164,11 @@
             {#if shown.body}
               <!-- Justified: a scrollable region must be focusable so the keyboard can scroll it. -->
               <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-              <pre class="legacy-pre" role="region" tabindex="0" aria-label={`Saved output of ${shown.label}`}>{shown.body}</pre>
+              <pre
+                class="legacy-pre"
+                role="region"
+                tabindex="0"
+                aria-label={`Saved output of ${shown.label}`}>{shown.body}</pre>
             {/if}
           </div>
         {/if}
@@ -143,9 +181,20 @@
 {/if}
 
 <style>
-  .legacy { margin-top: 0.5rem; border-top: 1px solid var(--color-border, currentColor); padding-top: 0.375rem; }
-  .legacy-head { display: flex; align-items: center; gap: 0.5rem; padding-bottom: 0.125rem; }
-  .legacy-problem { margin: 0.125rem 0; }
+  .legacy {
+    margin-top: 0.5rem;
+    border-top: 1px solid var(--color-border, currentColor);
+    padding-top: 0.375rem;
+  }
+  .legacy-head {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding-bottom: 0.125rem;
+  }
+  .legacy-problem {
+    margin: 0.125rem 0;
+  }
   .legacy-row {
     display: grid;
     grid-template-columns: minmax(8rem, 16rem) minmax(6rem, 1fr) auto;
@@ -153,8 +202,13 @@
     align-items: center;
     padding: 0.125rem 0;
   }
-  .legacy-path { min-width: 0; }
-  .legacy-output { grid-column: 1 / -1; padding: 0.25rem 0; }
+  .legacy-path {
+    min-width: 0;
+  }
+  .legacy-output {
+    grid-column: 1 / -1;
+    padding: 0.25rem 0;
+  }
   .legacy-pre {
     margin: 0.25rem 0 0;
     max-height: 10rem;

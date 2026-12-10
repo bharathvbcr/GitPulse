@@ -1,10 +1,6 @@
 import { useState } from "react";
 import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
-import type {
-  SessionSnapshot,
-  SteeringConfirmResp,
-  SteeringPreviewResp,
-} from "../protocol/types";
+import type { SessionSnapshot, SteeringConfirmResp, SteeringPreviewResp } from "../protocol/types";
 import { useControlPlane } from "../state/ControlPlaneContext";
 import { colors, radii, spacing } from "../theme/tokens";
 
@@ -108,8 +104,8 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
           {preview.delivery_mode === "queued_next_turn" && (
             <Text style={styles.warning}>
               Queued (next turn) — no native idle wake. TTL:{" "}
-              {Math.round((preview.queued_ttl_sec ?? 7200) / 60)} min. You will be alerted if
-              it expires.
+              {Math.round((preview.queued_ttl_sec ?? 7200) / 60)} min. You will be alerted if it
+              expires.
             </Text>
           )}
           {preview.warning && <Text style={styles.warning}>{preview.warning}</Text>}
@@ -131,7 +127,8 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
       {receipt && (
         <View style={styles.receipt}>
           <Text style={styles.receiptText}>
-            [{receipt.status.toUpperCase()}] {receipt.reason ?? `Route: ${receipt.route_used ?? "n/a"}`}
+            [{receipt.status.toUpperCase()}]{" "}
+            {receipt.reason ?? `Route: ${receipt.route_used ?? "n/a"}`}
           </Text>
         </View>
       )}

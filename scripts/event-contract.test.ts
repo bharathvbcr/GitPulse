@@ -37,9 +37,7 @@ function emittedEvents(): string[] {
   for (const m of rustSource.matchAll(/\.emit(?:_to)?\(\s*"([a-z][a-z0-9-]*)"/g)) {
     names.add(m[1]);
   }
-  for (const m of rustSource.matchAll(
-    /const [A-Z_]*EVENT[A-Z_]*: &str = "([a-z][a-z0-9-]*)"/g,
-  )) {
+  for (const m of rustSource.matchAll(/const [A-Z_]*EVENT[A-Z_]*: &str = "([a-z][a-z0-9-]*)"/g)) {
     names.add(m[1]);
   }
   return [...names].sort();

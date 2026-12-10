@@ -36,13 +36,25 @@ function run(
   let last = 0;
   const decisions: ReturnType<typeof guard.decide>[] = [];
   for (const step of events) {
-    if ("observe" in step) { guard.observe(step.observe); continue; }
-    if ("expire" in step) { guard.expire(last); continue; }
-    if ("reset" in step) { guard.reset(); continue; }
+    if ("observe" in step) {
+      guard.observe(step.observe);
+      continue;
+    }
+    if ("expire" in step) {
+      guard.expire(last);
+      continue;
+    }
+    if ("reset" in step) {
+      guard.reset();
+      continue;
+    }
     const decision = guard.decide(step);
     decisions.push(decision);
     last = decision.generation;
-    if (decision.send) { pty += decision.send; continue; }
+    if (decision.send) {
+      pty += decision.send;
+      continue;
+    }
     if (decision.suppress) continue;
     if (step.type === "keypress") pty += step.data ?? step.key ?? "";
     else if (step.type === "input" && step.inputType === "insertText") pty += step.data ?? "";
@@ -124,7 +136,9 @@ describe("keyless inserts reach the shell", () => {
   });
 
   it("still refuses an autocorrect replacement with no key down", () => {
-    const { pty } = run([key({ type: "input", inputType: "insertReplacementText", data: "wired" })]);
+    const { pty } = run([
+      key({ type: "input", inputType: "insertReplacementText", data: "wired" }),
+    ]);
     expect(pty).toBe("");
   });
 });
@@ -167,35 +181,44 @@ describe("characters xterm leaves for keypress are delivered once", () => {
   it("drops a predicted keypress when xterm did write from keydown", () => {
     // macOS Option+Left: xterm writes ESC[1;3D from keydown and cancels it.
     const left = key({ type: "keydown", key: "ArrowLeft", keyCode: 37, altKey: true });
-    const { pty } = run([
-      left,
-      { observe: true },
-      key({ type: "keypress", key: "a", data: "a" }),
-      key({ type: "input", inputType: "insertText", data: "a" }),
-    ], new Map([[left, "\x1b[1;3D"]]));
+    const { pty } = run(
+      [
+        left,
+        { observe: true },
+        key({ type: "keypress", key: "a", data: "a" }),
+        key({ type: "input", inputType: "insertText", data: "a" }),
+      ],
+      new Map([[left, "\x1b[1;3D"]]),
+    );
     expect(pty).toBe("\x1b[1;3D");
   });
 
   it("observing a key xterm cancelled changes nothing about a normal letter", () => {
     const a = key({ type: "keydown", key: "a", keyCode: 65 });
-    const { pty } = run([
-      a,
-      { observe: true },
-      key({ type: "keypress", key: "a", data: "a" }),
-      key({ type: "input", inputType: "insertText", data: "a" }),
-    ], new Map([[a, "a"]]));
+    const { pty } = run(
+      [
+        a,
+        { observe: true },
+        key({ type: "keypress", key: "a", data: "a" }),
+        key({ type: "input", inputType: "insertText", data: "a" }),
+      ],
+      new Map([[a, "a"]]),
+    );
     expect(pty).toBe("a");
   });
 
   it("does not let an uncancelled Cmd chord spend the next letter's keypress", () => {
     const b = key({ type: "keydown", key: "b", keyCode: 66 });
-    const { pty } = run([
-      key({ type: "keydown", key: "c", keyCode: 67, metaKey: true }),
-      { observe: false },
-      b,
-      { observe: true },
-      key({ type: "keypress", key: "b", data: "b" }),
-    ], new Map([[b, "b"]]));
+    const { pty } = run(
+      [
+        key({ type: "keydown", key: "c", keyCode: 67, metaKey: true }),
+        { observe: false },
+        b,
+        { observe: true },
+        key({ type: "keypress", key: "b", data: "b" }),
+      ],
+      new Map([[b, "b"]]),
+    );
     expect(pty).toBe("b");
   });
 });
@@ -206,14 +229,18 @@ describe("an arm always ends", () => {
     expect(ARM_TTL_MS).toBeGreaterThan(0);
     expect(ARM_TTL_MS).toBeLessThanOrEqual(2000);
     expect(guard.decide(key({ type: "keydown", key: "a", keyCode: 65 })).armTtlMs).toBe(ARM_TTL_MS);
-    expect(guard.decide(key({ type: "keydown", key: "Backspace", keyCode: 8 })).armTtlMs).toBe(ARM_TTL_MS);
+    expect(guard.decide(key({ type: "keydown", key: "Backspace", keyCode: 8 })).armTtlMs).toBe(
+      ARM_TTL_MS,
+    );
     expect(guard.decide(key({ type: "keypress", key: "z", data: "z" })).armTtlMs).toBeNull();
   });
 
   it("releases on a keyup whose key changed case because Shift was let go first", () => {
     const guard = createEraseGuard();
     guard.decide(key({ type: "keydown", key: "A", keyCode: 65, shiftKey: true, code: "KeyA" }));
-    expect(guard.decide(key({ type: "keyup", key: "a", keyCode: 65, code: "KeyA" })).releaseAfterTail).toBe(true);
+    expect(
+      guard.decide(key({ type: "keyup", key: "a", keyCode: 65, code: "KeyA" })).releaseAfterTail,
+    ).toBe(true);
   });
 
   it("forgets everything on reset, so an emoji picker opened by a chord still types", () => {
@@ -255,7 +282,9 @@ describe("keyCode 229 control punctuation", () => {
     ["Ctrl+/", { key: "/", code: "Slash", ctrlKey: true }, "\x1f"],
   ] as const) {
     it(`sends ${label} the way xterm's keyboard map does`, () => {
-      const decision = createEraseGuard().decide(key({ type: "keydown", keyCode: 229, ...partial }));
+      const decision = createEraseGuard().decide(
+        key({ type: "keydown", keyCode: 229, ...partial }),
+      );
       expect(decision.send).toBe(bytes);
       expect(decision.suppress).toBe(true);
     });

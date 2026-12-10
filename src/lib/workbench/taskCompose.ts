@@ -2,7 +2,11 @@ import { priorityLabel } from "./taskPriority";
 import { STATUS_LABELS, type TaskDraft, type TaskStatus } from "./client";
 import { displayTitle } from "./taskDelete";
 import { formatLogsSection } from "./taskLogs";
-import { LIST_BULLET as BULLET, SUBTASK_PLACEHOLDER as PLACEHOLDER_CRITERIA, stripListMarker } from "./intake";
+import {
+  LIST_BULLET as BULLET,
+  SUBTASK_PLACEHOLDER as PLACEHOLDER_CRITERIA,
+  stripListMarker,
+} from "./intake";
 import AGENT_GUIDANCE from "../../../src-tauri/vendored/dc-store/src/workbench/agent_guidance.md?raw";
 
 export const MAX_AGENT_COPY_TASKS = 8;
@@ -40,7 +44,10 @@ function headingName(line: string): { name: string; colon: boolean; heading: boo
   text = text.replace(ATX_HEADING, "").trim();
   for (let i = 0; i < 2; i++) text = text.replace(/^(\*\*|__)(.*)\1(:?)$/, "$2$3").trim();
   const colon = text.endsWith(":");
-  text = text.replace(/:$/, "").replace(/\s*\([^)]*\)$/, "").trim();
+  text = text
+    .replace(/:$/, "")
+    .replace(/\s*\([^)]*\)$/, "")
+    .trim();
   return { name: text, colon, heading };
 }
 
@@ -146,18 +153,24 @@ function joinKept(out: readonly (string | null)[]): string {
   const result: string[] = [];
   for (let i = 0; i < out.length;) {
     const entry = out[i];
-    if (entry !== null && entry.trim() !== "") { result.push(entry); i++; continue; }
+    if (entry !== null && entry.trim() !== "") {
+      result.push(entry);
+      i++;
+      continue;
+    }
     let j = i;
     let removed = false;
     let blank = false;
     while (j < out.length && (out[j] === null || out[j]!.trim() === "")) {
-      if (out[j] === null) removed = true; else blank = true;
+      if (out[j] === null) removed = true;
+      else blank = true;
       j++;
     }
     if (!removed) for (let k = i; k < j; k++) result.push(out[k]!);
     // A list that lost an item from its middle stays one list; anything else
     // that a removal brought together keeps a paragraph break between.
-    else if (result.length > 0 && j < out.length && (blank || !isListText(out[j]!.trim()))) result.push("");
+    else if (result.length > 0 && j < out.length && (blank || !isListText(out[j]!.trim())))
+      result.push("");
     i = j;
   }
   while (result.length && result[0]!.trim() === "") result.shift();
@@ -187,9 +200,15 @@ export interface CriteriaAppend {
  * row reading "N/A", and then report "1 not added". Incoming items are cleaned
  * (markers off, placeholders dropped, bytes capped); existing rows are not.
  */
-export function appendCriteria(rows: readonly string[], incoming: readonly string[], cap = MAX_SUBTASKS): CriteriaAppend {
+export function appendCriteria(
+  rows: readonly string[],
+  incoming: readonly string[],
+  cap = MAX_SUBTASKS,
+): CriteriaAppend {
   const limit = Number.isSafeInteger(cap) && cap > 0 ? Math.min(cap, MAX_SUBTASKS) : MAX_SUBTASKS;
-  const list = (rows ?? []).map((row) => (typeof row === "string" ? row.trim() : "")).filter(Boolean);
+  const list = (rows ?? [])
+    .map((row) => (typeof row === "string" ? row.trim() : ""))
+    .filter(Boolean);
   const seen = new Set(list.map((row) => (cleanSubtaskItem(row) || row).toLowerCase()));
   const added: string[] = [];
   let duplicates = 0;
@@ -200,8 +219,14 @@ export function appendCriteria(rows: readonly string[], incoming: readonly strin
     const cleaned = cleanSubtaskItem(text);
     if (!cleaned) continue;
     const key = cleaned.toLowerCase();
-    if (seen.has(key)) { duplicates++; continue; }
-    if (list.length + added.length >= limit) { overflow++; continue; }
+    if (seen.has(key)) {
+      duplicates++;
+      continue;
+    }
+    if (list.length + added.length >= limit) {
+      overflow++;
+      continue;
+    }
     if (cleaned !== cleanSubtaskItem(text, false)) truncated++;
     seen.add(key);
     added.push(cleaned);
@@ -210,11 +235,15 @@ export function appendCriteria(rows: readonly string[], incoming: readonly strin
 }
 
 /** The sentence for what an append refused, or "" when it took everything. */
-export function describeRefusedCriteria(result: Pick<CriteriaAppend, "duplicates" | "overflow"> & { truncated?: number }): string {
+export function describeRefusedCriteria(
+  result: Pick<CriteriaAppend, "duplicates" | "overflow"> & { truncated?: number },
+): string {
   const parts: string[] = [];
   if (result.duplicates > 0) parts.push(`${result.duplicates} not added: already listed.`);
-  if (result.overflow > 0) parts.push(`${result.overflow} not added: the list holds ${MAX_SUBTASKS}.`);
-  if ((result.truncated ?? 0) > 0) parts.push(`${result.truncated} shortened to 4 KB, the most a criterion holds.`);
+  if (result.overflow > 0)
+    parts.push(`${result.overflow} not added: the list holds ${MAX_SUBTASKS}.`);
+  if ((result.truncated ?? 0) > 0)
+    parts.push(`${result.truncated} shortened to 4 KB, the most a criterion holds.`);
   return parts.join(" ");
 }
 
@@ -229,7 +258,9 @@ export function describeRefusedCriteria(result: Pick<CriteriaAppend, "duplicates
  */
 export function criteriaFromPaste(text: unknown): string[] {
   if (typeof text !== "string") return [];
-  return text.split(/\r?\n/).filter((line) => line.trim() && headingKind(line.trim()) !== "checklist");
+  return text
+    .split(/\r?\n/)
+    .filter((line) => line.trim() && headingKind(line.trim()) !== "checklist");
 }
 
 /**
@@ -255,12 +286,17 @@ export function extractSubtasksFromContent(
   if (typeof content !== "string" || !content.trim()) {
     return { ...empty, remainingText: typeof content === "string" ? content : "" };
   }
-  const limit = Number.isSafeInteger(options.cap) && options.cap! > 0 ? Math.min(options.cap!, MAX_SUBTASKS) : MAX_SUBTASKS;
+  const limit =
+    Number.isSafeInteger(options.cap) && options.cap! > 0
+      ? Math.min(options.cap!, MAX_SUBTASKS)
+      : MAX_SUBTASKS;
   const seen = new Set(mergeSubtasks(options.existing ?? [], []).map((item) => item.toLowerCase()));
   // Room is counted from the rows as they stand, the way `appendCriteria`
   // counts it: counting the deduped set took an item out of the text that the
   // append then had no room for, so it was in neither place.
-  const rows = (options.existing ?? []).filter((row) => typeof row === "string" && row.trim()).length;
+  const rows = (options.existing ?? []).filter(
+    (row) => typeof row === "string" && row.trim(),
+  ).length;
   const room = Math.max(0, limit - rows);
 
   const lines = content.split(/\r?\n/);
@@ -270,7 +306,8 @@ export function extractSubtasksFromContent(
   let overflow = 0;
   let removedAny = false;
   let fence: { char: string; length: number; nested: boolean } | null = null;
-  let section: { heading: number; intro: number | null; removed: number; kept: number } | null = null;
+  let section: { heading: number; intro: number | null; removed: number; kept: number } | null =
+    null;
   let item: { text: string; raw: string[]; indent: number } | null = null;
 
   const closeItem = () => {
@@ -279,12 +316,22 @@ export function extractSubtasksFromContent(
     const key = cleaned.toLowerCase();
     let take = true;
     if (cleaned && seen.has(key)) duplicates++;
-    else if (cleaned && subtasks.length >= room) { overflow++; take = false; }
-    else if (cleaned) { seen.add(key); subtasks.push(cleaned); }
+    else if (cleaned && subtasks.length >= room) {
+      overflow++;
+      take = false;
+    } else if (cleaned) {
+      seen.add(key);
+      subtasks.push(cleaned);
+    }
     // A placeholder such as "- [ ] None" is taken out and adds nothing.
-    if (take) { for (let n = 0; n < item.raw.length; n++) out.push(null); removedAny = true; }
-    else out.push(...item.raw);
-    if (section) { if (take) section.removed++; else section.kept++; }
+    if (take) {
+      for (let n = 0; n < item.raw.length; n++) out.push(null);
+      removedAny = true;
+    } else out.push(...item.raw);
+    if (section) {
+      if (take) section.removed++;
+      else section.kept++;
+    }
     item = null;
   };
   const closeSection = () => {
@@ -295,13 +342,19 @@ export function extractSubtasksFromContent(
     }
     section = null;
   };
-  const isListLine = (text: string) => checkboxText(text) !== null || BULLET_OR_NUMBER_LINE.test(text);
+  const isListLine = (text: string) =>
+    checkboxText(text) !== null || BULLET_OR_NUMBER_LINE.test(text);
   // Whether `text` can be the one line introducing an open section's items:
   // the section has no item yet and no intro, and the line is a "…:" lead-in.
   // Nothing but blank lines can sit between a heading and its first item
   // without closing the section, so "no item yet" also means "right under it".
-  const opensIntro = (text: string) => section !== null && section.intro === null && section.removed + section.kept === 0
-    && text.endsWith(":") && !isListLine(text) && headingKind(text) === null;
+  const opensIntro = (text: string) =>
+    section !== null &&
+    section.intro === null &&
+    section.removed + section.kept === 0 &&
+    text.endsWith(":") &&
+    !isListLine(text) &&
+    headingKind(text) === null;
   // The next non-blank line after each index, computed once from the end, so a
   // run of blank lines costs one pass rather than one scan per blank.
   const nextFilled: (string | undefined)[] = new Array(lines.length);
@@ -336,7 +389,8 @@ export function extractSubtasksFromContent(
     }
     const fenceMatch = line.match(FENCE);
     if (fenceMatch) {
-      closeItem(); closeSection();
+      closeItem();
+      closeSection();
       fence = { char: fenceMatch[1]![0]!, length: fenceMatch[1]!.length, nested: false };
       out.push(line);
       continue;
@@ -349,7 +403,10 @@ export function extractSubtasksFromContent(
       const next = nextFilled[i];
       if (section && next && isListLine(next)) out.push(null);
       else if (section && next && opensIntro(next)) out.push(line);
-      else { closeSection(); out.push(line); }
+      else {
+        closeSection();
+        out.push(line);
+      }
       continue;
     }
     const checkbox = checkboxText(trimmed);
@@ -368,7 +425,13 @@ export function extractSubtasksFromContent(
       }
     }
     const tail = item?.raw.at(-1)!.trim() ?? "";
-    if (item && kind === null && !isListLine(trimmed) && !/[.!?]$/.test(tail) && carriesOn(tail, trimmed)) {
+    if (
+      item &&
+      kind === null &&
+      !isListLine(trimmed) &&
+      !/[.!?]$/.test(tail) &&
+      carriesOn(tail, trimmed)
+    ) {
       // Hard-wrapped at the margin, as mail and terminals paste a long item.
       // An item that ended its sentence takes nothing more: merging the next
       // line would turn prose into part of a criterion.
@@ -383,8 +446,14 @@ export function extractSubtasksFromContent(
       out.push(line);
       continue;
     }
-    if (checkbox !== null) { item = { text: checkbox, raw: [line], indent: leadingWidth(line) }; continue; }
-    if (bullet) { item = { text: bullet[1]!, raw: [line], indent: leadingWidth(line) }; continue; }
+    if (checkbox !== null) {
+      item = { text: checkbox, raw: [line], indent: leadingWidth(line) };
+      continue;
+    }
+    if (bullet) {
+      item = { text: bullet[1]!, raw: [line], indent: leadingWidth(line) };
+      continue;
+    }
     if (section && opensIntro(trimmed)) {
       // "## Tasks" / "Do these in order:" / "- a": one line under the heading,
       // before any item, that introduces the items and goes with them.
@@ -427,11 +496,14 @@ export interface DraftChecklistExtraction {
  * save alike. Reading them here too gave the sheet two buttons that each moved
  * the notes' checklist, counted differently.
  */
-export function extractDraftSubtasks(
-  draft: { description?: string; acceptance_criteria?: readonly string[] },
-): DraftChecklistExtraction {
+export function extractDraftSubtasks(draft: {
+  description?: string;
+  acceptance_criteria?: readonly string[];
+}): DraftChecklistExtraction {
   // The rows as they stand, not deduped: room is counted from them.
-  const existing = (draft.acceptance_criteria ?? []).filter((row) => typeof row === "string" && row.trim());
+  const existing = (draft.acceptance_criteria ?? []).filter(
+    (row) => typeof row === "string" && row.trim(),
+  );
   const description = typeof draft.description === "string" ? draft.description : "";
   const found = extractSubtasksFromContent(description, { existing });
   return {
@@ -445,7 +517,9 @@ export function extractDraftSubtasks(
 }
 
 /** The sentence the sheet shows after a move, naming every outcome that happened. */
-export function describeChecklistMove(result: Pick<DraftChecklistExtraction, "count" | "duplicates" | "overflow" | "extracted">): string {
+export function describeChecklistMove(
+  result: Pick<DraftChecklistExtraction, "count" | "duplicates" | "overflow" | "extracted">,
+): string {
   if (!result.extracted) {
     return result.overflow > 0
       ? `The criteria list is full (${MAX_SUBTASKS}); nothing was moved.`
@@ -453,14 +527,15 @@ export function describeChecklistMove(result: Pick<DraftChecklistExtraction, "co
   }
   // Named for the section the items land in; "subtasks" are the separate
   // child cards further down the sheet.
-  const parts = [result.count > 0
-    ? `Moved ${result.count} into acceptance criteria`
-    : `Removed ${result.duplicates} line${result.duplicates === 1 ? "" : "s"} already in acceptance criteria`];
+  const parts = [
+    result.count > 0
+      ? `Moved ${result.count} into acceptance criteria`
+      : `Removed ${result.duplicates} line${result.duplicates === 1 ? "" : "s"} already in acceptance criteria`,
+  ];
   if (result.count > 0 && result.duplicates > 0) parts.push(`${result.duplicates} already listed`);
   if (result.overflow > 0) parts.push(`${result.overflow} left in the text (list full)`);
   return parts.join(" · ");
 }
-
 
 /**
  * How an agent handed a task is told to work, as the store's brief renders it.
@@ -497,18 +572,26 @@ const WEAK_TITLE_CLAUSE = /^(?:\d+|[A-Za-z]{1,4}|[A-Za-z](?:\.[A-Za-z])+)$/;
  * differently from the text it holds.
  */
 // eslint-disable-next-line no-control-regex -- intentional control character matching
-const INVISIBLE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u0085\u200B-\u200D\uFEFF\u2060\u202A-\u202E\u2066-\u2069]/g;
+const INVISIBLE =
+  /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u0085\u200B-\u200D\uFEFF\u2060\u202A-\u202E\u2066-\u2069]/g;
 /** Unicode's line and paragraph separators, which `\n` splitting would miss. */
 const LINE_SEPARATORS = /\u2028|\u2029/g;
 const BARE_URL = /^https?:\/\/\S+$/i;
 const TITLE_CONTENT = /[\p{L}\p{N}\p{Extended_Pictographic}]/u;
 const TITLE_LEAD_IN = /^(?:#{1,6}\s+|[-*+]\s+(?:\[[ xX]\]\s+)?|>\s+)/;
-const TITLE_QUOTES: ReadonlyArray<readonly [string, string]> = [['"', '"'], ["'", "'"], ["“", "”"], ["‘", "’"], ["«", "»"]];
+const TITLE_QUOTES: ReadonlyArray<readonly [string, string]> = [
+  ['"', '"'],
+  ["'", "'"],
+  ["“", "”"],
+  ["‘", "’"],
+  ["«", "»"],
+];
 
 /** A line without its heading, list or quote lead-ins, and one pair of wrapping quotes. */
 function stripTitleMarkup(line: string): string {
   let next = line.trim();
-  for (let i = 0; i < 3 && TITLE_LEAD_IN.test(next); i++) next = next.replace(TITLE_LEAD_IN, "").trim();
+  for (let i = 0; i < 3 && TITLE_LEAD_IN.test(next); i++)
+    next = next.replace(TITLE_LEAD_IN, "").trim();
   for (const [open, close] of TITLE_QUOTES) {
     if (next.length > open.length + close.length && next.startsWith(open) && next.endsWith(close)) {
       return next.slice(open.length, next.length - close.length).trim();
@@ -518,7 +601,8 @@ function stripTitleMarkup(line: string): string {
 }
 
 /** A heading that only names a part of the brief ("Description", "Steps:") is not what the task is about. */
-const SECTION_LABEL = /^(?:description|summary|context|background|overview|details|notes?|problem|issue|bug|steps(?:\s+to\s+reproduce)?|repro(?:duction)?(?:\s+steps)?|expected(?:\s+behaviou?r)?|actual(?:\s+behaviou?r)?|environment)$/i;
+const SECTION_LABEL =
+  /^(?:description|summary|context|background|overview|details|notes?|problem|issue|bug|steps(?:\s+to\s+reproduce)?|repro(?:duction)?(?:\s+steps)?|expected(?:\s+behaviou?r)?|actual(?:\s+behaviou?r)?|environment)$/i;
 
 /** A pasted link, a line of punctuation, or a bare section label names nothing; the next line may. */
 function canTitle(line: string): boolean {
@@ -529,7 +613,10 @@ function canTitle(line: string): boolean {
 }
 
 function isWeakTitleClause(clause: string): boolean {
-  const body = clause.trim().replace(/[.!?]+$/u, "").trim();
+  const body = clause
+    .trim()
+    .replace(/[.!?]+$/u, "")
+    .trim();
   return !body || WEAK_TITLE_CLAUSE.test(body);
 }
 
@@ -581,7 +668,10 @@ export function applyNotesToDraft(
   notes: unknown,
 ): { title: string; description: string; extracted: boolean } {
   // Preserve all entered evidence; the save boundary reports oversized input.
-  const text = sanitizeNotes(notes, typeof notes === "string" ? Math.max(NOTES_CAP, notes.length) : NOTES_CAP);
+  const text = sanitizeNotes(
+    notes,
+    typeof notes === "string" ? Math.max(NOTES_CAP, notes.length) : NOTES_CAP,
+  );
   if (!text) {
     return {
       title: typeof draft.title === "string" ? draft.title : "",
@@ -592,7 +682,12 @@ export function applyNotesToDraft(
   const existingTitle = typeof draft.title === "string" ? draft.title.trim() : "";
   const title = existingTitle || titleFromNotes(text) || "Draft from notes";
   const description = typeof draft.description === "string" ? draft.description : "";
-  return { title, description: description.trim() && description.trim() !== text ? `${description}\n\n${text}` : text, extracted: true };
+  return {
+    title,
+    description:
+      description.trim() && description.trim() !== text ? `${description}\n\n${text}` : text,
+    extracted: true,
+  };
 }
 
 /**
@@ -641,9 +736,21 @@ export function composeFromNotes(
   const title = typeof draft.title === "string" ? draft.title : "";
   const description = typeof draft.description === "string" ? draft.description : "";
   // Preserve all entered evidence; the save boundary reports oversized input.
-  const text = sanitizeNotes(notes, typeof notes === "string" ? Math.max(NOTES_CAP, notes.length) : NOTES_CAP);
+  const text = sanitizeNotes(
+    notes,
+    typeof notes === "string" ? Math.max(NOTES_CAP, notes.length) : NOTES_CAP,
+  );
   if (!text) {
-    return { title, description, acceptance_criteria: appendCriteria(draft.acceptance_criteria ?? [], []).list, notes: "", extracted: false, titleFromNotes: false, addedCriteria: [], addedText: "" };
+    return {
+      title,
+      description,
+      acceptance_criteria: appendCriteria(draft.acceptance_criteria ?? [], []).list,
+      notes: "",
+      extracted: false,
+      titleFromNotes: false,
+      addedCriteria: [],
+      addedText: "",
+    };
   }
   const checklist = extractSubtasksFromContent(text, { existing: draft.acceptance_criteria ?? [] });
   const derived = !title.trim();
@@ -670,9 +777,12 @@ export function composeFromNotes(
   const applied = applyNotesToDraft({ title: lifted || title, description }, prose);
   // Notes that are only a checklist are named by their first item, never by the
   // "Subtasks:" heading above it.
-  const nextTitle = lifted
-    || (applied.extracted ? applied.title : "")
-    || (title.trim() ? title : titleFromNotes(checklist.subtasks[0] ?? "") || titleFromNotes(text) || "Draft from notes");
+  const nextTitle =
+    lifted ||
+    (applied.extracted ? applied.title : "") ||
+    (title.trim()
+      ? title
+      : titleFromNotes(checklist.subtasks[0] ?? "") || titleFromNotes(text) || "Draft from notes");
   return {
     title: nextTitle,
     description: applied.description,
@@ -687,12 +797,15 @@ export function composeFromNotes(
   };
 }
 
-export function canAskManvi(draft: {
-  title?: unknown;
-  description?: unknown;
-  repository_ids?: unknown;
-  acceptance_criteria?: unknown;
-}, notes?: unknown): string | null {
+export function canAskManvi(
+  draft: {
+    title?: unknown;
+    description?: unknown;
+    repository_ids?: unknown;
+    acceptance_criteria?: unknown;
+  },
+  notes?: unknown,
+): string | null {
   const repos = Array.isArray(draft.repository_ids)
     ? draft.repository_ids.filter((id) => typeof id === "string" && id.length > 0)
     : [];
@@ -703,12 +816,15 @@ export function canAskManvi(draft: {
     {
       title: typeof draft.title === "string" ? draft.title : "",
       description: typeof draft.description === "string" ? draft.description : "",
-      acceptance_criteria: Array.isArray(draft.acceptance_criteria) ? draft.acceptance_criteria.filter((item): item is string => typeof item === "string") : [],
+      acceptance_criteria: Array.isArray(draft.acceptance_criteria)
+        ? draft.acceptance_criteria.filter((item): item is string => typeof item === "string")
+        : [],
     },
     notes,
   );
   if (!next.title.trim()) return "Add a title, or describe what you need, before asking Manvi.";
-  if (new TextEncoder().encode(next.description).length > NOTES_CAP) return "Description and notes exceed 64 KB. Shorten them before saving or asking Manvi.";
+  if (new TextEncoder().encode(next.description).length > NOTES_CAP)
+    return "Description and notes exceed 64 KB. Shorten them before saving or asking Manvi.";
   return null;
 }
 
@@ -753,7 +869,8 @@ export function formatDraftAgentCopy(draft: DraftAgentCopy): string | null {
   const criteria = (draft.acceptance_criteria ?? []).map((item) => item.trim()).filter(Boolean);
   const labels = (draft.labels ?? []).map((item) => item.trim()).filter(Boolean);
   const repos = (draft.repositoryNames ?? []).map((item) => item.trim()).filter(Boolean);
-  const status = draft.status && STATUS_LABELS[draft.status] ? STATUS_LABELS[draft.status] : "Unspecified";
+  const status =
+    draft.status && STATUS_LABELS[draft.status] ? STATUS_LABELS[draft.status] : "Unspecified";
   const priority = priorityLabel(draft.priority);
   const lines = [
     AGENT_COPY_COMPLETION,
@@ -779,7 +896,9 @@ export function formatDraftAgentCopy(draft: DraftAgentCopy): string | null {
     description || "(none)",
     "",
     "## Acceptance criteria",
-    criteria.length ? criteria.map((item) => `- [ ] ${item}`).join("\n") : "No acceptance criteria recorded.",
+    criteria.length
+      ? criteria.map((item) => `- [ ] ${item}`).join("\n")
+      : "No acceptance criteria recorded.",
   ];
   const logs = formatLogsSection(draft.logs);
   if (logs) lines.push("", logs);
@@ -803,11 +922,17 @@ export function suggestionDiffers(current: unknown, proposed: unknown): boolean 
   return a !== b;
 }
 
-export function joinAgentCopies(parts: readonly string[], limit = MAX_AGENT_COPY_TASKS): string | null {
+export function joinAgentCopies(
+  parts: readonly string[],
+  limit = MAX_AGENT_COPY_TASKS,
+): string | null {
   const cleaned = (Array.isArray(parts) ? parts : [])
     .map((part) => (typeof part === "string" ? part.trim() : ""))
     .filter(Boolean)
-    .slice(0, Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 50) : MAX_AGENT_COPY_TASKS);
+    .slice(
+      0,
+      Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 50) : MAX_AGENT_COPY_TASKS,
+    );
   if (!cleaned.length) return null;
   return cleaned.join("\n\n---\n\n");
 }

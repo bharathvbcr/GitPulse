@@ -53,7 +53,9 @@ store.subscribe((value) => {
   snapshot = value;
 });
 
-export const agentModelCatalogs: Readable<Partial<Record<LauncherKind, CatalogState>>> = { subscribe: store.subscribe };
+export const agentModelCatalogs: Readable<Partial<Record<LauncherKind, CatalogState>>> = {
+  subscribe: store.subscribe,
+};
 
 /**
  * An answer narrowed to what this build can render: entries that are not a
@@ -64,7 +66,10 @@ export function adoptCatalog(raw: unknown, launcher: LauncherKind): AgentModelCa
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const value = raw as Record<string, unknown>;
   if (value.launcher !== launcher || !Array.isArray(value.models)) return null;
-  let skipped = typeof value.skipped === "number" && Number.isInteger(value.skipped) && value.skipped >= 0 ? value.skipped : 0;
+  let skipped =
+    typeof value.skipped === "number" && Number.isInteger(value.skipped) && value.skipped >= 0
+      ? value.skipped
+      : 0;
   const models: AgentModelOption[] = [];
   const seen = new Set<string>();
   for (const entry of value.models) {
@@ -87,7 +92,10 @@ export function adoptCatalog(raw: unknown, launcher: LauncherKind): AgentModelCa
     models,
     listing: value.listing === "listed" ? "listed" : "known",
     command: typeof value.command === "string" ? value.command : null,
-    fetched_at: typeof value.fetched_at === "number" && Number.isFinite(value.fetched_at) ? value.fetched_at : 0,
+    fetched_at:
+      typeof value.fetched_at === "number" && Number.isFinite(value.fetched_at)
+        ? value.fetched_at
+        : 0,
     cached: value.cached === true,
     skipped,
     truncated: value.truncated === true || value.models.length > MAX_CATALOG_MODELS,
@@ -114,14 +122,23 @@ export function loadAgentModels(launcher: LauncherKind, refresh = false): Promis
   const request = invoke<unknown>("cmd_agent_models", { launcher, refresh })
     .then((raw): CatalogState => {
       const catalog = adoptCatalog(raw, launcher);
-      if (!catalog) return { status: "failed", message: "The model list was not in a shape this build can read.", previous };
+      if (!catalog)
+        return {
+          status: "failed",
+          message: "The model list was not in a shape this build can read.",
+          previous,
+        };
       // An answer that carries an error is a failed listing however it
       // arrived: it keeps the last good list rather than replacing it with
       // an empty one, exactly as a thrown failure does.
       if (catalog.error) return { status: "failed", message: catalog.error, previous };
       return { status: "ready", catalog };
     })
-    .catch((err: unknown): CatalogState => ({ status: "failed", message: describeError(err, "terminal"), previous }))
+    .catch((err: unknown): CatalogState => ({
+      status: "failed",
+      message: describeError(err, "terminal"),
+      previous,
+    }))
     .then((state) => {
       store.update((all) => ({ ...all, [launcher]: state }));
       return state;
@@ -137,7 +154,10 @@ export function loadAgentModels(launcher: LauncherKind, refresh = false): Promis
  * Whether `model` is one the listing knows. `null` when there is no
  * successful listing to judge by — an unknown answer, not a "no".
  */
-export function listedModel(state: CatalogState | undefined, model: string | undefined): boolean | null {
+export function listedModel(
+  state: CatalogState | undefined,
+  model: string | undefined,
+): boolean | null {
   if (!model || !state || state.status !== "ready" || state.catalog.error) return null;
   return state.catalog.models.some((entry) => entry.id === model);
 }

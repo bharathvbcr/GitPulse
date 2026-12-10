@@ -29,9 +29,7 @@ describe("formatAbsoluteDate", () => {
   it("stays fixed width across the year, which is why the column can be sized", () => {
     const december = Math.floor(new Date(2026, 11, 25, 9, 30).getTime() / 1000);
     expect(formatAbsoluteDate(december)).toBe("2026-12-25");
-    expect(formatAbsoluteDate(december)).toHaveLength(
-      formatAbsoluteDate(SAMPLE).length,
-    );
+    expect(formatAbsoluteDate(december)).toHaveLength(formatAbsoluteDate(SAMPLE).length);
   });
 
   it("returns empty for a falsy or unusable timestamp, like formatRelativeTime", () => {
@@ -44,9 +42,7 @@ describe("formatAbsoluteDate", () => {
 
 describe("formatTimestamp", () => {
   it("routes each style to its formatter", () => {
-    expect(formatTimestamp(SAMPLE, "relative", LATER)).toBe(
-      formatRelativeTime(SAMPLE, LATER),
-    );
+    expect(formatTimestamp(SAMPLE, "relative", LATER)).toBe(formatRelativeTime(SAMPLE, LATER));
     expect(formatTimestamp(SAMPLE, "relative", LATER)).toBe("3d ago");
     expect(formatTimestamp(SAMPLE, "absolute", LATER)).toBe("2026-09-06");
   });
@@ -64,9 +60,7 @@ describe("timestampTitle", () => {
   });
 
   it.each(TIMESTAMP_STYLES)("never repeats the visible text in %s", (style) => {
-    expect(timestampTitle(SAMPLE, style, LATER)).not.toBe(
-      formatTimestamp(SAMPLE, style, LATER),
-    );
+    expect(timestampTitle(SAMPLE, style, LATER)).not.toBe(formatTimestamp(SAMPLE, style, LATER));
   });
 
   it("returns empty for a falsy timestamp so no tooltip is offered", () => {

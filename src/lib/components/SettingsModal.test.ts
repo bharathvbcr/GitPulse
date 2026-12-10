@@ -47,7 +47,7 @@ const open = () => render(SettingsModal, { props: { isOpen: true } }).body;
  * `<!<!---->--` leaves a fresh `<!--` behind.
  */
 function withoutComments(markup: string): string {
-  for (let previous = ""; previous !== markup; ) {
+  for (let previous = ""; previous !== markup;) {
     previous = markup;
     markup = markup.replace(/<!--[\s\S]*?-->/g, "");
   }
@@ -68,7 +68,10 @@ function nestedSettings(markup: string): string[] {
   const found: string[] = [];
   const open: (string | null)[] = [];
   for (const tag of withoutComments(markup).matchAll(/<div\b[^>]*>|<\/div>/g)) {
-    if (tag[0] === "</div>") { open.pop(); continue; }
+    if (tag[0] === "</div>") {
+      open.pop();
+      continue;
+    }
     const id = /data-setting="([^"]+)"/.exec(tag[0])?.[1] ?? null;
     const outer = open.filter((entry): entry is string => entry !== null).at(-1);
     if (id && outer) found.push(`${id} in ${outer}`);
@@ -86,10 +89,7 @@ function nestedSettings(markup: string): string[] {
  * the missing panel it is supposed to be checking for.
  */
 function asRendered(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 /**
@@ -212,7 +212,9 @@ describe("SettingsModal layout options", () => {
     );
     expect(layout).toContain('aria-label="Show the language mix in the status bar"');
     expect(layout).toContain('aria-label="Show Manvi status"');
-    expect(prose(layout)).toContain("Policy and local-model status: in the status bar on a repository, in the title bar on Fleet, Agents and Tasks.");
+    expect(prose(layout)).toContain(
+      "Policy and local-model status: in the status bar on a repository, in the title bar on Fleet, Agents and Tasks.",
+    );
   });
 
   it("says a hidden status bar still comes back for anything that needs attention", () => {
@@ -226,7 +228,15 @@ describe("SettingsModal layout options", () => {
 
   it("offers every status-bar and diagnostics choice, with the defaults selected", () => {
     const layout = panel(body, "layout");
-    for (const label of ["Full", "Compact", "Hidden", "Always", "When recorded", "Automatic", "Icons only"]) {
+    for (const label of [
+      "Full",
+      "Compact",
+      "Hidden",
+      "Always",
+      "When recorded",
+      "Automatic",
+      "Icons only",
+    ]) {
       expect(layout, `missing option ${label}`).toContain(`>${label}`);
     }
     // *Which* options are pressed, not how many. A bare count agreed just as
@@ -250,9 +260,7 @@ describe("SettingsModal view visibility", () => {
     for (const tab of VIEW_TABS) {
       const label = viewNavItemFor(tab)?.label;
       expect(label, `no nav item for ${tab}`).toBeTruthy();
-      expect(views, `no checkbox for ${tab}`).toContain(
-        `aria-label="Show ${label} in the header"`,
-      );
+      expect(views, `no checkbox for ${tab}`).toContain(`aria-label="Show ${label} in the header"`);
     }
     // Nothing is hidden by default, so every box renders checked.
     expect(views).not.toContain('type="checkbox" checked={false}');
@@ -285,7 +293,9 @@ describe("SettingsModal bell toggle", () => {
     expect(start, "no bell-asks row in the agents panel").toBeGreaterThan(-1);
     const row = prose(agents.slice(start, start + 2500));
     expect(row).toContain("Count a terminal bell as waiting for you");
-    expect(row).toMatch(/role="switch"[^>]*aria-checked="false"|aria-checked="false"[^>]*role="switch"/);
+    expect(row).toMatch(
+      /role="switch"[^>]*aria-checked="false"|aria-checked="false"[^>]*role="switch"/,
+    );
     expect(row).toContain("Off by default");
     expect(row).toContain("menu-bar count");
     // Turning it on counts a bell across the board, task pane, Agents view and tray.
@@ -372,10 +382,13 @@ describe("SettingsModal restore defaults", () => {
   });
 });
 
-
 describe("SettingsModal is wired to the search catalog", () => {
   /** Every `data-setting` id the template stamps on a control row. */
-  const stamped = [...(source + appearanceSource + permissionsSource + awakeSource).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
+  const stamped = [
+    ...(source + appearanceSource + permissionsSource + awakeSource).matchAll(
+      /data-setting="([^"]+)"/g,
+    ),
+  ].map((m) => m[1]);
 
   it("stamps each id exactly once, so a filter cannot half-hide a row", () => {
     expect(new Set(stamped).size).toBe(stamped.length);
@@ -390,8 +403,12 @@ describe("SettingsModal is wired to the search catalog", () => {
     expect(nestedSettings(appearanceSource)).toEqual([]);
     expect(nestedSettings(permissionsSource)).toEqual([]);
     expect(nestedSettings(awakeSource)).toEqual([]);
-    expect(nestedSettings('<div data-setting="a"><div data-setting="b"></div></div>')).toEqual(["b in a"]);
-    expect(nestedSettings('<div data-setting="a"></div><div data-setting="b"><div></div></div>')).toEqual([]);
+    expect(nestedSettings('<div data-setting="a"><div data-setting="b"></div></div>')).toEqual([
+      "b in a",
+    ]);
+    expect(
+      nestedSettings('<div data-setting="a"></div><div data-setting="b"><div></div></div>'),
+    ).toEqual([]);
   });
 
   it("has a catalog entry for every control on the page", () => {
@@ -428,8 +445,7 @@ describe("SettingsModal is wired to the search catalog", () => {
     // panel left to render a stale row into.
     const soleControl = new Set(
       SETTINGS_CATALOG.filter(
-        (entry) =>
-          SETTINGS_CATALOG.filter((other) => other.section === entry.section).length === 1,
+        (entry) => SETTINGS_CATALOG.filter((other) => other.section === entry.section).length === 1,
       ).map((entry) => entry.id),
     );
     for (const id of stamped) {
@@ -446,8 +462,9 @@ describe("SettingsModal is wired to the search catalog", () => {
     // that sets `display`, so a row with `flex` on it stayed on screen while
     // marked hidden. The action rows here carry `flex`; the filter is only as
     // honest as this rule, so assert the rule rather than counting the rows.
-    const flexRows = [...source.matchAll(/<div\b([^>]*data-setting="([^"]+)"[^>]*)>/g)]
-      .filter(([, attrs]) => /class="[^"]*\bflex\b/.test(attrs));
+    const flexRows = [...source.matchAll(/<div\b([^>]*data-setting="([^"]+)"[^>]*)>/g)].filter(
+      ([, attrs]) => /class="[^"]*\bflex\b/.test(attrs),
+    );
     expect(flexRows.length).toBeGreaterThan(0);
     expect(appCss.replace(/\s+/g, " ")).toContain("[hidden] { display: none !important; }");
   });
@@ -567,9 +584,7 @@ describe("SettingsModal diff and code panel", () => {
   it("offers wrap, syntax and whitespace defaults in their shipped states", () => {
     expect(diff).toContain('aria-label="Open diffs with word wrap on"');
     expect(diff).toContain('aria-label="Open diffs with syntax highlighting on"');
-    expect(diff).toContain(
-      'aria-label="Open repositories with whitespace-only changes ignored"',
-    );
+    expect(diff).toContain('aria-label="Open repositories with whitespace-only changes ignored"');
     // Wrap off, syntax on, whitespace off — one switch checked of the three.
     const switches = diff.match(/role="switch"[^>]*aria-checked="(true|false)"/g) ?? [];
     expect(switches).toHaveLength(3);
@@ -674,7 +689,7 @@ describe("SettingsModal Manvi deep links", () => {
       source.indexOf("async function revealManviFocus"),
     );
     inOrder(card, [
-      "card.scrollIntoView({ block: \"start\" });",
+      'card.scrollIntoView({ block: "start" });',
       "card.focus({ preventScroll: true });",
       'card.classList.add("gp-focus-flash");',
       "window.setTimeout(clearFlash, 1600)",
@@ -734,7 +749,13 @@ describe("SettingsModal native rendering switches", () => {
   });
 
   it("hides both on a host without them, whatever the user agent says", () => {
-    resetHostPlatformForTests({ ...MAC, os: "windows", liquid_glass: false, high_refresh: false, native_material: false });
+    resetHostPlatformForTests({
+      ...MAC,
+      os: "windows",
+      liquid_glass: false,
+      high_refresh: false,
+      native_material: false,
+    });
     const body = open();
     expect(isHidden(rowTag(body, "native-glass"))).toBe(true);
     expect(isHidden(rowTag(body, "high-refresh"))).toBe(true);
@@ -760,7 +781,9 @@ describe("SettingsModal native rendering switches", () => {
     expect(rows).toContain('data-native-outcome="restart"');
     // The refusal branch is tested first, so a restart note never hides it.
     expect(rows.indexOf("{#if asked && answer !== null && !answer.active}")).toBeGreaterThan(-1);
-    expect(rows.indexOf("{#if asked && answer !== null && !answer.active}")).toBeLessThan(rows.indexOf("{:else if restartNote !== null}"));
+    expect(rows.indexOf("{#if asked && answer !== null && !answer.active}")).toBeLessThan(
+      rows.indexOf("{:else if restartNote !== null}"),
+    );
     expect(rows).toContain("{#if answer === null}");
   });
 });
@@ -858,7 +881,9 @@ describe("SettingsModal group pills and rail tooltips", () => {
   /** Each file's `data-setting` ids in source order; a page's rows all live in one file. */
   const stampedIn = (text: string) =>
     [...withoutComments(text).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
-  const stampedOrder = [source, appearanceSource, permissionsSource, awakeSource].flatMap(stampedIn);
+  const stampedOrder = [source, appearanceSource, permissionsSource, awakeSource].flatMap(
+    stampedIn,
+  );
 
   it.each(SETTINGS_SECTIONS.map((entry) => [entry.id] as const))(
     "walks %s's groups in the order the page draws its rows",
@@ -910,17 +935,25 @@ describe("SettingsModal group pills and rail tooltips", () => {
     const tab = body.slice(body.indexOf('id="settings-tab-graph"'));
     const tag = tab.slice(0, tab.indexOf(">"));
     expect(tag).toContain(
-      asRendered("Commit graph\nGraph: Graph width, Refs drawn\nAuthors: Author avatars, GitHub profile pictures"),
+      asRendered(
+        "Commit graph\nGraph: Graph width, Refs drawn\nAuthors: Author avatars, GitHub profile pictures",
+      ),
     );
   });
 
   it("jumps through the shared reveal path, without an attribute selector that would read as a row", () => {
-    const fn = source.slice(source.indexOf("function groupTarget"), source.indexOf("// --- where the reader is"));
+    const fn = source.slice(
+      source.indexOf("function groupTarget"),
+      source.indexOf("// --- where the reader is"),
+    );
     expect(fn).toContain("revealCard(target)");
     expect(fn).toContain("el.dataset.setting === first");
     // The dialog is itself a gp-card: the card search must stop at the panel.
     expect(fn).toContain("panelEl.contains(card)");
-    const manvi = source.slice(source.indexOf("async function revealManviFocus"), source.indexOf("function groupTarget"));
+    const manvi = source.slice(
+      source.indexOf("async function revealManviFocus"),
+      source.indexOf("function groupTarget"),
+    );
     expect(manvi).toContain("revealCard(card)");
   });
 });

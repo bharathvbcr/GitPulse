@@ -55,28 +55,43 @@
     <div class="flex items-center gap-1">
       <span class="text-textMuted">Commits:</span>
       <span class="font-semibold text-textPrimary">{deltas.currentCommits}</span>
-      {@render pctDelta(deltas.commitsDeltaPct, deltas.currentCommits, "No commits in the prior 30 days")}
+      {@render pctDelta(
+        deltas.commitsDeltaPct,
+        deltas.currentCommits,
+        "No commits in the prior 30 days",
+      )}
     </div>
 
     <!-- Additions Delta -->
     <div class="flex items-center gap-1">
       <span class="text-textMuted">Added:</span>
       <span class="font-semibold text-textPrimary">+{deltas.currentAdds.toLocaleString()}</span>
-      {@render pctDelta(deltas.addsDeltaPct, deltas.currentAdds, "No lines added in the prior 30 days")}
+      {@render pctDelta(
+        deltas.addsDeltaPct,
+        deltas.currentAdds,
+        "No lines added in the prior 30 days",
+      )}
     </div>
 
     <!-- Deletions Delta -->
     <div class="flex items-center gap-1">
       <span class="text-textMuted">Deleted:</span>
       <span class="font-semibold text-textPrimary">-{deltas.currentDels.toLocaleString()}</span>
-      {@render pctDelta(deltas.delsDeltaPct, deltas.currentDels, "No lines deleted in the prior 30 days", true)}
+      {@render pctDelta(
+        deltas.delsDeltaPct,
+        deltas.currentDels,
+        "No lines deleted in the prior 30 days",
+        true,
+      )}
     </div>
 
     <!-- Active Days Delta -->
     <div class="flex items-center gap-1">
       <span class="text-textMuted">Active days:</span>
       <span class="font-semibold text-textPrimary">{deltas.currentActiveDays}</span>
-      <span class="flex items-center text-micro font-semibold {getDeltaColor(deltas.activeDaysDelta)}">
+      <span
+        class="flex items-center text-micro font-semibold {getDeltaColor(deltas.activeDaysDelta)}"
+      >
         {#if deltas.activeDaysDelta > 0}
           <ArrowUpRight size={11} />+{deltas.activeDaysDelta}d
         {:else if deltas.activeDaysDelta < 0}

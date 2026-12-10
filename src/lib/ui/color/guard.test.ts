@@ -27,8 +27,14 @@ describe("ensureContrast", () => {
 
   it("passes every shipped accent unchanged on its worst surface", () => {
     for (const accent of ACCENTS) {
-      expect(ensureContrast(accent.rgb.dark, DARK_WORST, TEXT_MIN)).toMatchObject({ ok: true, adjusted: false });
-      expect(ensureContrast(accent.rgb.light, LIGHT_WORST, TEXT_MIN)).toMatchObject({ ok: true, adjusted: false });
+      expect(ensureContrast(accent.rgb.dark, DARK_WORST, TEXT_MIN)).toMatchObject({
+        ok: true,
+        adjusted: false,
+      });
+      expect(ensureContrast(accent.rgb.light, LIGHT_WORST, TEXT_MIN)).toMatchObject({
+        ok: true,
+        adjusted: false,
+      });
     }
   });
 
@@ -77,7 +83,14 @@ describe("ensureContrast", () => {
   });
 
   it("never returns ok with a color below the minimum", () => {
-    const fgs: Rgb[] = [[0, 0, 0], [255, 255, 255], [128, 128, 128], [255, 0, 0], [0, 255, 0], [31, 39, 58]];
+    const fgs: Rgb[] = [
+      [0, 0, 0],
+      [255, 255, 255],
+      [128, 128, 128],
+      [255, 0, 0],
+      [0, 255, 0],
+      [31, 39, 58],
+    ];
     const bgs: Rgb[] = [DARK_WORST, LIGHT_WORST, [128, 128, 128], [0, 0, 0], [255, 255, 255]];
     for (const fg of fgs) {
       for (const bg of bgs) {
@@ -106,7 +119,9 @@ describe("ensureContrast", () => {
 
   it("throws on non-finite channels instead of reporting a pass", () => {
     expect(() => ensureContrast([Number.NaN, 0, 0], DARK_WORST, 4.5)).toThrow(RangeError);
-    expect(() => ensureContrast([0, 0, 0], [Number.POSITIVE_INFINITY, 0, 0], 4.5)).toThrow(RangeError);
+    expect(() => ensureContrast([0, 0, 0], [Number.POSITIVE_INFINITY, 0, 0], 4.5)).toThrow(
+      RangeError,
+    );
     // @ts-expect-error a short tuple is not an RGB triplet
     expect(() => ensureContrast([0, 0], DARK_WORST, 4.5)).toThrow(RangeError);
   });

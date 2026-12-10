@@ -38,7 +38,10 @@
     >
       Toggle timestamps
     </button>
-    <button class="gp-btn" onclick={() => themeStore.setTheme($themeStore === "dark" ? "light" : "dark")}>
+    <button
+      class="gp-btn"
+      onclick={() => themeStore.setTheme($themeStore === "dark" ? "light" : "dark")}
+    >
       Toggle theme
     </button>
   </div>

@@ -49,7 +49,7 @@
   // Derived, not computed once: a `const` here would freeze the transform at
   // whatever variant the component first mounted with.
   const artTransform = $derived(
-    variant === "badge" ? "translate(3.04 3.04) scale(0.81)" : "translate(-2.4 -2.4) scale(1.15)"
+    variant === "badge" ? "translate(3.04 3.04) scale(0.81)" : "translate(-2.4 -2.4) scale(1.15)",
   );
 </script>
 
@@ -66,27 +66,55 @@
   <defs>
     <!-- waylode-mark-defs:start -->
     {#if activePaletteId === "cobalt"}
-      <linearGradient id="{uid}-stroke" x1="3" y1="27" x2="29" y2="6" gradientUnits="userSpaceOnUse">
+      <linearGradient
+        id="{uid}-stroke"
+        x1="3"
+        y1="27"
+        x2="29"
+        y2="6"
+        gradientUnits="userSpaceOnUse"
+      >
         <stop offset="0%" stop-color="#7dd3fc" />
         <stop offset="52%" stop-color="#38bdf8" />
         <stop offset="100%" stop-color="#3b82f6" />
       </linearGradient>
     {:else}
-      <linearGradient id="{uid}-stroke" x1="3" y1="27" x2="29" y2="6" gradientUnits="userSpaceOnUse">
+      <linearGradient
+        id="{uid}-stroke"
+        x1="3"
+        y1="27"
+        x2="29"
+        y2="6"
+        gradientUnits="userSpaceOnUse"
+      >
         <stop offset="0%" stop-color={palette.lit[0]} />
         <stop offset="52%" stop-color={palette.lit[1]} />
         <stop offset="100%" stop-color={palette.lit[2]} />
       </linearGradient>
     {/if}
     {#if activeStyle !== "way-arc"}
-      <linearGradient id="{uid}-shade" x1="60" y1="60" x2="260" y2="260" gradientUnits="userSpaceOnUse">
+      <linearGradient
+        id="{uid}-shade"
+        x1="60"
+        y1="60"
+        x2="260"
+        y2="260"
+        gradientUnits="userSpaceOnUse"
+      >
         <stop offset="0%" stop-color={palette.shade[0]} />
         <stop offset="100%" stop-color={palette.shade[1]} />
       </linearGradient>
     {/if}
     {#if variant === "badge"}
       {#if activePaletteId === "cobalt"}
-        <linearGradient id="{uid}-badge" x1="0" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+        <linearGradient
+          id="{uid}-badge"
+          x1="0"
+          y1="0"
+          x2="32"
+          y2="32"
+          gradientUnits="userSpaceOnUse"
+        >
           <stop offset="0%" stop-color="#0f172a" />
           <stop offset="100%" stop-color="#060a14" />
         </linearGradient>
@@ -95,7 +123,14 @@
           <stop offset="100%" stop-color="#38bdf8" stop-opacity="0" />
         </radialGradient>
       {:else}
-        <linearGradient id="{uid}-badge" x1="0" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+        <linearGradient
+          id="{uid}-badge"
+          x1="0"
+          y1="0"
+          x2="32"
+          y2="32"
+          gradientUnits="userSpaceOnUse"
+        >
           <stop offset="0%" stop-color={palette.plate[0]} />
           <stop offset="100%" stop-color={palette.plate[1]} />
         </linearGradient>
@@ -171,8 +206,20 @@
         <path d="M108 206L150 248L150 172Z" fill="url(#{uid}-shade)" />
         <path d="M212 114L170 72L170 148Z" fill="url(#{uid}-stroke)" />
         <path d="M160 136L184 160L160 184L136 160Z" fill={palette.lit[0]} />
-        <path d="M150 56L150 128L90 188" stroke="white" stroke-opacity="0.28" stroke-width="5" stroke-linejoin="round" />
-        <path d="M160 136L184 160L160 184" stroke="white" stroke-opacity="0.32" stroke-width="4" stroke-linejoin="round" />
+        <path
+          d="M150 56L150 128L90 188"
+          stroke="white"
+          stroke-opacity="0.28"
+          stroke-width="5"
+          stroke-linejoin="round"
+        />
+        <path
+          d="M160 136L184 160L160 184"
+          stroke="white"
+          stroke-opacity="0.32"
+          stroke-width="4"
+          stroke-linejoin="round"
+        />
       </g>
     {/if}
   </g>

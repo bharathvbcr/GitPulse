@@ -17,7 +17,9 @@ import {
 const ID = "6f0a6d1e-1111-4222-8333-444455556666";
 const OTHER = "0a0a0a0a-2222-4333-8444-555566667777";
 
-function memory(initial: Record<string, string> = {}): HostedStorage & { data: Record<string, string> } {
+function memory(
+  initial: Record<string, string> = {},
+): HostedStorage & { data: Record<string, string> } {
   const data = { ...initial };
   return {
     data,
@@ -48,7 +50,12 @@ describe("withSessionId", () => {
   });
 
   it("leaves a launch that already names a conversation exactly as it is", () => {
-    for (const given of [["--resume", OTHER], ["-r", OTHER], [`--resume=${OTHER}`], ["--session-id", OTHER]]) {
+    for (const given of [
+      ["--resume", OTHER],
+      ["-r", OTHER],
+      [`--resume=${OTHER}`],
+      ["--session-id", OTHER],
+    ]) {
       const out = withSessionId(given, () => ID);
       expect(out.args).toEqual(given);
       expect(out.sessionId).toBe(OTHER);
@@ -56,7 +63,10 @@ describe("withSessionId", () => {
   });
 
   it("knows no id for --continue or a resume by name, and does not add one", () => {
-    expect(withSessionId(["--continue"], () => ID)).toEqual({ args: ["--continue"], sessionId: null });
+    expect(withSessionId(["--continue"], () => ID)).toEqual({
+      args: ["--continue"],
+      sessionId: null,
+    });
     expect(withSessionId(["-c"], () => ID)).toEqual({ args: ["-c"], sessionId: null });
     expect(withSessionId(["--resume", "auth-refactor"], () => ID)).toEqual({
       args: ["--resume", "auth-refactor"],
@@ -126,7 +136,12 @@ describe("the hosted conversation store", () => {
   });
 
   it("starts empty from storage that is corrupt, wrong-shaped or holds bad records", () => {
-    for (const raw of ["{ nope", "{}", "null", JSON.stringify([null, 3, { sessionId: "x" }, { sessionId: ID }])]) {
+    for (const raw of [
+      "{ nope",
+      "{}",
+      "null",
+      JSON.stringify([null, 3, { sessionId: "x" }, { sessionId: ID }]),
+    ]) {
       const store = createHostedClaudeStore(memory({ "gitpulse.hostedClaude.v1": raw }));
       expect(store.list()).toEqual([]);
     }
@@ -158,7 +173,9 @@ describe("the hosted conversation store", () => {
   });
 
   it("reads a record's text fields with bounds", () => {
-    expect(readHostedClaude({ sessionId: ID, repoPath: "x".repeat(5000), startedAt: 1 })).toBeNull();
+    expect(
+      readHostedClaude({ sessionId: ID, repoPath: "x".repeat(5000), startedAt: 1 }),
+    ).toBeNull();
     expect(readHostedClaude({ sessionId: ID, repoPath: "/r", startedAt: Number.NaN })).toBeNull();
     expect(readHostedClaude({ sessionId: ID, repoPath: "/r", startedAt: 1 })).toMatchObject({
       terminalId: null,
@@ -181,8 +198,13 @@ describe("resumers", () => {
 });
 
 describe("what a PTY's end does to its conversation", () => {
-  const exit = (overrides: Partial<{ signal: string; ended_by_gitpulse: boolean; error: string | null }> = {}) => ({
-    signal: "", ended_by_gitpulse: false, error: null, ...overrides,
+  const exit = (
+    overrides: Partial<{ signal: string; ended_by_gitpulse: boolean; error: string | null }> = {},
+  ) => ({
+    signal: "",
+    ended_by_gitpulse: false,
+    error: null,
+    ...overrides,
   });
 
   // S2-08: GitPulse's own Close never offers Resume; a signal from outside does.
@@ -192,7 +214,15 @@ describe("what a PTY's end does to its conversation", () => {
     expect(endedFromOutside(exit())).toBe(false);
     expect(endedFromOutside(exit({ ended_by_gitpulse: true }))).toBe(false);
     // GitPulse stopped a session it could not serve: not what the person asked for.
-    expect(endedFromOutside(exit({ signal: "Hangup: 1", ended_by_gitpulse: true, error: "Terminal output could not be read" }))).toBe(true);
+    expect(
+      endedFromOutside(
+        exit({
+          signal: "Hangup: 1",
+          ended_by_gitpulse: true,
+          error: "Terminal output could not be read",
+        }),
+      ),
+    ).toBe(true);
   });
 
   // S2-02: a Close or a clean exit ends the record; an outside signal keeps it, marked.
@@ -204,7 +234,11 @@ describe("what a PTY's end does to its conversation", () => {
     expect(store.byTerminal("term-1")?.endedSignal).toBe("Terminated: 15");
     expect(store.resumable().map((r) => r.sessionId)).toEqual([ID]);
 
-    for (const end of ["closed", exit({ signal: "Hangup: 1", ended_by_gitpulse: true }), exit()] as const) {
+    for (const end of [
+      "closed",
+      exit({ signal: "Hangup: 1", ended_by_gitpulse: true }),
+      exit(),
+    ] as const) {
       store.begin(launch(OTHER));
       expect(settleConversation(store, OTHER, end)).toBe(false);
       expect(store.get(OTHER)).toBeUndefined();
@@ -221,7 +255,13 @@ describe("the conversation a start records", () => {
     store.begin(launch(ID));
     store.bind(ID, "term-1");
     const before = store.list();
-    const decided = conversationForStart(store, { attach: "term-1", resumeId: null, args: ["--model", "opus"], record, newId: () => OTHER });
+    const decided = conversationForStart(store, {
+      attach: "term-1",
+      resumeId: null,
+      args: ["--model", "opus"],
+      record,
+      newId: () => OTHER,
+    });
     expect(decided).toEqual({ args: ["--model", "opus"], sessionId: ID, resume: null });
     expect(store.list()).toEqual(before);
     expect(store.byTerminal("term-1")?.sessionId).toBe(ID);
@@ -229,7 +269,13 @@ describe("the conversation a start records", () => {
 
   it("a takeover of a PTY with no record names nothing and records nothing", () => {
     const store = createHostedClaudeStore(null);
-    const decided = conversationForStart(store, { attach: "term-9", resumeId: null, args: undefined, record, newId: () => OTHER });
+    const decided = conversationForStart(store, {
+      attach: "term-9",
+      resumeId: null,
+      args: undefined,
+      record,
+      newId: () => OTHER,
+    });
     expect(decided.sessionId).toBeNull();
     expect(decided.resume).toBeNull();
     expect(store.list()).toEqual([]);
@@ -237,12 +283,33 @@ describe("the conversation a start records", () => {
 
   it("a fresh launch and a typed resume launch each record exactly one", () => {
     const store = createHostedClaudeStore(null);
-    const fresh = conversationForStart(store, { attach: null, resumeId: null, args: ["--model", "opus"], record, newId: () => OTHER });
+    const fresh = conversationForStart(store, {
+      attach: null,
+      resumeId: null,
+      args: ["--model", "opus"],
+      record,
+      newId: () => OTHER,
+    });
     expect(fresh).toEqual({ args: ["--model", "opus"], sessionId: OTHER, resume: null });
     expect(store.list().map((r) => r.sessionId)).toEqual([OTHER]);
-    const resumed = conversationForStart(store, { attach: null, resumeId: ID, args: undefined, record, newId: () => "unused" });
-    expect(resumed).toEqual({ args: undefined, sessionId: ID, resume: { session_id: ID, fork: false } });
-    expect(store.list().map((r) => r.sessionId).sort()).toEqual([ID, OTHER].sort());
+    const resumed = conversationForStart(store, {
+      attach: null,
+      resumeId: ID,
+      args: undefined,
+      record,
+      newId: () => "unused",
+    });
+    expect(resumed).toEqual({
+      args: undefined,
+      sessionId: ID,
+      resume: { session_id: ID, fork: false },
+    });
+    expect(
+      store
+        .list()
+        .map((r) => r.sessionId)
+        .sort(),
+    ).toEqual([ID, OTHER].sort());
   });
 
   it("records a forked session as a distinct hosted record while keeping the source intact and verifies transcript gating", () => {
@@ -265,8 +332,14 @@ describe("the conversation a start records", () => {
     expect(store.get(ID)?.forkedFrom).toBeNull();
     expect(store.get(OTHER)?.forkedFrom).toBe(ID);
 
-    expect(resolveTranscriptAnswer(store, ID, "claude", { state: "found" })).toEqual({ offer: ID, note: null });
-    expect(resolveTranscriptAnswer(store, ID, "claude", { state: "unknown", reason: "unreadable" }).offer).toBeNull();
+    expect(resolveTranscriptAnswer(store, ID, "claude", { state: "found" })).toEqual({
+      offer: ID,
+      note: null,
+    });
+    expect(
+      resolveTranscriptAnswer(store, ID, "claude", { state: "unknown", reason: "unreadable" })
+        .offer,
+    ).toBeNull();
     expect(resolveTranscriptAnswer(store, ID, "claude", { state: "absent" }).offer).toBeNull();
     expect(store.get(ID)).toBeUndefined();
     expect(store.get(OTHER)?.sessionId).toBe(OTHER);
@@ -313,7 +386,9 @@ describe("resolveClaudeForkSource", () => {
 
     // Unhosted transcript discovered on disk by backend: must NOT borrow bypass mode from bypassOther.
     expect(
-      resolveClaudeForkSource(store, "/work/wt-src", OTHER.toUpperCase(), { caseInsensitive: false }),
+      resolveClaudeForkSource(store, "/work/wt-src", OTHER.toUpperCase(), {
+        caseInsensitive: false,
+      }),
     ).toEqual({ sessionId: OTHER, mode: null });
 
     // Non-claude record matching backend id must NOT inherit its mode as a claude mode.

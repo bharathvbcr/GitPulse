@@ -53,7 +53,9 @@ describe("persist workspace", () => {
     const storage = memoryStorage({
       [STORAGE_KEY_WORKSPACE]: JSON.stringify({
         version: 1,
-        tabs: [{ path: "/r/a", pinned: false, viewTab: "repo", searchQuery: "", selectedBranch: null }],
+        tabs: [
+          { path: "/r/a", pinned: false, viewTab: "repo", searchQuery: "", selectedBranch: null },
+        ],
         activePath: "/r/a",
         recents: [],
         lastClosed: [],
@@ -146,7 +148,13 @@ describe("persist workspace", () => {
     );
     // Simulate a mid-write quota exhaustion on the authoritative blob.
     const storage = memoryStorage({
-      [STORAGE_KEY_WORKSPACE]: JSON.stringify({ version: 1, tabs: [], activePath: null, recents: [], lastClosed: [] }),
+      [STORAGE_KEY_WORKSPACE]: JSON.stringify({
+        version: 1,
+        tabs: [],
+        activePath: null,
+        recents: [],
+        lastClosed: [],
+      }),
     });
     const order: string[] = [];
     const baseSetItem = storage.setItem;
@@ -197,7 +205,9 @@ describe("persist workspace migrations", () => {
 
   const v1Blob = {
     version: 1,
-    tabs: [{ path: "/r/a", pinned: true, viewTab: "diff", searchQuery: "feat:", selectedBranch: "main" }],
+    tabs: [
+      { path: "/r/a", pinned: true, viewTab: "diff", searchQuery: "feat:", selectedBranch: "main" },
+    ],
     activePath: "/r/a",
     recents: ["/r/a"],
     lastClosed: [],
@@ -205,9 +215,14 @@ describe("persist workspace migrations", () => {
 
   it("passes a current-version blob through migration unchanged (validated, not trusted)", () => {
     const migrated = loadMigrated(structuredClone(v1Blob), opts);
-    expect(migrated).toEqual(loadPersistedWorkspace(memoryStorage({
-      [STORAGE_KEY_WORKSPACE]: JSON.stringify(v1Blob),
-    }), opts));
+    expect(migrated).toEqual(
+      loadPersistedWorkspace(
+        memoryStorage({
+          [STORAGE_KEY_WORKSPACE]: JSON.stringify(v1Blob),
+        }),
+        opts,
+      ),
+    );
     // The fixture's `viewTab` is a retired id, so "unchanged" means the blob
     // is not rewritten by a migration step — not that a retired view survives
     // validation, which is exactly what sanitizing is for.
@@ -393,8 +408,22 @@ describe("retired views", () => {
         version: 1,
         epoch: 1,
         tabs: [
-          { path: "/r/one", pinned: false, group: "__proto__", color: "blue;background:url(javascript:alert(1))", viewTab: "work", searchQuery: "" },
-          { path: "/r/two", pinned: false, group: "__proto__", color: "PINK", viewTab: "work", searchQuery: "" },
+          {
+            path: "/r/one",
+            pinned: false,
+            group: "__proto__",
+            color: "blue;background:url(javascript:alert(1))",
+            viewTab: "work",
+            searchQuery: "",
+          },
+          {
+            path: "/r/two",
+            pinned: false,
+            group: "__proto__",
+            color: "PINK",
+            viewTab: "work",
+            searchQuery: "",
+          },
         ],
         activePath: "/r/one",
         recents: [],
@@ -442,7 +471,9 @@ describe("retired views", () => {
     const futureRaw = JSON.stringify({
       version: 99,
       epoch: 10,
-      tabs: [{ path: "/r/future", pinned: true, viewTab: "work", searchQuery: "", selectedBranch: null }],
+      tabs: [
+        { path: "/r/future", pinned: true, viewTab: "work", searchQuery: "", selectedBranch: null },
+      ],
       activePath: "/r/future",
       recents: ["/r/future"],
       lastClosed: [],
@@ -455,7 +486,12 @@ describe("retired views", () => {
 
     const first = openTab(emptyWorkspace(), "/r/downgraded", opts);
     if (!first.ok) throw new Error("open");
-    const ok = savePersistedWorkspace(storage, workspaceToPersisted(first.workspace, {}, 1), [], opts);
+    const ok = savePersistedWorkspace(
+      storage,
+      workspaceToPersisted(first.workspace, {}, 1),
+      [],
+      opts,
+    );
 
     expect(ok).toBe(true);
     expect(storage.getItem(STORAGE_KEY_WORKSPACE)).toBe(futureRaw);

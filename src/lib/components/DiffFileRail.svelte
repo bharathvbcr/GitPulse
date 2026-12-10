@@ -272,7 +272,12 @@
        find out. -->
   <div class="gp-header">
     {#if history}
-      <div class="gp-segmented p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="File rail">
+      <div
+        class="gp-segmented p-0.5!"
+        class:gp-liquid-tabs={macos}
+        role="tablist"
+        aria-label="File rail"
+      >
         <button
           type="button"
           role="tab"
@@ -302,7 +307,10 @@
           class="gp-seg-btn flex items-center gap-1 px-1.5! text-micro"
           aria-selected={showingHistory}
           data-active={showingHistory ? "true" : "false"}
-          title="Commit history — pick or compare commits ({shortcutTextLabel('⌥H', $hostPlatform.os)})"
+          title="Commit history — pick or compare commits ({shortcutTextLabel(
+            '⌥H',
+            $hostPlatform.os,
+          )})"
           onclick={() => (tab = "history")}
           data-history-tab
         >
@@ -362,10 +370,7 @@
     </button>
   </div>
 
-  <div
-    class="flex items-center gap-1.5 px-2.5 py-1 text-meta"
-    data-change-line
-  >
+  <div class="flex items-center gap-1.5 px-2.5 py-1 text-meta" data-change-line>
     {#if comparing}
       <GitCompareArrows size={11} class="shrink-0 text-accent" />
       <span class="min-w-0 flex-1 truncate text-textPrimary" title="Comparing {comparing}">
@@ -395,202 +400,208 @@
   {:else if showingTurns && turns}
     {@render turns()}
   {:else}
-  <div class="flex items-center gap-1.5 px-2.5 py-1.5">
-    <FileCode size={12} class="shrink-0 text-accent" />
-    <span class="text-meta font-semibold text-textPrimary">
-      {filesHeading}
-    </span>
-    <span class="ml-auto text-micro tabular-nums text-textMuted">{rail.entries.length}</span>
-    {#if viewedCount > 0 || collapseViewed}
-      <button
-        type="button"
-        class="gp-btn px-1.5! text-micro flex items-center gap-1 {collapseViewed ? 'border-accent bg-accent/10 text-accent' : 'text-textMuted'}"
-        data-size="sm"
-        aria-pressed={collapseViewed}
-        data-testid="rail-collapse-viewed"
-        title={collapseViewed ? "Show all viewed files" : "Collapse all viewed files"}
-        onclick={() => (collapseViewed = !collapseViewed)}
-      >
-        <EyeOff size={11} />
-        <span>{collapseViewed ? `Show viewed (${viewedCount})` : "Collapse all viewed"}</span>
-      </button>
-    {/if}
-    <div class="gp-segmented p-0.5!" role="group" aria-label="File list layout">
-      <button
-        type="button"
-        class="gp-seg-btn px-1.5!"
-        aria-pressed={mode === "list"}
-        data-active={mode === "list" ? "true" : "false"}
-        title="Flat list, in the order git reports"
-        onclick={() => (mode = "list")}
-      >
-        <Rows3 size={11} />
-      </button>
-      <button
-        type="button"
-        class="gp-seg-btn px-1.5!"
-        aria-pressed={mode === "tree"}
-        data-active={mode === "tree" ? "true" : "false"}
-        title="Group by directory"
-        onclick={() => (mode = "tree")}
-      >
-        <ListTree size={11} />
-      </button>
+    <div class="flex items-center gap-1.5 px-2.5 py-1.5">
+      <FileCode size={12} class="shrink-0 text-accent" />
+      <span class="text-meta font-semibold text-textPrimary">
+        {filesHeading}
+      </span>
+      <span class="ml-auto text-micro tabular-nums text-textMuted">{rail.entries.length}</span>
+      {#if viewedCount > 0 || collapseViewed}
+        <button
+          type="button"
+          class="gp-btn px-1.5! text-micro flex items-center gap-1 {collapseViewed
+            ? 'border-accent bg-accent/10 text-accent'
+            : 'text-textMuted'}"
+          data-size="sm"
+          aria-pressed={collapseViewed}
+          data-testid="rail-collapse-viewed"
+          title={collapseViewed ? "Show all viewed files" : "Collapse all viewed files"}
+          onclick={() => (collapseViewed = !collapseViewed)}
+        >
+          <EyeOff size={11} />
+          <span>{collapseViewed ? `Show viewed (${viewedCount})` : "Collapse all viewed"}</span>
+        </button>
+      {/if}
+      <div class="gp-segmented p-0.5!" role="group" aria-label="File list layout">
+        <button
+          type="button"
+          class="gp-seg-btn px-1.5!"
+          aria-pressed={mode === "list"}
+          data-active={mode === "list" ? "true" : "false"}
+          title="Flat list, in the order git reports"
+          onclick={() => (mode = "list")}
+        >
+          <Rows3 size={11} />
+        </button>
+        <button
+          type="button"
+          class="gp-seg-btn px-1.5!"
+          aria-pressed={mode === "tree"}
+          data-active={mode === "tree" ? "true" : "false"}
+          title="Group by directory"
+          onclick={() => (mode = "tree")}
+        >
+          <ListTree size={11} />
+        </button>
+      </div>
     </div>
-  </div>
 
-  <div class="flex items-center gap-1 px-2 py-1">
-    <Filter size={11} class="shrink-0 text-textMuted" />
-    <input
-      bind:value={query}
-      type="text"
-      class="gp-field min-w-0 flex-1 text-meta!" data-size="sm"
-      placeholder="Filter files…"
-      aria-label="Filter files in this diff"
-      onkeydown={(e) => {
-        if (e.key === "Escape" && query) {
-          e.stopPropagation();
-          query = "";
-        }
-      }}
-    />
-    {#if query}
-      <button
-        type="button"
-        class="gp-icon-btn"
+    <div class="flex items-center gap-1 px-2 py-1">
+      <Filter size={11} class="shrink-0 text-textMuted" />
+      <input
+        bind:value={query}
+        type="text"
+        class="gp-field min-w-0 flex-1 text-meta!"
         data-size="sm"
-        onclick={() => (query = "")}
-        title="Clear the filter"
-        aria-label="Clear the filter"
-      >
-        <X size={11} />
-      </button>
-    {/if}
-  </div>
+        placeholder="Filter files…"
+        aria-label="Filter files in this diff"
+        onkeydown={(e) => {
+          if (e.key === "Escape" && query) {
+            e.stopPropagation();
+            query = "";
+          }
+        }}
+      />
+      {#if query}
+        <button
+          type="button"
+          class="gp-icon-btn"
+          data-size="sm"
+          onclick={() => (query = "")}
+          title="Clear the filter"
+          aria-label="Clear the filter"
+        >
+          <X size={11} />
+        </button>
+      {/if}
+    </div>
 
-  <!-- A cut-short list must say so. Rendering the first fifty of three hundred
+    <!-- A cut-short list must say so. Rendering the first fifty of three hundred
        as though they were all of them tells the reader they have seen the
        whole commit. -->
-  {#if note}
-    <p class="px-2.5 py-1 text-meta text-warn">
-      {note}
-    </p>
-  {/if}
-  {#if searchNote}
-    <p class="px-2.5 py-1 text-meta text-textMuted">{searchNote}</p>
-  {/if}
-
-  {#snippet railRow(row: RailRow | undefined, index: number)}
-    {#if row?.kind === "dir"}
-      <button
-        type="button"
-        class="flex w-full items-center gap-1 py-0.5 pr-2 text-left text-meta text-textMuted hover:bg-surfaceHover"
-        style="height: {ROW_HEIGHT}px; padding-left: {8 + row.depth * 10}px"
-        aria-expanded={!collapsed.has(row.path)}
-        title={row.path}
-        onclick={() => toggleDir(row.path)}
-      >
-        {#if collapsed.has(row.path)}
-          <ChevronRight size={11} class="shrink-0" />
-        {:else}
-          <ChevronDown size={11} class="shrink-0" />
-        {/if}
-        <span class="min-w-0 flex-1 truncate font-medium">{row.name}</span>
-        <span class="shrink-0 font-mono text-micro opacity-70">{row.fileCount}</span>
-      </button>
-    {:else if row?.kind === "file"}
-      {@const active = isActiveRow(row, index)}
-      {@const churn = churnLabel(row.entry)}
-      {@const marker = previewMarkers?.get(row.entry.path) ?? null}
-      {@const isViewed = viewedPaths?.has(row.entry.path) ?? false}
-      {@const commentCount = commentCounts?.get(row.entry.path) ?? 0}
-      <button
-        type="button"
-        class="flex w-full items-center gap-1.5 py-0.5 pr-2 text-left text-meta hover:bg-surfaceHover {active
-          ? 'bg-accent/10 text-accent'
-          : isViewed ? 'text-textMuted/65' : 'text-textMuted'}"
-        style="height: {ROW_HEIGHT}px; padding-left: {8 + row.depth * 10}px"
-        aria-current={active ? "true" : undefined}
-        title={marker ? `${row.title} — ${marker.title}` : row.title}
-        onclick={() => onOpen(row.entry)}
-      >
-        <span class="w-3 shrink-0 font-mono text-micro {statusTone(row.entry.statusCode)}">
-          {row.entry.statusCode.charAt(0) || "?"}
-        </span>
-        <span class="flex min-w-0 flex-1 items-baseline gap-0.5 truncate">
-          {#if row.dir}
-            <span class="min-w-0 shrink truncate text-micro opacity-55">{row.dir}/</span>
-          {/if}
-          <span class="shrink-0 truncate">{row.name}</span>
-        </span>
-        {#if isViewed}
-          <span
-            class="shrink-0 text-ok"
-            title="Viewed"
-            aria-label="Viewed"
-            data-testid="rail-file-viewed"
-          >
-            <Check size={11} />
-          </span>
-        {/if}
-        {#if commentCount > 0}
-          <span
-            class="shrink-0 inline-flex items-center gap-0.5 rounded px-1 font-mono text-micro tabular-nums bg-accent/15 text-accent"
-            title={`${commentCount} review comment${commentCount === 1 ? "" : "s"}`}
-            data-testid="rail-file-comments"
-          >
-            <MessageSquare size={9} />
-            {commentCount}
-          </span>
-        {/if}
-        {#if marker && marker.kind !== "clean"}
-          <span
-            class="shrink-0 rounded px-0.5 font-mono text-micro tabular-nums {marker.kind === 'breaks'
-              ? 'bg-danger/15 text-danger'
-              : 'bg-warn/15 text-warn'}"
-            title={marker.title}
-            data-preview-marker={marker.kind}
-          >
-            {marker.label}
-          </span>
-        {/if}
-        {#if rail.source === "worktree" && row.entry.isStaged}
-          <span class="shrink-0 text-micro text-ok">staged</span>
-        {/if}
-        {#if churn}
-          <span class="shrink-0 font-mono text-micro tabular-nums text-textMuted">{churn}</span>
-        {/if}
-      </button>
+    {#if note}
+      <p class="px-2.5 py-1 text-meta text-warn">
+        {note}
+      </p>
     {/if}
-  {/snippet}
+    {#if searchNote}
+      <p class="px-2.5 py-1 text-meta text-textMuted">{searchNote}</p>
+    {/if}
 
-  {#if rows.length === 0 && rail.entries.length === 0}
-    <EmptyState icon={FileCode} title="No files in this change." compact />
-  {:else if rows.length === 0}
-    <p class="px-2.5 py-3 text-meta text-textMuted">No file matches the filter.</p>
-  {:else if virtualize}
-    <VirtualList
-      items={rows}
-      rowHeight={ROW_HEIGHT}
-      overscan={12}
-      bind:scrollTop={listScroll}
-      scrollCue
-      class="min-h-0 flex-1 py-1"
-    >
-      {#snippet row(item, index)}
-        {@render railRow(item, index)}
-      {/snippet}
-    </VirtualList>
-  {:else}
-    <div class="relative min-h-0 flex-1">
-    <ul bind:this={fileListEl} class="min-h-0 h-full overflow-y-auto gp-scroll py-1">
-      {#each rows as row, index (row.key)}
-        <li>{@render railRow(row, index)}</li>
-      {/each}
-    </ul>
-    <ScrollCue target={fileListEl} axis="y" />
-    </div>
-  {/if}
+    {#snippet railRow(row: RailRow | undefined, index: number)}
+      {#if row?.kind === "dir"}
+        <button
+          type="button"
+          class="flex w-full items-center gap-1 py-0.5 pr-2 text-left text-meta text-textMuted hover:bg-surfaceHover"
+          style="height: {ROW_HEIGHT}px; padding-left: {8 + row.depth * 10}px"
+          aria-expanded={!collapsed.has(row.path)}
+          title={row.path}
+          onclick={() => toggleDir(row.path)}
+        >
+          {#if collapsed.has(row.path)}
+            <ChevronRight size={11} class="shrink-0" />
+          {:else}
+            <ChevronDown size={11} class="shrink-0" />
+          {/if}
+          <span class="min-w-0 flex-1 truncate font-medium">{row.name}</span>
+          <span class="shrink-0 font-mono text-micro opacity-70">{row.fileCount}</span>
+        </button>
+      {:else if row?.kind === "file"}
+        {@const active = isActiveRow(row, index)}
+        {@const churn = churnLabel(row.entry)}
+        {@const marker = previewMarkers?.get(row.entry.path) ?? null}
+        {@const isViewed = viewedPaths?.has(row.entry.path) ?? false}
+        {@const commentCount = commentCounts?.get(row.entry.path) ?? 0}
+        <button
+          type="button"
+          class="flex w-full items-center gap-1.5 py-0.5 pr-2 text-left text-meta hover:bg-surfaceHover {active
+            ? 'bg-accent/10 text-accent'
+            : isViewed
+              ? 'text-textMuted/65'
+              : 'text-textMuted'}"
+          style="height: {ROW_HEIGHT}px; padding-left: {8 + row.depth * 10}px"
+          aria-current={active ? "true" : undefined}
+          title={marker ? `${row.title} — ${marker.title}` : row.title}
+          onclick={() => onOpen(row.entry)}
+        >
+          <span class="w-3 shrink-0 font-mono text-micro {statusTone(row.entry.statusCode)}">
+            {row.entry.statusCode.charAt(0) || "?"}
+          </span>
+          <span class="flex min-w-0 flex-1 items-baseline gap-0.5 truncate">
+            {#if row.dir}
+              <span class="min-w-0 shrink truncate text-micro opacity-55">{row.dir}/</span>
+            {/if}
+            <span class="shrink-0 truncate">{row.name}</span>
+          </span>
+          {#if isViewed}
+            <span
+              class="shrink-0 text-ok"
+              title="Viewed"
+              aria-label="Viewed"
+              data-testid="rail-file-viewed"
+            >
+              <Check size={11} />
+            </span>
+          {/if}
+          {#if commentCount > 0}
+            <span
+              class="shrink-0 inline-flex items-center gap-0.5 rounded px-1 font-mono text-micro tabular-nums bg-accent/15 text-accent"
+              title={`${commentCount} review comment${commentCount === 1 ? "" : "s"}`}
+              data-testid="rail-file-comments"
+            >
+              <MessageSquare size={9} />
+              {commentCount}
+            </span>
+          {/if}
+          {#if marker && marker.kind !== "clean"}
+            <span
+              class="shrink-0 rounded px-0.5 font-mono text-micro tabular-nums {marker.kind ===
+              'breaks'
+                ? 'bg-danger/15 text-danger'
+                : 'bg-warn/15 text-warn'}"
+              title={marker.title}
+              data-preview-marker={marker.kind}
+            >
+              {marker.label}
+            </span>
+          {/if}
+          {#if rail.source === "worktree" && row.entry.isStaged}
+            <span class="shrink-0 text-micro text-ok">staged</span>
+          {/if}
+          {#if churn}
+            <span class="shrink-0 font-mono text-micro tabular-nums text-textMuted">{churn}</span>
+          {/if}
+        </button>
+      {/if}
+    {/snippet}
+
+    {#if rows.length === 0 && rail.entries.length === 0}
+      <EmptyState icon={FileCode} title="No files in this change." compact />
+    {:else if rows.length === 0}
+      <p class="px-2.5 py-3 text-meta text-textMuted">No file matches the filter.</p>
+    {:else if virtualize}
+      <VirtualList
+        items={rows}
+        rowHeight={ROW_HEIGHT}
+        overscan={12}
+        bind:scrollTop={listScroll}
+        scrollCue
+        class="min-h-0 flex-1 py-1"
+      >
+        {#snippet row(item, index)}
+          {@render railRow(item, index)}
+        {/snippet}
+      </VirtualList>
+    {:else}
+      <div class="relative min-h-0 flex-1">
+        <ul bind:this={fileListEl} class="min-h-0 h-full overflow-y-auto gp-scroll py-1">
+          {#each rows as row, index (row.key)}
+            <li>{@render railRow(row, index)}</li>
+          {/each}
+        </ul>
+        <ScrollCue target={fileListEl} axis="y" />
+      </div>
+    {/if}
   {/if}
 
   {#if onResize}

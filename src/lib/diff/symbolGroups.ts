@@ -27,10 +27,7 @@ function inclusiveRange(start: number, count: number): { start: number; end: num
   return { start, end: start + count - 1 };
 }
 
-function overlaps(
-  a: { start: number; end: number },
-  symbol: SymbolSpan,
-): boolean {
+function overlaps(a: { start: number; end: number }, symbol: SymbolSpan): boolean {
   if (symbol.span_start_line <= 0 || symbol.span_end_line <= 0) return false;
   return a.start <= symbol.span_end_line && symbol.span_start_line <= a.end;
 }
@@ -39,10 +36,7 @@ function overlaps(
  * Pick the tightest (smallest) symbol whose span overlaps the hunk's old or
  * new line range. Nested symbols prefer the inner one.
  */
-export function symbolForHunk(
-  hunk: HunkLineRange,
-  symbols: readonly SymbolSpan[],
-): string {
+export function symbolForHunk(hunk: HunkLineRange, symbols: readonly SymbolSpan[]): string {
   const oldRange = inclusiveRange(hunk.old_start, hunk.old_lines);
   const newRange = inclusiveRange(hunk.new_start, hunk.new_lines);
   let best: SymbolSpan | null = null;

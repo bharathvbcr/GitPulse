@@ -100,7 +100,8 @@ export interface AutoScanRequest {
 export function scheduleAutoScan(request: AutoScanRequest): () => void {
   const now = Date.now();
   const earlier = waits.get(request.key);
-  const resumed = earlier !== undefined && (earlier.active > 0 || now - earlier.leftAt < REMOUNT_GRACE_MS);
+  const resumed =
+    earlier !== undefined && (earlier.active > 0 || now - earlier.leftAt < REMOUNT_GRACE_MS);
   const entry = resumed ? earlier : { startedAt: now, active: 0, leftAt: now };
   entry.active += 1;
   waits.set(request.key, entry);
@@ -201,7 +202,10 @@ export function activeScanBackoff(key: string, nowMs: number = Date.now()): Auto
 
 /** The sentence a pane prints beside a failure it is holding automatic scans off for. */
 export function describeBackoff(held: AutoScanBackoff): string {
-  const at = new Date(held.retryAtMs).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const at = new Date(held.retryAtMs).toLocaleTimeString([], {
+    hour: "numeric",
+    minute: "2-digit",
+  });
   return `Automatic scanning is paused after this failure and tries again from ${at}. Rescan tries now.`;
 }
 

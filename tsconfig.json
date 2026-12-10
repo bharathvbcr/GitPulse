@@ -16,5 +16,11 @@
     "skipLibCheck": true,
     "types": ["node", "vite/client"]
   },
-  "include": ["src/**/*.d.ts", "src/**/*.ts", "src/**/*.svelte", "harness/**/*.svelte", "harness/**/*.ts"]
+  "include": [
+    "src/**/*.d.ts",
+    "src/**/*.ts",
+    "src/**/*.svelte",
+    "harness/**/*.svelte",
+    "harness/**/*.ts"
+  ]
 }

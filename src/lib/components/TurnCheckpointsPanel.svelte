@@ -150,7 +150,9 @@
 
 <div class="flex flex-1 flex-col min-h-0 overflow-hidden text-meta">
   {#if !repoPath}
-    <div class="p-3 text-textMuted text-micro">Open a repository to inspect agent turn checkpoints.</div>
+    <div class="p-3 text-textMuted text-micro">
+      Open a repository to inspect agent turn checkpoints.
+    </div>
   {:else if selected}
     <div class="shrink-0 flex items-center justify-between gap-1.5 px-2 py-1.5">
       <button type="button" class="gp-btn text-micro!" data-size="sm" onclick={backToList}>
@@ -169,7 +171,9 @@
     <div class="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
       <div class="space-y-1">
         <div class="font-medium text-text break-words">{selected.label || selected.id}</div>
-        <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro font-mono text-textMuted">
+        <div
+          class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro font-mono text-textMuted"
+        >
           <span>{formatRelativeTurnTime(selected.created_at)}</span>
           {#if selected.branch}<span>{selected.branch}</span>{/if}
           {#if selected.event}<span>{selected.event}</span>{/if}
@@ -229,7 +233,12 @@
       {:else if diffError}
         <div class="gp-notice space-y-1.5" data-tone="danger" role="alert">
           <div>{diffError}</div>
-          <button type="button" class="gp-btn" data-size="sm" onclick={() => void loadDiffForSelected(againstPrevious)}>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            onclick={() => void loadDiffForSelected(againstPrevious)}
+          >
             Try again
           </button>
         </div>
@@ -271,13 +280,23 @@
       {:else if loadError}
         <div class="gp-notice m-1 space-y-1.5" data-tone="danger" role="alert">
           <div>{loadError}</div>
-          <button type="button" class="gp-btn" data-size="sm" onclick={() => void refresh()}>Try again</button>
+          <button type="button" class="gp-btn" data-size="sm" onclick={() => void refresh()}>
+            Try again
+          </button>
         </div>
       {:else if filtered.length === 0}
-        <div class="flex flex-col items-center justify-center gap-1.5 p-4 text-center text-micro text-textMuted">
+        <div
+          class="flex flex-col items-center justify-center gap-1.5 p-4 text-center text-micro text-textMuted"
+        >
           <History size={16} />
-          <span>{listData?.entries.length ? "No turns match filter." : "No turn checkpoints recorded yet."}</span>
-          <span class="opacity-75">Agent turn snapshots appear under <code>refs/gitpulse/turns/</code>.</span>
+          <span>
+            {listData?.entries.length
+              ? "No turns match filter."
+              : "No turn checkpoints recorded yet."}
+          </span>
+          <span class="opacity-75">
+            Agent turn snapshots appear under <code>refs/gitpulse/turns/</code>.
+          </span>
         </div>
       {:else}
         {#each filtered as entry (entry.id)}
@@ -288,14 +307,24 @@
             onclick={() => selectTurn(entry)}
           >
             <div class="flex items-start justify-between gap-1.5">
-              <span class="text-micro font-medium text-text line-clamp-2">{entry.label || entry.id}</span>
-              <span class="shrink-0 font-mono text-micro text-textMuted">{formatRelativeTurnTime(entry.created_at)}</span>
-            </div>
-            <div class="flex items-center justify-between gap-1.5 text-micro font-mono text-textMuted">
-              <span class="truncate">
-                {entry.files} {entry.files === 1 ? "file" : "files"}{entry.branch ? ` · ${entry.branch}` : ""}
+              <span class="text-micro font-medium text-text line-clamp-2">
+                {entry.label || entry.id}
               </span>
-              <span class="shrink-0 flex items-center gap-1.5" title={entry.stats_complete ? undefined : "Stats truncated at capture limit"}>
+              <span class="shrink-0 font-mono text-micro text-textMuted">
+                {formatRelativeTurnTime(entry.created_at)}
+              </span>
+            </div>
+            <div
+              class="flex items-center justify-between gap-1.5 text-micro font-mono text-textMuted"
+            >
+              <span class="truncate">
+                {entry.files}
+                {entry.files === 1 ? "file" : "files"}{entry.branch ? ` · ${entry.branch}` : ""}
+              </span>
+              <span
+                class="shrink-0 flex items-center gap-1.5"
+                title={entry.stats_complete ? undefined : "Stats truncated at capture limit"}
+              >
                 {#if omitted > 0}
                   <span class="text-warn" title="{omitted} omitted files">!{omitted}</span>
                 {/if}

@@ -7,9 +7,7 @@ import {
   harnessPostureLabel,
 } from "./availability";
 
-function status(
-  overrides: Partial<HarnessStatus>,
-): HarnessStatus {
+function status(overrides: Partial<HarnessStatus>): HarnessStatus {
   return {
     available: false,
     binary: "",
@@ -24,17 +22,9 @@ function status(
 
 describe("harness permission availability", () => {
   it("permits unchecked mutations only when MANVI is not installed", () => {
-    expect(
-      harnessPermissionMode(status({ error_code: "not_installed" })),
-    ).toBe("unguarded");
+    expect(harnessPermissionMode(status({ error_code: "not_installed" }))).toBe("unguarded");
 
-    for (const error_code of [
-      "unavailable",
-      "timeout",
-      "protocol",
-      "busy",
-      "refused",
-    ]) {
+    for (const error_code of ["unavailable", "timeout", "protocol", "busy", "refused"]) {
       expect(harnessPermissionMode(status({ error_code }))).toBe("blocked");
     }
   });
@@ -61,7 +51,9 @@ describe("harness permission availability", () => {
     expect(harnessPostureLabel("")).toBeNull();
     expect(harnessPostureLabel("   ")).toBeNull();
     expect(harnessPostureLabel(undefined)).toBeNull();
-    expect(readFileSync(new URL("../components/ManviConnection.svelte", import.meta.url), "utf8")).not.toContain("harness.posture}");
+    expect(
+      readFileSync(new URL("../components/ManviConnection.svelte", import.meta.url), "utf8"),
+    ).not.toContain("harness.posture}");
   });
 
   it("routes every MANVI status surface through the same permission truth", () => {

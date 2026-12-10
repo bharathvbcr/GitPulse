@@ -272,9 +272,13 @@ export function computeDistanceGuides(
     const midY = inner.y + inner.height / 2;
     const midX = inner.x + inner.width / 2;
     pushGuide(makeHorizontalGuide(outer.x, inner.x, midY, viewportW, viewportH));
-    pushGuide(makeHorizontalGuide(inner.x + inner.width, outer.x + outer.width, midY, viewportW, viewportH));
+    pushGuide(
+      makeHorizontalGuide(inner.x + inner.width, outer.x + outer.width, midY, viewportW, viewportH),
+    );
     pushGuide(makeVerticalGuide(outer.y, inner.y, midX, viewportW, viewportH));
-    pushGuide(makeVerticalGuide(inner.y + inner.height, outer.y + outer.height, midX, viewportW, viewportH));
+    pushGuide(
+      makeVerticalGuide(inner.y + inner.height, outer.y + outer.height, midX, viewportW, viewportH),
+    );
     return guides;
   }
 
@@ -364,7 +368,11 @@ export function computeFloatingPlacement(
     rawLeftPx = centerX;
   }
 
-  const leftPct = clamp(toPct(rawLeftPx, viewportW), alignX === "right" ? 5 : 1, alignX === "left" ? 95 : 99);
+  const leftPct = clamp(
+    toPct(rawLeftPx, viewportW),
+    alignX === "right" ? 5 : 1,
+    alignX === "left" ? 95 : 99,
+  );
   const topPct = clamp(toPct(rawTopPx, viewportH), 1, 98);
 
   return { leftPct, topPct, alignX, placeY };
@@ -375,7 +383,12 @@ export function computeFloatingPlacement(
  * of the viewport so it stays clear of the locked element.
  */
 export function computeHudDockSide(rect: BrowserElementRect, viewportH: number): "top" | "bottom" {
-  if (!Number.isFinite(viewportH) || viewportH <= 0 || !Number.isFinite(rect.y) || !Number.isFinite(rect.height)) {
+  if (
+    !Number.isFinite(viewportH) ||
+    viewportH <= 0 ||
+    !Number.isFinite(rect.y) ||
+    !Number.isFinite(rect.height)
+  ) {
     return "bottom";
   }
   const centerY = rect.y + Math.max(0, rect.height) / 2;
@@ -463,7 +476,10 @@ export async function annotateSnapshotWithPicksBase64(
         const badgeSize = Math.round(18 * scale);
         const fontSize = Math.round(11 * scale);
         const bx = clamp(x, 2, Math.max(2, bitmap.width - badgeSize - 2));
-        const by = y >= badgeSize + 4 ? y - badgeSize - 2 : clamp(y + 2, 2, Math.max(2, bitmap.height - badgeSize - 2));
+        const by =
+          y >= badgeSize + 4
+            ? y - badgeSize - 2
+            : clamp(y + 2, 2, Math.max(2, bitmap.height - badgeSize - 2));
 
         ctx.fillStyle = "rgba(37, 99, 235, 0.98)";
         ctx.fillRect(bx, by, badgeSize, badgeSize);
@@ -522,12 +538,14 @@ export async function annotateSnapshotWithPicksBase64(
 }
 
 function sanitizeInline(raw: string, maxChars: number): string {
-  return raw
-    // eslint-disable-next-line no-control-regex -- intentional control character matching
-    .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, maxChars);
+  return (
+    raw
+      // eslint-disable-next-line no-control-regex -- intentional control character matching
+      .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, maxChars)
+  );
 }
 
 /**
@@ -560,7 +578,10 @@ export function pickDisplayLabel(
  * Returns `true` when two element picks refer to the same element node (matching
  * selector, tag, frame/shadow context, and viewport rect within 1px).
  */
-export function isSameElementNode(a: BrowserElementPick | null, b: BrowserElementPick | null): boolean {
+export function isSameElementNode(
+  a: BrowserElementPick | null,
+  b: BrowserElementPick | null,
+): boolean {
   if (!a || !b) return false;
   if (a === b) return true;
   const selA = a.selector.trim();
@@ -710,10 +731,12 @@ export function formatRichElementPrompt(
     !picks[0].in_shadow_dom &&
     !picks[0].in_iframe
   ) {
-    return formatPickedElementReference(cleanPath, picks[0])
-      // eslint-disable-next-line no-control-regex -- intentional control character matching
-      .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
-      .replace(/ +$/g, " ");
+    return (
+      formatPickedElementReference(cleanPath, picks[0])
+        // eslint-disable-next-line no-control-regex -- intentional control character matching
+        .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
+        .replace(/ +$/g, " ")
+    );
   }
 
   const formattedPath = cleanPath ? `@${/\s/.test(cleanPath) ? `"${cleanPath}"` : cleanPath} ` : "";
@@ -721,10 +744,9 @@ export function formatRichElementPrompt(
   const urlPart = cleanUrl ? `${cleanUrl} ` : "";
 
   const items = picks.map((pick, idx) => {
-    const cleanSelector = (sanitizeInline(pick.selector || pick.tag || "element", 160) || "element").replace(
-      /[<>[\]]/g,
-      "",
-    );
+    const cleanSelector = (
+      sanitizeInline(pick.selector || pick.tag || "element", 160) || "element"
+    ).replace(/[<>[\]]/g, "");
     const w = Math.round(Number.isFinite(pick.rect.width) ? pick.rect.width : 0);
     const h = Math.round(Number.isFinite(pick.rect.height) ? pick.rect.height : 0);
     const testId = sanitizeInline(pick.test_id ?? "", 64).replace(/[[\]]/g, "");
@@ -749,6 +771,9 @@ export function formatRichElementPrompt(
   const notePart = cleanNote ? ` Note: ${cleanNote}` : "";
   const raw = `${formattedPath}[${urlPart}${items.join(" | ")}]${notePart}`;
   // eslint-disable-next-line no-control-regex -- intentional control character matching
-  const singleLine = raw.replace(/[\r\n\x00-\x1f\x7f]+/g, " ").replace(/ {2,}/g, " ").trim();
+  const singleLine = raw
+    .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
+    .replace(/ {2,}/g, " ")
+    .trim();
   return singleLine ? `${singleLine} ` : "";
 }

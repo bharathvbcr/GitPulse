@@ -13,7 +13,11 @@ import {
 } from "./vocabulary";
 
 /** All three lists: the rule-14 banned terms, the retired verbs and the voice rules. */
-const EVERY_LIST: readonly BannedTerm[] = [...BANNED_UI_TERMS, ...RETIRED_VERB_TERMS, ...VOICE_TERMS];
+const EVERY_LIST: readonly BannedTerm[] = [
+  ...BANNED_UI_TERMS,
+  ...RETIRED_VERB_TERMS,
+  ...VOICE_TERMS,
+];
 
 /**
  * Every banned term must come with text it matches and text it must not.
@@ -21,17 +25,38 @@ const EVERY_LIST: readonly BannedTerm[] = [...BANNED_UI_TERMS, ...RETIRED_VERB_T
  * the list without an entry here, so a pattern cannot ship unexercised.
  */
 const EXAMPLES: Record<string, { hit: string[]; miss: string[] }> = {
-  "code graph": { hit: ["Open the code graph", "Code Graph"], miss: ["Open the code map", "codegraph"] },
+  "code graph": {
+    hit: ["Open the code graph", "Code Graph"],
+    miss: ["Open the code map", "codegraph"],
+  },
   "repo map": { hit: ["Rebuild the repo map"], miss: ["Rebuild the code map", "repository map"] },
   codeintel: { hit: ["codeintel is stale", "Codeintel"], miss: ["codeintelStore", "code_intel"] },
   devmap: {
     hit: ["Run devmap build", "devmap is stale", "(devmap)", "Install devmap."],
-    miss: ["DevMap", "devmap/status.json", "path/devmap", ".devmap", "devmapper", "devmap-cli", "mydevmap"],
+    miss: [
+      "DevMap",
+      "devmap/status.json",
+      "path/devmap",
+      ".devmap",
+      "devmapper",
+      "devmap-cli",
+      "mydevmap",
+    ],
   },
-  MANVI: { hit: ["MANVI blocked this", "Ask MANVI."], miss: ["Manvi blocked this", "manvi", "MANVIA"] },
+  MANVI: {
+    hit: ["MANVI blocked this", "Ask MANVI."],
+    miss: ["Manvi blocked this", "manvi", "MANVIA"],
+  },
   harness: {
     hit: ["The harness failed", "Harness", "harness.", "harnesses are off"],
-    miss: ["harness/foo.html", "/harness", "harness.html", "test-harness", "harnessed", "my_harness"],
+    miss: [
+      "harness/foo.html",
+      "/harness",
+      "harness.html",
+      "test-harness",
+      "harnessed",
+      "my_harness",
+    ],
   },
   sidecar: { hit: ["Restart the sidecar", "Sidecars"], miss: ["sidecarless", "side car"] },
   posture: { hit: ["Host posture", "Posture"], miss: ["posturing", "composture"] },
@@ -43,13 +68,25 @@ const EXAMPLES: Record<string, { hit: string[]; miss: string[] }> = {
   },
   ticket: { hit: ["Open the ticket", "Tickets"], miss: ["Open the task", "ticketing"] },
   repo: { hit: ["Open repo", "Add repos"], miss: ["Open repository", "reporting", "repository"] },
-  project: { hit: ["Open project", "Projects"], miss: ["Open repository", "projection", "projected"] },
-  Preferences: { hit: ["Preferences", "Open Preferences…"], miss: ["Settings", "your preferences", "preferences"] },
+  project: {
+    hit: ["Open project", "Projects"],
+    miss: ["Open repository", "projection", "projected"],
+  },
+  Preferences: {
+    hit: ["Preferences", "Open Preferences…"],
+    miss: ["Settings", "your preferences", "preferences"],
+  },
   Options: { hit: ["Options", "Show Options"], miss: ["Settings", "options", "Optional"] },
   "min rung": { hit: ["min rung 2", "Minimum rung", "min rungs"], miss: ["minimum", "min height"] },
   rung: { hit: ["rung 3", "Rungs"], miss: ["strung", "sprung"] },
-  "ledger record": { hit: ["3 ledger records", "Ledger record"], miss: ["ledger", "record", "the ledger entry"] },
-  "generation N": { hit: ["generation 12", "Generation #4"], miss: ["code generation", "generation", "next generation of tools"] },
+  "ledger record": {
+    hit: ["3 ledger records", "Ledger record"],
+    miss: ["ledger", "record", "the ledger entry"],
+  },
+  "generation N": {
+    hit: ["generation 12", "Generation #4"],
+    miss: ["code generation", "generation", "next generation of tools"],
+  },
   is_fresh: { hit: ["is_fresh is false", "(is_fresh)"], miss: ["is fresh", "isFresh", "is-fresh"] },
   "snake_case identifier": {
     hit: ["failed: in_progress", "min_rung", "a_b_c"],
@@ -64,17 +101,53 @@ const EXAMPLES: Record<string, { hit: string[]; miss: string[] }> = {
   please: { hit: ["Please wait", "Wait, please."], miss: ["pleasure", "displease"] },
   "exclamation mark": {
     hit: ["Done!", "Saved! ", 'Welcome!"', "Nice (really)! Yes"],
-    miss: ["a !== b", "{#if !open}", "a != b", "!important", "Done.", "border-red-500/60! text-x", "'text-red-600!'", "bg-warn!"],
+    miss: [
+      "a !== b",
+      "{#if !open}",
+      "a != b",
+      "!important",
+      "Done.",
+      "border-red-500/60! text-x",
+      "'text-red-600!'",
+      "bg-warn!",
+    ],
   },
   "British spelling": {
-    hit: ["Change the colour", "behaviour", "Customise", "initialising", "synchronisation", "centre"],
-    miss: ["Change the color", "behavior", "Customize", "initializing", "synchronization", "center", "colorful"],
+    hit: [
+      "Change the colour",
+      "behaviour",
+      "Customise",
+      "initialising",
+      "synchronisation",
+      "centre",
+    ],
+    miss: [
+      "Change the color",
+      "behavior",
+      "Customize",
+      "initializing",
+      "synchronization",
+      "center",
+      "colorful",
+    ],
   },
-  Reload: { hit: ["Reload", "reloading the page", "Reloaded"], miss: ["Refresh", "preload", "unloaded"] },
+  Reload: {
+    hit: ["Reload", "reloading the page", "Reloaded"],
+    miss: ["Refresh", "preload", "unloaded"],
+  },
   Recheck: { hit: ["Recheck", "rechecking"], miss: ["Rescan", "check", "re-check box"] },
-  Retry: { hit: ["Retry", "retrying", "Retries left", "retried"], miss: ["Try again", "retryLabel", "entry"] },
-  Launch: { hit: ["Launch agent", "launched", "Launching…"], miss: ["Run agent", "Open", "launchpad"] },
-  Organise: { hit: ["Organise files", "organising"], miss: ["Organize files", "organizing", "organ"] },
+  Retry: {
+    hit: ["Retry", "retrying", "Retries left", "retried"],
+    miss: ["Try again", "retryLabel", "entry"],
+  },
+  Launch: {
+    hit: ["Launch agent", "launched", "Launching…"],
+    miss: ["Run agent", "Open", "launchpad"],
+  },
+  Organise: {
+    hit: ["Organise files", "organising"],
+    miss: ["Organize files", "organizing", "organ"],
+  },
 };
 
 function patternFor(term: string): BannedTerm {
@@ -118,9 +191,14 @@ describe("BANNED_UI_TERMS contract", () => {
 
   it("keeps the retired verbs and the voice rules out of the rule-14 list, in lists of their own", () => {
     expect(RETIRED_VERB_TERMS.map((t) => t.term)).toEqual(RETIRED_VERBS.map((v) => v.verb));
-    expect(VOICE_TERMS.map((t) => t.term)).toEqual(["please", "exclamation mark", "British spelling"]);
+    expect(VOICE_TERMS.map((t) => t.term)).toEqual([
+      "please",
+      "exclamation mark",
+      "British spelling",
+    ]);
     const rule14 = new Set(BANNED_UI_TERMS.map((t) => t.term));
-    for (const other of [...RETIRED_VERB_TERMS, ...VOICE_TERMS]) expect(rule14.has(other.term), other.term).toBe(false);
+    for (const other of [...RETIRED_VERB_TERMS, ...VOICE_TERMS])
+      expect(rule14.has(other.term), other.term).toBe(false);
   });
 
   it("has the shape lane L consumes: term, RegExp pattern and a use for every entry", () => {
@@ -167,10 +245,16 @@ describe("every pattern has a positive and a negative example", () => {
       expect(examples.hit.length).toBeGreaterThan(0);
       expect(examples.miss.length).toBeGreaterThan(0);
       for (const text of examples.hit) {
-        expect(banned.pattern.test(text), `${banned.term} should match ${JSON.stringify(text)}`).toBe(true);
+        expect(
+          banned.pattern.test(text),
+          `${banned.term} should match ${JSON.stringify(text)}`,
+        ).toBe(true);
       }
       for (const text of examples.miss) {
-        expect(banned.pattern.test(text), `${banned.term} should not match ${JSON.stringify(text)}`).toBe(false);
+        expect(
+          banned.pattern.test(text),
+          `${banned.term} should not match ${JSON.stringify(text)}`,
+        ).toBe(false);
       }
     });
   }
@@ -212,7 +296,14 @@ describe("harness is banned as a UI noun only, and the lint can only approximate
   const harness = patternFor("harness").pattern;
 
   it("skips path-shaped uses", () => {
-    for (const text of ["harness/foo.html", "open harness/foo.html", "/Users/x/harness", "harness.html", "scripts/harness-runner.mjs", "test-harness"]) {
+    for (const text of [
+      "harness/foo.html",
+      "open harness/foo.html",
+      "/Users/x/harness",
+      "harness.html",
+      "scripts/harness-runner.mjs",
+      "test-harness",
+    ]) {
       expect(harness.test(text), text).toBe(false);
     }
   });
@@ -239,7 +330,9 @@ describe("findBannedTerms", () => {
 
   it("returns every distinct term that matches, in list order", () => {
     const hits = findBannedTerms("Oops, the sidecar posture failed in_progress").map((b) => b.term);
-    expect(hits).toEqual(expect.arrayContaining(["sidecar", "posture", "Oops", "snake_case identifier"]));
+    expect(hits).toEqual(
+      expect.arrayContaining(["sidecar", "posture", "Oops", "snake_case identifier"]),
+    );
     expect(hits).toEqual([...hits].sort((a, b) => indexOfTerm(a) - indexOfTerm(b)));
   });
 
@@ -316,9 +409,18 @@ describe("glossary and verbs", () => {
   });
 
   it("retires exactly Reload, Recheck, Retry, Launch and Organise, each banned and each with a live replacement", () => {
-    expect(RETIRED_VERBS.map((entry) => entry.verb)).toEqual(["Reload", "Recheck", "Retry", "Launch", "Organise"]);
+    expect(RETIRED_VERBS.map((entry) => entry.verb)).toEqual([
+      "Reload",
+      "Recheck",
+      "Retry",
+      "Launch",
+      "Organise",
+    ]);
     for (const retired of RETIRED_VERBS) {
-      expect(findBannedTerms(retired.verb, RETIRED_VERB_TERMS).map((b) => b.term), retired.verb).toContain(retired.verb);
+      expect(
+        findBannedTerms(retired.verb, RETIRED_VERB_TERMS).map((b) => b.term),
+        retired.verb,
+      ).toContain(retired.verb);
       expect(retired.use.trim().length).toBeGreaterThan(0);
     }
   });

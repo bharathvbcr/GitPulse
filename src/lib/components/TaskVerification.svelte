@@ -11,12 +11,21 @@
   import { askConfirm } from "../stores/modalStore";
   import { describeFailure } from "../ui/copy/describeFailure";
   import {
-    postAvailability, postConfirm, postedSummary, postVerifyResult, setVerifyStatus, verifyStatusEnabled,
+    postAvailability,
+    postConfirm,
+    postedSummary,
+    postVerifyResult,
+    setVerifyStatus,
+    verifyStatusEnabled,
   } from "../workbench/verifyStatus";
   import Toggle from "./Toggle.svelte";
   import VerificationChip from "./VerificationChip.svelte";
 
-  let { taskId, revision, repositoryPath = "" }: { taskId: string; revision: number; repositoryPath?: string } = $props();
+  let {
+    taskId,
+    revision,
+    repositoryPath = "",
+  }: { taskId: string; revision: number; repositoryPath?: string } = $props();
   // The repository's opt-in, as the app read it. `null` is "not read yet": the
   // action stays disabled until a read says `true`.
   let optedIn = $state<boolean | null>(null);
@@ -40,29 +49,44 @@
   async function refresh(targetTask = taskId) {
     try {
       const next = await getVerification(targetTask);
-      if (targetTask === taskId) { verification = next; error = ""; }
+      if (targetTask === taskId) {
+        verification = next;
+        error = "";
+      }
     } catch (e) {
       if (targetTask === taskId) error = failure("read", "the verification", e);
     }
   }
   async function verify() {
     if (busy) return;
-    busy = true; error = "";
-    try { await runVerification(taskId); }
-    catch (e) { error = failure("start", "the verification", e); }
-    finally { busy = false; }
+    busy = true;
+    error = "";
+    try {
+      await runVerification(taskId);
+    } catch (e) {
+      error = failure("start", "the verification", e);
+    } finally {
+      busy = false;
+    }
     await refresh();
   }
   async function readOptIn(path: string) {
-    optedIn = null; optInError = "";
+    optedIn = null;
+    optInError = "";
     if (path.trim() === "") return;
-    try { const enabled = await verifyStatusEnabled(path); if (path === repositoryPath) optedIn = enabled === true; }
-    catch (e) { if (path === repositoryPath) optInError = explainError(e); }
+    try {
+      const enabled = await verifyStatusEnabled(path);
+      if (path === repositoryPath) optedIn = enabled === true;
+    } catch (e) {
+      if (path === repositoryPath) optInError = explainError(e);
+    }
   }
   async function toggleOptIn(next: boolean) {
     if (savingOptIn || posting || repositoryPath.trim() === "") return;
     const target = repositoryPath;
-    savingOptIn = true; posted = ""; error = "";
+    savingOptIn = true;
+    posted = "";
+    error = "";
     try {
       await setVerifyStatus(target, next);
       if (!next && target === repositoryPath) withComment = false;
@@ -78,7 +102,8 @@
     const targetRepo = repositoryPath;
     const targetTask = taskId;
     const comment = withComment;
-    posted = ""; error = "";
+    posted = "";
+    error = "";
     if (!(await askConfirm({ ...postConfirm(comment) }))) return;
     if (targetRepo !== repositoryPath || targetTask !== taskId || !availability.allowed) return;
     posting = true;
@@ -86,8 +111,11 @@
       const result = await postVerifyResult(targetRepo, targetTask, { comment });
       if (targetRepo === repositoryPath && targetTask === taskId) posted = postedSummary(result);
     } catch (e) {
-      if (targetRepo === repositoryPath && targetTask === taskId) error = failure("post", "the verify result", e);
-    } finally { posting = false; }
+      if (targetRepo === repositoryPath && targetTask === taskId)
+        error = failure("post", "the verify result", e);
+    } finally {
+      posting = false;
+    }
   }
   $effect(() => {
     const id = taskId;
@@ -112,16 +140,33 @@
   });
   onMount(() =>
     // Stops while the window is hidden and polls once when it returns.
-    createAdaptiveTimer(() => { if (verification?.state === "running") void refresh(); }, 4000),
+    createAdaptiveTimer(() => {
+      if (verification?.state === "running") void refresh();
+    }, 4000),
   );
 </script>
 
 <section class="verification" data-testid="task-verification">
   {#if verification}<VerificationChip {verification} />{/if}
-  <button type="button" class="gp-btn" data-testid="task-verify" disabled={busy || verification?.state === "running"} onclick={() => void verify()}>
+  <button
+    type="button"
+    class="gp-btn"
+    data-testid="task-verify"
+    disabled={busy || verification?.state === "running"}
+    onclick={() => void verify()}
+  >
     {busy ? "Starting…" : "Verify"}
   </button>
-  <button type="button" class="gp-btn" data-testid="task-verify-post" disabled={!availability.allowed || posting || savingOptIn} title={availability.allowed ? "Post the latest verdict to GitHub as a commit status" : availability.reason} onclick={() => void post()}>
+  <button
+    type="button"
+    class="gp-btn"
+    data-testid="task-verify-post"
+    disabled={!availability.allowed || posting || savingOptIn}
+    title={availability.allowed
+      ? "Post the latest verdict to GitHub as a commit status"
+      : availability.reason}
+    onclick={() => void post()}
+  >
     {posting ? "Posting…" : "Post verify result"}
   </button>
   {#if repositoryPath.trim() !== ""}
@@ -139,7 +184,9 @@
           checked={withComment}
           disabled={posting || savingOptIn}
           label="Also comment on open pull requests"
-          onchange={(next) => { withComment = next; }}
+          onchange={(next) => {
+            withComment = next;
+          }}
         />
       {/if}
     </div>
@@ -148,15 +195,42 @@
        drawn only when the setting could not be read, so a repository that simply
        has not opted in does not push the sheet's sections down. -->
   {#if !availability.allowed}
-    {#if optInError}<div class="gp-notice" data-tone="unknown" role="status" data-testid="task-verify-post-note">{availability.reason}</div>
+    {#if optInError}<div
+        class="gp-notice"
+        data-tone="unknown"
+        role="status"
+        data-testid="task-verify-post-note"
+      >
+        {availability.reason}
+      </div>
     {:else}<p class="note" data-testid="task-verify-post-note">{availability.reason}</p>{/if}
   {/if}
-  {#if posted}<div class="gp-notice" data-tone="ok" role="status" data-testid="task-verify-posted">{posted}</div>{/if}
-  {#if error}<div class="gp-notice" data-tone="danger" role="alert" data-testid="task-verify-error">{error}</div>{/if}
+  {#if posted}<div class="gp-notice" data-tone="ok" role="status" data-testid="task-verify-posted">
+      {posted}
+    </div>{/if}
+  {#if error}<div class="gp-notice" data-tone="danger" role="alert" data-testid="task-verify-error">
+      {error}
+    </div>{/if}
 </section>
 
 <style>
-  .verification{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;margin-bottom:.75rem}
-  .note{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
-  .verification .gp-notice{flex-basis:100%;margin:0}
+  .verification {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    margin-bottom: 0.75rem;
+  }
+  .note {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  .verification .gp-notice {
+    flex-basis: 100%;
+    margin: 0;
+  }
 </style>

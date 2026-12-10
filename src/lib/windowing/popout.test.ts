@@ -33,7 +33,10 @@ describe("popout window through Tauri's own WebviewWindow", () => {
   });
 
   it("opens a sized, titled window at the popout URL once Tauri reports it created", async () => {
-    const result = await openPopoutWindow("diff", "/work/app", { tauri: true, baseHref: "http://localhost:1420/" });
+    const result = await openPopoutWindow("diff", "/work/app", {
+      tauri: true,
+      baseHref: "http://localhost:1420/",
+    });
     expect(result.opened).toBe(true);
     expect(result.mode).toBe("tauri");
     expect(result.url).toBe("http://localhost:1420/?popout=diff&repo=%2Fwork%2Fapp");
@@ -43,29 +46,50 @@ describe("popout window through Tauri's own WebviewWindow", () => {
         options: { url: result.url, title: "Waylode Diff — app", width: 1180, height: 820 },
       },
     ]);
-    expect(parsePopoutQuery(new URL(result.url).search)).toEqual({ kind: "diff", repoPath: "/work/app" });
+    expect(parsePopoutQuery(new URL(result.url).search)).toEqual({
+      kind: "diff",
+      repoPath: "/work/app",
+    });
 
-    const terminal = await openPopoutWindow("terminal", null, { tauri: true, baseHref: "http://localhost:1420/" });
+    const terminal = await openPopoutWindow("terminal", null, {
+      tauri: true,
+      baseHref: "http://localhost:1420/",
+    });
     expect(terminal.opened).toBe(true);
     expect(terminal.label).not.toBe(result.label);
-    expect(tauriWindow.created[1].options).toMatchObject({ title: "Waylode Terminal", width: 960, height: 620 });
+    expect(tauriWindow.created[1].options).toMatchObject({
+      title: "Waylode Terminal",
+      width: 960,
+      height: 620,
+    });
   });
 
   it("reports the window as not opened, with Tauri's reason, when creation fails", async () => {
-    tauriWindow.outcome = { kind: "error", error: new Error("a window with that label already exists") };
-    const failed = await openPopoutWindow("terminal", "/work/app", { tauri: true, baseHref: "http://localhost/" });
+    tauriWindow.outcome = {
+      kind: "error",
+      error: new Error("a window with that label already exists"),
+    };
+    const failed = await openPopoutWindow("terminal", "/work/app", {
+      tauri: true,
+      baseHref: "http://localhost/",
+    });
     expect(failed).toMatchObject({
       opened: false,
       mode: "tauri",
       reason: "a window with that label already exists",
     });
     tauriWindow.outcome = { kind: "error", error: "denied by capability" };
-    const refused = await openPopoutWindow("diff", null, { tauri: true, baseHref: "http://localhost/" });
+    const refused = await openPopoutWindow("diff", null, {
+      tauri: true,
+      baseHref: "http://localhost/",
+    });
     expect(refused).toMatchObject({ opened: false, mode: "tauri", reason: "denied by capability" });
   });
 
   it("names and addresses popouts consistently", () => {
     expect(popoutWindowTitle("diff", "C:\\work\\app\\")).toBe("Waylode Diff — app");
-    expect(buildPopoutUrl("terminal", "  ", "http://localhost/?repo=old")).toBe("http://localhost/?popout=terminal");
+    expect(buildPopoutUrl("terminal", "  ", "http://localhost/?repo=old")).toBe(
+      "http://localhost/?popout=terminal",
+    );
   });
 });

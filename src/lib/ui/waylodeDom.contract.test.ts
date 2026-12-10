@@ -20,8 +20,10 @@ describe("Waylode DOM moddability and protected contracts", () => {
     expect(app).toContain('data-waylode-moddable="true"');
     expect(app).toContain('data-waylode-region="titlebar"');
     expect(app).toContain('data-waylode-region="workspace"');
-    expect(app).toContain('data-waylode-view={$repoStore.activeTab}');
-    expect(app).toContain('data-waylode-section={$repoStore.viewSections[$repoStore.activeTab] ?? ""}');
+    expect(app).toContain("data-waylode-view={$repoStore.activeTab}");
+    expect(app).toContain(
+      'data-waylode-section={$repoStore.viewSections[$repoStore.activeTab] ?? ""}',
+    );
 
     expect(statusBar).toContain('data-waylode-moddable="true"');
     expect(statusBar).toContain('data-waylode-region="statusbar"');
@@ -113,7 +115,8 @@ describe("recovery doors are outside what a mod can style", () => {
       .map((path) => relative(ROOT, path).split(sep).join("/"));
     // The scan reached the regions it must find, so an empty walk cannot pass.
     expect(files).toEqual(expect.arrayContaining([...allowed]));
-    for (const file of files) expect(allowed.has(file), file + " is a new moddable region").toBe(true);
+    for (const file of files)
+      expect(allowed.has(file), file + " is a new moddable region").toBe(true);
   });
 
   it("mounts the dialogs in App.svelte after the header and inside no moddable element", () => {
@@ -128,7 +131,10 @@ describe("recovery doors are outside what a mod can style", () => {
       const before = app.slice(0, at);
       const lastModdable = before.lastIndexOf('data-waylode-moddable="true"');
       const closers = (before.slice(lastModdable).match(/<\/(header|main)>/g) ?? []).length;
-      expect(closers, mount + " must come after its preceding moddable region closes").toBeGreaterThan(0);
+      expect(
+        closers,
+        mount + " must come after its preceding moddable region closes",
+      ).toBeGreaterThan(0);
     }
   });
 });
@@ -153,7 +159,10 @@ describe("the Mods consent card", () => {
 describe("the protected rule resets every inheritable property a mod may set", () => {
   const rust = readFileSync(resolve(ROOT, "src-tauri/src/mods/css_sanitizer.rs"), "utf8");
   const body = rust.slice(rust.indexOf("fn property_allowed"));
-  const literals = body.slice(body.indexOf("matches!("), body.indexOf(") {", body.indexOf("matches!(")));
+  const literals = body.slice(
+    body.indexOf("matches!("),
+    body.indexOf(") {", body.indexOf("matches!(")),
+  );
   const allowed = [...literals.matchAll(/"([a-z-]+)"/g)].map((m) => m[1]).slice(1);
   const INHERITED = new Set([
     "color",
@@ -194,7 +203,9 @@ describe("the protected rule resets every inheritable property a mod may set", (
     const css = read("src/app.css");
     const start = css.indexOf('[data-waylode-protected="true"] {');
     const rule = css.slice(start, css.indexOf("}", start));
-    const missing = allowed.filter((p) => INHERITED.has(p) && !new RegExp("\\b" + p + ":").test(rule));
+    const missing = allowed.filter(
+      (p) => INHERITED.has(p) && !new RegExp("\\b" + p + ":").test(rule),
+    );
     expect(missing).toEqual([]);
     expect(rule).not.toMatch(/:\s*initial\b/);
     expect(rule).toMatch(/background-color: rgb\(var\(--c-surface\)\)/);

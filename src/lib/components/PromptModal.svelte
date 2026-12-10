@@ -23,7 +23,7 @@
   // A refusal from `validate` replaces the opening error; typing clears both.
   let typed = $state(false);
   let problem = $derived(
-    typed ? null : $promptError ?? (options?.mode === "text" ? options.error ?? null : null),
+    typed ? null : ($promptError ?? (options?.mode === "text" ? (options.error ?? null) : null)),
   );
 
   $effect(() => {
@@ -33,7 +33,7 @@
       previousFocus = null;
       return;
     }
-    value = current.options.mode === "text" ? current.options.initialValue ?? "" : "";
+    value = current.options.mode === "text" ? (current.options.initialValue ?? "") : "";
     typed = false;
     // Focus lands after the DOM update; the prior holder is restored on close.
     previousFocus = document.activeElement;
@@ -89,7 +89,9 @@
 
       <form class="p-4 space-y-3" onsubmit={submit}>
         {#if options.message}
-          <p class="text-textMuted leading-relaxed whitespace-pre-wrap wrap-break-word">{options.message}</p>
+          <p class="text-textMuted leading-relaxed whitespace-pre-wrap wrap-break-word">
+            {options.message}
+          </p>
         {/if}
 
         {#if !isConfirm}
@@ -97,7 +99,7 @@
             bind:this={inputEl}
             bind:value
             type="text"
-            placeholder={options.mode === "text" ? options.placeholder ?? "" : ""}
+            placeholder={options.mode === "text" ? (options.placeholder ?? "") : ""}
             class="gp-field w-full"
             aria-invalid={problem ? "true" : undefined}
             oninput={() => {
@@ -115,14 +117,20 @@
             {options.cancelLabel ?? "Cancel"}
           </button>
           {#if options.mode === "confirm" && options.alternateLabel}
-            <button type="button" onclick={() => completePrompt(ALTERNATE_ANSWER)} class="gp-btn-danger">
+            <button
+              type="button"
+              onclick={() => completePrompt(ALTERNATE_ANSWER)}
+              class="gp-btn-danger"
+            >
               {options.alternateLabel}
             </button>
           {/if}
           <button
             bind:this={confirmEl}
             type="submit"
-            class={isConfirm && options.mode === "confirm" && options.destructive ? "gp-btn-danger" : "gp-btn-primary"}
+            class={isConfirm && options.mode === "confirm" && options.destructive
+              ? "gp-btn-danger"
+              : "gp-btn-primary"}
           >
             {options.confirmLabel ?? "OK"}
           </button>

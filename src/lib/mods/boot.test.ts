@@ -19,7 +19,9 @@ import { modsFailureMessage } from "./failure";
 
 describe("modsFailureMessage", () => {
   it("says what failed and why", () => {
-    expect(modsFailureMessage("start", new Error("chunk 404"))).toBe("Mods couldn't start. chunk 404");
+    expect(modsFailureMessage("start", new Error("chunk 404"))).toBe(
+      "Mods couldn't start. chunk 404",
+    );
     expect(modsFailureMessage("start", "boom")).toBe("Mods couldn't start. boom");
     expect(modsFailureMessage("start", "  ")).toBe("Mods couldn't start.");
   });

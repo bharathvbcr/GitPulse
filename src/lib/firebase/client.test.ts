@@ -27,14 +27,19 @@ describe("the Firebase IPC seam", () => {
   it("lists backends for the project, never a location", async () => {
     const { calls, invokeFn } = recorder();
     await listFirebaseBackends("/r", "proj", invokeFn);
-    expect(calls).toEqual([{ cmd: "cmd_firebase_backends", args: { repoPath: "/r", projectId: "proj" } }]);
+    expect(calls).toEqual([
+      { cmd: "cmd_firebase_backends", args: { repoPath: "/r", projectId: "proj" } },
+    ]);
   });
 
   it("lists rollouts for one backend", async () => {
     const { calls, invokeFn } = recorder();
     await listFirebaseRollouts("/r", "proj", "web", invokeFn);
     expect(calls).toEqual([
-      { cmd: "cmd_firebase_rollouts", args: { repoPath: "/r", projectId: "proj", backendId: "web" } },
+      {
+        cmd: "cmd_firebase_rollouts",
+        args: { repoPath: "/r", projectId: "proj", backendId: "web" },
+      },
     ]);
   });
 
@@ -55,6 +60,8 @@ describe("the Firebase IPC seam", () => {
       throw new Error("firebase unavailable");
     }) as unknown as InvokeFn;
     await expect(getFirebaseStatus("/r", invokeFn)).rejects.toThrow("firebase unavailable");
-    await expect(createFirebaseRollout("/r", "p", "b", "sha", invokeFn)).rejects.toThrow("firebase unavailable");
+    await expect(createFirebaseRollout("/r", "p", "b", "sha", invokeFn)).rejects.toThrow(
+      "firebase unavailable",
+    );
   });
 });

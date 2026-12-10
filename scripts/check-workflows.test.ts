@@ -1,5 +1,13 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,7 +30,13 @@ import {
   trustedWorkflowNames,
 } from "./check-workflows.mjs";
 
-type ReleaseGateAllowEntry = { workflow: string; job: string; step?: string; key: string; reason: string };
+type ReleaseGateAllowEntry = {
+  workflow: string;
+  job: string;
+  step?: string;
+  key: string;
+  reason: string;
+};
 
 describe("check:workflows", () => {
   it("finds the repository's workflow files", () => {
@@ -66,7 +80,9 @@ describe("check:workflows", () => {
     // A job-only map is not enough: GitHub's default token still applies to
     // every other job, which is the finding this check exists to keep closed.
     expect(
-      hasWorkflowLevelPermissions("on: push\njobs:\n  a:\n    permissions:\n      contents: read\n"),
+      hasWorkflowLevelPermissions(
+        "on: push\njobs:\n  a:\n    permissions:\n      contents: read\n",
+      ),
     ).toBe(false);
 
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
@@ -159,10 +175,15 @@ describe("check:workflows", () => {
   });
 
   it("installs actionlint from a tarball checked against a pinned SHA-256, not a script piped into bash", () => {
-    const ci = readFileSync(fileURLToPath(new URL("../.github/workflows/ci.yml", import.meta.url)), "utf8");
+    const ci = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/ci.yml", import.meta.url)),
+      "utf8",
+    );
     // v1.7.12's linux_amd64 tarball; the digest is in the release's
     // checksums.txt and in GitHub's asset metadata.
-    expect(ci).toContain("8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint_1.7.12_linux_amd64.tar.gz");
+    expect(ci).toContain(
+      "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint_1.7.12_linux_amd64.tar.gz",
+    );
     expect(ci).toContain("sha256sum -c -");
     expect(ci).toContain("tar -xzf actionlint_1.7.12_linux_amd64.tar.gz actionlint");
     // ci:local matches the lint step by this exact command.
@@ -178,9 +199,7 @@ describe("check:workflows", () => {
       fileURLToPath(new URL("../.github/workflows/coverage.yml", import.meta.url)),
       "utf8",
     );
-    const summary = source
-      .split("\n")
-      .find((line) => line.includes("--summary-only"));
+    const summary = source.split("\n").find((line) => line.includes("--summary-only"));
     expect(summary, source).toBeDefined();
     expect(summary).toContain("--no-run");
   });
@@ -236,7 +255,9 @@ describe("check:workflows", () => {
         "utf8",
       );
       // A `--no-run` line only builds, so it starts no test threads.
-      const lines = source.split("\n").filter((line) => line.includes("cargo test --manifest-path") && !/--no-run\b/.test(line));
+      const lines = source
+        .split("\n")
+        .filter((line) => line.includes("cargo test --manifest-path") && !/--no-run\b/.test(line));
       expect(lines.length, name).toBeGreaterThan(0);
       for (const line of lines) {
         expect(line, name).toContain("--test-threads=1");
@@ -264,13 +285,21 @@ describe("check:workflows", () => {
       const body = text.slice(text.search(/^jobs:\s*$/m));
       const jobs = new Map<string, string>();
       const heads = [...body.matchAll(/^ {2}([a-z0-9-]+):\s*$/gm)];
-      heads.forEach((head, i) => jobs.set(head[1], body.slice(head.index, heads[i + 1]?.index ?? body.length)));
+      heads.forEach((head, i) =>
+        jobs.set(head[1], body.slice(head.index, heads[i + 1]?.index ?? body.length)),
+      );
       return jobs;
     };
     const jobs = jobsOf(ci);
-    expect(jobs.get("rust-test-linux-extras")).toContain("Descriptor inheritance under concurrent spawns");
-    expect(jobs.get("rust-test-macos-extras")).toContain("Descriptor inheritance under concurrent spawns");
-    expect(jobs.get("rust-test-windows-extras")).not.toContain("Descriptor inheritance under concurrent spawns");
+    expect(jobs.get("rust-test-linux-extras")).toContain(
+      "Descriptor inheritance under concurrent spawns",
+    );
+    expect(jobs.get("rust-test-macos-extras")).toContain(
+      "Descriptor inheritance under concurrent spawns",
+    );
+    expect(jobs.get("rust-test-windows-extras")).not.toContain(
+      "Descriptor inheritance under concurrent spawns",
+    );
   });
 
   it("measures Rust branch coverage, on a pinned nightly because the flag is unstable", () => {
@@ -278,7 +307,9 @@ describe("check:workflows", () => {
       fileURLToPath(new URL("../.github/workflows/coverage.yml", import.meta.url)),
       "utf8",
     );
-    for (const line of coverage.split("\n").filter((line) => line.includes("cargo llvm-cov") && line.includes("--manifest-path"))) {
+    for (const line of coverage
+      .split("\n")
+      .filter((line) => line.includes("cargo llvm-cov") && line.includes("--manifest-path"))) {
       expect(line).toContain("--branch");
     }
     expect(coverage).toMatch(/toolchain:\s*nightly-\d{4}-\d{2}-\d{2}/);
@@ -310,11 +341,16 @@ describe("check:workflows", () => {
       const body = text.slice(text.search(/^jobs:\s*$/m));
       const jobs = new Map<string, string>();
       const heads = [...body.matchAll(/^ {2}([a-z0-9-]+):\s*$/gm)];
-      heads.forEach((head, i) => jobs.set(head[1], body.slice(head.index, heads[i + 1]?.index ?? body.length)));
+      heads.forEach((head, i) =>
+        jobs.set(head[1], body.slice(head.index, heads[i + 1]?.index ?? body.length)),
+      );
       return jobs;
     };
     const suites: Record<string, { jobs: string[]; testStep: RegExp }> = {
-      "ci.yml": { jobs: ["rust-test-linux", "rust-test-windows", "rust-test-macos"], testStep: /- name: Rust (Unit & Integration Tests|Tests)/ },
+      "ci.yml": {
+        jobs: ["rust-test-linux", "rust-test-windows", "rust-test-macos"],
+        testStep: /- name: Rust (Unit & Integration Tests|Tests)/,
+      },
       "coverage.yml": { jobs: ["coverage"], testStep: /- name: Generate Rust Coverage/ },
       "test-parallel.yml": { jobs: ["rust-parallel"], testStep: /cargo test --manifest-path/ },
       "release.yml": { jobs: ["tests"], testStep: /- name: Rust Unit & Integration Tests/ },
@@ -338,7 +374,9 @@ describe("check:workflows", () => {
         // On a Windows runner the directory goes on PATH in its native spelling:
         // the Rust test step's own PATH walk drops a `/c/...` entry as not absolute.
         if (name.includes("windows") || job!.includes("windows-latest")) {
-          expect(steps, `${file} ${name} puts manvi on PATH in Windows spelling`).toContain('cygpath -w "$root/bin"');
+          expect(steps, `${file} ${name} puts manvi on PATH in Windows spelling`).toContain(
+            'cygpath -w "$root/bin"',
+          );
           expect(steps).toContain('>> "$GITHUB_PATH"');
         } else {
           // Elsewhere the built binary's directory reaches GITHUB_PATH on one line.
@@ -349,11 +387,16 @@ describe("check:workflows", () => {
   });
 
   it("builds the pinned devmap and verifies schema parity on all three OS test jobs, converting Windows PATH via cygpath", () => {
-    const ci = readFileSync(fileURLToPath(new URL("../.github/workflows/ci.yml", import.meta.url)), "utf8");
+    const ci = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/ci.yml", import.meta.url)),
+      "utf8",
+    );
     const body = ci.slice(ci.search(/^jobs:\s*$/m));
     const heads = [...body.matchAll(/^ {2}([a-z0-9-]+):\s*$/gm)];
     const jobs = new Map<string, string>();
-    heads.forEach((head, i) => jobs.set(head[1], body.slice(head.index, heads[i + 1]?.index ?? body.length)));
+    heads.forEach((head, i) =>
+      jobs.set(head[1], body.slice(head.index, heads[i + 1]?.index ?? body.length)),
+    );
     for (const name of ["rust-test-linux", "rust-test-windows", "rust-test-macos"]) {
       const job = jobs.get(name);
       expect(job, name).toBeDefined();
@@ -373,7 +416,10 @@ describe("check:workflows", () => {
   // Windows image lacks. The Chocolatey feed answered 504 once, so a single
   // `choco install` is not enough: the step must retry and then fail loudly.
   it("puts sqlite3 on PATH on the Windows Rust shards, retrying a failed install, after the manvi build", () => {
-    const ci = readFileSync(fileURLToPath(new URL("../.github/workflows/ci.yml", import.meta.url)), "utf8");
+    const ci = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/ci.yml", import.meta.url)),
+      "utf8",
+    );
     const body = ci.slice(ci.search(/^jobs:\s*$/m));
     const heads = [...body.matchAll(/^ {2}([a-z0-9-]+):\s*$/gm)];
     const at = heads.findIndex((head) => head[1] === "rust-test-windows");
@@ -385,13 +431,17 @@ describe("check:workflows", () => {
     expect(test, "the tests run after sqlite3").toBeGreaterThan(step);
     // A step that fails skips every later one, so a feed outage here must not
     // take the manvi build down with it.
-    expect(step, "sqlite3 comes after the manvi build").toBeGreaterThan(job.indexOf("- name: Keep the manvi build"));
+    expect(step, "sqlite3 comes after the manvi build").toBeGreaterThan(
+      job.indexOf("- name: Keep the manvi build"),
+    );
     const sqlite = job.slice(step, test);
     expect(sqlite).toContain("choco install sqlite");
     expect(sqlite, "retries").toMatch(/for \(\$i = 1; \$i -le \$attempts; \$i\+\+\)/);
     expect(sqlite, "bounded").toMatch(/\$attempts = \d+/);
     expect(sqlite, "verifies the CLI answers").toContain("sqlite3 -version");
-    expect(sqlite, "fails loudly after the last attempt").toMatch(/throw "sqlite3 could not be installed/);
+    expect(sqlite, "fails loudly after the last attempt").toMatch(
+      /throw "sqlite3 could not be installed/,
+    );
   });
 
   it("builds and tests the desktop app with one feature set, so no test step rebuilds the smoke binary in dev mode", () => {
@@ -399,20 +449,36 @@ describe("check:workflows", () => {
     // tauri/custom-protocol it recompiled tauri in dev mode and overwrote
     // target/debug/gitpulse, so the real-binary smoke launched an app that
     // waited on the dev server (#app never appeared on any platform).
-    const e2e = readFileSync(fileURLToPath(new URL("../.github/workflows/e2e-desktop.yml", import.meta.url)), "utf8");
-    const invocations = [...e2e.matchAll(/cargo (?:build|test) --manifest-path src-tauri\/Cargo\.toml(?:[^\n]*\\\n)*[^\n]*/g)].map(m => m[0]);
-    expect(invocations.length, "finds the app build and both runtime test steps").toBeGreaterThanOrEqual(5);
+    const e2e = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/e2e-desktop.yml", import.meta.url)),
+      "utf8",
+    );
+    const invocations = [
+      ...e2e.matchAll(
+        /cargo (?:build|test) --manifest-path src-tauri\/Cargo\.toml(?:[^\n]*\\\n)*[^\n]*/g,
+      ),
+    ].map((m) => m[0]);
+    expect(
+      invocations.length,
+      "finds the app build and both runtime test steps",
+    ).toBeGreaterThanOrEqual(5);
     for (const call of invocations) {
-      expect(call, `every app cargo step keeps the bundled frontend: ${call}`).toContain("--features tauri/custom-protocol");
+      expect(call, `every app cargo step keeps the bundled frontend: ${call}`).toContain(
+        "--features tauri/custom-protocol",
+      );
     }
   });
 
   it("keeps e2e-desktop.yml safe on Windows (shell: bash, cygpath, WebView2 msedgedriver matching) and Linux (X11 + Wayland)", () => {
-    const e2e = readFileSync(fileURLToPath(new URL("../.github/workflows/e2e-desktop.yml", import.meta.url)), "utf8");
+    const e2e = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/e2e-desktop.yml", import.meta.url)),
+      "utf8",
+    );
     const linux = e2e.slice(e2e.indexOf("\n  e2e-linux:"), e2e.indexOf("\n  e2e-windows:"));
     const windows = e2e.slice(e2e.indexOf("\n  e2e-windows:"));
     expect(e2e).toContain("harnesses:");
-    const expectedScope = "HARNESS_SCOPE: ${{ inputs.harnesses || (github.event_name == 'pull_request' && 'smoke' || 'all') }}";
+    const expectedScope =
+      "HARNESS_SCOPE: ${{ inputs.harnesses || (github.event_name == 'pull_request' && 'smoke' || 'all') }}";
     expect(linux).toContain(expectedScope);
     expect(windows).toContain(expectedScope);
     expect(linux).toContain("GDK_BACKEND=x11");
@@ -429,20 +495,28 @@ describe("check:workflows", () => {
     expect(linux).toContain("retention-days: 14");
     // Both Native WebKitGTK UI regression steps pair WEBKIT_DISABLE_DMABUF_RENDERER=0 with FORCE_SHM=1 + Skia CPU rendering
     // to avoid both the WebKitGTK 2.50.4 AcceleratedBackingStore SIGSEGV and headless GBM/Skia stalls.
-    const linuxUi = linux.slice(linux.indexOf("- name: Native WebKitGTK UI Regressions (X11)"), linux.indexOf("- name: Real-Binary tauri-driver E2E Smoke (X11)"));
+    const linuxUi = linux.slice(
+      linux.indexOf("- name: Native WebKitGTK UI Regressions (X11)"),
+      linux.indexOf("- name: Real-Binary tauri-driver E2E Smoke (X11)"),
+    );
     expect(linuxUi.match(/^\s*export WEBKIT_DISABLE_DMABUF_RENDERER=0\b/gm)).toHaveLength(2);
     expect(linuxUi.match(/^\s*export WEBKIT_DMABUF_RENDERER_FORCE_SHM=1\b/gm)).toHaveLength(2);
     expect(linuxUi.match(/^\s*export WEBKIT_SKIA_ENABLE_CPU_RENDERING=1\b/gm)).toHaveLength(2);
     expect(linuxUi).not.toMatch(/^\s*(?:export\s+)?WEBKIT_DISABLE_DMABUF_RENDERER=1\b/m);
     // Windows multiline cargo build with backslash continuations must run under bash, never pwsh.
-    const winBuild = windows.slice(windows.indexOf("- name: Build Desktop App"), windows.indexOf("- name: Native Windows WebView2 Runtime Smoke"));
+    const winBuild = windows.slice(
+      windows.indexOf("- name: Build Desktop App"),
+      windows.indexOf("- name: Native Windows WebView2 Runtime Smoke"),
+    );
     expect(winBuild).toContain("shell: bash");
     // Windows matches msedgedriver major version to installed WebView2 Runtime and writes Win32 paths to GITHUB_PATH.
     expect(windows).toContain("F3017226-FE2A-4295-8BDF-00C3A9A7E4C5");
     // Disable MSYS2 POSIX path conversion so `/v` is not rewritten to `C:/Program Files/Git/v`.
     expect(windows).toContain("MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' reg.exe query");
     // Resolve explicit `.exe` path so NTFS existsSync/tauri-driver never receive an extensionless path.
-    expect(windows).toContain('driver_bin="$(command -v msedgedriver.exe || command -v msedgedriver || true)"');
+    expect(windows).toContain(
+      'driver_bin="$(command -v msedgedriver.exe || command -v msedgedriver || true)"',
+    );
     expect(windows).toContain('driver_bin="${driver_bin}.exe"');
     expect(windows).toContain('matched_exe="$(cygpath -w "$driver_bin")"');
     expect(windows).toContain('cygpath -w "$root/bin" >> "$GITHUB_PATH"');
@@ -450,7 +524,9 @@ describe("check:workflows", () => {
     expect(windows).toContain("LATEST_RELEASE_");
     expect(windows).toContain("LC_ALL=C tr -d");
     // Both preinstalled-match and freshly-downloaded msedgedriver branches pin TAURI_NATIVE_DRIVER_BIN.
-    expect(windows.match(/echo "TAURI_NATIVE_DRIVER_BIN=\$matched_exe" >> "\$GITHUB_ENV"/g)).toHaveLength(2);
+    expect(
+      windows.match(/echo "TAURI_NATIVE_DRIVER_BIN=\$matched_exe" >> "\$GITHUB_ENV"/g),
+    ).toHaveLength(2);
     expect(windows).toContain("Publish Windows E2E Summary");
     expect(windows).toContain("if-no-files-found: warn");
     expect(windows).toContain("retention-days: 14");
@@ -460,8 +536,13 @@ describe("check:workflows", () => {
     // D-Bus activated the document portal, which FUSE-mounted
     // $XDG_RUNTIME_DIR/doc; the trap's `rm -rf` failed on the live mount and
     // failed a step whose tests had all passed (run on 17e968915).
-    const e2e = readFileSync(fileURLToPath(new URL("../.github/workflows/e2e-desktop.yml", import.meta.url)), "utf8");
-    const cleanups = [...e2e.matchAll(/cleanup\(\) \{\n([\s\S]*?)\n\s*\}\n\s*trap cleanup EXIT/g)].map((m) => m[1]);
+    const e2e = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/e2e-desktop.yml", import.meta.url)),
+      "utf8",
+    );
+    const cleanups = [
+      ...e2e.matchAll(/cleanup\(\) \{\n([\s\S]*?)\n\s*\}\n\s*trap cleanup EXIT/g),
+    ].map((m) => m[1]);
     expect(cleanups.length).toBeGreaterThanOrEqual(3);
     for (const body of cleanups) {
       expect(body).toMatch(/rc=\$\?/);
@@ -474,11 +555,22 @@ describe("check:workflows", () => {
   it("runs the Windows tauri-driver smoke de-elevated, after proving the de-elevation carries", () => {
     // WebView2 150+ drops WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS for an elevated
     // host, so an elevated smoke never gets --remote-debugging-port.
-    const e2e = readFileSync(fileURLToPath(new URL("../.github/workflows/e2e-desktop.yml", import.meta.url)), "utf8");
+    const e2e = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/e2e-desktop.yml", import.meta.url)),
+      "utf8",
+    );
     const windows = e2e.slice(e2e.indexOf("\n  e2e-windows:"));
-    const prepare = windows.slice(windows.indexOf("- name: Prepare a De-elevated E2E Run"), windows.indexOf("- name: Real-Binary tauri-driver E2E Smoke (Windows)"));
-    const smoke = windows.slice(windows.indexOf("- name: Real-Binary tauri-driver E2E Smoke (Windows)"), windows.indexOf("- name: Publish Windows E2E Summary"));
-    expect(prepare, "the prepare step exists and precedes the smoke").toContain("choco install gsudo --version $env:GSUDO_VERSION");
+    const prepare = windows.slice(
+      windows.indexOf("- name: Prepare a De-elevated E2E Run"),
+      windows.indexOf("- name: Real-Binary tauri-driver E2E Smoke (Windows)"),
+    );
+    const smoke = windows.slice(
+      windows.indexOf("- name: Real-Binary tauri-driver E2E Smoke (Windows)"),
+      windows.indexOf("- name: Publish Windows E2E Summary"),
+    );
+    expect(prepare, "the prepare step exists and precedes the smoke").toContain(
+      "choco install gsudo --version $env:GSUDO_VERSION",
+    );
     expect(prepare).toMatch(/GSUDO_VERSION: "\d+\.\d+\.\d+"/);
     // Narrower than the upstream workaround's grant to Everyone.
     expect(prepare).toContain('/grant "${env:USERNAME}:(OI)(CI)F"');
@@ -488,7 +580,9 @@ describe("check:workflows", () => {
     expect(prepare).toContain("GITPULSE_GSUDO_PROBE");
     expect(prepare).toContain("gsudo changed the working directory");
     // gsudo by name: a `sudo` alias can resolve to Windows' own sudo.exe.
-    expect(smoke).toContain("gsudo --integrity Medium node scripts/e2e-driver-smoke.mjs --artifacts .gitpulse/scratch/e2e-windows");
+    expect(smoke).toContain(
+      "gsudo --integrity Medium node scripts/e2e-driver-smoke.mjs --artifacts .gitpulse/scratch/e2e-windows",
+    );
     expect(smoke).not.toMatch(/^\s*node scripts\/e2e-driver-smoke\.mjs/m);
     // gsudo returned 0 for a child that exited 7: the step's verdict is the
     // smoke's own summary, removed first so a stale one cannot pass the step.
@@ -498,9 +592,14 @@ describe("check:workflows", () => {
   });
 
   it("writes the smoke's verdict into summary.json, false until a finished run says otherwise", () => {
-    const smoke = readFileSync(fileURLToPath(new URL("./e2e-driver-smoke.mjs", import.meta.url)), "utf8");
+    const smoke = readFileSync(
+      fileURLToPath(new URL("./e2e-driver-smoke.mjs", import.meta.url)),
+      "utf8",
+    );
     expect(smoke).toMatch(/startedAt: new Date\(\)\.toISOString\(\),[\s\S]{0,200}ok: false,/);
-    expect(smoke).toContain("summary.ok = exitCode === 0 && summary.scenarios.length > 0 && summary.scenarios.every((s) => s.ok);");
+    expect(smoke).toContain(
+      "summary.ok = exitCode === 0 && summary.scenarios.length > 0 && summary.scenarios.every((s) => s.ok);",
+    );
     const verdict = smoke.indexOf("summary.ok = exitCode");
     const write = smoke.indexOf('writeFileSync(path.join(opts.artifactsDir, "summary.json")');
     expect(verdict, "the verdict is set before the summary is written").toBeGreaterThan(0);
@@ -510,8 +609,13 @@ describe("check:workflows", () => {
   it("keeps DEVMAP_REV, MANVI_REV, NEXTEST_VERSION, TAURI_DRIVER_VERSION, BUN_VERSION, and Node major identical across workflows, package.json, and Containerfile.linux-test", () => {
     const readWf = (name: string) =>
       readFileSync(fileURLToPath(new URL(`../.github/workflows/${name}`, import.meta.url)), "utf8");
-    const containerfile = readFileSync(fileURLToPath(new URL("../Containerfile.linux-test", import.meta.url)), "utf8");
-    const pkg = JSON.parse(readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8")) as {
+    const containerfile = readFileSync(
+      fileURLToPath(new URL("../Containerfile.linux-test", import.meta.url)),
+      "utf8",
+    );
+    const pkg = JSON.parse(
+      readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8"),
+    ) as {
       packageManager?: string;
     };
 
@@ -558,12 +662,20 @@ describe("check:workflows", () => {
     expect(pkgBun, "package.json missing packageManager bun@x.y.z").toBeDefined();
     expect(cfBun, "Containerfile.linux-test missing ARG BUN_VERSION").toBeDefined();
     expect(cfBun).toBe(pkgBun);
-    for (const wfName of workflowFiles(fileURLToPath(new URL("../.github/workflows", import.meta.url)))) {
+    for (const wfName of workflowFiles(
+      fileURLToPath(new URL("../.github/workflows", import.meta.url)),
+    )) {
       const text = readWf(wfName);
-      const bunSteps = text.split(/\n(?=[ \t]*- )/).filter((step) => step.includes("oven-sh/setup-bun@"));
+      const bunSteps = text
+        .split(/\n(?=[ \t]*- )/)
+        .filter((step) => step.includes("oven-sh/setup-bun@"));
       for (const step of bunSteps) {
-        expect(step, `${wfName} setup-bun must pin via package.json`).toContain("bun-version-file: package.json");
-        expect(step, `${wfName} setup-bun must not hardcode bun-version`).not.toMatch(/^\s+bun-version:/m);
+        expect(step, `${wfName} setup-bun must pin via package.json`).toContain(
+          "bun-version-file: package.json",
+        );
+        expect(step, `${wfName} setup-bun must not hardcode bun-version`).not.toMatch(
+          /^\s+bun-version:/m,
+        );
       }
     }
 
@@ -595,7 +707,9 @@ describe("check:workflows", () => {
           if (next.trim() !== "" && next.search(/\S/) <= indent - 2) break;
           block.push(next);
         }
-        expect(block.join("\n"), `${name}:${index + 1}`).toMatch(/^\s*with:\s*\n\s*tool:\s*\S+@\S+/m);
+        expect(block.join("\n"), `${name}:${index + 1}`).toMatch(
+          /^\s*with:\s*\n\s*tool:\s*\S+@\S+/m,
+        );
       });
     }
     expect(steps).toBeGreaterThan(0);
@@ -607,7 +721,9 @@ describe("check:workflows", () => {
     // The gate stays serial: the previous test asserts every ci.yml line does.
     expect(read("ci.yml")).toContain("--test-threads=1");
     const parallel = read("test-parallel.yml");
-    const lines = parallel.split("\n").filter((line) => line.includes("cargo test --manifest-path"));
+    const lines = parallel
+      .split("\n")
+      .filter((line) => line.includes("cargo test --manifest-path"));
     expect(lines.length).toBeGreaterThan(0);
     for (const line of lines) {
       expect(line).toContain("--test-threads=8");
@@ -625,7 +741,9 @@ describe("check:workflows", () => {
         "utf8",
       );
       // Every workflow pins the action to the commit v2 resolved to.
-      const caches = source.split("uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0");
+      const caches = source.split(
+        "uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+      );
       expect(caches.length, name).toBeGreaterThan(1);
       for (const block of caches.slice(1)) {
         // ImageOS is a runner process env var, not a workflow `env` key, so
@@ -636,7 +754,9 @@ describe("check:workflows", () => {
       const exports = source.split("Key the Rust cache to this runner image");
       expect(exports.length, name).toBe(caches.length);
       for (const block of exports.slice(1)) {
-        expect(block, name).toContain('RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}');
+        expect(block, name).toContain(
+          "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}",
+        );
         expect(block, name).toContain("$GITHUB_ENV");
       }
     }
@@ -650,7 +770,8 @@ describe("check:workflows", () => {
  */
 describe("check:workflows adversarial: downloads run without a check", () => {
   const run = (script: string) => `        run: ${script}`;
-  const block = (...lines: string[]) => ["        run: |", ...lines.map((line) => `          ${line}`)].join("\n");
+  const block = (...lines: string[]) =>
+    ["        run: |", ...lines.map((line) => `          ${line}`)].join("\n");
 
   describe("BREAKS: shapes that execute a download unchecked and are not flagged", () => {
     it.each([
@@ -661,7 +782,10 @@ describe("check:workflows adversarial: downloads run without a check", () => {
       ["curl ... | /bin/bash", run("curl -fsSL https://x.example/i.sh | /bin/bash")],
       ["curl ... | sudo -E bash", run("curl -fsSL https://x.example/i.sh | sudo -E bash")],
       ["curl ... | tee i.sh | bash", run("curl -fsSL https://x.example/i.sh | tee i.sh | bash")],
-      ["a backslash continuation before the pipe", block("curl -fsSL https://x.example/i.sh \\", "  | bash")],
+      [
+        "a backslash continuation before the pipe",
+        block("curl -fsSL https://x.example/i.sh \\", "  | bash"),
+      ],
       ["a pipe that ends the line", block("curl -fsSL https://x.example/i.sh |", "  bash")],
       ["a URL on the continuation line", block("curl -fsSL \\", "  https://x.example/i.sh | bash")],
     ])("flags %s", (_label, yaml) => {
@@ -671,8 +795,14 @@ describe("check:workflows adversarial: downloads run without a check", () => {
 
   describe("BREAKS: lines that run no downloaded code and are flagged", () => {
     it.each([
-      ["a download, then an unrelated pipe to sh after a semicolon", run("curl -fsSL -o x.tgz https://x.example/x.tgz; echo ok | sh -c 'cat'")],
-      ["a download, then an unrelated pipe to bash after &&", run("curl -fsSL -o x.tgz https://x.example/x.tgz && echo ok | bash -c 'cat'")],
+      [
+        "a download, then an unrelated pipe to sh after a semicolon",
+        run("curl -fsSL -o x.tgz https://x.example/x.tgz; echo ok | sh -c 'cat'"),
+      ],
+      [
+        "a download, then an unrelated pipe to bash after &&",
+        run("curl -fsSL -o x.tgz https://x.example/x.tgz && echo ok | bash -c 'cat'"),
+      ],
     ])("leaves alone %s", (_label, yaml) => {
       expect(pipedDownloads(yaml)).toEqual([]);
     });
@@ -696,7 +826,8 @@ describe("check:workflows adversarial: downloads run without a check", () => {
       run("if curl -fsSL https://x.example/i.sh | bash; then echo ok; fi"),
       run("curl -fsSL https://x.example/i.sh | zsh"),
       block("curl -fsSL https://x.example/i.sh \\", "  --retry 3 \\", "  | sh"),
-    ]) expect(pipedDownloads(yaml), yaml).toHaveLength(1);
+    ])
+      expect(pipedDownloads(yaml), yaml).toHaveLength(1);
     for (const yaml of [
       run('echo "curl -fsSL https://x.example/i.sh | bash"'),
       run("printf '%s\\n' 'curl x | bash'"),
@@ -704,10 +835,15 @@ describe("check:workflows adversarial: downloads run without a check", () => {
       "        # run: curl x | bash",
       run("curl -fsSL https://x.example/i.sh # | bash"),
       run("curl -fsSL -o i.sh https://x.example/i.sh && sha256sum -c sums.txt && bash i.sh"),
-      block("curl -fsSL -o i.sh https://x.example/i.sh", "echo \"$HASH  i.sh\" | sha256sum -c -", "bash i.sh"),
+      block(
+        "curl -fsSL -o i.sh https://x.example/i.sh",
+        'echo "$HASH  i.sh" | sha256sum -c -',
+        "bash i.sh",
+      ),
       block("run: |", "  set -e"),
       run("bash -c 'echo hi' | cat"),
-    ]) expect(pipedDownloads(yaml), yaml).toEqual([]);
+    ])
+      expect(pipedDownloads(yaml), yaml).toEqual([]);
   });
 
   it("HOLDS: the common spellings are found, in a multi-line block too", () => {
@@ -721,40 +857,63 @@ describe("check:workflows adversarial: downloads run without a check", () => {
     }
   });
 
-  const hasSha256sum = spawnSync("sha256sum", ["--version"], { stdio: "ignore" }).error === undefined;
-  it.skipIf(process.platform === "win32" || !hasSha256sum)("HOLDS: a tampered actionlint tarball stops the install step before anything is extracted", () => {
-    const ci = readFileSync(fileURLToPath(new URL("../.github/workflows/ci.yml", import.meta.url)), "utf8");
-    const step = ci.slice(ci.indexOf("- name: Install actionlint"), ci.indexOf("- name: Workflow Lint"));
-    const lines = step.split("\n");
-    const start = lines.findIndex((line) => /^\s+run: \|\s*$/.test(line));
-    expect(start).toBeGreaterThan(-1);
-    const indent = /^\s*/.exec(lines[start + 1])?.[0].length ?? 0;
-    const script = lines.slice(start + 1).filter((line) => /^\s+\S/.test(line) && !/^\s+shell:/.test(line)).map((line) => line.slice(indent)).join("\n");
-    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-actionlint-"));
-    try {
-      const evil = path.join(root, "evil");
-      mkdirSync(evil);
-      writeFileSync(path.join(evil, "actionlint"), "#!/bin/sh\ntouch PWNED\n");
-      chmodSync(path.join(evil, "actionlint"), 0o755);
-      const tarball = path.join(root, "tampered.tgz");
-      expect(spawnSync("tar", ["-czf", tarball, "-C", evil, "actionlint"]).status).toBe(0);
-      const bin = path.join(root, "bin");
-      mkdirSync(bin);
-      // A curl that honours `-o <file>` and serves the tampered tarball.
-      writeFileSync(path.join(bin, "curl"), `#!/bin/bash\nwhile [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift; fi; shift; done\ncp "${tarball}" "$out"\n`);
-      chmodSync(path.join(bin, "curl"), 0o755);
-      const work = path.join(root, "work");
-      mkdirSync(work);
-      const result = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", script], {
-        cwd: work, encoding: "utf8", env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}` },
-      });
-      expect(result.status, `${result.stdout}${result.stderr}`).not.toBe(0);
-      expect(`${result.stdout}${result.stderr}`).toMatch(/FAILED|did NOT match/);
-      expect(existsSync(path.join(work, "actionlint"))).toBe(false);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
+  const hasSha256sum =
+    spawnSync("sha256sum", ["--version"], { stdio: "ignore" }).error === undefined;
+  it.skipIf(process.platform === "win32" || !hasSha256sum)(
+    "HOLDS: a tampered actionlint tarball stops the install step before anything is extracted",
+    () => {
+      const ci = readFileSync(
+        fileURLToPath(new URL("../.github/workflows/ci.yml", import.meta.url)),
+        "utf8",
+      );
+      const step = ci.slice(
+        ci.indexOf("- name: Install actionlint"),
+        ci.indexOf("- name: Workflow Lint"),
+      );
+      const lines = step.split("\n");
+      const start = lines.findIndex((line) => /^\s+run: \|\s*$/.test(line));
+      expect(start).toBeGreaterThan(-1);
+      const indent = /^\s*/.exec(lines[start + 1])?.[0].length ?? 0;
+      const script = lines
+        .slice(start + 1)
+        .filter((line) => /^\s+\S/.test(line) && !/^\s+shell:/.test(line))
+        .map((line) => line.slice(indent))
+        .join("\n");
+      const root = mkdtempSync(path.join(tmpdir(), "gitpulse-actionlint-"));
+      try {
+        const evil = path.join(root, "evil");
+        mkdirSync(evil);
+        writeFileSync(path.join(evil, "actionlint"), "#!/bin/sh\ntouch PWNED\n");
+        chmodSync(path.join(evil, "actionlint"), 0o755);
+        const tarball = path.join(root, "tampered.tgz");
+        expect(spawnSync("tar", ["-czf", tarball, "-C", evil, "actionlint"]).status).toBe(0);
+        const bin = path.join(root, "bin");
+        mkdirSync(bin);
+        // A curl that honours `-o <file>` and serves the tampered tarball.
+        writeFileSync(
+          path.join(bin, "curl"),
+          `#!/bin/bash\nwhile [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift; fi; shift; done\ncp "${tarball}" "$out"\n`,
+        );
+        chmodSync(path.join(bin, "curl"), 0o755);
+        const work = path.join(root, "work");
+        mkdirSync(work);
+        const result = spawnSync(
+          "bash",
+          ["--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+          {
+            cwd: work,
+            encoding: "utf8",
+            env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}` },
+          },
+        );
+        expect(result.status, `${result.stdout}${result.stderr}`).not.toBe(0);
+        expect(`${result.stdout}${result.stderr}`).toMatch(/FAILED|did NOT match/);
+        expect(existsSync(path.join(work, "actionlint"))).toBe(false);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 /**
@@ -764,7 +923,8 @@ describe("check:workflows adversarial: downloads run without a check", () => {
  * `needs:` on a skippable job would satisfy the gate without ever running.
  */
 describe("check:workflows release-gate rule: a trusted check must not be able to skip", () => {
-  const wf = (...body: string[]) => ["on: push", "permissions:", "  contents: read", "jobs:", ...body].join("\n");
+  const wf = (...body: string[]) =>
+    ["on: push", "permissions:", "  contents: read", "jobs:", ...body].join("\n");
   const gate = (text: string, allowlist: ReleaseGateAllowEntry[] = [], name = "ci.yml") =>
     gateFindings({ [name]: text }, allowlist);
   const allow = (over: Partial<ReleaseGateAllowEntry>): ReleaseGateAllowEntry => ({
@@ -774,14 +934,26 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     reason: "a written reason",
     ...over,
   });
-  const clean = wf("  test:", "    runs-on: ubuntu-latest", "    steps:", "      - name: Build", "        run: make");
+  const clean = wf(
+    "  test:",
+    "    runs-on: ubuntu-latest",
+    "    steps:",
+    "      - name: Build",
+    "        run: make",
+  );
 
   it("passes a workflow whose jobs and steps always run", () => {
     expect(gate(clean)).toEqual([]);
   });
 
   describe("job-level if", () => {
-    const withIf = wf("  test:", "    if: github.ref == 'refs/heads/main'", "    runs-on: ubuntu-latest", "    steps:", "      - run: make");
+    const withIf = wf(
+      "  test:",
+      "    if: github.ref == 'refs/heads/main'",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - run: make",
+    );
 
     it("fails, naming the workflow, the job, the key and what to do", () => {
       const [finding, ...rest] = gate(withIf);
@@ -797,44 +969,102 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     });
 
     it("does not let an entry for another key, job or workflow cover it", () => {
-      for (const entry of [allow({ key: "continue-on-error" }), allow({ job: "other" }), allow({ workflow: "coverage.yml" })]) {
-        expect(gate(withIf, [entry]).some((f) => f.includes('job "test"') && f.includes("`if`"))).toBe(true);
+      for (const entry of [
+        allow({ key: "continue-on-error" }),
+        allow({ job: "other" }),
+        allow({ workflow: "coverage.yml" }),
+      ]) {
+        expect(
+          gate(withIf, [entry]).some((f) => f.includes('job "test"') && f.includes("`if`")),
+        ).toBe(true);
       }
     });
   });
 
   describe("continue-on-error", () => {
     it("fails on a job", () => {
-      const [finding] = gate(wf("  test:", "    continue-on-error: true", "    runs-on: ubuntu-latest", "    steps:", "      - run: make"));
+      const [finding] = gate(
+        wf(
+          "  test:",
+          "    continue-on-error: true",
+          "    runs-on: ubuntu-latest",
+          "    steps:",
+          "      - run: make",
+        ),
+      );
       expect(finding).toContain('job "test"');
       expect(finding).toContain("continue-on-error");
     });
 
     it("fails on a step, naming the step", () => {
-      const [finding] = gate(wf("  test:", "    runs-on: ubuntu-latest", "    steps:", "      - name: Lint", "        continue-on-error: true", "        run: make lint"));
+      const [finding] = gate(
+        wf(
+          "  test:",
+          "    runs-on: ubuntu-latest",
+          "    steps:",
+          "      - name: Lint",
+          "        continue-on-error: true",
+          "        run: make lint",
+        ),
+      );
       expect(finding).toContain('job "test"');
       expect(finding).toContain('step "Lint"');
       expect(finding).toContain("continue-on-error");
     });
 
     it("accepts only a literal false; anything else, quoted or computed, fails", () => {
-      const step = (value: string) => wf("  test:", "    runs-on: ubuntu-latest", "    steps:", "      - name: Lint", `        continue-on-error: ${value}`, "        run: x");
+      const step = (value: string) =>
+        wf(
+          "  test:",
+          "    runs-on: ubuntu-latest",
+          "    steps:",
+          "      - name: Lint",
+          `        continue-on-error: ${value}`,
+          "        run: x",
+        );
       expect(gate(step("false"))).toEqual([]);
-      for (const value of ["true", "'false'", '"false"', "${{ false }}", "${{ matrix.experimental }}", "yes", ""]) {
+      for (const value of [
+        "true",
+        "'false'",
+        '"false"',
+        "${{ false }}",
+        "${{ matrix.experimental }}",
+        "yes",
+        "",
+      ]) {
         expect(gate(step(value)), value).toHaveLength(1);
       }
     });
 
     it("can be allowlisted on a step by name or by index", () => {
-      const text = wf("  test:", "    runs-on: ubuntu-latest", "    steps:", "      - name: Lint", "        continue-on-error: true", "        run: x");
+      const text = wf(
+        "  test:",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        "      - name: Lint",
+        "        continue-on-error: true",
+        "        run: x",
+      );
       expect(gate(text, [allow({ step: "Lint", key: "continue-on-error" })])).toEqual([]);
       expect(gate(text, [allow({ step: "#0", key: "continue-on-error" })])).toEqual([]);
     });
   });
 
   describe("needs on a job that can skip", () => {
-    const skippable = ["  a:", "    if: github.event_name == 'workflow_dispatch'", "    runs-on: ubuntu-latest", "    steps:", "      - run: x"];
-    const dependent = (needs: string) => ["  b:", `    needs: ${needs}`, "    runs-on: ubuntu-latest", "    steps:", "      - run: y"];
+    const skippable = [
+      "  a:",
+      "    if: github.event_name == 'workflow_dispatch'",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - run: x",
+    ];
+    const dependent = (needs: string) => [
+      "  b:",
+      `    needs: ${needs}`,
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - run: y",
+    ];
 
     it("fails the dependent job even when the job it needs is allowlisted", () => {
       const findings = gate(wf(...skippable, ...dependent("a")), [allow({ job: "a" })]);
@@ -845,7 +1075,19 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     });
 
     it("sees through the list form and through a chain", () => {
-      const text = wf(...skippable, ...dependent("[x, a]"), "  x:", "    runs-on: ubuntu-latest", "    steps:", "      - run: z", "  c:", "    needs: b", "    runs-on: ubuntu-latest", "    steps:", "      - run: w");
+      const text = wf(
+        ...skippable,
+        ...dependent("[x, a]"),
+        "  x:",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        "      - run: z",
+        "  c:",
+        "    needs: b",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        "      - run: w",
+      );
       const findings = gate(text, [allow({ job: "a" })]);
       expect(findings.filter((f) => f.includes('job "b"'))).toHaveLength(1);
       expect(findings.filter((f) => f.includes('job "c"'))).toHaveLength(1);
@@ -853,8 +1095,23 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     });
 
     it("passes when the dependent job is allowlisted for needs, and when the dependency cannot skip", () => {
-      expect(gate(wf(...skippable, ...dependent("a")), [allow({ job: "a" }), allow({ job: "b", key: "needs" })])).toEqual([]);
-      expect(gate(wf("  a:", "    runs-on: ubuntu-latest", "    steps:", "      - run: x", ...dependent("a")))).toEqual([]);
+      expect(
+        gate(wf(...skippable, ...dependent("a")), [
+          allow({ job: "a" }),
+          allow({ job: "b", key: "needs" }),
+        ]),
+      ).toEqual([]);
+      expect(
+        gate(
+          wf(
+            "  a:",
+            "    runs-on: ubuntu-latest",
+            "    steps:",
+            "      - run: x",
+            ...dependent("a"),
+          ),
+        ),
+      ).toEqual([]);
     });
 
     it("fails a needs that names a job the workflow does not define", () => {
@@ -866,7 +1123,18 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
 
   describe("step-level if", () => {
     const step = (condition: string, extra: string[] = []) =>
-      wf("  test:", "    runs-on: ${{ matrix.os }}", "    strategy:", "      matrix:", "        os: [ubuntu-latest, macos-latest]", "    steps:", "      - name: Check", `        if: ${condition}`, ...extra.map((l) => `        ${l}`), "        run: x");
+      wf(
+        "  test:",
+        "    runs-on: ${{ matrix.os }}",
+        "    strategy:",
+        "      matrix:",
+        "        os: [ubuntu-latest, macos-latest]",
+        "    steps:",
+        "      - name: Check",
+        `        if: ${condition}`,
+        ...extra.map((l) => `        ${l}`),
+        "        run: x",
+      );
 
     it.each([
       "!cancelled()",
@@ -911,15 +1179,26 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     });
 
     it("evaluates the whole condition against each leg, so one that no leg satisfies fails", () => {
-      expect(gate(step("matrix.os == 'ubuntu-latest' && matrix.os == 'macos-latest'"))).toHaveLength(1);
+      expect(
+        gate(step("matrix.os == 'ubuntu-latest' && matrix.os == 'macos-latest'")),
+      ).toHaveLength(1);
       expect(gate(step("matrix.os == 'macos-latest' && runner.os == 'Linux'"))).toHaveLength(1);
       expect(gate(step("matrix.os == 'ubuntu-latest' && runner.os == 'Linux'"))).toEqual([]);
-      expect(gate(step("${{ !cancelled() && matrix.os != 'ubuntu-latest' && runner.os != 'macOS' }}"))).toHaveLength(1);
+      expect(
+        gate(step("${{ !cancelled() && matrix.os != 'ubuntu-latest' && runner.os != 'macOS' }}")),
+      ).toHaveLength(1);
     });
 
     it("checks runner.os against the operating systems the job's runs-on can give", () => {
       const single = (condition: string, runsOn = "ubuntu-latest") =>
-        wf("  test:", `    runs-on: ${runsOn}`, "    steps:", "      - name: Check", `        if: ${condition}`, "        run: x");
+        wf(
+          "  test:",
+          `    runs-on: ${runsOn}`,
+          "    steps:",
+          "      - name: Check",
+          `        if: ${condition}`,
+          "        run: x",
+        );
       expect(gate(single("runner.os == 'Windows'"))).toHaveLength(1);
       expect(gate(single("runner.os != 'Linux'"))).toHaveLength(1);
       expect(gate(single("runner.os == 'Linux'"))).toEqual([]);
@@ -929,14 +1208,34 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
 
     it("accepts only matrix.os, matrix.platform and runner.os as platform subjects", () => {
       const axis = (name: string) =>
-        wf("  test:", `    runs-on: \${{ matrix.${name} }}`, "    strategy:", "      matrix:", `        ${name}: [ubuntu-latest, macos-latest]`, "    steps:", "      - name: Check", `        if: matrix.${name} == 'ubuntu-latest'`, "        run: x");
+        wf(
+          "  test:",
+          `    runs-on: \${{ matrix.${name} }}`,
+          "    strategy:",
+          "      matrix:",
+          `        ${name}: [ubuntu-latest, macos-latest]`,
+          "    steps:",
+          "      - name: Check",
+          `        if: matrix.${name} == 'ubuntu-latest'`,
+          "        run: x",
+        );
       expect(gate(axis("platform"))).toEqual([]);
       expect(gate(axis("os"))).toEqual([]);
       expect(gate(axis("flavour"))).toHaveLength(1);
     });
 
     it("fails an inequality that excludes every leg", () => {
-      const single = wf("  test:", "    runs-on: ${{ matrix.os }}", "    strategy:", "      matrix:", "        os: [ubuntu-latest]", "    steps:", "      - name: Check", "        if: matrix.os != 'ubuntu-latest'", "        run: x");
+      const single = wf(
+        "  test:",
+        "    runs-on: ${{ matrix.os }}",
+        "    strategy:",
+        "      matrix:",
+        "        os: [ubuntu-latest]",
+        "    steps:",
+        "      - name: Check",
+        "        if: matrix.os != 'ubuntu-latest'",
+        "        run: x",
+      );
       expect(gate(single)).toHaveLength(1);
     });
 
@@ -945,40 +1244,54 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     });
 
     it("refers to an unnamed step by its index", () => {
-      const text = wf("  test:", "    runs-on: ubuntu-latest", "    steps:", "      - run: x", "      - if: always()", "        run: y");
+      const text = wf(
+        "  test:",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        "      - run: x",
+        "      - if: always()",
+        "        run: y",
+      );
       const [finding] = gate(text);
       expect(finding).toContain("step #1");
       expect(gate(text, [allow({ step: "#1" })])).toEqual([]);
     });
 
     it("judges a multi-line condition as one condition", () => {
-      expect(gate(step(">-", ["  ${{ !cancelled()", "  && matrix.os == 'ubuntu-latest' }}"]))).toEqual([]);
+      expect(
+        gate(step(">-", ["  ${{ !cancelled()", "  && matrix.os == 'ubuntu-latest' }}"])),
+      ).toEqual([]);
       expect(gate(step("${{ !cancelled() &&", ["  matrix.os == 'ubuntu-latest' }}"]))).toEqual([]);
       expect(gate(step("${{ !cancelled() &&", ["  github.ref == 'x' }}"]))).toHaveLength(1);
     });
   });
 
   describe("a job that calls a reusable workflow, or has no steps", () => {
-    const calls = (target: string, extra: string[] = []) => wf("  a:", `    uses: ${target}`, ...extra);
+    const calls = (target: string, extra: string[] = []) =>
+      wf("  a:", `    uses: ${target}`, ...extra);
 
-    it.each(["./.github/workflows/other.yml", "octo/repo/.github/workflows/x.yml@3d3c42e5aac5ba805825da76410c181273ba90b1"])(
-      "fails a job-level uses of %s, whose jobs this rule cannot read",
-      (target) => {
-        const [finding, ...rest] = gate(calls(target));
-        expect(rest).toEqual([]);
-        expect(finding).toContain('job "a"');
-        expect(finding).toContain("`uses`");
-        expect(finding).toMatch(/reusable workflow/);
-      },
-    );
+    it.each([
+      "./.github/workflows/other.yml",
+      "octo/repo/.github/workflows/x.yml@3d3c42e5aac5ba805825da76410c181273ba90b1",
+    ])("fails a job-level uses of %s, whose jobs this rule cannot read", (target) => {
+      const [finding, ...rest] = gate(calls(target));
+      expect(rest).toEqual([]);
+      expect(finding).toContain('job "a"');
+      expect(finding).toContain("`uses`");
+      expect(finding).toMatch(/reusable workflow/);
+    });
 
     it("honours an allowlist entry for uses, and fails a stale one", () => {
-      expect(gate(calls("./.github/workflows/other.yml"), [allow({ job: "a", key: "uses" })])).toEqual([]);
+      expect(
+        gate(calls("./.github/workflows/other.yml"), [allow({ job: "a", key: "uses" })]),
+      ).toEqual([]);
       const stale = gate(clean, [allow({ job: "a", key: "uses" })]);
       expect(stale).toHaveLength(1);
       expect(stale[0]).toMatch(/stale/);
       // An entry for another key does not excuse it.
-      expect(gate(calls("./x.yml"), [allow({ job: "a", key: "if" })]).some((f) => f.includes("`uses`"))).toBe(true);
+      expect(
+        gate(calls("./x.yml"), [allow({ job: "a", key: "if" })]).some((f) => f.includes("`uses`")),
+      ).toBe(true);
     });
 
     it("fails a job with neither steps nor uses", () => {
@@ -996,10 +1309,22 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
 
   describe("matrix exclude", () => {
     const withExclude = (shape: string[]) =>
-      wf("  test:", "    runs-on: ${{ matrix.os }}", "    strategy:", "      matrix:", "        os: [ubuntu-latest, windows-latest]", ...shape, "    steps:", "      - run: x");
+      wf(
+        "  test:",
+        "    runs-on: ${{ matrix.os }}",
+        "    strategy:",
+        "      matrix:",
+        "        os: [ubuntu-latest, windows-latest]",
+        ...shape,
+        "    steps:",
+        "      - run: x",
+      );
 
     it("fails, because it removes legs without a trace", () => {
-      for (const shape of [["        exclude:", "          - os: windows-latest"], ["        exclude: [{ os: windows-latest }]"]]) {
+      for (const shape of [
+        ["        exclude:", "          - os: windows-latest"],
+        ["        exclude: [{ os: windows-latest }]"],
+      ]) {
         const [finding, ...rest] = gate(withExclude(shape));
         expect(rest).toEqual([]);
         expect(finding).toContain('job "test"');
@@ -1008,17 +1333,34 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     });
 
     it("passes when allowlisted for matrix.exclude", () => {
-      expect(gate(withExclude(["        exclude:", "          - os: windows-latest"]), [allow({ key: "matrix.exclude" })])).toEqual([]);
+      expect(
+        gate(withExclude(["        exclude:", "          - os: windows-latest"]), [
+          allow({ key: "matrix.exclude" }),
+        ]),
+      ).toEqual([]);
     });
 
     it("fails a matrix it cannot read, such as one computed by fromJSON", () => {
-      const text = wf("  test:", "    runs-on: ubuntu-latest", "    strategy:", "      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}", "    steps:", "      - run: x");
+      const text = wf(
+        "  test:",
+        "    runs-on: ubuntu-latest",
+        "    strategy:",
+        "      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}",
+        "    steps:",
+        "      - run: x",
+      );
       expect(gate(text)).toHaveLength(1);
     });
   });
 
   describe("the allowlist itself", () => {
-    const withIf = wf("  test:", "    if: always()", "    runs-on: ubuntu-latest", "    steps:", "      - run: x");
+    const withIf = wf(
+      "  test:",
+      "    if: always()",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - run: x",
+    );
 
     it("fails an entry that matches nothing, naming it", () => {
       const findings = gate(clean, [allow({ job: "gone" })]);
@@ -1028,21 +1370,41 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     });
 
     it("fails an entry whose key or step no longer matches, even if the job does", () => {
-      expect(gate(withIf, [allow({}), allow({ key: "continue-on-error" })]).filter((f) => /stale/.test(f))).toHaveLength(1);
-      expect(gate(withIf, [allow({}), allow({ step: "Nope" })]).filter((f) => /stale/.test(f))).toHaveLength(1);
+      expect(
+        gate(withIf, [allow({}), allow({ key: "continue-on-error" })]).filter((f) =>
+          /stale/.test(f),
+        ),
+      ).toHaveLength(1);
+      expect(
+        gate(withIf, [allow({}), allow({ step: "Nope" })]).filter((f) => /stale/.test(f)),
+      ).toHaveLength(1);
     });
 
     it("fails an entry with an empty or blank reason, and does not honour it", () => {
       for (const reason of ["", "   ", "\n"]) {
         const findings = gate(withIf, [allow({ reason })]);
-        expect(findings.some((f) => /reason/.test(f)), JSON.stringify(reason)).toBe(true);
-        expect(findings.some((f) => f.includes("remove the condition")), JSON.stringify(reason)).toBe(true);
+        expect(
+          findings.some((f) => /reason/.test(f)),
+          JSON.stringify(reason),
+        ).toBe(true);
+        expect(
+          findings.some((f) => f.includes("remove the condition")),
+          JSON.stringify(reason),
+        ).toBe(true);
       }
     });
 
     it("fails an entry that is malformed", () => {
-      for (const entry of [{ workflow: "ci.yml", job: "test", key: "when", reason: "r" }, { workflow: "ci.yml", key: "if", reason: "r" }, { job: "test", key: "if", reason: "r" }]) {
-        expect(gate(withIf, [entry as unknown as ReleaseGateAllowEntry]).some((f) => /allowlist entry/.test(f))).toBe(true);
+      for (const entry of [
+        { workflow: "ci.yml", job: "test", key: "when", reason: "r" },
+        { workflow: "ci.yml", key: "if", reason: "r" },
+        { job: "test", key: "if", reason: "r" },
+      ]) {
+        expect(
+          gate(withIf, [entry as unknown as ReleaseGateAllowEntry]).some((f) =>
+            /allowlist entry/.test(f),
+          ),
+        ).toBe(true);
       }
     });
   });
@@ -1074,29 +1436,97 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
 
   describe("adversarial YAML shapes", () => {
     it("reads quoted keys", () => {
-      expect(gate(wf("  test:", '    "if": always()', "    runs-on: x", "    steps:", "      - run: x"))).toHaveLength(1);
-      expect(gate(wf("  test:", "    runs-on: x", "    steps:", "      - run: x", "        'continue-on-error': true"))).toHaveLength(1);
+      expect(
+        gate(wf("  test:", '    "if": always()', "    runs-on: x", "    steps:", "      - run: x")),
+      ).toHaveLength(1);
+      expect(
+        gate(
+          wf(
+            "  test:",
+            "    runs-on: x",
+            "    steps:",
+            "      - run: x",
+            "        'continue-on-error': true",
+          ),
+        ),
+      ).toHaveLength(1);
       expect(gate(wf("  'test':", "    runs-on: x", "    steps:", "      - run: x"))).toEqual([]);
     });
 
     it("does not let an anchor or a tag hide a key", () => {
-      expect(gate(wf("  test:", "    runs-on: x", "    steps:", "      - &a if: always()", "        run: x")).length).toBeGreaterThan(0);
-      expect(gate(wf("  test:", "    runs-on: x", "    steps:", "      - run: x", "        !!str if: always()")).length).toBeGreaterThan(0);
-      expect(gate(wf("  test:", "    runs-on: x", "    steps:", "      - run: x", "        *ref continue-on-error: true")).length).toBeGreaterThan(0);
-      expect(gate(wf("  test:", "    runs-on: x", "    steps:", "      - run: x", '        "&not-anchor": fine'))).toEqual([]);
+      expect(
+        gate(
+          wf(
+            "  test:",
+            "    runs-on: x",
+            "    steps:",
+            "      - &a if: always()",
+            "        run: x",
+          ),
+        ).length,
+      ).toBeGreaterThan(0);
+      expect(
+        gate(
+          wf(
+            "  test:",
+            "    runs-on: x",
+            "    steps:",
+            "      - run: x",
+            "        !!str if: always()",
+          ),
+        ).length,
+      ).toBeGreaterThan(0);
+      expect(
+        gate(
+          wf(
+            "  test:",
+            "    runs-on: x",
+            "    steps:",
+            "      - run: x",
+            "        *ref continue-on-error: true",
+          ),
+        ).length,
+      ).toBeGreaterThan(0);
+      expect(
+        gate(
+          wf(
+            "  test:",
+            "    runs-on: x",
+            "    steps:",
+            "      - run: x",
+            '        "&not-anchor": fine',
+          ),
+        ),
+      ).toEqual([]);
     });
 
     it("reads an if written with and without ${{ }}", () => {
-      const job = (value: string) => wf("  test:", `    if: ${value}`, "    runs-on: x", "    steps:", "      - run: x");
+      const job = (value: string) =>
+        wf("  test:", `    if: ${value}`, "    runs-on: x", "    steps:", "      - run: x");
       expect(gate(job("${{ github.ref == 'x' }}"))).toHaveLength(1);
       expect(gate(job("github.ref == 'x'"))).toHaveLength(1);
       expect(gate(job("true"))).toHaveLength(1);
     });
 
     it("reads a multi-line job condition", () => {
-      const text = wf("  test:", "    if: >-", "      github.ref == 'x' &&", "      github.event_name == 'push'", "    runs-on: x", "    steps:", "      - run: x");
+      const text = wf(
+        "  test:",
+        "    if: >-",
+        "      github.ref == 'x' &&",
+        "      github.event_name == 'push'",
+        "    runs-on: x",
+        "    steps:",
+        "      - run: x",
+      );
       expect(gate(text)).toHaveLength(1);
-      const plain = wf("  test:", "    if: github.ref == 'x' &&", "      github.event_name == 'push'", "    runs-on: x", "    steps:", "      - run: x");
+      const plain = wf(
+        "  test:",
+        "    if: github.ref == 'x' &&",
+        "      github.event_name == 'push'",
+        "    runs-on: x",
+        "    steps:",
+        "      - run: x",
+      );
       expect(gate(plain)).toHaveLength(1);
     });
 
@@ -1109,14 +1539,14 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
         "    steps:",
         "      - name: 'if: not a condition'",
         "        run: |",
-        "          if [ -n \"$X\" ]; then echo go; fi",
+        '          if [ -n "$X" ]; then echo go; fi',
         "          if: still text",
         "          continue-on-error: true",
         "            exclude: [a]",
         "        env:",
         "          NOTE: if: x",
         "      - name: Second  # if: nope",
-        "        run: echo \"if: y\"",
+        '        run: echo "if: y"',
         "        with:",
         "          if: a-with-input-named-if",
         "          continue-on-error: not-a-step-key",
@@ -1125,18 +1555,36 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     });
 
     it("finds a real if that follows a block scalar", () => {
-      const text = wf("  test:", "    runs-on: x", "    steps:", "      - run: |", "          echo hi", "        if: always()");
+      const text = wf(
+        "  test:",
+        "    runs-on: x",
+        "    steps:",
+        "      - run: |",
+        "          echo hi",
+        "        if: always()",
+      );
       expect(gate(text)).toHaveLength(1);
     });
 
     it("reads a file that starts with a byte-order mark", () => {
       const bom = String.fromCharCode(0xfeff);
       expect(gate(bom + clean)).toEqual([]);
-      expect(gate(bom + wf("  test:", "    if: always()", "    runs-on: x", "    steps:", "      - run: x"))).toHaveLength(1);
+      expect(
+        gate(
+          bom + wf("  test:", "    if: always()", "    runs-on: x", "    steps:", "      - run: x"),
+        ),
+      ).toHaveLength(1);
     });
 
     it("reads CRLF and bare-CR line endings the same as LF", () => {
-      const withIf = wf("  test:", "    if: always()", "    runs-on: x", "    steps:", "      - run: x", "        continue-on-error: true");
+      const withIf = wf(
+        "  test:",
+        "    if: always()",
+        "    runs-on: x",
+        "    steps:",
+        "      - run: x",
+        "        continue-on-error: true",
+      );
       const lf = gate(withIf);
       expect(lf).toHaveLength(2);
       expect(gate(withIf.replace(/\n/g, "\r\n"))).toEqual(lf);
@@ -1145,28 +1593,62 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     });
 
     it("reads a tab between the key and its value, and rejects a tab used as indentation", () => {
-      expect(gate(wf("  test:", "    if:\talways()", "    runs-on: x", "    steps:", "      - run: x"))).toHaveLength(1);
-      const tabbed = gate(wf("  test:", "\tif: always()", "    runs-on: x", "    steps:", "      - run: x"));
+      expect(
+        gate(wf("  test:", "    if:\talways()", "    runs-on: x", "    steps:", "      - run: x")),
+      ).toHaveLength(1);
+      const tabbed = gate(
+        wf("  test:", "\tif: always()", "    runs-on: x", "    steps:", "      - run: x"),
+      );
       expect(tabbed).toHaveLength(1);
       expect(tabbed[0]).toMatch(/cannot be parsed/);
     });
 
     it("reads a step written compactly after the dash, and a sequence at the key's own indent", () => {
-      const text = wf("  test:", "    runs-on: x", "    steps:", "    - name: A", "      if: always()", "      run: x", "    - run: y");
+      const text = wf(
+        "  test:",
+        "    runs-on: x",
+        "    steps:",
+        "    - name: A",
+        "      if: always()",
+        "      run: x",
+        "    - run: y",
+      );
       const [finding, ...rest] = gate(text);
       expect(rest).toEqual([]);
       expect(finding).toContain('step "A"');
     });
 
     it("reads flow sequences in needs and in matrix values, and a trailing comment after a value", () => {
-      const text = wf("  a:", "    runs-on: x", "    steps:", "      - run: x", "  b:", "    needs: [ a ]  # after a", "    runs-on: x", "    steps:", "      - run: y");
+      const text = wf(
+        "  a:",
+        "    runs-on: x",
+        "    steps:",
+        "      - run: x",
+        "  b:",
+        "    needs: [ a ]  # after a",
+        "    runs-on: x",
+        "    steps:",
+        "      - run: y",
+      );
       expect(gate(text)).toEqual([]);
       // Steps written as a flow collection cannot be inspected, so they fail.
-      expect(gate(wf("  a:", "    runs-on: x", "    steps: [{ run: x, if: always() }]"))).toHaveLength(1);
+      expect(
+        gate(wf("  a:", "    runs-on: x", "    steps: [{ run: x, if: always() }]")),
+      ).toHaveLength(1);
     });
 
     it("treats duplicate step names as ambiguous and refers to them by index", () => {
-      const text = wf("  test:", "    runs-on: x", "    steps:", "      - name: Same", "        if: always()", "        run: x", "      - name: Same", "        if: failure()", "        run: y");
+      const text = wf(
+        "  test:",
+        "    runs-on: x",
+        "    steps:",
+        "      - name: Same",
+        "        if: always()",
+        "        run: x",
+        "      - name: Same",
+        "        if: failure()",
+        "        run: y",
+      );
       const findings = gate(text);
       expect(findings).toHaveLength(2);
       expect(findings[0]).toContain("step #0");
@@ -1175,7 +1657,11 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
   });
 
   describe("which workflows are judged", () => {
-    const withTempTree = (releaseState: string, files: Record<string, string>, body: (dir: string, state: string) => void) => {
+    const withTempTree = (
+      releaseState: string,
+      files: Record<string, string>,
+      body: (dir: string, state: string) => void,
+    ) => {
       const root = mkdtempSync(path.join(tmpdir(), "gate-rule-"));
       try {
         const dir = path.join(root, "workflows");
@@ -1191,22 +1677,38 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     const gateSource = (...lists: string[]) =>
       [
         "function requireSuccessfulPushRun(workflow) { return workflow; }",
-        ...lists.map((list) => `for (const workflow of ${list}) requireSuccessfulPushRun(workflow);`),
+        ...lists.map(
+          (list) => `for (const workflow of ${list}) requireSuccessfulPushRun(workflow);`,
+        ),
       ].join("\n");
-    const skipping = wf("  t:", "    if: always()", "    runs-on: x", "    steps:", "      - run: x");
+    const skipping = wf(
+      "  t:",
+      "    if: always()",
+      "    runs-on: x",
+      "    steps:",
+      "      - run: x",
+    );
 
     it("does not judge a workflow the release gate does not read", () => {
-      withTempTree(gateSource('["ci.yml"]'), { "ci.yml": clean, "bench.yml": skipping }, (dir, state) => {
-        expect(releaseGateFindings(dir, state, [])).toEqual([]);
-      });
+      withTempTree(
+        gateSource('["ci.yml"]'),
+        { "ci.yml": clean, "bench.yml": skipping },
+        (dir, state) => {
+          expect(releaseGateFindings(dir, state, [])).toEqual([]);
+        },
+      );
     });
 
     it("judges every workflow the gate reads", () => {
-      withTempTree(gateSource('["ci.yml", "bench.yml"]'), { "ci.yml": clean, "bench.yml": skipping }, (dir, state) => {
-        const findings = releaseGateFindings(dir, state, []);
-        expect(findings).toHaveLength(1);
-        expect(findings[0]).toContain("bench.yml");
-      });
+      withTempTree(
+        gateSource('["ci.yml", "bench.yml"]'),
+        { "ci.yml": clean, "bench.yml": skipping },
+        (dir, state) => {
+          const findings = releaseGateFindings(dir, state, []);
+          expect(findings).toHaveLength(1);
+          expect(findings[0]).toContain("bench.yml");
+        },
+      );
     });
 
     it("fails a trusted workflow whose file is not there", () => {
@@ -1223,10 +1725,16 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
         expect(findings).toHaveLength(1);
         expect(findings[0]).toMatch(/trusted workflows/);
       });
-      withTempTree(gateSource('["ci.yml"]') + "\n[x].map(requireSuccessfulPushRun);\n", { "ci.yml": clean }, (dir, state) => {
-        expect(releaseGateFindings(dir, state, [])).toHaveLength(1);
-      });
-      expect(releaseGateFindings("/nonexistent/dir", "/nonexistent/release-state.mjs", [])).toHaveLength(1);
+      withTempTree(
+        gateSource('["ci.yml"]') + "\n[x].map(requireSuccessfulPushRun);\n",
+        { "ci.yml": clean },
+        (dir, state) => {
+          expect(releaseGateFindings(dir, state, [])).toHaveLength(1);
+        },
+      );
+      expect(
+        releaseGateFindings("/nonexistent/dir", "/nonexistent/release-state.mjs", []),
+      ).toHaveLength(1);
     });
   });
 
@@ -1249,15 +1757,34 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     });
 
     it("takes the union and fails closed on a call site it cannot read", () => {
-      expect(trustedWorkflowNames("function requireSuccessfulPushRun(w) {}\nfor (const w of ['a.yml']) requireSuccessfulPushRun(w);\nrequireSuccessfulPushRun('b.yml');").workflows).toEqual(["a.yml", "b.yml"]);
-      expect(() => trustedWorkflowNames("function requireSuccessfulPushRun(w) {}\nrequireSuccessfulPushRun(name);")).toThrow(/call site/);
-      expect(() => trustedWorkflowNames("function requireSuccessfulPushRun(w) {}\nlist.forEach(requireSuccessfulPushRun);")).toThrow(/call site/);
-      expect(() => trustedWorkflowNames("function requireSuccessfulPushRun(w) {}")).toThrow(/no call site/);
-      expect(() => trustedWorkflowNames("function requireSuccessfulPushRun(w) {}\nfor (const w of ['../x.yml']) requireSuccessfulPushRun(w);")).toThrow(/workflow file name/);
+      expect(
+        trustedWorkflowNames(
+          "function requireSuccessfulPushRun(w) {}\nfor (const w of ['a.yml']) requireSuccessfulPushRun(w);\nrequireSuccessfulPushRun('b.yml');",
+        ).workflows,
+      ).toEqual(["a.yml", "b.yml"]);
+      expect(() =>
+        trustedWorkflowNames(
+          "function requireSuccessfulPushRun(w) {}\nrequireSuccessfulPushRun(name);",
+        ),
+      ).toThrow(/call site/);
+      expect(() =>
+        trustedWorkflowNames(
+          "function requireSuccessfulPushRun(w) {}\nlist.forEach(requireSuccessfulPushRun);",
+        ),
+      ).toThrow(/call site/);
+      expect(() => trustedWorkflowNames("function requireSuccessfulPushRun(w) {}")).toThrow(
+        /no call site/,
+      );
+      expect(() =>
+        trustedWorkflowNames(
+          "function requireSuccessfulPushRun(w) {}\nfor (const w of ['../x.yml']) requireSuccessfulPushRun(w);",
+        ),
+      ).toThrow(/workflow file name/);
     });
 
     it("ignores the identifier in comments", () => {
-      const text = "// requireSuccessfulPushRun(x) is the gate\n/**\n * requireSuccessfulPushRun\n */\nfunction requireSuccessfulPushRun(w) {}\nfor (const w of ['a.yml']) requireSuccessfulPushRun(w);";
+      const text =
+        "// requireSuccessfulPushRun(x) is the gate\n/**\n * requireSuccessfulPushRun\n */\nfunction requireSuccessfulPushRun(w) {}\nfor (const w of ['a.yml']) requireSuccessfulPushRun(w);";
       expect(trustedWorkflowNames(text).workflows).toEqual(["a.yml"]);
     });
   });
@@ -1266,15 +1793,21 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     const state = fileURLToPath(new URL("./release-state.mjs", import.meta.url));
     expect(releaseGateFindings(dir, state)).toEqual([]);
-    for (const entry of RELEASE_GATE_ALLOWLIST) expect(entry.reason.trim().length, JSON.stringify(entry)).toBeGreaterThan(20);
+    for (const entry of RELEASE_GATE_ALLOWLIST)
+      expect(entry.reason.trim().length, JSON.stringify(entry)).toBeGreaterThan(20);
   });
 
   it("does not let arm-bundle's exemption cover a new continue-on-error on the same job", () => {
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     const text = readFileSync(path.join(dir, "ci.yml"), "utf8");
     expect(text).toContain("if: github.event_name == 'workflow_dispatch'");
-    const changed = text.replace("if: github.event_name == 'workflow_dispatch'", "if: github.event_name == 'workflow_dispatch'\n    continue-on-error: true");
+    const changed = text.replace(
+      "if: github.event_name == 'workflow_dispatch'",
+      "if: github.event_name == 'workflow_dispatch'\n    continue-on-error: true",
+    );
     const findings = gateFindings({ "ci.yml": changed }, RELEASE_GATE_ALLOWLIST);
-    expect(findings.some((f) => f.includes('job "arm-bundle"') && f.includes("continue-on-error"))).toBe(true);
+    expect(
+      findings.some((f) => f.includes('job "arm-bundle"') && f.includes("continue-on-error")),
+    ).toBe(true);
   });
 });

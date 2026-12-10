@@ -83,8 +83,7 @@ export function filterWorkRows(
 ): WorkRow[] {
   const needle = query.trim().toLowerCase();
   return rows.filter(
-    (row) =>
-      rowInFacet(row, facet) && (needle === "" || rowSearchText(row).includes(needle)),
+    (row) => rowInFacet(row, facet) && (needle === "" || rowSearchText(row).includes(needle)),
   );
 }
 

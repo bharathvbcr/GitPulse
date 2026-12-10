@@ -22,7 +22,12 @@
   import type { TrustPreview } from "../repos/repositoryTrust";
   import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
   import { announceTrustExtended, trustGranted } from "../repos/trustExtension";
-  import { INERT_BANNER_TEXT, trustInertRepository, trustNoticeKind, type TrustNoticeKind } from "../repos/trustNotice";
+  import {
+    INERT_BANNER_TEXT,
+    trustInertRepository,
+    trustNoticeKind,
+    type TrustNoticeKind,
+  } from "../repos/trustNotice";
 
   /**
    * Set when this repository was approved before the repository became the
@@ -53,7 +58,12 @@
       if (!granted || granted.count === seenGrant) return;
       seenGrant = granted.count;
       const repo = $currentRepoPath;
-      if (!repo || identityKey(granted.path, { caseInsensitive: isCaseInsensitiveFs() }) !== identityKey(repo, { caseInsensitive: isCaseInsensitiveFs() })) return;
+      if (
+        !repo ||
+        identityKey(granted.path, { caseInsensitive: isCaseInsensitiveFs() }) !==
+          identityKey(repo, { caseInsensitive: isCaseInsensitiveFs() })
+      )
+        return;
       const wasOffering = notice !== "none";
       void loadTrustScope(repo);
       if (wasOffering) void repoStore.hydrateFacet(repo, "all");
@@ -117,7 +127,9 @@
         class="gp-btn mt-1"
         data-variant="ghost"
         data-size="sm"
-      >Trust this repository</button>
+      >
+        Trust this repository
+      </button>
     </div>
   </div>
 {:else if notice === "extend"}
@@ -125,8 +137,8 @@
     <AlertTriangle size={11} class="shrink-0 mt-px" style="color: var(--gp-notice-ink)" />
     <div class="min-w-0 flex-1">
       <p class="text-meta leading-snug">
-        This repository was approved before Waylode covered worktrees, so only its main
-        checkout can be read. The others are left out of comparisons and collision checks.
+        This repository was approved before Waylode covered worktrees, so only its main checkout can
+        be read. The others are left out of comparisons and collision checks.
       </p>
       <button
         type="button"
@@ -134,7 +146,9 @@
         class="gp-btn mt-1"
         data-variant="ghost"
         data-size="sm"
-      >Extend trust to every worktree</button>
+      >
+        Extend trust to every worktree
+      </button>
     </div>
   </div>
 {/if}

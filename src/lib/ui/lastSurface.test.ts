@@ -75,7 +75,8 @@ describe("createLastSurface", () => {
         listeners.get(type)?.delete(handler);
       },
       fire(type: string, target: unknown) {
-        for (const handler of [...(listeners.get(type) ?? [])]) handler({ target } as unknown as Event);
+        for (const handler of [...(listeners.get(type) ?? [])])
+          handler({ target } as unknown as Event);
       },
       count: () => [...listeners.values()].reduce((sum, set) => sum + set.size, 0),
     };

@@ -23,7 +23,13 @@
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { copyText } from "../desktop/clipboard";
   import { portal } from "../dom/portal";
-  import { popover, restoreFocusTo, type DismissReason, type PopoverOptions, popoverExit } from "../ui/popover";
+  import {
+    popover,
+    restoreFocusTo,
+    type DismissReason,
+    type PopoverOptions,
+    popoverExit,
+  } from "../ui/popover";
   import { LAYERS } from "../ui/layers";
   import { describeFailure } from "../ui/copy/describeFailure";
   import SettingSegment from "./SettingSegment.svelte";
@@ -118,9 +124,7 @@
   const scopeSelectable = $derived(stagedCount > 0 && stagedCount < dirtyCount);
   const scope = $derived<"staged" | "all">(scopeSelectable ? (scopeChoice ?? "staged") : "all");
 
-  const activeFiles = $derived(
-    scope === "staged" ? statuses.filter((s) => s.is_staged) : statuses,
-  );
+  const activeFiles = $derived(scope === "staged" ? statuses.filter((s) => s.is_staged) : statuses);
 
   const disabledReason = $derived(
     !repoPath
@@ -401,7 +405,8 @@
        after it has left the clipping pane, not while it is still inside it. -->
   <div
     use:portal={"body"}
-    use:popover={dismissal} out:popoverExit
+    use:popover={dismissal}
+    out:popoverExit
     id={panelId}
     data-agent-commit-panel={uid}
     class="fixed gp-menu gp-pop gp-scroll p-3 w-80 max-w-[calc(100vw-16px)] max-h-[calc(100vh-16px)] overflow-y-auto overscroll-contain flex flex-col gap-2.5 font-sans"
@@ -445,9 +450,7 @@
 
     <!-- Custom note / instruction -->
     <div class="flex flex-col gap-1">
-      <label for={noteId} class="gp-label">
-        Note (optional)
-      </label>
+      <label for={noteId} class="gp-label"> Note (optional) </label>
       <input
         bind:this={noteEl}
         id={noteId}
@@ -561,7 +564,8 @@
           </div>
 
           <!-- Content preview -->
-          <pre class="w-full max-h-36 overflow-y-auto overscroll-contain p-2 rounded-lg bg-background font-mono text-micro text-textSecondary leading-relaxed whitespace-pre-wrap break-all select-all gp-scroll">{previewText}</pre>
+          <pre
+            class="w-full max-h-36 overflow-y-auto overscroll-contain p-2 rounded-lg bg-background font-mono text-micro text-textSecondary leading-relaxed whitespace-pre-wrap break-all select-all gp-scroll">{previewText}</pre>
         </div>
       {/if}
     </div>

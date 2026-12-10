@@ -79,9 +79,11 @@ describe("sessionLedger helpers and filtering", () => {
       caseInsensitive: true,
     });
     expect(filtered.map((o) => o.row_id)).toEqual(["row-a", "corrupt-1"]);
-    expect(filterOffersForRepo([claudeA, claudeB], "/Work/Repo-A", { caseInsensitive: false }).map((o) => o.row_id)).toEqual([
-      "row-a",
-    ]);
+    expect(
+      filterOffersForRepo([claudeA, claudeB], "/Work/Repo-A", { caseInsensitive: false }).map(
+        (o) => o.row_id,
+      ),
+    ).toEqual(["row-a"]);
   });
 
   it("counts only resumable rows with a native session id as reopenable", () => {
@@ -102,7 +104,9 @@ describe("sessionLedger helpers and filtering", () => {
     });
     const missingId = makeOffer({ row_id: "row-m", resumable: true, native_id: null });
 
-    expect(reopenableOffers([resumableClaude, shell, corrupt, missingId]).map((o) => o.row_id)).toEqual(["row-c"]);
+    expect(
+      reopenableOffers([resumableClaude, shell, corrupt, missingId]).map((o) => o.row_id),
+    ).toEqual(["row-c"]);
   });
 });
 
@@ -110,7 +114,11 @@ describe("sessionLedger store dismissal and reopen lifecycle (S2-03 & S2-05)", (
   it("withdraws an offer only upon explicit dismiss, never silently", async () => {
     const first = makeOffer({ row_id: "row-1", native_id: UUID_1 });
     const second = makeOffer({ row_id: "row-2", native_id: UUID_2, end_state: "lost" });
-    setSessionLedgerViewForTest({ offers: [first, second], reopenable_count: 2, unreadable_count: 0 });
+    setSessionLedgerViewForTest({
+      offers: [first, second],
+      reopenable_count: 2,
+      unreadable_count: 0,
+    });
     expect(get(sessionLedgerStore).reopenable_count).toBe(2);
 
     const after = await dismissSessionLedgerRow("row-1");
@@ -297,7 +305,9 @@ describe("sessionLedger store dismissal and reopen lifecycle (S2-03 & S2-05)", (
 
     expect(summary.reopened).toBe(2);
     expect(summary.failed).toBe(1);
-    expect(enqueued.map((r) => [r.resume?.sessionId, r.resume?.mode, r.resume?.ledgerRowId])).toEqual([
+    expect(
+      enqueued.map((r) => [r.resume?.sessionId, r.resume?.mode, r.resume?.ledgerRowId]),
+    ).toEqual([
       [UUID_1, "edit", "r1"],
       [UUID_2, null, "r2"],
     ]);
@@ -320,7 +330,11 @@ describe("sessionLedger store dismissal and reopen lifecycle (S2-03 & S2-05)", (
       native_id: UUID_1,
       title: "Fixing zoomed split unread state",
     });
-    setSessionLedgerViewForTest({ offers: [titledOffer], reopenable_count: 1, unreadable_count: 0 });
+    setSessionLedgerViewForTest({
+      offers: [titledOffer],
+      reopenable_count: 1,
+      unreadable_count: 0,
+    });
     const enqueued: TaskTerminalRequest[] = [];
     const outcome = await reopenSessionLedgerOffer(titledOffer, {
       check: async () => ({ offer: titledOffer }),

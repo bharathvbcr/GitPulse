@@ -23,7 +23,11 @@
   } from "@lucide/svelte";
   import { LAYERS } from "../../ui/layers";
   import LauncherIcon from "../LauncherIcon.svelte";
-  import type { ActiveTrigger, AgentModelOption, SlashCommandItem } from "../../mavi/composerTriggers";
+  import type {
+    ActiveTrigger,
+    AgentModelOption,
+    SlashCommandItem,
+  } from "../../mavi/composerTriggers";
 
   let {
     trigger,
@@ -99,7 +103,9 @@
     data-testid="mavi-trigger-menu"
     data-trigger-kind={trigger.kind}
   >
-    <div class="flex items-center justify-between gap-2 rounded-lg bg-background/50 px-2.5 py-1.5 mb-1">
+    <div
+      class="flex items-center justify-between gap-2 rounded-lg bg-background/50 px-2.5 py-1.5 mb-1"
+    >
       <span class="text-meta font-semibold text-textPrimary shrink-0">{categoryTitle}</span>
       <div class="flex items-center gap-1.5 min-w-0">
         {#if (trigger.kind === "@" && filesLoading && files.length > 0) || (trigger.kind === "&" && modelsLoading && agentModels.length > 0)}
@@ -120,12 +126,7 @@
       </div>
     </div>
 
-    <div
-      bind:this={listEl}
-      class="mavi-trigger-list"
-      role="listbox"
-      aria-label={categoryTitle}
-    >
+    <div bind:this={listEl} class="mavi-trigger-list" role="listbox" aria-label={categoryTitle}>
       {#if trigger.kind === "/"}
         {#if commands.length === 0}
           <div class="px-2.5 py-2 text-meta text-textMuted">No matching commands</div>
@@ -146,7 +147,9 @@
               <Icon size={13} class="text-textMuted shrink-0" aria-hidden="true" />
               <span class="font-mono text-xs font-medium text-accent shrink-0">{cmd.command}</span>
               <span class="text-xs font-medium text-textPrimary shrink-0">{cmd.label}</span>
-              <span class="text-meta text-textMuted truncate flex-1 min-w-0">{cmd.description}</span>
+              <span class="text-meta text-textMuted truncate flex-1 min-w-0">
+                {cmd.description}
+              </span>
               <span
                 class="gp-chip shrink-0"
                 data-kind="label"

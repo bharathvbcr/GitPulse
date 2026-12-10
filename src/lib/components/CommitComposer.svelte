@@ -24,7 +24,11 @@
   import { repoScope } from "../repos/repoScope.svelte";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { previewStore, previewSummary } from "../codeintel/previewStore";
-  import { getImpactLayeredMany, cancelCodeintelQuery, newCodeintelCancelToken } from "../codeintel/client";
+  import {
+    getImpactLayeredMany,
+    cancelCodeintelQuery,
+    newCodeintelCancelToken,
+  } from "../codeintel/client";
   import {
     composeLayeredImpacts,
     emptyComposedBlast,
@@ -84,9 +88,7 @@
   let nothingToCommit = $derived(
     quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending,
   );
-  let commitDisabled = $derived(
-    !commitMessage.trim() || conflictedCount > 0 || nothingToCommit,
-  );
+  let commitDisabled = $derived(!commitMessage.trim() || conflictedCount > 0 || nothingToCommit);
   let commitTitle = $derived(
     nothingToCommit
       ? AGENT_COMMIT_CLEAN
@@ -140,10 +142,7 @@
       void getImpactLayeredMany(repo, kept, 800, cancelToken)
         .then((results) => {
           if (!guard.isLive()) return;
-          blast = composeLayeredImpacts(
-            [...results, ...omitted.map(omittedLayeredImpact)],
-            paths,
-          );
+          blast = composeLayeredImpacts([...results, ...omitted.map(omittedLayeredImpact)], paths);
           blastLoading = false;
         })
         .catch(() => {
@@ -221,7 +220,10 @@
     if (!outcome.ok) {
       // A refused commit keeps its message: the user has to change the action,
       // not retype the description of it.
-      commitError = { message: outcome.error ?? "The commit did not run.", kind: ipcErrorKind(outcome.cause) };
+      commitError = {
+        message: outcome.error ?? "The commit did not run.",
+        kind: ipcErrorKind(outcome.cause),
+      };
       return;
     }
     commitDraft.set("");
@@ -296,9 +298,9 @@
           ? `Write a message for the staged diff with ${aiTarget}`
           : $aiReadiness.target === "cloud"
             ? `Write a message from the staged diff. ${$aiReadiness.reason} Until Claude is ready, Waylode assembles it from the change.`
-          : appleReady(apple)
-            ? "Write the message on-device. The patch is classified in the app; Apple Intelligence only phrases the subject."
-            : "Write a message from the staged diff. No model is running, so Waylode assembles it from the change."}
+            : appleReady(apple)
+              ? "Write the message on-device. The patch is classified in the app; Apple Intelligence only phrases the subject."
+              : "Write a message from the staged diff. No model is running, so Waylode assembles it from the change."}
       class="gp-btn"
       data-size="sm"
     >
@@ -430,9 +432,10 @@
       props={{
         blast,
         loading: blastLoading,
-        title: stagedFiles.length === 1
-          ? "Blast radius · 1 staged file"
-          : `Blast radius · all ${stagedFiles.length} staged files`,
+        title:
+          stagedFiles.length === 1
+            ? "Blast radius · 1 staged file"
+            : `Blast radius · all ${stagedFiles.length} staged files`,
       }}
     />
   {/if}
@@ -446,9 +449,10 @@
     aria-describedby={keysId}
     placeholder="Commit message (e.g. feat: add auth)…"
     rows="3"
-    class="gp-field-multi w-full resize-none font-mono"
-  ></textarea>
-  <span id={keysId} class="sr-only">Cmd/Ctrl Enter commits staged files. Cmd/Ctrl Shift Enter stages everything and commits.</span>
+    class="gp-field-multi w-full resize-none font-mono"></textarea>
+  <span id={keysId} class="sr-only">
+    Cmd/Ctrl Enter commits staged files. Cmd/Ctrl Shift Enter stages everything and commits.
+  </span>
 
   {#if generation}
     <!-- Provenance for the suggestion: which model wrote it, against how much
@@ -487,7 +491,9 @@
        it like any commit error. -->
   {#if commitError?.kind === "secret_scan_blocked"}
     <div data-secret-scan-blocked class="flex flex-col gap-1.5">
-      <div class="text-micro text-danger whitespace-pre-wrap font-mono leading-relaxed">{commitError.message}</div>
+      <div class="text-micro text-danger whitespace-pre-wrap font-mono leading-relaxed">
+        {commitError.message}
+      </div>
       <div class="flex items-center gap-1.5">
         <button
           type="button"
@@ -495,7 +501,10 @@
           data-size="sm"
           data-variant="danger"
           title="Commit without the secret scan's approval. Anything credential-shaped stays in history even after it is removed."
-          onclick={() => { commitError = null; void handleCommit(lastAttemptQuick, true); }}
+          onclick={() => {
+            commitError = null;
+            void handleCommit(lastAttemptQuick, true);
+          }}
         >
           Commit anyway
         </button>
@@ -504,7 +513,10 @@
           class="gp-btn"
           data-size="sm"
           data-variant="ghost"
-          onclick={() => { commitError = null; void focusMessage(); }}
+          onclick={() => {
+            commitError = null;
+            void focusMessage();
+          }}
         >
           Dismiss
         </button>
@@ -512,11 +524,20 @@
     </div>
   {:else if commitError?.kind === "identity_missing"}
     <IdentityPrompt
-      onSaved={() => { commitError = null; void handleCommit(); void focusMessage(); }}
-      onDismiss={() => { commitError = null; void focusMessage(); }}
+      onSaved={() => {
+        commitError = null;
+        void handleCommit();
+        void focusMessage();
+      }}
+      onDismiss={() => {
+        commitError = null;
+        void focusMessage();
+      }}
     />
   {:else if commitError}
-    <div class="text-micro text-danger whitespace-pre-wrap font-mono leading-relaxed">{commitError.message}</div>
+    <div class="text-micro text-danger whitespace-pre-wrap font-mono leading-relaxed">
+      {commitError.message}
+    </div>
   {:else if lastVerdict}
     <div
       class="text-micro flex flex-col gap-0.5 {lastVerdict.status === 'unchecked'
@@ -531,10 +552,7 @@
         {/if}
         <span>{verdictLabel(lastVerdict)}</span>
       </div>
-      <MarkdownBody
-        source={verdictDetail(lastVerdict)}
-        class="text-micro text-textMuted pl-4"
-      />
+      <MarkdownBody source={verdictDetail(lastVerdict)} class="text-micro text-textMuted pl-4" />
     </div>
   {/if}
 

@@ -50,7 +50,9 @@
   const { conflictedCount, statuses } = repoStore;
   const isBare = $derived($repoStore.isBare);
   const op = $derived($repoStore.operation);
-  const live = $derived(!isBare && ($conflictedCount > 0 || op.operation !== null || op.probeFailed));
+  const live = $derived(
+    !isBare && ($conflictedCount > 0 || op.operation !== null || op.probeFailed),
+  );
   // Retained drafts are not reactive on their own; reading the statuses,
   // operation state and `$conflictDraftProbe` re-runs this whenever the
   // repository's status moves or an action inside the editor may have changed
@@ -136,7 +138,9 @@
     manualOpen = false;
     bumpConflictDraftProbe();
     void tick().then(() => {
-      const button = overviewSection?.querySelector<HTMLElement>('[data-testid="overview-conflicts-btn"]');
+      const button = overviewSection?.querySelector<HTMLElement>(
+        '[data-testid="overview-conflicts-btn"]',
+      );
       if (button && !button.hasAttribute("disabled")) {
         button.focus({ preventScroll: true });
       } else {
@@ -169,7 +173,13 @@
       class="shrink-0 flex items-center gap-2 px-4 py-1.5 text-meta text-textMuted"
       data-testid="work-conflicts-bar"
     >
-      <span>{live ? "Resolve conflicts" : retainedDrafts > 0 ? "Retained conflict drafts" : "Conflicts and resolve"}</span>
+      <span>
+        {live
+          ? "Resolve conflicts"
+          : retainedDrafts > 0
+            ? "Retained conflict drafts"
+            : "Conflicts and resolve"}
+      </span>
       <div class="ml-auto flex items-center gap-1.5">
         <button type="button" class="gp-btn" data-size="sm" onclick={focusConflictsSection}>
           Conflicts
@@ -193,7 +203,13 @@
     {#if showEditor}
       <!-- One scroller for the pane. The editor keeps the full pane height it
            had as its own section, so resolving is unchanged; Overview follows. -->
-      <section id={WORK_CONFLICTS_ID} tabindex="-1" use:probeDrafts aria-label="Conflicts" class="work-conflicts shrink-0 flex flex-col">
+      <section
+        id={WORK_CONFLICTS_ID}
+        tabindex="-1"
+        use:probeDrafts
+        aria-label="Conflicts"
+        class="work-conflicts shrink-0 flex flex-col"
+      >
         <LazyView load={loadConflict} name="the conflict editor" />
       </section>
     {:else if blockedVerdict}
@@ -206,7 +222,12 @@
         role="status"
       >
         <span>Manvi blocked the last action.</span>
-        <button type="button" class="gp-btn ml-auto" title={manviFocusHint("activity")} onclick={() => openManviFocus("activity")}>
+        <button
+          type="button"
+          class="gp-btn ml-auto"
+          title={manviFocusHint("activity")}
+          onclick={() => openManviFocus("activity")}
+        >
           Show activity
         </button>
       </div>
@@ -217,7 +238,8 @@
         data-testid="work-retained-drafts"
       >
         <span>
-          {retainedDrafts} conflict draft{retainedDrafts === 1 ? "" : "s"} kept from an earlier merge or rebase.
+          {retainedDrafts} conflict draft{retainedDrafts === 1 ? "" : "s"} kept from an earlier merge
+          or rebase.
         </span>
         <button
           type="button"

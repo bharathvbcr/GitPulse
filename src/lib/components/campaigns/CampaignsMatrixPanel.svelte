@@ -1,6 +1,16 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Award, Copy, Download, GitBranch, Play, Plus, RefreshCw, Trophy, Workflow } from "@lucide/svelte";
+  import {
+    Award,
+    Copy,
+    Download,
+    GitBranch,
+    Play,
+    Plus,
+    RefreshCw,
+    Trophy,
+    Workflow,
+  } from "@lucide/svelte";
   import {
     computeCampaignDagLayers,
     createCampaign,
@@ -35,8 +45,22 @@
   let campTitle = $state("");
   let campMaxParallel = $state(2);
   let draftNodes = $state<CampaignNodeSpec[]>([
-    { id: "impl", title: "Implement change", task_id: null, depends_on: [], launcher: "claude", role: "author" },
-    { id: "verify", title: "Adversarial review", task_id: null, depends_on: ["impl"], launcher: "codex", role: "verifier" },
+    {
+      id: "impl",
+      title: "Implement change",
+      task_id: null,
+      depends_on: [],
+      launcher: "claude",
+      role: "author",
+    },
+    {
+      id: "verify",
+      title: "Adversarial review",
+      task_id: null,
+      depends_on: ["impl"],
+      launcher: "codex",
+      role: "verifier",
+    },
   ]);
 
   // Best-of-N race creator state
@@ -98,7 +122,12 @@
     error = null;
     notice = null;
     try {
-      const created = await createCampaign(repo, campTitle.trim(), Math.max(1, campMaxParallel), draftNodes);
+      const created = await createCampaign(
+        repo,
+        campTitle.trim(),
+        Math.max(1, campMaxParallel),
+        draftNodes,
+      );
       campaigns = [created, ...campaigns];
       campTitle = "";
       notice = `Launched campaign "${created.title}" (${created.nodes.length} nodes).`;
@@ -126,7 +155,10 @@
 
   function addCandidateSpec() {
     const n = raceCandidates.length + 1;
-    raceCandidates = [...raceCandidates, { label: `Candidate ${n}`, provider: "claude", model: null }];
+    raceCandidates = [
+      ...raceCandidates,
+      { label: `Candidate ${n}`, provider: "claude", model: null },
+    ];
   }
 
   async function handleStartRace(event: SubmitEvent) {
@@ -137,7 +169,12 @@
     error = null;
     notice = null;
     try {
-      const created = await startBestOfNRace(repo, raceTitle.trim(), racePrompt.trim(), raceCandidates);
+      const created = await startBestOfNRace(
+        repo,
+        raceTitle.trim(),
+        racePrompt.trim(),
+        raceCandidates,
+      );
       races = [created, ...races];
       raceTitle = "";
       racePrompt = "";
@@ -174,11 +211,17 @@
   }
 </script>
 
-<section class="gp-card p-4 flex flex-col gap-3" data-testid="campaigns-matrix-panel" aria-label="Campaign DAGs and Best-of-N Races">
+<section
+  class="gp-card p-4 flex flex-col gap-3"
+  data-testid="campaigns-matrix-panel"
+  aria-label="Campaign DAGs and Best-of-N Races"
+>
   <header class="flex items-center justify-between gap-2 flex-wrap">
     <div class="flex items-center gap-2">
       <Workflow size={15} class="text-accent" />
-      <h3 class="text-xs font-semibold text-textPrimary">Campaign DAGs &amp; Best-of-N Worktree Races</h3>
+      <h3 class="text-xs font-semibold text-textPrimary">
+        Campaign DAGs &amp; Best-of-N Worktree Races
+      </h3>
     </div>
     <div class="flex items-center gap-2">
       <div class="gp-segmented" role="group" aria-label="Orchestration mode">
@@ -201,7 +244,13 @@
           Best-of-N Matrix ({races.length})
         </button>
       </div>
-      <button type="button" class="gp-btn" data-size="sm" disabled={loading} onclick={() => void refresh()}>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        disabled={loading}
+        onclick={() => void refresh()}
+      >
         <RefreshCw size={11} class={loading ? "animate-spin" : ""} />
         <span>Refresh</span>
       </button>
@@ -234,7 +283,14 @@
           <Plus size={11} />
           <span>Add node</span>
         </button>
-        <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy || !campTitle.trim()} data-testid="campaign-create-btn">
+        <button
+          type="submit"
+          class="gp-btn"
+          data-variant="primary"
+          data-size="sm"
+          disabled={busy || !campTitle.trim()}
+          data-testid="campaign-create-btn"
+        >
           <Play size={11} />
           <span>Launch DAG</span>
         </button>
@@ -242,12 +298,22 @@
       <div class="flex flex-wrap gap-2">
         {#each draftNodes as node, idx (node.id)}
           <div class="gp-card px-2 py-1.5 text-micro flex items-center gap-1.5 bg-surface">
-            <input type="text" class="gp-field w-24" bind:value={draftNodes[idx]!.title} aria-label="Node title" />
+            <input
+              type="text"
+              class="gp-field w-24"
+              bind:value={draftNodes[idx]!.title}
+              aria-label="Node title"
+            />
             <select class="gp-select" bind:value={draftNodes[idx]!.role} aria-label="Node role">
               <option value="author">author</option>
               <option value="verifier">verifier</option>
             </select>
-            <input type="text" class="gp-field w-20" bind:value={draftNodes[idx]!.launcher} aria-label="Node launcher" />
+            <input
+              type="text"
+              class="gp-field w-20"
+              bind:value={draftNodes[idx]!.launcher}
+              aria-label="Node launcher"
+            />
           </div>
         {/each}
       </div>
@@ -259,17 +325,26 @@
       <div class="flex flex-col gap-3">
         {#each campaigns as campaign (campaign.id)}
           {@const layout = computeCampaignDagLayers(campaign.nodes)}
-          <div class="gp-card p-3 bg-background/40 flex flex-col gap-2" data-testid="campaign-dag-card">
+          <div
+            class="gp-card p-3 bg-background/40 flex flex-col gap-2"
+            data-testid="campaign-dag-card"
+          >
             <div class="flex items-center justify-between gap-2">
               <div class="text-xs font-medium text-textPrimary">
                 {campaign.title}
-                <span class="gp-chip ml-1.5" data-tone={statusTone(campaign.status)}>{campaign.status}</span>
+                <span class="gp-chip ml-1.5" data-tone={statusTone(campaign.status)}>
+                  {campaign.status}
+                </span>
               </div>
-              <span class="text-micro text-textMuted font-mono">Max parallel: {campaign.max_parallel}</span>
+              <span class="text-micro text-textMuted font-mono">
+                Max parallel: {campaign.max_parallel}
+              </span>
             </div>
             {#if layout.hasCycle || layout.missingDeps.length > 0}
               <div class="gp-notice text-micro" data-tone="warn">
-                DAG integrity warning: {layout.hasCycle ? "cycle detected" : `missing dependencies: ${layout.missingDeps.join(", ")}`}
+                DAG integrity warning: {layout.hasCycle
+                  ? "cycle detected"
+                  : `missing dependencies: ${layout.missingDeps.join(", ")}`}
               </div>
             {/if}
             <div class="flex items-stretch gap-3 overflow-x-auto pb-1">
@@ -277,17 +352,26 @@
                 <div class="flex flex-col gap-2 min-w-44 shrink-0">
                   <div class="text-micro text-textMuted font-mono">Stage {layerIdx + 1}</div>
                   {#each layer as node (node.id)}
-                    <div class="gp-card p-2 bg-surface flex flex-col gap-1" data-testid="campaign-dag-node">
+                    <div
+                      class="gp-card p-2 bg-surface flex flex-col gap-1"
+                      data-testid="campaign-dag-node"
+                    >
                       <div class="flex items-center justify-between gap-1">
-                        <span class="text-xs font-medium text-textPrimary truncate">{node.title}</span>
-                        <span class="gp-chip" data-tone={statusTone(node.status)}>{node.status}</span>
+                        <span class="text-xs font-medium text-textPrimary truncate">
+                          {node.title}
+                        </span>
+                        <span class="gp-chip" data-tone={statusTone(node.status)}>
+                          {node.status}
+                        </span>
                       </div>
                       <div class="text-micro text-textMuted font-mono">
                         {node.role} · {node.launcher}
                         {#if node.depends_on.length > 0}· after {node.depends_on.join(", ")}{/if}
                       </div>
                       {#if node.error}
-                        <div class="text-micro text-danger truncate" title={node.error}>{node.error}</div>
+                        <div class="text-micro text-danger truncate" title={node.error}>
+                          {node.error}
+                        </div>
                       {/if}
                       <button
                         type="button"
@@ -311,40 +395,81 @@
     {/if}
 
     {#if replayExport}
-      <div class="gp-card p-3 bg-background/60 flex flex-col gap-1.5" data-testid="campaign-replay-preview">
+      <div
+        class="gp-card p-3 bg-background/60 flex flex-col gap-1.5"
+        data-testid="campaign-replay-preview"
+      >
         <div class="flex items-center justify-between gap-2 text-xs">
           <span class="font-medium text-textPrimary">
-            Replay bundle <code class="font-mono">{replayExport.bundle_id}</code> · base {replayExport.base_sha.slice(0, 8)} · {replayExport.redacted_secrets_count} secret(s) redacted
+            Replay bundle <code class="font-mono">{replayExport.bundle_id}</code> · base {replayExport.base_sha.slice(
+              0,
+              8,
+            )} · {replayExport.redacted_secrets_count} secret(s) redacted
           </span>
-          <button type="button" class="gp-btn" data-size="sm" onclick={() => void copyText(replayExport?.bundle_json ?? "")}>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            onclick={() => void copyText(replayExport?.bundle_json ?? "")}
+          >
             <Copy size={11} />
             <span>Copy JSON</span>
           </button>
         </div>
-        <pre class="text-micro font-mono text-textMuted max-h-36 overflow-auto p-2 rounded bg-surface border border-edge">{replayExport.bundle_json}</pre>
+        <pre
+          class="text-micro font-mono text-textMuted max-h-36 overflow-auto p-2 rounded bg-surface border border-edge">{replayExport.bundle_json}</pre>
       </div>
     {/if}
   {:else}
     <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handleStartRace}>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-        <input type="text" class="gp-field" placeholder="Race title" bind:value={raceTitle} aria-label="Race title" data-testid="race-title-input" />
+        <input
+          type="text"
+          class="gp-field"
+          placeholder="Race title"
+          bind:value={raceTitle}
+          aria-label="Race title"
+          data-testid="race-title-input"
+        />
         <div class="flex items-center justify-end gap-2">
           <button type="button" class="gp-btn" data-size="sm" onclick={addCandidateSpec}>
             <Plus size={11} />
             <span>Add candidate</span>
           </button>
-          <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy || !raceTitle.trim() || !racePrompt.trim()} data-testid="race-start-btn">
+          <button
+            type="submit"
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            disabled={busy || !raceTitle.trim() || !racePrompt.trim()}
+            data-testid="race-start-btn"
+          >
             <Play size={11} />
             <span>Start Best-of-{raceCandidates.length}</span>
           </button>
         </div>
       </div>
-      <textarea class="gp-field-multi min-h-16" placeholder="Shared prompt across all candidate worktrees…" bind:value={racePrompt} aria-label="Race prompt" data-testid="race-prompt-input"></textarea>
+      <textarea
+        class="gp-field-multi min-h-16"
+        placeholder="Shared prompt across all candidate worktrees…"
+        bind:value={racePrompt}
+        aria-label="Race prompt"
+        data-testid="race-prompt-input"></textarea>
       <div class="flex flex-wrap gap-2">
         {#each raceCandidates as _c, idx (`${idx}`)}
           <div class="gp-card px-2 py-1 text-micro flex items-center gap-1.5 bg-surface">
-            <input type="text" class="gp-field w-28" bind:value={raceCandidates[idx]!.label} aria-label="Candidate label" />
-            <input type="text" class="gp-field w-20" bind:value={raceCandidates[idx]!.provider} aria-label="Candidate provider" />
+            <input
+              type="text"
+              class="gp-field w-28"
+              bind:value={raceCandidates[idx]!.label}
+              aria-label="Candidate label"
+            />
+            <input
+              type="text"
+              class="gp-field w-20"
+              bind:value={raceCandidates[idx]!.provider}
+              aria-label="Candidate provider"
+            />
           </div>
         {/each}
       </div>
@@ -355,7 +480,10 @@
     {:else}
       <div class="flex flex-col gap-3">
         {#each races as race (race.id)}
-          <div class="gp-card p-3 bg-background/40 flex flex-col gap-2" data-testid="best-of-n-matrix">
+          <div
+            class="gp-card p-3 bg-background/40 flex flex-col gap-2"
+            data-testid="best-of-n-matrix"
+          >
             <div class="flex items-center justify-between gap-2 flex-wrap">
               <div class="text-xs font-medium text-textPrimary flex items-center gap-1.5">
                 <Trophy size={13} class="text-accent" />
@@ -388,14 +516,28 @@
                         </div>
                       </td>
                       <td class="py-1.5 pr-3">
-                        <span class="gp-chip" data-tone={c.ci_passed === true ? "ok" : c.ci_passed === false ? "danger" : "neutral"}>
-                          {c.ci_passed === true ? "CI passed" : c.ci_passed === false ? "CI failed" : c.status}
+                        <span
+                          class="gp-chip"
+                          data-tone={c.ci_passed === true
+                            ? "ok"
+                            : c.ci_passed === false
+                              ? "danger"
+                              : "neutral"}
+                        >
+                          {c.ci_passed === true
+                            ? "CI passed"
+                            : c.ci_passed === false
+                              ? "CI failed"
+                              : c.status}
                         </span>
                       </td>
                       <td class="py-1.5 pr-3 font-mono text-micro">
-                        {c.files_changed}f · <span class="text-ok">+{c.insertions}</span> <span class="text-danger">-{c.deletions}</span>
+                        {c.files_changed}f · <span class="text-ok">+{c.insertions}</span>
+                        <span class="text-danger">-{c.deletions}</span>
                       </td>
-                      <td class="py-1.5 pr-3 font-mono text-micro">{formatDurationMs(c.duration_ms)}</td>
+                      <td class="py-1.5 pr-3 font-mono text-micro">
+                        {formatDurationMs(c.duration_ms)}
+                      </td>
                       <td class="py-1.5 pr-3 font-mono text-micro">${c.cost_usd.toFixed(3)}</td>
                       <td class="py-1.5 pr-3 font-mono text-micro">{c.score.toFixed(2)}</td>
                       <td class="py-1.5 text-right">

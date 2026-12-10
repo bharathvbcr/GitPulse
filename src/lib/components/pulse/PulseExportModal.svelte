@@ -76,11 +76,17 @@
       // A cancelled save panel is the person's choice, not a failure: say nothing.
       if (outcome.status === "saved") saveNote = { tone: "ok", text: `Saved ${outcome.fileName}.` };
       else if (outcome.status === "requested")
-        saveNote = { tone: "ok", text: `Requested a download of ${outcome.fileName}. If no file appears, use Copy SVG.` };
+        saveNote = {
+          tone: "ok",
+          text: `Requested a download of ${outcome.fileName}. If no file appears, use Copy SVG.`,
+        };
     } catch (error) {
       if (run !== saveRun) return;
       const copy = describeFailure({ verb: "save", object: "the card" }, error);
-      saveNote = { tone: "danger", text: copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline };
+      saveNote = {
+        tone: "danger",
+        text: copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline,
+      };
     }
   }
 </script>
@@ -106,15 +112,23 @@
   {#snippet footer()}
     {#if saveNote}
       <span
-        class="mr-auto min-w-0 text-xs {saveNote.tone === 'danger' ? 'text-danger' : 'text-textMuted'}"
+        class="mr-auto min-w-0 text-xs {saveNote.tone === 'danger'
+          ? 'text-danger'
+          : 'text-textMuted'}"
         role={saveNote.tone === "danger" ? "alert" : "status"}
-        data-pulse-save-note={saveNote.tone}>{saveNote.text}</span
+        data-pulse-save-note={saveNote.tone}
       >
+        {saveNote.text}
+      </span>
     {:else}
       <span class="mr-auto text-xs text-textMuted">Standalone SVG, no external dependencies</span>
     {/if}
     <span class="sr-only" role="status" aria-live="polite">
-      {copyState === "copied" ? "Copied the SVG" : copyState === "failed" ? "Couldn't copy the SVG" : ""}
+      {copyState === "copied"
+        ? "Copied the SVG"
+        : copyState === "failed"
+          ? "Couldn't copy the SVG"
+          : ""}
     </span>
     <button type="button" class="gp-btn" data-size="md" onclick={copyToClipboard}>
       {#if copyState === "copied"}
@@ -128,7 +142,13 @@
         <span>Copy SVG</span>
       {/if}
     </button>
-    <button type="button" class="gp-btn" data-variant="primary" data-size="md" onclick={downloadSvg}>
+    <button
+      type="button"
+      class="gp-btn"
+      data-variant="primary"
+      data-size="md"
+      onclick={downloadSvg}
+    >
       <Download size={14} />
       <span>Download .svg</span>
     </button>

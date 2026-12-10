@@ -12,15 +12,36 @@ import {
 } from "./agentComposer";
 
 /** DevType's terminal words (AXContextChecker.terminalTitleWords). */
-const DEVTYPE_TERMINAL_WORDS = ["terminal", "terminals", "console", "shell", "powershell", "xterm", "pty", "tty", "repl", "bash", "zsh", "fish"];
+const DEVTYPE_TERMINAL_WORDS = [
+  "terminal",
+  "terminals",
+  "console",
+  "shell",
+  "powershell",
+  "xterm",
+  "pty",
+  "tty",
+  "repl",
+  "bash",
+  "zsh",
+  "fish",
+];
 
 function recorder(overrides: Partial<ComposerDeps> = {}) {
   const calls: string[] = [];
   const deps: ComposerDeps = {
     hold: () => null,
-    insert: (text) => { calls.push(`insert:${text}`); return null; },
-    submit: () => { calls.push("submit"); return null; },
-    wait: async (ms) => { calls.push(`wait:${ms}`); },
+    insert: (text) => {
+      calls.push(`insert:${text}`);
+      return null;
+    },
+    submit: () => {
+      calls.push("submit");
+      return null;
+    },
+    wait: async (ms) => {
+      calls.push(`wait:${ms}`);
+    },
     ...overrides,
   };
   return { deps, calls };
@@ -29,7 +50,9 @@ function recorder(overrides: Partial<ComposerDeps> = {}) {
 describe("composerLabel", () => {
   it("names the agent and no word DevType reads as a terminal", () => {
     for (const agent of ["Claude", "Codex", "Manvi", "Grok", "Antigravity"]) {
-      const tokens = composerLabel(agent).toLowerCase().split(/[^a-z0-9]+/);
+      const tokens = composerLabel(agent)
+        .toLowerCase()
+        .split(/[^a-z0-9]+/);
       expect(tokens.filter((token) => DEVTYPE_TERMINAL_WORDS.includes(token))).toEqual([]);
       expect(composerLabel(agent)).toContain(agent);
     }
@@ -88,8 +111,12 @@ describe("composerKeyAction", () => {
 
 describe("composerHold", () => {
   it("holds while the agent asks a question, by hook or by OSC status", () => {
-    expect(composerHold("Claude", { blocking: true, oscBlocked: false })).toMatch(/^Claude is waiting for an answer in the terminal/);
-    expect(composerHold("Codex", { blocking: false, oscBlocked: true })).toMatch(/^Codex is waiting/);
+    expect(composerHold("Claude", { blocking: true, oscBlocked: false })).toMatch(
+      /^Claude is waiting for an answer in the terminal/,
+    );
+    expect(composerHold("Codex", { blocking: false, oscBlocked: true })).toMatch(
+      /^Codex is waiting/,
+    );
   });
 
   it("lets the ordinary prompt through", () => {
@@ -100,7 +127,11 @@ describe("composerHold", () => {
 describe("submitComposedPrompt", () => {
   it("types nothing while a question is open", async () => {
     const { deps, calls } = recorder({ hold: () => "asking" });
-    await expect(submitComposedPrompt("1", deps)).resolves.toEqual({ ok: false, inserted: false, reason: "asking" });
+    await expect(submitComposedPrompt("1", deps)).resolves.toEqual({
+      ok: false,
+      inserted: false,
+      reason: "asking",
+    });
     expect(calls).toEqual([]);
   });
 

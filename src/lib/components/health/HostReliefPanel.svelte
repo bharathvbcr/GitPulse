@@ -70,7 +70,11 @@
   const canResume = $derived(rows.length > 0 || outcome?.state === "unreadable");
 </script>
 
-<div class="mt-4 space-y-2 text-meta" data-testid="host-relief" data-state={outcome?.state ?? "loading"}>
+<div
+  class="mt-4 space-y-2 text-meta"
+  data-testid="host-relief"
+  data-state={outcome?.state ?? "loading"}
+>
   <h4 class="gp-label">Memory protection</h4>
   <div
     class="gp-notice"
@@ -93,7 +97,9 @@
       {/if}
       {#if status.slowed > 0}
         <dt class="text-textMuted">Slowed</dt>
-        <dd data-testid="host-relief-slowed">{status.slowed} agent process(es) at background priority</dd>
+        <dd data-testid="host-relief-slowed">
+          {status.slowed} agent process(es) at background priority
+        </dd>
       {/if}
       {#if status.cap_hits > 0}
         <dt class="text-textMuted">10-minute limit</dt>
@@ -116,8 +122,13 @@
     {#if rows.length > 0}
       <ul class="space-y-1.5" data-testid="host-relief-paused">
         {#each rows as row (row.key)}
-          <li class="rounded-xl border border-edge bg-surface px-3 py-2" data-testid="host-relief-paused-row">
-            <div class="font-mono text-textPrimary break-all" data-testid="host-relief-command">{row.command}</div>
+          <li
+            class="rounded-xl border border-edge bg-surface px-3 py-2"
+            data-testid="host-relief-paused-row"
+          >
+            <div class="font-mono text-textPrimary break-all" data-testid="host-relief-command">
+              {row.command}
+            </div>
             <div class="text-textMuted">
               <span title={row.repoPath} data-testid="host-relief-repo">{row.repo}</span>
               · <span data-testid="host-relief-agent">{row.agent}</span>
@@ -144,11 +155,15 @@
     {#if ending.length > 0}
       <ul class="space-y-1.5" data-testid="host-relief-ending">
         {#each ending as row (row.key)}
-          <li class="rounded-xl border border-edge bg-surface px-3 py-2" data-testid="host-relief-ending-row">
+          <li
+            class="rounded-xl border border-edge bg-surface px-3 py-2"
+            data-testid="host-relief-ending-row"
+          >
             <div class="font-mono text-textPrimary break-all">{row.command}</div>
             <div class="text-textMuted">
-              {row.repo} · {row.agent} · asked to end <span data-testid="host-relief-ending-since">{row.since}</span>.
-              Not confirmed gone yet.
+              {row.repo} · {row.agent} · asked to end
+              <span data-testid="host-relief-ending-since">{row.since}</span>. Not confirmed gone
+              yet.
             </div>
           </li>
         {/each}
@@ -158,10 +173,14 @@
     {#if ended.length > 0}
       <ul class="space-y-1.5" data-testid="host-relief-ended">
         {#each ended as row (row.key)}
-          <li class="rounded-xl border border-edge bg-surface px-3 py-2" data-testid="host-relief-ended-row">
+          <li
+            class="rounded-xl border border-edge bg-surface px-3 py-2"
+            data-testid="host-relief-ended-row"
+          >
             <div class="font-mono text-textPrimary break-all">{row.command}</div>
             <div class="text-textMuted">
-              {row.repo} · {row.agent} · ended, confirmed gone <span data-testid="host-relief-ended-since">{row.since}</span>
+              {row.repo} · {row.agent} · ended, confirmed gone
+              <span data-testid="host-relief-ended-since">{row.since}</span>
             </div>
           </li>
         {/each}
@@ -171,8 +190,16 @@
     {#if offers.length > 0}
       <ul class="space-y-1.5" data-testid="host-relief-offers">
         {#each offers as row (row.key)}
-          <li class="rounded-xl border border-edge bg-surface px-3 py-2" data-testid="host-relief-offer-row">
-            <div class="font-mono text-textPrimary break-all" data-testid="host-relief-offer-command">{row.command}</div>
+          <li
+            class="rounded-xl border border-edge bg-surface px-3 py-2"
+            data-testid="host-relief-offer-row"
+          >
+            <div
+              class="font-mono text-textPrimary break-all"
+              data-testid="host-relief-offer-command"
+            >
+              {row.command}
+            </div>
             <div class="text-textMuted">
               <span title={row.repoPath}>{row.repo}</span>
               · {row.agent}
@@ -229,9 +256,9 @@
       </button>
       {#if requested && unverified}
         <span class="text-warn" data-testid="host-relief-requested-stale">
-          Requested, but the memory protection status couldn't be verified. If the supervisor is not running,
-          nothing will act on this and a paused process stays paused until it is resumed by hand
-          (kill -CONT with its pid).
+          Requested, but the memory protection status couldn't be verified. If the supervisor is not
+          running, nothing will act on this and a paused process stays paused until it is resumed by
+          hand (kill -CONT with its pid).
         </span>
       {:else if requested}
         <span class="text-textMuted" data-testid="host-relief-requested">

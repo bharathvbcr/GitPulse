@@ -91,15 +91,20 @@ describe("terminal hosting under churn", () => {
         for (const id of hosted) {
           // 1. A panel only ever exists for an OPEN repository tab: closing
           //    the tab is what disposes the panel and kills its shells.
-          if (!world.openTabs.includes(id)) violations.push(`seed ${seed} step ${i}: ${id} hosted but not open`);
+          if (!world.openTabs.includes(id))
+            violations.push(`seed ${seed} step ${i}: ${id} hosted but not open`);
           // 2. THE DECOUPLING. Nothing is hosted that the user did not open a
           //    terminal on while looking at it. Merely visiting a repository —
           //    however many times, with a shell running elsewhere — hosts
           //    nothing.
-          if (!everInvited.has(id)) violations.push(`seed ${seed} step ${i}: ${id} hosted uninvited`);
+          if (!everInvited.has(id))
+            violations.push(`seed ${seed} step ${i}: ${id} hosted uninvited`);
         }
       }
-      expect(violations.slice(0, 5).join("\n"), `seed ${seed}: ${violations.length} violation(s)`).toBe("");
+      expect(
+        violations.slice(0, 5).join("\n"),
+        `seed ${seed}: ${violations.length} violation(s)`,
+      ).toBe("");
     }
   });
 
@@ -212,59 +217,75 @@ describe("terminal hosting under churn", () => {
    * the reader, still on the task sheet, sees nothing happen), and nothing
    * is hosted that neither the user nor a request asked for.
    */
-  it("hosts every waited-for tab, and nothing nobody asked for, under churn", { timeout: 20_000 }, () => {
-    for (let seed = 1; seed <= 40; seed += 1) {
-      const random = mulberry32(seed * 7919);
-      const all = Array.from({ length: CHURN_WORLD }, (_, i) => `tab-${i}`);
-      const world: World = { openTabs: all.slice(0, 4), activeTabId: all[0], docks: new Set() };
-      const waiting = new Set<string>();
-      let hosted: ReadonlySet<string> = new Set<string>();
-      const asked = new Set<string>();
-      const violations: string[] = [];
+  it(
+    "hosts every waited-for tab, and nothing nobody asked for, under churn",
+    { timeout: 20_000 },
+    () => {
+      for (let seed = 1; seed <= 40; seed += 1) {
+        const random = mulberry32(seed * 7919);
+        const all = Array.from({ length: CHURN_WORLD }, (_, i) => `tab-${i}`);
+        const world: World = { openTabs: all.slice(0, 4), activeTabId: all[0], docks: new Set() };
+        const waiting = new Set<string>();
+        let hosted: ReadonlySet<string> = new Set<string>();
+        const asked = new Set<string>();
+        const violations: string[] = [];
 
-      for (let i = 0; i < 400; i += 1) {
-        const roll = random();
-        const pick = () => all[Math.floor(random() * all.length)];
-        if (roll < 0.25) {
-          // A task launch: queue, then open the checkout in the background.
-          const target = pick();
-          waiting.add(target);
-          if (!world.openTabs.includes(target) && world.openTabs.length < CHURN_WORLD) world.openTabs.push(target);
-        } else if (roll < 0.4) {
-          // The panel consumed a request (only a hosted panel can).
-          for (const id of waiting) if (hosted.has(id)) { waiting.delete(id); break; }
-        } else if (roll < 0.6) {
-          world.activeTabId = world.openTabs[Math.floor(random() * world.openTabs.length)] ?? null;
-        } else if (roll < 0.7 && world.activeTabId) {
-          world.docks.add(world.activeTabId);
-        } else if (roll < 0.85 && world.openTabs.length > 1) {
-          const victim = world.openTabs[Math.floor(random() * world.openTabs.length)];
-          world.openTabs = world.openTabs.filter((id) => id !== victim);
-          world.docks.delete(victim);
-          if (world.activeTabId === victim) world.activeTabId = world.openTabs[0] ?? null;
-        } else {
-          const candidate = pick();
-          if (!world.openTabs.includes(candidate) && world.openTabs.length < CHURN_WORLD) world.openTabs.push(candidate);
-        }
-        if (world.activeTabId && world.docks.has(world.activeTabId)) asked.add(world.activeTabId);
-        for (const id of waiting) if (world.openTabs.includes(id)) asked.add(id);
+        for (let i = 0; i < 400; i += 1) {
+          const roll = random();
+          const pick = () => all[Math.floor(random() * all.length)];
+          if (roll < 0.25) {
+            // A task launch: queue, then open the checkout in the background.
+            const target = pick();
+            waiting.add(target);
+            if (!world.openTabs.includes(target) && world.openTabs.length < CHURN_WORLD)
+              world.openTabs.push(target);
+          } else if (roll < 0.4) {
+            // The panel consumed a request (only a hosted panel can).
+            for (const id of waiting)
+              if (hosted.has(id)) {
+                waiting.delete(id);
+                break;
+              }
+          } else if (roll < 0.6) {
+            world.activeTabId =
+              world.openTabs[Math.floor(random() * world.openTabs.length)] ?? null;
+          } else if (roll < 0.7 && world.activeTabId) {
+            world.docks.add(world.activeTabId);
+          } else if (roll < 0.85 && world.openTabs.length > 1) {
+            const victim = world.openTabs[Math.floor(random() * world.openTabs.length)];
+            world.openTabs = world.openTabs.filter((id) => id !== victim);
+            world.docks.delete(victim);
+            if (world.activeTabId === victim) world.activeTabId = world.openTabs[0] ?? null;
+          } else {
+            const candidate = pick();
+            if (!world.openTabs.includes(candidate) && world.openTabs.length < CHURN_WORLD)
+              world.openTabs.push(candidate);
+          }
+          if (world.activeTabId && world.docks.has(world.activeTabId)) asked.add(world.activeTabId);
+          for (const id of waiting) if (world.openTabs.includes(id)) asked.add(id);
 
-        hosted = nextHostedTerminals(
-          hosted,
-          world.openTabs,
-          world.activeTabId,
-          world.activeTabId !== null && world.docks.has(world.activeTabId),
-          waiting,
-        );
-        for (const id of waiting) {
-          if (world.openTabs.includes(id) && !hosted.has(id)) violations.push(`seed ${seed} step ${i}: ${id} waits but is not hosted`);
+          hosted = nextHostedTerminals(
+            hosted,
+            world.openTabs,
+            world.activeTabId,
+            world.activeTabId !== null && world.docks.has(world.activeTabId),
+            waiting,
+          );
+          for (const id of waiting) {
+            if (world.openTabs.includes(id) && !hosted.has(id))
+              violations.push(`seed ${seed} step ${i}: ${id} waits but is not hosted`);
+          }
+          for (const id of hosted) {
+            if (!world.openTabs.includes(id))
+              violations.push(`seed ${seed} step ${i}: ${id} hosted after its tab closed`);
+            if (!asked.has(id)) violations.push(`seed ${seed} step ${i}: ${id} hosted unasked`);
+          }
         }
-        for (const id of hosted) {
-          if (!world.openTabs.includes(id)) violations.push(`seed ${seed} step ${i}: ${id} hosted after its tab closed`);
-          if (!asked.has(id)) violations.push(`seed ${seed} step ${i}: ${id} hosted unasked`);
-        }
+        expect(
+          violations.slice(0, 5).join("\n"),
+          `seed ${seed}: ${violations.length} violation(s)`,
+        ).toBe("");
       }
-      expect(violations.slice(0, 5).join("\n"), `seed ${seed}: ${violations.length} violation(s)`).toBe("");
-    }
-  });
+    },
+  );
 });

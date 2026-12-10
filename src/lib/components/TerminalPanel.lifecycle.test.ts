@@ -45,7 +45,11 @@ describe("TerminalPanel lifecycle hygiene", () => {
 
   it("keeps the IME guard on TerminalPanel's own text-input key handlers", () => {
     expect(source).toContain('from "../keyboard/imeGuard"');
-    for (const handler of ["handleSessionSearchKey", "handleLauncherSearchKey", "onSessionListKey"]) {
+    for (const handler of [
+      "handleSessionSearchKey",
+      "handleLauncherSearchKey",
+      "onSessionListKey",
+    ]) {
       const at = source.indexOf(`function ${handler}`);
       expect(at, handler).toBeGreaterThan(-1);
       const guard = source.indexOf("isImeComposition(event)", at);
@@ -69,7 +73,9 @@ describe("terminal repository boundary", () => {
     expect(app).toContain("<TerminalDock");
     expect(keyCount(app), "App.svelte keys something on currentPath").toBe(0);
     for (const view of VIEWS) {
-      expect(read(`${view}.svelte`), `${view} hosts the dock inside a keyed panel`).not.toContain("TerminalDock");
+      expect(read(`${view}.svelte`), `${view} hosts the dock inside a keyed panel`).not.toContain(
+        "TerminalDock",
+      );
     }
     expect(panel).not.toContain("TerminalDock");
   });
@@ -84,8 +90,18 @@ describe("terminal repository boundary", () => {
     expect(app).toContain("gp-view");
     expect(keyCount(app)).toBe(0);
     // A stateful component that survives the switch must say how it resets.
-    for (const name of ["Sidebar", "BranchList", "CommitComposer", "AgentCommitMenu", "WorktreesPanel", "LanguageSegment"]) {
-      expect(read(`${name}.svelte`), `${name} outlives a tab switch without a repoScope reset`).toContain("repoScope(");
+    for (const name of [
+      "Sidebar",
+      "BranchList",
+      "CommitComposer",
+      "AgentCommitMenu",
+      "WorktreesPanel",
+      "LanguageSegment",
+    ]) {
+      expect(
+        read(`${name}.svelte`),
+        `${name} outlives a tab switch without a repoScope reset`,
+      ).toContain("repoScope(");
     }
   });
 
@@ -95,9 +111,14 @@ describe("terminal repository boundary", () => {
     // leaf is untangled it is rebuilt on a switch, so nothing leaks into the
     // next worktree. ViewSectionPanel is the single owner of that key.
     expect(keyCount(panel)).toBe(1);
-    expect(panel).toMatch(/\{#key \$repoStore\.currentPath\}\s*\{@render children\(\)\}\s*\{\/key\}/);
+    expect(panel).toMatch(
+      /\{#key \$repoStore\.currentPath\}\s*\{@render children\(\)\}\s*\{\/key\}/,
+    );
     for (const view of VIEWS) {
-      expect(read(`${view}.svelte`), `${view} does not render its content in a ViewSectionPanel`).toContain("<ViewSectionPanel");
+      expect(
+        read(`${view}.svelte`),
+        `${view} does not render its content in a ViewSectionPanel`,
+      ).toContain("<ViewSectionPanel");
       expect(keyCount(read(`${view}.svelte`)), `${view} keys on its own`).toBe(0);
     }
   });

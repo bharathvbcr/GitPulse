@@ -6,12 +6,7 @@ import type { RepoChange } from "./events";
 import type { OperationState, RepoOperation } from "./operation";
 import type { createSessionBook } from "./sessionBook";
 import { parseStashList, type StashEntry } from "./stash";
-import type {
-  BranchStatsReport,
-  FileStatus,
-  RepoSession,
-  ResolvedRepo,
-} from "./storeTypes";
+import type { BranchStatsReport, FileStatus, RepoSession, ResolvedRepo } from "./storeTypes";
 import { needsFullPoll } from "./watchState";
 
 /**
@@ -63,9 +58,7 @@ export function facetForChange(change?: RepoChange | null): HydrationFacet {
   const hasStatus = kinds.some(
     (k) => k === "worktree" || k === "index" || k === "documents" || k === "ignore",
   );
-  const hasBranches = kinds.some(
-    (k) => k === "refs" || k === "git_state" || k === "objects",
-  );
+  const hasBranches = kinds.some((k) => k === "refs" || k === "git_state" || k === "objects");
   const hasMeta = kinds.some((k) => k === "config");
 
   if (hasStatus && !hasBranches && !hasMeta) return "status";
@@ -109,14 +102,16 @@ export function branchStatsKey(
  */
 export function branchTipSignature(branches: readonly BranchInfo[]): string {
   return branches
-    .map((b) => `${branchStatsKey(b.name, b.is_remote, b.remote_name)}@${b.tip_commit_id}${b.is_default ? "*" : ""}`)
+    .map(
+      (b) =>
+        `${branchStatsKey(b.name, b.is_remote, b.remote_name)}@${b.tip_commit_id}${b.is_default ? "*" : ""}`,
+    )
     .sort()
     .join("\n");
 }
 
 export type HydrationSessionPatch =
-  | Partial<RepoSession>
-  | ((current: RepoSession) => Partial<RepoSession>);
+  Partial<RepoSession> | ((current: RepoSession) => Partial<RepoSession>);
 
 function withoutStatuses(patch: Partial<RepoSession>): Partial<RepoSession> {
   const kept = { ...patch };
@@ -139,7 +134,8 @@ export interface HydrationDeps {
  */
 export function createHydrationController(deps: HydrationDeps) {
   const { invoke: invokeFn, sessionBook } = deps;
-  const { familyUnknown, snapshotRuns, statusPollApplied, statsInflight, statsDrained } = sessionBook;
+  const { familyUnknown, snapshotRuns, statusPollApplied, statsInflight, statsDrained } =
+    sessionBook;
   const now = deps.now ?? (() => Date.now());
   const statusControllers = new Map<string, AbortController>();
 
@@ -169,8 +165,7 @@ export function createHydrationController(deps: HydrationDeps) {
   async function loadBranchGraphFacet(path: string): Promise<BranchGraphFacetPayload> {
     const branches = await invokeFn<BranchInfo[]>("cmd_list_branches", { repoPath: path });
     const currentBranch = branches.find((b) => b.is_current)?.name || null;
-    const defaultBranch =
-      branches.find((b) => b.is_default)?.name || currentBranch || "main";
+    const defaultBranch = branches.find((b) => b.is_default)?.name || currentBranch || "main";
     return {
       branches,
       currentBranch,
@@ -254,13 +249,14 @@ export function createHydrationController(deps: HydrationDeps) {
     const liveDefault = live.branches.find((b) => !b.is_remote && b.is_default)?.name ?? null;
     const snapDefault = snapshot.branches.find((b) => !b.is_remote && b.is_default)?.name ?? null;
     const drainedBase =
-      wasCleanlyDrained && typeof drainedRecord?.comparedTo === "string" && drainedRecord.comparedTo.length > 0
+      wasCleanlyDrained &&
+      typeof drainedRecord?.comparedTo === "string" &&
+      drainedRecord.comparedTo.length > 0
         ? drainedRecord.comparedTo
         : undefined;
     const measuredBase =
-      live.branches.find(
-        (b) => typeof b.compared_to === "string" && b.compared_to.length > 0,
-      )?.compared_to ??
+      live.branches.find((b) => typeof b.compared_to === "string" && b.compared_to.length > 0)
+        ?.compared_to ??
       drainedBase ??
       liveDefault;
     const findNamedRef = (list: BranchInfo[], refName: string) =>
@@ -275,9 +271,7 @@ export function createHydrationController(deps: HydrationDeps) {
       liveBase.tip_commit_id === snapBase.tip_commit_id &&
       liveDefault === snapDefault;
 
-    const liveLocalNames = new Set(
-      live.branches.filter((b) => !b.is_remote).map((b) => b.name),
-    );
+    const liveLocalNames = new Set(live.branches.filter((b) => !b.is_remote).map((b) => b.name));
     const snapLocalNames = new Set(
       snapshot.branches.filter((b) => !b.is_remote).map((b) => b.name),
     );
@@ -413,11 +407,7 @@ export function createHydrationController(deps: HydrationDeps) {
     );
   }
 
-  async function fetchBranchStats(
-    id: string,
-    path: string,
-    generation: number,
-  ): Promise<void> {
+  async function fetchBranchStats(id: string, path: string, generation: number): Promise<void> {
     if (statsInflight.has(id)) return;
     const known = deps.sessionById(id);
     if (
@@ -436,8 +426,7 @@ export function createHydrationController(deps: HydrationDeps) {
     if (
       liveNow &&
       liveNow.generation === generation &&
-      (liveNow.statsFailed ||
-        liveNow.branches.some((b) => b.compared_to === undefined))
+      (liveNow.statsFailed || liveNow.branches.some((b) => b.compared_to === undefined))
     ) {
       deps.applyToSession(id, generation, { statsPending: true });
     }
@@ -450,7 +439,9 @@ export function createHydrationController(deps: HydrationDeps) {
     const collected = new Map<string, { tip: string; stats: Partial<BranchInfo> }>();
     const withCollectedStats = (list: BranchInfo[]): BranchInfo[] =>
       list.map((branch) => {
-        const hit = collected.get(branchStatsKey(branch.name, branch.is_remote, branch.remote_name));
+        const hit = collected.get(
+          branchStatsKey(branch.name, branch.is_remote, branch.remote_name),
+        );
         return hit && hit.tip === branch.tip_commit_id ? { ...branch, ...hit.stats } : branch;
       });
     let dirty = false;
@@ -516,7 +507,9 @@ export function createHydrationController(deps: HydrationDeps) {
           });
         }
         for (const branch of session.branches) {
-          const update = updates.get(branchStatsKey(branch.name, branch.is_remote, branch.remote_name));
+          const update = updates.get(
+            branchStatsKey(branch.name, branch.is_remote, branch.remote_name),
+          );
           if (update && update.tip_commit_id === branch.tip_commit_id) batchTouched = true;
         }
         if (batchTouched) dirty = true;

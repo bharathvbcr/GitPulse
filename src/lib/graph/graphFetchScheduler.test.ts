@@ -29,7 +29,9 @@ function createClock() {
   function advance(ms: number): void {
     const target = now + ms;
     for (;;) {
-      const due = jobs.filter((j) => j.at <= target).sort((a, b) => a.at - b.at || a.seq - b.seq)[0];
+      const due = jobs
+        .filter((j) => j.at <= target)
+        .sort((a, b) => a.at - b.at || a.seq - b.seq)[0];
       if (!due) break;
       jobs = jobs.filter((j) => j !== due);
       now = Math.max(now, due.at);
@@ -37,7 +39,14 @@ function createClock() {
     }
     now = target;
   }
-  return { setTimeoutFn, clearTimeoutFn, advance, get pending() { return jobs.length; } };
+  return {
+    setTimeoutFn,
+    clearTimeoutFn,
+    advance,
+    get pending() {
+      return jobs.length;
+    },
+  };
 }
 
 function req(path: string | null, query = "", revision: string | null = null): GraphFetchRequest {
@@ -66,7 +75,7 @@ describe("graphRequestKey", () => {
     // Every term runs in the backend (author, sha, type, free text, path),
     // so a different query is a different graph and must refetch.
     expect(graphRequestKey(req("/a", "path:src/**/*.ts"))).toBe(
-      "/a\u241f\u241fnamed\u241fpath:src/**/*.ts"
+      "/a\u241f\u241fnamed\u241fpath:src/**/*.ts",
     );
     expect(graphRequestKey(req("/a", "author:ada"))).toBe("/a\u241f\u241fnamed\u241fauthor:ada");
     expect(graphRequestKey(req("/a", "dead"))).not.toBe(graphRequestKey(req("/a", "beef")));
@@ -111,7 +120,7 @@ describe("graphRequestKey ref scope", () => {
         query: "",
         revision: null,
         refScope: "nonsense" as never,
-      })
+      }),
     ).toBe(explicit);
   });
 });
@@ -156,7 +165,9 @@ describe("createGraphFetchScheduler", () => {
     clock.advance(150); // 300 total, but window restarted at 150
     expect(loads).toEqual([]);
     clock.advance(GRAPH_FETCH_DEBOUNCE_MS - 150);
-    expect(loads).toEqual([{ path: "/repo", query: "path:src/lib", revision: null, refScope: "named" }]);
+    expect(loads).toEqual([
+      { path: "/repo", query: "path:src/lib", revision: null, refScope: "named" },
+    ]);
   });
 
   it("does not refetch an already-served request on later emissions", () => {
@@ -213,7 +224,9 @@ describe("createGraphFetchScheduler", () => {
     scheduler.sync(req("/repo", ""));
     scheduler.sync(req("/repo", "  author:me  "));
     clock.advance(GRAPH_FETCH_DEBOUNCE_MS);
-    expect(loads).toEqual([{ path: "/repo", query: "author:me", revision: null, refScope: "named" }]);
+    expect(loads).toEqual([
+      { path: "/repo", query: "author:me", revision: null, refScope: "named" },
+    ]);
   });
 
   it("does not refetch when the query only changed in whitespace", () => {
@@ -222,7 +235,9 @@ describe("createGraphFetchScheduler", () => {
     clock.advance(GRAPH_FETCH_DEBOUNCE_MS);
     scheduler.sync(req("/repo", " author:me "));
     clock.advance(GRAPH_FETCH_DEBOUNCE_MS);
-    expect(loads).toEqual([{ path: "/repo", query: "author:me", revision: null, refScope: "named" }]);
+    expect(loads).toEqual([
+      { path: "/repo", query: "author:me", revision: null, refScope: "named" },
+    ]);
   });
 });
 

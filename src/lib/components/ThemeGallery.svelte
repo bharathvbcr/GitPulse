@@ -2,7 +2,11 @@
   import { Check, X } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { themeStore } from "../stores/themeStore";
-  import { BUILTIN_BACKDROPS, builtinBackdropUrl, isBuiltinBackdrop } from "../ui/appearance/backdrops";
+  import {
+    BUILTIN_BACKDROPS,
+    builtinBackdropUrl,
+    isBuiltinBackdrop,
+  } from "../ui/appearance/backdrops";
   import { THEME_PRESETS, sameTheme, type ThemePreset } from "../ui/appearance/presets";
   import { customWallpaper } from "../ui/appearance/wallpaperStore";
   import ThemeTile from "./ThemeTile.svelte";
@@ -52,14 +56,18 @@
   >
     <span class="min-w-0 text-textPrimary">
       {#if active}
-        Using “{active.name}”{#if wallpaperName}<span class="text-textMuted"> with the {wallpaperName} wallpaper</span>{/if}
+        Using “{active.name}”{#if wallpaperName}<span class="text-textMuted">
+            with the {wallpaperName} wallpaper
+          </span>{/if}
         {#if active.appearance !== theme}
           <span class="block text-micro text-textMuted">
             It draws in {active.appearance} mode, so this {theme} window uses the default palette.
           </span>
         {/if}
       {:else}
-        Default palette{#if wallpaperName}<span class="text-textMuted"> with the {wallpaperName} wallpaper</span>{/if}
+        Default palette{#if wallpaperName}<span class="text-textMuted">
+            with the {wallpaperName} wallpaper
+          </span>{/if}
       {/if}
     </span>
     {#if active}
@@ -82,7 +90,8 @@
     <div class="grid grid-cols-2 gap-2 sm:grid-cols-3" role="group" aria-label="Theme presets">
       <button
         type="button"
-        class="flex flex-col gap-1.5 rounded-lg border p-1.5 text-left transition-colors {active === null
+        class="flex flex-col gap-1.5 rounded-lg border p-1.5 text-left transition-colors {active ===
+        null
           ? 'border-accent bg-accent/10'
           : 'border-edge hover:bg-surfaceHover'}"
         aria-pressed={active === null}
@@ -113,7 +122,12 @@
           data-preset={preset.id}
           onclick={() => apply(preset)}
         >
-          <ThemeTile theme={preset.theme} backdrop={isBuiltinBackdrop(preset.backdrop) ? builtinBackdropUrl(preset.backdrop) : null} />
+          <ThemeTile
+            theme={preset.theme}
+            backdrop={isBuiltinBackdrop(preset.backdrop)
+              ? builtinBackdropUrl(preset.backdrop)
+              : null}
+          />
           <span class="flex items-center justify-between gap-1 px-0.5">
             <span class="truncate text-meta font-medium text-textPrimary">{preset.label}</span>
             {#if picked}<Check size={12} class="shrink-0 text-accent" />{/if}
@@ -127,7 +141,7 @@
     <p class="text-meta text-textMuted" role="status" data-theme-gallery-status>{status}</p>
   {/if}
   <p class="text-micro text-textMuted">
-    A preset sets the colors, the wallpaper and the material together and switches to its own light or dark mode.
-    Every preset passes the same contrast check as a custom accent.
+    A preset sets the colors, the wallpaper and the material together and switches to its own light
+    or dark mode. Every preset passes the same contrast check as a custom accent.
   </p>
 </div>

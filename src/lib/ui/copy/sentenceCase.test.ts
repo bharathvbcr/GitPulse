@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { wallClockBudget } from "../../testing/wallClock";
-import { AMBIGUOUS_PROPER_NOUNS, KNOWN_ACRONYMS, PROPER_NOUNS, isSentenceCase, toSentenceCase } from "./sentenceCase";
+import {
+  AMBIGUOUS_PROPER_NOUNS,
+  KNOWN_ACRONYMS,
+  PROPER_NOUNS,
+  isSentenceCase,
+  toSentenceCase,
+} from "./sentenceCase";
 
 describe("toSentenceCase", () => {
   it("fixes Title Case and shouting-free mixed case", () => {
@@ -11,7 +17,14 @@ describe("toSentenceCase", () => {
   });
 
   it("leaves a label that is already correct untouched", () => {
-    for (const label of ["Try again", "Couldn't check secrets", "Rebuild code map", "Delete branch", "3 files changed", "Open in Finder"]) {
+    for (const label of [
+      "Try again",
+      "Couldn't check secrets",
+      "Rebuild code map",
+      "Delete branch",
+      "3 files changed",
+      "Open in Finder",
+    ]) {
       expect(toSentenceCase(label), label).toBe(label);
       expect(isSentenceCase(label), label).toBe(true);
     }
@@ -158,7 +171,9 @@ describe("toSentenceCase", () => {
   });
 
   it("accepts a caller's noun list and treats it as a replacement", () => {
-    expect(toSentenceCase("Open Kingfisher Report", [...PROPER_NOUNS, "Kingfisher"])).toBe("Open Kingfisher report");
+    expect(toSentenceCase("Open Kingfisher Report", [...PROPER_NOUNS, "Kingfisher"])).toBe(
+      "Open Kingfisher report",
+    );
     expect(toSentenceCase("Open Kingfisher Report")).toBe("Open kingfisher report");
     expect(toSentenceCase("Open Finder", [])).toBe("Open finder");
   });
@@ -199,13 +214,29 @@ describe("isSentenceCase", () => {
 
 describe("the exported lists", () => {
   it("name every proper noun the brief lists", () => {
-    for (const noun of ["Waylode", "GitPulse", "GitHub", "Manvi", "DevMap", "Git", "macOS", "Windows", "Linux", "Claude", "Codex", "Firebase", "Tauri", "MCP"]) {
+    for (const noun of [
+      "Waylode",
+      "GitPulse",
+      "GitHub",
+      "Manvi",
+      "DevMap",
+      "Git",
+      "macOS",
+      "Windows",
+      "Linux",
+      "Claude",
+      "Codex",
+      "Firebase",
+      "Tauri",
+      "MCP",
+    ]) {
       expect(PROPER_NOUNS).toContain(noun);
     }
   });
 
   it("name every acronym the brief lists", () => {
-    for (const acronym of ["PR", "CI", "URL", "ID", "AI", "API"]) expect(KNOWN_ACRONYMS).toContain(acronym);
+    for (const acronym of ["PR", "CI", "URL", "ID", "AI", "API"])
+      expect(KNOWN_ACRONYMS).toContain(acronym);
   });
 
   it("have no duplicates (case-insensitively) and no blank entries", () => {

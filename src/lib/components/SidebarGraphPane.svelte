@@ -28,21 +28,25 @@
   });
 </script>
 
-<div class="flex min-h-0 flex-1 flex-col pt-1" bind:clientWidth={width} data-testid="sidebar-graph-pane">
+<div
+  class="flex min-h-0 flex-1 flex-col pt-1"
+  bind:clientWidth={width}
+  data-testid="sidebar-graph-pane"
+>
   <!-- The sidebar is mounted once per window, not per repository tab, so the
        list is keyed by repository: another repository starts at its own top,
        with no cursor, armed pick or failed page carried over from this one. -->
   {#key $currentRepoPath}
-  <CommitGraphRail
-    consumer="sidebar-graph"
-    idPrefix="sidebar-graph"
-    {width}
-    selectedCommitId={$repoStore.selectedCommitId}
-    {compareBase}
-    onOpenCommit={picks.openCommit}
-    onCompare={picks.compare}
-    onExitCompare={picks.exitCompare}
-    onPickWorkingTree={picks.pickWorkingTree}
-  />
+    <CommitGraphRail
+      consumer="sidebar-graph"
+      idPrefix="sidebar-graph"
+      {width}
+      selectedCommitId={$repoStore.selectedCommitId}
+      {compareBase}
+      onOpenCommit={picks.openCommit}
+      onCompare={picks.compare}
+      onExitCompare={picks.exitCompare}
+      onPickWorkingTree={picks.pickWorkingTree}
+    />
   {/key}
 </div>

@@ -118,5 +118,5 @@ describe.skipIf(spawnSync("git", ["--version"]).status !== 0)(
         }, 60_000);
       }
     }
-  }
+  },
 );

@@ -214,7 +214,6 @@ describe("every declared panel source actually reports", () => {
   });
 });
 
-
 /**
  * The two credential-name tables are the same table written twice — once for
  * the ledger's write path (Rust, protects what reaches disk) and once for the
@@ -230,9 +229,7 @@ describe("every declared panel source actually reports", () => {
  * a third hand-written copy is one more thing to drift.
  */
 function rustList(name: string): string[] {
-  const match = REDACT_RS.match(
-    new RegExp(`const ${name}: \\[&str; (\\d+)\\] = \\[([^\\]]*)\\];`),
-  );
+  const match = REDACT_RS.match(new RegExp(`const ${name}: \\[&str; (\\d+)\\] = \\[([^\\]]*)\\];`));
   if (!match) return [];
   const entries = [...match[2].matchAll(/"([^"]+)"/g)].map((entry) => entry[1]);
   // A declared length that disagrees with the entries is its own drift: the

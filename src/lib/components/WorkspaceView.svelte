@@ -55,14 +55,15 @@
         onclick={openConflicts}
         class="gp-chip ml-auto shrink-0 cursor-pointer"
         data-tone="danger"
-        title="{conflictedCount} file{conflictedCount === 1 ? '' : 's'} still carry conflict markers"
+        title="{conflictedCount} file{conflictedCount === 1
+          ? ''
+          : 's'} still carry conflict markers"
       >
         {conflictedCount} conflict{conflictedCount === 1 ? "" : "s"}
       </button>
     </ViewContextBar>
   {/if}
   <ViewSectionPanel {view} {section}>
-
     {#if section === "tasks"}
       <LazyView load={loadTasks} name="repository tasks" props={{ active: section === "tasks" }} />
     {:else if section === "remote"}

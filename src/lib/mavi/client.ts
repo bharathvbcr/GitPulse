@@ -24,10 +24,26 @@ export const MAVI_STATUS_EVENT = "mavi-status";
 /** Least authority first, as the shared policy table orders them. */
 export const MAVI_MODES = [
   { id: "inspect", label: "Plan only", hint: "Reads and plans. Never edits or runs commands." },
-  { id: "ask", label: "Ask first", hint: "Asks before edits and commands your settings do not already allow." },
-  { id: "edit", label: "Edit files", hint: "Edits files without asking. Still asks before other commands." },
-  { id: "auto_review", label: "Auto", hint: "The agent's own classifier decides what needs asking." },
-  { id: "preapproved", label: "Preapproved only", hint: "Runs only what your settings preapprove; refuses the rest." },
+  {
+    id: "ask",
+    label: "Ask first",
+    hint: "Asks before edits and commands your settings do not already allow.",
+  },
+  {
+    id: "edit",
+    label: "Edit files",
+    hint: "Edits files without asking. Still asks before other commands.",
+  },
+  {
+    id: "auto_review",
+    label: "Auto",
+    hint: "The agent's own classifier decides what needs asking.",
+  },
+  {
+    id: "preapproved",
+    label: "Preapproved only",
+    hint: "Runs only what your settings preapprove; refuses the rest.",
+  },
   { id: "bypass", label: "Bypass", hint: "Runs everything without asking. Needs acknowledgement." },
 ] as const;
 
@@ -84,11 +100,16 @@ export const maviClient = {
   sshProbe: (host: string, dir: string) => invoke<MaviProbe>("cmd_mavi_ssh_probe", { host, dir }),
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
-  summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
+  summarize: (request: SummarizeRequest) =>
+    invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
 };
 
-export function onMaviEvents(handler: (id: string, entries: MaviEntry[]) => void): Promise<UnlistenFn> {
-  return listen<MaviEventPayload>(MAVI_EVENT, (event) => handler(event.payload.id, event.payload.entries));
+export function onMaviEvents(
+  handler: (id: string, entries: MaviEntry[]) => void,
+): Promise<UnlistenFn> {
+  return listen<MaviEventPayload>(MAVI_EVENT, (event) =>
+    handler(event.payload.id, event.payload.entries),
+  );
 }
 
 export function onMaviStatus(handler: (summary: MaviSummary) => void): Promise<UnlistenFn> {

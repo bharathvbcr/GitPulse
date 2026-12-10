@@ -90,7 +90,8 @@ describe("ManviStewardSettings", () => {
           manvi_mode: "local",
           manvi_model: "qwen2.5-coder:14b",
           model_generated: true,
-          summary: "Host pressure is severe (low disk); reclaimed build caches and messaged sessions.",
+          summary:
+            "Host pressure is severe (low disk); reclaimed build caches and messaged sessions.",
           directive: "Pause heavy builds and cap Cargo concurrency until disk headroom recovers.",
           messaged_sessions: 2,
           messaged_repositories: 1,
@@ -121,7 +122,9 @@ describe("ManviStewardSettings", () => {
     });
 
     expect(body).toContain("Manvi active (local · qwen2.5-coder:14b)");
-    expect(body).toContain("Critical slowdown active · 3 background agent worker processes throttled");
+    expect(body).toContain(
+      "Critical slowdown active · 3 background agent worker processes throttled",
+    );
     expect(body).toContain('data-testid="manvi-steward-repo-scope"');
     expect(body).toContain("Enable steward in this repository");
     expect(body).toContain("Reclaimed 2.5 GiB");
@@ -149,20 +152,28 @@ describe("ManviStewardSettings", () => {
       props: { active: false, repoPath: null },
     });
     const retention = body.slice(body.indexOf('data-testid="manvi-steward-retention"'));
-    const pressed = [...retention.matchAll(/aria-pressed="true"[^>]*>\s*([^<]+?)\s*</g)].map((m) => m[1]);
+    const pressed = [...retention.matchAll(/aria-pressed="true"[^>]*>\s*([^<]+?)\s*</g)].map(
+      (m) => m[1],
+    );
     expect(pressed[0]).toBe("3d");
     for (const label of ["3d", "7d", "14d", "30d"]) expect(retention).toContain(`>${label}<`);
   });
 
   it("shows a hand-edited interval or retention as what is in force, not a preset", () => {
-    const settings = { ...DEFAULT_MANVI_STEWARD_SETTINGS, interval_secs: 240, clean_retention_days: 5 };
+    const settings = {
+      ...DEFAULT_MANVI_STEWARD_SETTINGS,
+      interval_secs: 240,
+      clean_retention_days: 5,
+    };
     setManviStewardForTest({
       ...EMPTY_MANVI_STEWARD_STATUS,
       settings,
       effective: resolveEffectiveStewardPolicy(settings, null, null),
     });
     const { body } = render(ManviStewardSettings, { props: { active: false, repoPath: null } });
-    const pressedLabels = [...body.matchAll(/aria-pressed="true"[^>]*>\s*([^<]+?)\s*</g)].map((m) => m[1]);
+    const pressedLabels = [...body.matchAll(/aria-pressed="true"[^>]*>\s*([^<]+?)\s*</g)].map(
+      (m) => m[1],
+    );
     expect(pressedLabels).toContain("4m");
     expect(pressedLabels).toContain("5d");
     expect(pressedLabels).not.toContain("3m");
@@ -250,18 +261,10 @@ describe("ManviStewardSettings", () => {
     expect(otherRepo.overridden).toBe(false);
     expect(otherRepo.slow_critical).toBe(true);
 
-    const envForcedOff = resolveEffectiveStewardPolicy(
-      base,
-      commonDir,
-      false,
-    );
+    const envForcedOff = resolveEffectiveStewardPolicy(base, commonDir, false);
     expect(envForcedOff.enabled).toBe(false);
 
-    const envForcedOn = resolveEffectiveStewardPolicy(
-      { ...base, enabled: false },
-      commonDir,
-      true,
-    );
+    const envForcedOn = resolveEffectiveStewardPolicy({ ...base, enabled: false }, commonDir, true);
     expect(envForcedOn.enabled).toBe(true);
   });
 });

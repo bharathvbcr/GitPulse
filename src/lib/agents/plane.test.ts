@@ -38,8 +38,16 @@ function worktree(fields: Partial<WorktreeSummary> = {}): WorktreeSummary {
 
 function snapshot(fields: Partial<InsightsSnapshot> = {}): InsightsSnapshot {
   const worktrees = fields.worktrees ?? {
-    ok: true, error: "", count: 1, scanned: 1, dirty: 0, dirty_unknown: 0,
-    blocked: 0, blocked_unknown: 0, truncated: false, items: [worktree()],
+    ok: true,
+    error: "",
+    count: 1,
+    scanned: 1,
+    dirty: 0,
+    dirty_unknown: 0,
+    blocked: 0,
+    blocked_unknown: 0,
+    truncated: false,
+    items: [worktree()],
   };
   return {
     repo_path: "/repo",
@@ -47,14 +55,41 @@ function snapshot(fields: Partial<InsightsSnapshot> = {}): InsightsSnapshot {
     branch_ok: true,
     deadline_expired: false,
     duration_ms: 1,
-    agents: { ok: true, sessions: 1, kinds: [{ kind: "claude", sessions: 1 }], truncated: false, live: { ok: true, sessions: 0, kinds: [], worktrees: [] } },
+    agents: {
+      ok: true,
+      sessions: 1,
+      kinds: [{ kind: "claude", sessions: 1 }],
+      truncated: false,
+      live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
+    },
     changes: {
-      ok: true, error: "", files: 0, staged: 0, unstaged: 0, untracked: 0, conflicted: 0,
-      additions: 0, deletions: 0, churn_warnings: 0, churn_overflowed: false, truncated: false,
+      ok: true,
+      error: "",
+      files: 0,
+      staged: 0,
+      unstaged: 0,
+      untracked: 0,
+      conflicted: 0,
+      additions: 0,
+      deletions: 0,
+      churn_warnings: 0,
+      churn_overflowed: false,
+      truncated: false,
     },
     collisions: {
-      ok: true, error: "", overlapping_files: 0, worktrees_involved: 0, scanned_worktrees: 1,
-      unscanned_worktrees: 0, failed_worktrees: 0, truncated: false, shared_worktree_files: 0, shared_worktrees: [], sessions_ok: true, sessions_error: "", items: [],
+      ok: true,
+      error: "",
+      overlapping_files: 0,
+      worktrees_involved: 0,
+      scanned_worktrees: 1,
+      unscanned_worktrees: 0,
+      failed_worktrees: 0,
+      truncated: false,
+      shared_worktree_files: 0,
+      shared_worktrees: [],
+      sessions_ok: true,
+      sessions_error: "",
+      items: [],
     },
     ledger: ledgerStatus({ recording: true, path: "", dropped: 0, error: "", error_code: "" }),
     codeintel: { available: false, db_path: "" },
@@ -108,7 +143,12 @@ function task(fields: Partial<PlaneTask> = {}): PlaneTask {
 }
 
 const tasks = (fields: Partial<TaskProbe> = {}): TaskProbe => ({
-  ok: true, unread: false, error: "", complete: true, tasks: [], ...fields,
+  ok: true,
+  unread: false,
+  error: "",
+  complete: true,
+  tasks: [],
+  ...fields,
 });
 
 const project = (fields: Partial<Parameters<typeof projectAgentPlane>[0]> = {}) =>
@@ -133,23 +173,36 @@ describe("projectAgentPlane", () => {
 
   it("keeps an agent checkout with no slug, and drops a path that is not an agent checkout", () => {
     const plane = project({
-      probes: [probe({
-        snapshot: snapshot({
-          worktrees: {
-            ok: true, error: "", count: 2, scanned: 2, dirty: 0, dirty_unknown: 0,
-            blocked: 0, blocked_unknown: 0, truncated: false,
-            items: [
-              worktree({ session_slug: "", path: "/repo/.claude/worktrees" }),
-              worktree({ agent_kind: "", session_slug: "nope", path: "/repo/human" }),
-            ],
-          },
+      probes: [
+        probe({
+          snapshot: snapshot({
+            worktrees: {
+              ok: true,
+              error: "",
+              count: 2,
+              scanned: 2,
+              dirty: 0,
+              dirty_unknown: 0,
+              blocked: 0,
+              blocked_unknown: 0,
+              truncated: false,
+              items: [
+                worktree({ session_slug: "", path: "/repo/.claude/worktrees" }),
+                worktree({ agent_kind: "", session_slug: "nope", path: "/repo/human" }),
+              ],
+            },
+          }),
         }),
-      })],
+      ],
     });
     // The slugless checkout is a worktree an agent layout holds, and Fleet's
     // `agent_summary` counts it. `/repo/human` has no agent kind.
     expect(plane.rows).toHaveLength(1);
-    expect(plane.rows[0]).toMatchObject({ worktreePath: "/repo/.claude/worktrees", kind: "claude", session: "claude" });
+    expect(plane.rows[0]).toMatchObject({
+      worktreePath: "/repo/.claude/worktrees",
+      kind: "claude",
+      session: "claude",
+    });
     expect(plane.checkouts).toBe(1);
     expect(plane.read).toBe(1);
   });
@@ -162,20 +215,31 @@ describe("projectAgentPlane", () => {
     expect(failed.gaps[0].reason).toContain("unreachable");
 
     const unreadList = project({
-      probes: [probe({
-        snapshot: snapshot({
-          worktrees: {
-            ok: false, error: "worktrees failed", count: 0, scanned: 0, dirty: 0, dirty_unknown: 0,
-            blocked: 0, blocked_unknown: 0, truncated: false,
-            items: [worktree()],
-          },
+      probes: [
+        probe({
+          snapshot: snapshot({
+            worktrees: {
+              ok: false,
+              error: "worktrees failed",
+              count: 0,
+              scanned: 0,
+              dirty: 0,
+              dirty_unknown: 0,
+              blocked: 0,
+              blocked_unknown: 0,
+              truncated: false,
+              items: [worktree()],
+            },
+          }),
         }),
-      })],
+      ],
     });
     expect(unreadList.rows).toEqual([]);
     expect(unreadList.gaps[0].kind).toBe("failed");
 
-    const skipped = project({ probes: [probe({ skipped: true, skipReason: "deadline", snapshot: snapshot() })] });
+    const skipped = project({
+      probes: [probe({ skipped: true, skipReason: "deadline", snapshot: snapshot() })],
+    });
     expect(skipped.rows).toEqual([]);
     expect(skipped.skipped).toBe(1);
     expect(skipped.failed).toBe(0);
@@ -197,15 +261,26 @@ describe("projectAgentPlane", () => {
 
   it("does not treat an unread change count as zero, or an unread operation as idle", () => {
     const plane = project({
-      probes: [probe({
-        snapshot: snapshot({
-          worktrees: {
-            ok: true, error: "", count: 1, scanned: 1, dirty: 0, dirty_unknown: 1,
-            blocked: 0, blocked_unknown: 1, truncated: false,
-            items: [worktree({ dirty_files: null, operation_ok: false, operation_kind: "merge" })],
-          },
+      probes: [
+        probe({
+          snapshot: snapshot({
+            worktrees: {
+              ok: true,
+              error: "",
+              count: 1,
+              scanned: 1,
+              dirty: 0,
+              dirty_unknown: 1,
+              blocked: 0,
+              blocked_unknown: 1,
+              truncated: false,
+              items: [
+                worktree({ dirty_files: null, operation_ok: false, operation_kind: "merge" }),
+              ],
+            },
+          }),
         }),
-      })],
+      ],
     });
     expect(plane.rows[0].dirtyFiles).toBeNull();
     expect(plane.rows[0].dirtyKnown).toBe(false);
@@ -216,15 +291,24 @@ describe("projectAgentPlane", () => {
 
   it("names a parked operation only when the probe ran", () => {
     const plane = project({
-      probes: [probe({
-        snapshot: snapshot({
-          worktrees: {
-            ok: true, error: "", count: 1, scanned: 1, dirty: 1, dirty_unknown: 0,
-            blocked: 1, blocked_unknown: 0, truncated: false,
-            items: [worktree({ dirty_files: 3, operation_ok: true, operation_kind: "rebase" })],
-          },
+      probes: [
+        probe({
+          snapshot: snapshot({
+            worktrees: {
+              ok: true,
+              error: "",
+              count: 1,
+              scanned: 1,
+              dirty: 1,
+              dirty_unknown: 0,
+              blocked: 1,
+              blocked_unknown: 0,
+              truncated: false,
+              items: [worktree({ dirty_files: 3, operation_ok: true, operation_kind: "rebase" })],
+            },
+          }),
         }),
-      })],
+      ],
     });
     expect(plane.rows[0].attention).toEqual(["blocked", "dirty"]);
     expect(plane.rows[0].dirtyFiles).toBe(3);
@@ -232,14 +316,27 @@ describe("projectAgentPlane", () => {
 
   it("does not report zero collisions when the scan did not cover every worktree", () => {
     const plane = project({
-      probes: [probe({
-        snapshot: snapshot({
-          collisions: {
-            ok: true, error: "", overlapping_files: 0, worktrees_involved: 0, scanned_worktrees: 0,
-            unscanned_worktrees: 2, failed_worktrees: 0, truncated: false, shared_worktree_files: 0, shared_worktrees: [], sessions_ok: true, sessions_error: "", items: [],
-          },
+      probes: [
+        probe({
+          snapshot: snapshot({
+            collisions: {
+              ok: true,
+              error: "",
+              overlapping_files: 0,
+              worktrees_involved: 0,
+              scanned_worktrees: 0,
+              unscanned_worktrees: 2,
+              failed_worktrees: 0,
+              truncated: false,
+              shared_worktree_files: 0,
+              shared_worktrees: [],
+              sessions_ok: true,
+              sessions_error: "",
+              items: [],
+            },
+          }),
         }),
-      })],
+      ],
     });
     expect(plane.rows[0].attention).toContain("unscanned");
     expect(plane.rows[0].attention).not.toContain("collision");
@@ -248,24 +345,60 @@ describe("projectAgentPlane", () => {
 
   it("marks a checkout that overlaps another, and only that checkout", () => {
     const plane = project({
-      probes: [probe({
-        snapshot: snapshot({
-          worktrees: {
-            ok: true, error: "", count: 2, scanned: 2, dirty: 0, dirty_unknown: 0,
-            blocked: 0, blocked_unknown: 0, truncated: false,
-            items: [
-              worktree(),
-              worktree({ path: "/repo/.claude/worktrees/beta", session_slug: "beta", name: "beta" }),
-            ],
-          },
-          agents: { ok: true, sessions: 2, kinds: [], truncated: false, live: { ok: true, sessions: 0, kinds: [], worktrees: [] } },
-          collisions: {
-            ok: true, error: "", overlapping_files: 1, worktrees_involved: 1, scanned_worktrees: 2,
-            unscanned_worktrees: 0, failed_worktrees: 0, truncated: false, shared_worktree_files: 0, shared_worktrees: [], sessions_ok: true, sessions_error: "",
-            items: [{ path: "a.ts", worktrees: [{ path: "/repo/.claude/worktrees/alpha", branch: null, agent_kind: "claude" }] }],
-          },
+      probes: [
+        probe({
+          snapshot: snapshot({
+            worktrees: {
+              ok: true,
+              error: "",
+              count: 2,
+              scanned: 2,
+              dirty: 0,
+              dirty_unknown: 0,
+              blocked: 0,
+              blocked_unknown: 0,
+              truncated: false,
+              items: [
+                worktree(),
+                worktree({
+                  path: "/repo/.claude/worktrees/beta",
+                  session_slug: "beta",
+                  name: "beta",
+                }),
+              ],
+            },
+            agents: {
+              ok: true,
+              sessions: 2,
+              kinds: [],
+              truncated: false,
+              live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
+            },
+            collisions: {
+              ok: true,
+              error: "",
+              overlapping_files: 1,
+              worktrees_involved: 1,
+              scanned_worktrees: 2,
+              unscanned_worktrees: 0,
+              failed_worktrees: 0,
+              truncated: false,
+              shared_worktree_files: 0,
+              shared_worktrees: [],
+              sessions_ok: true,
+              sessions_error: "",
+              items: [
+                {
+                  path: "a.ts",
+                  worktrees: [
+                    { path: "/repo/.claude/worktrees/alpha", branch: null, agent_kind: "claude" },
+                  ],
+                },
+              ],
+            },
+          }),
         }),
-      })],
+      ],
     });
     const alpha = plane.rows.find((row) => row.session === "alpha");
     const beta = plane.rows.find((row) => row.session === "beta");
@@ -276,9 +409,19 @@ describe("projectAgentPlane", () => {
 
   it("treats a capped agent list as a floor, not as the rows it managed to return", () => {
     const plane = project({
-      probes: [probe({
-        snapshot: snapshot({ agents: { ok: true, sessions: 9, kinds: [], truncated: true, live: { ok: true, sessions: 0, kinds: [], worktrees: [] } } }),
-      })],
+      probes: [
+        probe({
+          snapshot: snapshot({
+            agents: {
+              ok: true,
+              sessions: 9,
+              kinds: [],
+              truncated: true,
+              live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
+            },
+          }),
+        }),
+      ],
     });
     expect(plane.rows[0].parallelCount).toBe(9);
     expect(plane.rows[0].parallelFloor).toBe(true);
@@ -288,9 +431,19 @@ describe("projectAgentPlane", () => {
 
   it("does not turn an unread agent summary into zero sessions", () => {
     const plane = project({
-      probes: [probe({
-        snapshot: snapshot({ agents: { ok: false, sessions: 0, kinds: [], truncated: false, live: { ok: true, sessions: 0, kinds: [], worktrees: [] } } }),
-      })],
+      probes: [
+        probe({
+          snapshot: snapshot({
+            agents: {
+              ok: false,
+              sessions: 0,
+              kinds: [],
+              truncated: false,
+              live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
+            },
+          }),
+        }),
+      ],
     });
     expect(plane.rows[0].parallelCount).toBe(1);
     expect(plane.rows[0].parallelFloor).toBe(true);
@@ -301,7 +454,12 @@ describe("projectAgentPlane", () => {
     const plane = project({
       terminals: [
         terminal({ cwd: "/repo/.claude/worktrees/alpha", title: "first" }),
-        terminal({ key: "t2", cwd: "/repo/.claude/worktrees/alpha", title: "second", sessionId: "s2" }),
+        terminal({
+          key: "t2",
+          cwd: "/repo/.claude/worktrees/alpha",
+          title: "second",
+          sessionId: "s2",
+        }),
       ],
     });
     expect(plane.rows).toHaveLength(2);
@@ -314,7 +472,14 @@ describe("projectAgentPlane", () => {
 
   it("does not bind an unknown directory to a checkout", () => {
     const plane = project({
-      terminals: [terminal({ cwd: "/somewhere/else", repoPath: "/other", label: "Claude", title: "elsewhere" })],
+      terminals: [
+        terminal({
+          cwd: "/somewhere/else",
+          repoPath: "/other",
+          label: "Claude",
+          title: "elsewhere",
+        }),
+      ],
     });
     expect(plane.rows).toHaveLength(2);
     const live = plane.rows.find((row) => row.presence === "live");
@@ -328,7 +493,15 @@ describe("projectAgentPlane", () => {
       terminals: [
         terminal({ key: "shell", label: "Shell", title: "zsh", cwd: "/repo", repoPath: "/repo" }),
         terminal({ key: "gone", status: "exited", attention: "finished", label: "Claude" }),
-        terminal({ key: "ask", status: "exited", attention: "needs-you", label: "Claude", title: "asking", cwd: "/tmp/ask", repoPath: "/tmp/ask" }),
+        terminal({
+          key: "ask",
+          status: "exited",
+          attention: "needs-you",
+          label: "Claude",
+          title: "asking",
+          cwd: "/tmp/ask",
+          repoPath: "/tmp/ask",
+        }),
       ],
     });
     const sessions = plane.rows.map((row) => row.session);
@@ -400,7 +573,10 @@ describe("projectAgentPlane", () => {
     expect(plane.attention.needing).toBe(1);
     expect(plane.notifications).toBe(2);
     expect(applyAgentFilter(plane.rows, "attention").map((row) => row.liveKey)).toEqual(["ask"]);
-    expect(applyAgentFilter(plane.rows, "notifications").map((row) => row.liveKey)).toEqual(["done", "idle"]);
+    expect(applyAgentFilter(plane.rows, "notifications").map((row) => row.liveKey)).toEqual([
+      "done",
+      "idle",
+    ]);
     expect(planeHeadline(plane, plane.rows.length)).toContain("1 need attention · 2 notifications");
   });
 
@@ -431,18 +607,24 @@ describe("projectAgentPlane", () => {
     expect(plane.attention.needing).toBe(0);
     expect(plane.notifications).toBe(2);
     expect(plane.rows.find((row) => row.liveKey === "osc")?.attention).toEqual(["notice"]);
-    expect(plane.rows.find((row) => row.liveKey === "legacy-idle")?.attention).toEqual(["idle-waiting"]);
+    expect(plane.rows.find((row) => row.liveKey === "legacy-idle")?.attention).toEqual([
+      "idle-waiting",
+    ]);
   });
 
   it("keeps a shell that is sitting in an agent checkout", () => {
-    expect(terminalInScope({ label: "Shell", repoPath: "/repo", cwd: "/repo/.claude/worktrees/alpha" })).toBe(true);
+    expect(
+      terminalInScope({ label: "Shell", repoPath: "/repo", cwd: "/repo/.claude/worktrees/alpha" }),
+    ).toBe(true);
     expect(terminalInScope({ label: "Shell", repoPath: "/repo", cwd: "/repo" })).toBe(false);
     expect(terminalInScope({ label: "Claude", repoPath: "/repo", cwd: null })).toBe(true);
-    expect(liveAgentCount([
-      { label: "Shell", status: "running", repoPath: "/repo" },
-      { label: "Claude", status: "running", repoPath: "/repo" },
-      { label: "Claude", status: "exited", repoPath: "/repo" },
-    ])).toBe(1);
+    expect(
+      liveAgentCount([
+        { label: "Shell", status: "running", repoPath: "/repo" },
+        { label: "Claude", status: "running", repoPath: "/repo" },
+        { label: "Claude", status: "exited", repoPath: "/repo" },
+      ]),
+    ).toBe(1);
   });
 
   it("folds a task onto its attempt, and keeps a quiet attempt with no checkout off the plane (P2: kept)", () => {
@@ -466,12 +648,16 @@ describe("projectAgentPlane", () => {
     expect(missingRow?.attention).toEqual(["disconnected"]);
     expect(missingRow?.attentionLabel).toBe("Running, not shown in this window");
 
-    const broken = project({ tasks: tasks({ tasks: [task({ cwd: "/nowhere", tone: "problem" })] }) });
+    const broken = project({
+      tasks: tasks({ tasks: [task({ cwd: "/nowhere", tone: "problem" })] }),
+    });
     expect(broken.rows.find((row) => row.presence === "missing")?.attention).toEqual(["error"]);
   });
 
   it("keeps an unread task list distinct from a failed one and from a capped one", () => {
-    expect(project({ tasks: tasks({ unread: true, ok: false }) }).gaps.map((gap) => gap.kind)).toContain("unread");
+    expect(
+      project({ tasks: tasks({ unread: true, ok: false }) }).gaps.map((gap) => gap.kind),
+    ).toContain("unread");
     const failed = project({ tasks: tasks({ ok: false, error: "store down" }) });
     expect(failed.gaps.find((gap) => gap.label === "Tasks")?.kind).toBe("failed");
     const capped = project({ tasks: tasks({ complete: false, tasks: [] }) });
@@ -481,7 +667,9 @@ describe("projectAgentPlane", () => {
 
   it("treats a capped pending page with no counted rows as still waiting", () => {
     const plane = project({
-      tasks: tasks({ tasks: [task({ cwd: "/nowhere", tone: null, pendingCount: 0, pendingMore: true })] }),
+      tasks: tasks({
+        tasks: [task({ cwd: "/nowhere", tone: null, pendingCount: 0, pendingMore: true })],
+      }),
     });
     expect(plane.rows.find((row) => row.presence === "missing")?.attention).toContain("pending");
   });
@@ -496,17 +684,34 @@ describe("projectAgentPlane", () => {
         path: `/repo/.claude/worktrees/s${index}`,
         session_slug: `s${index}`,
         name: `s${index}`,
-      }));
+      }),
+    );
     const plane = project({
-      probes: [probe({
-        snapshot: snapshot({
-          worktrees: {
-            ok: true, error: "", count: items.length, scanned: items.length, dirty: 0, dirty_unknown: 0,
-            blocked: 0, blocked_unknown: 0, truncated: false, items,
-          },
-          agents: { ok: true, sessions: items.length, kinds: [], truncated: false, live: { ok: true, sessions: 0, kinds: [], worktrees: [] } },
+      probes: [
+        probe({
+          snapshot: snapshot({
+            worktrees: {
+              ok: true,
+              error: "",
+              count: items.length,
+              scanned: items.length,
+              dirty: 0,
+              dirty_unknown: 0,
+              blocked: 0,
+              blocked_unknown: 0,
+              truncated: false,
+              items,
+            },
+            agents: {
+              ok: true,
+              sessions: items.length,
+              kinds: [],
+              truncated: false,
+              live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
+            },
+          }),
         }),
-      })],
+      ],
     });
     expect(plane.shown).toBe(MAX_AGENT_ROWS);
     expect(plane.total).toBe(MAX_AGENT_ROWS + 5);
@@ -517,16 +722,25 @@ describe("projectAgentPlane", () => {
 
   it("strips control characters and bounds the text it shows", () => {
     const plane = project({
-      probes: [probe({
-        label: "bad\u0000name",
-        snapshot: snapshot({
-          worktrees: {
-            ok: true, error: "", count: 1, scanned: 1, dirty: 0, dirty_unknown: 0,
-            blocked: 0, blocked_unknown: 0, truncated: false,
-            items: [worktree({ session_slug: "a\nb\u0007", branch: "x".repeat(200) })],
-          },
+      probes: [
+        probe({
+          label: "bad\u0000name",
+          snapshot: snapshot({
+            worktrees: {
+              ok: true,
+              error: "",
+              count: 1,
+              scanned: 1,
+              dirty: 0,
+              dirty_unknown: 0,
+              blocked: 0,
+              blocked_unknown: 0,
+              truncated: false,
+              items: [worktree({ session_slug: "a\nb\u0007", branch: "x".repeat(200) })],
+            },
+          }),
         }),
-      })],
+      ],
     });
     expect(plane.rows[0].repoLabel).toBe("bad name");
     expect(plane.rows[0].session).toBe("a b");
@@ -536,10 +750,22 @@ describe("projectAgentPlane", () => {
 
   it("agrees on the parallel count for a live process in the same repository", () => {
     const plane = project({
-      probes: [probe({
-        snapshot: snapshot({ agents: { ok: true, sessions: 4, kinds: [], truncated: false, live: { ok: true, sessions: 0, kinds: [], worktrees: [] } } }),
-      })],
-      terminals: [terminal({ cwd: "/repo", repoPath: "/repo", label: "Claude", title: "main tree" })],
+      probes: [
+        probe({
+          snapshot: snapshot({
+            agents: {
+              ok: true,
+              sessions: 4,
+              kinds: [],
+              truncated: false,
+              live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
+            },
+          }),
+        }),
+      ],
+      terminals: [
+        terminal({ cwd: "/repo", repoPath: "/repo", label: "Claude", title: "main tree" }),
+      ],
     });
     expect(new Set(plane.rows.map((row) => row.parallelCount))).toEqual(new Set([4]));
     expect(plane.rows.every((row) => row.parallelFloor)).toBe(true);
@@ -560,15 +786,24 @@ describe("filters and the headline", () => {
 
   it("separates gaps filter for unread measurements while keeping unread in attention filter", () => {
     const unread = project({
-      probes: [probe({
-        snapshot: snapshot({
-          worktrees: {
-            ok: true, error: "", count: 1, scanned: 1, dirty: 0, dirty_unknown: 1,
-            blocked: 0, blocked_unknown: 0, truncated: false,
-            items: [worktree({ dirty_files: null })],
-          },
+      probes: [
+        probe({
+          snapshot: snapshot({
+            worktrees: {
+              ok: true,
+              error: "",
+              count: 1,
+              scanned: 1,
+              dirty: 0,
+              dirty_unknown: 1,
+              blocked: 0,
+              blocked_unknown: 0,
+              truncated: false,
+              items: [worktree({ dirty_files: null })],
+            },
+          }),
         }),
-      })],
+      ],
     });
     expect(applyAgentFilter(unread.rows, "gaps")).toHaveLength(1);
     expect(applyAgentFilter(unread.rows, "notifications")).toEqual([]);
@@ -576,30 +811,48 @@ describe("filters and the headline", () => {
 
   it("leaves a dirty checkout out of the attention filter and keeps an unread count in it", () => {
     const dirty = project({
-      probes: [probe({
-        snapshot: snapshot({
-          worktrees: {
-            ok: true, error: "", count: 1, scanned: 1, dirty: 1, dirty_unknown: 0,
-            blocked: 0, blocked_unknown: 0, truncated: false,
-            items: [worktree({ dirty_files: 2 })],
-          },
+      probes: [
+        probe({
+          snapshot: snapshot({
+            worktrees: {
+              ok: true,
+              error: "",
+              count: 1,
+              scanned: 1,
+              dirty: 1,
+              dirty_unknown: 0,
+              blocked: 0,
+              blocked_unknown: 0,
+              truncated: false,
+              items: [worktree({ dirty_files: 2 })],
+            },
+          }),
         }),
-      })],
+      ],
     });
     expect(applyAgentFilter(dirty.rows, "attention")).toEqual([]);
     expect(applyAgentFilter(dirty.rows, "all")).toHaveLength(1);
     expect(applyAgentFilter(dirty.rows, "live")).toEqual([]);
 
     const unread = project({
-      probes: [probe({
-        snapshot: snapshot({
-          worktrees: {
-            ok: true, error: "", count: 1, scanned: 1, dirty: 0, dirty_unknown: 1,
-            blocked: 0, blocked_unknown: 0, truncated: false,
-            items: [worktree({ dirty_files: null })],
-          },
+      probes: [
+        probe({
+          snapshot: snapshot({
+            worktrees: {
+              ok: true,
+              error: "",
+              count: 1,
+              scanned: 1,
+              dirty: 0,
+              dirty_unknown: 1,
+              blocked: 0,
+              blocked_unknown: 0,
+              truncated: false,
+              items: [worktree({ dirty_files: null })],
+            },
+          }),
         }),
-      })],
+      ],
     });
     expect(applyAgentFilter(unread.rows, "attention")).toHaveLength(1);
   });
@@ -609,7 +862,9 @@ describe("filters and the headline", () => {
     const visible = applyAgentFilter(plane.rows, "live");
     expect(planeHeadline(plane, visible.length)).toContain("1 hidden by the filter");
     expect(planeHeadline(plane, plane.rows.length)).not.toContain("hidden");
-    expect(planeHeadline(plane, plane.rows.length)).toBe("1 agent checkout · 0 live terminals · 0 need attention");
+    expect(planeHeadline(plane, plane.rows.length)).toBe(
+      "1 agent checkout · 0 live terminals · 0 need attention",
+    );
   });
 
   it("counts repositories that were not read", () => {
@@ -631,8 +886,20 @@ describe("filters and the headline", () => {
           cwd: "/repo/.claude/worktrees/alpha",
           fullyIdle: false,
           activeSubagents: [
-            { agentId: "sub-1", state: "working", event: "tool_finished", detail: "cargo check", changedMs: 100 },
-            { agentId: "sub-2", state: "blocked", event: "permission_request", detail: "Bash: rm -rf", changedMs: 200 },
+            {
+              agentId: "sub-1",
+              state: "working",
+              event: "tool_finished",
+              detail: "cargo check",
+              changedMs: 100,
+            },
+            {
+              agentId: "sub-2",
+              state: "blocked",
+              event: "permission_request",
+              detail: "Bash: rm -rf",
+              changedMs: 200,
+            },
           ],
         }),
       ],
@@ -690,15 +957,24 @@ describe("M3b iteration 2 attention projection regressions", () => {
 
     // Checkout-only reasons (like `dirty`) still carry onto cloned terminals without leaking t1's reasons.
     const dirtyPlane = project({
-      probes: [probe({
-        snapshot: snapshot({
-          worktrees: {
-            ok: true, error: "", count: 1, scanned: 1, dirty: 1, dirty_unknown: 0,
-            blocked: 0, blocked_unknown: 0, truncated: false,
-            items: [worktree({ dirty_files: 2 })],
-          },
+      probes: [
+        probe({
+          snapshot: snapshot({
+            worktrees: {
+              ok: true,
+              error: "",
+              count: 1,
+              scanned: 1,
+              dirty: 1,
+              dirty_unknown: 0,
+              blocked: 0,
+              blocked_unknown: 0,
+              truncated: false,
+              items: [worktree({ dirty_files: 2 })],
+            },
+          }),
         }),
-      })],
+      ],
       terminals: [
         terminal({
           key: "t1",
@@ -783,15 +1059,24 @@ describe("M3b iteration 2 attention projection regressions", () => {
   it("suppresses bare BEL attention metadata on a dirty checkout when bell does not ask", () => {
     setSignalledAsksForReader(false);
     const plane = project({
-      probes: [probe({
-        snapshot: snapshot({
-          worktrees: {
-            ok: true, error: "", count: 1, scanned: 1, dirty: 1, dirty_unknown: 0,
-            blocked: 0, blocked_unknown: 0, truncated: false,
-            items: [worktree({ dirty_files: 2 })],
-          },
+      probes: [
+        probe({
+          snapshot: snapshot({
+            worktrees: {
+              ok: true,
+              error: "",
+              count: 1,
+              scanned: 1,
+              dirty: 1,
+              dirty_unknown: 0,
+              blocked: 0,
+              blocked_unknown: 0,
+              truncated: false,
+              items: [worktree({ dirty_files: 2 })],
+            },
+          }),
         }),
-      })],
+      ],
       terminals: [
         terminal({
           key: "t-bell",

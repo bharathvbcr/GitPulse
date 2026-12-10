@@ -1,11 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  eventToAction,
-  kindForAction,
-  labelFor,
-  mergeEvents,
-  verdictOf,
-} from "./projection";
+import { eventToAction, kindForAction, labelFor, mergeEvents, verdictOf } from "./projection";
 import type { LedgerEvent } from "./types";
 import type { AgentActionEntry } from "../agents/activity";
 

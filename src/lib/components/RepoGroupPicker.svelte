@@ -39,7 +39,12 @@
 {#if choices.length > 0}
   <div class="max-h-64 overflow-y-auto" role="none">
     {#each choices as group (group)}
-      <button role="menuitem" class="gp-menu-item" data-group-choice={group} onclick={() => onpick(group)}>
+      <button
+        role="menuitem"
+        class="gp-menu-item"
+        data-group-choice={group}
+        onclick={() => onpick(group)}
+      >
         <Folder size={12} class="shrink-0 text-textMuted" />
         <span class="truncate">{group}</span>
       </button>
@@ -48,7 +53,12 @@
   <span class="gp-menu-sep" aria-hidden="true"></span>
 {/if}
 {#if offerParent && parentFolder}
-  <button role="menuitem" class="gp-menu-item" data-group-parent={parentFolder} onclick={() => onpick(parentFolder)}>
+  <button
+    role="menuitem"
+    class="gp-menu-item"
+    data-group-parent={parentFolder}
+    onclick={() => onpick(parentFolder)}
+  >
     <FolderTree size={12} class="shrink-0 text-textMuted" />
     <span class="truncate">Parent folder ({parentFolder})</span>
   </button>

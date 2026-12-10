@@ -53,7 +53,13 @@ function fakePage(engine: Engine, cap = 16) {
   const active: FakeCtx[] = [];
   let tick = 0;
   let nextId = 1;
-  const stats = { created: 0, evictions: 0, explicitLoses: 0, evicted: [] as number[], peakLive: 0 };
+  const stats = {
+    created: 0,
+    evictions: 0,
+    explicitLoses: 0,
+    evicted: [] as number[],
+    peakLive: 0,
+  };
   const live = () => active.filter((ctx) => !ctx.lost).length;
 
   const markLost = (ctx: FakeCtx, reason: "explicit" | "evicted") => {
@@ -94,9 +100,15 @@ function fakePage(engine: Engine, cap = 16) {
       };
       const gl: FakeGl = {
         isContextLost: () => ctx.lost,
-        getExtension: (name) => (name === "WEBGL_lose_context" ? { loseContext: () => markLost(ctx, "explicit") } : null),
+        getExtension: (name) =>
+          name === "WEBGL_lose_context" ? { loseContext: () => markLost(ctx, "explicit") } : null,
       };
-      ctx.canvas = { id, attached: true, onLostEvent: null, getContext: (kind) => (kind === "webgl2" ? gl : null) };
+      ctx.canvas = {
+        id,
+        attached: true,
+        onLostEvent: null,
+        getContext: (kind) => (kind === "webgl2" ? gl : null),
+      };
       active.push(ctx);
       stats.created += 1;
       stats.peakLive = Math.max(stats.peakLive, live());
@@ -215,7 +227,8 @@ describe("a hide releases the context for real", () => {
           page.draw(anchor);
         }
         // Everything shown now hides, past the grace.
-        for (let index = 1; index < sessions.length; index += 1) sessions[index].renderer.sync(false);
+        for (let index = 1; index < sessions.length; index += 1)
+          sessions[index].renderer.sync(false);
         vi.advanceTimersByTime(GPU_HIDE_GRACE_MS + 1);
         page.draw(anchor);
       }
@@ -224,7 +237,9 @@ describe("a hide releases the context for real", () => {
       expect(page.stats.explicitLoses, engine).toBe(1400);
       expect(sessions[0].renderer.state(), engine).toBe("webgl");
       expect(page.stats.evictions, `${engine} evictions`).toBe(0);
-      expect(page.stats.peakLive, `${engine} peak live contexts`).toBeLessThanOrEqual(MAX_VISIBLE_SESSIONS);
+      expect(page.stats.peakLive, `${engine} peak live contexts`).toBeLessThanOrEqual(
+        MAX_VISIBLE_SESSIONS,
+      );
       // Every release freed its context: nothing waits for a collector.
       expect(page.live(), engine).toBe(1);
     }
@@ -295,7 +310,9 @@ describe("hidden is not released at once", () => {
     const sessions = Array.from({ length: MAX_VISIBLE_SESSIONS + 1 }, () => session(page, slots));
     for (const item of sessions.slice(0, MAX_VISIBLE_SESSIONS)) item.renderer.sync(true);
     expect(sessions[MAX_VISIBLE_SESSIONS].renderer.sync(true)).toBe("dom");
-    expect(sessions.slice(0, MAX_VISIBLE_SESSIONS).every((item) => item.renderer.state() === "webgl")).toBe(true);
+    expect(
+      sessions.slice(0, MAX_VISIBLE_SESSIONS).every((item) => item.renderer.state() === "webgl"),
+    ).toBe(true);
   });
 
   it("releases during the grace when the session closes, leaving no timer", () => {
@@ -539,9 +556,19 @@ describe("a loss is bounded, not final", () => {
     const sessions = Array.from({ length: 4 }, () => session(page, slots));
     for (const item of sessions) item.renderer.sync(true);
     page.resetAll();
-    expect(sessions.map((item) => item.renderer.state())).toEqual(["reset", "reset", "reset", "reset"]);
+    expect(sessions.map((item) => item.renderer.state())).toEqual([
+      "reset",
+      "reset",
+      "reset",
+      "reset",
+    ]);
     vi.advanceTimersByTime(GPU_RECOVER_DELAY_MS);
-    expect(sessions.map((item) => item.renderer.state())).toEqual(["webgl", "webgl", "webgl", "webgl"]);
+    expect(sessions.map((item) => item.renderer.state())).toEqual([
+      "webgl",
+      "webgl",
+      "webgl",
+      "webgl",
+    ]);
     expect(slots.held()).toBe(4);
     expect(page.live()).toBe(4);
   });
@@ -687,14 +714,20 @@ describe("seeded fuzz of show / hide / loss / setting / close", () => {
           expect(page.stats.evictions, `${label}: no eviction`).toBe(0);
           sessions.forEach((item, index) => {
             const holds = item.current() !== undefined;
-            expect(item.renderer.state() === "webgl", `${label}: session ${index} state vs holding`).toBe(holds);
-            if (closed[index]) expect(holds, `${label}: closed session ${index} holds a context`).toBe(false);
+            expect(
+              item.renderer.state() === "webgl",
+              `${label}: session ${index} state vs holding`,
+            ).toBe(holds);
+            if (closed[index])
+              expect(holds, `${label}: closed session ${index} holds a context`).toBe(false);
             if (holds && !wants[index] && !closed[index]) {
-              expect(clock - hiddenAt[index], `${label}: session ${index} kept its context past the grace`).toBeLessThan(
-                GPU_HIDE_GRACE_MS,
-              );
+              expect(
+                clock - hiddenAt[index],
+                `${label}: session ${index} kept its context past the grace`,
+              ).toBeLessThan(GPU_HIDE_GRACE_MS);
             }
-            if (holds && !enabled[index]) throw new Error(`${label}: session ${index} holds a context with the setting off`);
+            if (holds && !enabled[index])
+              throw new Error(`${label}: session ${index} holds a context with the setting off`);
           });
         };
 

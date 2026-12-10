@@ -1,9 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  FOCUSABLE_SELECTOR,
-  cycleFocus,
-  enumerateFocusables,
-} from "./focusTrap";
+import { FOCUSABLE_SELECTOR, cycleFocus, enumerateFocusables } from "./focusTrap";
 
 /** Minimal attribute-backed element standing in for HTMLElement. */
 class FakeFocusable {
@@ -68,7 +64,10 @@ describe("enumerateFocusables", () => {
     const unselected = new FakeFocusable({ tabindex: "-1" });
     const programmatic = new FakeFocusable({ tabindex: "-2" });
     const next = new FakeFocusable({});
-    expect(enumerateFocusables(containerOf([unselected, selected, programmatic, next]))).toEqual([selected, next]);
+    expect(enumerateFocusables(containerOf([unselected, selected, programmatic, next]))).toEqual([
+      selected,
+      next,
+    ]);
   });
 
   it("returns candidates in DOM order", () => {
@@ -294,20 +293,34 @@ describe("focusAdjacentToMenuOpener", () => {
     tabIndex = 0;
     isConnected = true;
     focused = false;
-    constructor(public name: string, public order: number, public visible = true) {}
-    getAttribute(): string | null { return null; }
-    hasAttribute(): boolean { return false; }
-    getClientRects(): unknown[] { return this.visible ? [{}] : []; }
-    focus(): void { this.focused = true; }
-    contains(other: unknown): boolean { return other === this; }
-    compareDocumentPosition(other: Stop): number { return other.order > this.order ? 4 : 2; }
+    constructor(
+      public name: string,
+      public order: number,
+      public visible = true,
+    ) {}
+    getAttribute(): string | null {
+      return null;
+    }
+    hasAttribute(): boolean {
+      return false;
+    }
+    getClientRects(): unknown[] {
+      return this.visible ? [{}] : [];
+    }
+    focus(): void {
+      this.focused = true;
+    }
+    contains(other: unknown): boolean {
+      return other === this;
+    }
+    compareDocumentPosition(other: Stop): number {
+      return other.order > this.order ? 4 : 2;
+    }
   }
   const rootOf = (stops: Stop[]) => ({
     querySelectorAll: () => stops as unknown as ArrayLike<HTMLElement>,
   });
-  const run = async (
-    stops: Stop[], popup: Stop, opener: Stop | null, backwards: boolean,
-  ) => {
+  const run = async (stops: Stop[], popup: Stop, opener: Stop | null, backwards: boolean) => {
     const { focusAdjacentToMenuOpener } = await import("./focusTrap");
     focusAdjacentToMenuOpener(
       popup as unknown as HTMLElement,

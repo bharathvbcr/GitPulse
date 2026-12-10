@@ -6,7 +6,8 @@ import { gitpulseIgnoreNestedWorktrees } from "./scripts/vite-watch.mjs";
 
 // A coverage run instruments every function; wall-clock limits in tests scale
 // for it through `src/lib/testing/wallClock.ts`, which reads this flag.
-const coverageRun = process.argv.includes("--coverage") || process.env.npm_lifecycle_event === "coverage";
+const coverageRun =
+  process.argv.includes("--coverage") || process.env.npm_lifecycle_event === "coverage";
 
 export default defineConfig({
   // `vitest` watch mode runs on a vite dev server and its file watcher.

@@ -38,7 +38,13 @@ export function groupGaps(notes: readonly GapNote[]): GapGroup[] {
       existing.labels.push(note.label);
       return;
     }
-    const group: GapGroup = { key, kind: note.kind, reason: note.reason, labels: [note.label], repositories: repository };
+    const group: GapGroup = {
+      key,
+      kind: note.kind,
+      reason: note.reason,
+      labels: [note.label],
+      repositories: repository,
+    };
     byKey.set(key, group);
     groups.push(group);
   });

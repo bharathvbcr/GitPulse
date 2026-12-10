@@ -285,7 +285,13 @@ export function createFleetStore(deps: FleetStoreDeps = {}): FleetStore {
           failures = withFailure(failures, result.path, family, result.error ?? "the scan failed");
         }
       }
-      return { ...s, scanFailures: failures, scanning: null, progress: null, lastRun: { family, report } };
+      return {
+        ...s,
+        scanFailures: failures,
+        scanning: null,
+        progress: null,
+        lastRun: { family, report },
+      };
     });
     cancelToken = null;
     await refresh(lastPaths);

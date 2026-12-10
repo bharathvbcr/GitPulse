@@ -1,17 +1,43 @@
 import { get } from "svelte/store";
 import { describe, expect, it } from "vitest";
 import type { GitHubContext, PullRequestInfo } from "./types";
-import { MAX_REMEMBERED_REPOSITORIES, notePullRequests, pullRequestReads } from "./pullRequestReads";
+import {
+  MAX_REMEMBERED_REPOSITORIES,
+  notePullRequests,
+  pullRequestReads,
+} from "./pullRequestReads";
 
-const prs: PullRequestInfo[] = [{
-  number: 7, title: "t", state: "OPEN", head_ref: "feat", base_ref: "main", url: "u", is_draft: false,
-  ci_status: "success", created_at: "", updated_at: "", review_decision: "", first_review_at: "",
-}];
+const prs: PullRequestInfo[] = [
+  {
+    number: 7,
+    title: "t",
+    state: "OPEN",
+    head_ref: "feat",
+    base_ref: "main",
+    url: "u",
+    is_draft: false,
+    ci_status: "success",
+    created_at: "",
+    updated_at: "",
+    review_decision: "",
+    first_review_at: "",
+  },
+];
 
 function context(over: Partial<GitHubContext> = {}): GitHubContext {
   return {
-    available: true, owner: "o", repo: "r", workflow_runs: [], releases: [], cli_present: true, host: "github.com",
-    html_url: "", pull_requests: prs, issues: [], issues_truncated: false, ...over,
+    available: true,
+    owner: "o",
+    repo: "r",
+    workflow_runs: [],
+    releases: [],
+    cli_present: true,
+    host: "github.com",
+    html_url: "",
+    pull_requests: prs,
+    issues: [],
+    issues_truncated: false,
+    ...over,
   };
 }
 
@@ -43,7 +69,8 @@ describe("pullRequestReads", () => {
 
   it("is bounded: past the cap the least recently read repository is dropped", () => {
     notePullRequests("/r/bound-first", context(), 1);
-    for (let i = 0; i < MAX_REMEMBERED_REPOSITORIES; i++) notePullRequests(`/r/bound-${i}`, context(), 2 + i);
+    for (let i = 0; i < MAX_REMEMBERED_REPOSITORIES; i++)
+      notePullRequests(`/r/bound-${i}`, context(), 2 + i);
     const reads = get(pullRequestReads);
     expect(reads.size).toBe(MAX_REMEMBERED_REPOSITORIES);
     expect(reads.has("/r/bound-first")).toBe(false);

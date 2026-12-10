@@ -122,13 +122,19 @@
   let loadedRepoPath = "";
   let modelsRequested = false;
 
-  let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
+  let textClass = $derived(
+    textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm",
+  );
   let modChord = $derived(shortcutTextLabel("⌘↵", $hostPlatform.os));
   let hintText = $derived.by(() => {
     if (sendKey === "mod_enter") {
-      return working ? `${modChord} queues · Enter new line · Esc stops` : `${modChord} sends · Enter new line`;
+      return working
+        ? `${modChord} queues · Enter new line · Esc stops`
+        : `${modChord} sends · Enter new line`;
     }
-    return working ? "Enter queues · Shift+Enter new line · Esc stops" : "Enter sends · Shift+Enter new line";
+    return working
+      ? "Enter queues · Shift+Enter new line · Esc stops"
+      : "Enter sends · Shift+Enter new line";
   });
   let sendTitle = $derived.by(() => {
     const keyLabel = sendKey === "mod_enter" ? modChord : "Enter";
@@ -158,10 +164,14 @@
   });
 
   let slashCommands = $derived(
-    activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: true, working }) : [],
+    activeTrigger?.kind === "/"
+      ? filterSlashCommands(activeTrigger.query, { inThread: true, working })
+      : [],
   );
   let matchedFiles = $derived(
-    activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query, touchedFiles) : [],
+    activeTrigger?.kind === "@"
+      ? filterRepoFiles(repoFiles, activeTrigger.query, touchedFiles)
+      : [],
   );
   let matchedModels = $derived(
     activeTrigger?.kind === "&" ? filterAgentModels(agentModelOptions, activeTrigger.query) : [],
@@ -175,13 +185,13 @@
           ? matchedModels.length
           : 0,
   );
-  let effectiveSelectedIndex = $derived(
-    itemCount > 0 ? Math.min(selectedIndex, itemCount - 1) : 0,
-  );
+  let effectiveSelectedIndex = $derived(itemCount > 0 ? Math.min(selectedIndex, itemCount - 1) : 0);
 
   let lastTriggerSignature = "";
   $effect(() => {
-    const sig = activeTrigger ? `${activeTrigger.kind}:${activeTrigger.start}:${activeTrigger.query}` : "";
+    const sig = activeTrigger
+      ? `${activeTrigger.kind}:${activeTrigger.start}:${activeTrigger.query}`
+      : "";
     if (sig !== lastTriggerSignature) {
       lastTriggerSignature = sig;
       selectedIndex = 0;
@@ -478,7 +488,11 @@
       if (
         itemCount > 0 &&
         (event.key === "Tab" ||
-          (event.key === "Enter" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey))
+          (event.key === "Enter" &&
+            !event.shiftKey &&
+            !event.metaKey &&
+            !event.ctrlKey &&
+            !event.altKey))
       ) {
         event.preventDefault();
         selectActiveItem();
@@ -512,10 +526,16 @@
 <div class="mavi-composer-wrap">
   <div class="mavi-lane">
     {#if pendingApprovals > 0}
-      <button class="mavi-dock gp-notice w-full text-left flex items-center gap-2.5" data-tone="warn" onclick={onReviewApproval}>
+      <button
+        class="mavi-dock gp-notice w-full text-left flex items-center gap-2.5"
+        data-tone="warn"
+        onclick={onReviewApproval}
+      >
         <ShieldAlert size={14} class="text-warn shrink-0" aria-hidden="true" />
         <span class="text-xs font-medium text-textPrimary min-w-0 flex-1">
-          {pendingApprovals === 1 ? "The agent is waiting for your answer." : `${pendingApprovals} requests are waiting for your answer.`}
+          {pendingApprovals === 1
+            ? "The agent is waiting for your answer."
+            : `${pendingApprovals} requests are waiting for your answer.`}
         </span>
         <span class="gp-chip shrink-0" data-tone="warn">Review</span>
       </button>
@@ -532,11 +552,20 @@
             <li class="mavi-queue-item flex items-center gap-2 text-meta">
               <span class="gp-chip shrink-0" data-kind="count" data-tone="neutral">#{i + 1}</span>
               <span class="truncate flex-1 text-textPrimary">
-                {item || (qAtts.length ? `${qAtts.length} ${qAtts.length === 1 ? "attachment" : "attachments"}` : "")}
+                {item ||
+                  (qAtts.length
+                    ? `${qAtts.length} ${qAtts.length === 1 ? "attachment" : "attachments"}`
+                    : "")}
               </span>
               {#if qAtts.length > 0}
-                <span class="gp-chip shrink-0" data-kind="count" data-tone="accent" title={`${qAtts.length} attached`}>
-                  <Paperclip size={10} aria-hidden="true" /> {qAtts.length}
+                <span
+                  class="gp-chip shrink-0"
+                  data-kind="count"
+                  data-tone="accent"
+                  title={`${qAtts.length} attached`}
+                >
+                  <Paperclip size={10} aria-hidden="true" />
+                  {qAtts.length}
                 </span>
               {/if}
               <button
@@ -556,9 +585,18 @@
     {#if pendingHandoff}
       <div class="mavi-handoff gp-notice flex items-center gap-2" data-tone="info">
         <span class="text-xs text-textPrimary min-w-0 flex-1 truncate">
-          {pendingHandoff.agent === "agy" ? "Hand off to Antigravity" : "New Claude Code thread"}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
+          {pendingHandoff.agent === "agy"
+            ? "Hand off to Antigravity"
+            : "New Claude Code thread"}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
         </span>
-        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onConfirmHandoff?.()}>Open</button>
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          onclick={() => onConfirmHandoff?.()}
+        >
+          Open
+        </button>
         <button
           type="button"
           class="gp-icon-btn shrink-0"
@@ -638,8 +676,7 @@
             syncCaret();
             fit();
             onDraft?.(text);
-          }}
-        ></textarea>
+          }}></textarea>
         <div class="flex items-center gap-1.5 pt-1">
           {#if onChangeMode}
             <MaviModePicker
@@ -706,7 +743,12 @@
           <span class="text-micro text-textMuted truncate">{hintText}</span>
           <span class="ml-auto"></span>
           {#if working}
-            <button class="gp-btn shrink-0" data-variant="secondary" onclick={stop} title="Stop this turn">
+            <button
+              class="gp-btn shrink-0"
+              data-variant="secondary"
+              onclick={stop}
+              title="Stop this turn"
+            >
               <Square size={11} aria-hidden="true" /> Stop
             </button>
           {/if}
@@ -717,7 +759,8 @@
             onclick={send}
             title={sendTitle}
           >
-            <ArrowUp size={12} aria-hidden="true" /> {working ? "Queue" : "Send"}
+            <ArrowUp size={12} aria-hidden="true" />
+            {working ? "Queue" : "Send"}
           </button>
         </div>
         {#if error}

@@ -81,7 +81,10 @@
   const gap = $derived(
     reading === null
       ? null
-      : classifyGraphGap({ graph: reading, devmapInstalled: $toolsStatus?.devmap.installed ?? null }),
+      : classifyGraphGap({
+          graph: reading,
+          devmapInstalled: $toolsStatus?.devmap.installed ?? null,
+        }),
   );
   const blockedReason = $derived(
     buildBlockReason(false, repoPath ? $snapshots[repoPath]?.phase : undefined),
@@ -154,7 +157,11 @@
       {/if}
     </div>
     {#if gap === "cli_missing"}
-      <button type="button" class="gp-btn shrink-0 text-meta px-2 py-0.5" onclick={() => void setup()}>
+      <button
+        type="button"
+        class="gp-btn shrink-0 text-meta px-2 py-0.5"
+        onclick={() => void setup()}
+      >
         Set up code map
       </button>
     {:else}
@@ -175,7 +182,13 @@
     {/if}
   </div>
 {:else if (gap === "other" || gap === null) && otherText}
-  <div class="gp-notice mx-0 mt-0 flex min-w-0 flex-wrap items-center gap-2" data-tone="warn" data-testid="missing-tool-other" role="status" title={reasonTitle}>
+  <div
+    class="gp-notice mx-0 mt-0 flex min-w-0 flex-wrap items-center gap-2"
+    data-tone="warn"
+    data-testid="missing-tool-other"
+    role="status"
+    title={reasonTitle}
+  >
     <p class="min-w-0 flex-1 line-clamp-3">{otherText}</p>
     {@render children?.()}
   </div>

@@ -61,7 +61,12 @@ function normalizePosixSegments(path: string): string[] | null {
 }
 
 function windowsDriveOf(path: string): string | null {
-  if (path.length >= 3 && path[1] === ":" && /[A-Za-z]/.test(path[0]) && (path[2] === "/" || path[2] === "\\")) {
+  if (
+    path.length >= 3 &&
+    path[1] === ":" &&
+    /[A-Za-z]/.test(path[0]) &&
+    (path[2] === "/" || path[2] === "\\")
+  ) {
     return path[0].toLowerCase();
   }
   return null;
@@ -84,7 +89,10 @@ function windowsDriveOf(path: string): string | null {
  * repository. The terminal passes the names from `localHostnames` once the
  * backend has answered, and asks again when a named host misses.
  */
-export function parseOsc7Path(payload: string, localHostnames: readonly string[] | null = null): string | null {
+export function parseOsc7Path(
+  payload: string,
+  localHostnames: readonly string[] | null = null,
+): string | null {
   if (!payload || payload.length > 4096) return null;
   const trimmed = payload.trim();
   if (!trimmed) return null;
@@ -95,7 +103,12 @@ export function parseOsc7Path(payload: string, localHostnames: readonly string[]
     const slash = rest.indexOf("/");
     if (slash < 0) return null;
     const host = rest.slice(0, slash).toLowerCase();
-    if (localHostnames && host && host !== "localhost" && !localHostnames.some((name) => name.toLowerCase() === host)) {
+    if (
+      localHostnames &&
+      host &&
+      host !== "localhost" &&
+      !localHostnames.some((name) => name.toLowerCase() === host)
+    ) {
       return null;
     }
     encodedPath = rest.slice(slash);
@@ -204,8 +217,7 @@ function decodeBase64Utf8(raw: string): string | null {
   const normalized = trimmed.replace(/-/g, "+").replace(/_/g, "/");
   const remainder = normalized.length % 4;
   if (remainder === 1) return null;
-  const padded =
-    remainder === 0 ? normalized : normalized + "=".repeat(4 - remainder);
+  const padded = remainder === 0 ? normalized : normalized + "=".repeat(4 - remainder);
   try {
     const binary = atob(padded);
     const bytes = new Uint8Array(binary.length);
@@ -257,11 +269,7 @@ export function parseOsc7501(payload: string): AgentOscStatus | null {
   const sep = trimmed.includes(";") ? ";" : trimmed.includes(":") ? ":" : null;
   const parts = sep ? trimmed.split(sep) : [trimmed];
   let idx = 0;
-  if (
-    parts.length > 1 &&
-    !parts[0].includes("=") &&
-    parts[0].trim().toLowerCase() === "status"
-  ) {
+  if (parts.length > 1 && !parts[0].includes("=") && parts[0].trim().toLowerCase() === "status") {
     idx = 1;
   }
 
@@ -411,11 +419,7 @@ function disposeBlock(block: InternalBlock): void {
 }
 
 export interface CommandBlockTracker {
-  onMark(
-    event: ShellMarkEvent,
-    createMarker: () => BufferMarker | undefined,
-    nowMs?: number,
-  ): void;
+  onMark(event: ShellMarkEvent, createMarker: () => BufferMarker | undefined, nowMs?: number): void;
   blocks(): CommandBlockSnapshot[];
   jumpTarget(currentViewportY: number, direction: "prev" | "next"): number | null;
   lastCompletedBlock(): CommandBlockSnapshot | null;

@@ -51,7 +51,10 @@ function marker(overrides: Partial<CrashMarker> = {}): CrashMarker {
     at_secs: 1_700_000_000,
     message: "index out of bounds: the len is 3 but the index is 7",
     location: "src/graph/lanes.rs:210:17",
-    backtrace: ["   0: waylode_lib::graph::lanes::assign", "             at /Users/ann/work/src/lanes.rs:210"],
+    backtrace: [
+      "   0: waylode_lib::graph::lanes::assign",
+      "             at /Users/ann/work/src/lanes.rs:210",
+    ],
     build_id: "0123456789ab-aarch64-apple-darwin",
     recovered: false,
     ...overrides,
@@ -69,7 +72,10 @@ function view(overrides: Partial<CrashReportView> = {}): CrashReportView {
     signature: SIG,
     report_id: RID,
     home_dir: "/Users/ann",
-    log_tail: ["2026-01-01T00:00:00Z INFO [git] opened /Users/ann/repo", "2026-01-01T00:00:01Z ERROR [x] boom"],
+    log_tail: [
+      "2026-01-01T00:00:00Z INFO [git] opened /Users/ann/repo",
+      "2026-01-01T00:00:01Z ERROR [x] boom",
+    ],
     log_note: null,
     ...overrides,
   };
@@ -88,7 +94,9 @@ function deps(overrides: Partial<Mocked> = {}): Mocked {
       blocked: null,
     }),
     post: vi.fn().mockResolvedValue(OUTCOME),
-    comment: vi.fn().mockResolvedValue("https://github.com/bharathvbcr/GitPulse/issues/1#issuecomment-1"),
+    comment: vi
+      .fn()
+      .mockResolvedValue("https://github.com/bharathvbcr/GitPulse/issues/1#issuecomment-1"),
     bundle: vi.fn().mockResolvedValue({ path: "/tmp/b.zip", redacted_count: 0 }),
     safeMode: vi.fn().mockResolvedValue({ active: false, reason: null }),
     clearSafeMode: vi.fn().mockResolvedValue(undefined),
@@ -141,8 +149,12 @@ describe("the issue title", () => {
   });
 
   it("does not put a message in the title of a window crash or an unclean exit", () => {
-    expect(issueTitle(marker({ kind: "web_content", message: "secret-ish" }))).toBe("bug: Waylode's window crashed");
-    expect(issueTitle(marker({ kind: "unclean_exit", message: "x" }))).toBe("bug: Waylode did not shut down cleanly");
+    expect(issueTitle(marker({ kind: "web_content", message: "secret-ish" }))).toBe(
+      "bug: Waylode's window crashed",
+    );
+    expect(issueTitle(marker({ kind: "unclean_exit", message: "x" }))).toBe(
+      "bug: Waylode did not shut down cleanly",
+    );
   });
 
   it("survives an empty message", () => {
@@ -172,20 +184,38 @@ describe("the report", () => {
 
   it("fences content that itself contains backticks with a longer fence", () => {
     const tick = "`";
-    const text = buildReport(view({ marker: marker({ message: tick.repeat(3) + " closes a fence " + tick.repeat(3) }) }), { includeLogs: false });
+    const text = buildReport(
+      view({ marker: marker({ message: tick.repeat(3) + " closes a fence " + tick.repeat(3) }) }),
+      { includeLogs: false },
+    );
     expect(text).toContain("\n" + tick.repeat(4) + "\n");
   });
 
   it("an unclean exit carries no backtrace section", () => {
-    const text = buildReport(view({ marker: marker({ kind: "unclean_exit", message: "ended without the normal quit path", location: "", backtrace: [] }) }), {
-      includeLogs: false,
-    });
+    const text = buildReport(
+      view({
+        marker: marker({
+          kind: "unclean_exit",
+          message: "ended without the normal quit path",
+          location: "",
+          backtrace: [],
+        }),
+      }),
+      {
+        includeLogs: false,
+      },
+    );
     expect(text).not.toContain("Backtrace");
     expect(text).toContain("Session started");
   });
 
   it("is bounded for a huge payload and never splits a character", () => {
-    const huge = view({ marker: marker({ message: "日".repeat(200_000), backtrace: Array.from({ length: 5000 }, () => "é".repeat(500)) }) });
+    const huge = view({
+      marker: marker({
+        message: "日".repeat(200_000),
+        backtrace: Array.from({ length: 5000 }, () => "é".repeat(500)),
+      }),
+    });
     const text = buildReport(huge, { includeLogs: true });
     expect(utf8Length(text)).toBeLessThanOrEqual(MAX_BODY_BYTES);
     expect(() => encodeURIComponent(text)).not.toThrow();
@@ -197,12 +227,17 @@ describe("the report", () => {
     expect(section).toContain("line 999");
     expect(section).not.toContain("line 700 ");
     expect(utf8Length(section)).toBeLessThan(MAX_REPORT_LOG_BYTES + 400);
-    expect(logsSection(view({ log_tail: [], log_note: "No log lines from that session were found." }))).toContain("(none)");
+    expect(
+      logsSection(view({ log_tail: [], log_note: "No log lines from that session were found." })),
+    ).toContain("(none)");
   });
 
   it("scrubs a Windows home folder in either separator", () => {
     const text = buildReport(
-      view({ home_dir: "C:\\Users\\ann", marker: marker({ backtrace: ["at C:\\Users\\ann\\src\\a.rs", "at C:/Users/ann/src/b.rs"] }) }),
+      view({
+        home_dir: "C:\\Users\\ann",
+        marker: marker({ backtrace: ["at C:\\Users\\ann\\src\\a.rs", "at C:/Users/ann/src/b.rs"] }),
+      }),
       { includeLogs: false },
     );
     expect(text).not.toMatch(/Users[\\/]ann/);
@@ -212,7 +247,8 @@ describe("the report", () => {
 describe("the recent-logs checkbox", () => {
   it("adds and removes exactly the log section and keeps the person's edits", () => {
     const v = view();
-    const base = buildReport(v, { includeLogs: false }) + "\n\nMy note: it happened while switching branches.";
+    const base =
+      buildReport(v, { includeLogs: false }) + "\n\nMy note: it happened while switching branches.";
     const withIt = withLogs(base, v, true);
     expect(withIt).toContain("Recent log");
     expect(withIt).toContain("My note: it happened while switching branches.");
@@ -222,7 +258,10 @@ describe("the recent-logs checkbox", () => {
 
   it("leaves text alone when the person edited the log section itself", () => {
     const v = view();
-    const edited = withLogs(buildReport(v, { includeLogs: false }), v, true).replace("boom", "changed");
+    const edited = withLogs(buildReport(v, { includeLogs: false }), v, true).replace(
+      "boom",
+      "changed",
+    );
     expect(withLogs(edited, v, false)).toBe(edited);
   });
 });
@@ -231,9 +270,18 @@ describe("the prefilled issue link", () => {
   it("targets the project's new-issue page with the bug form and its documented field ids", () => {
     const { url, truncated } = buildIssueUrl(view(), issueTitle(marker()), "short report");
     expect(truncated).toBe(false);
-    expect(url.startsWith(`${REPOSITORY_URL}/issues/new?template=bug_report.yml&title=`)).toBe(true);
+    expect(url.startsWith(`${REPOSITORY_URL}/issues/new?template=bug_report.yml&title=`)).toBe(
+      true,
+    );
     const params = new URL(url).searchParams;
-    expect([...params.keys()]).toEqual(["template", "title", "what-happened", "reproduction", "version", "diagnostics"]);
+    expect([...params.keys()]).toEqual([
+      "template",
+      "title",
+      "what-happened",
+      "reproduction",
+      "version",
+      "diagnostics",
+    ]);
     expect(params.get("version")).toBe("0.2.0-beta.1");
     const diagnostics = params.get("diagnostics") ?? "";
     expect(diagnostics.startsWith(FOOTER)).toBe(true);
@@ -326,12 +374,16 @@ describe("the actions", () => {
     expect(d.copy).toHaveBeenCalledWith(outgoingText(view(), text));
     expect(d.resolve).toHaveBeenCalledWith({ signature: SIG, dontAskAgain: false });
     expect(outcome).toEqual({ copied: true, truncated: true, recorded: true });
-    expect(d.open.mock.calls[0][0] as string).toMatch(/^https:\/\/github\.com\/bharathvbcr\/GitPulse\/issues\/new\?/);
+    expect(d.open.mock.calls[0][0] as string).toMatch(
+      /^https:\/\/github\.com\/bharathvbcr\/GitPulse\/issues\/new\?/,
+    );
   });
 
   it("a browser that will not open leaves the crash pending", async () => {
     const d = deps({ open: vi.fn().mockRejectedValue(new Error("no browser")) });
-    await expect(openInBrowser(d as CrashDeps, view(), "T", "report")).rejects.toThrow("no browser");
+    await expect(openInBrowser(d as CrashDeps, view(), "T", "report")).rejects.toThrow(
+      "no browser",
+    );
     expect(d.resolve).not.toHaveBeenCalled();
   });
 
@@ -342,7 +394,12 @@ describe("the actions", () => {
 
   it("posting sends the confirmed title and body and the signature, nothing else", async () => {
     const d = deps();
-    const outcome = await postToUpstream(d as CrashDeps, view(), defaultTitle(view()), "the report");
+    const outcome = await postToUpstream(
+      d as CrashDeps,
+      view(),
+      defaultTitle(view()),
+      "the report",
+    );
     expect(outcome.url).toMatch(/issues\/1$/);
     expect(d.post).toHaveBeenCalledWith({
       signature: SIG,
@@ -353,13 +410,17 @@ describe("the actions", () => {
 
   it("refuses to post a payload the backend would refuse, without calling it", async () => {
     const d = deps();
-    await expect(postToUpstream(d as CrashDeps, view(), "\u0000", "report")).rejects.toThrow(/empty/);
+    await expect(postToUpstream(d as CrashDeps, view(), "\u0000", "report")).rejects.toThrow(
+      /empty/,
+    );
     expect(d.post).not.toHaveBeenCalled();
   });
 
   it("propagates a failed post so the dialog can show it", async () => {
     const d = deps({ post: vi.fn().mockRejectedValue(new Error("gh is not signed in")) });
-    await expect(postToUpstream(d as CrashDeps, view(), "T", "report")).rejects.toThrow("gh is not signed in");
+    await expect(postToUpstream(d as CrashDeps, view(), "T", "report")).rejects.toThrow(
+      "gh is not signed in",
+    );
   });
 });
 
@@ -376,7 +437,9 @@ describe("what the person edits is what leaves, scrubbed once more", () => {
 
   it("a title is one clean bounded line with the home folder and credentials removed", () => {
     expect(cleanTitle("a\n b\u0000\u202E c", "/Users/ann")).toBe("a b c");
-    expect(cleanTitle("crash in /Users/ann/secret-project", "/Users/ann")).toBe("crash in ~/secret-project");
+    expect(cleanTitle("crash in /Users/ann/secret-project", "/Users/ann")).toBe(
+      "crash in ~/secret-project",
+    );
     expect(cleanTitle("failed with " + token, "/Users/ann")).not.toContain(token);
     const long = cleanTitle("🦀".repeat(500), "/Users/ann");
     expect([...long].length).toBeLessThanOrEqual(121);
@@ -386,7 +449,9 @@ describe("what the person edits is what leaves, scrubbed once more", () => {
 
   it("a blank edited title is refused before anything runs", async () => {
     const d = deps();
-    await expect(postToUpstream(d as CrashDeps, view(), "  \n ", "report")).rejects.toThrow(/title is empty/);
+    await expect(postToUpstream(d as CrashDeps, view(), "  \n ", "report")).rejects.toThrow(
+      /title is empty/,
+    );
     expect(d.post).not.toHaveBeenCalled();
   });
 
@@ -419,7 +484,9 @@ describe("the signature and id lines", () => {
   it("are in the report as first built, and never cut by the size limit", () => {
     expect(buildReport(view(), { includeLogs: false }).endsWith(FOOTER)).toBe(true);
     expect(outgoingText(view(), "é".repeat(MAX_BODY_BYTES)).endsWith(FOOTER)).toBe(true);
-    expect(utf8Length(outgoingText(view(), "é".repeat(MAX_BODY_BYTES)))).toBeLessThanOrEqual(MAX_BODY_BYTES);
+    expect(utf8Length(outgoingText(view(), "é".repeat(MAX_BODY_BYTES)))).toBeLessThanOrEqual(
+      MAX_BODY_BYTES,
+    );
   });
 
   it("name the same crash in any release: the link searches by signature", () => {
@@ -428,13 +495,17 @@ describe("the signature and id lines", () => {
   });
 
   it("show the build in the header", () => {
-    expect(buildReport(view(), { includeLogs: false })).toContain("Build: 0123456789ab-aarch64-apple-darwin");
+    expect(buildReport(view(), { includeLogs: false })).toContain(
+      "Build: 0123456789ab-aarch64-apple-darwin",
+    );
   });
 });
 
 describe("recovered panics and blocked posts", () => {
   it("a survived panic is a quiet notice with its own headline", () => {
-    expect(crashHeadline({ kind: "panic", recovered: true })).toBe("Waylode recovered from an internal error");
+    expect(crashHeadline({ kind: "panic", recovered: true })).toBe(
+      "Waylode recovered from an internal error",
+    );
     expect(crashHeadline({ kind: "panic", recovered: false })).toBe("Waylode quit unexpectedly");
     expect(isQuietCrash({ kind: "panic", recovered: true })).toBe(true);
     expect(isQuietCrash({ kind: "unclean_exit", recovered: false })).toBe(true);
@@ -443,13 +514,17 @@ describe("recovered panics and blocked posts", () => {
 
   it("debug and dirty builds cannot post, release builds can", () => {
     expect(postBlockedReason(marker({ build: "debug" }))).toMatch(/debug build/);
-    expect(postBlockedReason(marker({ build_id: "0123456789ab-dirty-aarch64" }))).toMatch(/uncommitted/);
+    expect(postBlockedReason(marker({ build_id: "0123456789ab-dirty-aarch64" }))).toMatch(
+      /uncommitted/,
+    );
     expect(postBlockedReason(marker())).toBeNull();
   });
 
   it("a build that does not know its own commit cannot post either", () => {
     for (const build_id of ["unknown", "unknown-aarch64-apple-darwin", "", "  "]) {
-      expect(postBlockedReason(marker({ build_id })), JSON.stringify(build_id)).toMatch(/own commit/);
+      expect(postBlockedReason(marker({ build_id })), JSON.stringify(build_id)).toMatch(
+        /own commit/,
+      );
     }
   });
 });
@@ -480,7 +555,10 @@ describe("the confirmation step", () => {
 
   it("keeps the blocked reason when the lookup failed", async () => {
     const d = deps({ preflight: vi.fn().mockRejectedValue(new Error("x")) });
-    const answer = await loadPreflight(d as CrashDeps, view({ marker: marker({ build: "debug" }) }));
+    const answer = await loadPreflight(
+      d as CrashDeps,
+      view({ marker: marker({ build: "debug" }) }),
+    );
     expect(answer.blocked).toMatch(/debug build/);
   });
 

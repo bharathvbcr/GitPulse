@@ -48,7 +48,11 @@
   import { isTauri } from "../../platform";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
-  import { agentDefaults, agentDefaultsStore, saveAgentDefaults } from "../../stores/agentDefaultsStore";
+  import {
+    agentDefaults,
+    agentDefaultsStore,
+    saveAgentDefaults,
+  } from "../../stores/agentDefaultsStore";
   import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
@@ -117,7 +121,9 @@
     }
   }
 
-  let defaultClaudeModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "claude").model ?? "");
+  let defaultClaudeModel = $derived(
+    modelChoiceOf($agentDefaultsStore.defaults, "claude").model ?? "",
+  );
   let defaultAgyModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "agy").model ?? "");
 
   let agentChosen = false;
@@ -168,7 +174,10 @@
   let agentTriggerEl: HTMLButtonElement | undefined = $state();
   let targetTriggerEl: HTMLButtonElement | undefined = $state();
 
-  function popoverConfig(kind: Exclude<ToolbarPopover, null>, anchorEl: HTMLElement | undefined): PopoverOptions {
+  function popoverConfig(
+    kind: Exclude<ToolbarPopover, null>,
+    anchorEl: HTMLElement | undefined,
+  ): PopoverOptions {
     return {
       anchor: { kind: "element", element: anchorEl, gap: 6, align: "start" },
       inset: 8,
@@ -229,12 +238,12 @@
   let claudeCatalogModels = $derived(
     claudeCatalogState?.status === "ready"
       ? claudeCatalogState.catalog.models
-      : claudeCatalogState?.previous?.models ?? [],
+      : (claudeCatalogState?.previous?.models ?? []),
   );
   let agyCatalogModels = $derived(
     agyCatalogState?.status === "ready"
       ? agyCatalogState.catalog.models
-      : agyCatalogState?.previous?.models ?? [],
+      : (agyCatalogState?.previous?.models ?? []),
   );
   let modelsLoading = $derived(
     claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
@@ -263,7 +272,9 @@
   });
 
   let slashCommands = $derived(
-    activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: false, working: false }) : [],
+    activeTrigger?.kind === "/"
+      ? filterSlashCommands(activeTrigger.query, { inThread: false, working: false })
+      : [],
   );
   let matchedFiles = $derived(
     activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query) : [],
@@ -296,14 +307,20 @@
       maviStore.records.some((r) => {
         if (r.target.kind !== "local") return false;
         const phase = maviStore.summaryOf(r)?.phase;
-        return !!phase && phase !== "ended" && r.target.root.replace(/[\\/]+$/, "") === $currentRepoPath!.replace(/[\\/]+$/, "");
+        return (
+          !!phase &&
+          phase !== "ended" &&
+          r.target.root.replace(/[\\/]+$/, "") === $currentRepoPath!.replace(/[\\/]+$/, "")
+        );
       }),
   );
   /** Agent terminals already working in this checkout (their edits are not this thread's). */
   let terminalAgentsHere = $derived(
     $currentRepoPath
       ? runningAgents($terminalSessions).filter((record) =>
-          sameRepo(record.checkout ?? record.repoPath, $currentRepoPath!, { caseInsensitive: isCaseInsensitiveFs() }),
+          sameRepo(record.checkout ?? record.repoPath, $currentRepoPath!, {
+            caseInsensitive: isCaseInsensitiveFs(),
+          }),
         ).length
       : 0,
   );
@@ -326,7 +343,10 @@
   }
 
   onMount(() => {
-    void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
+    void maviClient
+      .sshHosts()
+      .then((list) => (hosts = list))
+      .catch(() => (hosts = []));
     if (message) fit();
     if (typeof document !== "undefined" && !document.querySelector("[data-dialog-scrim]")) {
       promptEl?.focus();
@@ -348,7 +368,9 @@
       (agent === "agy"
         ? !!$currentRepoPath
         : (mode !== "bypass" || acknowledged) &&
-          (where === "local" ? !!$currentRepoPath : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
+          (where === "local"
+            ? !!$currentRepoPath
+            : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
   );
 
   $effect(() => {
@@ -395,7 +417,9 @@
       await applyReplacement("");
       if (busyHere) {
         newWorktree = true;
-        toastStore.info("Another Mavi thread is working in this repository, so a new worktree is required.");
+        toastStore.info(
+          "Another Mavi thread is working in this repository, so a new worktree is required.",
+        );
       } else {
         newWorktree = !newWorktree;
       }
@@ -537,7 +561,9 @@
       try {
         const picked = await maviClient.pickFiles($currentRepoPath);
         if (picked.length === 0) return;
-        mergeIncomingAttachments(picked.map((info) => attachmentDraftFromInfo(info, $currentRepoPath)));
+        mergeIncomingAttachments(
+          picked.map((info) => attachmentDraftFromInfo(info, $currentRepoPath)),
+        );
       } catch (e) {
         toastStore.warning(`Couldn't pick files: ${e instanceof Error ? e.message : String(e)}`);
       }
@@ -674,7 +700,10 @@
 
   /** Creates the sibling worktree; its path, or null after saying why not. */
   async function createWorktree(repo: string): Promise<string | null> {
-    const plan = planWorktree(repo, slugFromMessage(message || fallbackTitleForAttachments(attachments)));
+    const plan = planWorktree(
+      repo,
+      slugFromMessage(message || fallbackTitleForAttachments(attachments)),
+    );
     if (!plan) {
       error = "Couldn't work out where to put a sibling worktree for this repository.";
       return null;
@@ -699,7 +728,8 @@
       else error = `Couldn't create the worktree: ${outcome.error ?? "it did not complete."}`;
       return null;
     }
-    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create")) toastStore.warning(notice);
+    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create"))
+      toastStore.warning(notice);
     return outcome.output?.path ?? plan.path;
   }
 
@@ -824,8 +854,7 @@
       onselect={syncCaret}
       onpaste={handlePaste}
       onblur={() => (triggerSuppressed = true)}
-      onkeydown={onKeydown}
-    ></textarea>
+      onkeydown={onKeydown}></textarea>
 
     <div class="mavi-hero-bar flex flex-wrap items-center justify-between gap-2 pt-2">
       <div class="flex flex-wrap items-center gap-1.5 min-w-0">
@@ -842,7 +871,9 @@
             onclick={() => togglePopover("agent")}
           >
             <LauncherIcon kind={agent} size={13} />
-            <span class="font-medium text-textPrimary">{agent === "agy" ? "Antigravity" : "Claude Code"}</span>
+            <span class="font-medium text-textPrimary">
+              {agent === "agy" ? "Antigravity" : "Claude Code"}
+            </span>
             <span class="text-textMuted font-mono truncate">{model.trim() || "Default"}</span>
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
           </button>
@@ -895,7 +926,11 @@
                     title="Refresh model list"
                     onclick={() => void loadAgentModels(agent, true)}
                   >
-                    <RefreshCw size={11} class={activeCatalogLoading ? "animate-spin" : ""} aria-hidden="true" />
+                    <RefreshCw
+                      size={11}
+                      class={activeCatalogLoading ? "animate-spin" : ""}
+                      aria-hidden="true"
+                    />
                     <span>Refresh</span>
                   </button>
                 </div>
@@ -912,7 +947,11 @@
                     }}
                   >
                     <span class="text-xs text-textPrimary">Default</span>
-                    {#if !model.trim()}<Check size={12} class="text-accent shrink-0" aria-hidden="true" />{/if}
+                    {#if !model.trim()}<Check
+                        size={12}
+                        class="text-accent shrink-0"
+                        aria-hidden="true"
+                      />{/if}
                   </button>
 
                   {#if activeCatalogLoading && pickerModelsForActiveAgent.length === 0}
@@ -921,7 +960,9 @@
                       <span>Loading models…</span>
                     </div>
                   {:else if activeCatalogError && pickerModelsForActiveAgent.length === 0}
-                    <p class="px-2.5 py-1.5 text-micro text-warn leading-snug">{activeCatalogError}</p>
+                    <p class="px-2.5 py-1.5 text-micro text-warn leading-snug">
+                      {activeCatalogError}
+                    </p>
                   {:else if pickerModelsForActiveAgent.length === 0}
                     <p class="px-2.5 py-1.5 text-micro text-textMuted">No models listed.</p>
                   {/if}
@@ -937,8 +978,14 @@
                         openPopover = null;
                       }}
                     >
-                      <span class="min-w-0 flex-1 truncate text-xs font-mono text-textPrimary">{opt.label}</span>
-                      {#if model.trim() === opt.model}<Check size={12} class="text-accent shrink-0" aria-hidden="true" />{/if}
+                      <span class="min-w-0 flex-1 truncate text-xs font-mono text-textPrimary">
+                        {opt.label}
+                      </span>
+                      {#if model.trim() === opt.model}<Check
+                          size={12}
+                          class="text-accent shrink-0"
+                          aria-hidden="true"
+                        />{/if}
                     </button>
                   {/each}
                 </div>
@@ -1010,7 +1057,12 @@
               aria-label="Where the agent runs"
             >
               <div class="p-2.5 flex flex-col gap-2.5">
-                <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Target environment">
+                <div
+                  class="gp-segmented w-full"
+                  data-size="sm"
+                  role="group"
+                  aria-label="Target environment"
+                >
                   <button
                     type="button"
                     class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
@@ -1027,7 +1079,9 @@
                     data-active={where === "ssh"}
                     aria-pressed={where === "ssh"}
                     disabled={agent === "agy"}
-                    title={agent === "agy" ? "Antigravity sessions run locally in the terminal dock" : "Run on an SSH host"}
+                    title={agent === "agy"
+                      ? "Antigravity sessions run locally in the terminal dock"
+                      : "Run on an SSH host"}
                     onclick={chooseSsh}
                   >
                     <Server size={12} aria-hidden="true" />
@@ -1038,8 +1092,15 @@
                 {#if where === "local"}
                   {#if $currentRepoPath}
                     <div class="rounded-lg bg-background/50 px-2.5 py-2 flex flex-col gap-1">
-                      <span class="text-xs font-medium text-textPrimary truncate">{displayName($currentRepoPath)}</span>
-                      <span class="text-micro text-textMuted font-mono truncate" title={$currentRepoPath}>{$currentRepoPath}</span>
+                      <span class="text-xs font-medium text-textPrimary truncate">
+                        {displayName($currentRepoPath)}
+                      </span>
+                      <span
+                        class="text-micro text-textMuted font-mono truncate"
+                        title={$currentRepoPath}
+                      >
+                        {$currentRepoPath}
+                      </span>
                     </div>
                     <Checkbox
                       label="Run in a new worktree"
@@ -1053,7 +1114,9 @@
                     <p class="text-meta text-textMuted">Open a repository first.</p>
                   {/if}
                 {:else}
-                  <p class="text-meta text-textMuted">Configure host, directory, and connection check below the composer.</p>
+                  <p class="text-meta text-textMuted">
+                    Configure host, directory, and connection check below the composer.
+                  </p>
                 {/if}
               </div>
             </div>
@@ -1124,11 +1187,23 @@
         </button>
 
         {#if onCancel}
-          <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={onCancel}>
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="ghost"
+            data-size="sm"
+            onclick={onCancel}
+          >
             Cancel
           </button>
         {/if}
-        <button type="submit" class="gp-btn" data-variant="primary" data-size="md" disabled={!ready || starting}>
+        <button
+          type="submit"
+          class="gp-btn"
+          data-variant="primary"
+          data-size="md"
+          disabled={!ready || starting}
+        >
           {#if starting}<LoaderCircle size={12} class="animate-spin" aria-hidden="true" />{/if}
           <span>Start</span>
         </button>
@@ -1165,7 +1240,12 @@
         </label>
         <label class="grid gap-1 min-w-0">
           <span class="gp-label">Directory on the host</span>
-          <input class="gp-field font-mono w-full" bind:value={dir} placeholder="~/code/app" spellcheck="false" />
+          <input
+            class="gp-field font-mono w-full"
+            bind:value={dir}
+            placeholder="~/code/app"
+            spellcheck="false"
+          />
         </label>
       </div>
       <div class="flex flex-wrap items-center gap-2.5">
@@ -1173,15 +1253,24 @@
           {#if probing}<LoaderCircle size={12} class="animate-spin" aria-hidden="true" />{/if} Check connection
         </button>
         {#if probe}
-          <span class="text-meta inline-flex items-center gap-1" class:text-ok={probeOk} class:text-danger={!probeOk} role="status">
-            {#if probeOk}<CircleCheck size={12} aria-hidden="true" />{:else}<TriangleAlert size={12} aria-hidden="true" />{/if}
+          <span
+            class="text-meta inline-flex items-center gap-1"
+            class:text-ok={probeOk}
+            class:text-danger={!probeOk}
+            role="status"
+          >
+            {#if probeOk}<CircleCheck size={12} aria-hidden="true" />{:else}<TriangleAlert
+                size={12}
+                aria-hidden="true"
+              />{/if}
             {probe.message}
             <span class="text-textMuted">· {probe.millis} ms</span>
           </span>
         {/if}
       </div>
       <p class="text-micro text-textMuted leading-relaxed">
-        Uses your ssh config, keys and known hosts. The agent runs on the host for as long as this connection lasts; if it drops, resume the thread to continue the conversation.
+        Uses your ssh config, keys and known hosts. The agent runs on the host for as long as this
+        connection lasts; if it drops, resume the thread to continue the conversation.
       </p>
     </div>
   {/if}
@@ -1190,7 +1279,8 @@
     <div class="w-full flex flex-col items-center gap-2">
       {#if agyHasInMemoryImage}
         <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
-          Clipboard images without a file path can't be sent directly to Antigravity; save the image to a file first.
+          Clipboard images without a file path can't be sent directly to Antigravity; save the image
+          to a file first.
         </p>
       {/if}
       <p class="text-meta text-textMuted flex items-center gap-1.5">
@@ -1209,7 +1299,8 @@
           />
           {#if !applyAgyModelAsDefault}
             <p class="gp-notice text-meta mx-0" data-tone="warn" role="status">
-              Antigravity reads its model from Settings → Agents ({defaultAgyModel || "Default"}); this choice won't apply unless saved as default.
+              Antigravity reads its model from Settings → Agents ({defaultAgyModel || "Default"});
+              this choice won't apply unless saved as default.
             </p>
           {/if}
         </div>
@@ -1229,8 +1320,10 @@
 
   {#if terminalAgentsHere > 0 && !newWorktree && (where === "local" || agent === "agy")}
     <div class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
-      {terminalAgentsHere === 1 ? "An agent terminal is" : `${terminalAgentsHere} agent terminals are`} running in this checkout.
-      Its edits would show in this thread as other changes; a new worktree keeps them apart.
+      {terminalAgentsHere === 1
+        ? "An agent terminal is"
+        : `${terminalAgentsHere} agent terminals are`} running in this checkout. Its edits would show
+      in this thread as other changes; a new worktree keeps them apart.
     </div>
   {/if}
 

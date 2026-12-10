@@ -96,7 +96,10 @@
 {/snippet}
 
 {#if label}
-  <label class="flex items-start gap-2 py-1.5 {disabled ? 'cursor-not-allowed' : 'cursor-pointer'}" for={boxId}>
+  <label
+    class="flex items-start gap-2 py-1.5 {disabled ? 'cursor-not-allowed' : 'cursor-pointer'}"
+    for={boxId}
+  >
     <span class="mt-px shrink-0">{@render control()}</span>
     <span class="min-w-0" class:opacity-40={disabled}>
       <span class="block text-meta font-medium text-textPrimary">{label}</span>

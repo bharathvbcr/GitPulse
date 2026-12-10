@@ -76,7 +76,10 @@ export function decideFollow(
  * the pane's file between edits (a plan artifact), and a watcher comparing
  * paths would race that write and end follow on its own action.
  */
-export function followPaneOpen(target: FollowTarget, tabs: readonly FollowPaneCandidate[]): boolean {
+export function followPaneOpen(
+  target: FollowTarget,
+  tabs: readonly FollowPaneCandidate[],
+): boolean {
   if (target.paneId === null) return true;
   return isFilePane(tabs.find((tab) => tab.id === target.paneId));
 }

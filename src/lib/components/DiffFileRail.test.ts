@@ -158,7 +158,7 @@ describe("DiffFileRail tells its files apart", () => {
       props: props({ rail: sameName, onResize: () => {} }),
     });
     expect(body).toContain('aria-label="Resize the file list"');
-    expect(body).toContain('aria-valuenow');
+    expect(body).toContain("aria-valuenow");
   });
 
   it("says so when the change has no files at all", () => {
@@ -228,7 +228,9 @@ describe("DiffFileRail tabs", () => {
   it("gives the History tab the whole column, with no file list beside it", () => {
     // Two stacked scrollers in one narrow column fought over every wheel
     // event; one tab owns the height at a time.
-    const { body } = render(DiffFileRail, { props: props({ history: historyBody, tab: "history" }) });
+    const { body } = render(DiffFileRail, {
+      props: props({ history: historyBody, tab: "history" }),
+    });
     expect(body).toContain("data-test-history");
     expect(body).not.toContain('aria-label="Filter files in this diff"');
   });
@@ -262,7 +264,9 @@ describe("DiffFileRail tabs", () => {
       commitFilesTotal: 0,
       statuses: [],
     });
-    expect(render(DiffFileRail, { props: props({ rail: compared }) }).body).toContain("Compared files");
+    expect(render(DiffFileRail, { props: props({ rail: compared }) }).body).toContain(
+      "Compared files",
+    );
   });
 });
 
@@ -320,7 +324,9 @@ describe("DiffHistoryGraph", () => {
 
   it("marks the commit currently on screen", () => {
     const { body } = render(DiffHistoryGraph, { props: historyProps() });
-    expect(body).toMatch(/data-commit-id="a1b2c3d4e5f6"[^>]*aria-selected="true"|aria-selected="true"[^>]*data-commit-id="a1b2c3d4e5f6"/);
+    expect(body).toMatch(
+      /data-commit-id="a1b2c3d4e5f6"[^>]*aria-selected="true"|aria-selected="true"[^>]*data-commit-id="a1b2c3d4e5f6"/,
+    );
   });
 
   it("offers uncommitted work as a first-class entry", () => {
@@ -332,19 +338,26 @@ describe("DiffHistoryGraph", () => {
   });
 
   it("says a clean tree is clean rather than showing a zero", () => {
-    expect(render(DiffHistoryGraph, { props: historyProps({ workingTreeCount: 0 }) }).body).toContain("clean");
+    expect(
+      render(DiffHistoryGraph, { props: historyProps({ workingTreeCount: 0 }) }).body,
+    ).toContain("clean");
   });
 
   it("shows neither count nor 'clean' when the tree was not counted", () => {
     // -1 is "not counted"; rendering it as clean would assert something the
     // app does not know.
     const { body } = render(DiffHistoryGraph, { props: historyProps({ workingTreeCount: -1 }) });
-    const entry = body.slice(body.indexOf("Uncommitted changes"), body.indexOf("Uncommitted changes") + 200);
+    const entry = body.slice(
+      body.indexOf("Uncommitted changes"),
+      body.indexOf("Uncommitted changes") + 200,
+    );
     expect(entry).not.toContain("clean");
   });
 
   it("names an empty commit message instead of rendering a blank row", () => {
-    expect(render(DiffHistoryGraph, { props: historyProps() }).body).toContain("(no commit message)");
+    expect(render(DiffHistoryGraph, { props: historyProps() }).body).toContain(
+      "(no commit message)",
+    );
   });
 
   it("says a merge is a merge in words, not only as a canvas shape", () => {
@@ -352,12 +365,16 @@ describe("DiffHistoryGraph", () => {
   });
 
   it("marks the comparison's base on its row", () => {
-    const { body } = render(DiffHistoryGraph, { props: historyProps({ compareBase: "b2c3d4e5f6a1" }) });
+    const { body } = render(DiffHistoryGraph, {
+      props: historyProps({ compareBase: "b2c3d4e5f6a1" }),
+    });
     expect(body).toContain(">base<");
   });
 
   it("says where the loaded history ends, and offers Try again when older history failed", () => {
-    expect(render(DiffHistoryGraph, { props: historyProps() }).body).toContain("Start of the loaded history");
+    expect(render(DiffHistoryGraph, { props: historyProps() }).body).toContain(
+      "Start of the loaded history",
+    );
     const failed = render(DiffHistoryGraph, {
       props: historyProps({ hasMore: true, loadError: "git exploded" }),
     }).body;
@@ -372,8 +389,12 @@ describe("DiffHistoryGraph", () => {
   });
 
   it("scopes its row ids, so the sidebar's copy and the Diff view's never share an id", () => {
-    expect(render(DiffHistoryGraph, { props: historyProps() }).body).toContain('id="diff-history-a1b2c3d4e5f6"');
-    const scoped = render(DiffHistoryGraph, { props: historyProps({ idPrefix: "sidebar-graph" }) }).body;
+    expect(render(DiffHistoryGraph, { props: historyProps() }).body).toContain(
+      'id="diff-history-a1b2c3d4e5f6"',
+    );
+    const scoped = render(DiffHistoryGraph, {
+      props: historyProps({ idPrefix: "sidebar-graph" }),
+    }).body;
     expect(scoped).toContain('id="sidebar-graph-a1b2c3d4e5f6"');
     expect(scoped).not.toContain('id="diff-history-');
   });

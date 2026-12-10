@@ -244,7 +244,8 @@ export interface TurnEndItem {
   readonly history: boolean;
 }
 
-export type TimelineItem = UserItem | AssistantItem | ThinkingItem | ToolItem | NoticeItem | TurnEndItem;
+export type TimelineItem =
+  UserItem | AssistantItem | ThinkingItem | ToolItem | NoticeItem | TurnEndItem;
 
 /** A path that moved in the worktree during a turn (`Moved` in worktree.rs). */
 export interface MovedPath {

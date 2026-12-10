@@ -16,7 +16,9 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-export const TABLE_PATH = fileURLToPath(new URL("./fixtures/hidden-codepoints.json", import.meta.url));
+export const TABLE_PATH = fileURLToPath(
+  new URL("./fixtures/hidden-codepoints.json", import.meta.url),
+);
 
 const DROP = /^[\p{Cf}\p{Co}]$/u;
 const SEPARATOR = /^[\p{Cc}\s]$/u;
@@ -55,7 +57,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const fresh = render(generate());
   if (process.argv.includes("--check")) {
     if (readFileSync(TABLE_PATH, "utf8") !== fresh) {
-      console.error("scripts/fixtures/hidden-codepoints.json is stale for this Node's Unicode data; run: node scripts/hidden-codepoints.mjs");
+      console.error(
+        "scripts/fixtures/hidden-codepoints.json is stale for this Node's Unicode data; run: node scripts/hidden-codepoints.mjs",
+      );
       process.exit(1);
     }
   } else {

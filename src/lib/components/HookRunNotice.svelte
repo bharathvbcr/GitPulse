@@ -37,8 +37,16 @@
 
 {#if shown}
   <div role="status" class="flex items-center gap-2 text-meta text-textMuted">
-    <span class="min-w-0 flex-1">Still running. A repository hook (pre-commit, commit-msg, …) may be what is taking the time.</span>
-    <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={stopping} onclick={() => void stop()}>
+    <span class="min-w-0 flex-1">
+      Still running. A repository hook (pre-commit, commit-msg, …) may be what is taking the time.
+    </span>
+    <button
+      type="button"
+      class="gp-btn shrink-0"
+      data-size="sm"
+      disabled={stopping}
+      onclick={() => void stop()}
+    >
       <Square size={10} /> Stop
     </button>
   </div>

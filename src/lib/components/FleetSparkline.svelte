@@ -46,9 +46,7 @@
     label?: string;
   } = $props();
 
-  const bars = $derived(
-    Number.isFinite(maxBars) ? groupBuckets(counts, maxBars) : [...counts],
-  );
+  const bars = $derived(Number.isFinite(maxBars) ? groupBuckets(counts, maxBars) : [...counts]);
   const peak = $derived(bars.reduce((max, n) => (Number.isFinite(n) && n > max ? n : max), 0));
   const heights = $derived(barHeights(bars, peak));
   // Active days always come off the ORIGINAL daily series. Counting them on
@@ -58,15 +56,17 @@
   const daysPerBar = $derived(bars.length > 0 ? Math.ceil(counts.length / bars.length) : 1);
 
   const grain = $derived(
-    daysPerBar > 1 ? `, one bar per ${daysPerBar} days (busiest ${peak.toLocaleString()})` : `, busiest day ${peak.toLocaleString()}`,
+    daysPerBar > 1
+      ? `, one bar per ${daysPerBar} days (busiest ${peak.toLocaleString()})`
+      : `, busiest day ${peak.toLocaleString()}`,
   );
 
   const description = $derived(
     total === 0
       ? `${label}: none in the last ${windowDays} days`
       : `${label}: ${total.toLocaleString()} across ${activeDays} of the last ${windowDays} days` +
-        grain +
-        (partial ? " — the history was capped, so these are floors" : ""),
+          grain +
+          (partial ? " — the history was capped, so these are floors" : ""),
   );
 </script>
 

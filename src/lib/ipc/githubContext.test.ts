@@ -2,7 +2,13 @@ import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const calls: string[] = [];
-let answer: () => unknown = () => ({ available: true, owner: "o", repo: "r", workflow_runs: [], releases: [] });
+let answer: () => unknown = () => ({
+  available: true,
+  owner: "o",
+  repo: "r",
+  workflow_runs: [],
+  releases: [],
+});
 
 vi.mock("./invoke", () => ({
   invoke: async (command: string) => {
@@ -33,7 +39,7 @@ beforeEach(() => {
 describe("shared GitHub context read", () => {
   it("three consumers asking together reach the backend once and get the same payload", async () => {
     let reads = 0;
-    const read = async () => (reads += 1, clean);
+    const read = async () => ((reads += 1), clean);
     const [a, b, c] = await Promise.all([
       sharedGitHubContext("/r", read),
       sharedGitHubContext("/r", read),
@@ -47,7 +53,7 @@ describe("shared GitHub context read", () => {
   it("serves a clean answer inside the freshness window and reads again after it", async () => {
     let clock = 1_000;
     let reads = 0;
-    const read = async () => (reads += 1, clean);
+    const read = async () => ((reads += 1), clean);
     await sharedGitHubContext("/r", read, { now: () => clock });
     clock += GITHUB_CONTEXT_FRESH_MS - 1;
     await sharedGitHubContext("/r", read, { now: () => clock });
@@ -59,7 +65,7 @@ describe("shared GitHub context read", () => {
 
   it("keeps repositories apart, and force or invalidate reads again", async () => {
     let reads = 0;
-    const read = async () => (reads += 1, clean);
+    const read = async () => ((reads += 1), clean);
     await sharedGitHubContext("/a", read);
     await sharedGitHubContext("/b", read);
     expect(reads).toBe(2);
@@ -76,17 +82,27 @@ describe("shared GitHub context read", () => {
       reads += 1;
       throw new Error("gh not authenticated");
     };
-    const results = await Promise.allSettled([sharedGitHubContext("/r", read), sharedGitHubContext("/r", read)]);
+    const results = await Promise.allSettled([
+      sharedGitHubContext("/r", read),
+      sharedGitHubContext("/r", read),
+    ]);
     expect(results.map((r) => r.status)).toEqual(["rejected", "rejected"]);
     await expect(sharedGitHubContext("/r", read)).rejects.toThrow("gh not authenticated");
     expect(reads).toBe(2);
   });
 
   it("a partial payload reaches every joiner with its degradation intact and is not kept", async () => {
-    const partial = { ...clean, releases_error: "rate limited", warnings: ["PR listing failed to parse"] };
+    const partial = {
+      ...clean,
+      releases_error: "rate limited",
+      warnings: ["PR listing failed to parse"],
+    };
     let reads = 0;
-    const read = async () => (reads += 1, partial);
-    const [a, b] = await Promise.all([sharedGitHubContext("/r", read), sharedGitHubContext("/r", read)]);
+    const read = async () => ((reads += 1), partial);
+    const [a, b] = await Promise.all([
+      sharedGitHubContext("/r", read),
+      sharedGitHubContext("/r", read),
+    ]);
     expect(a).toBe(partial);
     expect(b.releases_error).toBe("rate limited");
     await sharedGitHubContext("/r", read);
@@ -151,7 +167,11 @@ describe("Work and GitHubPanel share one read", () => {
   });
 
   it("a partial read reaches each consumer with its degradation intact, and the next ask reads again", async () => {
-    const partial = { ...clean, releases_error: "rate limited", warnings: ["PR listing failed to parse"] };
+    const partial = {
+      ...clean,
+      releases_error: "rate limited",
+      warnings: ["PR listing failed to parse"],
+    };
     answer = () => partial;
     const [work, panel, background] = await Promise.all([
       loadWork("/repo"),
@@ -180,7 +200,11 @@ describe("Work's Refresh button", () => {
     });
     return (options?: { force?: boolean }) =>
       new Promise<void>((resolve) => {
-        refresh.request("/repo", { projection() {}, collisions() {}, finished: () => resolve() }, options);
+        refresh.request(
+          "/repo",
+          { projection() {}, collisions() {}, finished: () => resolve() },
+          options,
+        );
       });
   }
 
@@ -212,7 +236,10 @@ describe("Work's Refresh button", () => {
 
 describe("the panels read through the owner", () => {
   const panel = readFileSync(new URL("../components/GitHubPanel.svelte", import.meta.url), "utf8");
-  const issues = readFileSync(new URL("../components/IssueTaskActions.svelte", import.meta.url), "utf8");
+  const issues = readFileSync(
+    new URL("../components/IssueTaskActions.svelte", import.meta.url),
+    "utf8",
+  );
 
   it("neither asks the backend for the context itself", () => {
     expect(panel).not.toContain('"cmd_github_context"');
@@ -226,7 +253,9 @@ describe("the panels read through the owner", () => {
     expect(panel).toMatch(/async function loadFor\(\s*repo: string,\s*force = true\s*\)/);
     expect(panel.match(/loadFor\(\s*repo\s*,\s*false\s*\)/g)).toHaveLength(1);
     // The background read is the issue monitor ManviOpsPanel used to run, folded into this one path.
-    expect(panel.match(/readGitHubContext<GitHubContext>\(\s*repo\s*,\s*\{\s*force:\s*false\s*\}\s*\)/g)).toHaveLength(1);
+    expect(
+      panel.match(/readGitHubContext<GitHubContext>\(\s*repo\s*,\s*\{\s*force:\s*false\s*\}\s*\)/g),
+    ).toHaveLength(1);
   });
 });
 

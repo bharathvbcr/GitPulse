@@ -79,7 +79,13 @@ function facet(path: string, overrides: Partial<FleetRepoFacet> = {}): FleetRepo
     worktrees_ok: true,
     worktrees_error: "",
     worktrees: 1,
-    agents: { ok: true, sessions: 0, kinds: [], truncated: false, live: { ok: true, sessions: 0, kinds: [], worktrees: [] } },
+    agents: {
+      ok: true,
+      sessions: 0,
+      kinds: [],
+      truncated: false,
+      live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
+    },
     last_commit_ok: true,
     last_commit_epoch: 1_757_000_000,
     commits_ok: true,
@@ -214,7 +220,9 @@ describe("watch warnings", () => {
 
   it("does not warn before the first snapshot has landed", () => {
     const [row] = buildFleetRows(
-      inputs({ open: [facts("/repo/a", { hydrated: false, watch: { status: "unknown", reason: null } })] }),
+      inputs({
+        open: [facts("/repo/a", { hydrated: false, watch: { status: "unknown", reason: null } })],
+      }),
     );
     expect(row.watchWarning).toBeNull();
   });
@@ -234,7 +242,13 @@ describe("Tier 1 cells", () => {
         snapshot: snapshot([
           facet("/repo/a", {
             worktrees: 4,
-            agents: { ok: true, sessions: 3, kinds: [{ kind: "claude", sessions: 3 }], truncated: false, live: { ok: true, sessions: 0, kinds: [], worktrees: [] } },
+            agents: {
+              ok: true,
+              sessions: 3,
+              kinds: [{ kind: "claude", sessions: 3 }],
+              truncated: false,
+              live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
+            },
             last_commit_epoch: 1_757_000_000,
           }),
         ]),
@@ -260,7 +274,13 @@ describe("Tier 1 cells", () => {
         snapshot: snapshot([
           facet("/repo/a", {
             worktrees: 400,
-            agents: { ok: true, sessions: 3, kinds: [{ kind: "claude", sessions: 3 }], truncated: true, live: { ok: true, sessions: 0, kinds: [], worktrees: [] } },
+            agents: {
+              ok: true,
+              sessions: 3,
+              kinds: [{ kind: "claude", sessions: 3 }],
+              truncated: true,
+              live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
+            },
           }),
         ]),
       }),
@@ -373,11 +393,16 @@ describe("Tier 2 cells", () => {
       kind: "read",
       value: { bytes: 1024, gitBytes: 512, reclaimableBytes: 256 },
     });
-    expect(row.health).toMatchObject({ kind: "read", value: { total: 2, high: 2, complete: true } });
+    expect(row.health).toMatchObject({
+      kind: "read",
+      value: { total: 2, high: 2, complete: true },
+    });
     expect(row.coverage).toMatchObject({ kind: "read", value: 81.5 });
     // Ages are per family, not one timestamp for the row.
     expect(row.loc.kind === "read" && row.loc.at).toBe(Date.parse("2026-09-04T11:00:00Z"));
-    expect(row.coverage.kind === "read" && row.coverage.at).toBe(Date.parse("2026-09-01T11:00:00Z"));
+    expect(row.coverage.kind === "read" && row.coverage.at).toBe(
+      Date.parse("2026-09-01T11:00:00Z"),
+    );
   });
 
   it("marks an incomplete audit partial so zero findings cannot read as clean", () => {
@@ -436,7 +461,10 @@ describe("Tier 2 cells", () => {
 
   it("reports a failure with no cached value plainly", () => {
     const [row] = buildFleetRows(
-      inputs({ open: [facts("/repo/a")], scanFailures: { "/repo/a": { health: "npm not found" } } }),
+      inputs({
+        open: [facts("/repo/a")],
+        scanFailures: { "/repo/a": { health: "npm not found" } },
+      }),
     );
     expect(row.health).toEqual({ kind: "failed", reason: "npm not found" });
   });

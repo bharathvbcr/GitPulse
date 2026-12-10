@@ -48,7 +48,9 @@
     return `${days}d`;
   }
 
-  const failure = $derived(error ? describeFailure({ verb: "scan", object: "release tags" }, error) : null);
+  const failure = $derived(
+    error ? describeFailure({ verb: "scan", object: "release tags" }, error) : null,
+  );
 
   /**
    * One sentence, appended to both commit-derived cards.
@@ -78,12 +80,19 @@
         <span class="gp-chip" data-tone="neutral">Local-first</span>
       </div>
       <p class="text-xs text-textMuted mt-0.5">
-        Deployment frequency and change lead times computed directly from git release tags and commit ancestry.
+        Deployment frequency and change lead times computed directly from git release tags and
+        commit ancestry.
       </p>
     </div>
 
     {#if onRefresh}
-      <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={loading} onclick={onRefresh}>
+      <button
+        type="button"
+        class="gp-btn shrink-0"
+        data-size="sm"
+        disabled={loading}
+        onclick={onRefresh}
+      >
         <RefreshCw size={12} class={loading ? "animate-spin text-accent" : ""} />
         <span>{loading ? "Refreshing…" : "Refresh"}</span>
       </button>
@@ -105,11 +114,19 @@
       <div class="min-w-0 flex-1">
         <p class="m-0 font-medium">{failure?.headline} This is not a delivery frequency of zero.</p>
         {#if failure?.detail}
-          <p class="m-0 mt-0.5 font-mono text-meta text-textMuted wrap-break-word">{failure.detail}</p>
+          <p class="m-0 mt-0.5 font-mono text-meta text-textMuted wrap-break-word">
+            {failure.detail}
+          </p>
         {/if}
       </div>
       {#if onRefresh}
-        <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={loading} onclick={onRefresh}>
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          disabled={loading}
+          onclick={onRefresh}
+        >
           {failure?.retryLabel ?? "Try again"}
         </button>
       {/if}
@@ -120,7 +137,9 @@
       icon={Rocket}
       title="No delivery report yet"
       hint="Refresh to measure deployment frequency and lead time from release tags."
-      action={onRefresh ? { label: "Refresh", onClick: onRefresh, variant: "secondary" } : undefined}
+      action={onRefresh
+        ? { label: "Refresh", onClick: onRefresh, variant: "secondary" }
+        : undefined}
     />
   {:else}
     {#if error}
@@ -132,10 +151,14 @@
       <div class="p-3.5 rounded-xl bg-surfaceHover/40 flex flex-col justify-between">
         <div class="flex items-center justify-between gap-2 text-textMuted text-xs">
           <span class="gp-label">Deploy frequency</span>
-          <span class="gp-chip" data-tone={ratingTone(dora.deploy_rating)}>{dora.deploy_rating}</span>
+          <span class="gp-chip" data-tone={ratingTone(dora.deploy_rating)}>
+            {dora.deploy_rating}
+          </span>
         </div>
         <div class="flex items-baseline gap-1.5 mt-2">
-          <span class="text-display font-semibold text-textPrimary">{dora.deploy_frequency_per_week}</span>
+          <span class="text-display font-semibold text-textPrimary">
+            {dora.deploy_frequency_per_week}
+          </span>
           <span class="text-xs text-textMuted">/ week</span>
         </div>
         <p class="text-meta text-textMuted mt-2">
@@ -147,14 +170,16 @@
       <div class="p-3.5 rounded-xl bg-surfaceHover/40 flex flex-col justify-between">
         <div class="flex items-center justify-between gap-2 text-textMuted text-xs">
           <span class="gp-label">Lead time</span>
-          <span class="gp-chip" data-tone={ratingTone(dora.lead_time_rating)}>{dora.lead_time_rating}</span>
+          <span class="gp-chip" data-tone={ratingTone(dora.lead_time_rating)}>
+            {dora.lead_time_rating}
+          </span>
         </div>
         <div class="flex items-baseline gap-1.5 mt-2">
-          <span class="text-display font-semibold text-textPrimary">{formatHours(dora.median_lead_time_hours)}</span>
+          <span class="text-display font-semibold text-textPrimary">
+            {formatHours(dora.median_lead_time_hours)}
+          </span>
         </div>
-        <p class="text-meta text-textMuted mt-2">
-          Commit authored → release tag
-        </p>
+        <p class="text-meta text-textMuted mt-2">Commit authored → release tag</p>
       </div>
 
       <!-- 3. Change failure rate -->
@@ -204,11 +229,15 @@
         </div>
         <div class="flex items-baseline gap-1.5 mt-2">
           <span class="text-display font-semibold text-textPrimary">
-            {dora.is_mttr_approximation && dora.mttr_hours <= 0 ? "—" : formatHours(dora.mttr_hours)}
+            {dora.is_mttr_approximation && dora.mttr_hours <= 0
+              ? "—"
+              : formatHours(dora.mttr_hours)}
           </span>
         </div>
         <p class="text-meta text-textMuted mt-2">
-          {dora.is_mttr_approximation && dora.mttr_hours <= 0 ? "Couldn't estimate from commit patterns" : `Time to follow-up patch (heuristic)${scanCaveat}`}
+          {dora.is_mttr_approximation && dora.mttr_hours <= 0
+            ? "Couldn't estimate from commit patterns"
+            : `Time to follow-up patch (heuristic)${scanCaveat}`}
         </p>
       </div>
     </div>
@@ -217,7 +246,10 @@
     <div class="gp-notice" data-tone="info">
       <Info size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
       <span class="min-w-0 flex-1 text-meta">
-        <span class="font-semibold">Local-first measurement:</span> Deployment frequency and lead times are calculated directly from <code class="font-mono text-textPrimary">git tag</code> and <code class="font-mono text-textPrimary">git describe --contains</code>. Change failure rate and restore time are heuristic approximations derived from commit patterns.
+        <span class="font-semibold">Local-first measurement:</span> Deployment frequency and lead
+        times are calculated directly from <code class="font-mono text-textPrimary">git tag</code>
+        and <code class="font-mono text-textPrimary">git describe --contains</code>. Change failure
+        rate and restore time are heuristic approximations derived from commit patterns.
       </span>
     </div>
   {/if}

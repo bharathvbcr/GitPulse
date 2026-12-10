@@ -63,12 +63,7 @@ export interface QuickAddSegment {
 
 export interface QuickAddWarning {
   code:
-    | "too_long"
-    | "unknown_repository"
-    | "bad_priority"
-    | "bad_due"
-    | "label_cap"
-    | "empty_title";
+    "too_long" | "unknown_repository" | "bad_priority" | "bad_due" | "label_cap" | "empty_title";
   message: string;
 }
 
@@ -120,13 +115,24 @@ const MARKERS: Record<string, QuickAddTokenKind> = Object.assign(Object.create(n
 });
 
 const WEEKDAYS: Record<string, number> = Object.assign(Object.create(null), {
-  sun: 0, sunday: 0,
-  mon: 1, monday: 1,
-  tue: 2, tues: 2, tuesday: 2,
-  wed: 3, weds: 3, wednesday: 3,
-  thu: 4, thur: 4, thurs: 4, thursday: 4,
-  fri: 5, friday: 5,
-  sat: 6, saturday: 6,
+  sun: 0,
+  sunday: 0,
+  mon: 1,
+  monday: 1,
+  tue: 2,
+  tues: 2,
+  tuesday: 2,
+  wed: 3,
+  weds: 3,
+  wednesday: 3,
+  thu: 4,
+  thur: 4,
+  thurs: 4,
+  thursday: 4,
+  fri: 5,
+  friday: 5,
+  sat: 6,
+  saturday: 6,
 });
 
 /**
@@ -372,7 +378,8 @@ function splitBody(text: string): { head: string; tail: string; separator: strin
   if (marker >= 0 && (newline < 0 || marker < newline)) {
     return { head: text.slice(0, marker), tail: text.slice(marker + 2), separator: "::" };
   }
-  if (newline >= 0) return { head: text.slice(0, newline), tail: text.slice(newline + 1), separator: "\n" };
+  if (newline >= 0)
+    return { head: text.slice(0, newline), tail: text.slice(newline + 1), separator: "\n" };
   return { head: text, tail: "", separator: "" };
 }
 
@@ -384,13 +391,21 @@ export function parseQuickAdd(input: unknown, options: QuickAddOptions = {}): Qu
 
   if (raw.length > MAX_QUICK_ADD_LENGTH) {
     return {
-      title: "", description: "", priority: null, labels: [], owner: null, kind: null,
-      repositoryId: null, dueAt: null,
+      title: "",
+      description: "",
+      priority: null,
+      labels: [],
+      owner: null,
+      kind: null,
+      repositoryId: null,
+      dueAt: null,
       segments: [{ text: raw.slice(0, 200), kind: "text" }],
-      warnings: [{
-        code: "too_long",
-        message: `This line is ${raw.length} characters. Keep quick add under ${MAX_QUICK_ADD_LENGTH}, or open the full editor.`,
-      }],
+      warnings: [
+        {
+          code: "too_long",
+          message: `This line is ${raw.length} characters. Keep quick add under ${MAX_QUICK_ADD_LENGTH}, or open the full editor.`,
+        },
+      ],
       usable: false,
     };
   }
@@ -524,7 +539,14 @@ export function parseQuickAdd(input: unknown, options: QuickAddOptions = {}): Qu
   }
 
   return {
-    title, description, priority, labels, owner, kind, repositoryId, dueAt,
+    title,
+    description,
+    priority,
+    labels,
+    owner,
+    kind,
+    repositoryId,
+    dueAt,
     segments: segments.filter((segment) => segment.text.length > 0),
     warnings,
     usable: title.length > 0,
@@ -554,8 +576,11 @@ export function quickAddDraft(
     ? [parsed.repositoryId, ...defaults.repositoryIds.filter((id) => id !== parsed.repositoryId)]
     : [...defaults.repositoryIds];
   if (!repositoryIds.length) return null;
-  const primary = parsed.repositoryId
-    ?? (repositoryIds.includes(defaults.primaryRepositoryId) ? defaults.primaryRepositoryId : repositoryIds[0]);
+  const primary =
+    parsed.repositoryId ??
+    (repositoryIds.includes(defaults.primaryRepositoryId)
+      ? defaults.primaryRepositoryId
+      : repositoryIds[0]);
   return {
     title: parsed.title,
     description: parsed.description,
@@ -620,7 +645,10 @@ export function quickAddAssistPlan(parsed: QuickAddResult): QuickAddAssistPlan {
   // it cannot invent one, and this is what stops a placeholder card ever
   // reaching the board while a model thinks.
   if (!parsed.usable) {
-    return { asks: [], sentence: "Type a title first. Drafting improves a task; it does not invent one." };
+    return {
+      asks: [],
+      sentence: "Type a title first. Drafting improves a task; it does not invent one.",
+    };
   }
   // Both fields, always. A description the reader did not write is the point of
   // the mode, and a title they did write is still worth a proposal — they keep

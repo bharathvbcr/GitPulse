@@ -31,7 +31,9 @@ function setup(disabled: string[]) {
   } satisfies ViewNavigationDeps);
   /** Every patch applied so far, function patches read against the session. */
   const patches = () =>
-    applied.map((patch) => (typeof patch === "function" ? patch(session) : patch) as Partial<RepoSession>);
+    applied.map(
+      (patch) => (typeof patch === "function" ? patch(session) : patch) as Partial<RepoSession>,
+    );
   return { nav, applied, refuse, flush, invoke, patches };
 }
 

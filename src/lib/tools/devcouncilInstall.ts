@@ -76,7 +76,8 @@ export const PREREQ_REMEDIATION: Record<string, PrereqRemediation> = {
   },
   c_compiler: {
     label: "C compiler",
-    installHint: "Required to compile tree-sitter grammars for DevMap. On macOS, install Xcode Command Line Tools.",
+    installHint:
+      "Required to compile tree-sitter grammars for DevMap. On macOS, install Xcode Command Line Tools.",
     command: "xcode-select --install",
   },
   go: {
@@ -199,11 +200,7 @@ export function buildDevcouncilInstallCommand(input: InstallCommandInput): Insta
     if (windows) {
       const script = joinWin(checkout, "scripts", "install.ps1");
       const components =
-        input.preset === "devmap"
-          ? "devmap"
-          : input.preset === "analysis"
-            ? "analysis"
-            : "all";
+        input.preset === "devmap" ? "devmap" : input.preset === "analysis" ? "analysis" : "all";
       return {
         command: `powershell -NoProfile -File ${quoteWin(script)} -Components ${components}`,
         label,

@@ -81,7 +81,9 @@ describe("submitStack", () => {
 
     const nav = buildStackNavigationTable(plan, "feat/b2");
     expect(nav).toContain("| 1 | `feat/b1` | `main` | [#101](https://github.com/o/r/pull/101) |");
-    expect(nav).toContain("| 2 | **→** `feat/b2` | `feat/b1` | [#102](https://github.com/o/r/pull/102) |");
+    expect(nav).toContain(
+      "| 2 | **→** `feat/b2` | `feat/b1` | [#102](https://github.com/o/r/pull/102) |",
+    );
     expect(nav).toContain("| 3 | `feat/b3` | `feat/b2` | _pending_ |");
 
     const merged = upsertStackNavigationBody("Implements B2.", nav);

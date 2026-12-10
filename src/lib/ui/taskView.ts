@@ -18,7 +18,13 @@
  * an empty one.
  */
 
-import { STATUSES, STATUS_LABELS, asTaskStatus, isLegacyStatus, type TaskStatus } from "../workbench/vocabulary";
+import {
+  STATUSES,
+  STATUS_LABELS,
+  asTaskStatus,
+  isLegacyStatus,
+  type TaskStatus,
+} from "../workbench/vocabulary";
 
 export type BoardLayout = "board" | "list";
 export type TaskDensity = "comfortable" | "compact";
@@ -130,7 +136,10 @@ export function canHideStatus(hidden: readonly TaskStatus[], status: TaskStatus)
  * repair is right for a value read from disk, which is unrecoverable from the
  * board itself, and wrong for a transition the reader can simply not make.
  */
-export function toggleHiddenStatus(hidden: readonly TaskStatus[], status: TaskStatus): TaskStatus[] {
+export function toggleHiddenStatus(
+  hidden: readonly TaskStatus[],
+  status: TaskStatus,
+): TaskStatus[] {
   const current = sanitizeHiddenStatuses(hidden);
   if (!canHideStatus(current, status)) return current;
   const next = new Set(current);
@@ -194,9 +203,16 @@ export function hiddenColumnReport(
   const hiddenSet = new Set(sanitizeHiddenStatuses(hidden));
   const statuses = STATUSES.filter((status) => hiddenSet.has(status) && (counts[status] ?? 0) > 0);
   if (!statuses.length) return null;
-  const tasks = statuses.reduce((sum, status) => sum + Math.max(0, Math.trunc(counts[status] ?? 0)), 0);
+  const tasks = statuses.reduce(
+    (sum, status) => sum + Math.max(0, Math.trunc(counts[status] ?? 0)),
+    0,
+  );
   if (tasks <= 0) return null;
-  return { statuses, tasks, summary: `${tasks} ${tasks === 1 ? "task" : "tasks"} in ${joinNames(statuses)}` };
+  return {
+    statuses,
+    tasks,
+    summary: `${tasks} ${tasks === 1 ? "task" : "tasks"} in ${joinNames(statuses)}`,
+  };
 }
 
 function joinNames(statuses: readonly TaskStatus[]): string {

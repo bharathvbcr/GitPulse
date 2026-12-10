@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { gapGroupTitle, gapsBlockReading, groupGaps, type GapNote } from "./gapGroups";
 
-const repo = (label: string, reason = "The insights read returned no snapshot.", kind: GapNote["kind"] = "failed"): GapNote => ({
+const repo = (
+  label: string,
+  reason = "The insights read returned no snapshot.",
+  kind: GapNote["kind"] = "failed",
+): GapNote => ({
   repoPath: `/code/${label}`,
   label,
   kind,
@@ -29,7 +33,12 @@ describe("groupGaps", () => {
   });
 
   it("never merges notes that belong to no repository, even when their wording matches", () => {
-    const tasks: GapNote = { repoPath: "", label: "Tasks", kind: "failed", reason: "Task storage returned an invalid response." };
+    const tasks: GapNote = {
+      repoPath: "",
+      label: "Tasks",
+      kind: "failed",
+      reason: "Task storage returned an invalid response.",
+    };
     const groups = groupGaps([tasks, { ...tasks, label: "Repositories" }]);
     expect(groups).toHaveLength(2);
     expect(groups.every((group) => !group.repositories)).toBe(true);

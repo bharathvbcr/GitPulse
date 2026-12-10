@@ -40,7 +40,12 @@ import { describeError } from "../ui/copy/describeFailure";
 function isUnchangedEcho(build: DevmapBuildOutcome | null | undefined): boolean {
   if (!build || build.ok !== true) return false;
   const report = build.report;
-  if (report === null || report === undefined || typeof report !== "object" || Array.isArray(report)) {
+  if (
+    report === null ||
+    report === undefined ||
+    typeof report !== "object" ||
+    Array.isArray(report)
+  ) {
     return false;
   }
   return (report as { unchanged?: unknown }).unchanged === true;
@@ -102,14 +107,7 @@ function collectDelayMs(attempt: number): number {
  * A focus, a watcher tick or Refresh asks again.
  */
 export type LiveIndexPhase =
-  | "idle"
-  | "scheduled"
-  | "running"
-  | "ready"
-  | "skipped"
-  | "failed"
-  | "paused"
-  | "deferred";
+  "idle" | "scheduled" | "running" | "ready" | "skipped" | "failed" | "paused" | "deferred";
 
 export interface LiveIndexSnapshot {
   phase: LiveIndexPhase;
@@ -154,10 +152,7 @@ export interface LiveIndexController {
   setScope(scope: BackgroundScope): void;
 }
 
-function snapshotFor(
-  map: Record<string, LiveIndexSnapshot>,
-  repoPath: string,
-): LiveIndexSnapshot {
+function snapshotFor(map: Record<string, LiveIndexSnapshot>, repoPath: string): LiveIndexSnapshot {
   return map[repoPath] ?? EMPTY;
 }
 
@@ -212,12 +207,19 @@ export function createLiveIndex(opts?: {
     onError: (repoPath, error) => {
       forgetRetries(repoPath);
       patch(repoPath, {
-        phase: "failed", decision: null,
+        phase: "failed",
+        decision: null,
         reason: describeError(error, "code-map"),
-        refreshing: false, updatedAt: Date.now(), stage: null,
+        refreshing: false,
+        updatedAt: Date.now(),
+        stage: null,
       });
     },
-    onOverflow: () => diagnostics.warn("code-index", "Background index queue is full (64 repositories); additional repositories were not refreshed."),
+    onOverflow: () =>
+      diagnostics.warn(
+        "code-index",
+        "Background index queue is full (64 repositories); additional repositories were not refreshed.",
+      ),
   });
 
   /**
@@ -292,9 +294,12 @@ export function createLiveIndex(opts?: {
     dirty.delete(repoPath);
     const collecting = awaiting.get(repoPath);
     // A collection ask keeps the stage the kernel last reported.
-    patch(repoPath, collecting
-      ? { phase: "running", refreshing: true }
-      : { phase: "running", refreshing: true, reason: null, stage: null });
+    patch(
+      repoPath,
+      collecting
+        ? { phase: "running", refreshing: true }
+        : { phase: "running", refreshing: true, reason: null, stage: null },
+    );
     const outcome = await maybeRefresh(repoPath, repoChanged);
     if (!isCurrent()) return;
     /** This ask's edit is still owed: put it back for the retry. */
@@ -310,7 +315,9 @@ export function createLiveIndex(opts?: {
       patch(repoPath, {
         phase: collectingNow ? "running" : "failed",
         decision: outcome.decision,
-        reason: collectingNow ? null : "The index build started, but the refresh queue is full. Refresh the map again.",
+        reason: collectingNow
+          ? null
+          : "The index build started, but the refresh queue is full. Refresh the map again.",
         refreshing: collectingNow,
         updatedAt: Date.now(),
       });
@@ -365,7 +372,7 @@ export function createLiveIndex(opts?: {
         decision: outcome.decision,
         reason: retrying
           ? `Index check deferred while the app is busy; retrying in ${Math.round(delayMs / 1_000)} s.`
-          : outcome.reason ?? "Index check stayed deferred under load. Refresh the map again.",
+          : (outcome.reason ?? "Index check stayed deferred under load. Refresh the map again."),
         refreshing: false,
         updatedAt: Date.now(),
         stage: null,
@@ -374,8 +381,11 @@ export function createLiveIndex(opts?: {
     }
     if (outcome.decision === "skip_building") {
       const retries = busyRetries.get(repoPath) ?? 0;
-      const retrying = retries < LIVE_INDEX_BUSY_RETRIES &&
-        queue.enqueue(repoPath, { delayMs: jitteredDelayMs(busyRetryDelayMs(retries + 1), random) });
+      const retrying =
+        retries < LIVE_INDEX_BUSY_RETRIES &&
+        queue.enqueue(repoPath, {
+          delayMs: jitteredDelayMs(busyRetryDelayMs(retries + 1), random),
+        });
       if (retrying) {
         busyRetries.set(repoPath, retries + 1);
         stillOwed();
@@ -383,7 +393,8 @@ export function createLiveIndex(opts?: {
       patch(repoPath, {
         phase: retrying ? "scheduled" : "failed",
         decision: outcome.decision,
-        reason: retrying ? "Index writer is busy; refresh will retry."
+        reason: retrying
+          ? "Index writer is busy; refresh will retry."
           : "Index writer stayed busy or the refresh queue is full. Refresh the map again.",
         refreshing: false,
         updatedAt: Date.now(),
@@ -401,7 +412,10 @@ export function createLiveIndex(opts?: {
       const asks = (cooldownAsks.get(repoPath) ?? 0) + 1;
       busyRetries.delete(repoPath);
       deferrals.delete(repoPath);
-      const reasking = repoChanged && waitMs > 0 && asks <= LIVE_INDEX_COOLDOWN_REASKS &&
+      const reasking =
+        repoChanged &&
+        waitMs > 0 &&
+        asks <= LIVE_INDEX_COOLDOWN_REASKS &&
         queue.enqueue(repoPath, { delayMs: waitMs });
       if (reasking) {
         cooldownAsks.set(repoPath, asks);
@@ -422,8 +436,7 @@ export function createLiveIndex(opts?: {
     // Edits that arrived while a background build ran are not in it: they
     // are owed one build, held until the rest that build just set has ended.
     if (collecting && repoChanged && enqueueEdit(repoPath)) dirty.add(repoPath);
-    const failed =
-      outcome.decision === "refresh" && outcome.build?.ok !== true;
+    const failed = outcome.decision === "refresh" && outcome.build?.ok !== true;
     // A build spawned because `repo_map.json` was missing rewrites the
     // artifacts from the existing generation, so the *store* reports
     // `unchanged: true` while the map the pane reads is brand new. Rust
@@ -434,11 +447,16 @@ export function createLiveIndex(opts?: {
       outcome.build?.ok === true &&
       (!isUnchangedEcho(outcome.build) || outcome.artifacts_restored === true);
     patch(repoPath, {
-      phase: outcome.index_too_slow === true
-        ? "paused"
-        : queue.isPending(repoPath) ? "scheduled" : failed
-        ? "failed"
-        : outcome.decision === "refresh" ? "ready" : "skipped",
+      phase:
+        outcome.index_too_slow === true
+          ? "paused"
+          : queue.isPending(repoPath)
+            ? "scheduled"
+            : failed
+              ? "failed"
+              : outcome.decision === "refresh"
+                ? "ready"
+                : "skipped",
       decision: outcome.decision,
       reason: failed && !outcome.build ? "Refresh returned no build outcome" : outcome.reason,
       refreshing: false,
@@ -497,7 +515,8 @@ export function createLiveIndex(opts?: {
           let next = map;
           for (const key of scheduled) {
             const prev = snapshotFor(next, key);
-            if (prev.phase === "running" || prev.phase === "scheduled" || prev.phase === "paused") continue;
+            if (prev.phase === "running" || prev.phase === "scheduled" || prev.phase === "paused")
+              continue;
             if (next === map) next = { ...map };
             next[key] = { ...prev, phase: "scheduled" };
           }
@@ -532,7 +551,8 @@ export function createLiveIndex(opts?: {
         const prev = snapshotFor(map, repoPath);
         // A pause is still a pause after the next edit: reading "queued" for
         // ten minutes is what the too-slow sentence exists to prevent.
-        if (prev.phase === "running" || prev.phase === "scheduled" || prev.phase === "paused") return map;
+        if (prev.phase === "running" || prev.phase === "scheduled" || prev.phase === "paused")
+          return map;
         return { ...map, [repoPath]: { ...prev, phase: "scheduled" } };
       });
     },

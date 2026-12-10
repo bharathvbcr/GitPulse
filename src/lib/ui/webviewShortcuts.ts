@@ -16,12 +16,7 @@ import { isMacOS } from "../platform";
  */
 
 export type ShortcutFamily =
-  | "closeActiveTab"
-  | "jumpToTab"
-  | "cycleTabs"
-  | "zoom"
-  | "shortcuts"
-  | "openRepo";
+  "closeActiveTab" | "jumpToTab" | "cycleTabs" | "zoom" | "shortcuts" | "openRepo";
 
 export interface ShortcutKeyState {
   key: string;
@@ -84,8 +79,6 @@ export function shouldSkipWebviewShortcut(
   // Ctrl+Tab is Control everywhere. CmdOrCtrl resolves to Command on macOS
   // and Control elsewhere; the other modifier remains a webview alias.
   if (family === "cycleTabs") return true;
-  const nativeModifier = macOS
-    ? event.metaKey && !event.ctrlKey
-    : event.ctrlKey && !event.metaKey;
+  const nativeModifier = macOS ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
   return nativeModifier && !event.altKey;
 }

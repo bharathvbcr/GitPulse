@@ -117,13 +117,48 @@ const DUE_CHOICES: readonly { choice: TaskDueChoice; label: string }[] = [
   { choice: "clear", label: "No due date" },
 ];
 
-const AGENT_TARGETS: readonly { id: string; label: string; hint: string; target: TaskAgentTarget }[] = [
-  { id: "agent-claude", label: "Claude Code", hint: "Terminal", target: { provider: "claude", kind: "external_terminal" } },
-  { id: "agent-codex", label: "Codex", hint: "Terminal", target: { provider: "codex", kind: "external_terminal" } },
-  { id: "agent-grok", label: "Grok", hint: "Terminal", target: { provider: "grok", kind: "external_terminal" } },
-  { id: "agent-agy", label: "Antigravity", hint: "Terminal", target: { provider: "agy", kind: "external_terminal" } },
-  { id: "agent-claude-managed", label: "Claude Code", hint: "Managed", target: { provider: "claude", kind: "managed" } },
-  { id: "agent-codex-managed", label: "Codex", hint: "Managed", target: { provider: "codex", kind: "managed" } },
+const AGENT_TARGETS: readonly {
+  id: string;
+  label: string;
+  hint: string;
+  target: TaskAgentTarget;
+}[] = [
+  {
+    id: "agent-claude",
+    label: "Claude Code",
+    hint: "Terminal",
+    target: { provider: "claude", kind: "external_terminal" },
+  },
+  {
+    id: "agent-codex",
+    label: "Codex",
+    hint: "Terminal",
+    target: { provider: "codex", kind: "external_terminal" },
+  },
+  {
+    id: "agent-grok",
+    label: "Grok",
+    hint: "Terminal",
+    target: { provider: "grok", kind: "external_terminal" },
+  },
+  {
+    id: "agent-agy",
+    label: "Antigravity",
+    hint: "Terminal",
+    target: { provider: "agy", kind: "external_terminal" },
+  },
+  {
+    id: "agent-claude-managed",
+    label: "Claude Code",
+    hint: "Managed",
+    target: { provider: "claude", kind: "managed" },
+  },
+  {
+    id: "agent-codex-managed",
+    label: "Codex",
+    hint: "Managed",
+    target: { provider: "codex", kind: "managed" },
+  },
 ];
 
 export function isContextMenuKey(event: { key?: unknown; shiftKey?: unknown }): boolean {
@@ -194,7 +229,13 @@ export function cardsById(
   const seen = new Set<string>();
   for (const page of Object.values(columns)) {
     for (const card of page?.items ?? []) {
-      if (!ids.has(card.id) || seen.has(card.id) || !isTaskId(card.id) || !isRevision(card.revision)) continue;
+      if (
+        !ids.has(card.id) ||
+        seen.has(card.id) ||
+        !isTaskId(card.id) ||
+        !isRevision(card.revision)
+      )
+        continue;
       seen.add(card.id);
       out.push(card);
     }
@@ -221,14 +262,22 @@ export function menuPageItems(
 
 export function submenuTitle(page: "root" | TaskMenuSubmenu): string {
   switch (page) {
-    case "copy": return "Copy";
-    case "move": return "Move to";
-    case "priority": return "Priority";
-    case "due": return "Due";
-    case "owner": return "Owner";
-    case "label": return "Labels";
-    case "agent": return "Send to agent";
-    default: return "Task actions";
+    case "copy":
+      return "Copy";
+    case "move":
+      return "Move to";
+    case "priority":
+      return "Priority";
+    case "due":
+      return "Due";
+    case "owner":
+      return "Owner";
+    case "label":
+      return "Labels";
+    case "agent":
+      return "Send to agent";
+    default:
+      return "Task actions";
   }
 }
 
@@ -258,7 +307,11 @@ export function typeAheadIndex(
 }
 
 /** true / false / "mixed" over the selection, for a value item's checkmark. */
-function shared<T>(cards: readonly TaskCard[], read: (card: TaskCard) => T, value: T): boolean | "mixed" {
+function shared<T>(
+  cards: readonly TaskCard[],
+  read: (card: TaskCard) => T,
+  value: T,
+): boolean | "mixed" {
   if (!cards.length) return false;
   let some = false;
   let all = true;
@@ -296,7 +349,11 @@ function bounded(values: readonly string[] | undefined): string[] {
  * than silently trimmed.
  */
 function githubIssueItem(cards: readonly TaskCard[], busy: boolean): TaskMenuItem {
-  const base = { id: "github-issue", action: { kind: "githubIssue" } as const, icon: "issue" as const };
+  const base = {
+    id: "github-issue",
+    action: { kind: "githubIssue" } as const,
+    icon: "issue" as const,
+  };
   if (cards.length === 1) {
     const linked = linkedIssueNumber(cards[0]);
     return {
@@ -309,7 +366,12 @@ function githubIssueItem(cards: readonly TaskCard[], busy: boolean): TaskMenuIte
   const linked = cards.filter((card) => linkedIssueNumber(card) !== null).length;
   const fileable = cards.length - linked;
   if (cards.length > MAX_TASK_ISSUE_BATCH) {
-    return { ...base, label: `Create ${fileable} GitHub issues…`, hint: `At most ${MAX_TASK_ISSUE_BATCH}`, disabled: true };
+    return {
+      ...base,
+      label: `Create ${fileable} GitHub issues…`,
+      hint: `At most ${MAX_TASK_ISSUE_BATCH}`,
+      disabled: true,
+    };
   }
   return {
     ...base,
@@ -336,18 +398,27 @@ export function taskMenuItems(options: {
   if (cards.length === 0) {
     const status = options.column;
     if (!status) return [];
-    return [{
-      id: `new-${status}`,
-      label: `New task in ${STATUS_LABELS[status]}`,
-      action: { kind: "newInColumn", status },
-      icon: "add",
-      disabled: busy,
-    }];
+    return [
+      {
+        id: `new-${status}`,
+        label: `New task in ${STATUS_LABELS[status]}`,
+        action: { kind: "newInColumn", status },
+        icon: "add",
+        disabled: busy,
+      },
+    ];
   }
 
   const items: TaskMenuItem[] = [];
   if (single) {
-    items.push({ id: "open", label: "Open", action: { kind: "open" }, icon: "open", disabled: busy, hint: "O" });
+    items.push({
+      id: "open",
+      label: "Open",
+      action: { kind: "open" },
+      icon: "open",
+      disabled: busy,
+      hint: "O",
+    });
     items.push({
       id: "enhance",
       label: "Quick Enhance…",
@@ -413,8 +484,22 @@ export function taskMenuItems(options: {
     disabled: busy,
   });
   if (single) {
-    items.push({ id: "copy-id", label: "Task ID", action: { kind: "copyId" }, icon: "id", group: "copy", disabled: busy });
-    items.push({ id: "copy-brief", label: "Saved brief", action: { kind: "copyBrief" }, icon: "brief", group: "copy", disabled: busy });
+    items.push({
+      id: "copy-id",
+      label: "Task ID",
+      action: { kind: "copyId" },
+      icon: "id",
+      group: "copy",
+      disabled: busy,
+    });
+    items.push({
+      id: "copy-brief",
+      label: "Saved brief",
+      action: { kind: "copyBrief" },
+      icon: "brief",
+      group: "copy",
+      disabled: busy,
+    });
   }
 
   items.push({

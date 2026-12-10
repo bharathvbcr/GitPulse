@@ -16,13 +16,26 @@ describe("navigation diagnostics against the browser's own globals", () => {
     disconnect.mockReset();
     notify = null;
     visibility = "visible";
-    vi.stubGlobal("requestAnimationFrame", (callback: () => void) => { frames.push(callback); return frames.length; });
-    vi.stubGlobal("MutationObserver", class {
-      constructor(onChange: () => void) { notify = onChange; }
-      observe = observe;
-      disconnect = disconnect;
+    vi.stubGlobal("requestAnimationFrame", (callback: () => void) => {
+      frames.push(callback);
+      return frames.length;
     });
-    vi.stubGlobal("document", { body: { id: "body" }, get visibilityState() { return visibility; } });
+    vi.stubGlobal(
+      "MutationObserver",
+      class {
+        constructor(onChange: () => void) {
+          notify = onChange;
+        }
+        observe = observe;
+        disconnect = disconnect;
+      },
+    );
+    vi.stubGlobal("document", {
+      body: { id: "body" },
+      get visibilityState() {
+        return visibility;
+      },
+    });
   });
 
   afterEach(() => {
@@ -34,7 +47,10 @@ describe("navigation diagnostics against the browser's own globals", () => {
     const warn = vi.fn();
     const nav = installNavigationDiagnostics({ warn });
     nav.navigate("a", "repository/a");
-    expect(observe).toHaveBeenCalledWith({ id: "body" }, { childList: true, subtree: true, characterData: true, attributes: true });
+    expect(observe).toHaveBeenCalledWith(
+      { id: "body" },
+      { childList: true, subtree: true, characterData: true, attributes: true },
+    );
     // Two animation frames are asked for in a row: the second only once the first has run.
     expect(frames).toHaveLength(1);
     frames.splice(0).forEach((run) => run());

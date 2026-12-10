@@ -91,9 +91,11 @@ export function collectAttempts(input: FirebaseDiagnosticsInput): FirebaseAttemp
 
 /** The most recent account answer, or null when none was asked for. */
 export function knownAccount(input: FirebaseDiagnosticsInput): FirebaseAccount | null {
-  const candidates = [input.deploy?.account, input.rollouts?.account, input.backends?.account].filter(
-    (account): account is FirebaseAccount => Boolean(account),
-  );
+  const candidates = [
+    input.deploy?.account,
+    input.rollouts?.account,
+    input.backends?.account,
+  ].filter((account): account is FirebaseAccount => Boolean(account));
   return candidates.find((account) => account.checked) ?? candidates[0] ?? null;
 }
 
@@ -190,8 +192,14 @@ export function formatFirebaseDiagnostics(input: FirebaseDiagnosticsInput): stri
 
   const errors: [string, string | null | undefined][] = [
     ["Status read", input.statusError],
-    ["Backend listing", input.backendsError ?? (input.backends?.checked === false ? input.backends.error : null)],
-    ["Rollout listing", input.rolloutsError ?? (input.rollouts?.checked === false ? input.rollouts.error : null)],
+    [
+      "Backend listing",
+      input.backendsError ?? (input.backends?.checked === false ? input.backends.error : null),
+    ],
+    [
+      "Rollout listing",
+      input.rolloutsError ?? (input.rollouts?.checked === false ? input.rollouts.error : null),
+    ],
     ["Deploy", input.deployError ?? (input.deploy?.created === false ? input.deploy.error : null)],
   ];
   const shown = errors.filter((entry): entry is [string, string] => Boolean(entry[1]));

@@ -103,7 +103,9 @@ describe("sync frame writer: where a write may end", () => {
     for (let i = 0; i < 5; i++) writer.push(enc(`row ${i}\r\n`), noop);
     expect(term.writes).toHaveLength(0);
     writer.push(enc(`${ESC}[?2026l`), noop);
-    expect(term.texts()).toEqual([`${ESC}[?2026hrow 0\r\nrow 1\r\nrow 2\r\nrow 3\r\nrow 4\r\n${ESC}[?2026l`]);
+    expect(term.texts()).toEqual([
+      `${ESC}[?2026hrow 0\r\nrow 1\r\nrow 2\r\nrow 3\r\nrow 4\r\n${ESC}[?2026l`,
+    ]);
   });
 
   it("writes the closed frame and holds the next one opened in the same chunk", () => {
@@ -370,7 +372,9 @@ describe("sync frame writer: bounds, which fail open", () => {
   it("the cap is a quarter of the credit window, so held bytes cannot starve the reader", () => {
     expect(SYNC_HOLD_MAX_BYTES).toBe(OUTPUT_CREDIT_WINDOW / 4);
     // Held + a full coalesced-ack debt + one message must fit the window.
-    expect(SYNC_HOLD_MAX_BYTES + SYNC_HOLD_MAX_BYTES + 64 * 1024).toBeLessThan(OUTPUT_CREDIT_WINDOW);
+    expect(SYNC_HOLD_MAX_BYTES + SYNC_HOLD_MAX_BYTES + 64 * 1024).toBeLessThan(
+      OUTPUT_CREDIT_WINDOW,
+    );
     expect(SYNC_HOLD_DEADLINE_MS).toBeLessThan(1000); // xterm's own timeout
   });
 
@@ -414,10 +418,13 @@ describe("sync frame writer: credit", () => {
     const clock = fakeClock();
     const term = fakeTerm(autoComplete);
     const sent: number[] = [];
-    const acks = createAckCoalescer((_, bytes) => sent.push(bytes), (flush) => {
-      void flush;
-      return () => {};
-    });
+    const acks = createAckCoalescer(
+      (_, bytes) => sent.push(bytes),
+      (flush) => {
+        void flush;
+        return () => {};
+      },
+    );
     const credit = createOutputCredit();
     const errors: unknown[] = [];
     const writer = createSyncFrameWriter({
@@ -564,7 +571,7 @@ describe("sync frame writer: session events", () => {
   });
 
   it("an adoption replay that starts in the middle of a block holds nothing it cannot finish", () => {
-    const { writer, term, } = setup();
+    const { writer, term } = setup();
     // The ring's tail begins inside a frame: bytes of a block whose opener was
     // trimmed away. No open was seen, so nothing is held.
     writer.push(enc(`tail of a frame${ESC}[?2026l`), noop);

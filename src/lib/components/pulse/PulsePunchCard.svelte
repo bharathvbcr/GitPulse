@@ -54,7 +54,11 @@
         <div class="w-8 shrink-0"></div>
         <div class="flex-1 grid grid-cols-24 text-center">
           {#each Array(24) as _, h (h)}
-            <span class="truncate {hourLabels.includes(h) ? 'font-medium text-textPrimary' : 'text-transparent'}">
+            <span
+              class="truncate {hourLabels.includes(h)
+                ? 'font-medium text-textPrimary'
+                : 'text-transparent'}"
+            >
               {formatHour(h)}
             </span>
           {/each}
@@ -65,12 +69,15 @@
       <div class="flex flex-col gap-1.5">
         {#each dayNames as dayName, dayIdx (dayIdx)}
           <div class="flex items-center gap-2">
-            <span class="w-8 text-micro font-medium text-textMuted text-right shrink-0">{dayName}</span>
+            <span class="w-8 text-micro font-medium text-textMuted text-right shrink-0">
+              {dayName}
+            </span>
             <div class="flex-1 grid grid-cols-24 gap-1 items-center h-5">
               {#each Array(24) as _, h (h)}
                 {@const cell = punch.cells.find((c) => c.dayOfWeek === dayIdx && c.hour === h)}
                 {@const count = cell?.count ?? 0}
-                {@const radius = punch.maxCount > 0 ? Math.max(3, Math.round((count / punch.maxCount) * 14)) : 3}
+                {@const radius =
+                  punch.maxCount > 0 ? Math.max(3, Math.round((count / punch.maxCount) * 14)) : 3}
                 {@const isStandard = dayIdx >= 1 && dayIdx <= 5 && h >= 9 && h < 18}
 
                 <div
@@ -83,7 +90,8 @@
                   {#if count > 0}
                     <div
                       class="rounded-full bg-accent transition-transform group-hover:scale-125 group-hover:ring-2 group-hover:ring-accent/40"
-                      style="width: {radius}px; height: {radius}px; opacity: {0.3 + 0.7 * (count / punch.maxCount)};"
+                      style="width: {radius}px; height: {radius}px; opacity: {0.3 +
+                        0.7 * (count / punch.maxCount)};"
                     ></div>
                   {:else}
                     <div
@@ -104,10 +112,16 @@
   <div class="flex items-center justify-between text-meta text-textMuted">
     <div>
       {#if hoveredCell && hoveredCell.count > 0}
-        <span class="font-medium text-textPrimary">{dayNames[hoveredCell.dayOfWeek]} at {formatHour(hoveredCell.hour)}</span>:
-        <span class="text-accent font-medium">{hoveredCell.count} commit{hoveredCell.count === 1 ? '' : 's'}</span>
+        <span class="font-medium text-textPrimary">
+          {dayNames[hoveredCell.dayOfWeek]} at {formatHour(hoveredCell.hour)}
+        </span>:
+        <span class="text-accent font-medium">
+          {hoveredCell.count} commit{hoveredCell.count === 1 ? "" : "s"}
+        </span>
         {#if hoveredCell.churn > 0}
-          <span class="text-micro text-textMuted ml-1">({hoveredCell.churn.toLocaleString()} lines churned)</span>
+          <span class="text-micro text-textMuted ml-1">
+            ({hoveredCell.churn.toLocaleString()} lines churned)
+          </span>
         {/if}
       {:else}
         <span>Dot size corresponds to commit frequency for each hour slot</span>
@@ -116,7 +130,10 @@
 
     <div class="flex items-center gap-1.5 text-micro text-textMuted">
       <ShieldCheck size={12} class="text-accent shrink-0" />
-      <span>{scoped ? "Selected author, local time" : "All authors, local time"}; never leaves your machine</span>
+      <span>
+        {scoped ? "Selected author, local time" : "All authors, local time"}; never leaves your
+        machine
+      </span>
     </div>
   </div>
 </div>

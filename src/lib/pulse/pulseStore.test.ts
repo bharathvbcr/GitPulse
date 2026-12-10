@@ -14,7 +14,7 @@ function createMockReport(overrides: Partial<PulseReport> = {}): PulseReport {
     total_commits_scanned: 0,
     truncated: false,
     payload_truncated: false,
-  payload_truncation_reason: null,
+    payload_truncation_reason: null,
     duration_ms: 12,
     ...overrides,
   };
@@ -23,7 +23,11 @@ function createMockReport(overrides: Partial<PulseReport> = {}): PulseReport {
 describe("pulseStore", () => {
   it("initializes with empty state", () => {
     const store = createPulseStore();
-    let state!: ReturnType<typeof createPulseStore> extends { subscribe: (fn: (v: infer T) => void) => unknown } ? T : never;
+    let state!: ReturnType<typeof createPulseStore> extends {
+      subscribe: (fn: (v: infer T) => void) => unknown;
+    }
+      ? T
+      : never;
     store.subscribe((s) => (state = s))();
     expect(state.report).toBeNull();
     expect(state.loading).toBe(false);
@@ -36,7 +40,11 @@ describe("pulseStore", () => {
     const fetchReport = vi.fn().mockResolvedValue(mockReport);
     const store = createPulseStore({ fetchReport });
 
-    let state!: ReturnType<typeof createPulseStore> extends { subscribe: (fn: (v: infer T) => void) => unknown } ? T : never;
+    let state!: ReturnType<typeof createPulseStore> extends {
+      subscribe: (fn: (v: infer T) => void) => unknown;
+    }
+      ? T
+      : never;
     const unsub = store.subscribe((s) => (state = s));
 
     await store.load("/path/to/repo", 1000);
@@ -96,7 +104,11 @@ describe("pulseStore", () => {
     });
 
     const store = createPulseStore({ fetchReport });
-    let state!: ReturnType<typeof createPulseStore> extends { subscribe: (fn: (v: infer T) => void) => unknown } ? T : never;
+    let state!: ReturnType<typeof createPulseStore> extends {
+      subscribe: (fn: (v: infer T) => void) => unknown;
+    }
+      ? T
+      : never;
     const unsub = store.subscribe((s) => (state = s));
 
     const p1 = store.load("/first");
@@ -129,7 +141,11 @@ describe("pulseStore", () => {
       return secondPromise;
     });
     const store = createPulseStore({ fetchReport });
-    let state!: ReturnType<typeof createPulseStore> extends { subscribe: (fn: (v: infer T) => void) => unknown } ? T : never;
+    let state!: ReturnType<typeof createPulseStore> extends {
+      subscribe: (fn: (v: infer T) => void) => unknown;
+    }
+      ? T
+      : never;
     const unsub = store.subscribe((s) => (state = s));
 
     await store.load("/first");
@@ -153,7 +169,11 @@ describe("pulseStore", () => {
     });
     const fetchReport = vi.fn().mockReturnValue(fetchPromise);
     const store = createPulseStore({ fetchReport });
-    let state!: ReturnType<typeof createPulseStore> extends { subscribe: (fn: (v: infer T) => void) => unknown } ? T : never;
+    let state!: ReturnType<typeof createPulseStore> extends {
+      subscribe: (fn: (v: infer T) => void) => unknown;
+    }
+      ? T
+      : never;
     const unsub = store.subscribe((s) => (state = s));
 
     const pending = store.load("/path/to/repo");
@@ -172,7 +192,11 @@ describe("pulseStore", () => {
     const fetchReport = vi.fn().mockRejectedValue(new Error("Git log failed"));
     const store = createPulseStore({ fetchReport });
 
-    let state!: ReturnType<typeof createPulseStore> extends { subscribe: (fn: (v: infer T) => void) => unknown } ? T : never;
+    let state!: ReturnType<typeof createPulseStore> extends {
+      subscribe: (fn: (v: infer T) => void) => unknown;
+    }
+      ? T
+      : never;
     const unsub = store.subscribe((s) => (state = s));
 
     await store.load("/bad/path");
@@ -229,7 +253,11 @@ describe("pulseStore", () => {
     const fetchDora = vi.fn().mockResolvedValue(mockDora);
     const store = createPulseStore({ fetchReport, fetchKnowledge, fetchDora });
 
-    let state!: ReturnType<typeof createPulseStore> extends { subscribe: (fn: (v: infer T) => void) => unknown } ? T : never;
+    let state!: ReturnType<typeof createPulseStore> extends {
+      subscribe: (fn: (v: infer T) => void) => unknown;
+    }
+      ? T
+      : never;
     store.subscribe((s) => (state = s));
 
     await store.load("/path/to/repo");

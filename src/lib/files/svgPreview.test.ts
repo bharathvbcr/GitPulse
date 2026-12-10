@@ -91,7 +91,9 @@ describe("svgViewModeRequest one-shot store", () => {
 
   it("expires stale requests past TTL", () => {
     requestSvgViewMode("/repo", "logo.svg", "preview", 1000);
-    expect(matchSvgViewMode(get(svgViewModeRequest), "/repo", "logo.svg", 1000 + SVG_MODE_TTL_MS + 1)).toBeNull();
+    expect(
+      matchSvgViewMode(get(svgViewModeRequest), "/repo", "logo.svg", 1000 + SVG_MODE_TTL_MS + 1),
+    ).toBeNull();
     clearSvgViewModeIfMatches("/repo", "logo.svg", 1000 + SVG_MODE_TTL_MS + 1);
     expect(get(svgViewModeRequest)).toBeNull();
   });
@@ -238,7 +240,8 @@ describe("extractSvgBlobText & encodeSvgDataUrl", () => {
   });
 
   it("round-trips non-ASCII UTF-8, #, and quotes via base64 data URI", () => {
-    const xml = '<svg xmlns="http://www.w3.org/2000/svg"><text fill="#ff00aa">Café 🚀 &amp; "Quotes"</text></svg>';
+    const xml =
+      '<svg xmlns="http://www.w3.org/2000/svg"><text fill="#ff00aa">Café 🚀 &amp; "Quotes"</text></svg>';
     expect(decodeDataUrl(encodeSvgDataUrl(xml))).toBe(xml);
   });
 });
@@ -270,14 +273,16 @@ describe("analyzeSvgDocument & prepareSvgPreviewDocument", () => {
   });
 
   it("replaces percentage dimensions using viewBox and defaults to 300x150 when dimensionless", () => {
-    const pct = prepareSvgPreviewDocument('<svg width="100%" height="100%" viewBox="0 0 80 40"><rect/></svg>');
+    const pct = prepareSvgPreviewDocument(
+      '<svg width="100%" height="100%" viewBox="0 0 80 40"><rect/></svg>',
+    );
     expect(pct.stats.intrinsicWidth).toBe(80);
     expect(pct.stats.intrinsicHeight).toBe(40);
     expect(pct.stats.dimensionSource).toBe("viewBox");
     const pctXml = decodeDataUrl(pct.dataUrl);
     expect(pctXml).toContain('width="80"');
     expect(pctXml).toContain('height="40"');
-    expect(pctXml).not.toContain('100%');
+    expect(pctXml).not.toContain("100%");
 
     const bare = prepareSvgPreviewDocument("<svg><circle r='5'/></svg>");
     expect(bare.stats.intrinsicWidth).toBe(300);
@@ -334,20 +339,29 @@ describe("analyzeSvgDocument & prepareSvgPreviewDocument", () => {
     expect(out).not.toContain("onclick=");
     expect(out).not.toContain("alert(2)");
     expect(out).not.toContain("alert(3)");
-    expect(out).toContain("<!-- <script>alert(\"comment\")</script> -->");
+    expect(out).toContain('<!-- <script>alert("comment")</script> -->');
     expect(out).toContain("<![CDATA[<script>not executed</script>]]>");
   });
 
   it("reports empty, oversized, missing <svg>, unclosed <svg> tag, and unclosed </svg>", () => {
     expect(prepareSvgPreviewDocument("   \n ").empty).toBe(true);
     expect(prepareSvgPreviewDocument("x".repeat(MAX_SVG_PREVIEW_BYTES + 16)).tooLarge).toBe(true);
-    expect(prepareSvgPreviewDocument("<div>not svg</div>").parseError).toContain("Missing root <svg>");
-    expect(prepareSvgPreviewDocument("<svg width='10'").parseError).toContain("Unclosed <svg> start tag");
-    expect(prepareSvgPreviewDocument("<svg><rect/>").parseError).toContain("Unclosed <svg> element");
+    expect(prepareSvgPreviewDocument("<div>not svg</div>").parseError).toContain(
+      "Missing root <svg>",
+    );
+    expect(prepareSvgPreviewDocument("<svg width='10'").parseError).toContain(
+      "Unclosed <svg> start tag",
+    );
+    expect(prepareSvgPreviewDocument("<svg><rect/>").parseError).toContain(
+      "Unclosed <svg> element",
+    );
   });
 
   it("converts FileBlobs through svgBlobToDataUrl", () => {
-    const uri = svgBlobToDataUrl({ text: '<svg viewBox="0 0 12 12"><circle r="4"/></svg>' }, "dark");
+    const uri = svgBlobToDataUrl(
+      { text: '<svg viewBox="0 0 12 12"><circle r="4"/></svg>' },
+      "dark",
+    );
     expect(uri).not.toBeNull();
     const xml = decodeDataUrl(uri!);
     expect(xml).toContain('width="12"');
@@ -380,14 +394,25 @@ describe("inlineLocalSvgAssets", () => {
     </svg>`;
 
     const blobs: Record<string, FileBlob> = {
-      "art/chip.png": makeBlob({ path: "art/chip.png", is_binary: true, is_image: true, mime: "image/png", base64: "iVBORw==" }),
+      "art/chip.png": makeBlob({
+        path: "art/chip.png",
+        is_binary: true,
+        is_image: true,
+        mime: "image/png",
+        base64: "iVBORw==",
+      }),
       "art/badge.svg": makeBlob({
         path: "art/badge.svg",
         is_image: true,
         mime: "image/svg+xml",
         text: '<svg viewBox="0 0 8 8"><script>alert(1)</script><rect width="8" height="8"/></svg>',
       }),
-      "art/self.svg": makeBlob({ path: "art/self.svg", is_image: true, mime: "image/svg+xml", text: svg }),
+      "art/self.svg": makeBlob({
+        path: "art/self.svg",
+        is_image: true,
+        mime: "image/svg+xml",
+        text: svg,
+      }),
       "art/giant.png": makeBlob({
         path: "art/giant.png",
         is_binary: true,
@@ -421,11 +446,15 @@ describe("inlineLocalSvgAssets", () => {
   });
 
   it("caps total number of inlined local images", async () => {
-    const imgs = Array.from({ length: MAX_SVG_INLINED_IMAGES + 3 }, (_, i) => `<image href="./i${i}.png"/>`).join("");
+    const imgs = Array.from(
+      { length: MAX_SVG_INLINED_IMAGES + 3 },
+      (_, i) => `<image href="./i${i}.png"/>`,
+    ).join("");
     const result = await inlineLocalSvgAssets(
       `<svg>${imgs}</svg>`,
       { repoPath: "/repo", filePath: "art/grid.svg" },
-      async (_repo, path) => makeBlob({ path, is_binary: true, is_image: true, mime: "image/png", base64: "iVBORw==" }),
+      async (_repo, path) =>
+        makeBlob({ path, is_binary: true, is_image: true, mime: "image/png", base64: "iVBORw==" }),
     );
     expect(result.inlinedImageCount).toBe(MAX_SVG_INLINED_IMAGES);
     expect(result.skippedCapCount).toBe(3);
@@ -439,20 +468,37 @@ describe("inlineLocalSvgAssets", () => {
         ? makeBlob({ path, is_image: true, mime: "image/svg+xml", text: child })
         : null;
 
-    const darkRes = await inlineLocalSvgAssets(parent, { repoPath: "/repo", filePath: "art/p.svg" }, read, { canvas: "dark" });
+    const darkRes = await inlineLocalSvgAssets(
+      parent,
+      { repoPath: "/repo", filePath: "art/p.svg" },
+      read,
+      { canvas: "dark" },
+    );
     expect(decodeDataUrl(darkRes.images["./badge.svg"]!)).toContain('color="#f1f5f9"');
 
-    const darkGridRes = await inlineLocalSvgAssets(parent, { repoPath: "/repo", filePath: "art/p.svg" }, read, { canvas: "dark-grid" });
+    const darkGridRes = await inlineLocalSvgAssets(
+      parent,
+      { repoPath: "/repo", filePath: "art/p.svg" },
+      read,
+      { canvas: "dark-grid" },
+    );
     expect(decodeDataUrl(darkGridRes.images["./badge.svg"]!)).toContain('color="#f1f5f9"');
 
-    const lightRes = await inlineLocalSvgAssets(parent, { repoPath: "/repo", filePath: "art/p.svg" }, read, { canvas: "light" });
+    const lightRes = await inlineLocalSvgAssets(
+      parent,
+      { repoPath: "/repo", filePath: "art/p.svg" },
+      read,
+      { canvas: "light" },
+    );
     expect(decodeDataUrl(lightRes.images["./badge.svg"]!)).toContain('color="#0f172a"');
   });
 });
 
 describe("SVG viewBox synthesis, strict XML root/case handling, and extended sanitization", () => {
   it("synthesizes viewBox on non-viewBox SVGs (explicit width/height, dimensionless, and malformed viewBox)", () => {
-    const explicit = prepareSvgPreviewDocument('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24"/></svg>');
+    const explicit = prepareSvgPreviewDocument(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24"/></svg>',
+    );
     expect(explicit.parseError).toBeNull();
     expect(explicit.stats.viewBox).toBeNull();
     expect(explicit.synthesizedViewBox).toBe(true);
@@ -467,13 +513,17 @@ describe("SVG viewBox synthesis, strict XML root/case handling, and extended san
     expect(bareXml).toContain('width="300"');
     expect(bareXml).toContain('height="150"');
 
-    const invalidVb = prepareSvgPreviewDocument('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="bad"><rect/></svg>');
+    const invalidVb = prepareSvgPreviewDocument(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="bad"><rect/></svg>',
+    );
     expect(invalidVb.synthesizedViewBox).toBe(true);
     const invalidVbXml = decodeDataUrl(invalidVb.dataUrl);
     expect(invalidVbXml).toContain('viewBox="0 0 40 20"');
     expect(invalidVbXml.match(/\bviewBox=/g)?.length).toBe(1);
 
-    const existingVb = prepareSvgPreviewDocument('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect/></svg>');
+    const existingVb = prepareSvgPreviewDocument(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect/></svg>',
+    );
     expect(existingVb.synthesizedViewBox).toBe(false);
     expect(existingVb.addedXmlns).toBe(false);
   });
@@ -546,11 +596,20 @@ describe("SVG viewBox synthesis, strict XML root/case handling, and extended san
   });
 
   it("rejects non-root <svg> wrappers, uppercase <SVG>, and non-SVG root namespaces while preserving exact XML case on <SVG:svg>, ViewBox, and Color", () => {
-    expect(prepareSvgPreviewDocument("<div><svg viewBox='0 0 10 10'><rect/></svg></div>").parseError).toContain("Missing root <svg> element.");
-    expect(prepareSvgPreviewDocument("<SVG width='10' height='10'></SVG>").parseError).toContain("Missing root <svg> element.");
-    expect(prepareSvgPreviewDocument('<svg xmlns="http://www.w3.org/1999/xhtml"><rect/></svg>').parseError).toContain("SVG namespace");
+    expect(
+      prepareSvgPreviewDocument("<div><svg viewBox='0 0 10 10'><rect/></svg></div>").parseError,
+    ).toContain("Missing root <svg> element.");
+    expect(prepareSvgPreviewDocument("<SVG width='10' height='10'></SVG>").parseError).toContain(
+      "Missing root <svg> element.",
+    );
+    expect(
+      prepareSvgPreviewDocument('<svg xmlns="http://www.w3.org/1999/xhtml"><rect/></svg>')
+        .parseError,
+    ).toContain("SVG namespace");
 
-    const prefixed = prepareSvgPreviewDocument('<SVG:svg width="24" height="24"><SVG:rect width="24" height="24"/></SVG:svg>');
+    const prefixed = prepareSvgPreviewDocument(
+      '<SVG:svg width="24" height="24"><SVG:rect width="24" height="24"/></SVG:svg>',
+    );
     expect(prefixed.parseError).toBeNull();
     expect(prefixed.addedXmlns).toBe(true);
     const prefixedXml = decodeDataUrl(prefixed.dataUrl);
@@ -577,9 +636,15 @@ describe("SVG viewBox synthesis, strict XML root/case handling, and extended san
       dataUrl: null,
       error: "SVG document is empty.",
     });
-    expect(svgBlobToPreviewResult({ text: "x".repeat(MAX_SVG_PREVIEW_BYTES + 10) }).error).toContain("1 MiB");
-    expect(svgBlobToPreviewResult({ text: "<div><svg/></div>" }).error).toContain("Missing root <svg>");
-    expect(svgBlobToPreviewResult({ text: null, base64: "!!!bad!!!" }).error).toContain("couldn't be decoded");
+    expect(
+      svgBlobToPreviewResult({ text: "x".repeat(MAX_SVG_PREVIEW_BYTES + 10) }).error,
+    ).toContain("1 MiB");
+    expect(svgBlobToPreviewResult({ text: "<div><svg/></div>" }).error).toContain(
+      "Missing root <svg>",
+    );
+    expect(svgBlobToPreviewResult({ text: null, base64: "!!!bad!!!" }).error).toContain(
+      "couldn't be decoded",
+    );
     expect(svgBlobToPreviewResult(null)).toEqual({ dataUrl: null, error: null });
   });
 
@@ -651,7 +716,9 @@ describe("SVG viewBox synthesis, strict XML root/case handling, and extended san
     );
     expect(descendantXlink.parseError).toBeNull();
     expect(descendantXlink.stats.hasXlinkXmlns).toBe(false);
-    expect(decodeDataUrl(descendantXlink.dataUrl)).toMatch(/<svg[^>]*xmlns:xlink="http:\/\/www\.w3\.org\/1999\/xlink"/);
+    expect(decodeDataUrl(descendantXlink.dataUrl)).toMatch(
+      /<svg[^>]*xmlns:xlink="http:\/\/www\.w3\.org\/1999\/xlink"/,
+    );
 
     // 4. Whitespace-padded root xmlns is invalid in XML namespaces and must be rejected
     const paddedNs = prepareSvgPreviewDocument(
@@ -673,14 +740,30 @@ describe("SVG viewBox synthesis, strict XML root/case handling, and extended san
       }),
     ).toEqual({ width: 400, height: 200, effectivePercent: 40 });
 
-    expect(resolveSvgPreviewShortcut({ key: "+", ctrlKey: false, metaKey: false, altKey: false })).toBe("zoom-in");
-    expect(resolveSvgPreviewShortcut({ key: "=", ctrlKey: false, metaKey: false, altKey: false })).toBe("zoom-in");
-    expect(resolveSvgPreviewShortcut({ key: "-", ctrlKey: false, metaKey: false, altKey: false })).toBe("zoom-out");
-    expect(resolveSvgPreviewShortcut({ key: "0", ctrlKey: false, metaKey: false, altKey: false })).toBe("fit");
-    expect(resolveSvgPreviewShortcut({ key: "1", ctrlKey: false, metaKey: false, altKey: false })).toBe("actual");
-    expect(resolveSvgPreviewShortcut({ key: "b", ctrlKey: false, metaKey: false, altKey: false })).toBe("bounds");
-    expect(resolveSvgPreviewShortcut({ key: "b", ctrlKey: true, metaKey: false, altKey: false })).toBeNull();
-    expect(resolveSvgPreviewShortcut({ key: "0", ctrlKey: false, metaKey: true, altKey: false })).toBeNull();
+    expect(
+      resolveSvgPreviewShortcut({ key: "+", ctrlKey: false, metaKey: false, altKey: false }),
+    ).toBe("zoom-in");
+    expect(
+      resolveSvgPreviewShortcut({ key: "=", ctrlKey: false, metaKey: false, altKey: false }),
+    ).toBe("zoom-in");
+    expect(
+      resolveSvgPreviewShortcut({ key: "-", ctrlKey: false, metaKey: false, altKey: false }),
+    ).toBe("zoom-out");
+    expect(
+      resolveSvgPreviewShortcut({ key: "0", ctrlKey: false, metaKey: false, altKey: false }),
+    ).toBe("fit");
+    expect(
+      resolveSvgPreviewShortcut({ key: "1", ctrlKey: false, metaKey: false, altKey: false }),
+    ).toBe("actual");
+    expect(
+      resolveSvgPreviewShortcut({ key: "b", ctrlKey: false, metaKey: false, altKey: false }),
+    ).toBe("bounds");
+    expect(
+      resolveSvgPreviewShortcut({ key: "b", ctrlKey: true, metaKey: false, altKey: false }),
+    ).toBeNull();
+    expect(
+      resolveSvgPreviewShortcut({ key: "0", ctrlKey: false, metaKey: true, altKey: false }),
+    ).toBeNull();
 
     // Terminal SVG candidate resolution parity with HTML
     expect(resolveTerminalSvgCandidate("public/waylode-mark.svg", "/repo")).toEqual({
@@ -722,7 +805,11 @@ describe("SVG viewBox synthesis, strict XML root/case handling, and extended san
       configurable: true,
     });
     try {
-      saveSvgPreviewPreferences({ canvasSurface: "dark-grid", showBounds: true, preferredSplitDirection: "vertical" });
+      saveSvgPreviewPreferences({
+        canvasSurface: "dark-grid",
+        showBounds: true,
+        preferredSplitDirection: "vertical",
+      });
       expect(loadSvgPreviewPreferences()).toEqual({
         canvasSurface: "dark-grid",
         showBounds: true,
@@ -792,8 +879,12 @@ describe("SVG link allow-list and metadata text (CodeQL js/incomplete-url-scheme
     expect(prepareSvgPreviewDocument(svg("<!-- hidden -->Visible")).stats.title).toBe("Visible");
     expect(prepareSvgPreviewDocument(svg("a<![CDATA[ <b> ]]>c")).stats.title).toBe("a <b> c");
     // Entities decode exactly once and the decoded text is never rescanned.
-    expect(prepareSvgPreviewDocument(svg("&amp;lt;!-- x --&amp;gt;")).stats.title).toBe("&lt;!-- x --&gt;");
-    expect(prepareSvgPreviewDocument(svg("&lt;!-- shown --&gt;")).stats.title).toBe("<!-- shown -->");
+    expect(prepareSvgPreviewDocument(svg("&amp;lt;!-- x --&amp;gt;")).stats.title).toBe(
+      "&lt;!-- x --&gt;",
+    );
+    expect(prepareSvgPreviewDocument(svg("&lt;!-- shown --&gt;")).stats.title).toBe(
+      "<!-- shown -->",
+    );
     // An unterminated comment swallows the remainder rather than leaking it.
     expect(prepareSvgPreviewDocument(svg("ok<!-- never closed")).stats.title).toBe("ok");
   });

@@ -16,7 +16,8 @@ export interface GrabPoint {
 }
 
 const extent = (value: number) => (Number.isFinite(value) && value > 0 ? value : 0);
-const within = (value: number, max: number) => (Number.isFinite(value) ? Math.min(Math.max(value, 0), max) : 0);
+const within = (value: number, max: number) =>
+  Number.isFinite(value) ? Math.min(Math.max(value, 0), max) : 0;
 
 /**
  * The press point inside the card's box. The preview is drawn at
@@ -29,8 +30,14 @@ export function grabPoint(
   press: { x: number; y: number },
   box: { left: number; top: number; width: number; height: number },
 ): GrabPoint {
-  const width = extent(box.width), height = extent(box.height);
-  return { dx: within(press.x - box.left, width), dy: within(press.y - box.top, height), width, height };
+  const width = extent(box.width),
+    height = extent(box.height);
+  return {
+    dx: within(press.x - box.left, width),
+    dy: within(press.y - box.top, height),
+    width,
+    height,
+  };
 }
 
 export function parseColumnStatus(value: string | null | undefined): TaskStatus | null {
@@ -54,8 +61,18 @@ export function neighborStatus(status: TaskStatus, delta: -1 | 1): TaskStatus | 
  * after page one and the card would vanish on the next read. The answer is
  * `null`, and the caller reads the rest of the column before asking again.
  */
-export function insertionPosition(before: number | null, after: number | null, now?: number, more?: false): number;
-export function insertionPosition(before: number | null, after: number | null, now: number | undefined, more: boolean): number | null;
+export function insertionPosition(
+  before: number | null,
+  after: number | null,
+  now?: number,
+  more?: false,
+): number;
+export function insertionPosition(
+  before: number | null,
+  after: number | null,
+  now: number | undefined,
+  more: boolean,
+): number | null;
 export function insertionPosition(
   before: number | null,
   after: number | null,

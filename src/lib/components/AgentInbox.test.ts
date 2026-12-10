@@ -562,4 +562,3 @@ describe("AgentInbox", () => {
     expect(replyHtml).toContain("Selected option: Option A");
   });
 });
-

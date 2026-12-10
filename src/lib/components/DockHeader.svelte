@@ -34,7 +34,12 @@
   import { LAYERS } from "../ui/layers";
   import { popover, popoverExit, restoreFocusTo } from "../ui/popover";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
-  import { DOCK_SECTIONS, dockSectionChordLabel, type DockSection, type DockStatus } from "../terminal/dockSections";
+  import {
+    DOCK_SECTIONS,
+    dockSectionChordLabel,
+    type DockSection,
+    type DockStatus,
+  } from "../terminal/dockSections";
   import type { TabKind } from "../terminal/tabs";
   import type { HostOS } from "../platform";
 
@@ -147,8 +152,14 @@
     menuOpen = $bindable(false),
   }: Props = $props();
 
-  const FOCUS_RING = "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
-  const SECTION_ICONS = { shell: SquareTerminal, agents: Bot, files: FolderTree, console: ListChecks } as const;
+  const FOCUS_RING =
+    "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
+  const SECTION_ICONS = {
+    shell: SquareTerminal,
+    agents: Bot,
+    files: FolderTree,
+    console: ListChecks,
+  } as const;
 
   /** Lenses are pressed while showing; the Explorer toggle while its tree is on screen. */
   function pressed(id: DockSection): boolean {
@@ -171,7 +182,11 @@
     return `${entry.hint} (${chord})`;
   }
 
-  const contextParts = $derived([repoName ?? "No repository", checkoutLabel, branch].filter((part): part is string => Boolean(part)));
+  const contextParts = $derived(
+    [repoName ?? "No repository", checkoutLabel, branch].filter((part): part is string =>
+      Boolean(part),
+    ),
+  );
   const STATUS_TESTID = {
     conflict: "terminal-conflict-pill",
     collision: "terminal-collision-pill",
@@ -179,14 +194,17 @@
   } as const;
   const statusTitle = $derived.by(() => {
     if (!status.primary) return "";
-    const lines = [statusDetail ? `${status.primary.label} — ${statusDetail}` : status.primary.label];
+    const lines = [
+      statusDetail ? `${status.primary.label} — ${statusDetail}` : status.primary.label,
+    ];
     for (const other of status.others) lines.push(other.label);
     return lines.join("\n");
   });
 
   const hasClearItem = $derived(section === "shell" || (section === "console" && canClearOutput));
   const showReturnChip = $derived(
-    Boolean(activeSession) && (section === "console" || (section === "agents" && !activeSessionListed)),
+    Boolean(activeSession) &&
+      (section === "console" || (section === "agents" && !activeSessionListed)),
   );
 
   const menuPopover = $derived({
@@ -220,7 +238,9 @@
 
   function focusFirstItem(node: HTMLElement) {
     void tick().then(() => {
-      node.querySelector<HTMLButtonElement>('button[role^="menuitem"]:not(:disabled)')?.focus({ preventScroll: true });
+      node
+        .querySelector<HTMLButtonElement>('button[role^="menuitem"]:not(:disabled)')
+        ?.focus({ preventScroll: true });
     });
   }
 
@@ -235,10 +255,18 @@
       closeMenu(true);
       return;
     }
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return;
+    if (
+      event.key !== "ArrowDown" &&
+      event.key !== "ArrowUp" &&
+      event.key !== "Home" &&
+      event.key !== "End"
+    )
+      return;
     const items = Array.from(
       event.currentTarget instanceof HTMLElement
-        ? event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role^="menuitem"]:not(:disabled)')
+        ? event.currentTarget.querySelectorAll<HTMLButtonElement>(
+            'button[role^="menuitem"]:not(:disabled)',
+          )
         : [],
     );
     if (items.length === 0) return;
@@ -261,24 +289,52 @@
     data-active={pressed(entry.id) ? "true" : "false"}
     data-testid="dock-section-{entry.id}"
     class="gp-seg-btn text-meta! relative inline-flex items-center gap-1 {FOCUS_RING}"
-    aria-keyshortcuts={os === "macos" ? `Alt+Shift+Meta+${index + 1}` : `Control+Alt+Shift+${index + 1}`}
+    aria-keyshortcuts={os === "macos"
+      ? `Alt+Shift+Meta+${index + 1}`
+      : `Control+Alt+Shift+${index + 1}`}
     title={sectionTitle(entry)}
     disabled={entry.id === "files" && explorerDisabled}
     onclick={() => onSection(entry.id)}
   >
     <Icon size={13} class="shrink-0" /><span class="@max-[34rem]:sr-only">{entry.label}</span>
     {#if entry.id === "agents" && agentAttention > 0}
-      <span class="inline-block h-1.5 w-1.5 rounded-full bg-warn shrink-0" aria-hidden="true" data-testid="dock-agents-attention"></span>
-      <span class="sr-only">, {agentAttention} {agentAttention === 1 ? "agent needs" : "agents need"} you{agentsRunning > 0 ? `, ${agentsRunning} running` : ""}</span>
+      <span
+        class="inline-block h-1.5 w-1.5 rounded-full bg-warn shrink-0"
+        aria-hidden="true"
+        data-testid="dock-agents-attention"
+      ></span>
+      <span class="sr-only">
+        , {agentAttention}
+        {agentAttention === 1 ? "agent needs" : "agents need"} you{agentsRunning > 0
+          ? `, ${agentsRunning} running`
+          : ""}
+      </span>
     {:else if entry.id === "agents" && agentsRunning > 0}
-      <Loader2 size={10} class="animate-spin text-accent shrink-0" aria-hidden="true" data-testid="dock-agents-running" />
-      <span class="tabular-nums text-micro text-accent shrink-0" aria-hidden="true" data-testid="dock-agents-running-count">{agentsRunning}</span>
-      <span class="sr-only">, {agentsRunning} {agentsRunning === 1 ? "agent" : "agents"} running</span>
+      <Loader2
+        size={10}
+        class="animate-spin text-accent shrink-0"
+        aria-hidden="true"
+        data-testid="dock-agents-running"
+      />
+      <span
+        class="tabular-nums text-micro text-accent shrink-0"
+        aria-hidden="true"
+        data-testid="dock-agents-running-count"
+      >
+        {agentsRunning}
+      </span>
+      <span class="sr-only">
+        , {agentsRunning}
+        {agentsRunning === 1 ? "agent" : "agents"} running
+      </span>
     {/if}
   </button>
 {/snippet}
 
-<div class="@container px-3 py-1.5 flex flex-wrap gap-2 items-center shrink-0" data-testid="dock-header">
+<div
+  class="@container px-3 py-1.5 flex flex-wrap gap-2 items-center shrink-0"
+  data-testid="dock-header"
+>
   <div class="flex flex-1 items-center gap-2 min-w-0">
     <!-- Shell is the workspace and Agents and Console are lenses over it: one
          pressed-button track for where the dock is. Explorer is not a place
@@ -306,7 +362,9 @@
       class="min-w-0 max-w-64 truncate font-mono text-micro text-textMuted @max-[34rem]:hidden"
       data-testid="terminal-checkout-pill"
       title={contextTitle ?? repoPath ?? "No repository"}
-    >{contextParts.join(" · ")}</span>
+    >
+      {contextParts.join(" · ")}
+    </span>
 
     {#if status.primary}
       <span
@@ -315,7 +373,11 @@
         data-testid={STATUS_TESTID[status.primary.kind]}
         title={statusTitle}
       >
-        <span class="truncate">{status.primary.label}</span>{#if status.others.length > 0}<span class="ml-1 shrink-0 tabular-nums">+{status.others.length}</span>{/if}
+        <span class="truncate">{status.primary.label}</span>{#if status.others.length > 0}<span
+            class="ml-1 shrink-0 tabular-nums"
+          >
+            +{status.others.length}
+          </span>{/if}
       </span>
     {/if}
 
@@ -329,7 +391,9 @@
         aria-controls="terminal-session-list"
         title="Every session slot is in use — show all sessions to close one, or raise the limit in Settings"
         onclick={onToggleSessionList}
-      >{sessionCountLabel}</button>
+      >
+        {sessionCountLabel}
+      </button>
     {/if}
 
     {#if showReturnChip && activeSession}
@@ -363,7 +427,9 @@
         aria-label="Find in terminal"
         title="Find in terminal ({platformChord('⌘F', 'Ctrl+Shift+F', os)})"
         onclick={onFind}
-      ><Search size={13} /></button>
+      >
+        <Search size={13} />
+      </button>
     {/if}
     <button
       bind:this={overflowEl}
@@ -376,7 +442,9 @@
       data-testid="dock-overflow"
       title="Dock options"
       onclick={() => (menuOpen = !menuOpen)}
-    ><Ellipsis size={13} /></button>
+    >
+      <Ellipsis size={13} />
+    </button>
     {#if onPopout}
       <button
         type="button"
@@ -385,7 +453,9 @@
         title="Pop out terminal into a separate window"
         data-testid="dock-popout-btn"
         onclick={onPopout}
-      ><PictureInPicture2 size={13} /></button>
+      >
+        <PictureInPicture2 size={13} />
+      </button>
     {/if}
     {#if onToggleExpanded}
       <button
@@ -405,7 +475,9 @@
         aria-label="Hide the dock"
         title="Hide the dock ({shortcutTextLabel('⌃`', os)}) — sessions keep running"
         onclick={onClose}
-      ><ChevronDown size={13} /></button>
+      >
+        <ChevronDown size={13} />
+      </button>
     {/if}
   </div>
 </div>
@@ -437,7 +509,9 @@
     >
       <Layers size={13} class="shrink-0 text-textMuted" />
       <span class="truncate">All sessions</span>
-      <span class="ml-auto shrink-0 text-micro tabular-nums text-textMuted">{sessionCountLabel}</span>
+      <span class="ml-auto shrink-0 text-micro tabular-nums text-textMuted">
+        {sessionCountLabel}
+      </span>
     </button>
     {#if canFindSession}
       <button
@@ -447,7 +521,11 @@
         data-testid="dock-menu-find-session"
         title="Find a session in this repository"
         onclick={() => runItem(onFindSession)}
-      ><ChevronsUpDown size={13} class="shrink-0 text-textMuted" /><span>Find session in this repository</span></button>
+      >
+        <ChevronsUpDown size={13} class="shrink-0 text-textMuted" /><span>
+          Find session in this repository
+        </span>
+      </button>
     {/if}
     {#if canTabOptions}
       <button
@@ -457,7 +535,9 @@
         aria-expanded={tabOptionsOpen}
         data-testid="dock-menu-tab-options"
         onclick={() => runItem(onTabOptions)}
-      ><Settings2 size={13} class="shrink-0 text-textMuted" /><span>Tab options</span></button>
+      >
+        <Settings2 size={13} class="shrink-0 text-textMuted" /><span>Tab options</span>
+      </button>
     {/if}
     {#if onToggleDockMode}
       <div class="gp-menu-sep" role="separator"></div>
@@ -467,7 +547,9 @@
         class="gp-menu-item"
         aria-checked={dockMode === "overlay"}
         data-terminal-dock-mode-toggle
-        title={dockMode === "overlay" ? "Give the dock its own row under the view" : "Let the dock float over the view"}
+        title={dockMode === "overlay"
+          ? "Give the dock its own row under the view"
+          : "Let the dock float over the view"}
         onclick={() => runItem(onToggleDockMode)}
       >
         <Pin size={13} class="shrink-0 text-textMuted" />
@@ -486,7 +568,9 @@
           disabled={!canClearScrollback}
           title="Clear scrollback; keep the current prompt and session"
           onclick={() => runItem(onClearScrollback)}
-        ><Trash2 size={13} class="shrink-0 text-textMuted" /><span>Clear scrollback</span></button>
+        >
+          <Trash2 size={13} class="shrink-0 text-textMuted" /><span>Clear scrollback</span>
+        </button>
       {:else if section === "console" && canClearOutput}
         <button
           type="button"
@@ -495,7 +579,9 @@
           data-testid="dock-menu-clear-output"
           title="Clear the Console's output"
           onclick={() => runItem(onClearOutput)}
-        ><Trash2 size={13} class="shrink-0 text-textMuted" /><span>Clear output</span></button>
+        >
+          <Trash2 size={13} class="shrink-0 text-textMuted" /><span>Clear output</span>
+        </button>
       {/if}
     {/if}
   </div>

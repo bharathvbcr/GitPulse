@@ -93,7 +93,8 @@
       {/if}
       <button
         type="button"
-        class="gp-btn" data-size="sm"
+        class="gp-btn"
+        data-size="sm"
         disabled={loading}
         onclick={() => void refresh()}
       >
@@ -109,9 +110,7 @@
     <Skeleton variant="text" count={3} />
   {:else}
     <p
-      class="text-micro leading-snug {report.suite.complete
-        ? 'text-textMuted'
-        : 'text-warn'}"
+      class="text-micro leading-snug {report.suite.complete ? 'text-textMuted' : 'text-warn'}"
       data-testid="suite-missing-summary"
     >
       {missingSummary(report.suite.components)}
@@ -132,9 +131,7 @@
             </span>
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                <span class="text-textPrimary text-meta font-mono font-medium"
-                  >{component.id}</span
-                >
+                <span class="text-textPrimary text-meta font-mono font-medium">{component.id}</span>
                 <span class="text-textMuted text-micro">{needLabel(component.need)}</span>
               </div>
               <p class="text-textMuted text-micro leading-snug">{component.purpose}</p>
@@ -148,7 +145,11 @@
                   </p>
                 {/if}
               {:else if component.reason}
-                <p class="text-micro leading-snug {component.need === 'optional' ? 'text-textMuted' : 'text-warn'}">
+                <p
+                  class="text-micro leading-snug {component.need === 'optional'
+                    ? 'text-textMuted'
+                    : 'text-warn'}"
+                >
                   {component.reason}
                 </p>
               {/if}
@@ -180,9 +181,7 @@
       {:else if health}
         <ul class="space-y-1">
           {#each health.warnings as warning, i (`${i}:${warning.slice(0, 40)}`)}
-            <li
-              class="text-warn text-micro leading-snug break-words"
-            >
+            <li class="text-warn text-micro leading-snug break-words">
               {warning}
             </li>
           {/each}

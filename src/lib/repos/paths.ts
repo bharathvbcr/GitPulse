@@ -85,7 +85,11 @@ export function sameRepo(a: string, b: string, options: PathIdentityOptions): bo
   return Boolean(left) && left === right;
 }
 
-export function isPathAmong(path: string, list: readonly string[], options: PathIdentityOptions): boolean {
+export function isPathAmong(
+  path: string,
+  list: readonly string[],
+  options: PathIdentityOptions,
+): boolean {
   return list.some((item) => sameRepo(item, path, options));
 }
 

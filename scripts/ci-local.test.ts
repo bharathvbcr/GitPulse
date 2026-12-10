@@ -179,7 +179,9 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     // run the edit check, through the same script so they cannot diverge.
     const scripts = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
       .scripts as Record<string, string>;
-    expect(scripts["check:vendor-edits"]).toBe("node scripts/vendor-crates.mjs --check --allow-drift");
+    expect(scripts["check:vendor-edits"]).toBe(
+      "node scripts/vendor-crates.mjs --check --allow-drift",
+    );
     expect(scripts["vendor:check"]).toBe("node scripts/vendor-crates.mjs --check");
     expect(workflow("ci.yml")).toContain("bun run check:vendor-edits");
     const gate = GATES.find((g) => g.id === "vendor-edits");
@@ -191,11 +193,18 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     const gate = GATES.find((g) => g.id === "design-lint");
     expect(gate).toBeDefined();
     expect(commandLine(gate!)).toBe("bun run design:gate");
-    const scripts = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).scripts as Record<string, string>;
+    const scripts = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
+      .scripts as Record<string, string>;
     expect(scripts["design:gate"]).toBe("node scripts/design-lint.mjs --strict");
     // A failing design gate fails the run, like any other gate.
-    const outcomes = runGates(GATES, { run: (g) => ({ ok: g.id !== "design-lint", detail: "", ms: 0 }), platform: "darwin", log: () => {} });
-    expect(outcomes.filter((o) => o.status === "failed").map((o) => o.gate.id)).toEqual(["design-lint"]);
+    const outcomes = runGates(GATES, {
+      run: (g) => ({ ok: g.id !== "design-lint", detail: "", ms: 0 }),
+      platform: "darwin",
+      log: () => {},
+    });
+    expect(outcomes.filter((o) => o.status === "failed").map((o) => o.gate.id)).toEqual([
+      "design-lint",
+    ]);
   });
 
   it("passes the flags that stop one failing test binary hiding the rest and tracks both sharded ci.yml and release.yml", () => {
@@ -209,7 +218,10 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     const release = workflow("release.yml");
     expect(ci).toContain("--no-fail-fast");
     for (const covered of rust?.covers ?? []) {
-      expect(ci.includes(covered) || release.includes(covered), `stale cargo-tests cover: ${covered}`).toBe(true);
+      expect(
+        ci.includes(covered) || release.includes(covered),
+        `stale cargo-tests cover: ${covered}`,
+      ).toBe(true);
     }
   });
 });
@@ -244,7 +256,10 @@ describe("a failing gate does not hide the ones after it", () => {
       log: () => {},
       run: stub(["ipc-contract", "cargo-clippy", "build"]),
     });
-    const failed = outcomes.filter((o) => o.status === "failed").map((o) => o.gate.id).sort();
+    const failed = outcomes
+      .filter((o) => o.status === "failed")
+      .map((o) => o.gate.id)
+      .sort();
     expect(failed).toEqual(["build", "cargo-clippy", "ipc-contract"]);
     const report = summarize(outcomes);
     for (const id of failed) {
@@ -310,7 +325,10 @@ describe("a report left by an earlier run is not read as this run's", () => {
         // Every gate "fails" without writing, as cargo llvm-cov does when a test fails.
         run: (gate) => {
           if (gate.id === "coverage-floor") {
-            seenByFloor.push(existsSync(join(root, "lcov.info")), existsSync(join(root, "coverage", "lcov.info")));
+            seenByFloor.push(
+              existsSync(join(root, "lcov.info")),
+              existsSync(join(root, "coverage", "lcov.info")),
+            );
           }
           return { ok: gate.id === "coverage-floor", detail: "exit 101", ms: 1 };
         },
@@ -345,7 +363,11 @@ describe("a report left by an earlier run is not read as this run's", () => {
   it("leaves files alone when no root is given", () => {
     withRoot((root) => {
       plant(root, "lcov.info");
-      runGates(GATES, { platform: "darwin", log: () => {}, run: () => ({ ok: true, detail: "exit 0", ms: 1 }) });
+      runGates(GATES, {
+        platform: "darwin",
+        log: () => {},
+        run: () => ({ ok: true, detail: "exit 0", ms: 1 }),
+      });
       expect(existsSync(join(root, "lcov.info"))).toBe(true);
     });
   });
@@ -407,7 +429,9 @@ beforeEach(() => {
 const guardedRemove = (dir: string) => {
   const real = realpathSync(dir);
   if (![root, outside].some((base) => real.startsWith(`${base}${sep}`))) {
-    throw new Error(`test guard: refusing to really delete ${dir}, which is not inside a temp directory this test made`);
+    throw new Error(
+      `test guard: refusing to really delete ${dir}, which is not inside a temp directory this test made`,
+    );
   }
   rmSync(real, { recursive: true, force: false });
 };
@@ -415,7 +439,10 @@ afterEach(() => {
   for (const dir of cleanups.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-const plant = (dir: string, files: Record<string, string> = { "debug/deps/x.rlib": "x".repeat(4096) }) => {
+const plant = (
+  dir: string,
+  files: Record<string, string> = { "debug/deps/x.rlib": "x".repeat(4096) },
+) => {
   for (const [name, body] of Object.entries(files)) {
     mkdirSync(join(dir, name, ".."), { recursive: true });
     writeFileSync(join(dir, name), body);
@@ -439,7 +466,8 @@ const backdate = (dir: string) => {
 const defaultDir = () => join(root, "src-tauri", "target", "llvm-cov-target");
 
 /** What `cargo metadata` would say, for a repo whose target dir is src-tauri/target. */
-const metadata = (targetDirectory = join(root, "src-tauri", "target"), buildDirectory = targetDirectory) =>
+const metadata =
+  (targetDirectory = join(root, "src-tauri", "target"), buildDirectory = targetDirectory) =>
   () => ({ targetDirectory, buildDirectory });
 
 const scratchOptions = (env: Record<string, string> = {}, cargoMetadata = metadata()) => ({
@@ -483,15 +511,18 @@ const firstCleanup = (outcomes: Outcome[]) => {
 describe("the coverage build is removed once nothing needs it", () => {
   it("keeps it through the gate that reads the report, then deletes it, leaving lcov.info", () => {
     const seen: Record<string, boolean[]> = {};
-    run([OWNER, OTHER, READER, OTHER].map((g, i) => (i === 3 ? gate("after") : g)), {
-      onRun: (id) => {
-        if (id === "owner") {
-          plant(defaultDir());
-          writeFileSync(join(root, "lcov.info"), "TN:\nend_of_record\n");
-        }
-        seen[id] = [existsSync(defaultDir()), existsSync(join(root, "lcov.info"))];
+    run(
+      [OWNER, OTHER, READER, OTHER].map((g, i) => (i === 3 ? gate("after") : g)),
+      {
+        onRun: (id) => {
+          if (id === "owner") {
+            plant(defaultDir());
+            writeFileSync(join(root, "lcov.info"), "TN:\nend_of_record\n");
+          }
+          seen[id] = [existsSync(defaultDir()), existsSync(join(root, "lcov.info"))];
+        },
       },
-    });
+    );
     // The reader still sees both; the next gate sees no build directory and the report.
     expect(seen.reader).toEqual([true, true]);
     expect(seen.other).toEqual([true, true]);
@@ -564,7 +595,9 @@ describe("the coverage build is removed once nothing needs it", () => {
 
   it("reports what it removed and how much, on the gate that owned it and in the summary", () => {
     const { outcomes, lines, report } = run([OWNER, READER], {
-      onRun: (id) => id === "owner" && plant(defaultDir(), { "a.bin": "x".repeat(10_000), "b/c.bin": "y".repeat(20_000) }),
+      onRun: (id) =>
+        id === "owner" &&
+        plant(defaultDir(), { "a.bin": "x".repeat(10_000), "b/c.bin": "y".repeat(20_000) }),
     });
     const done = firstCleanup(outcomes);
     expect(done.status).toBe("removed");
@@ -622,7 +655,10 @@ describe("the directory deleted is the one the coverage build used", () => {
     const { outcomes } = run([OWNER], {
       env: { CARGO_LLVM_COV_TARGET_DIR: "elsewhere/cov" },
       onRun: () => {
-        plant(moved, { "CACHEDIR.TAG": "Signature: 8a477f597d28d172789f06886806bc55\n", "debug/x": "x" });
+        plant(moved, {
+          "CACHEDIR.TAG": "Signature: 8a477f597d28d172789f06886806bc55\n",
+          "debug/x": "x",
+        });
         plant(defaultDir());
       },
     });
@@ -658,7 +694,8 @@ describe("the directory deleted is the one the coverage build used", () => {
     CARGO_LLVM_COV_TARGET_DIR: "tgt/llvm-cov-target",
     CARGO_LLVM_COV_BUILD_DIR: "build-scratch/llvm-cov-target",
   };
-  const configuredBuildDir = () => metadata(join(root, "src-tauri", "target"), join(root, "cargo-build"));
+  const configuredBuildDir = () =>
+    metadata(join(root, "src-tauri", "target"), join(root, "cargo-build"));
 
   it("follows CARGO_LLVM_COV_BUILD_DIR when cargo's build-dir is configured", () => {
     const build = join(root, "build-scratch", "llvm-cov-target");
@@ -851,7 +888,10 @@ describe("it refuses rather than delete what it cannot identify, and says so", (
 
   // cargo-llvm-cov v0.9.1 src/env.rs `var()` returns None for an empty value: empty is unset.
   it("reads an empty CARGO_LLVM_COV_TARGET_DIR as unset, as cargo-llvm-cov does, and cleans the default", () => {
-    run([OWNER], { env: { CARGO_LLVM_COV_TARGET_DIR: "" }, onRun: (id) => id === "owner" && plant(defaultDir()) });
+    run([OWNER], {
+      env: { CARGO_LLVM_COV_TARGET_DIR: "" },
+      onRun: (id) => id === "owner" && plant(defaultDir()),
+    });
     expect(existsSync(defaultDir())).toBe(false);
   });
 
@@ -922,7 +962,9 @@ describe("a path with .. in it is not guessed at", () => {
 
   it("refuses CARGO_LLVM_COV_TARGET_DIR=link/../llvm-cov-target and deletes neither directory", () => {
     const { lexical, physical } = setup();
-    const { outcomes, report } = run([OWNER], { env: { CARGO_LLVM_COV_TARGET_DIR: "link/../llvm-cov-target" } });
+    const { outcomes, report } = run([OWNER], {
+      env: { CARGO_LLVM_COV_TARGET_DIR: "link/../llvm-cov-target" },
+    });
     expect(readFileSync(join(lexical, "unrelated.txt"), "utf8")).toBe("not this build");
     expect(existsSync(join(physical, "real-build.bin"))).toBe(true);
     expect(firstCleanup(outcomes).status).toBe("refused");
@@ -933,7 +975,10 @@ describe("a path with .. in it is not guessed at", () => {
   it("refuses a CARGO_LLVM_COV_BUILD_DIR with .. in it as well", () => {
     const { lexical } = setup();
     const { outcomes } = run([OWNER], {
-      env: { CARGO_LLVM_COV_TARGET_DIR: "tgt/llvm-cov-target", CARGO_LLVM_COV_BUILD_DIR: "link/../llvm-cov-target" },
+      env: {
+        CARGO_LLVM_COV_TARGET_DIR: "tgt/llvm-cov-target",
+        CARGO_LLVM_COV_BUILD_DIR: "link/../llvm-cov-target",
+      },
       cargoMetadata: metadata(join(root, "src-tauri", "target"), join(root, "cargo-build")),
       onRun: () => plant(join(root, "tgt", "llvm-cov-target")),
     });
@@ -959,7 +1004,11 @@ describe("a path with .. in it is not guessed at", () => {
 describe("outside the repository a regular cargo target is never deleted, whatever names it", () => {
   it("refuses a sibling worktree's target that merely holds CACHEDIR.TAG", () => {
     const sibling = join(outside, "sibling", "src-tauri", "target");
-    plant(sibling, { "CACHEDIR.TAG": "x", "debug/.fingerprint/a": "a", "debug/gitpulse": "regular build" });
+    plant(sibling, {
+      "CACHEDIR.TAG": "x",
+      "debug/.fingerprint/a": "a",
+      "debug/gitpulse": "regular build",
+    });
     const { outcomes } = run([OWNER], {
       env: { CARGO_LLVM_COV_TARGET_DIR: sibling },
       onRun: () => writeFileSync(join(sibling, "touched-by-this-run"), "t"),
@@ -1003,7 +1052,9 @@ describe("outside the repository a regular cargo target is never deleted, whatev
 describe("only a build this run wrote is deleted", () => {
   const shared = () => join(outside, "shared-target");
   const sharedBuild = () => join(shared(), "llvm-cov-target");
-  const sharedOptions = (extra: { results?: Record<string, typeof ok>; onRun?: (id: string) => void } = {}) => ({
+  const sharedOptions = (
+    extra: { results?: Record<string, typeof ok>; onRun?: (id: string) => void } = {},
+  ) => ({
     env: { CARGO_TARGET_DIR: shared() },
     cargoMetadata: metadata(shared()),
     ...extra,
@@ -1022,7 +1073,10 @@ describe("only a build this run wrote is deleted", () => {
   it("deletes a directory that predates the run when the run changed it", () => {
     plant(defaultDir());
     backdate(defaultDir());
-    run([OWNER], { onRun: (id) => id === "owner" && writeFileSync(join(defaultDir(), "debug", "new.profraw"), "n") });
+    run([OWNER], {
+      onRun: (id) =>
+        id === "owner" && writeFileSync(join(defaultDir(), "debug", "new.profraw"), "n"),
+    });
     expect(existsSync(defaultDir())).toBe(false);
   });
 
@@ -1059,7 +1113,10 @@ describe("only a build this run wrote is deleted", () => {
   });
 
   it("deletes a shared directory this run created, when nothing live names it", () => {
-    const { outcomes } = run([OWNER], sharedOptions({ onRun: (id) => id === "owner" && plant(sharedBuild(), marked) }));
+    const { outcomes } = run(
+      [OWNER],
+      sharedOptions({ onRun: (id) => id === "owner" && plant(sharedBuild(), marked) }),
+    );
     expect(existsSync(sharedBuild())).toBe(false);
     expect(firstCleanup(outcomes).status).toBe("removed");
   });
@@ -1088,7 +1145,9 @@ describe("a shared directory is not deleted while anything may be using it", () 
     });
 
   it("refuses when a process names the directory in its arguments", () => {
-    const outcomes = runShared(() => ` 123 /usr/bin/llvm-cov report --object ${build()}/debug/x\n 456 node other\n`);
+    const outcomes = runShared(
+      () => ` 123 /usr/bin/llvm-cov report --object ${build()}/debug/x\n 456 node other\n`,
+    );
     expect(existsSync(build())).toBe(true);
     expect(firstCleanup(outcomes).status).toBe("refused");
     expect(firstCleanup(outcomes).detail).toMatch(/live process/);
@@ -1158,7 +1217,11 @@ describe("a run lock keeps two ci:local runs from deleting each other's build", 
       },
     });
     expect(during).toHaveLength(1);
-    expect(during[0]).toMatchObject({ pid: process.pid, start: "this-run-started", dir: defaultDir() });
+    expect(during[0]).toMatchObject({
+      pid: process.pid,
+      start: "this-run-started",
+      dir: defaultDir(),
+    });
     expect(existsSync(lockFile())).toBe(false);
     expect(existsSync(defaultDir())).toBe(false);
   });
@@ -1171,7 +1234,10 @@ describe("a run lock keeps two ci:local runs from deleting each other's build", 
   });
 
   it("is removed after a gate failure", () => {
-    run([OWNER, READER], { results: { owner: bad }, onRun: (id) => id === "owner" && plant(defaultDir()) });
+    run([OWNER, READER], {
+      results: { owner: bad },
+      onRun: (id) => id === "owner" && plant(defaultDir()),
+    });
     expect(existsSync(lockFile())).toBe(false);
   });
 
@@ -1212,13 +1278,18 @@ describe("a run lock keeps two ci:local runs from deleting each other's build", 
         depth += 1;
         plant(defaultDir());
         // The other run: same directory, and it writes to it while the first run's lock is live.
-        nested = run([OWNER], { onRun: (inner) => inner === "owner" && writeFileSync(join(defaultDir(), "debug", "theirs.bin"), "t") }).outcomes;
+        nested = run([OWNER], {
+          onRun: (inner) =>
+            inner === "owner" && writeFileSync(join(defaultDir(), "debug", "theirs.bin"), "t"),
+        }).outcomes;
         expect(existsSync(lockFile())).toBe(true);
         expect(existsSync(join(defaultDir(), "debug", "theirs.bin"))).toBe(true);
       },
     });
     expect(firstCleanup(nested).status).toBe("refused");
-    expect(firstCleanup(nested).detail).toBe(`another ci:local run (pid ${process.pid}) is using it`);
+    expect(firstCleanup(nested).detail).toBe(
+      `another ci:local run (pid ${process.pid}) is using it`,
+    );
     // The first run, which holds the lock, cleans up as normal.
     expect(existsSync(defaultDir())).toBe(false);
     expect(existsSync(lockFile())).toBe(false);
@@ -1226,7 +1297,12 @@ describe("a run lock keeps two ci:local runs from deleting each other's build", 
 
   it("refuses a directory whose lock belongs to a live process, and leaves that lock as it was", () => {
     liveProcesses.set(4242, "Sun Nov 15 10:00:00 2026");
-    const held = { pid: 4242, start: "Sun Nov 15 10:00:00 2026", dir: defaultDir(), token: "theirs" };
+    const held = {
+      pid: 4242,
+      start: "Sun Nov 15 10:00:00 2026",
+      dir: defaultDir(),
+      token: "theirs",
+    };
     writeLock(lockFile(), held);
     const { outcomes, report } = run([OWNER], { onRun: () => plant(defaultDir()) });
     expect(firstCleanup(outcomes).status).toBe("refused");
@@ -1246,7 +1322,12 @@ describe("a run lock keeps two ci:local runs from deleting each other's build", 
 
   it("treats a lock whose pid now belongs to a different process as stale", () => {
     liveProcesses.set(4242, "Sun Nov 15 12:00:00 2026"); // a later process reused the pid
-    writeLock(lockFile(), { pid: 4242, start: "Sun Nov 15 10:00:00 2026", dir: defaultDir(), token: "old" });
+    writeLock(lockFile(), {
+      pid: 4242,
+      start: "Sun Nov 15 10:00:00 2026",
+      dir: defaultDir(),
+      token: "old",
+    });
     const { outcomes, report } = run([OWNER], { onRun: () => plant(defaultDir()) });
     expect(firstCleanup(outcomes).status).toBe("removed");
     expect(report).toContain("replaced a stale run lock left by pid 4242");
@@ -1263,26 +1344,36 @@ describe("a run lock keeps two ci:local runs from deleting each other's build", 
   });
 
   // POSIX-only: a read-only directory is how this makes the lock unwritable; chmod does not do that on Windows.
-  it.skipIf(process.getuid?.() === 0 || process.platform === "win32")("reports a lock that cannot be created as a refusal, never as removed", () => {
-    const parent = join(root, "src-tauri", "target");
-    plant(defaultDir());
-    chmodSync(parent, 0o555);
-    try {
-      const { outcomes, report } = run([OWNER], { onRun: () => writeFileSync(join(defaultDir(), "debug", "new.bin"), "n") });
-      expect(firstCleanup(outcomes).status).toBe("refused");
-      expect(firstCleanup(outcomes).detail).toMatch(/could not take the run lock/);
-      expect(report).toMatch(/NOT REMOVED/);
-      expect(existsSync(defaultDir())).toBe(true);
-    } finally {
-      chmodSync(parent, 0o755);
-    }
-  });
+  it.skipIf(process.getuid?.() === 0 || process.platform === "win32")(
+    "reports a lock that cannot be created as a refusal, never as removed",
+    () => {
+      const parent = join(root, "src-tauri", "target");
+      plant(defaultDir());
+      chmodSync(parent, 0o555);
+      try {
+        const { outcomes, report } = run([OWNER], {
+          onRun: () => writeFileSync(join(defaultDir(), "debug", "new.bin"), "n"),
+        });
+        expect(firstCleanup(outcomes).status).toBe("refused");
+        expect(firstCleanup(outcomes).detail).toMatch(/could not take the run lock/);
+        expect(report).toMatch(/NOT REMOVED/);
+        expect(existsSync(defaultDir())).toBe(true);
+      } finally {
+        chmodSync(parent, 0o755);
+      }
+    },
+  );
 
   it("applies outside the repository too, beside the shared directory", () => {
     const shared = join(outside, "shared-target");
     const sharedLock = join(shared, "llvm-cov-target.ci-local.lock");
     liveProcesses.set(4242, "up");
-    writeLock(sharedLock, { pid: 4242, start: "up", dir: join(shared, "llvm-cov-target"), token: "theirs" });
+    writeLock(sharedLock, {
+      pid: 4242,
+      start: "up",
+      dir: join(shared, "llvm-cov-target"),
+      token: "theirs",
+    });
     const { outcomes } = run([OWNER], {
       env: { CARGO_TARGET_DIR: shared },
       cargoMetadata: metadata(shared),
@@ -1296,7 +1387,8 @@ describe("a run lock keeps two ci:local runs from deleting each other's build", 
 
 describe("the live-process check matches every spelling of the path, on path boundaries", () => {
   const build = () => defaultDir();
-  const alias = () => (build().startsWith("/private/") ? build().slice("/private".length) : `/private${build()}`);
+  const alias = () =>
+    build().startsWith("/private/") ? build().slice("/private".length) : `/private${build()}`;
   const withListing = (listing: string) => {
     const outcomes = runGates([OWNER], {
       platform: "darwin",
@@ -1318,7 +1410,9 @@ describe("the live-process check matches every spelling of the path, on path bou
 
   // macOS-only: `/private` is the prefix macOS puts on /tmp, /var and /etc.
   it.skipIf(process.platform !== "darwin")("sees the /private spelling of the same path", () => {
-    expect(withListing(` 77 ${alias()}/debug/deps/waylode_lib --nocapture\n`).status).toBe("refused");
+    expect(withListing(` 77 ${alias()}/debug/deps/waylode_lib --nocapture\n`).status).toBe(
+      "refused",
+    );
   });
 
   it("sees the path inside --target-dir=...", () => {
@@ -1357,7 +1451,11 @@ describe("a passing gate whose build cannot be found is a warning, not a quiet s
 });
 
 describe("the exit code when the gates passed but the disk was not cleaned", () => {
-  const mainWith = (env: Record<string, string>, results: Record<string, typeof ok> = {}, onRun?: (id: string) => void) =>
+  const mainWith = (
+    env: Record<string, string>,
+    results: Record<string, typeof ok> = {},
+    onRun?: (id: string) => void,
+  ) =>
     main([], {
       gates: [OWNER, READER],
       root,
@@ -1407,7 +1505,11 @@ describe("exit code precedence: a failed gate, then --strict-tree, then a stuck 
   let reads = 0;
   const moved = () => ({ ok: true as const, id: reads++ === 0 ? A : B });
   // OWNER passes and its coverage build cannot be found: a stuck cleanup.
-  const mainWith = (argv: string[], readTree: () => { ok: true; id: string }, results: Record<string, typeof ok> = {}) => {
+  const mainWith = (
+    argv: string[],
+    readTree: () => { ok: true; id: string },
+    results: Record<string, typeof ok> = {},
+  ) => {
     reads = 0;
     return main(argv, {
       gates: [OWNER, READER],
@@ -1511,10 +1613,15 @@ describe("the declaration on the real gate list", () => {
 });
 
 describe("the wiring main uses, and the cargo query behind it", () => {
-  const answer = (stdout: string, status: number | null = 0, error?: Error) => () => ({ stdout, status, error });
+  const answer =
+    (stdout: string, status: number | null = 0, error?: Error) =>
+    () => ({ stdout, status, error });
 
   it("reads target and build directories from cargo metadata", () => {
-    const got = cargoMetadata(MANIFEST, answer(JSON.stringify({ target_directory: "/t", build_directory: "/b" })));
+    const got = cargoMetadata(
+      MANIFEST,
+      answer(JSON.stringify({ target_directory: "/t", build_directory: "/b" })),
+    );
     expect(got).toEqual({ targetDirectory: "/t", buildDirectory: "/b" });
   });
 
@@ -1531,7 +1638,9 @@ describe("the wiring main uses, and the cargo query behind it", () => {
       seen.push(args);
       return { stdout: JSON.stringify({ target_directory: "/t" }), status: 0 };
     });
-    expect(seen).toEqual([["metadata", "--no-deps", "--format-version", "1", "--manifest-path", MANIFEST]]);
+    expect(seen).toEqual([
+      ["metadata", "--no-deps", "--format-version", "1", "--manifest-path", MANIFEST],
+    ]);
   });
 
   it.each([
@@ -1623,7 +1732,15 @@ const isolatedEnv = (): NodeJS.ProcessEnv => {
 const git = (cwd: string, ...args: string[]): string => {
   const result = spawnSync(
     "git",
-    ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args],
+    [
+      "-c",
+      "user.name=t",
+      "-c",
+      "user.email=t@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      ...args,
+    ],
     { cwd, env: isolatedEnv(), encoding: "utf8" },
   );
   if (result.status !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr}`);
@@ -1788,9 +1905,17 @@ describe("the summary says which tree was tested", () => {
   const B = "b".repeat(40);
   const run = (options: Parameters<typeof execute>[0]) => {
     const lines: string[] = [];
-    const code = execute({ platform: "darwin", run: passing, log: (line: string) => lines.push(line), ...options });
+    const code = execute({
+      platform: "darwin",
+      run: passing,
+      log: (line: string) => lines.push(line),
+      ...options,
+    });
     const text = lines.join("\n");
-    const last = text.split("\n").filter((line) => line.trim() !== "").at(-1);
+    const last = text
+      .split("\n")
+      .filter((line) => line.trim() !== "")
+      .at(-1);
     return { code, text, last };
   };
 
@@ -1806,7 +1931,9 @@ describe("the summary says which tree was tested", () => {
     expect(text).toContain("TREE CHANGED DURING THE RUN");
     expect(text).toContain(`at start: ${A}`);
     expect(text).toContain(`at end:   ${B}`);
-    expect(text).toContain("The working tree changed while the gates ran, so this result does not describe either tree.");
+    expect(text).toContain(
+      "The working tree changed while the gates ran, so this result does not describe either tree.",
+    );
     expect(text).not.toContain("tested tree:");
     // A reader who sees only the last line cannot take it for a clean pass.
     expect(last).toMatch(/INCONCLUSIVE, not a clean pass/);
@@ -1834,7 +1961,11 @@ describe("exit codes with and without --strict-tree", () => {
   const A = "a".repeat(40);
   const B = "b".repeat(40);
   const pass = () => ({ ok: true, detail: "exit 0", ms: 1 });
-  const failing = (id: string) => (gate: { id: string }) => ({ ok: gate.id !== id, detail: "exit 1", ms: 1 });
+  const failing = (id: string) => (gate: { id: string }) => ({
+    ok: gate.id !== id,
+    detail: "exit 1",
+    ms: 1,
+  });
   const seq = (...all: Array<{ ok: boolean; id?: string; reason?: string }>) => {
     let next = 0;
     return () => all[next++] as ReturnType<typeof good>;
@@ -1853,25 +1984,53 @@ describe("exit codes with and without --strict-tree", () => {
   });
 
   it("--strict-tree: unchanged tree keeps 0 and 1", () => {
-    expect(execute({ ...base, strictTree: true, run: pass, readTree: seq(good(A), good(A)) })).toBe(0);
-    expect(execute({ ...base, strictTree: true, run: failing("build"), readTree: seq(good(A), good(A)) })).toBe(1);
+    expect(execute({ ...base, strictTree: true, run: pass, readTree: seq(good(A), good(A)) })).toBe(
+      0,
+    );
+    expect(
+      execute({
+        ...base,
+        strictTree: true,
+        run: failing("build"),
+        readTree: seq(good(A), good(A)),
+      }),
+    ).toBe(1);
   });
 
   it("--strict-tree: a changed or unreadable tree exits with a code distinct from a gate failure", () => {
     expect(EXIT_TREE_UNSTABLE).not.toBe(0);
     expect(EXIT_TREE_UNSTABLE).not.toBe(1);
     expect(EXIT_TREE_UNSTABLE).not.toBe(2);
-    expect(execute({ ...base, strictTree: true, run: pass, readTree: seq(good(A), good(B)) })).toBe(EXIT_TREE_UNSTABLE);
+    expect(execute({ ...base, strictTree: true, run: pass, readTree: seq(good(A), good(B)) })).toBe(
+      EXIT_TREE_UNSTABLE,
+    );
     expect(
-      execute({ ...base, strictTree: true, run: pass, readTree: seq({ ok: false, reason: "no" }, good(A)) }),
+      execute({
+        ...base,
+        strictTree: true,
+        run: pass,
+        readTree: seq({ ok: false, reason: "no" }, good(A)),
+      }),
     ).toBe(EXIT_TREE_UNSTABLE);
     expect(
-      execute({ ...base, strictTree: true, run: pass, readTree: seq(good(A), { ok: false, reason: "no" }) }),
+      execute({
+        ...base,
+        strictTree: true,
+        run: pass,
+        readTree: seq(good(A), { ok: false, reason: "no" }),
+      }),
     ).toBe(EXIT_TREE_UNSTABLE);
   });
 
   it("--strict-tree: a gate failure still exits 1 when the tree also moved", () => {
-    expect(execute({ ...base, strictTree: true, run: failing("build"), readTree: seq(good(A), good(B)) })).toBe(1);
+    expect(
+      execute({
+        ...base,
+        strictTree: true,
+        run: failing("build"),
+        readTree: seq(good(A), good(B)),
+      }),
+    ).toBe(1);
   });
 
   it("main accepts --strict-tree, documents it, and still rejects other options", () => {
@@ -1915,7 +2074,12 @@ describe("Tested-tree: appears only for a complete, passing, stable run", () => 
   });
 
   it("is absent when a gate failed", () => {
-    expect(capture({ readTree: stable, run: (g: { id: string }) => ({ ok: g.id !== "build", detail: "exit 1", ms: 1 }) })).not.toMatch(evidence);
+    expect(
+      capture({
+        readTree: stable,
+        run: (g: { id: string }) => ({ ok: g.id !== "build", detail: "exit 1", ms: 1 }),
+      }),
+    ).not.toMatch(evidence);
   });
 
   it("is absent when a gate was skipped", () => {
@@ -1928,10 +2092,15 @@ describe("Tested-tree: appears only for a complete, passing, stable run", () => 
 
   it("is absent when the tree changed or could not be read", () => {
     let n = 0;
-    expect(capture({ readTree: () => ({ ok: true as const, id: n++ === 0 ? A : B }) })).not.toMatch(evidence);
+    expect(capture({ readTree: () => ({ ok: true as const, id: n++ === 0 ? A : B }) })).not.toMatch(
+      evidence,
+    );
     let m = 0;
     expect(
-      capture({ readTree: () => (m++ === 0 ? { ok: true as const, id: A } : { ok: false as const, reason: "x" }) }),
+      capture({
+        readTree: () =>
+          m++ === 0 ? { ok: true as const, id: A } : { ok: false as const, reason: "x" },
+      }),
     ).not.toMatch(evidence);
   });
 });

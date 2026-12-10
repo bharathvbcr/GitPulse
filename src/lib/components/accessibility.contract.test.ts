@@ -56,7 +56,9 @@ describe("segmented-control semantics", () => {
     expect(text).toContain("aria-pressed={pressed(entry.id)}");
     expect(text).toContain('return id === "files" ? explorerOpen : section === id;');
     expect(text).not.toContain('role="tablist"');
-    expect(source("TerminalPanel.svelte")).not.toContain('role="tablist" aria-label="Dock section"');
+    expect(source("TerminalPanel.svelte")).not.toContain(
+      'role="tablist" aria-label="Dock section"',
+    );
   });
 
   it("announces image comparison modes as a pressed-button group", () => {
@@ -67,7 +69,7 @@ describe("segmented-control semantics", () => {
     expect(text).toContain('aria-pressed={mode === "onion"}');
     expect(text).toContain('aria-label="Swipe comparison divider"');
     expect(text).toContain('aria-label="After-image opacity"');
-    expect(text).toContain('alt={`Before version of ${filePath}`}');
-    expect(text).toContain('alt={`After version of ${filePath}`}');
+    expect(text).toContain("alt={`Before version of ${filePath}`}");
+    expect(text).toContain("alt={`After version of ${filePath}`}");
   });
 });

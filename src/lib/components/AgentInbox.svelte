@@ -111,7 +111,10 @@
     focusThreadKey?: string | null;
     focusSeq?: number;
     onopenTask?: (taskId: string) => Promise<void>;
-    onkickoff?: (directive: MobileKickoffDirective, thread: AgentInboxThread) => Promise<void> | void;
+    onkickoff?: (
+      directive: MobileKickoffDirective,
+      thread: AgentInboxThread,
+    ) => Promise<void> | void;
     embedded?: boolean;
   }
 
@@ -130,11 +133,9 @@
   }: Props = $props();
 
   let threads = $state<AgentInboxThread[]>(
-    untrack(() => (initialThreads ? [...initialThreads] : []))
+    untrack(() => (initialThreads ? [...initialThreads] : [])),
   );
-  let lanes = $state<AgentLaneClaim[]>(
-    untrack(() => (initialLanes ? [...initialLanes] : []))
-  );
+  let lanes = $state<AgentLaneClaim[]>(untrack(() => (initialLanes ? [...initialLanes] : [])));
 
   $effect(() => {
     if (initialThreads) {
@@ -188,9 +189,7 @@
     }
   });
 
-  let selectedThreadKey = $state<string | null>(
-    untrack(() => focusThreadKey || null)
-  );
+  let selectedThreadKey = $state<string | null>(untrack(() => focusThreadKey || null));
   let lastAppliedFocusSeq = -1;
   $effect(() => {
     const target = focusThreadKey;
@@ -200,13 +199,16 @@
     statusFilter = "all";
     searchQuery = "";
     selectThread(target);
-    if (!initialThreads && repoPath && repoPath === lastLoadedRepoPath && inFlightRefreshRepo !== repoPath) {
+    if (
+      !initialThreads &&
+      repoPath &&
+      repoPath === lastLoadedRepoPath &&
+      inFlightRefreshRepo !== repoPath
+    ) {
       void refreshInbox();
     }
   });
-  let selectedKeys = $state<Set<string>>(
-    untrack(() => new Set(initialSelectedKeys ?? []))
-  );
+  let selectedKeys = $state<Set<string>>(untrack(() => new Set(initialSelectedKeys ?? [])));
   let batchNote = $state<string>("");
   let kickoffProvider = $state<KickoffProvider>("claude");
   let kickoffMode = $state<KickoffMode>("managed");
@@ -227,9 +229,7 @@
 
   // Composer drawer modes: New Ask (`cmd_inbox_post`), Task Breakdown (`cmd_inbox_decompose_task`), and Peers/Handoffs
   let activeDrawer = $state<"none" | "ask" | "decompose" | "peers">("none");
-  let peers = $state<ReconciledPeer[]>(
-    untrack(() => (initialPeers ? [...initialPeers] : []))
-  );
+  let peers = $state<ReconciledPeer[]>(untrack(() => (initialPeers ? [...initialPeers] : [])));
   /** What the backend's default listing left out (exited, dormant, resumable idle over a day). */
   let peersHidden = $state<HiddenPeerCounts | undefined>(untrack(() => initialPeersHidden));
   /** The person asked for every peer, hidden ones included (claim transfer from an exited peer). */
@@ -268,15 +268,21 @@
     breakdownSubtasksText
       .split("\n")
       .map((line) => line.replace(/^[-*\d.)\s]+/, "").trim())
-      .filter((line) => line.length > 0)
+      .filter((line) => line.length > 0),
   );
 
   const previewPlan = $derived(
     decomposeTask(
-      breakdownTitle.trim() ? `gp-${breakdownTitle.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 32)}` : "gp-task",
+      breakdownTitle.trim()
+        ? `gp-${breakdownTitle
+            .trim()
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "-")
+            .slice(0, 32)}`
+        : "gp-task",
       breakdownTitle.trim() || "Untitled task",
-      parsedBreakdownLines
-    )
+      parsedBreakdownLines,
+    ),
   );
 
   onMount(() => {
@@ -347,7 +353,7 @@
   }
 
   const openAsksCount = $derived(
-    threads.filter((t) => t.status === "open" && t.ask_type !== null).length
+    threads.filter((t) => t.status === "open" && t.ask_type !== null).length,
   );
 
   const filteredThreads = $derived(
@@ -357,15 +363,18 @@
         const q = searchQuery.toLowerCase();
         const matchesTitle = t.title.toLowerCase().includes(q);
         const matchesKey = t.thread_key.toLowerCase().includes(q);
-        const matchesAgent = t.from_agent.toLowerCase().includes(q) || (t.to_agent && t.to_agent.toLowerCase().includes(q));
+        const matchesAgent =
+          t.from_agent.toLowerCase().includes(q) ||
+          (t.to_agent && t.to_agent.toLowerCase().includes(q));
         if (!matchesTitle && !matchesKey && !matchesAgent) return false;
       }
       return true;
-    })
+    }),
   );
 
   const selectedThread = $derived(
-    threads.find((t) => t.thread_key === selectedThreadKey) ?? (filteredThreads.length > 0 ? filteredThreads[0] : null)
+    threads.find((t) => t.thread_key === selectedThreadKey) ??
+      (filteredThreads.length > 0 ? filteredThreads[0] : null),
   );
 
   const currentAsk = $derived.by(() => {
@@ -376,7 +385,9 @@
         if (parsed) return parsed;
       }
     }
-    return selectedThread.latest_msg?.body ? parseStructuredAsk(selectedThread.latest_msg.body) : null;
+    return selectedThread.latest_msg?.body
+      ? parseStructuredAsk(selectedThread.latest_msg.body)
+      : null;
   });
 
   const currentDoSteps = $derived.by(() => {
@@ -511,15 +522,12 @@
       let persistedMsg: BusMessage | null = null;
 
       if (targetRepo) {
-        const receipt = await invoke<InboxMessageReceipt>(
-          "cmd_inbox_withdraw",
-          {
-            repoPath: targetRepo,
-            fromAgent: "developer",
-            threadKey: targetKey,
-            reason,
-          }
-        );
+        const receipt = await invoke<InboxMessageReceipt>("cmd_inbox_withdraw", {
+          repoPath: targetRepo,
+          fromAgent: "developer",
+          threadKey: targetKey,
+          reason,
+        });
         persistedMsg = receipt?.message ?? null;
       }
 
@@ -572,7 +580,12 @@
     error = "";
     notice = "";
     try {
-      const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "ask";
+      const slug =
+        title
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-|-$/g, "")
+          .slice(0, 40) || "ask";
       const threadKey = `${newAskType}-${slug}-${Date.now() % 100000}`;
       const payload: StructuredAsk = {
         ask_type: newAskType,
@@ -742,11 +755,12 @@
   }
 
   const linkedTaskId = $derived(
-    currentAsk?.task_id ?? (selectedThread ? extractTaskIdFromThreadKey(selectedThread.thread_key) : null)
+    currentAsk?.task_id ??
+      (selectedThread ? extractTaskIdFromThreadKey(selectedThread.thread_key) : null),
   );
 
   const selectedOpenCount = $derived(
-    threads.filter((t) => selectedKeys.has(t.thread_key) && t.status === "open").length
+    threads.filter((t) => selectedKeys.has(t.thread_key) && t.status === "open").length,
   );
 
   /** "some" draws the select-all checkbox mixed. */
@@ -1032,8 +1046,14 @@
     error = "";
     notice = "";
     try {
-      const files = handoffFilesText.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
-      const symbols = handoffSymbolsText.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
+      const files = handoffFilesText
+        .split(/[,\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const symbols = handoffSymbolsText
+        .split(/[,\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
       const res = await handoffWork({
         repoPath,
         action: "offer",
@@ -1093,7 +1113,10 @@
     error = "";
     notice = "";
     try {
-      const files = transferFilesText.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
+      const files = transferFilesText
+        .split(/[,\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
       const res = await transferPeerClaims({
         repoPath,
         fromPeer: transferFromPeer.trim(),
@@ -1131,7 +1154,9 @@
     <div class="toolbar-actions">
       <!-- Search -->
       <div class="relative">
-        <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-textMuted" />
+        <Search
+          class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-textMuted"
+        />
         <input
           type="search"
           class="gp-field w-44 pl-8"
@@ -1142,7 +1167,12 @@
       </div>
 
       <!-- Status Filter Tabs -->
-      <div class="gp-segmented" class:gp-liquid-tabs={macos} role="tablist" aria-label="Status filters">
+      <div
+        class="gp-segmented"
+        class:gp-liquid-tabs={macos}
+        role="tablist"
+        aria-label="Status filters"
+      >
         {#each STATUS_FILTERS as filter (filter.id)}
           <button
             type="button"
@@ -1193,7 +1223,9 @@
         data-testid="peers-handoffs-btn"
         title="Live peers / structured handoffs: inspect peers, handoffs, and claim transfers"
       >
-        <Users class="w-3.5 h-3.5" /> Peers{peerGroups.live.length + handoffs.length > 0 ? ` (${peerGroups.live.length}/${handoffs.length})` : ""}
+        <Users class="w-3.5 h-3.5" /> Peers{peerGroups.live.length + handoffs.length > 0
+          ? ` (${peerGroups.live.length}/${handoffs.length})`
+          : ""}
       </button>
 
       <button
@@ -1211,11 +1243,20 @@
   </header>
 
   {#if lanes.length > 0 || peers.length > 0 || hiddenPeers > 0}
-    <div class="lanes-strip" data-testid="active-lanes-strip" aria-label="Active agent worktrees and peers">
+    <div
+      class="lanes-strip"
+      data-testid="active-lanes-strip"
+      aria-label="Active agent worktrees and peers"
+    >
       {#if lanes.length > 0}
         <span class="lanes-label">Active worktrees ({lanes.length}):</span>
         {#each lanes as lane (lane.agent_id)}
-          <span class="gp-chip" data-tone="accent" data-kind="label" title={lane.worktree_path || lane.branch}>
+          <span
+            class="gp-chip"
+            data-tone="accent"
+            data-kind="label"
+            title={lane.worktree_path || lane.branch}
+          >
             <Bot class="w-3 h-3" />
             <span class="font-medium">{lane.agent_id}</span>
             <GitBranch class="w-2.5 h-2.5 opacity-70" />
@@ -1257,14 +1298,32 @@
   {/if}
 
   {#if activeDrawer === "peers"}
-    <section class="composer-drawer space-y-3" data-testid="peers-handoffs-drawer" aria-label="Live peers, structured handoffs, and claim transfers">
+    <section
+      class="composer-drawer space-y-3"
+      data-testid="peers-handoffs-drawer"
+      aria-label="Live peers, structured handoffs, and claim transfers"
+    >
       <div class="drawer-header">
-        <span class="font-semibold text-xs">Live peers, structured handoffs &amp; claim transfer</span>
+        <span class="font-semibold text-xs">
+          Live peers, structured handoffs &amp; claim transfer
+        </span>
         <div class="flex items-center gap-1.5">
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || !repoPath} onclick={() => void refreshPeersPanel()}>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={busy || !repoPath}
+            onclick={() => void refreshPeersPanel()}
+          >
             Refresh peers
           </button>
-          <button type="button" class="gp-icon-btn" data-size="sm" onclick={() => (activeDrawer = "none")} aria-label="Close peers panel">
+          <button
+            type="button"
+            class="gp-icon-btn"
+            data-size="sm"
+            onclick={() => (activeDrawer = "none")}
+            aria-label="Close peers panel"
+          >
             <X class="w-3.5 h-3.5" />
           </button>
         </div>
@@ -1274,7 +1333,9 @@
         <div class="space-y-1.5">
           <div class="font-medium text-textPrimary">Live peers ({peerGroups.live.length})</div>
           {#snippet peerRow(peer: ReconciledPeer)}
-            <li class="rounded border border-edgeSoft px-2 py-1 flex items-center justify-between gap-2">
+            <li
+              class="rounded border border-edgeSoft px-2 py-1 flex items-center justify-between gap-2"
+            >
               <div class="min-w-0">
                 <span class="font-mono font-medium">{peer.peer_id}</span>
                 <span class="text-textMuted"> · {peer.provider} ({peer.surface})</span>
@@ -1284,10 +1345,22 @@
                 {/if}
               </div>
               <div class="flex items-center gap-1 shrink-0">
-                <span class="gp-chip" data-kind="label" data-tone={peer.liveness === "live" ? "ok" : "neutral"}>{peer.liveness}</span>
+                <span
+                  class="gp-chip"
+                  data-kind="label"
+                  data-tone={peer.liveness === "live" ? "ok" : "neutral"}
+                >
+                  {peer.liveness}
+                </span>
                 <span class="gp-chip" data-kind="label">{peer.turn_state}</span>
                 {#if peer.capabilities?.supports_idle_wake}
-                  <span class="gp-chip" data-kind="label" data-tone={peer.auto_wake ? "accent" : "neutral"}>wake:{peer.auto_wake ? "on" : "off"}</span>
+                  <span
+                    class="gp-chip"
+                    data-kind="label"
+                    data-tone={peer.auto_wake ? "accent" : "neutral"}
+                  >
+                    wake:{peer.auto_wake ? "on" : "off"}
+                  </span>
                 {/if}
               </div>
             </li>
@@ -1314,17 +1387,36 @@
             </details>
           {/if}
           {#if showHiddenPeers}
-            <p class="text-micro text-textMuted flex items-center gap-1.5 flex-wrap" data-testid="peers-hidden-note">
+            <p
+              class="text-micro text-textMuted flex items-center gap-1.5 flex-wrap"
+              data-testid="peers-hidden-note"
+            >
               Listing every peer, including exited, dormant and day-old sessions.
-              <button type="button" class="gp-btn" data-size="sm" data-testid="peers-hide-hidden-btn" onclick={() => setShowHiddenPeers(false)}>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="peers-hide-hidden-btn"
+                onclick={() => setShowHiddenPeers(false)}
+              >
                 Hide them
               </button>
             </p>
           {:else if hiddenPeers > 0 && peersHidden}
-            <p class="text-micro text-textMuted flex items-center gap-1.5 flex-wrap" data-testid="peers-hidden-note">
-              {hiddenPeers} older session(s) not listed: {peersHidden.exited} exited, {peersHidden.dormant} dormant IDE,
+            <p
+              class="text-micro text-textMuted flex items-center gap-1.5 flex-wrap"
+              data-testid="peers-hidden-note"
+            >
+              {hiddenPeers} older session(s) not listed: {peersHidden.exited} exited, {peersHidden.dormant}
+              dormant IDE,
               {peersHidden.stale_resumable} resumable but idle over a day.
-              <button type="button" class="gp-btn" data-size="sm" data-testid="peers-show-hidden-btn" onclick={() => setShowHiddenPeers(true)}>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="peers-show-hidden-btn"
+                onclick={() => setShowHiddenPeers(true)}
+              >
                 Show them
               </button>
             </p>
@@ -1332,12 +1424,28 @@
 
           <div class="pt-1 font-medium text-textPrimary">Atomic claim transfer</div>
           <div class="grid grid-cols-2 gap-1.5">
-            <input type="text" class="gp-field" placeholder="From peer" bind:value={transferFromPeer} />
+            <input
+              type="text"
+              class="gp-field"
+              placeholder="From peer"
+              bind:value={transferFromPeer}
+            />
             <input type="text" class="gp-field" placeholder="To peer" bind:value={transferToPeer} />
           </div>
           <div class="flex gap-1.5">
-            <input type="text" class="gp-field flex-1" placeholder="Files (comma-separated, optional = all)" bind:value={transferFilesText} />
-            <button type="button" class="gp-btn" data-size="sm" disabled={busy || !repoPath} onclick={() => void handleClaimTransfer()}>
+            <input
+              type="text"
+              class="gp-field flex-1"
+              placeholder="Files (comma-separated, optional = all)"
+              bind:value={transferFilesText}
+            />
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={busy || !repoPath}
+              onclick={() => void handleClaimTransfer()}
+            >
               Transfer claims
             </button>
           </div>
@@ -1351,7 +1459,15 @@
                 <li class="rounded border border-edgeSoft px-2 py-1 space-y-1">
                   <div class="flex items-center justify-between gap-2">
                     <span class="font-medium truncate">{h.title}</span>
-                    <span class="gp-chip" data-kind="label" data-tone={h.status === "completed" ? "ok" : h.status === "failed" || h.status === "declined" ? "warn" : "accent"}>
+                    <span
+                      class="gp-chip"
+                      data-kind="label"
+                      data-tone={h.status === "completed"
+                        ? "ok"
+                        : h.status === "failed" || h.status === "declined"
+                          ? "warn"
+                          : "accent"}
+                    >
                       {h.status}
                     </span>
                   </div>
@@ -1360,16 +1476,64 @@
                   </div>
                   <div class="flex flex-wrap gap-1">
                     {#if h.status === "offered"}
-                      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "accept")}>Accept</button>
-                      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "decline")}>Decline</button>
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        disabled={busy}
+                        onclick={() => void handleTransitionHandoff(h.handoff_id, "accept")}
+                      >
+                        Accept
+                      </button>
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        disabled={busy}
+                        onclick={() => void handleTransitionHandoff(h.handoff_id, "decline")}
+                      >
+                        Decline
+                      </button>
                     {:else if h.status === "accepted"}
-                      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "progress")}>Start</button>
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        disabled={busy}
+                        onclick={() => void handleTransitionHandoff(h.handoff_id, "progress")}
+                      >
+                        Start
+                      </button>
                     {:else if h.status === "in_progress"}
-                      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "complete")}>Complete</button>
-                      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "fail")}>Fail</button>
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        disabled={busy}
+                        onclick={() => void handleTransitionHandoff(h.handoff_id, "complete")}
+                      >
+                        Complete
+                      </button>
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        disabled={busy}
+                        onclick={() => void handleTransitionHandoff(h.handoff_id, "fail")}
+                      >
+                        Fail
+                      </button>
                     {/if}
                     {#if h.status === "offered" || h.status === "accepted" || h.status === "in_progress"}
-                      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "cancel")}>Cancel</button>
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        disabled={busy}
+                        onclick={() => void handleTransitionHandoff(h.handoff_id, "cancel")}
+                      >
+                        Cancel
+                      </button>
                     {/if}
                   </div>
                 </li>
@@ -1377,13 +1541,38 @@
             </ul>
           {/if}
           <div class="grid grid-cols-2 gap-1.5">
-            <input type="text" class="gp-field" placeholder="To peer (e.g. codex-1)" bind:value={handoffToPeer} />
-            <input type="text" class="gp-field" placeholder="Handoff title" bind:value={handoffTitle} />
+            <input
+              type="text"
+              class="gp-field"
+              placeholder="To peer (e.g. codex-1)"
+              bind:value={handoffToPeer}
+            />
+            <input
+              type="text"
+              class="gp-field"
+              placeholder="Handoff title"
+              bind:value={handoffTitle}
+            />
           </div>
-          <input type="text" class="gp-field w-full" placeholder="Summary / context" bind:value={handoffSummary} />
+          <input
+            type="text"
+            class="gp-field w-full"
+            placeholder="Summary / context"
+            bind:value={handoffSummary}
+          />
           <div class="grid grid-cols-2 gap-1.5">
-            <input type="text" class="gp-field" placeholder="Files (comma-separated)" bind:value={handoffFilesText} />
-            <input type="text" class="gp-field" placeholder="Symbols (comma-separated)" bind:value={handoffSymbolsText} />
+            <input
+              type="text"
+              class="gp-field"
+              placeholder="Files (comma-separated)"
+              bind:value={handoffFilesText}
+            />
+            <input
+              type="text"
+              class="gp-field"
+              placeholder="Symbols (comma-separated)"
+              bind:value={handoffSymbolsText}
+            />
           </div>
           <div class="flex items-center justify-between gap-2">
             <Checkbox
@@ -1391,7 +1580,14 @@
               checked={handoffTransferClaims}
               onchange={(next) => (handoffTransferClaims = next)}
             />
-            <button type="button" class="gp-btn" data-size="sm" data-variant="primary" disabled={busy || !repoPath} onclick={() => void handleOfferHandoff()}>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-variant="primary"
+              disabled={busy || !repoPath}
+              onclick={() => void handleOfferHandoff()}
+            >
               Offer handoff
             </button>
           </div>
@@ -1404,7 +1600,13 @@
     <section class="composer-drawer" data-testid="new-ask-drawer" aria-label="New structured ask">
       <div class="drawer-header">
         <span class="font-semibold text-xs">Post a structured ask or agent handoff</span>
-        <button type="button" class="gp-icon-btn" data-size="sm" onclick={() => (activeDrawer = "none")} aria-label="Close new ask form">
+        <button
+          type="button"
+          class="gp-icon-btn"
+          data-size="sm"
+          onclick={() => (activeDrawer = "none")}
+          aria-label="Close new ask form"
+        >
           <X class="w-3.5 h-3.5" />
         </button>
       </div>
@@ -1439,8 +1641,7 @@
           rows="2"
           placeholder="Choices, one per line (at least 2)…"
           bind:value={newAskOptionsText}
-          class="gp-field gp-field-multi w-full mt-2"
-        ></textarea>
+          class="gp-field gp-field-multi w-full mt-2"></textarea>
         <input
           type="text"
           placeholder="Recommended choice (optional)…"
@@ -1452,8 +1653,7 @@
           rows="3"
           placeholder="Checklist steps, one per line…"
           bind:value={newAskStepsText}
-          class="gp-field gp-field-multi w-full mt-2"
-        ></textarea>
+          class="gp-field gp-field-multi w-full mt-2"></textarea>
       {/if}
       <input
         type="text"
@@ -1476,10 +1676,20 @@
       </div>
     </section>
   {:else if activeDrawer === "decompose"}
-    <section class="composer-drawer" data-testid="decompose-task-drawer" aria-label="Break down task">
+    <section
+      class="composer-drawer"
+      data-testid="decompose-task-drawer"
+      aria-label="Break down task"
+    >
       <div class="drawer-header">
         <span class="font-semibold text-xs">Break down a task and start an agent</span>
-        <button type="button" class="gp-icon-btn" data-size="sm" onclick={() => (activeDrawer = "none")} aria-label="Close task breakdown form">
+        <button
+          type="button"
+          class="gp-icon-btn"
+          data-size="sm"
+          onclick={() => (activeDrawer = "none")}
+          aria-label="Close task breakdown form"
+        >
           <X class="w-3.5 h-3.5" />
         </button>
       </div>
@@ -1513,12 +1723,14 @@
         rows="3"
         placeholder="Subtasks, one per line…"
         bind:value={breakdownSubtasksText}
-        class="gp-field gp-field-multi w-full mt-2"
-      ></textarea>
+        class="gp-field gp-field-multi w-full mt-2"></textarea>
       {#if previewPlan.subtasks.length > 0}
         <div class="plan-preview">
           <span class="text-xs text-textMuted">
-            Will file parent + {previewPlan.subtasks.length} linked {previewPlan.subtasks.length === 1 ? "subtask" : "subtasks"} ({previewPlan.subtasks.map((s) => s.key).join(", ")})
+            Will file parent + {previewPlan.subtasks.length} linked {previewPlan.subtasks.length ===
+            1
+              ? "subtask"
+              : "subtasks"} ({previewPlan.subtasks.map((s) => s.key).join(", ")})
           </span>
         </div>
       {/if}
@@ -1543,7 +1755,13 @@
       <div class="gp-notice" data-tone="danger" role="alert">
         <AlertCircle class="w-4 h-4 shrink-0" style="color: var(--gp-notice-ink)" />
         <span class="min-w-0 flex-1">{error}</span>
-        <button type="button" class="gp-icon-btn" data-size="sm" onclick={() => (error = "")} aria-label="Dismiss error">
+        <button
+          type="button"
+          class="gp-icon-btn"
+          data-size="sm"
+          onclick={() => (error = "")}
+          aria-label="Dismiss error"
+        >
           <X class="w-3.5 h-3.5" />
         </button>
       </div>
@@ -1555,7 +1773,13 @@
       <div class="gp-notice" data-tone="ok" role="status">
         <CheckCircle2 class="w-4 h-4 shrink-0" style="color: var(--gp-notice-ink)" />
         <span class="min-w-0 flex-1">{notice}</span>
-        <button type="button" class="gp-icon-btn" data-size="sm" onclick={() => (notice = "")} aria-label="Dismiss notice">
+        <button
+          type="button"
+          class="gp-icon-btn"
+          data-size="sm"
+          onclick={() => (notice = "")}
+          aria-label="Dismiss notice"
+        >
           <X class="w-3.5 h-3.5" />
         </button>
       </div>
@@ -1563,7 +1787,12 @@
   {/if}
 
   {#if selectedKeys.size > 0}
-    <div class="batch-toolbar" data-testid="inbox-batch-toolbar" role="region" aria-label="Batch thread actions">
+    <div
+      class="batch-toolbar"
+      data-testid="inbox-batch-toolbar"
+      role="region"
+      aria-label="Batch thread actions"
+    >
       <div class="batch-meta">
         <span class="font-medium">{selectedKeys.size} selected</span>
         <button
@@ -1639,7 +1868,9 @@
             compact
             icon={MessageSquare}
             title="No threads found"
-            hint={statusFilter === "all" ? "No agent asks or messages recorded" : `No threads matching "${statusFilter}"`}
+            hint={statusFilter === "all"
+              ? "No agent asks or messages recorded"
+              : `No threads matching "${statusFilter}"`}
           />
         </div>
       {:else}
@@ -1666,11 +1897,21 @@
                 <div class="thread-card-header">
                   <div class="thread-meta">
                     {#if ask === "decide"}
-                      <span class="gp-chip" data-tone="accent" data-kind="label" title="Decision ask">
+                      <span
+                        class="gp-chip"
+                        data-tone="accent"
+                        data-kind="label"
+                        title="Decision ask"
+                      >
                         <Vote class="w-3 h-3" /> Decide
                       </span>
                     {:else if ask === "do"}
-                      <span class="gp-chip" data-tone="info" data-kind="label" title="Checklist ask">
+                      <span
+                        class="gp-chip"
+                        data-tone="info"
+                        data-kind="label"
+                        title="Checklist ask"
+                      >
                         <ListTodo class="w-3 h-3" /> Do
                       </span>
                     {:else if ask === "answer"}
@@ -1678,7 +1919,12 @@
                         <HelpCircle class="w-3 h-3" /> Answer
                       </span>
                     {:else if ask === "review"}
-                      <span class="gp-chip" data-tone="neutral" data-kind="label" title="Review ask">
+                      <span
+                        class="gp-chip"
+                        data-tone="neutral"
+                        data-kind="label"
+                        title="Review ask"
+                      >
                         <FileCode class="w-3 h-3" /> Review
                       </span>
                     {/if}
@@ -1687,13 +1933,23 @@
                       <span class="agent-name-text">{thread.from_agent}</span>
                     </span>
                     {#if isMobileOriginated(thread.from_agent)}
-                      <span class="gp-chip" data-tone="accent" data-kind="label" data-testid="mobile-origin-badge" title="Sent from Graft Mobile on phone">
+                      <span
+                        class="gp-chip"
+                        data-tone="accent"
+                        data-kind="label"
+                        data-testid="mobile-origin-badge"
+                        title="Sent from Graft Mobile on phone"
+                      >
                         Phone · Graft Mobile
                       </span>
                     {/if}
                   </div>
 
-                  <span class="gp-chip" data-tone={STATUS_TONE[thread.status] ?? "neutral"} data-kind="label">
+                  <span
+                    class="gp-chip"
+                    data-tone={STATUS_TONE[thread.status] ?? "neutral"}
+                    data-kind="label"
+                  >
                     {thread.status}
                   </span>
                 </div>
@@ -1701,7 +1957,9 @@
                 <h4 class="thread-title" title={thread.title}>{thread.title}</h4>
 
                 <div class="thread-footer">
-                  <span class="thread-slug font-mono" title={thread.thread_key}>{thread.thread_key}</span>
+                  <span class="thread-slug font-mono" title={thread.thread_key}>
+                    {thread.thread_key}
+                  </span>
                   <span class="thread-time" title={new Date(thread.updated_at_ms).toLocaleString()}>
                     {formatRelativeTime(thread.updated_at_ms)}
                   </span>
@@ -1716,7 +1974,12 @@
     <!-- Thread Detail Pane -->
     <main class="thread-detail-pane" aria-label="Thread detail">
       {#if !selectedThread}
-        <EmptyState compact icon={MessageSquare} title="Select a thread" hint="Pick a thread to view details and respond." />
+        <EmptyState
+          compact
+          icon={MessageSquare}
+          title="Select a thread"
+          hint="Pick a thread to view details and respond."
+        />
       {:else}
         <!-- Selected Thread Header -->
         <header class="detail-header">
@@ -1724,14 +1987,26 @@
             <h3 class="detail-title">{selectedThread.title}</h3>
             <div class="detail-tags">
               <span class="detail-key font-mono">{selectedThread.thread_key}</span>
-              <span class="gp-chip" data-tone={STATUS_TONE[selectedThread.status] ?? "neutral"} data-kind="label">{selectedThread.status}</span>
+              <span
+                class="gp-chip"
+                data-tone={STATUS_TONE[selectedThread.status] ?? "neutral"}
+                data-kind="label"
+              >
+                {selectedThread.status}
+              </span>
               {#if isMobileOriginated(selectedThread.from_agent)}
-                <span class="gp-chip" data-tone="accent" data-kind="label" data-testid="detail-mobile-origin-badge">
+                <span
+                  class="gp-chip"
+                  data-tone="accent"
+                  data-kind="label"
+                  data-testid="detail-mobile-origin-badge"
+                >
                   Phone · Graft Mobile
                 </span>
               {/if}
               <span class="agent-route">
-                <Bot class="w-3 h-3" /> {selectedThread.from_agent}
+                <Bot class="w-3 h-3" />
+                {selectedThread.from_agent}
                 {#if selectedThread.to_agent}
                   <ChevronRight class="w-2.5 h-2.5" /> {selectedThread.to_agent}
                 {/if}
@@ -1746,7 +2021,8 @@
                 class="gp-btn"
                 data-variant="primary"
                 data-size="sm"
-                onclick={() => currentMobileKickoff && void handleLaunchMobileKickoff(currentMobileKickoff)}
+                onclick={() =>
+                  currentMobileKickoff && void handleLaunchMobileKickoff(currentMobileKickoff)}
                 disabled={busy}
                 data-testid="mobile-launch-session-btn"
                 title="Run the mobile-requested {currentMobileKickoff.provider} ({currentMobileKickoff.mode}) session"
@@ -1759,7 +2035,8 @@
                 type="button"
                 class="gp-btn"
                 data-size="sm"
-                onclick={() => currentMobileBreakdown && void handleApplyMobileBreakdown(currentMobileBreakdown)}
+                onclick={() =>
+                  currentMobileBreakdown && void handleApplyMobileBreakdown(currentMobileBreakdown)}
                 disabled={busy}
                 data-testid="mobile-apply-subtasks-btn"
                 title="Apply {currentMobileBreakdown.steps.length} subtasks from mobile companion"
@@ -1794,7 +2071,12 @@
         </header>
 
         <!-- Direct Agent Kickoff Bar -->
-        <div class="kickoff-bar" data-testid="kickoff-agent-bar" role="region" aria-label="Kick off agent">
+        <div
+          class="kickoff-bar"
+          data-testid="kickoff-agent-bar"
+          role="region"
+          aria-label="Kick off agent"
+        >
           <span class="kickoff-label">
             <Bot class="w-3.5 h-3.5 text-accent" /> Delegate thread:
           </span>
@@ -1902,7 +2184,8 @@
                 {#each currentAsk.options as option, idx (idx)}
                   {@const isRec =
                     currentAsk.recommendation === option ||
-                    (typeof currentAsk.default_option === "number" && currentAsk.default_option === idx)}
+                    (typeof currentAsk.default_option === "number" &&
+                      currentAsk.default_option === idx)}
                   <button
                     type="button"
                     class="gp-row w-full text-left"
@@ -1917,7 +2200,14 @@
                     </span>
                     <span class="option-text">{option}</span>
                     {#if isRec}
-                      <span class="gp-chip ml-auto" data-tone="ok" data-kind="label" title="Agent recommended">Recommended</span>
+                      <span
+                        class="gp-chip ml-auto"
+                        data-tone="ok"
+                        data-kind="label"
+                        title="Agent recommended"
+                      >
+                        Recommended
+                      </span>
                     {/if}
                   </button>
                 {/each}
@@ -1937,7 +2227,7 @@
                 </button>
               </div>
 
-            <!-- Case 2: DO -->
+              <!-- Case 2: DO -->
             {:else if currentAsk.ask_type === "do" && currentDoSteps}
               {#if currentStepRollup}
                 <div class="rollup-summary" data-testid="subtask-rollup">
@@ -1979,7 +2269,7 @@
                 </button>
               </div>
 
-            <!-- Case 3: ANSWER -->
+              <!-- Case 3: ANSWER -->
             {:else if currentAsk.ask_type === "answer"}
               <div class="answer-box">
                 <textarea
@@ -1987,8 +2277,7 @@
                   placeholder="Type your answer for the agent…"
                   bind:value={textAnswer}
                   class="gp-field gp-field-multi w-full mb-2"
-                  data-testid="answer-input"
-                ></textarea>
+                  data-testid="answer-input"></textarea>
                 <div class="ask-actions">
                   <button
                     type="button"
@@ -2004,7 +2293,7 @@
                 </div>
               </div>
 
-            <!-- Case 4: REVIEW -->
+              <!-- Case 4: REVIEW -->
             {:else if currentAsk.ask_type === "review"}
               <div class="review-box">
                 {#if currentAsk.target || currentAsk.branch}
@@ -2096,7 +2385,13 @@
                       <span class="font-medium">{msg.from_agent}</span>
                     {/if}
                     {#if isMobileOriginated(msg.from_agent)}
-                      <span class="gp-chip" data-tone="accent" data-kind="label" data-testid="timeline-mobile-origin-badge" title="Sent from Graft Mobile on phone">
+                      <span
+                        class="gp-chip"
+                        data-tone="accent"
+                        data-kind="label"
+                        data-testid="timeline-mobile-origin-badge"
+                        title="Sent from Graft Mobile on phone"
+                      >
                         Phone · Graft Mobile
                       </span>
                     {/if}
@@ -2111,7 +2406,9 @@
                     {@const a = parseStructuredAsk(msg.body)}
                     <div class="parsed-ask-snippet">
                       <span class="font-semibold text-xs">
-                        {a?.ask_type ? a.ask_type.charAt(0).toUpperCase() + a.ask_type.slice(1) : ""}: {a?.question || a?.prompt || a?.title}
+                        {a?.ask_type
+                          ? a.ask_type.charAt(0).toUpperCase() + a.ask_type.slice(1)
+                          : ""}: {a?.question || a?.prompt || a?.title}
                       </span>
                       {#if a?.options}
                         <span class="text-xs text-textMuted">Choices: {a.options.join(", ")}</span>
@@ -2139,8 +2436,7 @@
                   e.preventDefault();
                   handleSendCustomReply();
                 }
-              }}
-            ></textarea>
+              }}></textarea>
             <button
               type="button"
               class="gp-btn"
@@ -2173,7 +2469,7 @@
     min-height: 480px;
     background: var(--mac-fill-surface, rgb(var(--c-surface)));
     color: rgb(var(--c-text));
-    font-size:var(--text-xs);
+    font-size: var(--text-xs);
     border-radius: var(--gp-r-md);
     overflow: hidden;
   }
@@ -2227,7 +2523,7 @@
     padding: 6px 16px;
     background: rgb(var(--c-bg) / 0.5);
     overflow-x: auto;
-    font-size:var(--text-meta);
+    font-size: var(--text-meta);
   }
 
   .lanes-label {
@@ -2368,7 +2664,7 @@
     gap: 3px;
     min-width: 0;
     max-width: 100%;
-    font-size:var(--text-meta);
+    font-size: var(--text-meta);
     color: rgb(var(--c-text-muted));
   }
 
@@ -2381,7 +2677,7 @@
 
   .thread-title {
     margin: 0;
-    font-size:var(--text-xs);
+    font-size: var(--text-xs);
     font-weight: 600;
     line-height: 1.3;
     overflow: hidden;
@@ -2394,7 +2690,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    font-size:var(--text-micro);
+    font-size: var(--text-micro);
     color: rgb(var(--c-text-muted));
   }
 
@@ -2436,7 +2732,7 @@
 
   .detail-title {
     margin: 0 0 6px 0;
-    font-size:var(--text-base);
+    font-size: var(--text-base);
     font-weight: 600;
     overflow-wrap: anywhere;
   }
@@ -2446,7 +2742,7 @@
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
-    font-size:var(--text-meta);
+    font-size: var(--text-meta);
   }
 
   .agent-route {
@@ -2497,12 +2793,12 @@
     align-items: center;
     gap: 6px;
     font-weight: 600;
-    font-size:var(--text-xs);
+    font-size: var(--text-xs);
     color: rgb(var(--c-accent));
   }
 
   .ask-prompt {
-    font-size:var(--text-sm);
+    font-size: var(--text-sm);
     font-weight: 500;
     margin: 0 0 12px 0;
   }
@@ -2534,7 +2830,7 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size:var(--text-xs);
+    font-size: var(--text-xs);
   }
 
   .step-text.checked {
@@ -2558,7 +2854,7 @@
     border-radius: var(--gp-r-xs);
     max-height: 140px;
     overflow: auto;
-    font-size:var(--text-meta);
+    font-size: var(--text-meta);
     margin: 8px 0;
   }
 
@@ -2579,7 +2875,7 @@
     align-items: center;
     gap: 6px;
     margin: 0 0 12px 0;
-    font-size:var(--text-xs);
+    font-size: var(--text-xs);
     font-weight: 600;
     color: rgb(var(--c-text-muted));
   }
@@ -2605,7 +2901,7 @@
     align-items: center;
     flex-wrap: wrap;
     gap: 8px;
-    font-size:var(--text-meta);
+    font-size: var(--text-meta);
     margin-bottom: 4px;
   }
 
@@ -2626,7 +2922,7 @@
   .message-text {
     margin: 0;
     max-width: 110ch;
-    font-size:var(--text-xs);
+    font-size: var(--text-xs);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     line-height: 1.4;
@@ -2652,7 +2948,7 @@
     padding: 8px 16px;
     background: var(--mac-fill-surface-hover, rgb(var(--c-surface-hover)));
     flex-wrap: wrap;
-    font-size:var(--text-meta);
+    font-size: var(--text-meta);
   }
 
   .batch-meta,
@@ -2689,7 +2985,7 @@
     padding: 8px 18px;
     background: rgb(var(--c-bg) / 0.5);
     flex-wrap: wrap;
-    font-size:var(--text-meta);
+    font-size: var(--text-meta);
   }
 
   .kickoff-label {

@@ -9,29 +9,16 @@ import {
 } from "../terminal/viewControls";
 import { SESSION_TYPES, type SessionKind } from "../terminal/tabs";
 import { setSignalledAsksForReader } from "../terminal/sessionActivity";
-import {
-  isGraphWidthMode,
-  type GraphWidthMode,
-} from "../graph/graphLayout";
+import { isGraphWidthMode, type GraphWidthMode } from "../graph/graphLayout";
 import { VIEW_TABS, type ViewTab } from "../repos/persist";
 import { isRefScope, type RefScope } from "../graph/refScope";
 import { sanitizeHiddenSections, sanitizeHiddenViews } from "../views/viewVisibility";
 import { sanitizeViewOrder } from "../views/viewNav";
 import type { GlobalSurfaceName } from "../features/catalog";
 import { isStatusBarMode, type StatusBarMode } from "../ui/statusBarMode";
-import {
-  isDiagnosticsButtonMode,
-  type DiagnosticsButtonMode,
-} from "../ui/diagnosticsButton";
-import {
-  installHeaderLabels,
-  readHeaderLabelMode,
-  type HeaderLabelMode,
-} from "../ui/headerLabels";
-import {
-  clampTerminalDockHeight,
-  TERMINAL_DOCK_DEFAULT_HEIGHT,
-} from "../terminal/dockMetrics";
+import { isDiagnosticsButtonMode, type DiagnosticsButtonMode } from "../ui/diagnosticsButton";
+import { installHeaderLabels, readHeaderLabelMode, type HeaderLabelMode } from "../ui/headerLabels";
+import { clampTerminalDockHeight, TERMINAL_DOCK_DEFAULT_HEIGHT } from "../terminal/dockMetrics";
 import { clampPaneHeight, COMMIT_PANE_BOUNDS } from "../ui/paneHeight";
 import { DEFAULT_ACCENT, isAccentId, type AccentId } from "../ui/accents";
 import {
@@ -47,7 +34,12 @@ import type { Appearance } from "../ui/color/derive";
 import { densityFromLegacy, type Density } from "../ui/appearance/density";
 import type { GitPulseTheme } from "../ui/appearance/themeSchema";
 import type { BackdropId } from "../ui/appearance/backdrops";
-import { clearThemePatch, presetPatch, themeSelectionPatch, type ThemePreset } from "../ui/appearance/presets";
+import {
+  clearThemePatch,
+  presetPatch,
+  themeSelectionPatch,
+  type ThemePreset,
+} from "../ui/appearance/presets";
 import type { BrandLogoPalette, BrandLogoStyle } from "../ui/appearance/brandLogo";
 import { syncBrandLogoStore } from "../ui/appearance/brandLogoStore";
 import { withSavedTheme, withoutSavedTheme, type SaveOutcome } from "../ui/appearance/savedThemes";
@@ -83,7 +75,10 @@ import {
   type TaskDensity,
 } from "../ui/taskView";
 import type { TaskStatus } from "../workbench/vocabulary";
-import { sanitizeHiddenRepositories, toggleHiddenRepository } from "../workbench/taskHiddenRepositories";
+import {
+  sanitizeHiddenRepositories,
+  toggleHiddenRepository,
+} from "../workbench/taskHiddenRepositories";
 import {
   DEFAULT_TASK_REPOSITORY_SORT,
   isTaskRepositorySort,
@@ -103,7 +98,12 @@ import {
   type TaskOrder,
   type TaskViewSnapshot,
 } from "../ui/taskBoardViews";
-import { defaultHandoff, reconcileHandoff, sanitizeHandoff, type HandoffSettings } from "../workbench/taskHandoff";
+import {
+  defaultHandoff,
+  reconcileHandoff,
+  sanitizeHandoff,
+  type HandoffSettings,
+} from "../workbench/taskHandoff";
 import type { CodePercentageMode } from "../language/barStats";
 import {
   DEFAULT_EDITOR_CHOICE,
@@ -524,12 +524,7 @@ export interface InterfacePrefs extends AppearancePrefs {
 export type SidebarSide = "left" | "right";
 export type TerminalDockPosition = "bottom" | "right";
 export type StatusBarWidgetId =
-  | "language"
-  | "cadence"
-  | "host_load"
-  | "manvi"
-  | "palette"
-  | "shortcuts";
+  "language" | "cadence" | "host_load" | "manvi" | "palette" | "shortcuts";
 
 export interface SavedInterfaceProfile {
   readonly id: string;
@@ -578,7 +573,13 @@ function sanitizeKeymapOverrides(value: unknown): Record<string, string> {
   const result: Record<string, string> = {};
   let count = 0;
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (typeof k === "string" && k.length > 0 && k.length <= 80 && typeof v === "string" && v.length <= 64) {
+    if (
+      typeof k === "string" &&
+      k.length > 0 &&
+      k.length <= 80 &&
+      typeof v === "string" &&
+      v.length <= 64
+    ) {
       result[k] = v;
       count += 1;
       if (count >= 128) break;
@@ -605,7 +606,8 @@ function sanitizeSavedProfiles(value: unknown): SavedInterfaceProfile[] {
         id: obj.id.slice(0, 64),
         name: obj.name.slice(0, 80),
         schema: "waylode-profile/1",
-        createdAt: typeof obj.createdAt === "number" && Number.isFinite(obj.createdAt) ? obj.createdAt : 0,
+        createdAt:
+          typeof obj.createdAt === "number" && Number.isFinite(obj.createdAt) ? obj.createdAt : 0,
         payload: { ...(obj.payload as Record<string, unknown>) },
       });
       if (result.length >= 24) break;
@@ -911,18 +913,11 @@ function readPrefs(): InterfacePrefs {
       branchRowLayoutRev: BRANCH_ROW_LAYOUT_REV,
       diffLayout: isDiffLayout(parsed.diffLayout) ? parsed.diffLayout : DEFAULTS.diffLayout,
       diffWordWrap: bool(parsed.diffWordWrap, DEFAULTS.diffWordWrap),
-      diffSyntaxHighlight: bool(
-        parsed.diffSyntaxHighlight,
-        DEFAULTS.diffSyntaxHighlight,
-      ),
-      diffIgnoreWhitespace: bool(
-        parsed.diffIgnoreWhitespace,
-        DEFAULTS.diffIgnoreWhitespace,
-      ),
+      diffSyntaxHighlight: bool(parsed.diffSyntaxHighlight, DEFAULTS.diffSyntaxHighlight),
+      diffIgnoreWhitespace: bool(parsed.diffIgnoreWhitespace, DEFAULTS.diffIgnoreWhitespace),
       tabWidth: isTabWidth(parsed.tabWidth) ? parsed.tabWidth : DEFAULTS.tabWidth,
       showLanguageBar: bool(parsed.showLanguageBar, DEFAULTS.showLanguageBar),
-      codePercentageMode:
-        parsed.codePercentageMode === "all" ? "all" : "code-only",
+      codePercentageMode: parsed.codePercentageMode === "all" ? "all" : "code-only",
       showHarnessBadges: bool(parsed.showHarnessBadges, DEFAULTS.showHarnessBadges),
       showGraphAvatars: bool(parsed.showGraphAvatars, DEFAULTS.showGraphAvatars),
       showGithubAvatars: bool(parsed.showGithubAvatars, DEFAULTS.showGithubAvatars),
@@ -944,8 +939,14 @@ function readPrefs(): InterfacePrefs {
         : DEFAULTS.statusBarMode,
       autoHideRepoTabs: bool(parsed.autoHideRepoTabs, DEFAULTS.autoHideRepoTabs),
       stackWorktreeTabs: bool(parsed.stackWorktreeTabs, DEFAULTS.stackWorktreeTabs),
-      collapseInactiveGroupTabs: bool(parsed.collapseInactiveGroupTabs, DEFAULTS.collapseInactiveGroupTabs),
-      collapseInactiveIncludeShells: bool(parsed.collapseInactiveIncludeShells, DEFAULTS.collapseInactiveIncludeShells),
+      collapseInactiveGroupTabs: bool(
+        parsed.collapseInactiveGroupTabs,
+        DEFAULTS.collapseInactiveGroupTabs,
+      ),
+      collapseInactiveIncludeShells: bool(
+        parsed.collapseInactiveIncludeShells,
+        DEFAULTS.collapseInactiveIncludeShells,
+      ),
       showStatusIcon: parsed.showStatusIcon === true,
       hideDockWhenClosed: bool(parsed.hideDockWhenClosed, DEFAULTS.hideDockWhenClosed),
       statusIconCounts: parsed.statusIconCounts === true,
@@ -953,16 +954,26 @@ function readPrefs(): InterfacePrefs {
         ? parsed.diagnosticsButton
         : DEFAULTS.diagnosticsButton,
       headerLabels: readHeaderLabelMode(parsed, DEFAULTS.headerLabels),
-      globalSurface: parsed.globalSurface === "tasks" || parsed.globalSurface === "fleet" || parsed.globalSurface === "agents" || parsed.globalSurface === "repository"
-        ? parsed.globalSurface
-        : parsed.fleetOpen === true ? "fleet" : "repository",
+      globalSurface:
+        parsed.globalSurface === "tasks" ||
+        parsed.globalSurface === "fleet" ||
+        parsed.globalSurface === "agents" ||
+        parsed.globalSurface === "repository"
+          ? parsed.globalSurface
+          : parsed.fleetOpen === true
+            ? "fleet"
+            : "repository",
       fleetPulseOpen: bool(parsed.fleetPulseOpen, DEFAULTS.fleetPulseOpen),
       fleetHiddenColumns: columnKeys(parsed.fleetHiddenColumns, DEFAULTS.fleetHiddenColumns),
       fleetCompact: bool(parsed.fleetCompact, DEFAULTS.fleetCompact),
       agentsHiddenColumns: columnKeys(parsed.agentsHiddenColumns, DEFAULTS.agentsHiddenColumns),
       agentsCompact: bool(parsed.agentsCompact, DEFAULTS.agentsCompact),
-      agentsFilter: isAgentFilter(parsed.agentsFilter) ? parsed.agentsFilter : DEFAULTS.agentsFilter,
-      agentsGroupByRepo: isAgentGroupMode(parsed.agentsGroupByRepo) ? parsed.agentsGroupByRepo : DEFAULTS.agentsGroupByRepo,
+      agentsFilter: isAgentFilter(parsed.agentsFilter)
+        ? parsed.agentsFilter
+        : DEFAULTS.agentsFilter,
+      agentsGroupByRepo: isAgentGroupMode(parsed.agentsGroupByRepo)
+        ? parsed.agentsGroupByRepo
+        : DEFAULTS.agentsGroupByRepo,
       taskLayout: isBoardLayout(parsed.taskLayout) ? parsed.taskLayout : DEFAULTS.taskLayout,
       taskDensity: isTaskDensity(parsed.taskDensity) ? parsed.taskDensity : DEFAULTS.taskDensity,
       // Both sanitizers bound and normalize the stored array; neither can
@@ -985,8 +996,14 @@ function readPrefs(): InterfacePrefs {
       // build cannot read must not be the one that spends a model call.
       taskQuickAddAssist: bool(parsed.taskQuickAddAssist, DEFAULTS.taskQuickAddAssist),
       taskHandoff: sanitizeHandoff(parsed.taskHandoff),
-      terminalFontSize: typeof parsed.terminalFontSize === "number" ? clampTerminalFontSize(parsed.terminalFontSize) : TERMINAL_FONT_DEFAULT,
-      terminalScrollback: clampTerminalScrollback(parsed.terminalScrollback, TERMINAL_SCROLLBACK_DEFAULT),
+      terminalFontSize:
+        typeof parsed.terminalFontSize === "number"
+          ? clampTerminalFontSize(parsed.terminalFontSize)
+          : TERMINAL_FONT_DEFAULT,
+      terminalScrollback: clampTerminalScrollback(
+        parsed.terminalScrollback,
+        TERMINAL_SCROLLBACK_DEFAULT,
+      ),
       terminalAgentScrollback: clampTerminalScrollback(
         parsed.terminalAgentScrollback,
         TERMINAL_AGENT_SCROLLBACK_DEFAULT,
@@ -997,7 +1014,9 @@ function readPrefs(): InterfacePrefs {
       terminalGpu: bool(parsed.terminalGpu, DEFAULTS.terminalGpu),
       terminalCopyOnSelect: bool(parsed.terminalCopyOnSelect, DEFAULTS.terminalCopyOnSelect),
       terminalAgentComposer: bool(parsed.terminalAgentComposer, DEFAULTS.terminalAgentComposer),
-      terminalLauncher: SESSION_TYPES.find((launcher) => launcher.kind === parsed.terminalLauncher)?.kind ?? "shell",
+      terminalLauncher:
+        SESSION_TYPES.find((launcher) => launcher.kind === parsed.terminalLauncher)?.kind ??
+        "shell",
       // Clamped on read, not just on write: a height persisted by another
       // build (or hand-edited) must not be able to render a dock too small
       // to grab or tall enough to swallow the view.
@@ -1024,10 +1043,7 @@ function readPrefs(): InterfacePrefs {
       // Missing key follows the default (on). Only an explicit false
       // disables launch scans; a corrupt value does not quietly opt out
       // of a check the Health panel still offers by hand.
-      autoScanGithubAlerts: bool(
-        parsed.autoScanGithubAlerts,
-        DEFAULTS.autoScanGithubAlerts,
-      ),
+      autoScanGithubAlerts: bool(parsed.autoScanGithubAlerts, DEFAULTS.autoScanGithubAlerts),
       bellAsksForReader: migrateBellAsksForReader(
         parsed.bellAsksForReader,
         parsed.bellAsksForReaderRev,
@@ -1128,9 +1144,7 @@ function createInterfaceStore() {
    * every subscriber on each pointer move.
    */
   function patch(
-    changes:
-      | Partial<InterfacePrefs>
-      | ((prefs: InterfacePrefs) => Partial<InterfacePrefs>),
+    changes: Partial<InterfacePrefs> | ((prefs: InterfacePrefs) => Partial<InterfacePrefs>),
   ) {
     const partial = typeof changes === "function" ? changes(current) : changes;
     const keys = Object.keys(partial) as (keyof InterfacePrefs)[];
@@ -1159,7 +1173,8 @@ function createInterfaceStore() {
     /** Sets one appearance's intensity; the other keeps its own. */
     setMaterialIntensity: (theme: Appearance, intensity: number) =>
       patch((prefs) => ({ materialIntensity: { ...prefs.materialIntensity, [theme]: intensity } })),
-    setFloatBlur: (px: number) => patch({ floatBlur: Math.round(Math.min(FLOAT_BLUR_MAX, Math.max(0, px))) }),
+    setFloatBlur: (px: number) =>
+      patch({ floatBlur: Math.round(Math.min(FLOAT_BLUR_MAX, Math.max(0, px))) }),
     setFieldLevel: (level: FieldLevel) => patch({ fieldLevel: level }),
     setFieldHue: (degrees: number) => patch({ fieldHue: degrees }),
     setReduceTransparency: (reduce: boolean) => patch({ reduceTransparency: reduce }),
@@ -1236,22 +1251,22 @@ function createInterfaceStore() {
     setShowGithubAvatars: (show: boolean) => patch({ showGithubAvatars: show }),
     setGraphWidthMode: (mode: GraphWidthMode) => patch({ graphWidthMode: mode }),
     setGraphRefScope: (scope: RefScope) => patch({ graphRefScope: scope }),
-    toggleGraphAvatars: () =>
-      patch((prefs) => ({ showGraphAvatars: !prefs.showGraphAvatars })),
+    toggleGraphAvatars: () => patch((prefs) => ({ showGraphAvatars: !prefs.showGraphAvatars })),
     setStatusBarMode: (mode: StatusBarMode) => patch({ statusBarMode: mode }),
     setShowStatusIcon: (show: boolean) => patch({ showStatusIcon: show }),
     setHideDockWhenClosed: (hide: boolean) => patch({ hideDockWhenClosed: hide }),
     setStatusIconCounts: (show: boolean) => patch({ statusIconCounts: show }),
     setAutoHideRepoTabs: (hide: boolean) => patch({ autoHideRepoTabs: hide }),
     setStackWorktreeTabs: (stack: boolean) => patch({ stackWorktreeTabs: stack }),
-    setCollapseInactiveGroupTabs: (collapse: boolean) => patch({ collapseInactiveGroupTabs: collapse }),
+    setCollapseInactiveGroupTabs: (collapse: boolean) =>
+      patch({ collapseInactiveGroupTabs: collapse }),
     toggleCollapseInactiveGroupTabs: () =>
       patch((prefs) => ({ collapseInactiveGroupTabs: !prefs.collapseInactiveGroupTabs })),
-    setCollapseInactiveIncludeShells: (include: boolean) => patch({ collapseInactiveIncludeShells: include }),
+    setCollapseInactiveIncludeShells: (include: boolean) =>
+      patch({ collapseInactiveIncludeShells: include }),
     toggleCollapseInactiveIncludeShells: () =>
       patch((prefs) => ({ collapseInactiveIncludeShells: !prefs.collapseInactiveIncludeShells })),
-    setDiagnosticsButton: (mode: DiagnosticsButtonMode) =>
-      patch({ diagnosticsButton: mode }),
+    setDiagnosticsButton: (mode: DiagnosticsButtonMode) => patch({ diagnosticsButton: mode }),
     setHeaderLabels: (mode: HeaderLabelMode) => patch({ headerLabels: mode }),
     /** Adds or removes one view from the header's hidden list. */
     setViewHidden: (view: ViewTab, hidden: boolean) =>
@@ -1268,11 +1283,13 @@ function createInterfaceStore() {
     zoomOut: () => patch((prefs) => ({ uiFontScale: clampScale(prefs.uiFontScale - 0.05) })),
     resetZoom: () => patch({ uiFontScale: DEFAULTS.uiFontScale }),
     setAutoRunCoverage: (enabled: boolean) => patch({ autoRunCoverage: enabled }),
-    setAutoScanGithubAlerts: (enabled: boolean) =>
-      patch({ autoScanGithubAlerts: enabled }),
+    setAutoScanGithubAlerts: (enabled: boolean) => patch({ autoScanGithubAlerts: enabled }),
     setGlobalSurface: (globalSurface: GlobalSurface) => patch({ globalSurface }),
     setFleetOpen: (open: boolean) => patch({ globalSurface: open ? "fleet" : "repository" }),
-    toggleFleet: () => patch((prefs) => ({ globalSurface: prefs.globalSurface === "fleet" ? "repository" : "fleet" })),
+    toggleFleet: () =>
+      patch((prefs) => ({
+        globalSurface: prefs.globalSurface === "fleet" ? "repository" : "fleet",
+      })),
     setTasksOpen: (open: boolean) => patch({ globalSurface: open ? "tasks" : "repository" }),
     toggleFleetPulse: () => patch((prefs) => ({ fleetPulseOpen: !prefs.fleetPulseOpen })),
     toggleFleetColumn: (key: string) =>
@@ -1299,11 +1316,15 @@ function createInterfaceStore() {
     setTaskDensity: (taskDensity: TaskDensity) => patch({ taskDensity }),
     /** Adds or removes one status column; never hides the last visible one. */
     toggleTaskColumn: (status: TaskStatus) =>
-      patch((prefs) => ({ taskHiddenColumns: toggleHiddenStatus(prefs.taskHiddenColumns, status) })),
+      patch((prefs) => ({
+        taskHiddenColumns: toggleHiddenStatus(prefs.taskHiddenColumns, status),
+      })),
     showAllTaskColumns: () => patch({ taskHiddenColumns: [] }),
     /** Hides one repository's tasks from the global and workspace boards, or shows them again. */
     toggleTaskRepositoryHidden: (repositoryId: string) =>
-      patch((prefs) => ({ taskHiddenRepositories: toggleHiddenRepository(prefs.taskHiddenRepositories, repositoryId) })),
+      patch((prefs) => ({
+        taskHiddenRepositories: toggleHiddenRepository(prefs.taskHiddenRepositories, repositoryId),
+      })),
     showAllTaskRepositories: () => patch({ taskHiddenRepositories: [] }),
     setTaskCardFields: (fields: readonly TaskCardField[]) =>
       patch({ taskCardFields: sanitizeCardFields([...fields]) }),
@@ -1316,7 +1337,8 @@ function createInterfaceStore() {
         ),
       })),
     setTaskSwimlane: (lane: Swimlane) => patch({ taskSwimlane: isSwimlane(lane) ? lane : "none" }),
-    setTaskOrder: (order: TaskOrder) => patch({ taskOrder: isTaskOrder(order) ? order : DEFAULTS.taskOrder }),
+    setTaskOrder: (order: TaskOrder) =>
+      patch({ taskOrder: isTaskOrder(order) ? order : DEFAULTS.taskOrder }),
     /** A column's work-in-progress limit on one board; null removes it. */
     setTaskWipLimit: (board: string, status: TaskStatus, limit: number | null) =>
       patch((prefs) => ({ taskBoards: setWipLimit(prefs.taskBoards, board, status, limit) })),
@@ -1324,7 +1346,12 @@ function createInterfaceStore() {
      * Save the board's current view under a name, or replace the view of
      * that name. The result says what happened, including a refusal.
      */
-    saveTaskView: (board: string, name: string, snapshot: TaskViewSnapshot, newId: () => string): SaveViewResult => {
+    saveTaskView: (
+      board: string,
+      name: string,
+      snapshot: TaskViewSnapshot,
+      newId: () => string,
+    ): SaveViewResult => {
       let result: SaveViewResult = { ok: false, reason: "The view was not saved." };
       patch((prefs) => {
         result = saveView(prefs.taskBoards, board, name, snapshot, newId);
@@ -1347,7 +1374,9 @@ function createInterfaceStore() {
     setTaskShowArchivedWorkspaces: (show: boolean) => patch({ taskShowArchivedWorkspaces: show }),
     setTaskNavigatorCollapsed: (collapsed: boolean) => patch({ taskNavigatorCollapsed: collapsed }),
     setTaskRepositorySort: (sort: TaskRepositorySort) =>
-      patch({ taskRepositorySort: isTaskRepositorySort(sort) ? sort : DEFAULTS.taskRepositorySort }),
+      patch({
+        taskRepositorySort: isTaskRepositorySort(sort) ? sort : DEFAULTS.taskRepositorySort,
+      }),
     setTaskQuickAddAssist: (assist: boolean) => patch({ taskQuickAddAssist: assist }),
     /**
      * Remembers the last handoff a reader chose.
@@ -1381,14 +1410,17 @@ function createInterfaceStore() {
     setTerminalScrollback: (rows: number) =>
       patch({ terminalScrollback: clampTerminalScrollback(rows, TERMINAL_SCROLLBACK_DEFAULT) }),
     setTerminalAgentScrollback: (rows: number) =>
-      patch({ terminalAgentScrollback: clampTerminalScrollback(rows, TERMINAL_AGENT_SCROLLBACK_DEFAULT) }),
+      patch({
+        terminalAgentScrollback: clampTerminalScrollback(rows, TERMINAL_AGENT_SCROLLBACK_DEFAULT),
+      }),
     setTerminalScreenReader: (on: boolean) => patch({ terminalScreenReader: on }),
     setTerminalOptionAsMeta: (on: boolean) => patch({ terminalOptionAsMeta: on }),
     setTerminalSmoothWheel: (on: boolean) => patch({ terminalSmoothWheel: on }),
     setTerminalGpu: (on: boolean) => patch({ terminalGpu: on }),
     setTerminalCopyOnSelect: (on: boolean) => patch({ terminalCopyOnSelect: on }),
     setTerminalAgentComposer: (on: boolean) => patch({ terminalAgentComposer: on }),
-    setTerminalLauncher: (launcher: SessionKind) => patch({ terminalLauncher: SESSION_TYPES.find((l) => l.kind === launcher)?.kind ?? "shell" }),
+    setTerminalLauncher: (launcher: SessionKind) =>
+      patch({ terminalLauncher: SESSION_TYPES.find((l) => l.kind === launcher)?.kind ?? "shell" }),
     setTerminalDockHeight: (px: number) =>
       patch({ terminalDockHeight: clampTerminalDockHeight(px) }),
     setCommitPaneHeight: (px: number) =>
@@ -1421,7 +1453,8 @@ function createInterfaceStore() {
       patch((prefs) => ({ seenCoachMarks: { ...prefs.seenCoachMarks, [id]: true } })),
     resetCoachMarks: () => patch({ seenCoachMarks: {} }),
     setBellAsksForReader: (on: boolean) => patch({ bellAsksForReader: on }),
-    setWatchScope: (scope: WatchScope) => patch({ watchScope: isWatchScope(scope) ? scope : "narrow" }),
+    setWatchScope: (scope: WatchScope) =>
+      patch({ watchScope: isWatchScope(scope) ? scope : "narrow" }),
     setPreferredEditor: (editor: EditorChoice) =>
       patch({ preferredEditor: normalizeEditorChoice(editor) }),
     setSectionHidden: (view: ViewTab, section: string, hidden: boolean) =>

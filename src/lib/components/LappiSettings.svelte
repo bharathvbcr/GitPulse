@@ -77,7 +77,9 @@
     onchange={(next) => void save({ ...view.settings, record_caller_data: next })}
   />
   {#if view.collect_forced_off}
-    <p class="text-textMuted" data-testid="lappi-collect-off">LAPPI_COLLECT=0 is set, so nothing is recorded.</p>
+    <p class="text-textMuted" data-testid="lappi-collect-off">
+      LAPPI_COLLECT=0 is set, so nothing is recorded.
+    </p>
   {/if}
   {#if view.store}
     <p class="text-textMuted" data-testid="lappi-store-status">
@@ -88,6 +90,13 @@
   {/if}
   {#if error}
     <p class="text-warn" role="alert">{error}</p>
-    <button type="button" class="gp-btn text-meta px-2 py-0.5" disabled={busy} onclick={() => loader.retry()}>Try again</button>
+    <button
+      type="button"
+      class="gp-btn text-meta px-2 py-0.5"
+      disabled={busy}
+      onclick={() => loader.retry()}
+    >
+      Try again
+    </button>
   {/if}
 </div>

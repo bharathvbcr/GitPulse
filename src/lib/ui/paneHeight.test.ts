@@ -72,7 +72,14 @@ describe("startPaneDrag", () => {
   }
   function pointerDown(target: EventTarget, init: { button?: number; clientY?: number } = {}) {
     const preventDefault = vi.fn();
-    const event = { button: 0, clientY: 500, pointerId: 7, currentTarget: target, preventDefault, ...init };
+    const event = {
+      button: 0,
+      clientY: 500,
+      pointerId: 7,
+      currentTarget: target,
+      preventDefault,
+      ...init,
+    };
     return { event: event as unknown as PointerEvent, preventDefault };
   }
   function fire(target: EventTarget, type: string, clientY = 0) {
@@ -109,19 +116,22 @@ describe("startPaneDrag", () => {
     expect(handlers.onEnd).not.toHaveBeenCalled();
   });
 
-  it.each(["pointerup", "pointercancel"])("ends once on %s, releases capture and stops listening", (type) => {
-    const target = handle();
-    const { event } = pointerDown(target);
-    const handlers = { onHeight: vi.fn(), onEnd: vi.fn() };
-    startPaneDrag(event, 300, BOUNDS, handlers);
-    fire(target, type);
-    expect(handlers.onEnd).toHaveBeenCalledOnce();
-    expect(target.releasePointerCapture).toHaveBeenCalledWith(7);
-    handlers.onHeight.mockClear();
-    fire(target, "pointermove", 0);
-    fire(target, "pointerup");
-    fire(target, "pointercancel");
-    expect(handlers.onHeight).not.toHaveBeenCalled();
-    expect(handlers.onEnd).toHaveBeenCalledOnce();
-  });
+  it.each(["pointerup", "pointercancel"])(
+    "ends once on %s, releases capture and stops listening",
+    (type) => {
+      const target = handle();
+      const { event } = pointerDown(target);
+      const handlers = { onHeight: vi.fn(), onEnd: vi.fn() };
+      startPaneDrag(event, 300, BOUNDS, handlers);
+      fire(target, type);
+      expect(handlers.onEnd).toHaveBeenCalledOnce();
+      expect(target.releasePointerCapture).toHaveBeenCalledWith(7);
+      handlers.onHeight.mockClear();
+      fire(target, "pointermove", 0);
+      fire(target, "pointerup");
+      fire(target, "pointercancel");
+      expect(handlers.onHeight).not.toHaveBeenCalled();
+      expect(handlers.onEnd).toHaveBeenCalledOnce();
+    },
+  );
 });

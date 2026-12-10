@@ -1,11 +1,32 @@
 import { parse } from "svelte/compiler";
 import {
-  createSourceFile, forEachChild, isArrayBindingPattern, isAsExpression, isBinaryExpression,
-  isCallExpression, isCaseClause, isCatchClause, isElementAccessExpression, isIdentifier,
-  isNewExpression, isNoSubstitutionTemplateLiteral, isNonNullExpression, isObjectBindingPattern,
-  isParenthesizedExpression, isPropertyAccessExpression, isRegularExpressionLiteral,
-  isStringLiteral, isSwitchStatement, isTemplateExpression, isVariableDeclaration, ScriptTarget,
-  SyntaxKind, type BindingName, type Expression, type Node, type SourceFile,
+  createSourceFile,
+  forEachChild,
+  isArrayBindingPattern,
+  isAsExpression,
+  isBinaryExpression,
+  isCallExpression,
+  isCaseClause,
+  isCatchClause,
+  isElementAccessExpression,
+  isIdentifier,
+  isNewExpression,
+  isNoSubstitutionTemplateLiteral,
+  isNonNullExpression,
+  isObjectBindingPattern,
+  isParenthesizedExpression,
+  isPropertyAccessExpression,
+  isRegularExpressionLiteral,
+  isStringLiteral,
+  isSwitchStatement,
+  isTemplateExpression,
+  isVariableDeclaration,
+  ScriptTarget,
+  SyntaxKind,
+  type BindingName,
+  type Expression,
+  type Node,
+  type SourceFile,
 } from "typescript";
 
 /**
@@ -41,13 +62,37 @@ export interface ClassifierMatch {
 }
 
 const SEARCH = new Set([
-  "includes", "startsWith", "endsWith", "indexOf", "lastIndexOf", "match", "matchAll",
-  "test", "exec", "search", "split",
+  "includes",
+  "startsWith",
+  "endsWith",
+  "indexOf",
+  "lastIndexOf",
+  "match",
+  "matchAll",
+  "test",
+  "exec",
+  "search",
+  "split",
 ]);
 /** Methods whose result is still the error's text (or a piece of it). */
 const STRING_PRESERVING = new Set([
-  "toLowerCase", "toUpperCase", "trim", "trimStart", "trimEnd", "toString", "slice", "substring",
-  "substr", "replace", "replaceAll", "normalize", "split", "at", "padStart", "padEnd", "concat",
+  "toLowerCase",
+  "toUpperCase",
+  "trim",
+  "trimStart",
+  "trimEnd",
+  "toString",
+  "slice",
+  "substring",
+  "substr",
+  "replace",
+  "replaceAll",
+  "normalize",
+  "split",
+  "at",
+  "padStart",
+  "padEnd",
+  "concat",
 ]);
 const MESSAGE_NAMED =
   /^(err|error|e|cause|message|msg|rejection|failure)$|^(err|error)[A-Z]\w*$|(Error|Message|Msg|Failure)$/;
@@ -59,7 +104,11 @@ const MIN_PHRASE = 12;
 function unwrap(node: Node): Node {
   let current = node;
   for (;;) {
-    if (isParenthesizedExpression(current) || isNonNullExpression(current) || isAsExpression(current)) {
+    if (
+      isParenthesizedExpression(current) ||
+      isNonNullExpression(current) ||
+      isAsExpression(current)
+    ) {
       current = current.expression;
     } else return current;
   }
@@ -77,9 +126,12 @@ function bindingNames(name: BindingName, out: string[], onlyProperty?: string): 
     out.push(name.text);
   } else if (isObjectBindingPattern(name)) {
     for (const element of name.elements) {
-      const property = element.propertyName && isIdentifier(element.propertyName)
-        ? element.propertyName.text
-        : isIdentifier(element.name) ? element.name.text : undefined;
+      const property =
+        element.propertyName && isIdentifier(element.propertyName)
+          ? element.propertyName.text
+          : isIdentifier(element.name)
+            ? element.name.text
+            : undefined;
       if (onlyProperty === undefined || property === onlyProperty) bindingNames(element.name, out);
     }
   } else if (isArrayBindingPattern(name)) {
@@ -95,11 +147,13 @@ export function classifierMatches(file: string, source: string): ClassifierMatch
   let script = source;
   if (file.endsWith(".svelte")) {
     const component = parse(source, { modern: true, filename: file });
-    script = [component.module, component.instance].flatMap((block) => {
-      if (!block) return [];
-      const content = block.content as unknown as { start: number; end: number };
-      return [source.slice(content.start, content.end)];
-    }).join("\n");
+    script = [component.module, component.instance]
+      .flatMap((block) => {
+        if (!block) return [];
+        const content = block.content as unknown as { start: number; end: number };
+        return [source.slice(content.start, content.end)];
+      })
+      .join("\n");
   }
   const parsed = createSourceFile(file, script, ScriptTarget.Latest, true);
 
@@ -111,10 +165,14 @@ export function classifierMatches(file: string, source: string): ClassifierMatch
     const node = unwrap(expression);
     if (isIdentifier(node)) return tainted.has(node.text) || MESSAGE_NAMED.test(node.text);
     if (isPropertyAccessExpression(node)) {
-      return node.name.text === "message" || (MESSAGE_NAMED.test(node.name.text) && derives(node.expression));
+      return (
+        node.name.text === "message" ||
+        (MESSAGE_NAMED.test(node.name.text) && derives(node.expression))
+      );
     }
     if (isElementAccessExpression(node)) return derives(node.expression);
-    if (isTemplateExpression(node)) return node.templateSpans.some((span) => derives(span.expression));
+    if (isTemplateExpression(node))
+      return node.templateSpans.some((span) => derives(span.expression));
     if (isBinaryExpression(node)) {
       const operator = node.operatorToken.kind;
       if (operator === SyntaxKind.QuestionQuestionToken || operator === SyntaxKind.BarBarToken) {
@@ -125,8 +183,15 @@ export function classifierMatches(file: string, source: string): ClassifierMatch
     }
     if (isCallExpression(node)) {
       const callee = unwrap(node.expression);
-      if (isIdentifier(callee) && (callee.text === "String" || callee.text === "formatError" || callee.text === "formatErrorRaw")) return true;
-      if (isPropertyAccessExpression(callee) && STRING_PRESERVING.has(callee.name.text)) return derives(callee.expression);
+      if (
+        isIdentifier(callee) &&
+        (callee.text === "String" ||
+          callee.text === "formatError" ||
+          callee.text === "formatErrorRaw")
+      )
+        return true;
+      if (isPropertyAccessExpression(callee) && STRING_PRESERVING.has(callee.name.text))
+        return derives(callee.expression);
     }
     return false;
   };
@@ -142,7 +207,11 @@ export function classifierMatches(file: string, source: string): ClassifierMatch
       bindingNames(declaration.name, names);
     }
     let changed = false;
-    for (const name of names) if (!tainted.has(name)) { tainted.add(name); changed = true; }
+    for (const name of names)
+      if (!tainted.has(name)) {
+        tainted.add(name);
+        changed = true;
+      }
     return changed;
   };
   const seed = (node: Node): void => {
@@ -165,7 +234,9 @@ export function classifierMatches(file: string, source: string): ClassifierMatch
   }
 
   const phrase = (literal: string | null): boolean =>
-    literal !== null && literal.length >= MIN_PHRASE && (SENTENCE.test(literal) || MARKER.test(literal));
+    literal !== null &&
+    literal.length >= MIN_PHRASE &&
+    (SENTENCE.test(literal) || MARKER.test(literal));
   const found: ClassifierMatch[] = [];
   const report = (node: Node, owner: SourceFile): void => {
     const { line } = owner.getLineAndCharacterOfPosition(node.getStart());
@@ -176,7 +247,8 @@ export function classifierMatches(file: string, source: string): ClassifierMatch
   };
   const methodOf = (callee: Node): { method: string; receiver: Node | null } | null => {
     const target = unwrap(callee);
-    if (isPropertyAccessExpression(target)) return { method: target.name.text, receiver: target.expression };
+    if (isPropertyAccessExpression(target))
+      return { method: target.name.text, receiver: target.expression };
     if (isElementAccessExpression(target)) {
       const key = literalText(target.argumentExpression);
       return key === null ? null : { method: key, receiver: target.expression };
@@ -197,40 +269,47 @@ export function classifierMatches(file: string, source: string): ClassifierMatch
     const inner = unwrap(node);
     if (!isCallExpression(inner)) return false;
     const callee = unwrap(inner.expression);
-    return isPropertyAccessExpression(callee)
-      && (callee.name.text === "replace" || callee.name.text === "replaceAll")
-      && derives(callee.expression);
+    return (
+      isPropertyAccessExpression(callee) &&
+      (callee.name.text === "replace" || callee.name.text === "replaceAll") &&
+      derives(callee.expression)
+    );
   };
-  const isEmpty = (node: Node): boolean => literalText(node) === "" && !isRegularExpressionLiteral(unwrap(node));
+  const isEmpty = (node: Node): boolean =>
+    literalText(node) === "" && !isRegularExpressionLiteral(unwrap(node));
   const equalsLiteral = (left: Node, right: Node): boolean =>
-    (classifyingLiteral(right) && derives(left))
-    || (classifyingLiteral(left) && derives(right))
-    || (isEmpty(right) && removesFromText(left))
-    || (isEmpty(left) && removesFromText(right));
+    (classifyingLiteral(right) && derives(left)) ||
+    (classifyingLiteral(left) && derives(right)) ||
+    (isEmpty(right) && removesFromText(left)) ||
+    (isEmpty(left) && removesFromText(right));
 
   const visit = (node: Node): void => {
     if (isCallExpression(node)) {
       const callee = methodOf(node.expression);
       if (callee) {
         const argument = node.arguments[0];
-        const searchesText = SEARCH.has(callee.method)
-          && callee.receiver !== null
-          && (derives(callee.receiver) || phrase(literalText(argument)));
+        const searchesText =
+          SEARCH.has(callee.method) &&
+          callee.receiver !== null &&
+          (derives(callee.receiver) || phrase(literalText(argument)));
         // `RE.test(message)`, `new RegExp(..).exec(message)`: the text is the argument.
-        const regexOnText = (callee.method === "test" || callee.method === "exec")
-          && callee.receiver !== null
-          && argument !== undefined
-          && (derives(argument)
+        const regexOnText =
+          (callee.method === "test" || callee.method === "exec") &&
+          callee.receiver !== null &&
+          argument !== undefined &&
+          (derives(argument) ||
             // A regex that is itself a sentence is a message pattern, whatever it is applied to.
-            || (isRegularExpressionLiteral(unwrap(callee.receiver)) && phrase(literalText(callee.receiver))));
+            (isRegularExpressionLiteral(unwrap(callee.receiver)) &&
+              phrase(literalText(callee.receiver))));
         // `String.prototype.includes.call(message, "...")`.
         const through = callee.receiver === null ? null : unwrap(callee.receiver);
-        const viaCall = callee.method === "call"
-          && through !== null
-          && isPropertyAccessExpression(through)
-          && SEARCH.has(through.name.text)
-          && argument !== undefined
-          && derives(argument);
+        const viaCall =
+          callee.method === "call" &&
+          through !== null &&
+          isPropertyAccessExpression(through) &&
+          SEARCH.has(through.name.text) &&
+          argument !== undefined &&
+          derives(argument);
         // `message.match(re)` and `message.search(re)` are caught by the receiver;
         // `s.match(message)` is not a search of the message.
         if (searchesText || regexOnText || viaCall) report(node, parsed);
@@ -239,13 +318,16 @@ export function classifierMatches(file: string, source: string): ClassifierMatch
       // `new RegExp(...)` alone is not a match; its `.test(...)` call is.
     } else if (isBinaryExpression(node)) {
       const operator = node.operatorToken.kind;
-      const equality = operator === SyntaxKind.EqualsEqualsEqualsToken
-        || operator === SyntaxKind.ExclamationEqualsEqualsToken
-        || operator === SyntaxKind.EqualsEqualsToken
-        || operator === SyntaxKind.ExclamationEqualsToken;
+      const equality =
+        operator === SyntaxKind.EqualsEqualsEqualsToken ||
+        operator === SyntaxKind.ExclamationEqualsEqualsToken ||
+        operator === SyntaxKind.EqualsEqualsToken ||
+        operator === SyntaxKind.ExclamationEqualsToken;
       if (equality && equalsLiteral(node.left, node.right)) report(node, parsed);
     } else if (isSwitchStatement(node) && derives(node.expression)) {
-      const compares = node.caseBlock.clauses.some((clause) => isCaseClause(clause) && literalText(clause.expression) !== null);
+      const compares = node.caseBlock.clauses.some(
+        (clause) => isCaseClause(clause) && literalText(clause.expression) !== null,
+      );
       if (compares) report(node, parsed);
     }
     forEachChild(node, visit);

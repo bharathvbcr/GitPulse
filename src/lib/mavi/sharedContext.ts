@@ -45,11 +45,16 @@ export interface ParsedSharedContext {
 }
 
 const TAG = "shared-context";
-const BLOCK = new RegExp(`^\\s*<${TAG} from="([^"\\n]*)" kind="(summary|transcript)">\\n([\\s\\S]*?)\\n</${TAG}>`);
+const BLOCK = new RegExp(
+  `^\\s*<${TAG} from="([^"\\n]*)" kind="(summary|transcript)">\\n([\\s\\S]*?)\\n</${TAG}>`,
+);
 
 /** A title as an attribute value: one line, no quote or angle bracket, bounded. */
 function attribute(value: string): string {
-  const clean = value.replace(/["<>\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+  const clean = value
+    .replace(/["<>\r\n\t]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   return (clean || "Untitled thread").slice(0, 200);
 }
 
@@ -65,7 +70,9 @@ export function clipSharedText(text: string): string {
   return `${trimmed.slice(0, SHARED_CONTEXT_MAX_CHARS - 1)}…`;
 }
 
-export function formatSharedContext(context: Pick<SharedContext, "fromTitle" | "kind" | "text">): string {
+export function formatSharedContext(
+  context: Pick<SharedContext, "fromTitle" | "kind" | "text">,
+): string {
   return `<${TAG} from="${attribute(context.fromTitle)}" kind="${context.kind}">\n${body(clipSharedText(context.text))}\n</${TAG}>`;
 }
 
@@ -81,14 +88,19 @@ export function composeWithSharedContext(text: string, contexts: readonly Shared
  * Splits a delivered message back into the shares it led with and what the
  * reader wrote. Text that does not start with a block comes back unchanged.
  */
-export function splitSharedContext(text: string): { contexts: ParsedSharedContext[]; body: string } {
+export function splitSharedContext(text: string): {
+  contexts: ParsedSharedContext[];
+  body: string;
+} {
   const contexts: ParsedSharedContext[] = [];
   let rest = text;
   for (let match = BLOCK.exec(rest); match; match = BLOCK.exec(rest)) {
     contexts.push({ fromTitle: match[1]!, kind: match[2] as SharedContextKind, text: match[3]! });
     rest = rest.slice(match[0].length);
   }
-  return contexts.length === 0 ? { contexts, body: text } : { contexts, body: rest.replace(/^\s+/, "") };
+  return contexts.length === 0
+    ? { contexts, body: text }
+    : { contexts, body: rest.replace(/^\s+/, "") };
 }
 
 /** The UTF-8 size the shares add to a message, as the host measures it. */

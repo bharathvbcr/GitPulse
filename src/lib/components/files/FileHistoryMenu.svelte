@@ -111,11 +111,14 @@
 
   function handleListKeydown(event: KeyboardEvent) {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-    const items = [...(listEl?.querySelectorAll<HTMLButtonElement>("button[data-file-history-commit]") ?? [])];
+    const items = [
+      ...(listEl?.querySelectorAll<HTMLButtonElement>("button[data-file-history-commit]") ?? []),
+    ];
     if (items.length === 0) return;
     event.preventDefault();
     const at = items.indexOf(document.activeElement as HTMLButtonElement);
-    const next = event.key === "ArrowDown" ? Math.min(items.length - 1, at + 1) : Math.max(0, at - 1);
+    const next =
+      event.key === "ArrowDown" ? Math.min(items.length - 1, at + 1) : Math.max(0, at - 1);
     items[next]?.focus();
   }
 </script>
@@ -128,7 +131,9 @@
     aria-expanded={open}
     aria-haspopup="true"
     disabled={!repoPath}
-    class="gp-btn px-1.5! text-micro flex items-center gap-1 {open ? 'text-accent bg-accent/15 border-accent!' : 'text-info'}"
+    class="gp-btn px-1.5! text-micro flex items-center gap-1 {open
+      ? 'text-accent bg-accent/15 border-accent!'
+      : 'text-info'}"
     data-size="sm"
     data-file-history-toggle
     title="Previous changes to this file: open one on the Diff page"
@@ -143,7 +148,8 @@
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <div
       use:portal={"body"}
-      use:popover={dismissal} out:popoverExit
+      use:popover={dismissal}
+      out:popoverExit
       bind:this={listEl}
       data-file-history
       class="panel fixed gp-menu gp-pop p-1.5 w-80 flex flex-col gap-0.5"
@@ -158,7 +164,14 @@
         <p class="note" role="status">Reading this file's history…</p>
       {:else if history.status === "error"}
         <p class="note failed" role="alert">Couldn't read this file's history: {history.message}</p>
-        <button type="button" class="gp-btn self-start ml-1.5 mt-1" data-size="sm" onclick={() => void load()}>Try again</button>
+        <button
+          type="button"
+          class="gp-btn self-start ml-1.5 mt-1"
+          data-size="sm"
+          onclick={() => void load()}
+        >
+          Try again
+        </button>
       {:else if history.status === "unsupported"}
         <p class="note" role="status">{history.reason}</p>
       {:else if history.commits.length === 0}
@@ -181,7 +194,9 @@
           </button>
         {/each}
         {#if history.hasMore}
-          <p class="note pt-1">The {history.commits.length} most recent changes. Older ones are in History.</p>
+          <p class="note pt-1">
+            The {history.commits.length} most recent changes. Older ones are in History.
+          </p>
         {/if}
       {/if}
     </div>
@@ -189,13 +204,54 @@
 </div>
 
 <style>
-  .panel{max-height:min(70vh,30rem);overflow:hidden auto}
-  .change{display:flex;flex-direction:column;gap:1px;text-align:left;padding:5px 6px;border-radius:var(--gp-r-sm);min-width:0}
-  .change:hover{background:rgb(var(--c-surface-hover) / 0.7)}
-  .change:focus-visible{outline:2px solid rgb(var(--c-accent));outline-offset:-1px}
-  .meta{display:flex;justify-content:space-between;gap:8px;font-size:var(--text-micro)}
-  .subject{font-size:var(--text-meta);color:rgb(var(--c-text));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .author{font-size:var(--text-micro);color:rgb(var(--c-text-muted));overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .note{margin:0;padding:2px 6px;font-size:var(--text-micro);line-height:1.35;color:rgb(var(--c-text-muted))}
-  .note.failed{color:rgb(var(--c-danger))}
+  .panel {
+    max-height: min(70vh, 30rem);
+    overflow: hidden auto;
+  }
+  .change {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    text-align: left;
+    padding: 5px 6px;
+    border-radius: var(--gp-r-sm);
+    min-width: 0;
+  }
+  .change:hover {
+    background: rgb(var(--c-surface-hover) / 0.7);
+  }
+  .change:focus-visible {
+    outline: 2px solid rgb(var(--c-accent));
+    outline-offset: -1px;
+  }
+  .meta {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: var(--text-micro);
+  }
+  .subject {
+    font-size: var(--text-meta);
+    color: rgb(var(--c-text));
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .author {
+    font-size: var(--text-micro);
+    color: rgb(var(--c-text-muted));
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .note {
+    margin: 0;
+    padding: 2px 6px;
+    font-size: var(--text-micro);
+    line-height: 1.35;
+    color: rgb(var(--c-text-muted));
+  }
+  .note.failed {
+    color: rgb(var(--c-danger));
+  }
 </style>

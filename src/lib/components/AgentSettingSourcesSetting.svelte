@@ -16,7 +16,11 @@
    */
   import { onMount } from "svelte";
   import { AlertTriangle } from "@lucide/svelte";
-  import { agentDefaultsStore, loadAgentDefaults, saveAgentDefaults } from "../stores/agentDefaultsStore";
+  import {
+    agentDefaultsStore,
+    loadAgentDefaults,
+    saveAgentDefaults,
+  } from "../stores/agentDefaultsStore";
   import {
     CLAUDE_SETTING_SOURCES,
     canonicalSettingSources,
@@ -68,7 +72,9 @@
     delete rest.claude_setting_sources;
     busy = true;
     try {
-      await saveAgentDefaults(canonical === undefined ? rest : { ...rest, claude_setting_sources: canonical });
+      await saveAgentDefaults(
+        canonical === undefined ? rest : { ...rest, claude_setting_sources: canonical },
+      );
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -92,9 +98,11 @@
     {/each}
   </div>
   <p class="text-textMuted text-micro leading-snug mt-1" data-testid="agent-setting-sources-note">
-    Which settings files Claude Code loads when Waylode starts it in a terminal, for task runs and new Claude tabs alike.
-    Turning off the repository and local sources stops a repository's own settings from widening an agent's permissions, but also drops that repository's allow-lists and hooks.
-    Instructions in CLAUDE.md are read either way. Managed sessions always load your user settings only.
+    Which settings files Claude Code loads when Waylode starts it in a terminal, for task runs and
+    new Claude tabs alike. Turning off the repository and local sources stops a repository's own
+    settings from widening an agent's permissions, but also drops that repository's allow-lists and
+    hooks. Instructions in CLAUDE.md are read either way. Managed sessions always load your user
+    settings only.
   </p>
   {#if error}
     <div class="flex items-start gap-1.5 text-warn text-micro mt-1.5">

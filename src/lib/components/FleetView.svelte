@@ -12,7 +12,9 @@
   /** The kinds behind that count, named the way the Worktrees panel names them. */
   export function agentKindsTitle(kinds: readonly string[]): string {
     const named = kinds.map(agentKindLabel).filter(Boolean);
-    return named.length ? `Agent checkouts: ${named.join(", ")}. Show them in Agents.` : "Show this repository in Agents.";
+    return named.length
+      ? `Agent checkouts: ${named.join(", ")}. Show them in Agents.`
+      : "Show this repository in Agents.";
   }
 
   /** Which rows the grid shows. */
@@ -115,7 +117,12 @@
     type SortState,
   } from "../fleet/sort";
   import { FAMILY_LABEL, SCAN_FAMILIES } from "../fleet/types";
-  import { disambiguateLabels, displayName, isPathAmong, isCaseInsensitiveFs } from "../repos/paths";
+  import {
+    disambiguateLabels,
+    displayName,
+    isPathAmong,
+    isCaseInsensitiveFs,
+  } from "../repos/paths";
   import { formatAge, humanBytes } from "../storage/format";
   import { formatAuditCounts } from "../health/format";
   import { firstFailure, isCleanSweep, summarizeRun } from "../repos/workspaceOps";
@@ -180,7 +187,9 @@
       () => active,
       () => {
         const openPaths = openFacts.map((facts) => facts.path);
-        const paths = $repoStore.recentRepos.filter((path) => !isPathAmong(path, openPaths, pathOpts));
+        const paths = $repoStore.recentRepos.filter(
+          (path) => !isPathAmong(path, openPaths, pathOpts),
+        );
         const labels = disambiguateLabels(paths);
         return paths.map((path) => ({ path, label: labels.get(path) ?? displayName(path) }));
       },
@@ -207,7 +216,9 @@
   // sorting existed.
   const matched = $derived(searchRows(applyFilter(rows, filter), query));
   const ordered = $derived(
-    sort.key === "severity" && sort.direction === "asc" ? byUrgency(matched) : sortRows(matched, sort),
+    sort.key === "severity" && sort.direction === "asc"
+      ? byUrgency(matched)
+      : sortRows(matched, sort),
   );
 
   /**
@@ -264,10 +275,34 @@
   const headline = $derived(fleetHeadline(rows));
   const targets = $derived(scanTargets(rows));
 
-  const locTotal = $derived(tally(rows, (row) => row.loc, (value) => value.lines));
-  const storageTotal = $derived(tally(rows, (row) => row.storage, (value) => value.bytes));
-  const vulnTotal = $derived(tally(rows, (row) => row.health, (value) => value.total));
-  const commitTotal = $derived(tally(rows, (row) => row.commits, (value) => value.commits));
+  const locTotal = $derived(
+    tally(
+      rows,
+      (row) => row.loc,
+      (value) => value.lines,
+    ),
+  );
+  const storageTotal = $derived(
+    tally(
+      rows,
+      (row) => row.storage,
+      (value) => value.bytes,
+    ),
+  );
+  const vulnTotal = $derived(
+    tally(
+      rows,
+      (row) => row.health,
+      (value) => value.total,
+    ),
+  );
+  const commitTotal = $derived(
+    tally(
+      rows,
+      (row) => row.commits,
+      (value) => value.commits,
+    ),
+  );
 
   const pulse = $derived(fleetPulse(rows));
   const languages = $derived(fleetLanguageMix(rows));
@@ -361,7 +396,9 @@
 
   $effect(() => {
     if (focusedIndex > visibleRows.length - 1) {
-      untrack(() => { focusedIndex = Math.max(0, visibleRows.length - 1); });
+      untrack(() => {
+        focusedIndex = Math.max(0, visibleRows.length - 1);
+      });
     }
   });
 
@@ -397,7 +434,9 @@
   const cellPad = $derived($interfaceStore.fleetCompact ? "px-3 py-1" : "px-3 py-2");
   const FLEET_ROW_SPACIOUS = 44;
   const FLEET_ROW_COMPACT = 36;
-  const fleetRowHeight = $derived($interfaceStore.fleetCompact ? FLEET_ROW_COMPACT : FLEET_ROW_SPACIOUS);
+  const fleetRowHeight = $derived(
+    $interfaceStore.fleetCompact ? FLEET_ROW_COMPACT : FLEET_ROW_SPACIOUS,
+  );
 
   let columnMenuOpen = $state(false);
 
@@ -531,9 +570,13 @@
       } else if (result.status === "ok") {
         toastStore.success(`Fetched ${row.label}.`);
       } else if (result.status === "skipped") {
-        toastStore.warning(`Skipped ${row.label} — ${result.reason ?? "it is not in a fetchable state."}`);
+        toastStore.warning(
+          `Skipped ${row.label} — ${result.reason ?? "it is not in a fetchable state."}`,
+        );
       } else {
-        toastStore.warning(failureLine("fetch", row.label, result.error ?? "The remote did not answer."));
+        toastStore.warning(
+          failureLine("fetch", row.label, result.error ?? "The remote did not answer."),
+        );
       }
     } catch (err: unknown) {
       toastStore.warning(failureLine("fetch", row.label, err));
@@ -728,7 +771,10 @@
 
     {#if $fleetStore.snapshotError}
       {@const unread = describeFailure(
-        { verb: "read", object: "worktrees, agent sessions, commit history or last activity for any repository" },
+        {
+          verb: "read",
+          object: "worktrees, agent sessions, commit history or last activity for any repository",
+        },
         $fleetStore.snapshotError,
       )}
       <div class="gp-notice text-meta" data-tone="danger" role="alert">
@@ -747,12 +793,33 @@
   </header>
 
   <div class="shrink-0 px-4 py-2 flex flex-wrap items-center gap-2">
-    <button class="gp-btn" data-size="sm" aria-expanded={cleanerOpen} onclick={() => cleanerOpen = !cleanerOpen}>Global build cleaner</button>
-    <button class="gp-btn" data-size="sm" aria-expanded={runnersOpen} data-testid="fleet-runners-toggle" onclick={() => runnersOpen = !runnersOpen}>SSH Runners &amp; Cloud VMs</button>
-    {#if cleanerOpen}<div class="w-full max-h-[60vh] overflow-auto py-4"><GlobalCleaner /></div>{/if}
+    <button
+      class="gp-btn"
+      data-size="sm"
+      aria-expanded={cleanerOpen}
+      onclick={() => (cleanerOpen = !cleanerOpen)}
+    >
+      Global build cleaner
+    </button>
+    <button
+      class="gp-btn"
+      data-size="sm"
+      aria-expanded={runnersOpen}
+      data-testid="fleet-runners-toggle"
+      onclick={() => (runnersOpen = !runnersOpen)}
+    >
+      SSH Runners &amp; Cloud VMs
+    </button>
+    {#if cleanerOpen}<div class="w-full max-h-[60vh] overflow-auto py-4">
+        <GlobalCleaner />
+      </div>{/if}
     {#if runnersOpen}
       <div class="w-full max-h-[70vh] overflow-auto py-2">
-        <LazyView load={loadRunnersPanel} name="Remote SSH Runners" props={{ active: active && runnersOpen }} />
+        <LazyView
+          load={loadRunnersPanel}
+          name="Remote SSH Runners"
+          props={{ active: active && runnersOpen }}
+        />
       </div>
     {/if}
   </div>
@@ -779,22 +846,29 @@
         data-kind="label"
         data-tone={filter === "all" ? "accent" : "neutral"}
         aria-pressed={filter === "all"}
-        onclick={() => (filter = "all")}>All ({rows.length})</button
+        onclick={() => (filter = "all")}
       >
+        All ({rows.length})
+      </button>
       <button
         type="button"
         class="gp-chip cursor-pointer"
         data-kind="label"
         data-tone={filter === "attention" ? "accent" : "neutral"}
         aria-pressed={filter === "attention"}
-        onclick={() => (filter = "attention")}>Needs attention ({headline.attention})</button
+        onclick={() => (filter = "attention")}
       >
+        Needs attention ({headline.attention})
+      </button>
     </div>
 
     <!-- The one search field of the app: a gp-field pill with the icon and the
          clear button laid over its padding. -->
     <div class="relative w-56">
-      <Search size={12} class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted" />
+      <Search
+        size={12}
+        class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted"
+      />
       <label class="sr-only" for="gitpulse-fleet-filter">
         Filter repositories by name, path, branch or language
       </label>
@@ -836,7 +910,8 @@
       </span>
       <button
         type="button"
-        class="gp-btn" data-size="sm"
+        class="gp-btn"
+        data-size="sm"
         onclick={() => {
           if (syncToken) syncToken.aborted = true;
         }}
@@ -846,7 +921,8 @@
     {:else}
       <button
         type="button"
-        class="gp-btn" data-size="sm"
+        class="gp-btn"
+        data-size="sm"
         disabled={targets.length === 0 || $fleetStore.scanning !== null}
         onclick={() => void syncAll("fetch")}
         title="Fetch every open repository. Repositories parked mid-operation, still loading, or holding conflicts are skipped and reported as skipped — never counted as fetched."
@@ -856,7 +932,8 @@
       </button>
       <button
         type="button"
-        class="gp-btn" data-size="sm"
+        class="gp-btn"
+        data-size="sm"
         disabled={targets.length === 0 || $fleetStore.scanning !== null}
         onclick={() => void syncAll("pull")}
         title="Pull every open repository. Same skip rules as Fetch all: nothing with uncommitted work or a parked operation is touched."
@@ -870,12 +947,17 @@
     <!-- Indexing is local and touches nothing git tracks, so it is not gated on
          the sync state the two operations above share. -->
     {#if indexing && indexProgress}
-      <span class="text-meta text-textMuted tabular-nums" role="status" data-testid="fleet-index-progress">
+      <span
+        class="text-meta text-textMuted tabular-nums"
+        role="status"
+        data-testid="fleet-index-progress"
+      >
         Indexing: {indexProgress.done}/{indexProgress.total}
       </span>
       <button
         type="button"
-        class="gp-btn" data-size="sm"
+        class="gp-btn"
+        data-size="sm"
         onclick={() => {
           if (indexToken) indexToken.aborted = true;
         }}
@@ -885,7 +967,8 @@
     {:else}
       <button
         type="button"
-        class="gp-btn" data-size="sm"
+        class="gp-btn"
+        data-size="sm"
         data-testid="fleet-index-all"
         disabled={targets.length === 0 || $fleetStore.scanning !== null}
         onclick={() => void indexAll()}
@@ -902,7 +985,8 @@
     <div class="relative">
       <button
         type="button"
-        class="gp-btn" data-size="sm"
+        class="gp-btn"
+        data-size="sm"
         aria-expanded={columnMenuOpen}
         aria-haspopup="true"
         onclick={() => (columnMenuOpen = !columnMenuOpen)}
@@ -955,7 +1039,8 @@
 
     {#if $fleetStore.scanning && $fleetStore.progress}
       <span class="text-meta text-textMuted tabular-nums" role="status">
-        {FAMILY_LABEL[$fleetStore.scanning]}: {$fleetStore.progress.done}/{$fleetStore.progress.total}
+        {FAMILY_LABEL[$fleetStore.scanning]}: {$fleetStore.progress.done}/{$fleetStore.progress
+          .total}
       </span>
       <button type="button" class="gp-btn" data-size="sm" onclick={() => fleetStore.cancelScan()}>
         Stop
@@ -964,7 +1049,8 @@
       {#each SCAN_FAMILIES as family (family)}
         <button
           type="button"
-          class="gp-btn" data-size="sm"
+          class="gp-btn"
+          data-size="sm"
           disabled={targets.length === 0 || syncing !== null}
           onclick={() => void sweep(family)}
           title="Run this scan across every open repository. Nothing here runs on its own — storage walks the whole tree and the audit spawns your package manager. To fill in one repository, click its cell instead."
@@ -1070,70 +1156,71 @@
                 >
                   <span>{column.label}</span>
                   {#if sort.key === column.key}
-                    <span aria-hidden="true" class="text-accent"
-                      >{sort.direction === "asc" ? "▲" : "▼"}</span
-                    >
+                    <span aria-hidden="true" class="text-accent">
+                      {sort.direction === "asc" ? "▲" : "▼"}
+                    </span>
                   {/if}
                 </button>
               </th>
             {/each}
-            <th scope="col" class="font-medium {cellPad} text-right w-8"
-              ><span class="sr-only">Actions</span></th
-            >
+            <th scope="col" class="font-medium {cellPad} text-right w-8">
+              <span class="sr-only">Actions</span>
+            </th>
           </tr>
         </thead>
         {#snippet repoRow(row: FleetRow, index: number)}
-            <tr
-              class="hover:bg-surfaceHover/60 focus-within:bg-surfaceHover/60 {row.presence ===
-              'recent'
-                ? 'opacity-60'
-                : ''}"
-              data-testid="fleet-row"
-              data-presence={row.presence}
-              data-severity={row.severity}
-            >
-              <!-- Repository: stripe, label, branch, and why it is here. -->
-              <td class="{cellPad} align-top">
-                <div
-                  class="flex items-start gap-2 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-accent/60 rounded"
-                  role="button"
-                  tabindex={index === focusedIndex ? 0 : -1}
-                  data-fleet-row={index}
-                  onkeydown={(e) => onRowKeydown(e, index)}
-                  onclick={() => void openRow(row)}
-                  onfocus={() => (focusedIndex = index)}
-                  title={row.presence === "recent"
-                    ? `${row.path} — not open. Click to open it.`
-                    : `${row.path} — click to switch to this repository.`}
-                >
-                  <span class="mt-1 h-3 w-1 rounded-full shrink-0 {SEVERITY_STRIPE[row.severity]}"></span>
-                  <span class="min-w-0">
-                    <span class="flex items-center gap-1.5">
-                      <span class="font-medium text-textPrimary truncate">{row.label}</span>
-                      {#if row.presence === "recent"}
-                        <span class="gp-chip" data-kind="count" data-tone="neutral">not open</span>
-                      {/if}
-                      {#if row.watchWarning}
-                        <CircleAlert
-                          size={10}
-                          class="text-warn shrink-0"
-                          aria-label={row.watchWarning}
-                        />
-                      {/if}
-                    </span>
-                    <span class="flex items-center gap-1 text-micro text-textMuted">
-                      {#if row.branch}
-                        <GitBranch size={9} class="shrink-0" />
-                        <span class="truncate max-w-40">{row.branch}</span>
-                        <span aria-hidden="true">·</span>
-                      {/if}
-                      <span class="truncate">{row.headline}</span>
-                    </span>
+          <tr
+            class="hover:bg-surfaceHover/60 focus-within:bg-surfaceHover/60 {row.presence ===
+            'recent'
+              ? 'opacity-60'
+              : ''}"
+            data-testid="fleet-row"
+            data-presence={row.presence}
+            data-severity={row.severity}
+          >
+            <!-- Repository: stripe, label, branch, and why it is here. -->
+            <td class="{cellPad} align-top">
+              <div
+                class="flex items-start gap-2 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-accent/60 rounded"
+                role="button"
+                tabindex={index === focusedIndex ? 0 : -1}
+                data-fleet-row={index}
+                onkeydown={(e) => onRowKeydown(e, index)}
+                onclick={() => void openRow(row)}
+                onfocus={() => (focusedIndex = index)}
+                title={row.presence === "recent"
+                  ? `${row.path} — not open. Click to open it.`
+                  : `${row.path} — click to switch to this repository.`}
+              >
+                <span class="mt-1 h-3 w-1 rounded-full shrink-0 {SEVERITY_STRIPE[row.severity]}"
+                ></span>
+                <span class="min-w-0">
+                  <span class="flex items-center gap-1.5">
+                    <span class="font-medium text-textPrimary truncate">{row.label}</span>
+                    {#if row.presence === "recent"}
+                      <span class="gp-chip" data-kind="count" data-tone="neutral">not open</span>
+                    {/if}
+                    {#if row.watchWarning}
+                      <CircleAlert
+                        size={10}
+                        class="text-warn shrink-0"
+                        aria-label={row.watchWarning}
+                      />
+                    {/if}
                   </span>
-                </div>
-              </td>
+                  <span class="flex items-center gap-1 text-micro text-textMuted">
+                    {#if row.branch}
+                      <GitBranch size={9} class="shrink-0" />
+                      <span class="truncate max-w-40">{row.branch}</span>
+                      <span aria-hidden="true">·</span>
+                    {/if}
+                    <span class="truncate">{row.headline}</span>
+                  </span>
+                </span>
+              </div>
+            </td>
 
-              {#if !hiddenColumns.has("changes")}
+            {#if !hiddenColumns.has("changes")}
               <td class="{cellPad} align-top">
                 <FleetCell
                   cell={row.changes}
@@ -1141,24 +1228,26 @@
                   partialNote="Some status rows couldn't be parsed, so the line counts are floors."
                 >
                   {#if row.changes.kind === "read"}
-                    <button type="button" class="text-textPrimary hover:text-accent hover:underline" title="Preview uncommitted files and modifications in {row.label}"
-                      onclick={() => void repoStore.previewUncommitted(row.path)}>
-                    <span>{row.changes.value.files}</span>
-                    <span class="text-textMuted text-micro">
-                      {#if row.changes.value.conflicted > 0}
-                        <span class="text-danger"
-                          >{row.changes.value.conflicted}✗</span
-                        >
-                      {/if}
-                      +{row.changes.value.additions}/−{row.changes.value.deletions}
-                    </span>
+                    <button
+                      type="button"
+                      class="text-textPrimary hover:text-accent hover:underline"
+                      title="Preview uncommitted files and modifications in {row.label}"
+                      onclick={() => void repoStore.previewUncommitted(row.path)}
+                    >
+                      <span>{row.changes.value.files}</span>
+                      <span class="text-textMuted text-micro">
+                        {#if row.changes.value.conflicted > 0}
+                          <span class="text-danger">{row.changes.value.conflicted}✗</span>
+                        {/if}
+                        +{row.changes.value.additions}/−{row.changes.value.deletions}
+                      </span>
                     </button>
                   {/if}
                 </FleetCell>
               </td>
-              {/if}
+            {/if}
 
-              {#if !hiddenColumns.has("sync")}
+            {#if !hiddenColumns.has("sync")}
               <td class="{cellPad} align-top">
                 <FleetCell
                   cell={row.sync}
@@ -1198,9 +1287,9 @@
                   {/if}
                 </FleetCell>
               </td>
-              {/if}
+            {/if}
 
-              {#if !hiddenColumns.has("work")}
+            {#if !hiddenColumns.has("work")}
               <td class="{cellPad} align-top">
                 <FleetCell cell={row.work} label="Worktrees and agents">
                   {#if row.work.kind === "read"}
@@ -1219,17 +1308,18 @@
                           e.stopPropagation();
                           void openAgents(row);
                         }}
-                        >{agentSessionsLabel(row.work.value.agentSessions)}</button
                       >
+                        {agentSessionsLabel(row.work.value.agentSessions)}
+                      </button>
                     {/if}
                   {/if}
                 </FleetCell>
               </td>
-              {/if}
+            {/if}
 
-              <!-- Commits: the window's shape, then its total. A window that
+            <!-- Commits: the window's shape, then its total. A window that
                    really is empty renders as a measured zero, not an absence. -->
-              {#if !hiddenColumns.has("commits")}
+            {#if !hiddenColumns.has("commits")}
               <td class="{cellPad} align-top">
                 <FleetCell
                   cell={row.commits}
@@ -1254,16 +1344,17 @@
                       class="text-micro text-textMuted"
                       title="{row.commits.value.authors} author {row.commits.value.authors === 1
                         ? 'email'
-                        : 'emails'}, active on {row.commits.value.activeDays} of the last {row.commits
-                        .value.windowDays} days"
-                      >{row.commits.value.recent}/7d</span
+                        : 'emails'}, active on {row.commits.value.activeDays} of the last {row
+                        .commits.value.windowDays} days"
                     >
+                      {row.commits.value.recent}/7d
+                    </span>
                   {/if}
                 </FleetCell>
               </td>
-              {/if}
+            {/if}
 
-              {#if !hiddenColumns.has("activity")}
+            {#if !hiddenColumns.has("activity")}
               <td class="{cellPad} align-top">
                 <FleetCell cell={row.activity} label="Last commit">
                   {#if row.activity.kind === "read"}
@@ -1274,10 +1365,10 @@
                   {/if}
                 </FleetCell>
               </td>
-              {/if}
+            {/if}
 
-              <!-- Lines: the total, and the mix behind it when one is on file. -->
-              {#if !hiddenColumns.has("loc")}
+            <!-- Lines: the total, and the mix behind it when one is on file. -->
+            {#if !hiddenColumns.has("loc")}
               <td class="{cellPad} align-top">
                 <FleetCell
                   cell={row.loc}
@@ -1307,9 +1398,9 @@
                   {/if}
                 </FleetCell>
               </td>
-              {/if}
+            {/if}
 
-              {#if !hiddenColumns.has("storage")}
+            {#if !hiddenColumns.has("storage")}
               <td class="{cellPad} align-top">
                 <FleetCell
                   cell={row.storage}
@@ -1326,15 +1417,16 @@
                       <span
                         class="text-micro text-warn"
                         title="Build output and caches that can be deleted"
-                        >{humanBytes(row.storage.value.reclaimableBytes)} reclaimable</span
                       >
+                        {humanBytes(row.storage.value.reclaimableBytes)} reclaimable
+                      </span>
                     {/if}
                   {/if}
                 </FleetCell>
               </td>
-              {/if}
+            {/if}
 
-              {#if !hiddenColumns.has("health")}
+            {#if !hiddenColumns.has("health")}
               <td class="{cellPad} align-top">
                 <FleetCell
                   cell={row.health}
@@ -1347,20 +1439,20 @@
                 >
                   {#if row.health.kind === "read"}
                     <span
-                      class={row.health.value.total > 0
-                        ? "text-danger"
-                        : "text-textPrimary"}
+                      class={row.health.value.total > 0 ? "text-danger" : "text-textPrimary"}
                       title={formatAuditCounts(row.health.value, {
                         complete: row.health.value.complete,
                         ran: true,
-                      })}>{row.health.value.total}</span
+                      })}
                     >
+                      {row.health.value.total}
+                    </span>
                   {/if}
                 </FleetCell>
               </td>
-              {/if}
+            {/if}
 
-              {#if !hiddenColumns.has("coverage")}
+            {#if !hiddenColumns.has("coverage")}
               <td class="{cellPad} align-top">
                 <FleetCell
                   cell={row.coverage}
@@ -1376,28 +1468,28 @@
                   {/if}
                 </FleetCell>
               </td>
-              {/if}
+            {/if}
 
-              <td class="{cellPad} align-top text-right">
-                <button
-                  type="button"
-                  class="gp-icon-btn"
-                  data-size="sm"
-                  data-tone="danger"
-                  title={row.presence === "open"
-                    ? `Remove ${row.label} from Fleet (closes repository)`
-                    : `Remove ${row.label} from Fleet`}
-                  aria-label={`Remove ${row.label} from Fleet`}
-                  data-testid="fleet-remove-repo"
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    void removeRow(row);
-                  }}
-                >
-                  <Trash2 size={12} />
-                </button>
-              </td>
-            </tr>
+            <td class="{cellPad} align-top text-right">
+              <button
+                type="button"
+                class="gp-icon-btn"
+                data-size="sm"
+                data-tone="danger"
+                title={row.presence === "open"
+                  ? `Remove ${row.label} from Fleet (closes repository)`
+                  : `Remove ${row.label} from Fleet`}
+                aria-label={`Remove ${row.label} from Fleet`}
+                data-testid="fleet-remove-repo"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  void removeRow(row);
+                }}
+              >
+                <Trash2 size={12} />
+              </button>
+            </td>
+          </tr>
         {/snippet}
 
         <!-- Banded, the grid reads top-to-bottom as a queue: worst first, each
@@ -1424,7 +1516,9 @@
                     onclick={() => toggleBand(band.severity)}
                     data-testid="fleet-band-toggle"
                   >
-                    {#if bandCollapsed}<ChevronRight size={11} />{:else}<ChevronDown size={11} />{/if}
+                    {#if bandCollapsed}<ChevronRight size={11} />{:else}<ChevronDown
+                        size={11}
+                      />{/if}
                     <span class="h-2 w-1 rounded-full {SEVERITY_STRIPE[band.severity]}"></span>
                     <span>{band.label}</span>
                     <span class="tabular-nums text-faint">{band.rows.length}</span>
@@ -1476,8 +1570,8 @@
           {#if snapshot.requested > snapshot.repos.length}
             <!-- The repository cap, not the clock: refreshing sends the same
                  list and reaches the same ones, so it must not promise more. -->
-            One sweep reads at most {snapshot.repos.length} of the {snapshot.requested} repositories
-            open or recent here, so the rest show worktrees, commits and activity as not scanned.
+            One sweep reads at most {snapshot.repos.length} of the {snapshot.requested} repositories open
+            or recent here, so the rest show worktrees, commits and activity as not scanned.
           {:else}
             The sweep did not reach every repository, so some rows show worktrees, commits and
             activity as not scanned. Refresh to try the rest.

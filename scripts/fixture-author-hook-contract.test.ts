@@ -62,7 +62,12 @@ function initRepo(): string {
 
 function envWithoutIdentity(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, ...extra };
-  for (const key of ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"]) {
+  for (const key of [
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+  ]) {
     if (!(key in extra)) delete env[key];
   }
   return env;
@@ -78,92 +83,101 @@ function tryGit(
     return { ok: true, stderr: "" };
   } catch (error) {
     const stderr =
-      error instanceof Error && "stderr" in error ? String((error as { stderr?: unknown }).stderr ?? "") : "";
+      error instanceof Error && "stderr" in error
+        ? String((error as { stderr?: unknown }).stderr ?? "")
+        : "";
     return { ok: false, stderr };
   }
 }
 
-describe.skipIf(!gitAvailable || !hasBash)("fixture author pre-commit hook", { timeout: 30_000 }, () => {
-  it("is tracked with the executable bit git hands to every clone", () => {
-    for (const hook of ["pre-commit", "pre-merge-commit", "pre-push"]) {
-      const entry = execFileSync("git", ["ls-files", "-s", `.githooks/${hook}`], {
+describe.skipIf(!gitAvailable || !hasBash)(
+  "fixture author pre-commit hook",
+  { timeout: 30_000 },
+  () => {
+    it("is tracked with the executable bit git hands to every clone", () => {
+      for (const hook of ["pre-commit", "pre-merge-commit", "pre-push"]) {
+        const entry = execFileSync("git", ["ls-files", "-s", `.githooks/${hook}`], {
+          cwd: REPO_ROOT,
+          encoding: "utf8",
+        }).trim();
+        expect(entry, `.githooks/${hook} is not tracked`).not.toBe("");
+        expect(entry.split(/\s+/)[0]).toBe("100755");
+      }
+      const lib = execFileSync("git", ["ls-files", ".githooks/lib/fixture-identity.sh"], {
         cwd: REPO_ROOT,
         encoding: "utf8",
       }).trim();
-      expect(entry, `.githooks/${hook} is not tracked`).not.toBe("");
-      expect(entry.split(/\s+/)[0]).toBe("100755");
-    }
-    const lib = execFileSync("git", ["ls-files", ".githooks/lib/fixture-identity.sh"], {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-    }).trim();
-    expect(lib, "the hooks source .githooks/lib/fixture-identity.sh, which is not tracked").not.toBe("");
-  });
+      expect(
+        lib,
+        "the hooks source .githooks/lib/fixture-identity.sh, which is not tracked",
+      ).not.toBe("");
+    });
 
-  it("refuses the contract identity and the other fixture addresses", () => {
-    for (const email of [
-      "contract@gitpulse.test",
-      "GitPulse@test.local",
-      "person@example.invalid",
-      "person@example.com",
-      "t@t",
-      "t@e.com",
-      "a@test",
-      "a@invalid",
-    ]) {
+    it("refuses the contract identity and the other fixture addresses", () => {
+      for (const email of [
+        "contract@gitpulse.test",
+        "GitPulse@test.local",
+        "person@example.invalid",
+        "person@example.com",
+        "t@t",
+        "t@e.com",
+        "a@test",
+        "a@invalid",
+      ]) {
+        const dir = initRepo();
+        git(dir, ["config", "user.email", email]);
+        const result = tryGit(dir, ["commit", "-m", "subject"]);
+        expect(result.ok, `${email} was recorded\n${result.stderr}`).toBe(false);
+        expect(result.stderr).toContain(email.toLowerCase());
+        expect(result.stderr).toContain("test fixture");
+      }
+    });
+
+    it("refuses a fixture committer even when the author is real", () => {
       const dir = initRepo();
-      git(dir, ["config", "user.email", email]);
-      const result = tryGit(dir, ["commit", "-m", "subject"]);
-      expect(result.ok, `${email} was recorded\n${result.stderr}`).toBe(false);
-      expect(result.stderr).toContain(email.toLowerCase());
-      expect(result.stderr).toContain("test fixture");
-    }
-  });
+      const result = tryGit(
+        dir,
+        ["commit", "-m", "subject"],
+        envWithoutIdentity({
+          GIT_COMMITTER_NAME: "GitPulse Contract",
+          GIT_COMMITTER_EMAIL: "contract@gitpulse.test",
+        }),
+      );
+      expect(result.ok, result.stderr).toBe(false);
+      expect(result.stderr).toContain("committer");
+      expect(result.stderr).toContain("contract@gitpulse.test");
+    });
 
-  it("refuses a fixture committer even when the author is real", () => {
-    const dir = initRepo();
-    const result = tryGit(
-      dir,
-      ["commit", "-m", "subject"],
-      envWithoutIdentity({
-        GIT_COMMITTER_NAME: "GitPulse Contract",
-        GIT_COMMITTER_EMAIL: "contract@gitpulse.test",
-      }),
-    );
-    expect(result.ok, result.stderr).toBe(false);
-    expect(result.stderr).toContain("committer");
-    expect(result.stderr).toContain("contract@gitpulse.test");
-  });
+    it("refuses an amend that would keep a fixture author", () => {
+      const dir = initRepo();
+      git(dir, ["config", "user.name", "GitPulse Contract"]);
+      git(dir, ["config", "user.email", "contract@gitpulse.test"]);
+      git(dir, ["commit", "--no-verify", "-q", "-m", "fixture"], envWithoutIdentity());
+      git(dir, ["config", "user.name", "Ada"]);
+      git(dir, ["config", "user.email", "ada@gitpulse.dev"]);
+      const result = tryGit(dir, ["commit", "--amend", "-m", "subject"]);
+      expect(result.ok, result.stderr).toBe(false);
+      expect(result.stderr).toContain("contract@gitpulse.test");
+      expect(git(dir, ["log", "-1", "--format=%ae"]).trim()).toBe("contract@gitpulse.test");
+    });
 
-  it("refuses an amend that would keep a fixture author", () => {
-    const dir = initRepo();
-    git(dir, ["config", "user.name", "GitPulse Contract"]);
-    git(dir, ["config", "user.email", "contract@gitpulse.test"]);
-    git(dir, ["commit", "--no-verify", "-q", "-m", "fixture"], envWithoutIdentity());
-    git(dir, ["config", "user.name", "Ada"]);
-    git(dir, ["config", "user.email", "ada@gitpulse.dev"]);
-    const result = tryGit(dir, ["commit", "--amend", "-m", "subject"]);
-    expect(result.ok, result.stderr).toBe(false);
-    expect(result.stderr).toContain("contract@gitpulse.test");
-    expect(git(dir, ["log", "-1", "--format=%ae"]).trim()).toBe("contract@gitpulse.test");
-  });
-
-  it("lets a real identity commit", () => {
-    const dir = initRepo();
-    const result = tryGit(
-      dir,
-      ["commit", "-m", "subject"],
-      envWithoutIdentity({
-        GIT_AUTHOR_NAME: "Ada",
-        GIT_AUTHOR_EMAIL: "ada@gitpulse.dev",
-        GIT_COMMITTER_NAME: "Ada",
-        GIT_COMMITTER_EMAIL: "ada@gitpulse.dev",
-      }),
-    );
-    expect(result.ok, result.stderr).toBe(true);
-    expect(git(dir, ["log", "-1", "--format=%ae"]).trim()).toBe("ada@gitpulse.dev");
-  });
-});
+    it("lets a real identity commit", () => {
+      const dir = initRepo();
+      const result = tryGit(
+        dir,
+        ["commit", "-m", "subject"],
+        envWithoutIdentity({
+          GIT_AUTHOR_NAME: "Ada",
+          GIT_AUTHOR_EMAIL: "ada@gitpulse.dev",
+          GIT_COMMITTER_NAME: "Ada",
+          GIT_COMMITTER_EMAIL: "ada@gitpulse.dev",
+        }),
+      );
+      expect(result.ok, result.stderr).toBe(true);
+      expect(git(dir, ["log", "-1", "--format=%ae"]).trim()).toBe("ada@gitpulse.dev");
+    });
+  },
+);
 
 /** Commits in `dir` as `email`, bypassing pre-commit the way a merge, rebase or old commit does. */
 function commitAs(dir: string, file: string, email: string): string {
@@ -194,85 +208,92 @@ function initPushed(): string {
   return dir;
 }
 
-describe.skipIf(!gitAvailable || !hasBash)("fixture author merge and push hooks", { timeout: 30_000 }, () => {
-  it("refuses a merge commit recorded as a fixture", () => {
-    const dir = initRepo();
-    git(dir, ["commit", "-q", "-m", "base"], envWithoutIdentity());
-    git(dir, ["switch", "-q", "-c", "side"]);
-    commitAs(dir, "side.txt", "ada@gitpulse.dev");
-    git(dir, ["switch", "-q", "main"]);
-    commitAs(dir, "main.txt", "ada@gitpulse.dev");
-    git(dir, ["config", "user.email", "contract@gitpulse.test"]);
-    const result = tryGit(dir, ["merge", "--no-ff", "-m", "merge", "side"]);
-    expect(result.ok, `the fixture merge was recorded\n${result.stderr}`).toBe(false);
-    expect(result.stderr).toContain("contract@gitpulse.test");
-    expect(git(dir, ["log", "-1", "--format=%s"]).trim()).toBe("main.txt");
-  });
+describe.skipIf(!gitAvailable || !hasBash)(
+  "fixture author merge and push hooks",
+  { timeout: 30_000 },
+  () => {
+    it("refuses a merge commit recorded as a fixture", () => {
+      const dir = initRepo();
+      git(dir, ["commit", "-q", "-m", "base"], envWithoutIdentity());
+      git(dir, ["switch", "-q", "-c", "side"]);
+      commitAs(dir, "side.txt", "ada@gitpulse.dev");
+      git(dir, ["switch", "-q", "main"]);
+      commitAs(dir, "main.txt", "ada@gitpulse.dev");
+      git(dir, ["config", "user.email", "contract@gitpulse.test"]);
+      const result = tryGit(dir, ["merge", "--no-ff", "-m", "merge", "side"]);
+      expect(result.ok, `the fixture merge was recorded\n${result.stderr}`).toBe(false);
+      expect(result.stderr).toContain("contract@gitpulse.test");
+      expect(git(dir, ["log", "-1", "--format=%s"]).trim()).toBe("main.txt");
+    });
 
-  it("refuses to push a fixture commit that bypassed pre-commit, and names it", () => {
-    const dir = initPushed();
-    const fixture = commitAs(dir, "a.txt", "contract@gitpulse.test");
-    commitAs(dir, "b.txt", "ada@gitpulse.dev");
-    const result = tryGit(dir, ["push", "origin", "main"]);
-    expect(result.ok, `the fixture commit was pushed\n${result.stderr}`).toBe(false);
-    expect(result.stderr).toContain("1 commit(s) authored or committed as a test fixture");
-    expect(result.stderr).toContain(`${fixture} <contract@gitpulse.test>`);
-  });
+    it("refuses to push a fixture commit that bypassed pre-commit, and names it", () => {
+      const dir = initPushed();
+      const fixture = commitAs(dir, "a.txt", "contract@gitpulse.test");
+      commitAs(dir, "b.txt", "ada@gitpulse.dev");
+      const result = tryGit(dir, ["push", "origin", "main"]);
+      expect(result.ok, `the fixture commit was pushed\n${result.stderr}`).toBe(false);
+      expect(result.stderr).toContain("1 commit(s) authored or committed as a test fixture");
+      expect(result.stderr).toContain(`${fixture} <contract@gitpulse.test>`);
+    });
 
-  it("refuses a fixture committer under a real author", () => {
-    const dir = initPushed();
-    writeFileSync(join(dir, "c.txt"), "c\n");
-    git(dir, ["add", "--", "c.txt"]);
-    git(
-      dir,
-      ["commit", "--no-verify", "-q", "-m", "c"],
-      envWithoutIdentity({ GIT_COMMITTER_NAME: "Bot", GIT_COMMITTER_EMAIL: "gitpulse@test.local" }),
-    );
-    const result = tryGit(dir, ["push", "origin", "main"]);
-    expect(result.ok, result.stderr).toBe(false);
-    expect(result.stderr).toContain("<gitpulse@test.local>");
-  });
+    it("refuses a fixture committer under a real author", () => {
+      const dir = initPushed();
+      writeFileSync(join(dir, "c.txt"), "c\n");
+      git(dir, ["add", "--", "c.txt"]);
+      git(
+        dir,
+        ["commit", "--no-verify", "-q", "-m", "c"],
+        envWithoutIdentity({
+          GIT_COMMITTER_NAME: "Bot",
+          GIT_COMMITTER_EMAIL: "gitpulse@test.local",
+        }),
+      );
+      const result = tryGit(dir, ["push", "origin", "main"]);
+      expect(result.ok, result.stderr).toBe(false);
+      expect(result.stderr).toContain("<gitpulse@test.local>");
+    });
 
-  it("refuses a fixture commit on a new branch the remote has never seen", () => {
-    const dir = initPushed();
-    git(dir, ["switch", "-q", "-c", "topic"]);
-    commitAs(dir, "t.txt", "person@example.com");
-    const result = tryGit(dir, ["push", "origin", "topic"]);
-    expect(result.ok, result.stderr).toBe(false);
-    expect(result.stderr).toContain("<person@example.com>");
-  });
+    it("refuses a fixture commit on a new branch the remote has never seen", () => {
+      const dir = initPushed();
+      git(dir, ["switch", "-q", "-c", "topic"]);
+      commitAs(dir, "t.txt", "person@example.com");
+      const result = tryGit(dir, ["push", "origin", "topic"]);
+      expect(result.ok, result.stderr).toBe(false);
+      expect(result.stderr).toContain("<person@example.com>");
+    });
 
-  it("does not refuse a fixture commit the remote already holds", () => {
-    // Commits already published are not this push's to refuse; refusing them
-    // would block every later push until history was rewritten.
-    const dir = initPushed();
-    commitAs(dir, "old.txt", "contract@gitpulse.test");
-    git(dir, ["push", "-q", "--no-verify", "origin", "main"], envWithoutIdentity());
-    commitAs(dir, "new.txt", "ada@gitpulse.dev");
-    const result = tryGit(dir, ["push", "origin", "main"]);
-    expect(result.ok, result.stderr).toBe(true);
-  });
+    it("does not refuse a fixture commit the remote already holds", () => {
+      // Commits already published are not this push's to refuse; refusing them
+      // would block every later push until history was rewritten.
+      const dir = initPushed();
+      commitAs(dir, "old.txt", "contract@gitpulse.test");
+      git(dir, ["push", "-q", "--no-verify", "origin", "main"], envWithoutIdentity());
+      commitAs(dir, "new.txt", "ada@gitpulse.dev");
+      const result = tryGit(dir, ["push", "origin", "main"]);
+      expect(result.ok, result.stderr).toBe(true);
+    });
 
-  it("does not refuse a published fixture commit when pushing to a bare URL", () => {
-    // A URL push has no remote-tracking refs; the remote's own tip is what
-    // says the commit is already there.
-    const dir = initPushed();
-    const url = git(dir, ["remote", "get-url", "origin"]).trim();
-    commitAs(dir, "old.txt", "contract@gitpulse.test");
-    git(dir, ["push", "-q", "--no-verify", url, "main"], envWithoutIdentity());
-    git(dir, ["update-ref", "-d", "refs/remotes/origin/main"]);
-    commitAs(dir, "new.txt", "ada@gitpulse.dev");
-    const result = tryGit(dir, ["push", url, "main"]);
-    expect(result.ok, result.stderr).toBe(true);
-  });
+    it("does not refuse a published fixture commit when pushing to a bare URL", () => {
+      // A URL push has no remote-tracking refs; the remote's own tip is what
+      // says the commit is already there.
+      const dir = initPushed();
+      const url = git(dir, ["remote", "get-url", "origin"]).trim();
+      commitAs(dir, "old.txt", "contract@gitpulse.test");
+      git(dir, ["push", "-q", "--no-verify", url, "main"], envWithoutIdentity());
+      git(dir, ["update-ref", "-d", "refs/remotes/origin/main"]);
+      commitAs(dir, "new.txt", "ada@gitpulse.dev");
+      const result = tryGit(dir, ["push", url, "main"]);
+      expect(result.ok, result.stderr).toBe(true);
+    });
 
-  it("lets real commits push", () => {
-    const dir = initPushed();
-    commitAs(dir, "r.txt", "ada@gitpulse.dev");
-    const result = tryGit(dir, ["push", "origin", "main"]);
-    expect(result.ok, result.stderr).toBe(true);
-  });
-});
+    it("lets real commits push", () => {
+      const dir = initPushed();
+      commitAs(dir, "r.txt", "ada@gitpulse.dev");
+      const result = tryGit(dir, ["push", "origin", "main"]);
+      expect(result.ok, result.stderr).toBe(true);
+    });
+  },
+);
 
 const LIB = join(HOOKS, "lib");
 
@@ -294,7 +315,11 @@ function run(
     return { status: 0, stdout, stderr: "" };
   } catch (error) {
     const e = error as { status?: number; stdout?: unknown; stderr?: unknown };
-    return { status: e.status ?? -1, stdout: String(e.stdout ?? ""), stderr: String(e.stderr ?? "") };
+    return {
+      status: e.status ?? -1,
+      stdout: String(e.stdout ?? ""),
+      stderr: String(e.stderr ?? ""),
+    };
   }
 }
 
@@ -321,13 +346,20 @@ describe.skipIf(!hasBash)("the fixture address rule", { timeout: 30_000 }, () =>
     expect(rows.filter((row) => row.label === "person").length).toBeGreaterThanOrEqual(10);
     // The quoting is what keeps these rows alive through an editor.
     expect(rows.some((row) => row.email === "")).toBe(true);
-    expect(rows.some((row) => row.email !== row.email.trim() && row.email.trim() !== "")).toBe(true);
+    expect(rows.some((row) => row.email !== row.email.trim() && row.email.trim() !== "")).toBe(
+      true,
+    );
     // One shell for every row: each answer is printed on its own line.
     const script = `. "${LIB}/fixture-identity.sh"
 while IFS= read -r email; do
   if is_fixture_email "$email"; then echo fixture; else echo person; fi
 done`;
-    const result = run(REPO_ROOT, "bash", ["-c", script], rows.map((row) => row.email).join("\n") + "\n");
+    const result = run(
+      REPO_ROOT,
+      "bash",
+      ["-c", script],
+      rows.map((row) => row.email).join("\n") + "\n",
+    );
     expect(result.status, result.stderr).toBe(0);
     const answers = result.stdout.trimEnd().split("\n");
     expect(answers.length).toBe(rows.length);
@@ -349,7 +381,12 @@ describe.skipIf(!gitAvailable || !hasBash)("fixture-commits.sh", { timeout: 30_0
     const found = run(dir, "bash", [script]);
     expect(found.status).toBe(1);
     expect(found.stdout).toBe(`${bad} <contract@gitpulse.test> <contract@gitpulse.test>\n`);
-    for (const args of [["no-such-rev"], ["HEAD", "no-such-rev"], ["--output=/tmp/gitpulse-x"], ["HEAD", "--all"]]) {
+    for (const args of [
+      ["no-such-rev"],
+      ["HEAD", "no-such-rev"],
+      ["--output=/tmp/gitpulse-x"],
+      ["HEAD", "--all"],
+    ]) {
       const result = run(dir, "bash", [script, ...args]);
       expect(result.status, `${args.join(" ")} was read as a range`).toBe(2);
       expect(result.stderr).toContain("is not a commit");
@@ -399,7 +436,8 @@ describe.skipIf(!gitAvailable || !hasBash)("fixture-commits.sh", { timeout: 30_0
     const planted = 3217;
     let stream = "";
     for (let i = 1; i <= total; i++) {
-      const who = i === planted ? "Contract <contract@gitpulse.test>" : `Dev ${i} <dev${i}@gitpulse.dev>`;
+      const who =
+        i === planted ? "Contract <contract@gitpulse.test>" : `Dev ${i} <dev${i}@gitpulse.dev>`;
       const message = `c${i}`;
       stream += `commit refs/heads/main\nmark :${i}\nauthor ${who} ${1_700_000_000 + i} +0000\ncommitter Dev <dev@gitpulse.dev> ${1_700_000_000 + i} +0000\ndata ${message.length}\n${message}\n`;
       if (i > 1) stream += `from :${i - 1}\n`;
@@ -413,7 +451,9 @@ describe.skipIf(!gitAvailable || !hasBash)("fixture-commits.sh", { timeout: 30_0
     expect(result.status).toBe(1);
     const lines = result.stdout.trim().split("\n");
     expect(lines).toHaveLength(1);
-    expect(git(dir, ["log", "-1", "--format=%s", lines[0].split(" ")[0]]).trim()).toBe(`c${planted}`);
+    expect(git(dir, ["log", "-1", "--format=%s", lines[0].split(" ")[0]]).trim()).toBe(
+      `c${planted}`,
+    );
     expect(elapsed, `took ${Math.round(elapsed)} ms`).toBeLessThan(wallClockBudget(15_000));
   }, 60_000);
 });
@@ -421,76 +461,85 @@ describe.skipIf(!gitAvailable || !hasBash)("fixture-commits.sh", { timeout: 30_0
 // The multi-ref and long-history cases spawn hundreds of git processes. Their
 // limits are set per test, well above what they take, because vitest's 5 s
 // default is shorter than a loaded machine needs (measured: 5.4 s at load 28).
-describe.skipIf(!gitAvailable || !hasBash)("pre-push across remotes, tags and many refs", { timeout: 30_000 }, () => {
-  it("lets a published fixture commit reach a second remote", () => {
-    // Excluding only the pushed-to remote's refs would refuse every push to a
-    // new remote forever: the fixture commits published before the check
-    // existed are history now.
-    const dir = initPushed();
-    commitAs(dir, "old.txt", "contract@gitpulse.test");
-    git(dir, ["push", "-q", "--no-verify", "origin", "main"], envWithoutIdentity());
-    const mirror = mkdtempSync(join(tmpdir(), "gitpulse-fixture-mirror-"));
-    dirs.push(mirror);
-    git(mirror, ["init", "-q", "--bare"]);
-    git(dir, ["remote", "add", "mirror", mirror]);
-    const result = tryGit(dir, ["push", "mirror", "main"]);
-    expect(result.ok, result.stderr).toBe(true);
-  }, 30_000);
+describe.skipIf(!gitAvailable || !hasBash)(
+  "pre-push across remotes, tags and many refs",
+  { timeout: 30_000 },
+  () => {
+    it("lets a published fixture commit reach a second remote", () => {
+      // Excluding only the pushed-to remote's refs would refuse every push to a
+      // new remote forever: the fixture commits published before the check
+      // existed are history now.
+      const dir = initPushed();
+      commitAs(dir, "old.txt", "contract@gitpulse.test");
+      git(dir, ["push", "-q", "--no-verify", "origin", "main"], envWithoutIdentity());
+      const mirror = mkdtempSync(join(tmpdir(), "gitpulse-fixture-mirror-"));
+      dirs.push(mirror);
+      git(mirror, ["init", "-q", "--bare"]);
+      git(dir, ["remote", "add", "mirror", mirror]);
+      const result = tryGit(dir, ["push", "mirror", "main"]);
+      expect(result.ok, result.stderr).toBe(true);
+    }, 30_000);
 
-  it("refuses an annotated tag whose tagger is a fixture, and allows one by a person", () => {
-    const dir = initPushed();
-    git(
-      dir,
-      ["tag", "-a", "fixture-tag", "-m", "t"],
-      envWithoutIdentity({ GIT_COMMITTER_NAME: "Contract", GIT_COMMITTER_EMAIL: "contract@gitpulse.test" }),
-    );
-    const refused = tryGit(dir, ["push", "origin", "refs/tags/fixture-tag"]);
-    expect(refused.ok, refused.stderr).toBe(false);
-    expect(refused.stderr).toContain("tagger is the test fixture <contract@gitpulse.test>");
-    git(dir, ["tag", "-a", "real-tag", "-m", "t"], envWithoutIdentity());
-    const allowed = tryGit(dir, ["push", "origin", "refs/tags/real-tag"]);
-    expect(allowed.ok, allowed.stderr).toBe(true);
-  }, 30_000);
+    it("refuses an annotated tag whose tagger is a fixture, and allows one by a person", () => {
+      const dir = initPushed();
+      git(
+        dir,
+        ["tag", "-a", "fixture-tag", "-m", "t"],
+        envWithoutIdentity({
+          GIT_COMMITTER_NAME: "Contract",
+          GIT_COMMITTER_EMAIL: "contract@gitpulse.test",
+        }),
+      );
+      const refused = tryGit(dir, ["push", "origin", "refs/tags/fixture-tag"]);
+      expect(refused.ok, refused.stderr).toBe(false);
+      expect(refused.stderr).toContain("tagger is the test fixture <contract@gitpulse.test>");
+      git(dir, ["tag", "-a", "real-tag", "-m", "t"], envWithoutIdentity());
+      const allowed = tryGit(dir, ["push", "origin", "refs/tags/real-tag"]);
+      expect(allowed.ok, allowed.stderr).toBe(true);
+    }, 30_000);
 
-  it("names only the refs that carry a fixture commit when many are pushed at once", () => {
-    const dir = initPushed();
-    for (let i = 0; i < 40; i++) {
-      git(dir, ["branch", `b${i}`, "main"]);
-    }
-    git(dir, ["switch", "-q", "b17"]);
-    commitAs(dir, "x.txt", "contract@gitpulse.test");
-    git(dir, ["switch", "-q", "b31"]);
-    commitAs(dir, "y.txt", "ada@gitpulse.dev");
-    git(dir, ["switch", "-q", "main"]);
-    const result = tryGit(dir, ["push", "origin", "--all"]);
-    expect(result.ok).toBe(false);
-    expect(result.stderr).toContain("refs/heads/b17 would push 1 commit(s)");
-    expect(result.stderr.match(/would push/g)).toHaveLength(1);
-  }, 30_000);
+    it("names only the refs that carry a fixture commit when many are pushed at once", () => {
+      const dir = initPushed();
+      for (let i = 0; i < 40; i++) {
+        git(dir, ["branch", `b${i}`, "main"]);
+      }
+      git(dir, ["switch", "-q", "b17"]);
+      commitAs(dir, "x.txt", "contract@gitpulse.test");
+      git(dir, ["switch", "-q", "b31"]);
+      commitAs(dir, "y.txt", "ada@gitpulse.dev");
+      git(dir, ["switch", "-q", "main"]);
+      const result = tryGit(dir, ["push", "origin", "--all"]);
+      expect(result.ok).toBe(false);
+      expect(result.stderr).toContain("refs/heads/b17 would push 1 commit(s)");
+      expect(result.stderr.match(/would push/g)).toHaveLength(1);
+    }, 30_000);
 
-  it("lists twenty fixture commits and counts the rest", () => {
-    const dir = initPushed();
-    for (let i = 0; i < 25; i++) {
-      commitAs(dir, `f${i}.txt`, "contract@gitpulse.test");
-    }
-    const result = tryGit(dir, ["push", "origin", "main"]);
-    expect(result.ok).toBe(false);
-    expect(result.stderr).toContain("would push 25 commit(s)");
-    expect(result.stderr).toContain("… and 5 more");
-    expect(result.stderr.match(/<contract@gitpulse\.test> <contract@gitpulse\.test>/g)).toHaveLength(20);
-  }, 30_000);
+    it("lists twenty fixture commits and counts the rest", () => {
+      const dir = initPushed();
+      for (let i = 0; i < 25; i++) {
+        commitAs(dir, `f${i}.txt`, "contract@gitpulse.test");
+      }
+      const result = tryGit(dir, ["push", "origin", "main"]);
+      expect(result.ok).toBe(false);
+      expect(result.stderr).toContain("would push 25 commit(s)");
+      expect(result.stderr).toContain("… and 5 more");
+      expect(
+        result.stderr.match(/<contract@gitpulse\.test> <contract@gitpulse\.test>/g),
+      ).toHaveLength(20);
+    }, 30_000);
 
-  it("refuses rather than passes when the pushed commit cannot be read", () => {
-    // A ref pointing at an object this repository does not have is not a
-    // range with no fixture commits in it.
-    const dir = initPushed();
-    const result = run(
-      dir,
-      "bash",
-      [join(HOOKS, "pre-push"), "origin", "unused"],
-      `refs/heads/main ${"1".repeat(40)} refs/heads/main ${"0".repeat(40)}\n`,
-    );
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain("could not list the commits refs/heads/main would push");
-  });
-});
+    it("refuses rather than passes when the pushed commit cannot be read", () => {
+      // A ref pointing at an object this repository does not have is not a
+      // range with no fixture commits in it.
+      const dir = initPushed();
+      const result = run(
+        dir,
+        "bash",
+        [join(HOOKS, "pre-push"), "origin", "unused"],
+        `refs/heads/main ${"1".repeat(40)} refs/heads/main ${"0".repeat(40)}\n`,
+      );
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("could not list the commits refs/heads/main would push");
+    });
+  },
+);

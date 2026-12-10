@@ -1,11 +1,7 @@
 <script lang="ts">
   import type { VisualCommitRow } from "../canvas/GraphRenderer";
   import { getBranchColor } from "../canvas/Palette";
-  import {
-    formatTimestamp,
-    timestampTitle,
-    type TimestampStyle,
-  } from "../ui/timestampStyle";
+  import { formatTimestamp, timestampTitle, type TimestampStyle } from "../ui/timestampStyle";
   import AuthorAvatar from "../authors/AuthorAvatar.svelte";
   import { isKeyboardFocus } from "../dom/focusVisibility";
   import {
@@ -246,7 +242,9 @@
   }
   /** Ref chips the strip moved off its one visible line (see wrappedChildren). */
   let wrappedRefs = $state(0);
-  const hiddenRefs = $derived(wrappedRefs > 0 ? refs.slice(Math.max(0, refs.length - wrappedRefs)) : []);
+  const hiddenRefs = $derived(
+    wrappedRefs > 0 ? refs.slice(Math.max(0, refs.length - wrappedRefs)) : [],
+  );
 </script>
 
 <div
@@ -260,13 +258,19 @@
   aria-pressed={isSelected}
   aria-haspopup="menu"
   aria-expanded={isMenuOpen}
-  class="{isCompact ? 'h-[26px] px-2.5 gap-2 text-meta' : 'h-9 px-3 gap-3 text-xs'} flex items-center cursor-pointer select-none transition-colors rounded-lg group {isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : 'hover:bg-surfaceHover text-textPrimary'}"
+  class="{isCompact
+    ? 'h-[26px] px-2.5 gap-2 text-meta'
+    : 'h-9 px-3 gap-3 text-xs'} flex items-center cursor-pointer select-none transition-colors rounded-lg group {isSelected
+    ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35'
+    : 'hover:bg-surfaceHover text-textPrimary'}"
 >
   <!-- Short SHA with interactive Copy Button -->
   <button
     type="button"
     onclick={handleCopySha}
-    class="font-mono text-accent hover:underline focus-visible:underline shrink-0 tracking-tight flex items-center gap-1 group/sha {isCompact ? 'text-micro w-16' : 'text-meta w-20'}"
+    class="font-mono text-accent hover:underline focus-visible:underline shrink-0 tracking-tight flex items-center gap-1 group/sha {isCompact
+      ? 'text-micro w-16'
+      : 'text-meta w-20'}"
     title="Click to copy full SHA ({row.id})"
     aria-label="Copy full SHA {row.id}"
   >
@@ -274,7 +278,10 @@
     {#if isCopied}
       <Check size={11} class="text-ok shrink-0" />
     {:else}
-      <Copy size={10} class="opacity-0 group-hover/sha:opacity-100 group-focus-within/sha:opacity-100 text-textMuted transition-opacity shrink-0" />
+      <Copy
+        size={10}
+        class="opacity-0 group-hover/sha:opacity-100 group-focus-within/sha:opacity-100 text-textMuted transition-opacity shrink-0"
+      />
     {/if}
   </button>
 
@@ -293,7 +300,9 @@
     {/if}
 
     {#if suspect}
-      <span class="gp-chip shrink-0" data-tone="danger" title={suspect.title}>suspect #{suspect.rank}</span>
+      <span class="gp-chip shrink-0" data-tone="danger" title={suspect.title}>
+        suspect #{suspect.rank}
+      </span>
     {/if}
 
     {#if row.is_merge}
@@ -315,7 +324,7 @@
       >
         {#each refs as r, _i (_i)}
           {#if r.kind === "head"}
-            <span class="gp-chip {refChipFit("HEAD")} font-mono font-semibold" data-tone="accent">
+            <span class="gp-chip {refChipFit('HEAD')} font-mono font-semibold" data-tone="accent">
               <Compass size={10} class="shrink-0" />
               HEAD
             </span>
@@ -324,7 +333,13 @@
                  so it is handed through as a style, not mapped to a role tone. -->
             <span
               class="gp-chip {refChipFit(r.name)} font-mono font-semibold"
-              style="border-color: {getBranchColor(row.color_index, $themeStore === 'light' ? 'light' : 'dark')}; color: {getBranchColor(row.color_index, $themeStore === 'light' ? 'light' : 'dark')};"
+              style="border-color: {getBranchColor(
+                row.color_index,
+                $themeStore === 'light' ? 'light' : 'dark',
+              )}; color: {getBranchColor(
+                row.color_index,
+                $themeStore === 'light' ? 'light' : 'dark',
+              )};"
               title={r.name}
             >
               <GitBranch size={10} class="shrink-0" />
@@ -368,7 +383,11 @@
               <span class="min-w-0 truncate">{shortRefLabel(r.name)}</span>
             </span>
           {:else}
-            <span class="gp-chip {refChipFit(r.name)} font-mono text-textPrimary" data-tone="neutral" title={r.name}>
+            <span
+              class="gp-chip {refChipFit(r.name)} font-mono text-textPrimary"
+              data-tone="neutral"
+              title={r.name}
+            >
               <GitBranch size={10} class="shrink-0 text-textMuted" />
               <span class="min-w-0 truncate">{r.name}</span>
             </span>
@@ -388,7 +407,9 @@
       </span>
     {/if}
 
-    <span class="min-w-[25%] flex-1 basis-0 truncate select-text" title={row.summary || undefined}>{row.summary || "No commit message"}</span>
+    <span class="min-w-[25%] flex-1 basis-0 truncate select-text" title={row.summary || undefined}>
+      {row.summary || "No commit message"}
+    </span>
 
     {#if mergeTarget}
       <span class="sr-only">
@@ -398,7 +419,11 @@
   </div>
 
   <!-- Author Name & Relative Date -->
-  <span class="{isCompact ? 'text-micro w-24' : 'text-meta w-28'} text-textMuted shrink-0 truncate text-right font-medium select-text">
+  <span
+    class="{isCompact
+      ? 'text-micro w-24'
+      : 'text-meta w-28'} text-textMuted shrink-0 truncate text-right font-medium select-text"
+  >
     {row.author_name}
   </span>
   <!-- Widened for the absolute style: "2026-09-06" does not fit the column a
@@ -421,7 +446,9 @@
   <AuthorAvatar
     name={row.author_name}
     email={row.author_email}
-    class="{isCompact ? 'w-4 h-4' : 'w-5 h-5'} text-micro rounded-full flex items-center justify-center text-white font-semibold shrink-0 ring-1 ring-background"
+    class="{isCompact
+      ? 'w-4 h-4'
+      : 'w-5 h-5'} text-micro rounded-full flex items-center justify-center text-white font-semibold shrink-0 ring-1 ring-background"
     title="{row.author_name || 'Unknown'}{row.author_email ? ` <${row.author_email}>` : ''}"
   />
 </div>
@@ -431,7 +458,8 @@
   <div
     bind:this={menuEl}
     use:portal={"body"}
-    use:popover={dismissal} out:popoverExit
+    use:popover={dismissal}
+    out:popoverExit
     class="fixed min-w-48 gp-menu gp-pop text-xs text-textPrimary focus:outline-hidden shadow-float"
     style="z-index: {LAYERS.MENU};"
     role="menu"
@@ -442,7 +470,10 @@
     <button
       role="menuitem"
       class="gp-menu-item"
-      onclick={(e) => { closeMenu(); handleCopySha(e); }}
+      onclick={(e) => {
+        closeMenu();
+        handleCopySha(e);
+      }}
     >
       <Copy size={12} class="text-textMuted" />
       <span>Copy full SHA</span>
@@ -465,34 +496,25 @@
       <span>Copy message</span>
     </button>
     <div class="gp-menu-sep" role="separator"></div>
-    <button
-      role="menuitem"
-      class="gp-menu-item"
-      onclick={createBranchHere}
-    >
+    <button role="menuitem" class="gp-menu-item" onclick={createBranchHere}>
       <Plus size={12} class="text-textMuted" />
       <span>Create branch here…</span>
     </button>
-    <button
-      role="menuitem"
-      class="gp-menu-item"
-      onclick={() => void resetHere()}
-    >
+    <button role="menuitem" class="gp-menu-item" onclick={() => void resetHere()}>
       <RotateCcw size={12} class="text-textMuted" />
       <span>Reset Branch Here (keep changes)…</span>
     </button>
-    <button
-      role="menuitem"
-      class="gp-menu-item"
-      onclick={() => void checkoutHere()}
-    >
+    <button role="menuitem" class="gp-menu-item" onclick={() => void checkoutHere()}>
       <GitBranch size={12} class="text-textMuted" />
       <span>Check out commit</span>
     </button>
     <button
       role="menuitem"
       class="gp-menu-item"
-      onclick={() => { closeMenu(); void repoStore.cherryPick([row.id]); }}
+      onclick={() => {
+        closeMenu();
+        void repoStore.cherryPick([row.id]);
+      }}
     >
       <GitCommit size={12} class="text-textMuted" />
       <span>Cherry-pick onto current branch</span>
@@ -500,16 +522,15 @@
     <button
       role="menuitem"
       class="gp-menu-item"
-      onclick={() => { closeMenu(); void repoStore.revertCommits([row.id]); }}
+      onclick={() => {
+        closeMenu();
+        void repoStore.revertCommits([row.id]);
+      }}
     >
       <Undo2 size={12} class="text-textMuted" />
       <span>Revert this commit</span>
     </button>
-    <button
-      role="menuitem"
-      class="gp-menu-item"
-      onclick={filterByAuthor}
-    >
+    <button role="menuitem" class="gp-menu-item" onclick={filterByAuthor}>
       <Filter size={12} class="text-textMuted" />
       <span>Filter by this author</span>
     </button>

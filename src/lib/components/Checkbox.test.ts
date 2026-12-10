@@ -33,13 +33,21 @@ describe("Checkbox", () => {
     });
 
     it("renders checked only when checked", () => {
-      expect(boxTag(render(Checkbox, { props: { ariaLabel: "x" } }).body)).not.toMatch(/\schecked(\s|=|>)/);
-      expect(boxTag(render(Checkbox, { props: { ariaLabel: "x", checked: true } }).body)).toMatch(/\schecked(\s|=|>)/);
+      expect(boxTag(render(Checkbox, { props: { ariaLabel: "x" } }).body)).not.toMatch(
+        /\schecked(\s|=|>)/,
+      );
+      expect(boxTag(render(Checkbox, { props: { ariaLabel: "x", checked: true } }).body)).toMatch(
+        /\schecked(\s|=|>)/,
+      );
     });
 
     it("reflects indeterminate on the input", () => {
-      expect(boxTag(render(Checkbox, { props: { ariaLabel: "x" } }).body)).not.toContain("indeterminate");
-      expect(boxTag(render(Checkbox, { props: { ariaLabel: "x", indeterminate: true } }).body)).toContain("indeterminate");
+      expect(boxTag(render(Checkbox, { props: { ariaLabel: "x" } }).body)).not.toContain(
+        "indeterminate",
+      );
+      expect(
+        boxTag(render(Checkbox, { props: { ariaLabel: "x", indeterminate: true } }).body),
+      ).toContain("indeterminate");
     });
 
     it("names a bare box by its required aria-label and renders no label row", () => {
@@ -50,13 +58,17 @@ describe("Checkbox", () => {
 
     it("wraps a labelled box in one <label>, so the text toggles it, and names it by that text", () => {
       const html = render(Checkbox, { props: { label: "I confirm", id: "ok" } }).body;
-      expect(html).toMatch(/<label\b[^>]*for="ok"[^>]*>[\s\S]*<input\b[\s\S]*I confirm[\s\S]*<\/label>/);
+      expect(html).toMatch(
+        /<label\b[^>]*for="ok"[^>]*>[\s\S]*<input\b[\s\S]*I confirm[\s\S]*<\/label>/,
+      );
       expect(boxTag(html)).toContain('id="ok"');
       expect(boxTag(html)).toContain('aria-label="I confirm"');
     });
 
     it("lets aria-label override the visible text when the text needs context", () => {
-      const html = render(Checkbox, { props: { label: "Select", ariaLabel: "Select all branches" } }).body;
+      const html = render(Checkbox, {
+        props: { label: "Select", ariaLabel: "Select all branches" },
+      }).body;
       expect(boxTag(html)).toContain('aria-label="Select all branches"');
       expect(html).toContain(">Select<");
     });
@@ -70,20 +82,30 @@ describe("Checkbox", () => {
     });
 
     it("renders the description under the label and points aria-describedby at it", () => {
-      const html = render(Checkbox, { props: { label: "Sure", id: "c", description: "This cannot be undone." } }).body;
+      const html = render(Checkbox, {
+        props: { label: "Sure", id: "c", description: "This cannot be undone." },
+      }).body;
       expect(html).toContain("This cannot be undone.");
       expect(boxTag(html)).toContain('aria-describedby="c-description"');
       expect(html).toContain('id="c-description"');
     });
 
     it("puts testId on the native input as data-testid, and nothing when it is not passed", () => {
-      expect(boxTag(render(Checkbox, { props: { ariaLabel: "x", testId: "refine-all" } }).body)).toContain('data-testid="refine-all"');
-      expect(boxTag(render(Checkbox, { props: { label: "Sure", testId: "sure" } }).body)).toContain('data-testid="sure"');
-      expect(boxTag(render(Checkbox, { props: { ariaLabel: "x" } }).body)).not.toContain("data-testid");
+      expect(
+        boxTag(render(Checkbox, { props: { ariaLabel: "x", testId: "refine-all" } }).body),
+      ).toContain('data-testid="refine-all"');
+      expect(boxTag(render(Checkbox, { props: { label: "Sure", testId: "sure" } }).body)).toContain(
+        'data-testid="sure"',
+      );
+      expect(boxTag(render(Checkbox, { props: { ariaLabel: "x" } }).body)).not.toContain(
+        "data-testid",
+      );
     });
 
     it("has no aria-describedby without a description", () => {
-      expect(boxTag(render(Checkbox, { props: { label: "Sure" } }).body)).not.toContain("aria-describedby");
+      expect(boxTag(render(Checkbox, { props: { label: "Sure" } }).body)).not.toContain(
+        "aria-describedby",
+      );
     });
 
     it("rejects a box with neither a visible label nor an aria-label at compile time", () => {
@@ -105,7 +127,9 @@ describe("Checkbox", () => {
     });
 
     it("leaves an enabled box without the disabled attribute", () => {
-      expect(boxTag(render(Checkbox, { props: { ariaLabel: "x" } }).body)).not.toMatch(/\sdisabled(\s|=|>)/);
+      expect(boxTag(render(Checkbox, { props: { ariaLabel: "x" } }).body)).not.toMatch(
+        /\sdisabled(\s|=|>)/,
+      );
     });
 
     it("shows focus through the global checkbox focus-visible ring and removes none of it", () => {
@@ -134,13 +158,17 @@ describe("Checkbox", () => {
       expect(source).toContain("box.indeterminate = indeterminate;");
       expect(source).toContain("onchange?.(next)");
       // The only `checked =` outside the restore is the `= false` default of the destructured prop.
-      expect(source.replace("box.checked = checked;", "")).not.toMatch(/(?<![-\w.])checked\s*=(?!\s*false)/);
+      expect(source.replace("box.checked = checked;", "")).not.toMatch(
+        /(?<![-\w.])checked\s*=(?!\s*false)/,
+      );
     });
   });
 
   describe("tokens", () => {
     it("carries no literal palette color, hex, z-index, radius or duration", () => {
-      expect(source).not.toMatch(/#[0-9a-fA-F]{3,8}\b|rgb\(|\b(?:zinc|slate|gray|amber|rose|emerald|sky)-\d|\bz-\[|\bz-\d+\b|rounded-\[|text-\[\d+px\]|\bduration-\d|\b\d+ms\b|transition/);
+      expect(source).not.toMatch(
+        /#[0-9a-fA-F]{3,8}\b|rgb\(|\b(?:zinc|slate|gray|amber|rose|emerald|sky)-\d|\bz-\[|\bz-\d+\b|rounded-\[|text-\[\d+px\]|\bduration-\d|\b\d+ms\b|transition/,
+      );
     });
   });
 });

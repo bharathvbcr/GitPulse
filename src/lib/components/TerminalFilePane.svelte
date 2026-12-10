@@ -173,12 +173,17 @@
   const isExternalRoot = $derived(
     Boolean(
       repoPath &&
-        agentRepoPath &&
-        !sameRepo(repoPath, agentRepoPath, { caseInsensitive: isCaseInsensitiveFs() }),
+      agentRepoPath &&
+      !sameRepo(repoPath, agentRepoPath, { caseInsensitive: isCaseInsensitiveFs() }),
     ),
   );
   const externalRootLabel = $derived(
-    repoPath ? repoPath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || repoPath : "",
+    repoPath
+      ? repoPath
+          .replace(/[\\/]+$/, "")
+          .split(/[\\/]/)
+          .pop() || repoPath
+      : "",
   );
   const fullDisplayPath = $derived(
     filePath && repoPath ? `${repoPath.replace(/[\\/]+$/, "")}/${filePath}` : (filePath ?? ""),
@@ -248,10 +253,17 @@
     loadError = null;
     const useFolderMode = effectiveFolderMode;
     try {
-      const result = await loadDocument(repoPath, target, { force, remount, folderMode: useFolderMode });
+      const result = await loadDocument(repoPath, target, {
+        force,
+        remount,
+        folderMode: useFolderMode,
+      });
       if (!guard.isLive() || result.status !== "failed") return;
       if (fallbackPath && fallbackPath !== target) {
-        const fallback = await loadDocument(repoPath, fallbackPath, { force, folderMode: useFolderMode });
+        const fallback = await loadDocument(repoPath, fallbackPath, {
+          force,
+          folderMode: useFolderMode,
+        });
         if (!guard.isLive()) return;
         if (fallback.status === "loaded") {
           onResolvedPath?.(fallbackPath);
@@ -267,7 +279,12 @@
   /** Drafts on files this pane showed that no other host shows: the ones closing it would lose. */
   function ownDirtyPaths(): string[] {
     return [...visited.values()]
-      .filter((v) => v.repo === repoPath && hasDraft(v.repo, v.path) && !isHeldElsewhere(v.repo, v.path, holder))
+      .filter(
+        (v) =>
+          v.repo === repoPath &&
+          hasDraft(v.repo, v.path) &&
+          !isHeldElsewhere(v.repo, v.path, holder),
+      )
       .map((v) => v.path);
   }
 
@@ -382,7 +399,14 @@
     inFolderMode: boolean,
   ) {
     lensInflight?.cancel();
-    if (inFolderMode || !repo || !targetPath || mode !== "code" || typeof line !== "number" || line < 1) {
+    if (
+      inFolderMode ||
+      !repo ||
+      !targetPath ||
+      mode !== "code" ||
+      typeof line !== "number" ||
+      line < 1
+    ) {
       quickLensSymbol = null;
       quickLensCallers = [];
       quickLensTotalCallers = 0;
@@ -539,9 +563,7 @@
   }
 
   async function handleCopyPath() {
-    const toCopy = filePath
-      ? (isExternalRoot ? fullDisplayPath : filePath)
-      : snippet?.content;
+    const toCopy = filePath ? (isExternalRoot ? fullDisplayPath : filePath) : snippet?.content;
     if (!toCopy) return;
     if (await copyText(toCopy)) {
       copiedPath = true;
@@ -559,7 +581,10 @@
     await editorFileSaveQueue.whenIdle(dirtyPaths.map((p) => documentKey(repoPath, p)));
     const remaining = ownDirtyPaths();
     if (remaining.length === 0) return true;
-    const summary = remaining.length <= 3 ? remaining.map((p) => `• ${p}`).join("\n") : `${remaining.length} files`;
+    const summary =
+      remaining.length <= 3
+        ? remaining.map((p) => `• ${p}`).join("\n")
+        : `${remaining.length} files`;
     return askConfirm({
       title: "Discard unsaved edits?",
       message: `Closing this file split will discard unsaved drafts:\n${summary}`,
@@ -578,7 +603,9 @@
   }
 
   export function reveal(): void {
-    paneRoot?.querySelector<HTMLElement>("[role='textbox'], input, button")?.focus({ preventScroll: true });
+    paneRoot
+      ?.querySelector<HTMLElement>("[role='textbox'], input, button")
+      ?.focus({ preventScroll: true });
   }
 
   export function readContext(): Promise<ContextRead> {
@@ -587,7 +614,10 @@
 
   export function handleViewChord(event: KeyboardEvent): boolean {
     if (event.defaultPrevented || isImeComposition(event) || !paneRoot) return false;
-    if (isCommitSearchChord(event) && triggerFileSearch(paneRoot, "find", extractSelectionSeed(null, paneRoot))) {
+    if (
+      isCommitSearchChord(event) &&
+      triggerFileSearch(paneRoot, "find", extractSelectionSeed(null, paneRoot))
+    ) {
       event.preventDefault();
       event.stopPropagation();
       return true;
@@ -650,7 +680,7 @@
         </button>
       {/if}
       {#if filePath}
-        <LanguageLogo filePath={filePath} size={13} />
+        <LanguageLogo {filePath} size={13} />
         {#if isExternalRoot}
           <span
             class="px-1.5 py-0.5 rounded bg-surface border border-border/65 font-mono text-micro text-textMuted shrink-0 max-w-32 truncate"
@@ -660,7 +690,12 @@
             {externalRootLabel}
           </span>
         {/if}
-        <span class="font-mono text-meta text-textPrimary truncate" title={isExternalRoot ? fullDisplayPath : filePath}>{filePath}</span>
+        <span
+          class="font-mono text-meta text-textPrimary truncate"
+          title={isExternalRoot ? fullDisplayPath : filePath}
+        >
+          {filePath}
+        </span>
         {#if effectiveFolderMode}
           <span
             class="px-1.5 py-0.5 rounded bg-surface border border-border/65 text-micro text-textMuted shrink-0"
@@ -674,7 +709,9 @@
         {/if}
       {:else if snippet}
         <FileText size={13} class="text-accent shrink-0" />
-        <span class="font-mono text-meta text-textPrimary truncate" title={snippet.title}>{snippet.title}</span>
+        <span class="font-mono text-meta text-textPrimary truncate" title={snippet.title}>
+          {snippet.title}
+        </span>
         <span class="text-micro text-textMuted shrink-0">Read-only</span>
       {:else}
         <FileText size={13} class="text-textMuted shrink-0" />
@@ -717,7 +754,9 @@
         <button
           type="button"
           class="gp-btn py-0! px-1.5! text-micro! flex items-center gap-1"
-          title={isExternalRoot ? "Insert @full-path into the active agent terminal" : "Insert @path into the active agent terminal"}
+          title={isExternalRoot
+            ? "Insert @full-path into the active agent terminal"
+            : "Insert @path into the active agent terminal"}
           data-testid="terminal-file-send-path"
           onclick={() => {
             if (!filePath) return;
@@ -824,7 +863,14 @@
     >
       <AlertCircle size={12} class="shrink-0 mt-0.5" />
       <span class="flex-1 wrap-break-word">{loadError}</span>
-      <button type="button" class="text-xs hover:text-textPrimary" aria-label="Dismiss" onclick={() => (loadError = null)}>✕</button>
+      <button
+        type="button"
+        class="text-xs hover:text-textPrimary"
+        aria-label="Dismiss"
+        onclick={() => (loadError = null)}
+      >
+        ✕
+      </button>
     </div>
   {/if}
 
@@ -865,12 +911,19 @@
           onSendSelectionToAgent={onSendToAgent}
         />
       {:else if !filePath}
-        <div class="h-full flex flex-col items-center justify-center gap-2 p-4 text-center text-textMuted text-xs">
+        <div
+          class="h-full flex flex-col items-center justify-center gap-2 p-4 text-center text-textMuted text-xs"
+        >
           <FileText size={18} />
-          <span>Choose a file from the explorer, or click any file path in a terminal session.</span>
+          <span>
+            Choose a file from the explorer, or click any file path in a terminal session.
+          </span>
         </div>
       {:else if viewMode === "diff"}
-        <div class="h-full w-full flex flex-col min-h-0 overflow-hidden" data-testid="terminal-file-diff-view">
+        <div
+          class="h-full w-full flex flex-col min-h-0 overflow-hidden"
+          data-testid="terminal-file-diff-view"
+        >
           {#if isDirty}
             <div class="shrink-0 px-2.5 py-1 bg-warn/10 text-warn text-micro">
               Showing working-tree diff on disk (unsaved editor draft is preserved in Code mode).
@@ -878,7 +931,9 @@
           {/if}
           {#if diffPayload?.truncated}
             <div class="shrink-0 px-2.5 py-1 bg-warn/10 text-warn text-micro">
-              Diff truncated{diffPayload.truncation_reason ? `: ${diffPayload.truncation_reason}` : "."}
+              Diff truncated{diffPayload.truncation_reason
+                ? `: ${diffPayload.truncation_reason}`
+                : "."}
             </div>
           {/if}
           {#if diffSource === "staged" && diffLines.length > 0}
@@ -893,8 +948,16 @@
               Loading diff for {filePath}…
             </div>
           {:else if diffLines.length === 0}
-            <div class="h-full flex flex-col items-center justify-center gap-1.5 p-4 text-center text-textMuted text-xs">
-              <span>No uncommitted working-tree or staged changes in <code class="font-mono text-textPrimary">{filePath}</code>.</span>
+            <div
+              class="h-full flex flex-col items-center justify-center gap-1.5 p-4 text-center text-textMuted text-xs"
+            >
+              <span>
+                No uncommitted working-tree or staged changes in <code
+                  class="font-mono text-textPrimary"
+                >
+                  {filePath}
+                </code>.
+              </span>
               <button
                 type="button"
                 class="gp-btn py-0.5! px-2! text-micro!"
@@ -915,7 +978,8 @@
                 {:else if row.newNo}
                   <button
                     type="button"
-                    class="w-full text-left flex items-stretch select-text cursor-pointer hover:brightness-110 {row.type === 'add'
+                    class="w-full text-left flex items-stretch select-text cursor-pointer hover:brightness-110 {row.type ===
+                    'add'
                       ? 'bg-ok/12 text-ok'
                       : 'text-textPrimary/90'}"
                     title={`Jump to line ${row.newNo} in Code view`}
@@ -926,10 +990,14 @@
                       }
                     }}
                   >
-                    <span class="w-10 shrink-0 px-1.5 text-right text-micro text-faint tabular-nums select-none bg-surface/30">
+                    <span
+                      class="w-10 shrink-0 px-1.5 text-right text-micro text-faint tabular-nums select-none bg-surface/30"
+                    >
                       {row.oldNo ?? ""}
                     </span>
-                    <span class="w-10 shrink-0 px-1.5 text-right text-micro text-faint tabular-nums select-none bg-surface/40">
+                    <span
+                      class="w-10 shrink-0 px-1.5 text-right text-micro text-faint tabular-nums select-none bg-surface/40"
+                    >
                       {row.newNo ?? ""}
                     </span>
                     <span class="w-4 shrink-0 text-center select-none text-textMuted">
@@ -943,10 +1011,14 @@
                       ? 'bg-danger/12 text-danger'
                       : 'text-textPrimary/90'}"
                   >
-                    <span class="w-10 shrink-0 px-1.5 text-right text-micro text-faint tabular-nums select-none bg-surface/30">
+                    <span
+                      class="w-10 shrink-0 px-1.5 text-right text-micro text-faint tabular-nums select-none bg-surface/30"
+                    >
                       {row.oldNo ?? ""}
                     </span>
-                    <span class="w-10 shrink-0 px-1.5 text-right text-micro text-faint tabular-nums select-none bg-surface/40">
+                    <span
+                      class="w-10 shrink-0 px-1.5 text-right text-micro text-faint tabular-nums select-none bg-surface/40"
+                    >
                       {row.newNo ?? ""}
                     </span>
                     <span class="w-4 shrink-0 text-center select-none text-textMuted">
@@ -1031,7 +1103,9 @@
               onRequestDiscard={requestDiscardCurrent}
               {revealTarget}
               onSendSelectionToAgent={onSendToAgent}
-              agentSend={agentRepoPath ? { repoPath: agentRepoPath, checkout: repoPath } : undefined}
+              agentSend={agentRepoPath
+                ? { repoPath: agentRepoPath, checkout: repoPath }
+                : undefined}
             />
           </div>
         </div>

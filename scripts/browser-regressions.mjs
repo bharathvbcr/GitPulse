@@ -10,7 +10,57 @@ import { createServer } from "vite";
 
 const run = promisify(execFile);
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-export const BROWSER_HARNESSES = Object.freeze(["diagnostics", "devmap", "pull-requests", "search", "conflicts", "uncommitted", "diff-history", "sidebar-graph", "reflog", "coverage", "health", "blame", "branches", "hygiene", "palette", "status", "tasks", "task-materials", "task-runs", "onboarding", "firebase", "delivery", "terminal", "impact", "secrets", "markdown", "html-preview", "svg-preview", "repo-tabs", "scroll-cue", "agent-composer", "agents", "agent-capacity", "repo-churn", "diff", "file-tree", "file-viewer", "github-panel", "fleet", "tab-switch", "send-to-agent", "frame-rate", "mutation-routing", "browser-session", "primitives", "settings", "appearance", "hidden-pane", "overview"]);
+export const BROWSER_HARNESSES = Object.freeze([
+  "diagnostics",
+  "devmap",
+  "pull-requests",
+  "search",
+  "conflicts",
+  "uncommitted",
+  "diff-history",
+  "sidebar-graph",
+  "reflog",
+  "coverage",
+  "health",
+  "blame",
+  "branches",
+  "hygiene",
+  "palette",
+  "status",
+  "tasks",
+  "task-materials",
+  "task-runs",
+  "onboarding",
+  "firebase",
+  "delivery",
+  "terminal",
+  "impact",
+  "secrets",
+  "markdown",
+  "html-preview",
+  "svg-preview",
+  "repo-tabs",
+  "scroll-cue",
+  "agent-composer",
+  "agents",
+  "agent-capacity",
+  "repo-churn",
+  "diff",
+  "file-tree",
+  "file-viewer",
+  "github-panel",
+  "fleet",
+  "tab-switch",
+  "send-to-agent",
+  "frame-rate",
+  "mutation-routing",
+  "browser-session",
+  "primitives",
+  "settings",
+  "appearance",
+  "hidden-pane",
+  "overview",
+]);
 
 /**
  * How long one page may take, from server start to verdict.
@@ -44,7 +94,16 @@ export const BROWSER_HARNESSES = Object.freeze(["diagnostics", "devmap", "pull-r
  * still caught as fast.
  */
 export const DEFAULT_DEADLINE_SECONDS = 60;
-export const HARNESS_DEADLINE_SECONDS = Object.freeze(/** @type {Record<string, number>} */ ({ tasks: 360, health: 120, "tab-switch": 120, terminal: 300, coverage: 120, "repo-tabs": 120 }));
+export const HARNESS_DEADLINE_SECONDS = Object.freeze(
+  /** @type {Record<string, number>} */ ({
+    tasks: 360,
+    health: 120,
+    "tab-switch": 120,
+    terminal: 300,
+    coverage: 120,
+    "repo-tabs": 120,
+  }),
+);
 
 /**
  * @param {string} harness
@@ -88,9 +147,10 @@ export function harnessQuery(engine, env = process.env, platform = process.platf
   // A URL parser drops ASCII tabs and newlines before it reads anything (`ren\tder` arrives as `render`), so
   // they go first here too.
   const query = (env.GITPULSE_HARNESS_QUERY ?? "").replace(/[\t\n\r]/g, "");
-  const parts = query.split("&").filter(part => part && !new URLSearchParams(part).has("render"));
-  if (engine === "webview" && platform === "linux" && env.LIBGL_ALWAYS_SOFTWARE === "1") parts.push("render=software");
-  return parts.map(part => `&${part}`).join("");
+  const parts = query.split("&").filter((part) => part && !new URLSearchParams(part).has("render"));
+  if (engine === "webview" && platform === "linux" && env.LIBGL_ALWAYS_SOFTWARE === "1")
+    parts.push("render=software");
+  return parts.map((part) => `&${part}`).join("");
 }
 
 /** A missing/partial verdict is a failure, even when Chrome exits normally.
@@ -102,30 +162,48 @@ export function readBrowserVerdict(html, minRows = MIN_VERDICT_ROWS) {
   if (!encoded) throw new Error("Browser did not finish the diagnostics harness");
   /** @type {unknown} */
   const result = JSON.parse(decodeURIComponent(encoded));
-  if (!result || typeof result !== "object" || !("results" in result) || !Array.isArray(result.results)) {
+  if (
+    !result ||
+    typeof result !== "object" ||
+    !("results" in result) ||
+    !Array.isArray(result.results)
+  ) {
     throw new Error("Invalid browser verdict");
   }
   /** @type {unknown[]} */
   const rows = result.results;
-  if (rows.length < minRows || rows.some(row => !row || typeof row !== "object" || !("pass" in row) || row.pass !== true)) {
+  if (
+    rows.length < minRows ||
+    rows.some((row) => !row || typeof row !== "object" || !("pass" in row) || row.pass !== true)
+  ) {
     const error = new Error(`Browser regressions failed: ${JSON.stringify(result)}`);
     /** @type {any} */ (error).failedChecks = failedCheckNames(result, rows, minRows);
     throw error;
   }
-  if ("genuineObserverShapes" in result && Array.isArray(result.genuineObserverShapes) && result.genuineObserverShapes.length) {
+  if (
+    "genuineObserverShapes" in result &&
+    Array.isArray(result.genuineObserverShapes) &&
+    result.genuineObserverShapes.length
+  ) {
     console.log("genuineObserverShapes", JSON.stringify(result.genuineObserverShapes[0]));
   }
   // A harness that measured its own headroom says so on the way past. A green
   // run on a runner nobody can log into otherwise reports only that the margin
   // was positive, which is what let a fixture pass here and fail there.
-  if ("diagnostics" in result && typeof result.diagnostics === "string") console.log("diagnostics:", result.diagnostics);
+  if ("diagnostics" in result && typeof result.diagnostics === "string")
+    console.log("diagnostics:", result.diagnostics);
   return `${rows.length}/${rows.length} browser regressions passed${minRows < MIN_VERDICT_ROWS ? " (filtered run, not the gate)" : ""}`;
 }
 
 export function chromeBinary() {
-  return process.env.CHROME_BIN || (process.platform === "darwin"
-    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-    : process.platform === "win32" ? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" : "google-chrome");
+  return (
+    process.env.CHROME_BIN ||
+    (process.platform === "darwin"
+      ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+      : process.platform === "win32"
+        ? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+        : "google-chrome")
+  );
 }
 
 /**
@@ -149,7 +227,12 @@ export function resolveEngine(argv, platform = process.platform) {
   const webview = argv.includes("--webview");
   const engineIndex = argv.indexOf("--engine");
   const explicit = engineIndex === -1 ? null : argv[engineIndex + 1];
-  const flags = [webkit && "--webkit", native && "--native", webview && "--webview", explicit !== null && "--engine"].filter(Boolean);
+  const flags = [
+    webkit && "--webkit",
+    native && "--native",
+    webview && "--webview",
+    explicit !== null && "--engine",
+  ].filter(Boolean);
   if (flags.length > 1) throw new Error(`Use at most one engine selector (${flags.join(", ")})`);
   if (explicit !== null) {
     if (explicit === "chrome") return "chrome";
@@ -159,7 +242,9 @@ export function resolveEngine(argv, platform = process.platform) {
     }
     if (explicit === "webview") return "webview";
     if (explicit === "native") return platform === "darwin" ? "webkit" : "webview";
-    throw new Error(`Unknown browser engine ${JSON.stringify(explicit)}; use chrome, webkit, webview, or native`);
+    throw new Error(
+      `Unknown browser engine ${JSON.stringify(explicit)}; use chrome, webkit, webview, or native`,
+    );
   }
   if (webkit) {
     if (platform !== "darwin") throw new Error("The WebKit regression runner requires macOS");
@@ -192,7 +277,11 @@ export function engineDisplayName(engine, platform = process.platform) {
  * @param {Record<string, string | undefined>} [env]
  * @param {string} [repoRoot]
  */
-export function nativeRunnerBinary(platform = process.platform, env = process.env, repoRoot = REPO_ROOT) {
+export function nativeRunnerBinary(
+  platform = process.platform,
+  env = process.env,
+  repoRoot = REPO_ROOT,
+) {
   if (env.GITPULSE_WEBVIEW_RUNNER_BIN) return path.resolve(env.GITPULSE_WEBVIEW_RUNNER_BIN);
   const exe = platform === "win32" ? "webview_regressions.exe" : "webview_regressions";
   const targetDir = env.CARGO_TARGET_DIR
@@ -242,11 +331,22 @@ async function ensureNativeRunner(rebuild = false) {
   await new Promise((resolve, reject) => {
     const child = spawn(
       "cargo",
-      ["build", "--manifest-path", "src-tauri/Cargo.toml", "--locked", "--example", "webview_regressions"],
+      [
+        "build",
+        "--manifest-path",
+        "src-tauri/Cargo.toml",
+        "--locked",
+        "--example",
+        "webview_regressions",
+      ],
       { cwd: REPO_ROOT, stdio: "inherit" },
     );
     child.once("error", reject);
-    child.once("exit", (code) => (code === 0 ? resolve(undefined) : reject(new Error(`cargo build --example webview_regressions exited ${code}`))));
+    child.once("exit", (code) =>
+      code === 0
+        ? resolve(undefined)
+        : reject(new Error(`cargo build --example webview_regressions exited ${code}`)),
+    );
   });
   if (!existsSync(binary)) {
     throw new Error(`Expected built native webview runner at ${binary}, but it was not found`);
@@ -268,8 +368,12 @@ export function chromeLaunch(chrome, profile, url) {
   return {
     file: chrome,
     args: [
-      "--headless", `--user-data-dir=${profile}`, "--no-first-run",
-      "--no-default-browser-check", "--disable-background-networking", "--window-size=1400,1000",
+      "--headless",
+      `--user-data-dir=${profile}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-background-networking",
+      "--window-size=1400,1000",
       "--enable-unsafe-swiftshader",
       url,
     ],
@@ -358,9 +462,15 @@ const tick = setInterval(() => {
  */
 export function startChrome(chrome, profile, url) {
   const launch = chromeLaunch(chrome, profile, url);
-  const child = spawn(launch.file, launch.args, { stdio: launch.stdio, detached: process.platform !== "win32" });
+  const child = spawn(launch.file, launch.args, {
+    stdio: launch.stdio,
+    detached: process.platform !== "win32",
+  });
   if (child.pid) {
-    spawn(process.execPath, ["-e", WATCHDOG, String(process.pid), String(child.pid), profile], { detached: true, stdio: "ignore" }).unref();
+    spawn(process.execPath, ["-e", WATCHDOG, String(process.pid), String(child.pid), profile], {
+      detached: true,
+      stdio: "ignore",
+    }).unref();
   }
   return child;
 }
@@ -387,7 +497,11 @@ const live = new Set();
 
 function undoLive() {
   for (const undo of live) {
-    try { undo(); } catch { /* the next one still runs */ }
+    try {
+      undo();
+    } catch {
+      /* the next one still runs */
+    }
   }
   live.clear();
 }
@@ -401,14 +515,28 @@ function killBrowserProcess(child, groupLeader) {
   if (groupLeader && typeof child.pid === "number" && child.pid > 1) {
     if (process.platform === "win32") {
       try {
-        const res = spawnSync("taskkill", ["/T", "/F", "/PID", String(child.pid)], { stdio: "ignore", timeout: 5_000 });
+        const res = spawnSync("taskkill", ["/T", "/F", "/PID", String(child.pid)], {
+          stdio: "ignore",
+          timeout: 5_000,
+        });
         if (res.status === 0) return;
-      } catch { /* fall through to direct kill */ }
+      } catch {
+        /* fall through to direct kill */
+      }
     } else {
-      try { process.kill(-child.pid, "SIGKILL"); return; } catch { /* fall through to direct kill */ }
+      try {
+        process.kill(-child.pid, "SIGKILL");
+        return;
+      } catch {
+        /* fall through to direct kill */
+      }
     }
   }
-  try { child.kill("SIGKILL"); } catch { /* already gone */ }
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    /* already gone */
+  }
 }
 
 /**
@@ -459,7 +587,10 @@ async function removeTempDirSafe(targetPath) {
     await rm(targetPath, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
   } catch (error) {
     const code = /** @type {NodeJS.ErrnoException} */ (error)?.code;
-    if (process.platform === "win32" && (code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY")) {
+    if (
+      process.platform === "win32" &&
+      (code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY")
+    ) {
       console.warn(`Warning: could not fully remove temp dir ${targetPath} (${code}); continuing.`);
       return;
     }
@@ -499,7 +630,12 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
   const startDeadline = () => {
     clearTimeout(deadline);
     deadline = setTimeout(
-      () => rejectCompleted(new Error(`Browser did not finish within ${seconds} seconds (${requests} HTTP requests; last: ${lastRequest}; ${progress.last ? `page progress: ${progress.last}` : "the page reported no check"}${listening ? `; server listening at ${listening}s` : "; server not yet listening"})`)),
+      () =>
+        rejectCompleted(
+          new Error(
+            `Browser did not finish within ${seconds} seconds (${requests} HTTP requests; last: ${lastRequest}; ${progress.last ? `page progress: ${progress.last}` : "the page reported no check"}${listening ? `; server listening at ${listening}s` : "; server not yet listening"})`,
+          ),
+        ),
       seconds * 1000,
     );
   };
@@ -507,35 +643,57 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
     rejectCompleted = reject;
     if (engine !== "webview") startDeadline();
     receiver.configureServer = (server) => {
-      server.middlewares.use((request, _response, next) => { requests++; lastRequest = request.url ?? "unknown"; next(); });
-      server.middlewares.use(reportPath.replace("/__gp_result/", "/__gp_progress/"), (request, response) => {
-        let body = "";
-        request.setEncoding("utf8");
-        request.on("data", chunk => { if (body.length < 4096) body += chunk; });
-        request.on("end", () => {
-          response.end("ok");
-          try {
-            const beat = JSON.parse(body);
-            const text = `${beat.count} checks at ${since()}s, last: ${String(beat.name).slice(0, 160)}`;
-            if (process.env.GITPULSE_HARNESS_BEATS) console.log("beat:", text);
-            progress.first ||= text;
-            progress.last = text;
-          } catch { /* advisory */ }
-        });
+      server.middlewares.use((request, _response, next) => {
+        requests++;
+        lastRequest = request.url ?? "unknown";
+        next();
       });
+      server.middlewares.use(
+        reportPath.replace("/__gp_result/", "/__gp_progress/"),
+        (request, response) => {
+          let body = "";
+          request.setEncoding("utf8");
+          request.on("data", (chunk) => {
+            if (body.length < 4096) body += chunk;
+          });
+          request.on("end", () => {
+            response.end("ok");
+            try {
+              const beat = JSON.parse(body);
+              const text = `${beat.count} checks at ${since()}s, last: ${String(beat.name).slice(0, 160)}`;
+              if (process.env.GITPULSE_HARNESS_BEATS) console.log("beat:", text);
+              progress.first ||= text;
+              progress.last = text;
+            } catch {
+              /* advisory */
+            }
+          });
+        },
+      );
       server.middlewares.use(reportPath, (request, response) => {
-      if (request.method !== "POST") { response.statusCode = 405; response.end(); return; }
-      let html = "";
-      request.setEncoding("utf8");
-      request.on("data", chunk => {
-        html += chunk;
-        if (html.length > 8 * 1024 * 1024) { request.destroy(); reject(new Error("Browser verdict exceeded 8 MiB")); }
-      });
-      request.on("error", reject);
-      request.on("end", () => {
-        response.end("received");
-        try { resolve(readBrowserVerdict(html, verdictRowFloor())); } catch (error) { reject(error); }
-      });
+        if (request.method !== "POST") {
+          response.statusCode = 405;
+          response.end();
+          return;
+        }
+        let html = "";
+        request.setEncoding("utf8");
+        request.on("data", (chunk) => {
+          html += chunk;
+          if (html.length > 8 * 1024 * 1024) {
+            request.destroy();
+            reject(new Error("Browser verdict exceeded 8 MiB"));
+          }
+        });
+        request.on("error", reject);
+        request.on("end", () => {
+          response.end("received");
+          try {
+            resolve(readBrowserVerdict(html, verdictRowFloor()));
+          } catch (error) {
+            reject(error);
+          }
+        });
       });
     };
   });
@@ -543,14 +701,18 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
   void completed.catch(() => {});
   try {
     const sharedCache = Boolean(process.env.GITPULSE_VITE_CACHE_DIR || sharedViteCacheDir);
-    const optimizeEntries = process.env.GITPULSE_HARNESS_ENTRIES_ONLY === "1"
-      ? [`harness/${harness}.html`]
-      : sharedCache
-        ? ["harness/*.html", "src/lib/components/**/*.svelte"]
-        : [`harness/${harness}.html`, "src/lib/components/**/*.svelte"];
+    const optimizeEntries =
+      process.env.GITPULSE_HARNESS_ENTRIES_ONLY === "1"
+        ? [`harness/${harness}.html`]
+        : sharedCache
+          ? ["harness/*.html", "src/lib/components/**/*.svelte"]
+          : [`harness/${harness}.html`, "src/lib/components/**/*.svelte"];
     server = await createServer({
       plugins: [receiver],
-      cacheDir: process.env.GITPULSE_VITE_CACHE_DIR || sharedViteCacheDir || path.join(profile, "vite-cache"),
+      cacheDir:
+        process.env.GITPULSE_VITE_CACHE_DIR ||
+        sharedViteCacheDir ||
+        path.join(profile, "vite-cache"),
       // Production has explicit entry points, and fixtures select components
       // dynamically. Discover their dependencies before any fixture starts.
       optimizeDeps: {
@@ -574,8 +736,10 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
         });
         const htmlText = await htmlRes.text();
         const extraWarmPaths = ["/src/app.css"];
-        if (/<script\b[^>]*type=["']module["'][^>]*>(?!\s*<\/script>)/i.test(htmlText)
-          && !/<script\b[^>]*type=["']module["'][^>]*\bsrc=/i.test(htmlText)) {
+        if (
+          /<script\b[^>]*type=["']module["'][^>]*>(?!\s*<\/script>)/i.test(htmlText) &&
+          !/<script\b[^>]*type=["']module["'][^>]*\bsrc=/i.test(htmlText)
+        ) {
           extraWarmPaths.unshift(`/harness/${harness}.html?html-proxy&index=0.js`);
         }
         for (const warmPath of extraWarmPaths) {
@@ -592,27 +756,40 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
     }
     const chrome = chromeBinary();
     const runnerBin = engine === "webview" ? (nativeBinary ?? nativeRunnerBinary()) : "";
-    const version = engine === "webkit"
-      ? await run("xcrun", ["swift", "--version"], { timeout: 10_000 })
-      : engine === "webview"
-        ? await run(runnerBin, ["--version"], { timeout: 10_000 })
-        : await run(chrome, ["--version"], { timeout: 10_000 });
+    const version =
+      engine === "webkit"
+        ? await run("xcrun", ["swift", "--version"], { timeout: 10_000 })
+        : engine === "webview"
+          ? await run(runnerBin, ["--version"], { timeout: 10_000 })
+          : await run(chrome, ["--version"], { timeout: 10_000 });
     console.log(version.stdout.trim());
     const url = `http://127.0.0.1:${address.port}/harness/${harness}.html?check=1&report=${reportPath}${harnessQuery(engine)}`;
     /** The runner's own words, kept so an early exit can say why. */
     let stderr = "";
     if (engine === "webkit") {
       // The Swift runner ends itself five seconds after this page's deadline.
-      browser = execFile("xcrun", ["swift", fileURLToPath(new URL("./webkit-regressions.swift", import.meta.url)), url, String(seconds + 5)],
-        { timeout: (seconds + 5) * 1000, maxBuffer: 1024 * 1024, killSignal: "SIGKILL" });
-      browser.stderr?.on("data", chunk => { stderr = (stderr + chunk).slice(-STDERR_KEPT); });
+      browser = execFile(
+        "xcrun",
+        [
+          "swift",
+          fileURLToPath(new URL("./webkit-regressions.swift", import.meta.url)),
+          url,
+          String(seconds + 5),
+        ],
+        { timeout: (seconds + 5) * 1000, maxBuffer: 1024 * 1024, killSignal: "SIGKILL" },
+      );
+      browser.stderr?.on("data", (chunk) => {
+        stderr = (stderr + chunk).slice(-STDERR_KEPT);
+      });
     } else if (engine === "webview") {
       browser = spawn(runnerBin, [url, String(seconds + 5)], {
         stdio: ["ignore", "ignore", "pipe"],
         detached: process.platform !== "win32",
         env: nativeRunnerEnv(path.join(profile, "webview-profile")),
       });
-      browser.stderr?.on("data", chunk => { stderr = (stderr + chunk).slice(-STDERR_KEPT); });
+      browser.stderr?.on("data", (chunk) => {
+        stderr = (stderr + chunk).slice(-STDERR_KEPT);
+      });
     } else {
       browser = startChrome(chrome, profile, url);
     }
@@ -622,16 +799,23 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
       // `close` fires after the stderr pipe has drained, so the reason the
       // runner printed is in hand; a grandchild still holding the pipe must
       // not hold the report back, so `exit` reports anyway a moment later.
-      const report = (/** @type {number | null} */ code, /** @type {NodeJS.Signals | null} */ signal = null) =>
-        reject(new Error(browserExitMessage(label, code, stderr, signal)));
+      const report = (
+        /** @type {number | null} */ code,
+        /** @type {NodeJS.Signals | null} */ signal = null,
+      ) => reject(new Error(browserExitMessage(label, code, stderr, signal)));
       browser?.once("close", report);
       browser?.once("exit", (code, signal) => setTimeout(() => report(code, signal), 1000).unref());
     });
     const verdict = await Promise.race([completed, exited]);
     // Where each page's time goes, so a deadline is set from a measurement.
-    console.log(`${verdict} [timing: server listening ${listening}s; first beat ${progress.first || "none"}; verdict ${since()}s of ${seconds}s]`);
+    console.log(
+      `${verdict} [timing: server listening ${listening}s; first beat ${progress.first || "none"}; verdict ${since()}s of ${seconds}s]`,
+    );
     // The native runner's own report of the host it measured (examples/webview_regressions.rs).
-    if (engine === "webview") console.log(stderr.match(/^host probe: .*$/m)?.[0] ?? "host probe: not received before the verdict");
+    if (engine === "webview")
+      console.log(
+        stderr.match(/^host probe: .*$/m)?.[0] ?? "host probe: not received before the verdict",
+      );
   } finally {
     clearTimeout(deadline);
     // A browser ended by a signal has no exit code; waiting for its `close`
@@ -659,10 +843,12 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
  */
 export function failedCheckNames(result, rows, minRows = MIN_VERDICT_ROWS) {
   const names = rows
-    .filter(row => !row || typeof row !== "object" || /** @type {any} */ (row).pass !== true)
-    .map(row => String(/** @type {any} */ (row)?.name ?? "(unnamed check)"));
-  if (rows.length < minRows) names.push(`only ${rows.length} checks reported (at least ${minRows} expected)`);
-  for (const crash of Array.isArray(result?.crashes) ? result.crashes : []) names.push(`crash: ${JSON.stringify(crash)}`);
+    .filter((row) => !row || typeof row !== "object" || /** @type {any} */ (row).pass !== true)
+    .map((row) => String(/** @type {any} */ (row)?.name ?? "(unnamed check)"));
+  if (rows.length < minRows)
+    names.push(`only ${rows.length} checks reported (at least ${minRows} expected)`);
+  for (const crash of Array.isArray(result?.crashes) ? result.crashes : [])
+    names.push(`crash: ${JSON.stringify(crash)}`);
   const unexpected = Array.isArray(result?.unexpected) ? [...new Set(result.unexpected)] : [];
   if (unexpected.length) names.push(`unexpected commands: ${unexpected.join(", ")}`);
   return names;
@@ -689,7 +875,10 @@ export function annotation(title, message) {
  */
 async function main() {
   const engine = resolveEngine(process.argv.slice(2));
-  const nativeBinary = engine === "webview" ? await ensureNativeRunner(process.argv.includes("--rebuild-native")) : null;
+  const nativeBinary =
+    engine === "webview"
+      ? await ensureNativeRunner(process.argv.includes("--rebuild-native"))
+      : null;
   const label = engineDisplayName(engine);
   const harnessIndex = process.argv.indexOf("--harness");
   if (process.argv.includes("--all")) {
@@ -719,7 +908,8 @@ async function main() {
           failed.push(harness);
           if (process.env.GITHUB_ACTIONS) {
             const checks = /** @type {any} */ (error)?.failedChecks;
-            const detail = Array.isArray(checks) && checks.length ? checks.join("\n") : message.slice(0, 2000);
+            const detail =
+              Array.isArray(checks) && checks.length ? checks.join("\n") : message.slice(0, 2000);
             console.log(annotation(`${label} ${harness}`, detail));
           }
         }
@@ -734,7 +924,8 @@ async function main() {
     return;
   }
   const harness = harnessIndex === -1 ? "diagnostics" : process.argv[harnessIndex + 1];
-  if (!BROWSER_HARNESSES.includes(harness)) throw new Error(`Unknown browser harness; use ${BROWSER_HARNESSES.join(", ")}`);
+  if (!BROWSER_HARNESSES.includes(harness))
+    throw new Error(`Unknown browser harness; use ${BROWSER_HARNESSES.join(", ")}`);
   await runHarness(harness, engine, nativeBinary);
 }
 
@@ -745,5 +936,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   for (const signal of /** @type {const} */ (["SIGINT", "SIGTERM", "SIGHUP"])) {
     process.once(signal, () => process.exit(128 + constants.signals[signal]));
   }
-  main().catch(error => { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; });
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  });
 }

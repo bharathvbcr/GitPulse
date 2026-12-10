@@ -9,9 +9,7 @@ import { SETTINGS_SECTION_IDS, SETTINGS_SECTIONS } from "./settingsSections";
 
 describe("the settings catalog", () => {
   it("gives every entry a unique id, a label and a real section", () => {
-    expect(new Set(SETTINGS_CATALOG.map((entry) => entry.id)).size).toBe(
-      SETTINGS_CATALOG.length,
-    );
+    expect(new Set(SETTINGS_CATALOG.map((entry) => entry.id)).size).toBe(SETTINGS_CATALOG.length);
     for (const entry of SETTINGS_CATALOG) {
       expect(entry.label.trim(), `${entry.id} has no label`).not.toBe("");
       expect(
@@ -111,9 +109,7 @@ describe("matchSettings", () => {
 describe("host-gated settings", () => {
   /** Every capability named by an entry, derived so a new one is covered. */
   const REQUIREMENTS = [
-    ...new Set(
-      SETTINGS_CATALOG.flatMap((entry) => (entry.requires ? [entry.requires] : [])),
-    ),
+    ...new Set(SETTINGS_CATALOG.flatMap((entry) => (entry.requires ? [entry.requires] : []))),
   ];
 
   /**
@@ -151,7 +147,13 @@ describe("host-gated settings", () => {
   it("gates the glass material settings by capability, not by OS name", () => {
     expect(REQUIREMENTS).toContain("nativeMaterial");
     const unsupported = unsupportedSettingIds({ ...capabilities(true), nativeMaterial: false });
-    for (const id of ["material-intensity", "float-blur", "background-field", "wallpaper", "transparency"]) {
+    for (const id of [
+      "material-intensity",
+      "float-blur",
+      "background-field",
+      "wallpaper",
+      "transparency",
+    ]) {
       expect(unsupported.has(id)).toBe(true);
     }
     // Everything else in Appearance is portable CSS and stays.
@@ -251,6 +253,8 @@ describe("search on a host missing a capability", () => {
   it("defaults to gating nothing when no capability set is supplied", () => {
     expect(matchSettings("dock accessory").settings).toContain("hide-dock");
     expect(matchSettings("logo mark").settings).toContain("appearance.logoStyle");
-    expect(matchSettings("cobalt lodestar oxblood gilded").settings).toContain("appearance.logoPalette");
+    expect(matchSettings("cobalt lodestar oxblood gilded").settings).toContain(
+      "appearance.logoPalette",
+    );
   });
 });

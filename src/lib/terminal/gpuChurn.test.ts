@@ -98,9 +98,13 @@ describe("while the page is creating contexts fast, hidden holders stay", () => 
     const slots = createGpuSlots(2, 8, () => clock);
     const log: string[] = [];
     holder(slots, "idle", log);
-    const docks = Array.from({ length: GPU_CHURN_DAMPING_AT + 1 }, (_, n) => holder(slots, `dock${n}`, log));
+    const docks = Array.from({ length: GPU_CHURN_DAMPING_AT + 1 }, (_, n) =>
+      holder(slots, `dock${n}`, log),
+    );
     for (const dock of docks) dock.hide();
-    expect(slots.held(), "every hidden holder was kept while creations were frequent").toBe(docks.length + 1);
+    expect(slots.held(), "every hidden holder was kept while creations were frequent").toBe(
+      docks.length + 1,
+    );
     clock += GPU_CHURN_WINDOW_MS + 1;
     expect(slots.recentCreations()).toBe(0);
     slots.setCap(2);
@@ -290,7 +294,11 @@ function sessions(slots: GpuSlots) {
         },
         onContextLoss(listener: () => void) {
           loss = listener;
-          return { dispose: () => { loss = null; } };
+          return {
+            dispose: () => {
+              loss = null;
+            },
+          };
         },
       };
       made.push(addon);
@@ -365,7 +373,9 @@ describe("a loss the page's own churn caused is not the session's fault", () => 
       vi.advanceTimersByTime(GPU_RECOVER_DELAY_MS);
       expect(renderer.state()).toBe("webgl");
     }
-    expect(slots.recentCreations(), "the page is still in its burst").toBeGreaterThanOrEqual(GPU_CHURN_FORGIVE_AT);
+    expect(slots.recentCreations(), "the page is still in its burst").toBeGreaterThanOrEqual(
+      GPU_CHURN_FORGIVE_AT,
+    );
     // The loss after the last forgiven one counts, and so does each after it.
     for (let counted = 1; counted <= GPU_LOSS_BUDGET; counted += 1) {
       made.at(-1)?.fireLoss();

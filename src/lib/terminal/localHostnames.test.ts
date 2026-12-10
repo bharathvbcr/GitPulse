@@ -77,7 +77,10 @@ describe("createOsc7Tracker", () => {
   });
 
   it("applies this machine's own name and drops a foreign host", async () => {
-    const { cache, tracker, applied } = setup([["dev-mac", "dev-mac.local"], ["dev-mac", "dev-mac.local"]]);
+    const { cache, tracker, applied } = setup([
+      ["dev-mac", "dev-mac.local"],
+      ["dev-mac", "dev-mac.local"],
+    ]);
     await cache.refresh();
     tracker.onPayload("file://Dev-Mac.local/Users/dev/repo");
     tracker.onPayload("file://build-box.example.com/home/ci/repo");
@@ -103,7 +106,11 @@ describe("createOsc7Tracker", () => {
     ];
     const cache = createHostnameCache(() => answers.shift()!());
     const applied: string[] = [];
-    const tracker = createOsc7Tracker(cache, (path) => applied.push(path), () => true);
+    const tracker = createOsc7Tracker(
+      cache,
+      (path) => applied.push(path),
+      () => true,
+    );
     await cache.refresh();
     tracker.onPayload("file://new-mac/Users/dev/stale");
     tracker.onPayload("file://old-mac/Users/dev/fresh");

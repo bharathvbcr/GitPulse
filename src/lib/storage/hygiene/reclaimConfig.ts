@@ -10,7 +10,10 @@ export const DEFAULT_SCOPES: ResolvedScopes = Object.freeze({
   agent_scratch_builds: true,
   agent_scratch_days: 7,
 });
-export const DEFAULT_CLONE_BUDGET: CloneBudget = Object.freeze({ max_target_clones: 0, max_private_bytes: 50 * 1024 ** 3 });
+export const DEFAULT_CLONE_BUDGET: CloneBudget = Object.freeze({
+  max_target_clones: 0,
+  max_private_bytes: 50 * 1024 ** 3,
+});
 
 /** A config's scopes, with a missing field read as the default rather than as undefined. */
 export function scopesOf(config: Pick<CleanerConfig, "scopes">): ResolvedScopes {
@@ -21,12 +24,25 @@ export function cloneBudgetOf(config: Pick<CleanerConfig, "clone_budget">): Clon
 }
 /** Whether any scope that widens what the cleaner may delete is on. */
 export function anyScopeOn(scopes: ReclaimScopes): boolean {
-  return scopes.worktree_caches || scopes.per_tree_vetoes || scopes.prune_worktrees || scopes.agent_scratch_builds === true;
+  return (
+    scopes.worktree_caches ||
+    scopes.per_tree_vetoes ||
+    scopes.prune_worktrees ||
+    scopes.agent_scratch_builds === true
+  );
 }
 /** Sum of `private_bytes` over the worktrees that were sized; unsized ones add nothing. */
-export function privateBytesTotal(worktrees: ReadonlyArray<{ private_bytes?: number }>): { total: number; sized: number } {
-  let total = 0, sized = 0;
-  for (const w of worktrees) if (w.private_bytes !== undefined) { total += w.private_bytes; sized++; }
+export function privateBytesTotal(worktrees: ReadonlyArray<{ private_bytes?: number }>): {
+  total: number;
+  sized: number;
+} {
+  let total = 0,
+    sized = 0;
+  for (const w of worktrees)
+    if (w.private_bytes !== undefined) {
+      total += w.private_bytes;
+      sized++;
+    }
   return { total, sized };
 }
 /** The scope tag an inventory row shows. */

@@ -83,8 +83,7 @@ function createToastStore() {
     const kind: ToastKind =
       requested === "error" && isDeferredUnderLoad(opts.message) ? "warning" : requested;
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const duration =
-      opts.duration ?? (opts.action ? ACTION_DURATION_MS : DEFAULT_DURATIONS[kind]);
+    const duration = opts.duration ?? (opts.action ? ACTION_DURATION_MS : DEFAULT_DURATIONS[kind]);
 
     const item: ToastItem = {
       id,
@@ -135,7 +134,10 @@ function createToastStore() {
     if (timer) clearTimeout(timer);
     // Frozen while the user is on the stack: resumeAll restarts it.
     if (paused.has(id)) return;
-    timers.set(id, setTimeout(() => dismiss(id), duration));
+    timers.set(
+      id,
+      setTimeout(() => dismiss(id), duration),
+    );
   }
 
   function clear() {
@@ -188,8 +190,12 @@ function createToastStore() {
     clear,
     pauseAll,
     resumeAll,
-    action: (message: string, actionLabel: string, onClick: ToastAction["onClick"], duration?: number) =>
-      add({ kind: "info", message, action: { label: actionLabel, onClick }, duration }),
+    action: (
+      message: string,
+      actionLabel: string,
+      onClick: ToastAction["onClick"],
+      duration?: number,
+    ) => add({ kind: "info", message, action: { label: actionLabel, onClick }, duration }),
     success: (message: string, action?: ToastAction, duration?: number) =>
       add({ kind: "success", message, action, duration }),
     info: (message: string, action?: ToastAction, duration?: number) =>

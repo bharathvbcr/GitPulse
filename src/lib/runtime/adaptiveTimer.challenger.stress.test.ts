@@ -31,7 +31,8 @@ describe("createAdaptiveTimer adversarial stress tests", () => {
     });
     frame = Object.assign(new EventTarget(), {
       setTimeout: (handler: TimerHandler, ms?: number) => globalThis.setTimeout(handler, ms),
-      clearTimeout: (handle: ReturnType<typeof globalThis.setTimeout>) => globalThis.clearTimeout(handle),
+      clearTimeout: (handle: ReturnType<typeof globalThis.setTimeout>) =>
+        globalThis.clearTimeout(handle),
     });
     vi.stubGlobal("document", doc);
     vi.stubGlobal("window", frame);

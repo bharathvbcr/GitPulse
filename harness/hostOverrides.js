@@ -17,13 +17,16 @@
   const wrap = (target, name, key) => {
     let owner = target;
     let real;
-    while (owner && !(real = Object.getOwnPropertyDescriptor(owner, name))) owner = Object.getPrototypeOf(owner);
+    while (owner && !(real = Object.getOwnPropertyDescriptor(owner, name)))
+      owner = Object.getPrototypeOf(owner);
     // An engine without the property (no ClipboardItem, say) reads as undefined until a page sets it.
     const read = real?.get ? () => real.get.call(target) : () => real?.value;
     Object.defineProperty(target, name, {
       configurable: true,
       enumerable: real?.enumerable ?? false,
-      get() { return overrides.has(key) ? overrides.get(key) : read(); },
+      get() {
+        return overrides.has(key) ? overrides.get(key) : read();
+      },
     });
     keys.add(key);
   };
@@ -33,11 +36,18 @@
   wrap(navigator, "clipboard", "clipboard");
   wrap(window, "ClipboardItem", "ClipboardItem");
   const known = (key) => {
-    if (!keys.has(key)) throw new Error(`hostOverrides has no ${JSON.stringify(key)}; it fakes ${[...keys].join(", ")}`);
+    if (!keys.has(key))
+      throw new Error(
+        `hostOverrides has no ${JSON.stringify(key)}; it fakes ${[...keys].join(", ")}`,
+      );
     return key;
   };
   window.__gpStubs = Object.freeze({
-    set(key, value) { overrides.set(known(key), value); },
-    clear(key) { overrides.delete(known(key)); },
+    set(key, value) {
+      overrides.set(known(key), value);
+    },
+    clear(key) {
+      overrides.delete(known(key));
+    },
   });
 })();

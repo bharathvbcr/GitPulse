@@ -86,7 +86,8 @@ const MAX_FIELD = 4096;
 
 function optionalString(value: unknown): string | null | undefined {
   if (value === null || value === undefined) return null;
-  if (typeof value !== "string" || value.length > MAX_FIELD || value.includes("\0")) return undefined;
+  if (typeof value !== "string" || value.length > MAX_FIELD || value.includes("\0"))
+    return undefined;
   return value;
 }
 
@@ -120,7 +121,14 @@ export function parseTerminalContext(raw: unknown): TerminalContext | null {
   // `foregroundName`).
   const agent = "agent" in record ? optionalString(record.agent) : null;
   if (agent === undefined) return null;
-  return { process, busy, ...(jobs === null ? {} : { jobs }), ...("agent" in record ? { agent } : {}), cwd, repo_dir: repoDir };
+  return {
+    process,
+    busy,
+    ...(jobs === null ? {} : { jobs }),
+    ...("agent" in record ? { agent } : {}),
+    cwd,
+    repo_dir: repoDir,
+  };
 }
 
 /**
@@ -187,9 +195,14 @@ export function closeQuestion(
   // Nothing in the foreground, but a background or stopped job is still the
   // user's work, and a close kills it as surely as it kills the foreground.
   if (context.jobs === true) {
-    return { title, message: "A background or stopped job is still running in this terminal. Closing it stops that job." };
+    return {
+      title,
+      message:
+        "A background or stopped job is still running in this terminal. Closing it stops that job.",
+    };
   }
   return isProvablyIdle(context) ? null : { title, message: COULD_NOT_TELL };
 }
 
-const COULD_NOT_TELL = "Waylode couldn't tell whether something is still running in this terminal. Close it anyway?";
+const COULD_NOT_TELL =
+  "Waylode couldn't tell whether something is still running in this terminal. Close it anyway?";

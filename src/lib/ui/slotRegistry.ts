@@ -1,17 +1,23 @@
 import { writable } from "svelte/store";
 
 export type UIExtensionSlotId =
-  | "statusbar:left"
-  | "statusbar:center"
-  | "statusbar:right"
-  | "titlebar:right"
-  | "sidebar:footer";
+  "statusbar:left" | "statusbar:center" | "statusbar:right" | "titlebar:right" | "sidebar:footer";
 
 export type SlotTone = "neutral" | "accent" | "ok" | "warn" | "danger";
 
 export type SlotContributionNode =
-  | { readonly kind: "text"; readonly text: string; readonly title?: string; readonly tone?: SlotTone }
-  | { readonly kind: "badge"; readonly text: string; readonly title?: string; readonly tone?: SlotTone }
+  | {
+      readonly kind: "text";
+      readonly text: string;
+      readonly title?: string;
+      readonly tone?: SlotTone;
+    }
+  | {
+      readonly kind: "badge";
+      readonly text: string;
+      readonly title?: string;
+      readonly tone?: SlotTone;
+    }
   | {
       readonly kind: "button";
       readonly label: string;
@@ -20,7 +26,12 @@ export type SlotContributionNode =
       readonly tone?: SlotTone;
     }
   | { readonly kind: "divider" }
-  | { readonly kind: "progress"; readonly label: string; readonly value: number; readonly max?: number }
+  | {
+      readonly kind: "progress";
+      readonly label: string;
+      readonly value: number;
+      readonly max?: number;
+    }
   | { readonly kind: "spacer" };
 
 export interface SlotContribution {

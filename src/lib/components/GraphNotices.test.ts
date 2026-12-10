@@ -4,10 +4,7 @@ import { noticeSummary } from "./GraphNotices.svelte";
 
 const source = readFileSync(new URL("./GraphNotices.svelte", import.meta.url), "utf8");
 const history = readFileSync(new URL("./HistoryView.svelte", import.meta.url), "utf8");
-const store = readFileSync(
-  new URL("../stores/graphStore.ts", import.meta.url),
-  "utf8",
-);
+const store = readFileSync(new URL("../stores/graphStore.ts", import.meta.url), "utf8");
 
 /**
  * The defect this component exists to close: `graphStore` carried the

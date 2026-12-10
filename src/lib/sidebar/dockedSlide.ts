@@ -32,7 +32,10 @@ export function slideDocked(
   media?: MediaMatch | null,
 ): Animation | null {
   const entering = slide !== "out";
-  const duration = motionDuration(slide === "in" ? DURATION_MS.fast : slide === "out" ? EXIT_MS.fast : DURATION_MS.instant, media);
+  const duration = motionDuration(
+    slide === "in" ? DURATION_MS.fast : slide === "out" ? EXIT_MS.fast : DURATION_MS.instant,
+    media,
+  );
   if (duration === 0 || typeof element.animate !== "function") {
     onDone();
     return null;
@@ -41,11 +44,21 @@ export function slideDocked(
   const home = "translate3d(0, 0, 0)";
   const frames: Keyframe[] =
     slide === "in"
-      ? [{ transform: away, opacity: 0 }, { transform: home, opacity: 1 }]
+      ? [
+          { transform: away, opacity: 0 },
+          { transform: home, opacity: 1 },
+        ]
       : slide === "out"
-        ? [{ transform: home, opacity: 1 }, { transform: away, opacity: 0 }]
+        ? [
+            { transform: home, opacity: 1 },
+            { transform: away, opacity: 0 },
+          ]
         : [{ opacity: 0 }, { opacity: 1 }];
-  const animation = element.animate(frames, { duration, easing: entering ? EASING.effect : EXIT_EASE, fill: "both" });
+  const animation = element.animate(frames, {
+    duration,
+    easing: entering ? EASING.effect : EXIT_EASE,
+    fill: "both",
+  });
   animation.onfinish = () => {
     onDone();
     // The caller's state change flushes in a microtask queued before this one,

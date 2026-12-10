@@ -48,11 +48,12 @@ describe("tallyScope", () => {
 
 describe("tally", () => {
   it("sums the read cells and counts them", () => {
-    const rows = [
-      row({ storage: bytes(100) }),
-      row({ path: "/repo/b", storage: bytes(250) }),
-    ];
-    const total = tally(rows, (r) => r.storage, (v) => v.bytes);
+    const rows = [row({ storage: bytes(100) }), row({ path: "/repo/b", storage: bytes(250) })];
+    const total = tally(
+      rows,
+      (r) => r.storage,
+      (v) => v.bytes,
+    );
     expect(total).toMatchObject({ value: 350, counted: 2, eligible: 2, failed: 0, unscanned: 0 });
     expect(isComplete(total)).toBe(true);
   });
@@ -63,7 +64,11 @@ describe("tally", () => {
       row({ path: "/repo/b", storage: failedCell("timed out") }),
       row({ path: "/repo/c", storage: UNSCANNED }),
     ];
-    const total = tally(rows, (r) => r.storage, (v) => v.bytes);
+    const total = tally(
+      rows,
+      (r) => r.storage,
+      (v) => v.bytes,
+    );
     expect(total).toMatchObject({ value: 100, counted: 1, eligible: 3, failed: 1, unscanned: 1 });
     expect(isComplete(total)).toBe(false);
   });
@@ -73,7 +78,13 @@ describe("tally", () => {
       row({ storage: bytes(100) }),
       row({ path: "/repo/old", presence: "recent", storage: bytes(9_000) }),
     ];
-    expect(tally(rows, (r) => r.storage, (v) => v.bytes)).toMatchObject({
+    expect(
+      tally(
+        rows,
+        (r) => r.storage,
+        (v) => v.bytes,
+      ),
+    ).toMatchObject({
       value: 100,
       eligible: 1,
     });
@@ -81,21 +92,36 @@ describe("tally", () => {
 
   it("carries a partial contribution through to the total", () => {
     const rows = [row({ storage: bytes(100, true) })];
-    const total = tally(rows, (r) => r.storage, (v) => v.bytes);
+    const total = tally(
+      rows,
+      (r) => r.storage,
+      (v) => v.bytes,
+    );
     expect(total.partial).toBe(true);
     // Every repository was counted, but a floor is not a total.
     expect(isComplete(total)).toBe(false);
   });
 
   it("treats a non-finite contribution as a failure rather than poisoning the sum", () => {
-    const rows = [row({ storage: bytes(100) }), row({ path: "/repo/b", storage: bytes(Number.NaN) })];
-    const total = tally(rows, (r) => r.storage, (v) => v.bytes);
+    const rows = [
+      row({ storage: bytes(100) }),
+      row({ path: "/repo/b", storage: bytes(Number.NaN) }),
+    ];
+    const total = tally(
+      rows,
+      (r) => r.storage,
+      (v) => v.bytes,
+    );
     expect(total.value).toBe(100);
     expect(total.failed).toBe(1);
   });
 
   it("reports an empty scope as incomplete, not as a clean zero", () => {
-    const total = tally([], (r) => r.storage, (v) => v.bytes);
+    const total = tally(
+      [],
+      (r) => r.storage,
+      (v) => v.bytes,
+    );
     expect(total).toMatchObject({ value: 0, counted: 0, eligible: 0 });
     expect(isComplete(total)).toBe(false);
   });
@@ -103,12 +129,21 @@ describe("tally", () => {
 
 describe("describeTally", () => {
   it("says nothing when the total really covers everything", () => {
-    expect(describeTally({ value: 1, counted: 3, eligible: 3, failed: 0, unscanned: 0, partial: false })).toBe("");
+    expect(
+      describeTally({ value: 1, counted: 3, eligible: 3, failed: 0, unscanned: 0, partial: false }),
+    ).toBe("");
   });
 
   it("names the shortfall rather than rounding it away", () => {
     expect(
-      describeTally({ value: 1, counted: 20, eligible: 24, failed: 1, unscanned: 3, partial: false }),
+      describeTally({
+        value: 1,
+        counted: 20,
+        eligible: 24,
+        failed: 1,
+        unscanned: 3,
+        partial: false,
+      }),
     ).toBe("counted across 20 of 24 — 1 failed, 3 not scanned");
   });
 
@@ -167,7 +202,10 @@ describe("severityRank / byUrgency", () => {
   });
 
   it("does not mutate the array it was given", () => {
-    const rows = [row({ label: "z", severity: "clean" }), row({ label: "a", severity: "conflicts" })];
+    const rows = [
+      row({ label: "z", severity: "clean" }),
+      row({ label: "a", severity: "conflicts" }),
+    ];
     byUrgency(rows);
     expect(rows.map((r) => r.label)).toEqual(["z", "a"]);
   });
@@ -195,7 +233,12 @@ describe("fleetHeadline", () => {
 
   it("names the worst repository and counts the unreadable ones", () => {
     const headline = fleetHeadline([
-      row({ path: "/a", label: "alpha", severity: "conflicts", headline: "2 files with conflicts" }),
+      row({
+        path: "/a",
+        label: "alpha",
+        severity: "conflicts",
+        headline: "2 files with conflicts",
+      }),
       row({ path: "/b", label: "beta", severity: "unknown", headline: "state could not be read" }),
       row({ path: "/c", label: "gamma" }),
     ]);
@@ -210,7 +253,12 @@ describe("fleetHeadline", () => {
     // The sentence and the grid's tile read the same count, so a verb fixed to
     // the plural misreports both surfaces at once.
     const headline = fleetHeadline([
-      row({ path: "/a", label: "alpha", severity: "conflicts", headline: "2 files with conflicts" }),
+      row({
+        path: "/a",
+        label: "alpha",
+        severity: "conflicts",
+        headline: "2 files with conflicts",
+      }),
       row({ path: "/b", label: "beta" }),
     ]);
     expect(headline.sentence).toBe(

@@ -29,9 +29,7 @@ export const FILE_TREE_COLUMN_STORAGE_KEY = "gitpulse_file_tree_column";
 export function fileTreeMaxWidth(paneWidth: number, reserve = FILE_TREE_MIN_WIDTH): number {
   if (!Number.isFinite(paneWidth) || paneWidth <= 0) return FILE_TREE_ABSOLUTE_MAX;
   const half = Math.floor(paneWidth * FILE_TREE_MAX_FRACTION);
-  const room = Number.isFinite(reserve)
-    ? Math.floor(paneWidth - Math.max(0, reserve))
-    : half;
+  const room = Number.isFinite(reserve) ? Math.floor(paneWidth - Math.max(0, reserve)) : half;
   return Math.max(FILE_TREE_MIN_WIDTH, Math.min(half, room, FILE_TREE_ABSOLUTE_MAX));
 }
 

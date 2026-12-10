@@ -6,7 +6,13 @@
  * OKLCH hue separation between vibrant accents and semantic status colors so
  * imported accents never masquerade as success, warning, danger, or info.
  */
-import { deriveTokens, SHIPPED_BASE_HEX, SHIPPED_CONTRAST, STATUS_HUES, type Appearance } from "../color/derive";
+import {
+  deriveTokens,
+  SHIPPED_BASE_HEX,
+  SHIPPED_CONTRAST,
+  STATUS_HUES,
+  type Appearance,
+} from "../color/derive";
 import { ensureContrast, TEXT_MIN } from "../color/guard";
 import {
   clampToGamut,
@@ -298,16 +304,17 @@ function clearAndFitStatusColor(
 function extractThemeNameFromFileName(fileName?: string): string | undefined {
   if (!fileName) return undefined;
   const leaf = fileName.split(/[\\/]/).pop() ?? "";
-  return leaf.replace(/\.(?:vsix|jsonc|json)$/i, "").replace(/[-_]+/g, " ").trim() || undefined;
+  return (
+    leaf
+      .replace(/\.(?:vsix|jsonc|json)$/i, "")
+      .replace(/[-_]+/g, " ")
+      .trim() || undefined
+  );
 }
 
 /** Returns true when parsed JSON looks like a VS Code color theme (not `gitpulse-theme/1`). */
 export function isVsCodeThemeObject(parsed: unknown): parsed is Record<string, unknown> {
-  return (
-    isPlainRecord(parsed) &&
-    !Object.hasOwn(parsed, "schema") &&
-    isPlainRecord(parsed.colors)
-  );
+  return isPlainRecord(parsed) && !Object.hasOwn(parsed, "schema") && isPlainRecord(parsed.colors);
 }
 
 /**
@@ -368,7 +375,10 @@ export function importVsCodeThemeObject(
   const fallbackBaseHex = SHIPPED_BASE_HEX[appearance];
   const baseRgb =
     baseRaw ??
-    parseHexWithAlpha(fallbackBaseHex, appearance === "light" ? DEFAULT_LIGHT_BASE : DEFAULT_DARK_BASE) ??
+    parseHexWithAlpha(
+      fallbackBaseHex,
+      appearance === "light" ? DEFAULT_LIGHT_BASE : DEFAULT_DARK_BASE,
+    ) ??
     initialBackdrop;
   const baseHex = formatHex(baseRgb);
 
@@ -417,8 +427,22 @@ export function importVsCodeThemeObject(
 
   const ansiEntries: Partial<Record<string, string>> = {};
   for (const ansiKey of [
-    "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
-    "brightBlack", "brightRed", "brightGreen", "brightYellow", "brightBlue", "brightMagenta", "brightCyan", "brightWhite",
+    "black",
+    "red",
+    "green",
+    "yellow",
+    "blue",
+    "magenta",
+    "cyan",
+    "white",
+    "brightBlack",
+    "brightRed",
+    "brightGreen",
+    "brightYellow",
+    "brightBlue",
+    "brightMagenta",
+    "brightCyan",
+    "brightWhite",
   ] as const) {
     const cap = ansiKey[0].toUpperCase() + ansiKey.slice(1);
     const rgb = pickColor(parsed.colors, [`terminal.ansi${cap}`], baseRgb);
@@ -435,10 +459,18 @@ export function importVsCodeThemeObject(
       contrast: SHIPPED_CONTRAST,
       ok: clearAndFitStatusColor(okRaw, STATUS_HUES.ok, accentOklch, baseRgb, appearance),
       warn: clearAndFitStatusColor(warnRaw, STATUS_HUES.warn, accentOklch, baseRgb, appearance),
-      danger: clearAndFitStatusColor(dangerRaw, STATUS_HUES.danger, accentOklch, baseRgb, appearance),
+      danger: clearAndFitStatusColor(
+        dangerRaw,
+        STATUS_HUES.danger,
+        accentOklch,
+        baseRgb,
+        appearance,
+      ),
       info: clearAndFitStatusColor(infoRaw, STATUS_HUES.info, accentOklch, baseRgb, appearance),
       ...(textRaw ? { text: formatHex(fitReadableColor(textRaw, baseRgb, appearance)) } : {}),
-      ...(mutedRaw ? { textMuted: formatHex(fitReadableColor(mutedRaw, baseRgb, appearance)) } : {}),
+      ...(mutedRaw
+        ? { textMuted: formatHex(fitReadableColor(mutedRaw, baseRgb, appearance)) }
+        : {}),
     },
     ...(Object.keys(ansiEntries).length > 0 ? { ansi: ansiEntries } : {}),
   };
@@ -466,21 +498,47 @@ export function importVsCodeThemeObject(
         accent: formatHex(safeAccentFit),
         contrast: SHIPPED_CONTRAST,
         ok: clearAndFitStatusColor(okRaw, STATUS_HUES.ok, safeAccentOklch, safeBaseRgb, appearance),
-        warn: clearAndFitStatusColor(warnRaw, STATUS_HUES.warn, safeAccentOklch, safeBaseRgb, appearance),
-        danger: clearAndFitStatusColor(dangerRaw, STATUS_HUES.danger, safeAccentOklch, safeBaseRgb, appearance),
-        info: clearAndFitStatusColor(infoRaw, STATUS_HUES.info, safeAccentOklch, safeBaseRgb, appearance),
+        warn: clearAndFitStatusColor(
+          warnRaw,
+          STATUS_HUES.warn,
+          safeAccentOklch,
+          safeBaseRgb,
+          appearance,
+        ),
+        danger: clearAndFitStatusColor(
+          dangerRaw,
+          STATUS_HUES.danger,
+          safeAccentOklch,
+          safeBaseRgb,
+          appearance,
+        ),
+        info: clearAndFitStatusColor(
+          infoRaw,
+          STATUS_HUES.info,
+          safeAccentOklch,
+          safeBaseRgb,
+          appearance,
+        ),
       },
     };
     const rechecked = validateTheme(safeCandidate);
     if (!rechecked.ok) {
-      return { ok: false, reason: "The VS Code theme colors couldn't pass contrast checks.", errors: rechecked.errors };
+      return {
+        ok: false,
+        reason: "The VS Code theme colors couldn't pass contrast checks.",
+        errors: rechecked.errors,
+      };
     }
     const rederived = deriveTokens(
       { ...rechecked.theme.colors, contrast: rechecked.theme.colors.contrast ?? SHIPPED_CONTRAST },
       rechecked.theme.appearance,
     );
     if (!rederived.ok) {
-      return { ok: false, reason: "The VS Code theme colors couldn't pass contrast checks.", errors: [] };
+      return {
+        ok: false,
+        reason: "The VS Code theme colors couldn't pass contrast checks.",
+        errors: [],
+      };
     }
     return { ok: true, theme: rechecked.theme, ignoredKeys: [] };
   }
@@ -524,7 +582,9 @@ function readZipCentralDirectory(bytes: Uint8Array): ZipEntry[] {
     throw new Error("ZIP64 .vsix archives are not supported.");
   }
   if (entryCount > MAX_VSIX_ENTRIES) {
-    throw new Error(`The .vsix archive has ${entryCount} entries; the limit is ${MAX_VSIX_ENTRIES}.`);
+    throw new Error(
+      `The .vsix archive has ${entryCount} entries; the limit is ${MAX_VSIX_ENTRIES}.`,
+    );
   }
   const cdOffset = view.getUint32(eocdOffset + 16, true);
   const cdSize = view.getUint32(eocdOffset + 12, true);
@@ -609,7 +669,9 @@ async function inflateBounded(compressed: Uint8Array, maxBytes: number): Promise
 
 async function readZipEntryBytes(bytes: Uint8Array, entry: ZipEntry): Promise<Uint8Array> {
   if (entry.uncompressedSize > MAX_VSIX_ENTRY_BYTES) {
-    throw new Error(`Archive entry "${entry.name}" exceeds ${MAX_VSIX_ENTRY_BYTES / 1024} KB limit.`);
+    throw new Error(
+      `Archive entry "${entry.name}" exceeds ${MAX_VSIX_ENTRY_BYTES / 1024} KB limit.`,
+    );
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const lfh = entry.localHeaderOffset;
@@ -626,7 +688,9 @@ async function readZipEntryBytes(bytes: Uint8Array, entry: ZipEntry): Promise<Ui
   const payload = bytes.subarray(dataStart, dataEnd);
   if (entry.method === ZIP_METHOD_STORED) {
     if (payload.byteLength > MAX_VSIX_ENTRY_BYTES) {
-      throw new Error(`Archive entry "${entry.name}" exceeds ${MAX_VSIX_ENTRY_BYTES / 1024} KB limit.`);
+      throw new Error(
+        `Archive entry "${entry.name}" exceeds ${MAX_VSIX_ENTRY_BYTES / 1024} KB limit.`,
+      );
     }
     return payload;
   }
@@ -692,7 +756,14 @@ async function loadVsixThemeWithIncludes(
     return parsed;
   }
   const basePath = resolveArchiveRelativePath(entry.name, parsed.include);
-  const baseObj = await loadVsixThemeWithIncludes(bytes, byName, byLowerName, basePath, visited, depth + 1);
+  const baseObj = await loadVsixThemeWithIncludes(
+    bytes,
+    byName,
+    byLowerName,
+    basePath,
+    visited,
+    depth + 1,
+  );
   const mergedColors = {
     ...(isPlainRecord(baseObj.colors) ? baseObj.colors : {}),
     ...(isPlainRecord(parsed.colors) ? parsed.colors : {}),
@@ -733,14 +804,25 @@ export async function importVsixBytes(
       lookupZipEntry(byName, byLowerName, "extension/package.json") ??
       entries.find((entry) => /^[^/]+\/package\.json$/i.test(entry.name));
     if (!manifestEntry) {
-      return { ok: false, reason: "The .vsix archive has no extension/package.json manifest.", errors: [] };
+      return {
+        ok: false,
+        reason: "The .vsix archive has no extension/package.json manifest.",
+        errors: [],
+      };
     }
     const decoder = new TextDecoder("utf-8", { fatal: true });
-    const manifest = JSON.parse(decoder.decode(await readZipEntryBytes(bytes, manifestEntry))) as unknown;
-    const contributes = isPlainRecord(manifest) && isPlainRecord(manifest.contributes) ? manifest.contributes : null;
+    const manifest = JSON.parse(
+      decoder.decode(await readZipEntryBytes(bytes, manifestEntry)),
+    ) as unknown;
+    const contributes =
+      isPlainRecord(manifest) && isPlainRecord(manifest.contributes) ? manifest.contributes : null;
     const themes = contributes && Array.isArray(contributes.themes) ? contributes.themes : null;
     if (!themes || themes.length === 0) {
-      return { ok: false, reason: "The .vsix extension declares no contributes.themes entries.", errors: [] };
+      return {
+        ok: false,
+        reason: "The .vsix extension declares no contributes.themes entries.",
+        errors: [],
+      };
     }
 
     const manifestDisplayName =
@@ -750,8 +832,14 @@ export async function importVsixBytes(
 
     const orderedThemes = preferredAppearance
       ? [
-          ...themes.filter((item) => isPlainRecord(item) && uiThemeToAppearance(item.uiTheme) === preferredAppearance),
-          ...themes.filter((item) => !isPlainRecord(item) || uiThemeToAppearance(item.uiTheme) !== preferredAppearance),
+          ...themes.filter(
+            (item) =>
+              isPlainRecord(item) && uiThemeToAppearance(item.uiTheme) === preferredAppearance,
+          ),
+          ...themes.filter(
+            (item) =>
+              !isPlainRecord(item) || uiThemeToAppearance(item.uiTheme) !== preferredAppearance,
+          ),
         ]
       : themes;
 

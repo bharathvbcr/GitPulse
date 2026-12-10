@@ -17,10 +17,7 @@ const menuRs = readFileSync(
   new URL("../../../src-tauri/src/desktop/menu.rs", import.meta.url),
   "utf8",
 );
-const sheet = readFileSync(
-  new URL("../components/ShortcutsModal.svelte", import.meta.url),
-  "utf8",
-);
+const sheet = readFileSync(new URL("../components/ShortcutsModal.svelte", import.meta.url), "utf8");
 
 const chord = (code: string, over: Partial<Parameters<typeof sectionForChord>[1]> = {}) => ({
   alt: true,
@@ -73,10 +70,14 @@ describe("the digit table matches the native menu", () => {
       ["VIEW_TAB_BINDINGS_OTHER", "windows"],
     ] as const) {
       const bound = menuTable(table);
-      expect(bound.map((b) => b.id.replace("TAB_", "").toLowerCase()), table).toEqual([
-        ...VIEW_DIGIT_ORDER,
-      ]);
-      expect(bound.map((b) => b.digit), table).toEqual(bound.map((_, i) => i + 1));
+      expect(
+        bound.map((b) => b.id.replace("TAB_", "").toLowerCase()),
+        table,
+      ).toEqual([...VIEW_DIGIT_ORDER]);
+      expect(
+        bound.map((b) => b.digit),
+        table,
+      ).toEqual(bound.map((_, i) => i + 1));
       // The chord's modifiers are the structured table's, not a second copy.
       for (const row of bound) {
         expect(
@@ -103,9 +104,7 @@ describe("the digit table matches the native menu", () => {
     // menu.rs owns the chord as WORK_ACCEL; the item is built from, and a
     // cleared override falls back to, default_accelerator (not a literal).
     expect(menuRs).toContain('const WORK_ACCEL: &str = "F10";');
-    expect(menuRs).toMatch(
-      /if id == actions::TAB_WORK \{\s*return Some\(WORK_ACCEL\);/,
-    );
+    expect(menuRs).toMatch(/if id == actions::TAB_WORK \{\s*return Some\(WORK_ACCEL\);/);
     expect(menuRs).toMatch(
       /actions::TAB_WORK,\s*"Work",\s*default_accelerator\(actions::TAB_WORK\),/,
     );
@@ -126,11 +125,9 @@ describe("the digit table matches the native menu", () => {
       "⌘",
       "1",
     ]);
-    expect(viewShortcutRows("windows").find((row) => row.description === "Open Code")?.keys).toEqual([
-      "⌃",
-      "⇧",
-      "1",
-    ]);
+    expect(
+      viewShortcutRows("windows").find((row) => row.description === "Open Code")?.keys,
+    ).toEqual(["⌃", "⇧", "1"]);
   });
 
   it("keeps every view chord off the screenshot shortcuts and off AltGr", () => {
@@ -221,7 +218,9 @@ describe("sectionForChord", () => {
     // ⌥⌘digit and Ctrl+Shift+digit select views.
     expect(sectionForChord("history", chord("Digit1", { ctrl: true }))).toBeNull();
     expect(sectionForChord("history", chord("Digit1", { meta: true }))).toBeNull();
-    expect(sectionForChord("history", chord("Digit1", { ctrl: true, shift: true, alt: false }))).toBeNull();
+    expect(
+      sectionForChord("history", chord("Digit1", { ctrl: true, shift: true, alt: false })),
+    ).toBeNull();
   });
 
   it("is disjoint from the repository-tab chord and from the view chord on every host", () => {
@@ -252,7 +251,9 @@ describe("sectionForChord", () => {
           shiftKey: modifiers.includes("shift"),
         });
         expect(classifyShortcut(event(repo), os === "macos")).toBe("jumpToTab");
-        expect(classifyShortcut(event(views), os === "macos"), `${os} view ${code}`).not.toBe("jumpToTab");
+        expect(classifyShortcut(event(views), os === "macos"), `${os} view ${code}`).not.toBe(
+          "jumpToTab",
+        );
       }
     }
   });

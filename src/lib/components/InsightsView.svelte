@@ -63,11 +63,14 @@
   </div>
   {#if toolsMode !== "closed"}
     <div class="shrink-0 p-3 bg-surface/60">
-      <LazyView load={loadSearchInspector} name="Search & MCP Inspector" props={{ initialTab: toolsMode }} />
+      <LazyView
+        load={loadSearchInspector}
+        name="Search & MCP Inspector"
+        props={{ initialTab: toolsMode }}
+      />
     </div>
   {/if}
   <ViewSectionPanel {view} {section}>
-
     {#if section === "coverage"}
       <LazyView load={loadCoverage} name="Coverage" />
     {:else if section === "health"}

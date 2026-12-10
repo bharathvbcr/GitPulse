@@ -76,7 +76,6 @@ describe("LivePulseDashboard", () => {
     expect(source).not.toContain("max-h-64");
   });
 
-
   /**
    * The selection effect reads `$repoStore`, which publishes on every draft
    * keystroke and status poll; without a key each publish cancelled and
@@ -93,7 +92,9 @@ describe("LivePulseDashboard", () => {
     expect(selectionEffect).toContain("const repo = $currentRepoPath;");
     expect(selectionEffect).toContain("const file = selectedFile;");
     expect(selectionEffect).toContain("void $currentHeadTip;");
-    expect(selectionEffect.indexOf("untrack(() => {")).toBeLessThan(selectionEffect.indexOf("loadFileDetails(repo, file)"));
+    expect(selectionEffect.indexOf("untrack(() => {")).toBeLessThan(
+      selectionEffect.indexOf("loadFileDetails(repo, file)"),
+    );
     expect(source).not.toContain("lastDetailsKey");
     // No teardown: `loadFileDetails` cancels its own predecessor.
     expect(selectionEffect).not.toMatch(/return \(\) =>/);
@@ -115,7 +116,9 @@ describe("LivePulseDashboard", () => {
   it("discards against the repository it asked about, and keeps every index outcome", () => {
     const discard = functionBody(source, "discardFile");
     expect(discard.indexOf("repoStore.captureTarget()")).toBeGreaterThan(-1);
-    expect(discard.indexOf("repoStore.captureTarget()")).toBeLessThan(discard.indexOf("await askConfirm("));
+    expect(discard.indexOf("repoStore.captureTarget()")).toBeLessThan(
+      discard.indexOf("await askConfirm("),
+    );
     expect(discard).toContain("repoStore.discardChanges(path, target)");
     expect(discard).toContain("reportFailure(");
     for (const [fn, call] of [

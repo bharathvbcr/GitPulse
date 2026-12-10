@@ -34,8 +34,12 @@ describe("Toggle", () => {
     });
 
     it("reports aria-checked false then true", () => {
-      expect(switchTag(render(Toggle, { props: { ariaLabel: "x" } }).body)).toContain('aria-checked="false"');
-      expect(switchTag(render(Toggle, { props: { ariaLabel: "x", checked: true } }).body)).toContain('aria-checked="true"');
+      expect(switchTag(render(Toggle, { props: { ariaLabel: "x" } }).body)).toContain(
+        'aria-checked="false"',
+      );
+      expect(
+        switchTag(render(Toggle, { props: { ariaLabel: "x", checked: true } }).body),
+      ).toContain('aria-checked="true"');
     });
 
     it("names a bare switch by its required aria-label and renders no label row", () => {
@@ -52,7 +56,9 @@ describe("Toggle", () => {
     });
 
     it("lets aria-label override the visible text when the text needs context", () => {
-      const html = render(Toggle, { props: { label: "Enable", ariaLabel: "Enable terminal bell" } }).body;
+      const html = render(Toggle, {
+        props: { label: "Enable", ariaLabel: "Enable terminal bell" },
+      }).body;
       expect(switchTag(html)).toContain('aria-label="Enable terminal bell"');
       expect(html).toContain(">Enable</label>");
     });
@@ -69,7 +75,9 @@ describe("Toggle", () => {
     });
 
     it("renders the description under the label", () => {
-      const html = render(Toggle, { props: { label: "Sound", description: "Plays a tone when a run ends." } }).body;
+      const html = render(Toggle, {
+        props: { label: "Sound", description: "Plays a tone when a run ends." },
+      }).body;
       expect(html).toContain("Plays a tone when a run ends.");
     });
 
@@ -91,7 +99,9 @@ describe("Toggle", () => {
     });
 
     it("tints the checked track with the accent and the unchecked one with the border role", () => {
-      expect(switchTag(render(Toggle, { props: { ariaLabel: "x", checked: true } }).body)).toContain("bg-accent");
+      expect(
+        switchTag(render(Toggle, { props: { ariaLabel: "x", checked: true } }).body),
+      ).toContain("bg-accent");
       const off = switchTag(render(Toggle, { props: { ariaLabel: "x" } }).body);
       expect(off).toContain("bg-border");
       expect(off).not.toContain("bg-accent");
@@ -118,7 +128,9 @@ describe("Toggle", () => {
     });
 
     it("leaves an enabled switch without the disabled attribute", () => {
-      expect(switchTag(render(Toggle, { props: { ariaLabel: "x" } }).body)).not.toMatch(/\sdisabled(\s|=|>)/);
+      expect(switchTag(render(Toggle, { props: { ariaLabel: "x" } }).body)).not.toMatch(
+        /\sdisabled(\s|=|>)/,
+      );
     });
 
     it("shows focus through the global button:focus-visible ring and removes none of it", () => {
@@ -159,14 +171,18 @@ describe("Toggle", () => {
     });
 
     it("carries no literal palette color, hex, z-index or radius (the knob's bg-white is the one fixed color, unchanged from SettingToggle)", () => {
-      expect(source).not.toMatch(/#[0-9a-fA-F]{3,8}\b|rgb\(|\b(?:zinc|slate|gray|amber|rose|emerald|sky)-\d|\bz-\[|\bz-\d+\b|rounded-\[|text-\[\d+px\]/);
+      expect(source).not.toMatch(
+        /#[0-9a-fA-F]{3,8}\b|rgb\(|\b(?:zinc|slate|gray|amber|rose|emerald|sky)-\d|\bz-\[|\bz-\d+\b|rounded-\[|text-\[\d+px\]/,
+      );
     });
   });
 });
 
 describe("SettingToggle delegates its switch to Toggle", () => {
   it("renders the same switch Toggle does, named by its label, inside the settings row", () => {
-    const html = render(SettingToggle, { props: { label: "Reduce motion", description: "Drops entrances.", checked: true } }).body;
+    const html = render(SettingToggle, {
+      props: { label: "Reduce motion", description: "Drops entrances.", checked: true },
+    }).body;
     const tag = switchTag(html);
     expect(tag).toContain('role="switch"');
     expect(tag).toContain('aria-checked="true"');
@@ -183,7 +199,9 @@ describe("SettingToggle delegates its switch to Toggle", () => {
   });
 
   it("keeps an explicit ariaLabel over the visible label", () => {
-    const html = render(SettingToggle, { props: { label: "Reduce motion", ariaLabel: "Reduce interface motion" } }).body;
+    const html = render(SettingToggle, {
+      props: { label: "Reduce motion", ariaLabel: "Reduce interface motion" },
+    }).body;
     expect(switchTag(html)).toContain('aria-label="Reduce interface motion"');
   });
 

@@ -63,7 +63,8 @@ export function createLogForwarder(deps: LogForwarderDeps): LogForwarder {
   const queueMax = deps.queueMax ?? FORWARD_QUEUE_MAX;
   const maxBatch = Math.max(1, Math.min(deps.maxBatch ?? MAX_FORWARD_BATCH, MAX_FORWARD_BATCH));
   const setTimer = deps.setTimer ?? ((run, ms) => setTimeout(run, ms));
-  const clearTimer = deps.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+  const clearTimer =
+    deps.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
 
   let queue: FrontendLogEntry[] = [];
   let dropped = 0;

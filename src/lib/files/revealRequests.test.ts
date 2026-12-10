@@ -48,7 +48,11 @@ describe("reveal requests", () => {
 
   it("hands the request to the file that asked for it", () => {
     expect(requestReveal("src/a.ts", 12, 5, 1_000)).toBe(true);
-    expect(consumeReveal("src/a.ts", 1_100)).toMatchObject({ path: "src/a.ts", line: 12, column: 5 });
+    expect(consumeReveal("src/a.ts", 1_100)).toMatchObject({
+      path: "src/a.ts",
+      line: 12,
+      column: 5,
+    });
   });
 
   it("is collected exactly once", () => {
@@ -151,34 +155,139 @@ describe("go-to-line target", () => {
 
 describe("parseGoToLineInput", () => {
   it("treats null, undefined, blank strings, and a lone colon as empty", () => {
-    expect(parseGoToLineInput(null, 100)).toEqual({ target: null, column: null, empty: true, invalid: false });
-    expect(parseGoToLineInput(undefined, 100)).toEqual({ target: null, column: null, empty: true, invalid: false });
-    expect(parseGoToLineInput("", 100)).toEqual({ target: null, column: null, empty: true, invalid: false });
-    expect(parseGoToLineInput("   ", 100)).toEqual({ target: null, column: null, empty: true, invalid: false });
-    expect(parseGoToLineInput(" : ", 100)).toEqual({ target: null, column: null, empty: true, invalid: false });
+    expect(parseGoToLineInput(null, 100)).toEqual({
+      target: null,
+      column: null,
+      empty: true,
+      invalid: false,
+    });
+    expect(parseGoToLineInput(undefined, 100)).toEqual({
+      target: null,
+      column: null,
+      empty: true,
+      invalid: false,
+    });
+    expect(parseGoToLineInput("", 100)).toEqual({
+      target: null,
+      column: null,
+      empty: true,
+      invalid: false,
+    });
+    expect(parseGoToLineInput("   ", 100)).toEqual({
+      target: null,
+      column: null,
+      empty: true,
+      invalid: false,
+    });
+    expect(parseGoToLineInput(" : ", 100)).toEqual({
+      target: null,
+      column: null,
+      empty: true,
+      invalid: false,
+    });
   });
 
   it("parses numeric values and rejects non-positive or fractional numbers", () => {
-    expect(parseGoToLineInput(42, 100)).toEqual({ target: 42, column: null, empty: false, invalid: false });
-    expect(parseGoToLineInput(250, 100)).toEqual({ target: 100, column: null, empty: false, invalid: false });
-    expect(parseGoToLineInput(0, 100)).toEqual({ target: null, column: null, empty: false, invalid: true });
-    expect(parseGoToLineInput(-5, 100)).toEqual({ target: null, column: null, empty: false, invalid: true });
-    expect(parseGoToLineInput(2.5, 100)).toEqual({ target: null, column: null, empty: false, invalid: true });
+    expect(parseGoToLineInput(42, 100)).toEqual({
+      target: 42,
+      column: null,
+      empty: false,
+      invalid: false,
+    });
+    expect(parseGoToLineInput(250, 100)).toEqual({
+      target: 100,
+      column: null,
+      empty: false,
+      invalid: false,
+    });
+    expect(parseGoToLineInput(0, 100)).toEqual({
+      target: null,
+      column: null,
+      empty: false,
+      invalid: true,
+    });
+    expect(parseGoToLineInput(-5, 100)).toEqual({
+      target: null,
+      column: null,
+      empty: false,
+      invalid: true,
+    });
+    expect(parseGoToLineInput(2.5, 100)).toEqual({
+      target: null,
+      column: null,
+      empty: false,
+      invalid: true,
+    });
   });
 
   it("accepts plain, :line, and :line:col notation and rejects invalid forms", () => {
-    expect(parseGoToLineInput(" 15 ", 100)).toEqual({ target: 15, column: null, empty: false, invalid: false });
-    expect(parseGoToLineInput(":42", 100)).toEqual({ target: 42, column: null, empty: false, invalid: false });
-    expect(parseGoToLineInput(":42:10", 100)).toEqual({ target: 42, column: 10, empty: false, invalid: false });
-    expect(parseGoToLineInput("500:2", 100)).toEqual({ target: 100, column: 2, empty: false, invalid: false });
+    expect(parseGoToLineInput(" 15 ", 100)).toEqual({
+      target: 15,
+      column: null,
+      empty: false,
+      invalid: false,
+    });
+    expect(parseGoToLineInput(":42", 100)).toEqual({
+      target: 42,
+      column: null,
+      empty: false,
+      invalid: false,
+    });
+    expect(parseGoToLineInput(":42:10", 100)).toEqual({
+      target: 42,
+      column: 10,
+      empty: false,
+      invalid: false,
+    });
+    expect(parseGoToLineInput("500:2", 100)).toEqual({
+      target: 100,
+      column: 2,
+      empty: false,
+      invalid: false,
+    });
 
-    expect(parseGoToLineInput("abc", 100)).toEqual({ target: null, column: null, empty: false, invalid: true });
-    expect(parseGoToLineInput(":abc", 100)).toEqual({ target: null, column: null, empty: false, invalid: true });
-    expect(parseGoToLineInput(":0", 100)).toEqual({ target: null, column: null, empty: false, invalid: true });
-    expect(parseGoToLineInput(":42:0", 100)).toEqual({ target: null, column: null, empty: false, invalid: true });
-    expect(parseGoToLineInput(":42:", 100)).toEqual({ target: null, column: null, empty: false, invalid: true });
-    expect(parseGoToLineInput({} as unknown, 100)).toEqual({ target: null, column: null, empty: false, invalid: true });
-    expect(parseGoToLineInput("1", 0)).toEqual({ target: null, column: null, empty: false, invalid: true });
+    expect(parseGoToLineInput("abc", 100)).toEqual({
+      target: null,
+      column: null,
+      empty: false,
+      invalid: true,
+    });
+    expect(parseGoToLineInput(":abc", 100)).toEqual({
+      target: null,
+      column: null,
+      empty: false,
+      invalid: true,
+    });
+    expect(parseGoToLineInput(":0", 100)).toEqual({
+      target: null,
+      column: null,
+      empty: false,
+      invalid: true,
+    });
+    expect(parseGoToLineInput(":42:0", 100)).toEqual({
+      target: null,
+      column: null,
+      empty: false,
+      invalid: true,
+    });
+    expect(parseGoToLineInput(":42:", 100)).toEqual({
+      target: null,
+      column: null,
+      empty: false,
+      invalid: true,
+    });
+    expect(parseGoToLineInput({} as unknown, 100)).toEqual({
+      target: null,
+      column: null,
+      empty: false,
+      invalid: true,
+    });
+    expect(parseGoToLineInput("1", 0)).toEqual({
+      target: null,
+      column: null,
+      empty: false,
+      invalid: true,
+    });
   });
 });
 

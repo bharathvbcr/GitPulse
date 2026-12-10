@@ -115,10 +115,19 @@ export function resolveTerminalFileCandidate(
   // which `resolveLinkAction` declines because bare filenames without `/` or `:line`
   // are not auto-underlined in prose.
   const stripped = trimmed.replace(/^["'`(<[{]+/, "").replace(/["'`)>\]}.,;:]+$/, "");
-  if (!stripped || /\s/.test(stripped) || ASSET_SCHEME_RE.test(stripped) || !matchesPath(stripped)) {
+  if (
+    !stripped ||
+    /\s/.test(stripped) ||
+    ASSET_SCHEME_RE.test(stripped) ||
+    !matchesPath(stripped)
+  ) {
     return null;
   }
-  const cleanSubdir = activeCwdSubdir?.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "") ?? "";
+  const cleanSubdir =
+    activeCwdSubdir
+      ?.trim()
+      .replace(/\\/g, "/")
+      .replace(/^\/+|\/+$/g, "") ?? "";
   if (cleanSubdir && !stripped.startsWith("/") && !stripped.includes("\\")) {
     const subResolved = resolveRepoFile(workPath, {
       path: `${cleanSubdir}/${stripped}`,

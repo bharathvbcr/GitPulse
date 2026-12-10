@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { prFreshness, prHeadFreshness, prRevisionCandidates, prRevisions, wasResolved } from "./pullRequests";
+import {
+  prFreshness,
+  prHeadFreshness,
+  prRevisionCandidates,
+  prRevisions,
+  wasResolved,
+} from "./pullRequests";
 import { freshnessBadge } from "./badge";
 import type { ProvenanceFreshness } from "./types";
 
@@ -77,12 +83,7 @@ describe("prRevisions", () => {
       { head_ref: "feature/x" },
       { head_ref: "feature/y" },
     ]);
-    expect(revs).toEqual([
-      "origin/feature/x",
-      "feature/x",
-      "origin/feature/y",
-      "feature/y",
-    ]);
+    expect(revs).toEqual(["origin/feature/x", "feature/x", "origin/feature/y", "feature/y"]);
   });
 });
 

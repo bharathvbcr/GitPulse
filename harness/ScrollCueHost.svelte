@@ -20,7 +20,13 @@
   let hint = $state<OverflowHint | undefined>(undefined);
 
   const target = $derived(
-    which === "strip" ? strip : which === "other" ? other : which === "toolbar" ? toolbar : undefined,
+    which === "strip"
+      ? strip
+      : which === "other"
+        ? other
+        : which === "toolbar"
+          ? toolbar
+          : undefined,
   );
 
   export function retarget(next: Which) {
@@ -41,17 +47,34 @@
 </script>
 
 <div data-cue-host="x" class="relative bg-surface" style="width: 400px; height: 120px;">
-  <div bind:this={strip} data-scroller="strip" class="gp-header-scroll flex items-center gap-1" style="height: 40px;"></div>
-  <div bind:this={other} data-scroller="other" class="gp-header-scroll flex items-center gap-1" style="height: 40px;"></div>
+  <div
+    bind:this={strip}
+    data-scroller="strip"
+    class="gp-header-scroll flex items-center gap-1"
+    style="height: 40px;"
+  ></div>
+  <div
+    bind:this={other}
+    data-scroller="other"
+    class="gp-header-scroll flex items-center gap-1"
+    style="height: 40px;"
+  ></div>
   <div bind:this={toolbar} data-scroller="toolbar" class="gp-header-scroll" style="height: 40px;">
-    <div data-row class="flex items-center justify-between gap-2 px-3 py-1.5 min-w-max w-full"></div>
+    <div
+      data-row
+      class="flex items-center justify-between gap-2 px-3 py-1.5 min-w-max w-full"
+    ></div>
   </div>
   {#if mounted}
     <ScrollCue {target} axis="x" {hint} />
   {/if}
 </div>
 
-<div data-cue-host="y" class="relative bg-background" style="width: 200px; height: 160px; margin-top: 8px;">
+<div
+  data-cue-host="y"
+  class="relative bg-background"
+  style="width: 200px; height: 160px; margin-top: 8px;"
+>
   <div bind:this={column} data-scroller="column" class="h-full overflow-y-auto"></div>
   <ScrollCue target={column} axis="y" />
 </div>

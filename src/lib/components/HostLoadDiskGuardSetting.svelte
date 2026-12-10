@@ -17,7 +17,13 @@
     type DiskGuard,
     type InputMode,
   } from "../stores/hostLoadStore";
-  import { GUARD_SPECS, MODE_LABELS, coverageProblem, fillProblem, type GuardId } from "../health/hostLoadInputs";
+  import {
+    GUARD_SPECS,
+    MODE_LABELS,
+    coverageProblem,
+    fillProblem,
+    type GuardId,
+  } from "../health/hostLoadInputs";
   import { fillRateLine } from "../health/hostLoad";
   import { pollHostLoad } from "../health/hostLoadPoll";
   import { loadOnce } from "../settings/loadOnce";
@@ -28,7 +34,8 @@
   const settings = $derived($hostLoadSettings);
   const stored = $derived(settings?.thresholds.disk_guard[guard]);
   const isDefault = $derived(
-    stored !== undefined && JSON.stringify(stored) === JSON.stringify(DEFAULT_THRESHOLDS.disk_guard[guard]),
+    stored !== undefined &&
+      JSON.stringify(stored) === JSON.stringify(DEFAULT_THRESHOLDS.disk_guard[guard]),
   );
 
   let busy = $state(false);
@@ -63,7 +70,10 @@
     error = "";
     try {
       await updateHostLoadSettings({
-        thresholds: { ...settings.thresholds, disk_guard: { ...settings.thresholds.disk_guard, [guard]: next } },
+        thresholds: {
+          ...settings.thresholds,
+          disk_guard: { ...settings.thresholds.disk_guard, [guard]: next },
+        },
       });
     } catch (cause) {
       error = explainError(cause);
@@ -75,7 +85,10 @@
 
   function chooseMode(select: HTMLSelectElement) {
     const mode = select.value as InputMode;
-    void save({ ...stored, mode } as DiskGuard[GuardId], () => (select.value = stored?.mode ?? "off"));
+    void save(
+      { ...stored, mode } as DiskGuard[GuardId],
+      () => (select.value = stored?.mode ?? "off"),
+    );
   }
 
   type Field = "elevated_within_min" | "severe_within_min" | "headroom_gib";
@@ -85,7 +98,9 @@
     const value = input.value.trim() === "" ? Number.NaN : Number(input.value);
     const next = { ...stored, [field]: value } as DiskGuard[GuardId];
     const problem =
-      guard === "fill" ? fillProblem(next as DiskGuard["fill"]) : coverageProblem(next as DiskGuard["coverage"]);
+      guard === "fill"
+        ? fillProblem(next as DiskGuard["fill"])
+        : coverageProblem(next as DiskGuard["coverage"]);
     const before = (stored as unknown as Record<Field, number>)[field];
     if (problem) {
       error = problem;
@@ -98,26 +113,48 @@
   const fields = $derived<readonly { field: Field; label: string; unit: string; step: number }[]>(
     guard === "fill"
       ? [
-          { field: "elevated_within_min", label: "Slow background work under", unit: "min to the floor", step: 5 },
-          { field: "severe_within_min", label: "Refuse launches under", unit: "min to the floor", step: 5 },
+          {
+            field: "elevated_within_min",
+            label: "Slow background work under",
+            unit: "min to the floor",
+            step: 5,
+          },
+          {
+            field: "severe_within_min",
+            label: "Refuse launches under",
+            unit: "min to the floor",
+            step: 5,
+          },
         ]
-      : [{ field: "headroom_gib", label: "Refuse a coverage build below", unit: "GiB free", step: 5 }],
+      : [
+          {
+            field: "headroom_gib",
+            label: "Refuse a coverage build below",
+            unit: "GiB free",
+            step: 5,
+          },
+        ],
   );
 </script>
 
 <div class="space-y-1.5 text-meta" data-testid={`host-load-guard-${guard}`}>
   <div class="flex items-center gap-2">
-    <label class="text-textPrimary flex-1 min-w-0" for={`gp-host-load-guard-${guard}`}>{spec.label}</label>
+    <label class="text-textPrimary flex-1 min-w-0" for={`gp-host-load-guard-${guard}`}>
+      {spec.label}
+    </label>
     <select
       id={`gp-host-load-guard-${guard}`}
-      class="gp-select text-meta" data-size="sm"
+      class="gp-select text-meta"
+      data-size="sm"
       data-testid={`host-load-guard-${guard}-mode`}
       disabled={busy || !settings || !settings.enabled}
       value={stored?.mode ?? "off"}
       onchange={(event) => chooseMode(event.currentTarget)}
     >
       {#each ["off", "shed", "refuse"] as const as mode (mode)}
-        <option value={mode}>{guard === "coverage" && mode === "shed" ? "Say so, never refuse" : MODE_LABELS[mode]}</option>
+        <option value={mode}>
+          {guard === "coverage" && mode === "shed" ? "Say so, never refuse" : MODE_LABELS[mode]}
+        </option>
       {/each}
     </select>
   </div>
@@ -129,15 +166,22 @@
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
       {#each fields as { field, label, unit, step } (field)}
         <label class="flex items-center gap-1.5 text-textMuted text-micro">
-          <span class={field === "severe_within_min" && stored.mode !== "refuse" ? "opacity-50" : ""}>{label}</span>
+          <span
+            class={field === "severe_within_min" && stored.mode !== "refuse" ? "opacity-50" : ""}
+          >
+            {label}
+          </span>
           <input
             type="number"
             inputmode="decimal"
             min="0"
             {step}
-            class="gp-field text-meta w-24 text-right" data-size="sm"
+            class="gp-field text-meta w-24 text-right"
+            data-size="sm"
             data-testid={`host-load-guard-${guard}-${field}`}
-            disabled={busy || !settings?.enabled || (field === "severe_within_min" && stored.mode !== "refuse")}
+            disabled={busy ||
+              !settings?.enabled ||
+              (field === "severe_within_min" && stored.mode !== "refuse")}
             value={(stored as unknown as Record<Field, number>)[field]}
             onchange={(event) => chooseNumber(event.currentTarget, field)}
           />

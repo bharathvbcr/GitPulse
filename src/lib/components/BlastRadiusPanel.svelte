@@ -43,9 +43,7 @@
   const glance = $derived(blastGlance(blast));
 
   /** Degraded, not merely bounded. Only these earn amber. */
-  const degraded = $derived(
-    glance.confidence === "unavailable" || glance.confidence === "partial",
-  );
+  const degraded = $derived(glance.confidence === "unavailable" || glance.confidence === "partial");
 
   const refusedSeeds = $derived(
     blast ? blast.unavailable_seeds.filter((s) => !isCancelledReason(s.reason)) : [],
@@ -54,9 +52,7 @@
     blast ? blast.unavailable_seeds.filter((s) => isCancelledReason(s.reason)) : [],
   );
 
-  const summaryTitle = $derived(
-    [glance.headline, ...glance.caveats].join(" · "),
-  );
+  const summaryTitle = $derived([glance.headline, ...glance.caveats].join(" · "));
 </script>
 
 {#if loading}
@@ -196,17 +192,23 @@
         {#if cancelledSeeds.length > 0}
           <p
             class="text-micro text-warn"
-            title={boundedJoin(cancelledSeeds.map((s) => s.seed), 12)}
+            title={boundedJoin(
+              cancelledSeeds.map((s) => s.seed),
+              12,
+            )}
           >
-            {cancelledSeeds.length} file(s) canceled before the walk finished — the hops above are a
-            partial answer, not an unindexed map.
+            {cancelledSeeds.length} file(s) canceled before the walk finished — the hops above are a partial
+            answer, not an unindexed map.
           </p>
         {/if}
 
         {#if refusedSeeds.length > 0}
           <p
             class="text-micro text-textMuted"
-            title={boundedJoin(refusedSeeds.map((s) => `${s.seed}: ${s.reason}`), 8)}
+            title={boundedJoin(
+              refusedSeeds.map((s) => `${s.seed}: ${s.reason}`),
+              8,
+            )}
           >
             {refusedSeeds.length} file(s) refused layered impact
           </p>

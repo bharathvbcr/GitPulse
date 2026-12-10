@@ -4,12 +4,7 @@ import { hostPlatformNow } from "../stores/platformStore";
 import { bundleLocationGuidance, signingGuidanceCopy } from "../ui/platformCopy";
 
 /** Code-signing identity classification reported by the desktop bundle inspector. */
-export type SigningKind =
-  | "developer_id"
-  | "apple_development"
-  | "adhoc"
-  | "unsigned"
-  | "unknown";
+export type SigningKind = "developer_id" | "apple_development" | "adhoc" | "unsigned" | "unknown";
 
 /** Observed state of an OS permission or background capability. */
 export type PermissionStatus =
@@ -36,11 +31,7 @@ export type SystemSettingsPane =
 
 /** Stable identifiers for each permission row in the OS permissions card. */
 export type SystemPermissionId =
-  | "files_and_folders"
-  | "notifications"
-  | "full_disk_access"
-  | "automation"
-  | "login_items";
+  "files_and_folders" | "notifications" | "full_disk_access" | "automation" | "login_items";
 
 /** Bundle placement, translocation, and signing identity facts from Rust. */
 export interface AppBundleTrustInfo {
@@ -163,7 +154,8 @@ function browserPreviewPermissionsSnapshot(): SystemPermissionsSnapshot {
         required: true,
         status: "on_demand",
         summary: "Browser preview — folder grants are inspected inside the Waylode desktop app.",
-        why_needed: "Needed only when you open a repository inside Desktop, Documents, or Downloads.",
+        why_needed:
+          "Needed only when you open a repository inside Desktop, Documents, or Downloads.",
         settings_path: "Privacy & Security → Files and Folders",
         settings_pane: "files_and_folders",
         can_request_in_app: false,
@@ -176,7 +168,8 @@ function browserPreviewPermissionsSnapshot(): SystemPermissionsSnapshot {
         required: false,
         status: "not_determined",
         summary: "Browser preview — desktop alert status is read inside the Waylode desktop app.",
-        why_needed: "Used only for optional banners when a background agent or task needs your attention.",
+        why_needed:
+          "Used only for optional banners when a background agent or task needs your attention.",
         settings_path: "Notifications → Waylode",
         settings_pane: "notifications",
         can_request_in_app: false,
@@ -189,7 +182,8 @@ function browserPreviewPermissionsSnapshot(): SystemPermissionsSnapshot {
         required: false,
         status: "not_granted",
         summary: "Optional and not required for normal repository workflows.",
-        why_needed: "Only helpful if your repositories or Git worktrees live inside protected system directories.",
+        why_needed:
+          "Only helpful if your repositories or Git worktrees live inside protected system directories.",
         settings_path: "Privacy & Security → Full Disk Access",
         settings_pane: "full_disk_access",
         can_request_in_app: false,
@@ -201,8 +195,10 @@ function browserPreviewPermissionsSnapshot(): SystemPermissionsSnapshot {
         title: "Automation",
         required: false,
         status: "on_demand",
-        summary: "Browser preview — requested by the system only if external scripts or agents send Apple Events to Waylode.",
-        why_needed: "Applies only if external scripts or agents send Apple Events (for example, via osascript) to Waylode; normal Git and agent workflows do not use Apple Events.",
+        summary:
+          "Browser preview — requested by the system only if external scripts or agents send Apple Events to Waylode.",
+        why_needed:
+          "Applies only if external scripts or agents send Apple Events (for example, via osascript) to Waylode; normal Git and agent workflows do not use Apple Events.",
         settings_path: "Privacy & Security → Automation",
         settings_pane: "automation",
         can_request_in_app: false,
@@ -215,7 +211,8 @@ function browserPreviewPermissionsSnapshot(): SystemPermissionsSnapshot {
         required: false,
         status: "off",
         summary: "Controlled by the Open at login switch in Settings → Layout.",
-        why_needed: "Allows Waylode to start automatically when you sign in if you enable Open at login.",
+        why_needed:
+          "Allows Waylode to start automatically when you sign in if you enable Open at login.",
         settings_path: "General → Login Items",
         settings_pane: "login_items",
         can_request_in_app: false,
@@ -270,10 +267,7 @@ export async function revokeTrustedRepository(
 }
 
 /** Maps a backend `PermissionStatus` value to a display label and semantic tone. */
-export function permissionBadge(
-  status: PermissionStatus,
-  required = true,
-): PermissionBadge {
+export function permissionBadge(status: PermissionStatus, required = true): PermissionBadge {
   switch (status) {
     case "granted":
       return { label: "Allowed", tone: "ok" };

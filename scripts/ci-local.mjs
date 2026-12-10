@@ -261,8 +261,19 @@ export const GATES = [
     id: "cargo-clippy",
     name: "Rust lint (clippy)",
     program: "cargo",
-    args: ["clippy", "--manifest-path", CARGO_MANIFEST, "--locked", "--all-targets", "--", "-D", "warnings"],
-    covers: [`cargo clippy --manifest-path ${CARGO_MANIFEST} --locked --all-targets -- -D warnings`],
+    args: [
+      "clippy",
+      "--manifest-path",
+      CARGO_MANIFEST,
+      "--locked",
+      "--all-targets",
+      "--",
+      "-D",
+      "warnings",
+    ],
+    covers: [
+      `cargo clippy --manifest-path ${CARGO_MANIFEST} --locked --all-targets -- -D warnings`,
+    ],
   },
   {
     id: "headless-check",
@@ -320,15 +331,36 @@ export const GATES = [
     id: "worktree-clippy",
     name: "Worktree crate lint (clippy)",
     program: "cargo",
-    args: ["clippy", "--manifest-path", WORKTREE_MANIFEST, "--locked", "--all-targets", "--", "-D", "warnings"],
-    covers: [`cargo clippy --manifest-path ${WORKTREE_MANIFEST} --locked --all-targets -- -D warnings`],
+    args: [
+      "clippy",
+      "--manifest-path",
+      WORKTREE_MANIFEST,
+      "--locked",
+      "--all-targets",
+      "--",
+      "-D",
+      "warnings",
+    ],
+    covers: [
+      `cargo clippy --manifest-path ${WORKTREE_MANIFEST} --locked --all-targets -- -D warnings`,
+    ],
   },
   {
     id: "worktree-tests",
     name: "Worktree crate tests",
     program: "cargo",
-    args: ["test", "--manifest-path", WORKTREE_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
-    covers: [`cargo test --manifest-path ${WORKTREE_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
+    args: [
+      "test",
+      "--manifest-path",
+      WORKTREE_MANIFEST,
+      "--locked",
+      "--no-fail-fast",
+      "--",
+      "--test-threads=1",
+    ],
+    covers: [
+      `cargo test --manifest-path ${WORKTREE_MANIFEST} --locked --no-fail-fast -- --test-threads=1`,
+    ],
   },
   {
     id: "gate-proxy-fmt",
@@ -341,15 +373,36 @@ export const GATES = [
     id: "gate-proxy-clippy",
     name: "Gate proxy crate lint (clippy)",
     program: "cargo",
-    args: ["clippy", "--manifest-path", GATE_PROXY_MANIFEST, "--locked", "--all-targets", "--", "-D", "warnings"],
-    covers: [`cargo clippy --manifest-path ${GATE_PROXY_MANIFEST} --locked --all-targets -- -D warnings`],
+    args: [
+      "clippy",
+      "--manifest-path",
+      GATE_PROXY_MANIFEST,
+      "--locked",
+      "--all-targets",
+      "--",
+      "-D",
+      "warnings",
+    ],
+    covers: [
+      `cargo clippy --manifest-path ${GATE_PROXY_MANIFEST} --locked --all-targets -- -D warnings`,
+    ],
   },
   {
     id: "gate-proxy-tests",
     name: "Gate proxy crate tests",
     program: "cargo",
-    args: ["test", "--manifest-path", GATE_PROXY_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
-    covers: [`cargo test --manifest-path ${GATE_PROXY_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
+    args: [
+      "test",
+      "--manifest-path",
+      GATE_PROXY_MANIFEST,
+      "--locked",
+      "--no-fail-fast",
+      "--",
+      "--test-threads=1",
+    ],
+    covers: [
+      `cargo test --manifest-path ${GATE_PROXY_MANIFEST} --locked --no-fail-fast -- --test-threads=1`,
+    ],
   },
   {
     id: "vt-fmt",
@@ -362,15 +415,34 @@ export const GATES = [
     id: "vt-clippy",
     name: "Terminal state crate lint (clippy)",
     program: "cargo",
-    args: ["clippy", "--manifest-path", VT_MANIFEST, "--locked", "--all-targets", "--", "-D", "warnings"],
+    args: [
+      "clippy",
+      "--manifest-path",
+      VT_MANIFEST,
+      "--locked",
+      "--all-targets",
+      "--",
+      "-D",
+      "warnings",
+    ],
     covers: [`cargo clippy --manifest-path ${VT_MANIFEST} --locked --all-targets -- -D warnings`],
   },
   {
     id: "vt-tests",
     name: "Terminal state crate tests",
     program: "cargo",
-    args: ["test", "--manifest-path", VT_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
-    covers: [`cargo test --manifest-path ${VT_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
+    args: [
+      "test",
+      "--manifest-path",
+      VT_MANIFEST,
+      "--locked",
+      "--no-fail-fast",
+      "--",
+      "--test-threads=1",
+    ],
+    covers: [
+      `cargo test --manifest-path ${VT_MANIFEST} --locked --no-fail-fast -- --test-threads=1`,
+    ],
     why: "the forwarding contract reads vte's source from the cargo registry, so it needs the crate's dependencies fetched; CI and a normal local build have them",
   },
   {
@@ -466,7 +538,8 @@ export function workingTreeId(root, options = {}) {
     const privateEnv = { ...env, GIT_INDEX_FILE: tmpIndex };
     git(["-c", "core.fsmonitor=false", "add", "-A", "--", ":/"], privateEnv);
     const id = git(["-c", "core.fsmonitor=false", "write-tree"], privateEnv).trim();
-    if (!OBJECT_ID.test(id)) throw new Error(`git write-tree printed ${JSON.stringify(id)}, not an object id`);
+    if (!OBJECT_ID.test(id))
+      throw new Error(`git write-tree printed ${JSON.stringify(id)}, not an object id`);
     result = { ok: true, id };
   } catch (error) {
     result = { ok: false, reason: error instanceof Error ? error.message : String(error) };
@@ -617,14 +690,22 @@ export const EXIT_SCRATCH_NOT_REMOVED = 4;
  * @returns {CargoDirectories}
  */
 export function cargoMetadata(manifest, runCargo = spawnCargo) {
-  const result = runCargo(["metadata", "--no-deps", "--format-version", "1", "--manifest-path", manifest]);
+  const result = runCargo([
+    "metadata",
+    "--no-deps",
+    "--format-version",
+    "1",
+    "--manifest-path",
+    manifest,
+  ]);
   if (result.error) throw new Error(`cargo metadata could not run: ${result.error.message}`);
   if (result.status !== 0) throw new Error(`cargo metadata exited ${result.status}`);
   /** @type {unknown} */
   const parsed = JSON.parse(result.stdout);
   /** @param {string} key @returns {string | null} */
   const field = (key) => {
-    const value = typeof parsed === "object" && parsed !== null ? Reflect.get(parsed, key) : undefined;
+    const value =
+      typeof parsed === "object" && parsed !== null ? Reflect.get(parsed, key) : undefined;
     return typeof value === "string" && value !== "" ? value : null;
   };
   const targetDirectory = field("target_directory");
@@ -635,7 +716,13 @@ export function cargoMetadata(manifest, runCargo = spawnCargo) {
 /** The real context `main` hands to `runGates`: the process environment, cargo itself, this user's home. */
 export function productionScratchContext() {
   /** @type {ScratchContext} */
-  const context = { env: process.env, cargoMetadata, home: homedir(), listProcesses: psSnapshot, processStart: psStart };
+  const context = {
+    env: process.env,
+    cargoMetadata,
+    home: homedir(),
+    listProcesses: psSnapshot,
+    processStart: psStart,
+  };
   return context;
 }
 
@@ -910,7 +997,10 @@ function processNaming(listing, dirs) {
  * @returns {string | null}
  */
 function psStart(pid) {
-  const result = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 30_000 });
+  const result = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+    encoding: "utf8",
+    timeout: 30_000,
+  });
   if (result.error) throw new Error(`ps could not run: ${result.error.message}`);
   const out = (result.stdout ?? "").trim();
   return result.status === 0 && out !== "" ? out : null;
@@ -939,7 +1029,12 @@ function acquireLock(dir, context) {
     const resolved = path.join(realpathSync(path.dirname(dir)), path.basename(dir));
     const file = `${resolved}${LOCK_SUFFIX}`;
     const token = randomUUID();
-    const body = JSON.stringify({ pid: process.pid, start: startOf(process.pid) ?? "unknown", dir: resolved, token });
+    const body = JSON.stringify({
+      pid: process.pid,
+      start: startOf(process.pid) ?? "unknown",
+      dir: resolved,
+      token,
+    });
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
         writeFileSync(file, body, { flag: "wx" });
@@ -1003,11 +1098,13 @@ function releaseLock(lock) {
 function vetPath(candidate, root, context, cargo) {
   const { dir, named } = candidate;
   const realParent = realpathOrNull(path.dirname(dir));
-  if (realParent === null) return { ok: false, parentMissing: true, reason: "its parent directory does not exist" };
+  if (realParent === null)
+    return { ok: false, parentMissing: true, reason: "its parent directory does not exist" };
   const real = path.join(realParent, path.basename(dir));
   const realRoot = realpathOrNull(root) ?? root;
   const home = realpathOrNull(context.home ?? homedir()) ?? context.home ?? homedir();
-  if (real === path.parse(real).root) return { ok: false, parentMissing: false, reason: "it is the filesystem root" };
+  if (real === path.parse(real).root)
+    return { ok: false, parentMissing: false, reason: "it is the filesystem root" };
   if (real === realRoot || isInside(realRoot, real)) {
     return { ok: false, parentMissing: false, reason: "it is, or contains, the repository" };
   }
@@ -1017,7 +1114,11 @@ function vetPath(candidate, root, context, cargo) {
   for (const regular of [cargo.targetDirectory, cargo.buildDirectory]) {
     const realRegular = realpathOrNull(regular) ?? regular;
     if (real === realRegular || isInside(realRegular, real)) {
-      return { ok: false, parentMissing: false, reason: "it is, or contains, cargo's regular target directory" };
+      return {
+        ok: false,
+        parentMissing: false,
+        reason: "it is, or contains, cargo's regular target directory",
+      };
     }
   }
   const outside = !isInside(real, realRoot);
@@ -1040,7 +1141,8 @@ function vetPath(candidate, root, context, cargo) {
       return {
         ok: false,
         parentMissing: false,
-        reason: "it is outside the repository and is not named by CARGO_TARGET_DIR or CARGO_LLVM_COV_TARGET_DIR",
+        reason:
+          "it is outside the repository and is not named by CARGO_TARGET_DIR or CARGO_LLVM_COV_TARGET_DIR",
       };
     }
     if (!leafIsCoverage) {
@@ -1069,10 +1171,15 @@ function vet(candidate, root, context, cargo) {
   const pathVerdict = vetPath(candidate, root, context, cargo);
   if (!pathVerdict.ok) return { ok: false, reason: pathVerdict.reason };
   const { real, outside, leafIsCoverage } = pathVerdict;
-  const marked = CARGO_TARGET_MARKERS.some((marker) => lstatOrNull(path.join(real, marker)) !== null);
+  const marked = CARGO_TARGET_MARKERS.some(
+    (marker) => lstatOrNull(path.join(real, marker)) !== null,
+  );
   if (outside) {
     if (!marked) {
-      return { ok: false, reason: `it holds none of ${CARGO_TARGET_MARKERS.join(", ")}, so it is not recognisable as a cargo build directory` };
+      return {
+        ok: false,
+        reason: `it holds none of ${CARGO_TARGET_MARKERS.join(", ")}, so it is not recognisable as a cargo build directory`,
+      };
     }
   } else if (!leafIsCoverage) {
     if (!marked) {
@@ -1082,8 +1189,15 @@ function vet(candidate, root, context, cargo) {
       };
     }
     // A regular cargo target holds profile directories with a .fingerprint inside; whatever names it, it is not the coverage build.
-    if (["debug", "release"].some((profile) => lstatOrNull(path.join(real, profile, ".fingerprint")) !== null)) {
-      return { ok: false, reason: `it is not named ${COVERAGE_BUILD_NAME} and looks like a regular cargo target directory (debug or release with a .fingerprint)` };
+    if (
+      ["debug", "release"].some(
+        (profile) => lstatOrNull(path.join(real, profile, ".fingerprint")) !== null,
+      )
+    ) {
+      return {
+        ok: false,
+        reason: `it is not named ${COVERAGE_BUILD_NAME} and looks like a regular cargo target directory (debug or release with a .fingerprint)`,
+      };
     }
   }
   return { ok: true, real, outside };
@@ -1106,7 +1220,8 @@ export function snapshotScratch(scratch, root, context) {
     candidates: [],
     failure: { kind: scratch.kind, status, dir: null, bytes: null, detail },
   });
-  if (scratch.kind !== "cargo-llvm-cov") return failed("refused", `unknown scratch kind ${JSON.stringify(scratch.kind)}`);
+  if (scratch.kind !== "cargo-llvm-cov")
+    return failed("refused", `unknown scratch kind ${JSON.stringify(scratch.kind)}`);
   try {
     const cargo = context.cargoMetadata(scratch.manifest);
     const candidates = coverageBuildCandidates(root, context, cargo).map((candidate) => {
@@ -1127,7 +1242,10 @@ export function snapshotScratch(scratch, root, context) {
     return { scratch, cargo, candidates, failure: null };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return failed(error instanceof RefusedError ? "refused" : "failed", `could not identify the coverage build directory: ${message}`);
+    return failed(
+      error instanceof RefusedError ? "refused" : "failed",
+      `could not identify the coverage build directory: ${message}`,
+    );
   }
 }
 
@@ -1166,11 +1284,19 @@ function cleanCandidates(snapshot, root, context, evidence) {
   /** @param {CleanupStatus} status @param {string | null} dir @param {string} detail @param {number | null} [bytes] @returns {CleanupResult} */
   const result = (status, dir, detail, bytes = null) => ({ kind, status, dir, bytes, detail });
   if (wantsKeep(context.env[KEEP_COVERAGE_BUILD_ENV])) {
-    return [result("kept", null, `${KEEP_COVERAGE_BUILD_ENV} is set; the coverage build is left in place`)];
+    return [
+      result(
+        "kept",
+        null,
+        `${KEEP_COVERAGE_BUILD_ENV} is set; the coverage build is left in place`,
+      ),
+    ];
   }
   const { cargo } = snapshot;
   if (snapshot.failure !== null || cargo === null) {
-    return [snapshot.failure ?? result("failed", null, "could not identify the coverage build directory")];
+    return [
+      snapshot.failure ?? result("failed", null, "could not identify the coverage build directory"),
+    ];
   }
   return snapshot.candidates.map((candidate) => {
     const decided = cleanCandidate(candidate);
@@ -1179,11 +1305,13 @@ function cleanCandidates(snapshot, root, context, evidence) {
 
   /** @param {SnapshotCandidate} candidate @returns {CleanupResult} */
   function cleanCandidate(candidate) {
-    if (cargo === null) return result("failed", null, "could not identify the coverage build directory");
+    if (cargo === null)
+      return result("failed", null, "could not identify the coverage build directory");
     const { dir } = candidate;
     const leaf = lstatOrNull(dir);
     if (leaf === null) {
-      if (candidate.optional) return result("absent", dir, "not used by this run: nothing is there");
+      if (candidate.optional)
+        return result("absent", dir, "not used by this run: nothing is there");
       if (evidence.passed) {
         return result(
           "not-found",
@@ -1194,52 +1322,88 @@ function cleanCandidates(snapshot, root, context, evidence) {
       return result("absent", dir, "nothing to remove: the directory does not exist");
     }
     if (candidate.lock.otherPid !== null) {
-      return result("refused", dir, `another ci:local run (pid ${candidate.lock.otherPid}) is using it`);
+      return result(
+        "refused",
+        dir,
+        `another ci:local run (pid ${candidate.lock.otherPid}) is using it`,
+      );
     }
     if (candidate.lock.error !== null) {
       return result("refused", dir, `${candidate.lock.error}, so another run cannot be ruled out`);
     }
-    if (leaf.isSymbolicLink()) return result("refused", dir, "it is a symlink, which is never followed");
+    if (leaf.isSymbolicLink())
+      return result("refused", dir, "it is a symlink, which is never followed");
     if (!leaf.isDirectory()) return result("refused", dir, "it is not a directory");
     const verdict = vet(candidate, root, context, cargo);
     if (!verdict.ok) return result("refused", dir, verdict.reason);
     if (!evidence.ran) {
-      return result("refused", dir, `this run's gate did not run cargo to completion (${evidence.detail}), so a directory here is not this run's build`);
+      return result(
+        "refused",
+        dir,
+        `this run's gate did not run cargo to completion (${evidence.detail}), so a directory here is not this run's build`,
+      );
     }
     const now = fingerprintOf(dir);
-    if (now === null) return result("absent", dir, "nothing to remove: the directory does not exist");
+    if (now === null)
+      return result("absent", dir, "nothing to remove: the directory does not exist");
     if (candidate.before !== null && candidate.before.state === now.state) {
-      if (candidate.optional) return result("absent", dir, "not used by this run: it did not change while the gate ran");
-      return result("refused", dir, "it predates this run and did not change while the gate ran, so it is not this run's build");
+      if (candidate.optional)
+        return result("absent", dir, "not used by this run: it did not change while the gate ran");
+      return result(
+        "refused",
+        dir,
+        "it predates this run and did not change while the gate ran, so it is not this run's build",
+      );
     }
     // Sized before the last checks, so the checks and the delete sit close together.
     const bytes = measureBytes(verdict.real);
     // A second guard for a bare `cargo llvm-cov` that holds no run lock, inside the repository as well as outside it.
     try {
       const using = processNaming((context.listProcesses ?? psSnapshot)(), [dir, verdict.real]);
-      if (using !== null) return result("refused", dir, `a live process names it, so another run may be using it: ${using.slice(0, 200)}`);
+      if (using !== null)
+        return result(
+          "refused",
+          dir,
+          `a live process names it, so another run may be using it: ${using.slice(0, 200)}`,
+        );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return result("refused", dir, `it could not be shown to be unused: ${message}`);
     }
     const last = lstatOrNull(verdict.real);
-    if (last === null || last.isSymbolicLink() || !last.isDirectory() || `${last.dev}:${last.ino}` !== now.id) {
+    if (
+      last === null ||
+      last.isSymbolicLink() ||
+      !last.isDirectory() ||
+      `${last.dev}:${last.ino}` !== now.id
+    ) {
       return result("refused", dir, "it changed identity between the checks and the delete");
     }
     try {
-      (context.remove ?? ((target) => rmSync(target, { recursive: true, force: false, maxRetries: 3 })))(verdict.real);
+      (
+        context.remove ??
+        ((target) => rmSync(target, { recursive: true, force: false, maxRetries: 3 }))
+      )(verdict.real);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return result("failed", dir, `removal failed: ${message}`, bytes);
     }
-    if (lstatOrNull(verdict.real) !== null) return result("failed", dir, "removal reported success but the directory is still there", bytes);
+    if (lstatOrNull(verdict.real) !== null)
+      return result(
+        "failed",
+        dir,
+        "removal reported success but the directory is still there",
+        bytes,
+      );
     return result("removed", dir, "removed", bytes);
   }
 }
 
 /** Whether a cleanup left a coverage build on disk that should have gone, or could not be shown to be. */
 export function cleanupProblem(/** @type {CleanupResult} */ cleanup) {
-  return cleanup.status === "refused" || cleanup.status === "failed" || cleanup.status === "not-found";
+  return (
+    cleanup.status === "refused" || cleanup.status === "failed" || cleanup.status === "not-found"
+  );
 }
 
 /** @param {CleanupResult} cleanup */
@@ -1317,9 +1481,12 @@ export function runGates(gates, options = {}) {
     const entry = pending.get(owner);
     if (entry === undefined || root === undefined || scratch === undefined) return;
     pending.delete(owner);
-    const results = entry.snapshots.flatMap((snapshot) => cleanScratch(snapshot, root, scratch, entry.evidence));
+    const results = entry.snapshots.flatMap((snapshot) =>
+      cleanScratch(snapshot, root, scratch, entry.evidence),
+    );
     entry.outcome.cleanups = results;
-    for (const cleanup of results) log(`  ${cleanupProblem(cleanup) ? "!" : "·"} ${describeCleanup(cleanup)}`);
+    for (const cleanup of results)
+      log(`  ${cleanupProblem(cleanup) ? "!" : "·"} ${describeCleanup(cleanup)}`);
   };
 
   try {
@@ -1331,7 +1498,8 @@ export function runGates(gates, options = {}) {
       } else {
         log(`\n▶ ${gate.name}\n  ${commandLine(gate)}`);
         if (root !== undefined) {
-          for (const report of gate.produces ?? []) rmSync(path.join(root, report), { force: true });
+          for (const report of gate.produces ?? [])
+            rmSync(path.join(root, report), { force: true });
         }
         const outcome = { gate, status: "running", detail: "", ms: 0 };
         outcomes.push(outcome);
@@ -1339,12 +1507,15 @@ export function runGates(gates, options = {}) {
         const evidence = { ran: false, passed: false, detail: "it did not return" };
         if (points.has(index) && root !== undefined && scratch !== undefined) {
           // Registered, and looked at, before it runs: a gate that throws midway may already have written.
-          const snapshots = (gate.scratch ?? []).map((entry) => snapshotScratch(entry, root, scratch));
+          const snapshots = (gate.scratch ?? []).map((entry) =>
+            snapshotScratch(entry, root, scratch),
+          );
           pending.set(index, { outcome, snapshots, evidence });
         }
         const { ok, detail, ms, exitCode } = run(gate);
         Object.assign(outcome, { status: ok ? "passed" : "failed", detail, ms });
-        const started = ok || (typeof exitCode === "number" && !NOT_BUILT_EXIT_CODES.includes(exitCode));
+        const started =
+          ok || (typeof exitCode === "number" && !NOT_BUILT_EXIT_CODES.includes(exitCode));
         Object.assign(evidence, { ran: started, passed: ok, detail });
         if (!ok) log(`✗ ${gate.name} failed (${detail}) — continuing so the rest still report`);
       }
@@ -1367,7 +1538,8 @@ export function summarize(outcomes, tree) {
   const mark = { passed: "PASS", failed: "FAIL", skipped: "SKIP" };
   for (const { gate, status, detail, ms } of outcomes) {
     const seconds = status === "skipped" ? "" : `${(ms / 1000).toFixed(1)}s`;
-    const note = status === "skipped" ? `  (${detail})` : status === "failed" ? `  (${detail})` : "";
+    const note =
+      status === "skipped" ? `  (${detail})` : status === "failed" ? `  (${detail})` : "";
     lines.push(`  ${mark[status]}  ${gate.name.padEnd(42)} ${seconds.padStart(7)}${note}`);
   }
   const failed = outcomes.filter((o) => o.status === "failed");
@@ -1389,13 +1561,18 @@ export function summarize(outcomes, tree) {
   }
   // Cleanup is reported apart from the gates: it is not one, and a removal that
   // did not happen must be as visible here as one that did.
-  const cleanups = outcomes.flatMap((o) => (o.cleanups ?? []).map((cleanup) => ({ gate: o.gate, cleanup })));
+  const cleanups = outcomes.flatMap((o) =>
+    (o.cleanups ?? []).map((cleanup) => ({ gate: o.gate, cleanup })),
+  );
   if (cleanups.length) {
     lines.push("", "  scratch output");
-    for (const { gate, cleanup } of cleanups) lines.push(`    ${gate.name}: ${describeCleanup(cleanup)}`);
+    for (const { gate, cleanup } of cleanups)
+      lines.push(`    ${gate.name}: ${describeCleanup(cleanup)}`);
     const stuck = cleanups.filter(({ cleanup }) => cleanupProblem(cleanup));
     if (stuck.length) {
-      lines.push(`  ${stuck.length} scratch director${stuck.length === 1 ? "y" : "ies"} NOT REMOVED: the disk is not as this run found it`);
+      lines.push(
+        `  ${stuck.length} scratch director${stuck.length === 1 ? "y" : "ies"} NOT REMOVED: the disk is not as this run found it`,
+      );
     }
   }
   if (tree) lines.push("", ...treeLines(tree));
@@ -1406,7 +1583,10 @@ export function summarize(outcomes, tree) {
 /** @param {TreeVerdict} tree @returns {string[]} */
 function treeLines(tree) {
   if (tree.state === "stable") {
-    return [`  tested tree: ${tree.id}`, "  (identical when the first gate started and when the last one ended)"];
+    return [
+      `  tested tree: ${tree.id}`,
+      "  (identical when the first gate started and when the last one ended)",
+    ];
   }
   if (tree.state === "changed") {
     return [
@@ -1431,8 +1611,10 @@ function treeLines(tree) {
  * @returns {string | null}
  */
 export function testedTreeLine(outcomes, tree) {
-  const everyGate = outcomes.length === GATES.length && outcomes.every((o, i) => o.gate.id === GATES[i].id);
-  if (!everyGate || !outcomes.every((o) => o.status === "passed") || tree.state !== "stable") return null;
+  const everyGate =
+    outcomes.length === GATES.length && outcomes.every((o, i) => o.gate.id === GATES[i].id);
+  if (!everyGate || !outcomes.every((o) => o.status === "passed") || tree.state !== "stable")
+    return null;
   return `Tested-tree: ${tree.id}`;
 }
 
@@ -1484,7 +1666,8 @@ function usage() {
       { flag: "--list", description: "Print the gates and exit" },
       {
         flag: "--strict-tree",
-        description: "Exit 3 when every gate passed but the working tree changed during the run or could not be read",
+        description:
+          "Exit 3 when every gate passed but the working tree changed during the run or could not be read",
       },
       { flag: "--help, -h", description: "Show this message" },
     ],
@@ -1514,7 +1697,14 @@ function usage() {
  *           log?: (line: string) => void }} [deps]
  */
 export function main(argv = process.argv.slice(2), deps = {}) {
-  const { gates = GATES, run, root = REPO_ROOT, scratch = productionScratchContext(), readTree, log = console.log } = deps;
+  const {
+    gates = GATES,
+    run,
+    root = REPO_ROOT,
+    scratch = productionScratchContext(),
+    readTree,
+    log = console.log,
+  } = deps;
   if (wantsHelp(argv)) {
     console.log(usage());
     return 0;
@@ -1532,7 +1722,15 @@ export function main(argv = process.argv.slice(2), deps = {}) {
     console.error(usage());
     return 2;
   }
-  return execute({ strictTree: argv.includes("--strict-tree"), gates, run, root, scratch, log, readTree });
+  return execute({
+    strictTree: argv.includes("--strict-tree"),
+    gates,
+    run,
+    root,
+    scratch,
+    log,
+    readTree,
+  });
 }
 
 if (process.argv[1]?.endsWith("ci-local.mjs")) {

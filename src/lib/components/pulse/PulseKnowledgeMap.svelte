@@ -43,7 +43,7 @@
     if (diffDays === 1) return "yesterday";
     if (diffDays < 30) return `${diffDays} days ago`;
     const months = Math.floor(diffDays / 30);
-    return `${months} ${months === 1 ? 'month' : 'months'} ago`;
+    return `${months} ${months === 1 ? "month" : "months"} ago`;
   }
 </script>
 
@@ -53,7 +53,9 @@
     <div>
       <div class="flex items-center gap-2">
         <Users size={18} class="text-accent" />
-        <h3 class="text-sm font-semibold text-textPrimary">Knowledge distribution and bus factor</h3>
+        <h3 class="text-sm font-semibold text-textPrimary">
+          Knowledge distribution and bus factor
+        </h3>
       </div>
       <p class="text-xs text-textMuted mt-0.5">
         Line ownership and team concentration, from git blame analysis.
@@ -115,10 +117,18 @@
           {/if}
         </div>
         <div class="flex items-baseline gap-2 mt-2">
-          <span class="text-display font-semibold {knowledge.bus_factor === 1 ? 'text-danger' : knowledge.bus_factor === 2 ? 'text-warn' : 'text-ok'}">
+          <span
+            class="text-display font-semibold {knowledge.bus_factor === 1
+              ? 'text-danger'
+              : knowledge.bus_factor === 2
+                ? 'text-warn'
+                : 'text-ok'}"
+          >
             {knowledge.bus_factor}
           </span>
-          <span class="text-xs text-textMuted font-medium">key contributor{knowledge.bus_factor === 1 ? '' : 's'}</span>
+          <span class="text-xs text-textMuted font-medium">
+            key contributor{knowledge.bus_factor === 1 ? "" : "s"}
+          </span>
         </div>
         <p class="text-meta text-textMuted mt-1">
           {knowledge.bus_factor === 1
@@ -146,10 +156,17 @@
       <div class="p-3 rounded-lg bg-background flex flex-col justify-between">
         <div class="flex items-center justify-between text-textMuted text-xs">
           <span class="gp-label">Orphaned code</span>
-          <AlertTriangle size={14} class={knowledge.orphaned_files.length > 0 ? "text-warn" : "text-ok"} />
+          <AlertTriangle
+            size={14}
+            class={knowledge.orphaned_files.length > 0 ? "text-warn" : "text-ok"}
+          />
         </div>
         <div class="flex items-baseline gap-2 mt-2">
-          <span class="text-display font-semibold {knowledge.orphaned_files.length > 0 ? 'text-warn' : 'text-ok'}">
+          <span
+            class="text-display font-semibold {knowledge.orphaned_files.length > 0
+              ? 'text-warn'
+              : 'text-ok'}"
+          >
             {knowledge.orphaned_files.length}
           </span>
           <span class="text-xs text-textMuted">stale files</span>
@@ -169,10 +186,14 @@
             <div class="flex items-center justify-between text-xs">
               <div class="flex items-center gap-2">
                 <span class="font-medium text-textPrimary">{author.author_name}</span>
-                <span class="text-micro text-textMuted font-mono truncate max-w-xs">{author.author_email}</span>
+                <span class="text-micro text-textMuted font-mono truncate max-w-xs">
+                  {author.author_email}
+                </span>
               </div>
               <div class="flex items-center gap-2">
-                <span class="text-textMuted text-meta">{author.lines_owned.toLocaleString()} lines</span>
+                <span class="text-textMuted text-meta">
+                  {author.lines_owned.toLocaleString()} lines
+                </span>
                 <span class="font-semibold text-textPrimary text-xs">{author.percentage}%</span>
               </div>
             </div>
@@ -186,7 +207,11 @@
           </div>
         {/each}
       </div>
-      <ListPreviewToggle total={knowledge.primary_authors.length} noun="authors" bind:expanded={authorsExpanded} />
+      <ListPreviewToggle
+        total={knowledge.primary_authors.length}
+        noun="authors"
+        bind:expanded={authorsExpanded}
+      />
     </div>
 
     <!-- Orphaned Files Table if present -->
@@ -209,7 +234,9 @@
             <tbody>
               {#each previewSlice(knowledge.orphaned_files, orphansExpanded, LIST_PREVIEW_ROWS) as file, _i (_i)}
                 <tr class="hover:bg-surfaceHover/50 font-mono text-meta">
-                  <td class="py-1.5 px-3 truncate max-w-xs text-textPrimary" title={file.path}>{file.path}</td>
+                  <td class="py-1.5 px-3 truncate max-w-xs text-textPrimary" title={file.path}>
+                    {file.path}
+                  </td>
                   <td class="py-1.5 px-3 text-textMuted font-sans">{file.primary_author}</td>
                   <td class="py-1.5 px-3 text-textMuted">{file.lines_count.toLocaleString()}</td>
                   <td class="py-1.5 px-3 text-right text-warn font-sans">
@@ -220,7 +247,11 @@
             </tbody>
           </table>
         </div>
-        <ListPreviewToggle total={knowledge.orphaned_files.length} noun="files" bind:expanded={orphansExpanded} />
+        <ListPreviewToggle
+          total={knowledge.orphaned_files.length}
+          noun="files"
+          bind:expanded={orphansExpanded}
+        />
       </div>
     {/if}
 
@@ -228,8 +259,8 @@
     {#if knowledge.truncated}
       <div class="gp-notice" data-tone="info" role="note">
         <div class="min-w-0 flex-1 text-meta">
-          Sampled {knowledge.scanned_files} of {knowledge.candidate_files} files at HEAD, highest
-          churn first in each of {knowledge.areas_total} areas.
+          Sampled {knowledge.scanned_files} of {knowledge.candidate_files} files at HEAD, highest churn
+          first in each of {knowledge.areas_total} areas.
           {#if unsampledAreas.length > 0}
             Not sampled: {unsampledAreas.join(", ")}{knowledge.areas_total > knowledge.areas.length
               ? ` and ${knowledge.areas_total - knowledge.areas.length} more`

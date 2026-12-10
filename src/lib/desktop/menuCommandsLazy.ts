@@ -18,7 +18,10 @@ import type { checkUpdatesFromMenu, createMenuCommands } from "./menuCommands";
  * and the next pick tries again. It never turns into a silent no-op.
  */
 type MenuCommands = ReturnType<typeof createMenuCommands>;
-type MenuModule = { createMenuCommands: typeof createMenuCommands; checkUpdatesFromMenu: typeof checkUpdatesFromMenu };
+type MenuModule = {
+  createMenuCommands: typeof createMenuCommands;
+  checkUpdatesFromMenu: typeof checkUpdatesFromMenu;
+};
 
 /** Every command `createMenuCommands` returns. Typed as a full record so adding a command there fails the build until it is listed here. */
 const COMMAND_NAMES: Record<keyof MenuCommands, true> = {
@@ -45,9 +48,14 @@ const COMMAND_NAMES: Record<keyof MenuCommands, true> = {
 };
 
 /** Every menu command the lazy set forwards, `checkUpdates` included. */
-export const LAZY_MENU_COMMAND_NAMES: readonly string[] = [...Object.keys(COMMAND_NAMES), "checkUpdates"];
+export const LAZY_MENU_COMMAND_NAMES: readonly string[] = [
+  ...Object.keys(COMMAND_NAMES),
+  "checkUpdates",
+];
 
-export type LazyMenuCommands = { [K in keyof MenuCommands]: (...args: Parameters<MenuCommands[K]>) => void } & {
+export type LazyMenuCommands = {
+  [K in keyof MenuCommands]: (...args: Parameters<MenuCommands[K]>) => void;
+} & {
   checkUpdates: () => void;
 };
 
@@ -103,7 +111,9 @@ export function createLazyMenuCommands(
   };
   const allowed = (valid: (() => boolean) | undefined): boolean => {
     if (!valid || valid()) return true;
-    toastStore.error("The workspace changed, a prompt opened or a quit was asked for while that menu command was loading, so it did not run. Run it again if you still want it.");
+    toastStore.error(
+      "The workspace changed, a prompt opened or a quit was asked for while that menu command was loading, so it did not run. Run it again if you still want it.",
+    );
     return false;
   };
   const handlers: Record<string, (...args: never[]) => void> = {};

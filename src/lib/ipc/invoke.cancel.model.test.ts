@@ -1,6 +1,11 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { MAX_DEFERRED_RETRIES } from "../async/deferral";
-import { configureReadCancellation, configureSharedReads, ipcErrorKind, withDeferralRetryProbed } from "./invoke";
+import {
+  configureReadCancellation,
+  configureSharedReads,
+  ipcErrorKind,
+  withDeferralRetryProbed,
+} from "./invoke";
 import { cancelRead, CANCELLABLE_READ_COMMANDS, SHARED_READ_COMMANDS } from "./sharedReads";
 
 /**
@@ -60,9 +65,15 @@ type Caller = {
   key: number;
   controller: AbortController | null;
   aborted: boolean;
-  outcome: { state: "pending" } | { state: "data"; value: unknown } | { state: "error"; error: unknown };
+  outcome:
+    { state: "pending" } | { state: "data"; value: unknown } | { state: "error"; error: unknown };
 };
-type Request = { tag: string; id: string | null; answer: (value: unknown) => void; fail: (error: unknown) => void };
+type Request = {
+  tag: string;
+  id: string | null;
+  answer: (value: unknown) => void;
+  fail: (error: unknown) => void;
+};
 
 const isCancellation = (error: unknown) => ipcErrorKind(error) === "read_cancelled";
 
@@ -109,12 +120,17 @@ async function run(seed: number): Promise<void> {
   const tick = () => vi.advanceTimersByTimeAsync(0);
 
   const check = () => {
-    if (sentUnderCancelledId.length > 0) fail(`(iii) a request was sent under the cancelled id ${sentUnderCancelledId[0]}`);
+    if (sentUnderCancelledId.length > 0)
+      fail(`(iii) a request was sent under the cancelled id ${sentUnderCancelledId[0]}`);
     for (const caller of callers) {
       if (caller.aborted) continue;
       const o = caller.outcome;
-      if (o.state === "error" && isCancellation(o.error)) fail(`(i) caller ${caller.n} (never aborted) was handed the cancellation`);
-      if (o.state === "data" && answeredAfterCancel.has(String(o.value))) fail(`(iv) caller ${caller.n} (never aborted) was answered by request ${String(o.value)} that was told to stop`);
+      if (o.state === "error" && isCancellation(o.error))
+        fail(`(i) caller ${caller.n} (never aborted) was handed the cancellation`);
+      if (o.state === "data" && answeredAfterCancel.has(String(o.value)))
+        fail(
+          `(iv) caller ${caller.n} (never aborted) was answered by request ${String(o.value)} that was told to stop`,
+        );
     }
   };
 
@@ -139,9 +155,13 @@ async function run(seed: number): Promise<void> {
         outcome: { state: "pending" },
       };
       callers.push(caller);
-      trace.push(`load #${caller.n} key${caller.key} ${caller.controller ? "with" : "without"} signal`);
+      trace.push(
+        `load #${caller.n} key${caller.key} ${caller.controller ? "with" : "without"} signal`,
+      );
       const given = { repoPath: "/r", query: `k${caller.key}` };
-      const promise = caller.controller ? invoke(CMD, given, { signal: caller.controller.signal }) : invoke(CMD, given);
+      const promise = caller.controller
+        ? invoke(CMD, given, { signal: caller.controller.signal })
+        : invoke(CMD, given);
       promise.then(
         (value) => (caller.outcome = { state: "data", value }),
         (error) => (caller.outcome = { state: "error", error }),
@@ -182,7 +202,8 @@ async function run(seed: number): Promise<void> {
     await tick();
     while (naps.length > 0) naps.shift()?.();
     await tick();
-    for (const request of [...pending]) answerOne(request, mayCancelAnswer(request) ? "cancellation" : "data");
+    for (const request of [...pending])
+      answerOne(request, mayCancelAnswer(request) ? "cancellation" : "data");
     await tick();
     check();
   }
@@ -193,10 +214,12 @@ async function run(seed: number): Promise<void> {
   // the leave index holds only live signalled callers of unsettled calls.
   await vi.runAllTimersAsync();
   const held = retained();
-  if (held.sharing + held.retrying + held.leaving > 0) fail(`(v) retained after everything settled: ${JSON.stringify(held)}`);
+  if (held.sharing + held.retrying + held.leaving > 0)
+    fail(`(v) retained after everything settled: ${JSON.stringify(held)}`);
   for (const caller of callers) {
     if (caller.aborted) continue;
-    if (caller.outcome.state !== "data") fail(`(ii) caller ${caller.n} (never aborted) ended ${JSON.stringify(caller.outcome)}`);
+    if (caller.outcome.state !== "data")
+      fail(`(ii) caller ${caller.n} (never aborted) ended ${JSON.stringify(caller.outcome)}`);
   }
 }
 

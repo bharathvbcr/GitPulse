@@ -102,7 +102,8 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
       {
         id: "tasks",
         label: "Tasks",
-        summary: "Track this repository's issues, bugs, features and shared tasks on a Kanban board.",
+        summary:
+          "Track this repository's issues, bugs, features and shared tasks on a Kanban board.",
         paletteCommand: "Open repository Tasks — issues, bugs and features",
       },
     ],
@@ -178,8 +179,7 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
       {
         id: "diff",
         label: "Diff",
-        summary:
-          "The changes in the selected commit — or the working tree, if none is selected.",
+        summary: "The changes in the selected commit — or the working tree, if none is selected.",
         paletteCommand: "Open Diff — changes in the selected commit",
       },
     ],
@@ -327,7 +327,9 @@ export function resolveSection(id: ViewTab, candidate: unknown): string | null {
  * do not navigate (`nativeActions.ts` matches live sections only), so a stale
  * native menu id cannot open a surprise pane.
  */
-export const RETIRED_SECTIONS: Readonly<Partial<Record<ViewTab, Readonly<Record<string, string>>>>> = {
+export const RETIRED_SECTIONS: Readonly<
+  Partial<Record<ViewTab, Readonly<Record<string, string>>>>
+> = {
   // Resolve leads Overview while a merge or rebase is parked. Policy's cards
   // moved to the surfaces that own their subject; the nearest whole page is
   // Overview, where cleanup and the policy journal live. Both ids point at the

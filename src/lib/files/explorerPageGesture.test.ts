@@ -27,7 +27,11 @@ function simpleMatches(el: FakeElement, simple: string): boolean {
   return true;
 }
 
-function el(tag: string, attrs: Record<string, string> = {}, parent: FakeElement | null = null): FakeElement {
+function el(
+  tag: string,
+  attrs: Record<string, string> = {},
+  parent: FakeElement | null = null,
+): FakeElement {
   const node: FakeElement = {
     tag,
     attrs,
@@ -43,7 +47,10 @@ function el(tag: string, attrs: Record<string, string> = {}, parent: FakeElement
   return node;
 }
 
-const dblclick = (target: unknown, extra: Partial<{ defaultPrevented: boolean; button: number }> = {}) => ({
+const dblclick = (
+  target: unknown,
+  extra: Partial<{ defaultPrevented: boolean; button: number }> = {},
+) => ({
   target,
   defaultPrevented: false,
   button: 0,
@@ -93,7 +100,10 @@ describe("opensExplorerPage", () => {
       el("div", { draggable: "true" }, pane),
     ];
     for (const target of targets) {
-      expect(opensExplorerPage(dblclick(target)), `${target.tag} ${JSON.stringify(target.attrs)}`).toBe(false);
+      expect(
+        opensExplorerPage(dblclick(target)),
+        `${target.tag} ${JSON.stringify(target.attrs)}`,
+      ).toBe(false);
     }
   });
 

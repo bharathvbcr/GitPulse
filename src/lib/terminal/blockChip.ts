@@ -79,7 +79,11 @@ export function blockChipAriaLabel(detail: BlockChipDetail): string {
 }
 
 /** Builds the chip's children once, then re-anchors it on every call. */
-export function renderBlockChip(el: HTMLElement, detail: BlockChipDetail, actions: readonly BlockChipAction[]): void {
+export function renderBlockChip(
+  el: HTMLElement,
+  detail: BlockChipDetail,
+  actions: readonly BlockChipAction[],
+): void {
   anchorBlockChip(el);
   if (el.dataset[BUILT] === "1") return;
   el.dataset[BUILT] = "1";

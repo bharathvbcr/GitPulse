@@ -185,7 +185,10 @@
                 {SEVERITY_LABELS[toast.severity]}
               </span>
             {/if}
-            <p class="text-xs font-medium leading-snug {config.text} wrap-break-word" aria-hidden="true">
+            <p
+              class="text-xs font-medium leading-snug {config.text} wrap-break-word"
+              aria-hidden="true"
+            >
               {toast.message}
             </p>
 
@@ -195,7 +198,8 @@
                   type="button"
                   onclick={() => handleAction(toast)}
                   aria-label="{toast.action.label}: {toast.message}"
-                  class="gp-btn px-2.5! text-meta font-semibold hover:border-accent/65" data-size="sm"
+                  class="gp-btn px-2.5! text-meta font-semibold hover:border-accent/65"
+                  data-size="sm"
                 >
                   {toast.action.label}
                 </button>
@@ -219,8 +223,25 @@
 
 <style>
   /* Lips sit above the card and tuck under it by about its padding, so the message stays clear. */
-  .pile{position:relative;display:flex;flex-direction:column;gap:8px}
-  .pile:not(.open){padding-top:16px}
-  .toast{position:relative}
-  .peek{position:absolute;z-index:0;height:16px;pointer-events:none;left:calc(var(--depth) * 10px);right:calc(var(--depth) * 10px);top:calc((2 - var(--depth)) * 8px)}
+  .pile {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .pile:not(.open) {
+    padding-top: 16px;
+  }
+  .toast {
+    position: relative;
+  }
+  .peek {
+    position: absolute;
+    z-index: 0;
+    height: 16px;
+    pointer-events: none;
+    left: calc(var(--depth) * 10px);
+    right: calc(var(--depth) * 10px);
+    top: calc((2 - var(--depth)) * 8px);
+  }
 </style>

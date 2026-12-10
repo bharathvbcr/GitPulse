@@ -71,7 +71,10 @@ describe("compare: the regression gate", () => {
 
   it("passes a noise-level change in either direction", () => {
     for (const min_ns of [10_800_000, 9_000_000, 10_000_000]) {
-      const verdict = compare(baselineOf(base), runOf(report("graph_diff", { "solve 10k": { min_ns } })));
+      const verdict = compare(
+        baselineOf(base),
+        runOf(report("graph_diff", { "solve 10k": { min_ns } })),
+      );
       expect(verdict.code, `min_ns ${min_ns}`).toBe(0);
       expect(verdict.failures).toEqual([]);
     }
@@ -84,49 +87,67 @@ describe("compare: the regression gate", () => {
 
   it("fails exactly past the documented ratio", () => {
     const at = report("graph_diff", { "solve 10k": { min_ns: 10_000_000 * DEFAULT_RATIO } });
-    const past = report("graph_diff", { "solve 10k": { min_ns: 10_000_000 * DEFAULT_RATIO + 1_000 } });
+    const past = report("graph_diff", {
+      "solve 10k": { min_ns: 10_000_000 * DEFAULT_RATIO + 1_000 },
+    });
     expect(compare(baselineOf(base), runOf(at)).code).toBe(0);
     expect(compare(baselineOf(base), runOf(past)).code).toBe(1);
   });
 
   it("does not fail a tiny row on an absolute change under the floor", () => {
-    const tiny = report("graph_diff", { "validate": { min_ns: 2_000 } });
+    const tiny = report("graph_diff", { validate: { min_ns: 2_000 } });
     const jitter = report("graph_diff", {
-      "validate": { min_ns: 2_000 + (DEFAULT_FLOOR_US * 1000) / 2 }, // 26x, but 25 us
+      validate: { min_ns: 2_000 + (DEFAULT_FLOOR_US * 1000) / 2 }, // 26x, but 25 us
     });
     expect(compare(baselineOf(tiny), runOf(jitter)).code).toBe(0);
-    const real = report("graph_diff", { "validate": { min_ns: 2_000 + DEFAULT_FLOOR_US * 1000 + 1 } });
+    const real = report("graph_diff", {
+      validate: { min_ns: 2_000 + DEFAULT_FLOOR_US * 1000 + 1 },
+    });
     expect(compare(baselineOf(tiny), runOf(real)).code).toBe(1);
   });
 
   it("fails when a work counter changes, even if the time improved", () => {
-    const fewer = report("graph_diff", { "solve 10k": { min_ns: 1_000_000, counters: { rows: 99 } } });
+    const fewer = report("graph_diff", {
+      "solve 10k": { min_ns: 1_000_000, counters: { rows: 99 } },
+    });
     const verdict = compare(baselineOf(base), runOf(fewer));
     expect(verdict.code).toBe(1);
     expect(verdict.failures.join("\n")).toMatch(/work counter rows changed 100 -> 99/);
   });
 
   it("fails when a counter appears or disappears", () => {
-    const extra = report("graph_diff", { "solve 10k": { min_ns: 10_000_000, counters: { rows: 100, spawns: 3 } } });
-    expect(compare(baselineOf(base), runOf(extra)).failures.join("\n")).toMatch(/spawns changed \(absent\) -> 3/);
+    const extra = report("graph_diff", {
+      "solve 10k": { min_ns: 10_000_000, counters: { rows: 100, spawns: 3 } },
+    });
+    expect(compare(baselineOf(base), runOf(extra)).failures.join("\n")).toMatch(
+      /spawns changed \(absent\) -> 3/,
+    );
     const gone = report("graph_diff", { "solve 10k": { min_ns: 10_000_000, counters: {} } });
-    expect(compare(baselineOf(base), runOf(gone)).failures.join("\n")).toMatch(/rows changed 100 -> \(absent\)/);
+    expect(compare(baselineOf(base), runOf(gone)).failures.join("\n")).toMatch(
+      /rows changed 100 -> \(absent\)/,
+    );
   });
 
   it("does not gate the wall clock of a row that opted out, but still gates its counters", () => {
     const flaky = report("pty", { flood: { time_gated: false, min_ns: 1_000_000 } });
     const slower = report("pty", { flood: { time_gated: false, min_ns: 9_000_000 } });
     expect(compare(baselineOf(flaky), runOf(slower)).code).toBe(0);
-    const changed = report("pty", { flood: { time_gated: false, min_ns: 1_000_000, counters: { rows: 1 } } });
+    const changed = report("pty", {
+      flood: { time_gated: false, min_ns: 1_000_000, counters: { rows: 1 } },
+    });
     expect(compare(baselineOf(flaky), runOf(changed)).code).toBe(1);
   });
 
   it("fails when a baselined row or bench disappears", () => {
     const two = report("graph_diff", { a: {}, b: {} });
     const one = report("graph_diff", { a: {} });
-    expect(compare(baselineOf(two), runOf(one)).failures.join("\n")).toMatch(/graph_diff \/ b: baselined row is missing/);
+    expect(compare(baselineOf(two), runOf(one)).failures.join("\n")).toMatch(
+      /graph_diff \/ b: baselined row is missing/,
+    );
     const other = report("watcher", { a: {} });
-    expect(compare(baselineOf(two), runOf(other)).failures.join("\n")).toMatch(/graph_diff: baselined but produced no report/);
+    expect(compare(baselineOf(two), runOf(other)).failures.join("\n")).toMatch(
+      /graph_diff: baselined but produced no report/,
+    );
   });
 
   it("notes, rather than fails, a row with no baseline, unless strict", () => {
@@ -145,9 +166,13 @@ describe("compare: the regression gate", () => {
   });
 
   it("says when the host was loaded, so a slow wall clock is read for what it is", () => {
-    const loaded = report("graph_diff", { "solve 10k": { min_ns: 10_000_000 } }, {
-      host: { start: { load: { status: "value", value: [40, 30, 20] } } },
-    });
+    const loaded = report(
+      "graph_diff",
+      { "solve 10k": { min_ns: 10_000_000 } },
+      {
+        host: { start: { load: { status: "value", value: [40, 30, 20] } } },
+      },
+    );
     const verdict = compare(baselineOf(base), runOf(loaded));
     expect(verdict.notes.join("\n")).toMatch(/host load 40\.0 on 8 cpus/);
   });
@@ -169,7 +194,10 @@ describe("report validation and baseline building", () => {
   });
 
   it("round-trips: a run compared with the baseline written from it passes", () => {
-    const run = runOf(report("a", { r: { min_ns: 5_000_000 } }), report("b", { s: { counters: { ops: 3 } } }));
+    const run = runOf(
+      report("a", { r: { min_ns: 5_000_000 } }),
+      report("b", { s: { counters: { ops: 3 } } }),
+    );
     expect(compare(buildBaseline(run), run).code).toBe(0);
   });
 });
@@ -180,7 +208,8 @@ describe("the CLI", () => {
     tempDirs.push(dir);
     const results = path.join(dir, "results");
     await mkdir(results);
-    for (const r of reports) await writeFile(path.join(results, `${r.bench}.json`), JSON.stringify(r));
+    for (const r of reports)
+      await writeFile(path.join(results, `${r.bench}.json`), JSON.stringify(r));
     return { dir, results };
   }
 
@@ -226,7 +255,9 @@ describe("the CLI", () => {
 
   it("exits 2 on a bad command line", async () => {
     expect((await run([])).code).toBe(2);
-    expect((await run(["--results", "x", "--baseline", "a", "--write-baseline", "b"])).code).toBe(2);
+    expect((await run(["--results", "x", "--baseline", "a", "--write-baseline", "b"])).code).toBe(
+      2,
+    );
     expect((await run(["--results", "x", "--baseline", "a", "--ratio", "-1"])).code).toBe(2);
   });
 });
@@ -245,7 +276,9 @@ describe("committed baselines", () => {
     expect(baseline.schema).toBe(1);
     expect(`${baseline.runner_class}.json`).toBe(file);
     expect(Object.keys(baseline.benches).length).toBeGreaterThan(0);
-    for (const [bench, entry] of Object.entries<{ rows: Record<string, { nsPerIter: number }> }>(baseline.benches)) {
+    for (const [bench, entry] of Object.entries<{ rows: Record<string, { nsPerIter: number }> }>(
+      baseline.benches,
+    )) {
       expect(Object.keys(entry.rows).length, bench).toBeGreaterThan(0);
       for (const [name, row] of Object.entries<{ nsPerIter: number }>(entry.rows)) {
         expect(row.min_ns, `${bench}/${name}`).toBeGreaterThan(0);

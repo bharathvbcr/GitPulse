@@ -116,7 +116,13 @@
       </p>
     </div>
     <div class="flex items-center gap-1.5">
-      <button type="button" class="gp-btn" data-size="sm" disabled={loading} onclick={() => void load()}>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        disabled={loading}
+        onclick={() => void load()}
+      >
         <RefreshCw size={11} class={loading ? "animate-spin" : ""} />
         <span>Reload</span>
       </button>
@@ -145,13 +151,19 @@
   {#if profiles.length > 0}
     <ul class="flex flex-col gap-1.5">
       {#each profiles as p (p.id)}
-        <li class="gp-card p-2 flex items-center justify-between gap-2 bg-background/40" data-testid="custom-launcher-row">
+        <li
+          class="gp-card p-2 flex items-center justify-between gap-2 bg-background/40"
+          data-testid="custom-launcher-row"
+        >
           <div class="min-w-0">
             <div class="text-xs font-medium text-textPrimary">
               {p.label} <span class="font-mono text-micro text-textMuted">({p.id})</span>
               <span class="gp-chip ml-1" data-tone="neutral">{p.mode}</span>
             </div>
-            <div class="text-micro font-mono text-textMuted truncate">{p.binary} {p.args.join(" ")}</div>
+            <div class="text-micro font-mono text-textMuted truncate">
+              {p.binary}
+              {p.args.join(" ")}
+            </div>
           </div>
           <button
             type="button"
@@ -171,16 +183,49 @@
   {/if}
 
   <form class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1" onsubmit={handleAddProfile}>
-    <input type="text" class="gp-field" placeholder="ID slug (e.g. opencode)" bind:value={draftId} aria-label="Launcher ID" data-testid="launcher-id-input" />
-    <input type="text" class="gp-field" placeholder="Label (e.g. OpenCode)" bind:value={draftLabel} aria-label="Launcher label" data-testid="launcher-label-input" />
-    <input type="text" class="gp-field" placeholder="Binary (e.g. opencode)" bind:value={draftBinary} aria-label="Launcher binary" data-testid="launcher-binary-input" />
-    <input type="text" class="gp-field" placeholder="Args (space-separated)" bind:value={draftArgs} aria-label="Launcher args" />
+    <input
+      type="text"
+      class="gp-field"
+      placeholder="ID slug (e.g. opencode)"
+      bind:value={draftId}
+      aria-label="Launcher ID"
+      data-testid="launcher-id-input"
+    />
+    <input
+      type="text"
+      class="gp-field"
+      placeholder="Label (e.g. OpenCode)"
+      bind:value={draftLabel}
+      aria-label="Launcher label"
+      data-testid="launcher-label-input"
+    />
+    <input
+      type="text"
+      class="gp-field"
+      placeholder="Binary (e.g. opencode)"
+      bind:value={draftBinary}
+      aria-label="Launcher binary"
+      data-testid="launcher-binary-input"
+    />
+    <input
+      type="text"
+      class="gp-field"
+      placeholder="Args (space-separated)"
+      bind:value={draftArgs}
+      aria-label="Launcher args"
+    />
     <select class="gp-select" bind:value={draftMode} aria-label="Launcher mode">
       <option value="terminal">Terminal PTY</option>
       <option value="acp">ACP stdio JSON-RPC</option>
     </select>
     <div class="flex items-center gap-2">
-      <input type="text" class="gp-field flex-1" placeholder="Ready regex (optional)" bind:value={draftReadyPattern} aria-label="Ready pattern" />
+      <input
+        type="text"
+        class="gp-field flex-1"
+        placeholder="Ready regex (optional)"
+        bind:value={draftReadyPattern}
+        aria-label="Ready pattern"
+      />
       <button type="submit" class="gp-btn" data-size="sm" data-testid="launcher-add-btn">
         <Plus size={11} />
         <span>Add</span>

@@ -45,7 +45,8 @@ function parseFlag(value: unknown): FlagStatus | null {
   if (typeof value !== "object" || value === null) return null;
   const raw = value as Record<string, unknown>;
   if (typeof raw.requested !== "boolean" || typeof raw.active !== "boolean") return null;
-  if (raw.reason !== null && raw.reason !== undefined && typeof raw.reason !== "string") return null;
+  if (raw.reason !== null && raw.reason !== undefined && typeof raw.reason !== "string")
+    return null;
   // A flag that claims to be active with a reason attached is contradicting
   // itself; trust the cautious half.
   const reason = typeof raw.reason === "string" && raw.reason.length > 0 ? raw.reason : null;
@@ -89,17 +90,23 @@ export function refusals(status: NativeRenderingStatus): readonly string[] {
   for (const flag of ["liquid_glass", "high_refresh"] as const) {
     const entry = status[flag];
     if (entry.requested && !entry.active) {
-      lines.push(`${FLAG_LABEL[flag]} is on in Settings but not in effect. ${entry.reason ?? "The backend gave no reason."}`);
+      lines.push(
+        `${FLAG_LABEL[flag]} is on in Settings but not in effect. ${entry.reason ?? "The backend gave no reason."}`,
+      );
     }
   }
   return lines;
 }
 
 /** What a failed call stands in for: every requested switch refused, with the failure as the reason. */
-export function failureStatus(request: NativeRenderingRequest, error: unknown): NativeRenderingStatus {
+export function failureStatus(
+  request: NativeRenderingRequest,
+  error: unknown,
+): NativeRenderingStatus {
   const copy = describeFailure({ verb: "apply", object: "the native rendering settings" }, error);
   const reason = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
-  const one = (requested: boolean): FlagStatus => (requested ? { requested, active: false, reason } : NOT_ASKED);
+  const one = (requested: boolean): FlagStatus =>
+    requested ? { requested, active: false, reason } : NOT_ASKED;
   return { liquid_glass: one(request.liquidGlass), high_refresh: one(request.highRefresh) };
 }
 
@@ -109,7 +116,9 @@ const current = writable<NativeRenderingStatus | null>(null);
  * The latest answer, or `null` before the first one. `null` is "not asked or not
  * answered yet", which a surface must not draw as "applied".
  */
-export const nativeRenderingStatus: Readable<NativeRenderingStatus | null> = { subscribe: current.subscribe };
+export const nativeRenderingStatus: Readable<NativeRenderingStatus | null> = {
+  subscribe: current.subscribe,
+};
 
 const boot = writable<NativeRenderingRequest | null>(null);
 
@@ -120,7 +129,9 @@ const boot = writable<NativeRenderingRequest | null>(null);
  * 60 Hz (and the reverse), and a launch with the preference already on runs at
  * 120 Hz. So a 120 Hz change differing from this value waits for the next launch.
  */
-export const nativeRenderingBoot: Readable<NativeRenderingRequest | null> = { subscribe: boot.subscribe };
+export const nativeRenderingBoot: Readable<NativeRenderingRequest | null> = {
+  subscribe: boot.subscribe,
+};
 
 /** Records the launch's first request; `installNativeRendering` is the app's one caller. */
 export function setNativeRenderingBoot(request: NativeRenderingRequest | null): void {
@@ -158,7 +169,9 @@ export async function applyNativeRendering(
 ): Promise<NativeRenderingStatus> {
   let status: NativeRenderingStatus;
   try {
-    status = parseNativeRendering(await deps.apply(request)) ?? failureStatus(request, "The window sent back an answer Waylode couldn't read.");
+    status =
+      parseNativeRendering(await deps.apply(request)) ??
+      failureStatus(request, "The window sent back an answer Waylode couldn't read.");
   } catch (error) {
     status = failureStatus(request, error);
   }
@@ -179,7 +192,10 @@ export async function applyNativeRendering(
  * Returns the unsubscribe.
  */
 export function installNativeRendering(deps: NativeRenderingDeps = defaultDeps): () => void {
-  let host: Pick<HostProfile, "liquid_glass" | "high_refresh"> = { liquid_glass: false, high_refresh: false };
+  let host: Pick<HostProfile, "liquid_glass" | "high_refresh"> = {
+    liquid_glass: false,
+    high_refresh: false,
+  };
   let prefs = { nativeGlass: false, highRefresh: false };
   let sent: NativeRenderingRequest | null = null;
   let wanted: NativeRenderingRequest | null = null;
@@ -189,7 +205,12 @@ export function installNativeRendering(deps: NativeRenderingDeps = defaultDeps):
     if (running) return;
     running = true;
     try {
-      while (wanted !== null && (sent === null || wanted.liquidGlass !== sent.liquidGlass || wanted.highRefresh !== sent.highRefresh)) {
+      while (
+        wanted !== null &&
+        (sent === null ||
+          wanted.liquidGlass !== sent.liquidGlass ||
+          wanted.highRefresh !== sent.highRefresh)
+      ) {
         const next: NativeRenderingRequest = wanted;
         if (sent === null) setNativeRenderingBoot(next);
         sent = next;

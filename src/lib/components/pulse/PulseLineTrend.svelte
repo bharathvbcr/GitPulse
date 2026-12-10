@@ -67,7 +67,9 @@
         </div>
       </div>
       <span class="text-micro text-textMuted font-mono">
-        {scoped ? "Selected author's" : "All"} {commits.length.toLocaleString()} scanned commit{commits.length === 1 ? "" : "s"}: +{scannedAdditions.toLocaleString()} / −{scannedDeletions.toLocaleString()}
+        {scoped ? "Selected author's" : "All"}
+        {commits.length.toLocaleString()} scanned commit{commits.length === 1 ? "" : "s"}: +{scannedAdditions.toLocaleString()}
+        / −{scannedDeletions.toLocaleString()}
       </span>
     </div>
   </div>
@@ -106,9 +108,9 @@
 
     <!-- Weeks Axis Labels -->
     <div class="flex justify-between text-micro text-textMuted px-1">
-      <span>{weeks[0]?.weekStart ?? ''}</span>
+      <span>{weeks[0]?.weekStart ?? ""}</span>
       <span>Weekly additions (green) and deletions (red)</span>
-      <span>{weeks[weeks.length - 1]?.weekStart ?? ''}</span>
+      <span>{weeks[weeks.length - 1]?.weekStart ?? ""}</span>
     </div>
   </div>
 
@@ -119,9 +121,13 @@
       <div>
         <span class="font-medium text-textPrimary">Week of {hoveredBucket.weekStart}</span>:
         <span class="text-ok font-mono ml-1.5">+{hoveredBucket.additions.toLocaleString()}</span>
-        <span class="text-danger font-mono ml-1.5">-{hoveredBucket.deletions.toLocaleString()}</span>
+        <span class="text-danger font-mono ml-1.5">
+          -{hoveredBucket.deletions.toLocaleString()}
+        </span>
         <span class="text-textPrimary font-mono ml-2">
-          (Net {hoveredBucket.net >= 0 ? `+${hoveredBucket.net.toLocaleString()}` : hoveredBucket.net.toLocaleString()})
+          (Net {hoveredBucket.net >= 0
+            ? `+${hoveredBucket.net.toLocaleString()}`
+            : hoveredBucket.net.toLocaleString()})
         </span>
       </div>
     {:else}
@@ -130,7 +136,9 @@
 
     {#if locStatus === "ok" || locStatus === "partial"}
       <div class="text-textPrimary text-xs flex items-center gap-1.5">
-        <span class="text-textMuted text-meta">{locStatus === "partial" ? "Partial LOC:" : "Current total LOC:"}</span>
+        <span class="text-textMuted text-meta">
+          {locStatus === "partial" ? "Partial LOC:" : "Current total LOC:"}
+        </span>
         <span class="font-mono font-semibold text-accent">{totalLoc.toLocaleString()}</span>
       </div>
     {:else if locStatus === "failed"}
@@ -142,7 +150,9 @@
 
   {#if locTrend.length > 1 && locMax > 0}
     <div class="flex flex-col gap-1">
-      <span class="gp-label">Reconstructed LOC (from today’s count, walking numstat backwards)</span>
+      <span class="gp-label">
+        Reconstructed LOC (from today’s count, walking numstat backwards)
+      </span>
       <div class="h-12 flex items-end gap-px">
         {#each locTrend as point (point.date)}
           <div

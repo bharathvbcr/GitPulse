@@ -145,14 +145,22 @@ describe("buildOutline sections", () => {
 
   it("splits a space-bearing bare header at the point where both sides agree", () => {
     const outline = outlineOf(
-      ["diff --git a/foo b/bar.txt b/foo b/bar.txt", "Binary files a/x and b/x differ", ""].join("\n"),
+      ["diff --git a/foo b/bar.txt b/foo b/bar.txt", "Binary files a/x and b/x differ", ""].join(
+        "\n",
+      ),
     );
     expect(outline.files[0].path).toBe("foo b/bar.txt");
   });
 
   it("drops the timestamp git appends to a ---/+++ path after a tab", () => {
     const outline = outlineOf(
-      ["--- a/src/x.ts\t2024-01-01 10:00:00", "+++ b/src/x.ts\t2024-01-02 10:00:00", "@@ -1 +1 @@", "+a", ""].join("\n"),
+      [
+        "--- a/src/x.ts\t2024-01-01 10:00:00",
+        "+++ b/src/x.ts\t2024-01-02 10:00:00",
+        "@@ -1 +1 @@",
+        "+a",
+        "",
+      ].join("\n"),
     );
     expect(outline.files[0].path).toBe("src/x.ts");
   });
@@ -257,7 +265,14 @@ describe("sectionAt / hunkAt", () => {
 describe("outline titles", () => {
   it("names the file when a diff covers exactly one", () => {
     const outline = outlineOf(
-      ["diff --git a/only.ts b/only.ts", "--- a/only.ts", "+++ b/only.ts", "@@ -1 +1 @@", "+a", ""].join("\n"),
+      [
+        "diff --git a/only.ts b/only.ts",
+        "--- a/only.ts",
+        "+++ b/only.ts",
+        "@@ -1 +1 @@",
+        "+a",
+        "",
+      ].join("\n"),
     );
     expect(outlineTitle(outline, "fallback")).toBe("only.ts");
     expect(outlineLanguagePath(outline)).toBe("only.ts");

@@ -7,11 +7,7 @@
   import { describeFailure } from "../ui/copy/describeFailure";
   import { sameTheme } from "../ui/appearance/presets";
   import { MAX_SAVED_THEMES } from "../ui/appearance/savedThemes";
-  import {
-    exportCurrentTheme,
-    importThemeFile,
-    themeToPatch,
-  } from "../ui/appearance/themeFile";
+  import { exportCurrentTheme, importThemeFile, themeToPatch } from "../ui/appearance/themeFile";
   import { MAX_VSCODE_JSON_BYTES, MAX_VSIX_BYTES } from "../ui/appearance/vscodeTheme";
   import type { GitPulseTheme } from "../ui/appearance/themeSchema";
   import ThemeTile from "./ThemeTile.svelte";
@@ -67,10 +63,18 @@
     }
     const outcome = interfaceStore.saveTheme(result.theme);
     if (outcome === "full") {
-      fail("save", "the theme", `You already have ${MAX_SAVED_THEMES} saved themes. Remove one to save another.`);
+      fail(
+        "save",
+        "the theme",
+        `You already have ${MAX_SAVED_THEMES} saved themes. Remove one to save another.`,
+      );
       return;
     }
-    say(outcome === "replaced" ? `Updated “${result.theme.name}”.` : `Saved “${result.theme.name}” to your themes.`);
+    say(
+      outcome === "replaced"
+        ? `Updated “${result.theme.name}”.`
+        : `Saved “${result.theme.name}” to your themes.`,
+    );
   }
 
   async function onPick(event: Event & { currentTarget: HTMLInputElement }) {
@@ -82,11 +86,19 @@
     failure = null;
     status = "";
     if (/\.vsix$/i.test(file.name) && file.size > MAX_VSIX_BYTES) {
-      fail("import", "the theme", `The .vsix file is larger than ${MAX_VSIX_BYTES / (1024 * 1024)} MB.`);
+      fail(
+        "import",
+        "the theme",
+        `The .vsix file is larger than ${MAX_VSIX_BYTES / (1024 * 1024)} MB.`,
+      );
       return;
     }
     if (!/\.vsix$/i.test(file.name) && file.size > MAX_VSCODE_JSON_BYTES) {
-      fail("import", "the theme", `The file is larger than ${MAX_VSCODE_JSON_BYTES / 1024} KB, which is more than a theme needs.`);
+      fail(
+        "import",
+        "the theme",
+        `The file is larger than ${MAX_VSCODE_JSON_BYTES / 1024} KB, which is more than a theme needs.`,
+      );
       return;
     }
     let result;
@@ -121,7 +133,11 @@
       return;
     }
     try {
-      const outcome = await saveExport({ kind: "theme", fileName: result.fileName, data: result.json });
+      const outcome = await saveExport({
+        kind: "theme",
+        fileName: result.fileName,
+        data: result.json,
+      });
       // A cancelled save panel is the person's choice, not a failure: say nothing.
       if (outcome.status === "saved") status = `Saved ${outcome.fileName}.`;
       // Without a native shell a download request is all this can know, so the
@@ -141,7 +157,11 @@
       return;
     }
     if (await copyText(result.json)) status = "Copied the theme JSON.";
-    else failure = describeFailure({ verb: "copy", object: "the theme" }, new Error("The clipboard refused the text."));
+    else
+      failure = describeFailure(
+        { verb: "copy", object: "the theme" },
+        new Error("The clipboard refused the text."),
+      );
   }
 </script>
 
@@ -211,17 +231,35 @@
       placeholder="Theme name"
       data-save-theme-name
     />
-    <button type="button" class="gp-btn" data-variant="secondary" data-size="sm" onclick={saveCurrent}>
+    <button
+      type="button"
+      class="gp-btn"
+      data-variant="secondary"
+      data-size="sm"
+      onclick={saveCurrent}
+    >
       <Save size={12} />
       Save current look
     </button>
   </div>
   <div class="flex flex-wrap items-center gap-2">
-    <button type="button" class="gp-btn" data-variant="secondary" data-size="sm" onclick={() => picker?.click()}>
+    <button
+      type="button"
+      class="gp-btn"
+      data-variant="secondary"
+      data-size="sm"
+      onclick={() => picker?.click()}
+    >
       <FileUp size={12} />
       Import theme…
     </button>
-    <button type="button" class="gp-btn" data-variant="secondary" data-size="sm" onclick={exportFile}>
+    <button
+      type="button"
+      class="gp-btn"
+      data-variant="secondary"
+      data-size="sm"
+      onclick={exportFile}
+    >
       <Download size={12} />
       Export theme
     </button>
@@ -243,7 +281,9 @@
   {/if}
 
   <p class="text-micro text-textMuted">
-    Save, Export and Copy JSON use the name above. Import supports <code>.waylode-theme.json</code> (and legacy <code>.gitpulse-theme.json</code>) and VS Code
-    <code>.json</code>/<code>.jsonc</code>/<code>.vsix</code> color themes. CSS, URLs, filters and layering are refused.
+    Save, Export and Copy JSON use the name above. Import supports <code>.waylode-theme.json</code>
+    (and legacy <code>.gitpulse-theme.json</code>) and VS Code
+    <code>.json</code>/<code>.jsonc</code>/<code>.vsix</code> color themes. CSS, URLs, filters and layering
+    are refused.
   </p>
 </div>

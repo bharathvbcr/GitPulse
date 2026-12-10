@@ -30,7 +30,10 @@
 
   function scanRepository(repoPath: string, secondOpinion: boolean): Promise<SecretsReport> {
     return inflightScans.run(secondOpinion ? repoPath + SECOND_OPINION_KEY : repoPath, () =>
-      invoke<unknown>("cmd_scan_secrets", secondOpinion ? { repoPath, secondOpinion: true } : { repoPath }).then((payload) => {
+      invoke<unknown>(
+        "cmd_scan_secrets",
+        secondOpinion ? { repoPath, secondOpinion: true } : { repoPath },
+      ).then((payload) => {
         const next = parseSecretsReport(payload);
         if (shouldCache(secretsCache.get(repoPath), next)) secretsCache.set(repoPath, next);
         return next;
@@ -314,7 +317,9 @@
     } catch {
       // Fall through to the toast. A failed import must not reject the click.
     }
-    toastStore.error(describeFailure({ verb: "copy", object: "the secrets scan error" }, "").headline);
+    toastStore.error(
+      describeFailure({ verb: "copy", object: "the secrets scan error" }, "").headline,
+    );
   }
 
   async function reveal(path: string) {
@@ -335,8 +340,14 @@
     muted: "neutral",
   } as const;
 
-  const SCAN_FAILED = describeFailure({ verb: "scan", object: "the working tree for secrets" }, "").headline;
-  const RESCAN_FAILED = describeFailure({ verb: "rescan", object: "the working tree for secrets" }, "").headline;
+  const SCAN_FAILED = describeFailure(
+    { verb: "scan", object: "the working tree for secrets" },
+    "",
+  ).headline;
+  const RESCAN_FAILED = describeFailure(
+    { verb: "rescan", object: "the working tree for secrets" },
+    "",
+  ).headline;
 
   const FINDING_COLUMNS = Object.freeze([
     { label: "Location", width: "w-28" },
@@ -373,12 +384,15 @@
         <span class="text-meta text-textMuted" data-testid="secrets-meta">
           {#if !report.ok}<span class="text-warn">Unavailable</span>{/if}
           {#if scannedAgo}{report.ok ? "" : "· "}scanned {scannedAgo}{/if}
-          <span data-testid="secrets-engine" title="The scanner that produced this result">· {engineLabel(report)}</span>
+          <span data-testid="secrets-engine" title="The scanner that produced this result">
+            · {engineLabel(report)}
+          </span>
           {#if report.kingfisher_version_rejected}<span
               class="text-warn"
-              title="The scan output named a version that was refused as unsafe to display.">
-              · scan-reported version refused</span
-            >{/if}
+              title="The scan output named a version that was refused as unsafe to display."
+            >
+              · scan-reported version refused
+            </span>{/if}
         </span>
       {/if}
       {#if onagent && $repoStore.currentPath}
@@ -419,7 +433,9 @@
   {#if !$repoStore.currentPath}
     <p class="text-textMuted">No repository open. Open one to scan its working tree.</p>
   {:else if pending && !report && !loading}
-    <p class="text-textMuted">The working-tree scan starts once you stay on this page. Rescan starts it now.</p>
+    <p class="text-textMuted">
+      The working-tree scan starts once you stay on this page. Rescan starts it now.
+    </p>
   {:else if loading && !report}
     <!-- A full-tree scan can outlast a second, so the wait is a skeleton;
          the spinner lives only inside the busy Rescan button above. -->
@@ -464,9 +480,9 @@
       {/if}
       <div class="space-y-1 min-w-0 flex-1">
         <p class="font-medium">
-          {headline.title}{#if findings.length > 0}<span class="font-normal opacity-80"
-              >{` · ${plural(distinctSecrets(findings), "distinct value")} shown`}</span
-            >{/if}
+          {headline.title}{#if findings.length > 0}<span class="font-normal opacity-80">
+              {` · ${plural(distinctSecrets(findings), "distinct value")} shown`}
+            </span>{/if}
         </p>
         {#if headline.detail}<p class="opacity-80 select-text">{headline.detail}</p>{/if}
         {#if report.diagnostic}
@@ -482,7 +498,11 @@
     </div>
 
     {#if chips.length > 0}
-      <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter findings by location">
+      <div
+        class="flex flex-wrap items-center gap-1.5"
+        role="group"
+        aria-label="Filter findings by location"
+      >
         <button
           type="button"
           class="gp-chip cursor-pointer"
@@ -498,12 +518,15 @@
             type="button"
             class="gp-chip cursor-pointer"
             data-kind="label"
-            data-tone={filter === chip.location ? "accent" : chipTone[LOCATION_COPY[chip.location].tone]}
+            data-tone={filter === chip.location
+              ? "accent"
+              : chipTone[LOCATION_COPY[chip.location].tone]}
             aria-pressed={filter === chip.location}
             title={LOCATION_COPY[chip.location].hint}
             onclick={() => (filter = filter === chip.location ? "all" : chip.location)}
           >
-            {LOCATION_COPY[chip.location].label} {chip.count}
+            {LOCATION_COPY[chip.location].label}
+            {chip.count}
           </button>
         {/each}
       </div>
@@ -514,18 +537,28 @@
           {@const sameValue = sizes.get(finding.secret_group) ?? 0}
           <tr data-location={finding.location}>
             <td class="px-3 py-1.5">
-              <span class="gp-chip" data-kind="label" data-tone={chipTone[copy.tone]} title={copy.hint}>{copy.label}</span>
+              <span
+                class="gp-chip"
+                data-kind="label"
+                data-tone={chipTone[copy.tone]}
+                title={copy.hint}
+              >
+                {copy.label}
+              </span>
             </td>
             <td class="px-3 py-1.5 font-mono text-textPrimary break-all">
               <span title={finding.path}>{finding.path}</span>{#if finding.line !== null}<span
-                  class="text-textMuted">:{finding.line}</span
-                >{/if}
+                  class="text-textMuted"
+                >
+                  :{finding.line}
+                </span>{/if}
               {#if sameValue > 1}
                 <span
                   class="ml-1 font-sans text-micro text-warn whitespace-nowrap"
                   title="Kingfisher matched the same value in {sameValue} shown locations; rotating it means fixing all of them."
-                  >same value ×{sameValue}</span
                 >
+                  same value ×{sameValue}
+                </span>
               {/if}
             </td>
             <td class="px-3 py-1.5 min-w-0">

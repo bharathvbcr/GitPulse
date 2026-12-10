@@ -26,7 +26,11 @@
    */
   import { onMount } from "svelte";
   import { AlertTriangle } from "@lucide/svelte";
-  import { agentDefaultsStore, loadAgentDefaults, saveAgentDefaults } from "../stores/agentDefaultsStore";
+  import {
+    agentDefaultsStore,
+    loadAgentDefaults,
+    saveAgentDefaults,
+  } from "../stores/agentDefaultsStore";
   import {
     MAX_FALLBACK_MODELS,
     MODEL_SUGGESTIONS,
@@ -40,7 +44,13 @@
     type ModelSlot,
   } from "../terminal/agentDefaults";
   import { LAUNCHERS, type LauncherKind } from "../terminal/tabs";
-  import { agentModelCatalogs, listedModel, loadAgentModels, type AgentModelCatalog, type CatalogState } from "../terminal/agentModelCatalog";
+  import {
+    agentModelCatalogs,
+    listedModel,
+    loadAgentModels,
+    type AgentModelCatalog,
+    type CatalogState,
+  } from "../terminal/agentModelCatalog";
   import { formatError } from "../ui/formatError";
 
   let { active = true }: { active?: boolean } = $props();
@@ -103,7 +113,10 @@
     return state.status === "ready" ? state.catalog : state.previous;
   }
 
-  function suggestionsFor(launcher: LauncherKind, field: ModelField): { id: string; label: string | null }[] {
+  function suggestionsFor(
+    launcher: LauncherKind,
+    field: ModelField,
+  ): { id: string; label: string | null }[] {
     if (field === "model" || field === "fallback") {
       const catalog = shownCatalog(catalogs[launcher]);
       if (catalog) return catalog.models;
@@ -112,7 +125,9 @@
   }
 
   function timeOf(ms: number): string {
-    return ms > 0 ? new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+    return ms > 0
+      ? new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+      : "";
   }
 
   /** One line saying what the list is, where it came from, and what went wrong. */
@@ -120,15 +135,22 @@
     const state = catalogs[launcher];
     if (!state) return null;
     if (state.status === "loading") return { text: "Asking for the model list…", problem: false };
-    if (state.status === "failed") return { text: `couldn't list models: ${state.message}`, problem: true };
+    if (state.status === "failed")
+      return { text: `couldn't list models: ${state.message}`, problem: true };
     const { catalog } = state;
     if (catalog.error) return { text: catalog.error, problem: true };
     const count = `${catalog.models.length}${catalog.truncated ? "+" : ""} model${catalog.models.length === 1 ? "" : "s"}`;
     const skipped = catalog.skipped ? `, ${catalog.skipped} unreadable skipped` : "";
     if (catalog.listing === "listed") {
-      return { text: `${count} from ${catalog.command ?? "the CLI"}${skipped}, ${catalog.cached ? "cached" : "fetched"} ${timeOf(catalog.fetched_at)}.`, problem: false };
+      return {
+        text: `${count} from ${catalog.command ?? "the CLI"}${skipped}, ${catalog.cached ? "cached" : "fetched"} ${timeOf(catalog.fetched_at)}.`,
+        problem: false,
+      };
     }
-    return { text: `${count}: the CLI's aliases and the models your Claude settings name${skipped}. Claude Code publishes no model list.`, problem: false };
+    return {
+      text: `${count}: the CLI's aliases and the models your Claude settings name${skipped}. Claude Code publishes no model list.`,
+      problem: false,
+    };
   }
 
   /** Why `text` cannot be stored for `field`, or `""` when it can. */
@@ -136,7 +158,8 @@
     if (text === "") return "";
     if (field === "fallback") {
       const list = parseFallbackList(text);
-      if (list.length > MAX_FALLBACK_MODELS) return `Name at most ${MAX_FALLBACK_MODELS} fallback models.`;
+      if (list.length > MAX_FALLBACK_MODELS)
+        return `Name at most ${MAX_FALLBACK_MODELS} fallback models.`;
       const bad = list.find((id) => !isModelId(id));
       if (bad !== undefined) return `"${bad}" is not a model name.`;
       if (new Set(list).size !== list.length) return "A fallback model is listed twice.";
@@ -169,7 +192,8 @@
     }
     const next: ModelChoice = { ...current };
     if (field === "fallback") next.fallback = text === "" ? undefined : parseFallbackList(text);
-    else if (field === "effort") next.effort = text === "" || !isEffortLevel(text) ? undefined : text;
+    else if (field === "effort")
+      next.effort = text === "" || !isEffortLevel(text) ? undefined : text;
     else next[field] = text === "" ? undefined : text;
     errors = { ...errors, [launcher]: "" };
     busy = true;
@@ -183,7 +207,12 @@
     }
   }
 
-  function onKey(event: KeyboardEvent, launcher: LauncherKind, field: ModelField, slot: ModelSlot = "models") {
+  function onKey(
+    event: KeyboardEvent,
+    launcher: LauncherKind,
+    field: ModelField,
+    slot: ModelSlot = "models",
+  ) {
     if (event.key === "Enter") {
       event.preventDefault();
       void commit(launcher, field, event.currentTarget as HTMLInputElement, slot);
@@ -196,10 +225,17 @@
 {#snippet unlistedWarning(launcher: LauncherKind, slot: ModelSlot)}
   {@const model = modelChoiceOf(view.defaults, launcher, slot).model}
   {#if view.modelListing[launcher] === "listed" && listedModel(catalogs[launcher], model) === false}
-    <div class="flex items-start gap-1.5 text-warn text-micro" data-testid={slot === "models" ? `agent-models-${launcher}-unlisted` : `agent-commit-models-${launcher}-unlisted`}>
+    <div
+      class="flex items-start gap-1.5 text-warn text-micro"
+      data-testid={slot === "models"
+        ? `agent-models-${launcher}-unlisted`
+        : `agent-commit-models-${launcher}-unlisted`}
+    >
       <AlertTriangle size={12} class="shrink-0 mt-px" />
       <span>
-        {#if slot === "models"}"{model}" is not in the list your account returned. Antigravity would start with its default model instead.{:else}The commit model "{model}" is not in the list your account returned. Antigravity would start commits with its default model instead.{/if}
+        {#if slot === "models"}"{model}" is not in the list your account returned. Antigravity would
+          start with its default model instead.{:else}The commit model "{model}" is not in the list
+          your account returned. Antigravity would start commits with its default model instead.{/if}
       </span>
     </div>
   {/if}
@@ -217,7 +253,8 @@
       {#if field === "effort"}
         <select
           {id}
-          class="gp-select text-meta min-w-0" data-size="sm"
+          class="gp-select text-meta min-w-0"
+          data-size="sm"
           data-testid={id}
           disabled={busy}
           value={choice.effort ?? ""}
@@ -235,12 +272,17 @@
           type="text"
           spellcheck="false"
           autocomplete="off"
-          class="gp-field text-meta min-w-0 font-mono" data-size="sm"
+          class="gp-field text-meta min-w-0 font-mono"
+          data-size="sm"
           data-testid={id}
           disabled={busy}
           placeholder={inherits
             ? "Same as above"
-            : field === "advisor" ? "Off unless your settings turn it on" : field === "fallback" ? "None" : "CLI default"}
+            : field === "advisor"
+              ? "Off unless your settings turn it on"
+              : field === "fallback"
+                ? "None"
+                : "CLI default"}
           list={suggestions.length ? `${id}-suggestions` : undefined}
           value={valueOf(choice, field)}
           onchange={(event) => void commit(row.kind, field, event.currentTarget, slot)}
@@ -270,14 +312,24 @@
         <div class="flex flex-col gap-1" data-testid={`agent-models-${row.kind}`}>
           <span class="text-meta text-textPrimary font-medium">{row.label}</span>
           {@render fieldGrid(row, "models")}
-          <span class="text-micro text-textMuted mt-1" data-testid={`agent-commit-models-${row.kind}-heading`}>When asking this agent to commit</span>
+          <span
+            class="text-micro text-textMuted mt-1"
+            data-testid={`agent-commit-models-${row.kind}-heading`}
+          >
+            When asking this agent to commit
+          </span>
           {@render fieldGrid(row, "commit_models")}
           {#if view.modelListing[row.kind]}
             {@const status = catalogStatus(row.kind)}
             {@const listed = view.modelListing[row.kind] === "listed"}
             <div class="flex items-start gap-2 text-micro">
               {#if status}
-                <span class={status.problem ? "text-warn" : "text-textMuted"} data-testid={`agent-models-${row.kind}-catalog`}>{status.text}</span>
+                <span
+                  class={status.problem ? "text-warn" : "text-textMuted"}
+                  data-testid={`agent-models-${row.kind}-catalog`}
+                >
+                  {status.text}
+                </span>
               {/if}
               {#if listed}
                 <button
@@ -285,7 +337,8 @@
                   class="ml-auto shrink-0 rounded border border-border px-1.5 py-px text-micro text-textPrimary hover:bg-bgSecondary disabled:opacity-50"
                   data-testid={`agent-models-${row.kind}-list`}
                   disabled={catalogs[row.kind]?.status === "loading"}
-                  onclick={() => void loadAgentModels(row.kind, shownCatalog(catalogs[row.kind]) !== null)}
+                  onclick={() =>
+                    void loadAgentModels(row.kind, shownCatalog(catalogs[row.kind]) !== null)}
                 >
                   {shownCatalog(catalogs[row.kind]) ? "Refresh models" : "List models"}
                 </button>
@@ -305,12 +358,20 @@
     </div>
   {/if}
   <p class="text-textMuted text-micro leading-snug mt-1.5" data-testid="agent-models-note">
-    The model each agent starts with when Waylode starts it in a terminal, for task runs and new agent tabs alike. Empty means the CLI's own choice.
-    A task run first checks that the installed CLI offers each control (and the effort level you picked), and refuses to start if it does not.
-    Waylode checks that a name is well-formed, not that the model exists — the CLI reports a model it cannot use in the session.
-    Antigravity does not stop for an unknown name: it falls back to its default model and prints a warning in the terminal. Its names are the ones <span class="font-mono">agy models</span> lists.
-    Claude's advisor needs access to the advisor model, and Claude Code reports a pairing it cannot use (the advisor must be at least as capable as the main model).
-    "Ask agent to commit" can start on a smaller model than the one above: a commit entry replaces the whole entry above for that launch (nothing is carried over from it, so name the advisor again if you want one), and leaving it empty means the model above.
-    Managed sessions are not affected: Manvi starts those with the CLI's own model.
+    The model each agent starts with when Waylode starts it in a terminal, for task runs and new
+    agent tabs alike. Empty means the CLI's own choice. A task run first checks that the installed
+    CLI offers each control (and the effort level you picked), and refuses to start if it does not.
+    Waylode checks that a name is well-formed, not that the model exists — the CLI reports a model
+    it cannot use in the session. Antigravity does not stop for an unknown name: it falls back to
+    its default model and prints a warning in the terminal. Its names are the ones <span
+      class="font-mono"
+    >
+      agy models
+    </span> lists. Claude's advisor needs access to the advisor model, and Claude Code reports a pairing
+    it cannot use (the advisor must be at least as capable as the main model). "Ask agent to commit" can
+    start on a smaller model than the one above: a commit entry replaces the whole entry above for that
+    launch (nothing is carried over from it, so name the advisor again if you want one), and leaving it
+    empty means the model above. Managed sessions are not affected: Manvi starts those with the CLI's
+    own model.
   </p>
 </fieldset>

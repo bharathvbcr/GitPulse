@@ -15,12 +15,7 @@
  * store subscription.
  */
 import { writable, type Readable } from "svelte/store";
-import type {
-  TuningAdvice,
-  TuningChange,
-  TuningOutcome,
-  TuningPlan,
-} from "../storage/types";
+import type { TuningAdvice, TuningChange, TuningOutcome, TuningPlan } from "../storage/types";
 import type { Guarded } from "../stores/harnessStore";
 import { describeError } from "../ui/copy/describeFailure";
 

@@ -4,16 +4,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { get, writable } from "svelte/store";
 import { createRepoPanelCache } from "../../../src/lib/panels/repoPanelCache";
-import {
-  createRepoStore,
-} from "../../../src/lib/stores/repoStore";
+import { createRepoStore } from "../../../src/lib/stores/repoStore";
 import { memoryStorage } from "../../../src/lib/repos/persist";
-import {
-  tabProps,
-  handleTablistKeydown,
-  tabId,
-  panelId,
-} from "../../../src/lib/dom/tablist";
+import { tabProps, handleTablistKeydown, tabId, panelId } from "../../../src/lib/dom/tablist";
 import { stripMarkupComments } from "../../../src/lib/dom/markupText";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -255,7 +248,9 @@ describe("Part 2: Adversarial Stress-Testing of createRepoStore Tab Retention & 
       const state = get(store);
       expect(state.currentPath).toBe(expected.path);
       expect(state.selectedFilePath).toBe(expected.file);
-      expect(state.viewSections[expected.section as keyof typeof state.viewSections]).toBe(expected.subview);
+      expect(state.viewSections[expected.section as keyof typeof state.viewSections]).toBe(
+        expected.subview,
+      );
     }
   });
 

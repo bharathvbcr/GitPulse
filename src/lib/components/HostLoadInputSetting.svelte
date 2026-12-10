@@ -22,7 +22,13 @@
     type Rule,
     type Thresholds,
   } from "../stores/hostLoadStore";
-  import { MODE_LABELS, liveReading, ruleProblem, specOf, type InputId } from "../health/hostLoadInputs";
+  import {
+    MODE_LABELS,
+    liveReading,
+    ruleProblem,
+    specOf,
+    type InputId,
+  } from "../health/hostLoadInputs";
   import { pollHostLoad } from "../health/hostLoadPoll";
   import { loadOnce } from "../settings/loadOnce";
 
@@ -32,7 +38,9 @@
   const settings = $derived($hostLoadSettings);
   const stored = $derived(settings?.thresholds[input]);
   const reading = $derived(liveReading(input, $hostLoadStatus?.snapshot ?? null));
-  const modes = $derived((["off", "shed", "refuse"] as const).filter((mode) => mode !== "refuse" || spec.canRefuse));
+  const modes = $derived(
+    (["off", "shed", "refuse"] as const).filter((mode) => mode !== "refuse" || spec.canRefuse),
+  );
   // The disk floors follow this computer's memory until a person sets one: the
   // numbers shown are then the automatic ones, and only the mode can differ.
   const automatic = $derived(input === "disk" && settings?.thresholds.disk_auto === true);
@@ -66,12 +74,18 @@
     return pollHostLoad();
   });
 
-  async function save(next: Thresholds[InputId], rejected?: () => void, extra: Partial<Thresholds> = {}) {
+  async function save(
+    next: Thresholds[InputId],
+    rejected?: () => void,
+    extra: Partial<Thresholds> = {},
+  ) {
     if (!settings) return;
     busy = true;
     error = "";
     try {
-      await updateHostLoadSettings({ thresholds: { ...settings.thresholds, [input]: next, ...extra } });
+      await updateHostLoadSettings({
+        thresholds: { ...settings.thresholds, [input]: next, ...extra },
+      });
     } catch (cause) {
       error = explainError(cause);
       rejected?.();
@@ -82,13 +96,19 @@
 
   function chooseMode(select: HTMLSelectElement) {
     const mode = select.value as InputMode;
-    void save({ ...stored, mode } as Thresholds[InputId], () => (select.value = stored?.mode ?? "off"));
+    void save(
+      { ...stored, mode } as Thresholds[InputId],
+      () => (select.value = stored?.mode ?? "off"),
+    );
   }
 
   /** `which` is the threshold the field holds; the other is carried through. */
   function chooseThreshold(field: HTMLInputElement, which: "elevated_at" | "severe_at") {
     if (!stored || !("elevated_at" in stored)) return;
-    const next: Rule = { ...stored, [which]: field.value.trim() === "" ? Number.NaN : Number(field.value) };
+    const next: Rule = {
+      ...stored,
+      [which]: field.value.trim() === "" ? Number.NaN : Number(field.value),
+    };
     const problem = ruleProblem(spec, next);
     if (problem) {
       error = problem;
@@ -96,7 +116,11 @@
       return;
     }
     // Setting a disk number takes both floors off automatic: they are one pair.
-    void save(next, () => (field.value = String(stored[which])), input === "disk" ? { disk_auto: false } : {});
+    void save(
+      next,
+      () => (field.value = String(stored[which])),
+      input === "disk" ? { disk_auto: false } : {},
+    );
   }
 
   function reset() {
@@ -106,13 +130,18 @@
 
 <div class="space-y-1.5 text-meta" data-testid={`host-load-input-${input}`}>
   <div class="flex items-center gap-2">
-    <label class="text-textPrimary flex-1 min-w-0" for={`gp-host-load-${input}`}>{spec.label}</label>
+    <label class="text-textPrimary flex-1 min-w-0" for={`gp-host-load-${input}`}>
+      {spec.label}
+    </label>
     {#if reading}
-      <span class="text-textMuted text-micro shrink-0" data-testid={`host-load-input-${input}-now`}>{reading}</span>
+      <span class="text-textMuted text-micro shrink-0" data-testid={`host-load-input-${input}-now`}>
+        {reading}
+      </span>
     {/if}
     <select
       id={`gp-host-load-${input}`}
-      class="gp-select text-meta" data-size="sm"
+      class="gp-select text-meta"
+      data-size="sm"
       data-testid={`host-load-input-${input}-mode`}
       disabled={busy || !settings || !settings.enabled}
       value={stored?.mode ?? "off"}
@@ -128,16 +157,21 @@
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
       {#each [["elevated_at", spec.rule.elevatedLabel], ["severe_at", spec.rule.severeLabel]] as const as [which, label] (which)}
         <label class="flex items-center gap-1.5 text-textMuted text-micro">
-          <span class={which === "severe_at" && stored.mode !== "refuse" ? "opacity-50" : ""}>{label}</span>
+          <span class={which === "severe_at" && stored.mode !== "refuse" ? "opacity-50" : ""}>
+            {label}
+          </span>
           <input
             type="number"
             inputmode="decimal"
             min="0"
             max={spec.rule.max}
             step={spec.rule.step}
-            class="gp-field text-meta w-24 text-right" data-size="sm"
+            class="gp-field text-meta w-24 text-right"
+            data-size="sm"
             data-testid={`host-load-input-${input}-${which}`}
-            disabled={busy || !settings?.enabled || (which === "severe_at" && stored.mode !== "refuse")}
+            disabled={busy ||
+              !settings?.enabled ||
+              (which === "severe_at" && stored.mode !== "refuse")}
             value={stored[which]}
             onchange={(event) => chooseThreshold(event.currentTarget, which)}
           />
@@ -163,7 +197,9 @@
       data-testid={`host-load-input-${input}-reset`}
       onclick={reset}
     >
-      {input === "disk" ? "Use the automatic floors" : `Reset ${spec.label.toLowerCase()} to default`}
+      {input === "disk"
+        ? "Use the automatic floors"
+        : `Reset ${spec.label.toLowerCase()} to default`}
     </button>
   {/if}
   {#if error}

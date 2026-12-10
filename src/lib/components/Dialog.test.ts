@@ -19,7 +19,9 @@ function dialog(props: Record<string, unknown> = {}): string {
   } as never).body;
 }
 
-const media = (matches: boolean): MediaMatch => ({ matchMedia: () => ({ matches }) as MediaQueryList });
+const media = (matches: boolean): MediaMatch => ({
+  matchMedia: () => ({ matches }) as MediaQueryList,
+});
 
 afterEach(() => setReduceMotionOverride(false));
 
@@ -30,7 +32,7 @@ describe("Dialog markup", () => {
   });
 
   it("renders nothing while closed", () => {
-    expect(dialog({ open: false })).not.toContain("role=\"dialog\"");
+    expect(dialog({ open: false })).not.toContain('role="dialog"');
   });
 
   it("is a modal dialog named by its title", () => {
@@ -40,7 +42,9 @@ describe("Dialog markup", () => {
     const labelledBy = /aria-labelledby="([^"]+)"/.exec(html)?.[1];
     expect(labelledBy).toBeTruthy();
     // Svelte's server output brackets dynamic text in <!--[0--> comments.
-    expect(html).toMatch(new RegExp(`<h2 id="${labelledBy}"[^>]*>(?:<!--[^>]*-->)*Delete branch\\?`));
+    expect(html).toMatch(
+      new RegExp(`<h2 id="${labelledBy}"[^>]*>(?:<!--[^>]*-->)*Delete branch\\?`),
+    );
     // aria-modal is the marker isModalOccupied() looks for.
     expect(html.match(/aria-modal="true"/g)).toHaveLength(1);
   });
@@ -55,7 +59,9 @@ describe("Dialog markup", () => {
   });
 
   it("accepts a snippet as the title", () => {
-    const html = dialog({ title: createRawSnippet(() => ({ render: () => "<span>Rebase <b>main</b></span>" })) });
+    const html = dialog({
+      title: createRawSnippet(() => ({ render: () => "<span>Rebase <b>main</b></span>" })),
+    });
     expect(html).toContain("<span>Rebase <b>main</b></span>");
   });
 
@@ -130,7 +136,9 @@ describe("Dialog markup", () => {
 
     it("closes on a scrim click only when the press began on the scrim", () => {
       expect(source).toContain("pressedOnScrim = event.target === event.currentTarget;");
-      expect(source).toContain("const hit = pressedOnScrim && event.target === event.currentTarget;");
+      expect(source).toContain(
+        "const hit = pressedOnScrim && event.target === event.currentTarget;",
+      );
     });
   });
 });
@@ -218,7 +226,10 @@ describe("Dialog enter and exit", () => {
       const enter = sheetSlide(node, { edge: "right", media: media(false) });
       const exit = sheetSlide(node, { edge: "right", outro: true, media: media(false) });
       for (const css of [enter.css?.(0.5, 0.5) ?? "", exit.css?.(0.5, 0.5) ?? ""]) {
-        for (const property of css.split(";").map((part) => part.split(":")[0].trim()).filter(Boolean)) {
+        for (const property of css
+          .split(";")
+          .map((part) => part.split(":")[0].trim())
+          .filter(Boolean)) {
           expect(["transform", "opacity"], property).toContain(property);
         }
       }
@@ -239,9 +250,17 @@ describe("Dialog enter and exit", () => {
 describe("Dialog focus", () => {
   type FakeNode = { querySelector: (s: string) => FakeRegion | null };
   type FakeRegion = { querySelectorAll: (s: string) => FakeFocusable[] };
-  type FakeFocusable = { id: string; hasAttribute: (n: string) => boolean; getAttribute: (n: string) => string | null };
+  type FakeFocusable = {
+    id: string;
+    hasAttribute: (n: string) => boolean;
+    getAttribute: (n: string) => string | null;
+  };
 
-  const focusable = (id: string): FakeFocusable => ({ id, hasAttribute: () => false, getAttribute: () => null });
+  const focusable = (id: string): FakeFocusable => ({
+    id,
+    hasAttribute: () => false,
+    getAttribute: () => null,
+  });
   const card = (body: FakeFocusable[], footer: FakeFocusable[]): FakeNode => ({
     querySelector: (selector) => {
       if (selector === "[data-dialog-body]") return { querySelectorAll: () => body };
@@ -267,7 +286,9 @@ describe("Dialog focus", () => {
 
   it("is wired into the focus trap, with initialFocus taking precedence", () => {
     expect(source).toContain("use:trapped");
-    expect(source).toMatch(/return trapFocus\(card, \{\s*initial: \(\) => \{\s*const requested = initialFocus \? initialFocus\(\) : null;\s*if \(requested\) return requested;/);
+    expect(source).toMatch(
+      /return trapFocus\(card, \{\s*initial: \(\) => \{\s*const requested = initialFocus \? initialFocus\(\) : null;\s*if \(requested\) return requested;/,
+    );
     expect(source).toContain("preferredFocus(card)");
   });
 });
@@ -284,7 +305,10 @@ describe("Dialog trap behavior through trapFocus", () => {
     listeners = new Map<string, (e: unknown) => void>();
     children: Fake[] = [];
     isConnected = true;
-    constructor(readonly name: string, attrs: Record<string, string> = {}) {
+    constructor(
+      readonly name: string,
+      attrs: Record<string, string> = {},
+    ) {
       for (const [k, v] of Object.entries(attrs)) this.attrs.set(k, v);
     }
     getAttribute(n: string) {
@@ -294,7 +318,8 @@ describe("Dialog trap behavior through trapFocus", () => {
       return this.attrs.has(n);
     }
     focus() {
-      (globalThis as unknown as { document: { activeElement: unknown } }).document.activeElement = this;
+      (globalThis as unknown as { document: { activeElement: unknown } }).document.activeElement =
+        this;
     }
     addEventListener(type: string, fn: (e: unknown) => void) {
       this.listeners.set(type, fn);
@@ -329,15 +354,20 @@ describe("Dialog trap behavior through trapFocus", () => {
 
   it("moves focus inside on open to the element Dialog asks for", () => {
     const { card, field } = setup();
-    const action = trapFocus(card as unknown as HTMLElement, { initial: () => field as unknown as HTMLElement });
+    const action = trapFocus(card as unknown as HTMLElement, {
+      initial: () => field as unknown as HTMLElement,
+    });
     expect(active()).toBe(field);
     action.destroy();
   });
 
   it("wraps Tab at both ends so focus cannot leave the card", () => {
     const { card, ok, close } = setup();
-    const action = trapFocus(card as unknown as HTMLElement, { initial: () => ok as unknown as HTMLElement });
-    const tab = (shiftKey: boolean) => card.listeners.get("keydown")?.({ key: "Tab", shiftKey, preventDefault() {} });
+    const action = trapFocus(card as unknown as HTMLElement, {
+      initial: () => ok as unknown as HTMLElement,
+    });
+    const tab = (shiftKey: boolean) =>
+      card.listeners.get("keydown")?.({ key: "Tab", shiftKey, preventDefault() {} });
     tab(false);
     expect(active()).toBe(close);
     tab(true);
@@ -347,7 +377,9 @@ describe("Dialog trap behavior through trapFocus", () => {
 
   it("returns focus to the opener when the dialog is destroyed", () => {
     const { card, field, opener } = setup();
-    const action = trapFocus(card as unknown as HTMLElement, { initial: () => field as unknown as HTMLElement });
+    const action = trapFocus(card as unknown as HTMLElement, {
+      initial: () => field as unknown as HTMLElement,
+    });
     expect(active()).toBe(field);
     action.destroy();
     expect(active()).toBe(opener);
@@ -355,7 +387,9 @@ describe("Dialog trap behavior through trapFocus", () => {
 
   it("does not steal focus back to an opener that left the page", () => {
     const { card, field, opener } = setup();
-    const action = trapFocus(card as unknown as HTMLElement, { initial: () => field as unknown as HTMLElement });
+    const action = trapFocus(card as unknown as HTMLElement, {
+      initial: () => field as unknown as HTMLElement,
+    });
     opener.isConnected = false;
     action.destroy();
     expect(active()).toBe(field);

@@ -1,8 +1,6 @@
 {
   "scope": {
-    "dirs": [
-      "src-tauri/src/ledger"
-    ],
+    "dirs": ["src-tauri/src/ledger"],
     "files": [
       "src-tauri/src/engine/git_writer.rs",
       "src-tauri/src/engine/git_writer_adv_l1_tests.rs",
@@ -14,11 +12,7 @@
       "src-tauri/src/engine/object_quarantine.rs"
     ]
   },
-  "paths": [
-    "ledger",
-    "ops-log",
-    "worktree-merge"
-  ],
+  "paths": ["ledger", "ops-log", "worktree-merge"],
   "ignoredHooks": [
     {
       "kind": "fn",
@@ -97,9 +91,7 @@
         {
           "file": "src-tauri/src/ingest/reflog_replay_tests.rs",
           "name": "a_replay_killed_mid_pass_leaves_no_duplicates_and_no_gaps",
-          "cfg": [
-            "unix"
-          ]
+          "cfg": ["unix"]
         }
       ],
       "recovery": "the killed transaction leaves zero rows; the next pass records every entry exactly once, including both identical resets",
@@ -133,9 +125,7 @@
         {
           "file": "src-tauri/src/ingest/reflog_replay_tests.rs",
           "name": "a_replay_killed_mid_pass_leaves_no_duplicates_and_no_gaps",
-          "cfg": [
-            "unix"
-          ]
+          "cfg": ["unix"]
         }
       ],
       "recovery": "expected to match the mid-batch case (rows and watermark share one transaction, so neither survives), but nothing has shown it for this boundary",
@@ -362,9 +352,7 @@
         {
           "file": "src-tauri/src/hooks/mod.rs",
           "name": "failed_or_unreachable_snapshot_logs_unsnapshotted_row_and_emits_non_silent_warning",
-          "cfg": [
-            "target_os=\"macos\""
-          ]
+          "cfg": ["target_os=\"macos\""]
         }
       ],
       "recovery": "the failure is never silent: the ledger gets an unsnapshotted row for the command and the hook output carries a visible warning",
@@ -427,9 +415,7 @@
         {
           "file": "src-tauri/src/hooks/mod.rs",
           "name": "a_sent_but_unanswered_snapshot_is_unknown_and_the_apps_late_refusal_settles_it",
-          "cfg": [
-            "target_os=\"macos\""
-          ]
+          "cfg": ["target_os=\"macos\""]
         }
       ],
       "recovery": "the app refuses: no ref and no snapshotted row, an unsnapshotted row naming the passed deadline under the request id, and the reply says so; the hook's \"unknown\" row for the same id and the agent's notice (outcome unknown, not unrecoverable) are settled by it. The state the app had read is a commit object no ref reaches, which git gc collects",
@@ -472,17 +458,12 @@
         {
           "file": "src-tauri/src/engine/git_writer.rs",
           "name": "a_prune_failure_after_the_snapshot_ref_is_written_still_reports_the_snapshot",
-          "cfg": [
-            "all(test,unix)"
-          ]
+          "cfg": ["all(test,unix)"]
         },
         {
           "file": "src-tauri/src/engine/git_writer.rs",
           "name": "serve_op_record_answers_snapshotted_when_only_the_prune_failed",
-          "cfg": [
-            "all(test,unix)",
-            "target_os=\"macos\""
-          ]
+          "cfg": ["all(test,unix)", "target_os=\"macos\""]
         }
       ],
       "recovery": "the snapshot is reported as taken: record_op_snapshot returns Ok, its ledger row is written with the prune error in detail_json, serve_op_record answers snapshotted true and no unsnapshotted row is written; the failed eviction is logged at warn and the next snapshot's prune retries it",
@@ -522,9 +503,7 @@
         {
           "file": "src-tauri/src/engine/git_writer.rs",
           "name": "op_log_undo_restores_refs_atomically_via_cas_refuses_moved_ref_and_logs_before_after_refs",
-          "cfg": [
-            "all(test,unix)"
-          ]
+          "cfg": ["all(test,unix)"]
         }
       ],
       "recovery": "unknown: refs are restored while HEAD still names the old branch; a second undo would find the refs equal to the snapshot, not to the plan",
@@ -666,16 +645,12 @@
         {
           "file": "src-tauri/src/engine/object_quarantine_tests.rs",
           "name": "a_sweep_removes_only_old_directories_named_as_a_quarantine_names_them",
-          "cfg": [
-            "unix"
-          ]
+          "cfg": ["unix"]
         },
         {
           "file": "src-tauri/src/engine/object_quarantine_tests.rs",
           "name": "one_sweep_removes_a_bounded_number_and_the_next_continues",
-          "cfg": [
-            "unix"
-          ]
+          "cfg": ["unix"]
         }
       ],
       "recovery": "the next ObjectQuarantine::new sweeps directories older than an hour, bounded per sweep, and follows no symlink",
@@ -1022,9 +997,7 @@
         {
           "file": "src-tauri/src/engine/worktree.rs",
           "name": "a_failed_post_merge_hook_is_reported_after_a_completed_teardown",
-          "cfg": [
-            "unix"
-          ]
+          "cfg": ["unix"]
         }
       ],
       "recovery": "the call stays Ok with the teardown complete, and hook_error carries the hook's output",

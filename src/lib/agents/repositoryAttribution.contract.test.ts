@@ -43,8 +43,7 @@ describe("repository attribution contracts", () => {
     const violations = sites
       .filter(
         ({ body }) =>
-          !/(?:^|\n)\s*repoPath(?:\s*:|\s*,)/.test(body) ||
-          body.includes("$repoStore.currentPath"),
+          !/(?:^|\n)\s*repoPath(?:\s*:|\s*,)/.test(body) || body.includes("$repoStore.currentPath"),
       )
       .map(({ location }) => location);
     expect(violations).toEqual([]);
@@ -54,10 +53,7 @@ describe("repository attribution contracts", () => {
     const sites = callSites(/harnessStore\.recordVerdict\(([\s\S]*?)\);/g);
     expect(sites.length).toBeGreaterThan(0);
     const violations = sites
-      .filter(
-        ({ body }) =>
-          !body.includes(",") || body.includes("$repoStore.currentPath"),
-      )
+      .filter(({ body }) => !body.includes(",") || body.includes("$repoStore.currentPath"))
       .map(({ location }) => location);
     expect(violations).toEqual([]);
   });

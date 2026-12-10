@@ -133,7 +133,6 @@ const EMPTY_PULSE: FleetPulse = {
   dormant: [],
 };
 
-
 /**
  * The window the majority of readable rows agree on.
  *

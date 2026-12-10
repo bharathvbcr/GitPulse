@@ -29,15 +29,29 @@ export interface SettingsGroup {
 }
 
 export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
-  { section: "appearance", label: "Theme and wallpaper", settings: ["theme", "theme-gallery", "wallpaper", "theme-file"] },
-  { section: "appearance", label: "Brand mark", settings: ["appearance.logoStyle", "appearance.logoPalette"] },
+  {
+    section: "appearance",
+    label: "Theme and wallpaper",
+    settings: ["theme", "theme-gallery", "wallpaper", "theme-file"],
+  },
+  {
+    section: "appearance",
+    label: "Brand mark",
+    settings: ["appearance.logoStyle", "appearance.logoPalette"],
+  },
   { section: "appearance", label: "Colors", settings: ["accent"] },
   { section: "appearance", label: "Type", settings: ["ui-scale", "font-ui", "font-mono"] },
   { section: "appearance", label: "Shape", settings: ["corner-style"] },
   {
     section: "appearance",
     label: "Material",
-    settings: ["material-intensity", "float-blur", "background-field", "transparency", "native-glass"],
+    settings: [
+      "material-intensity",
+      "float-blur",
+      "background-field",
+      "transparency",
+      "native-glass",
+    ],
   },
   { section: "appearance", label: "Motion", settings: ["motion", "high-refresh"] },
   { section: "appearance", label: "Density", settings: ["density"] },
@@ -54,7 +68,11 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       "terminal-scrollback",
     ],
   },
-  { section: "appearance", label: "Interface", settings: ["timestamps", "branch-rows", "coach-marks", "walkthrough-replay"] },
+  {
+    section: "appearance",
+    label: "Interface",
+    settings: ["timestamps", "branch-rows", "coach-marks", "walkthrough-replay"],
+  },
 
   {
     section: "layout",
@@ -62,11 +80,20 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     settings: ["status-icon", "hide-dock", "status-icon-counts", "launch-at-login"],
   },
   { section: "layout", label: "Header", settings: ["header-labels", "diagnostics-button"] },
-  { section: "layout", label: "Status bar", settings: ["status-bar", "language-bar", "harness-badges"] },
+  {
+    section: "layout",
+    label: "Status bar",
+    settings: ["status-bar", "language-bar", "harness-badges"],
+  },
   {
     section: "layout",
     label: "Repository tabs",
-    settings: ["repo-tabs", "stack-worktree-tabs", "collapse-inactive-group-tabs", "collapse-inactive-include-shells"],
+    settings: [
+      "repo-tabs",
+      "stack-worktree-tabs",
+      "collapse-inactive-group-tabs",
+      "collapse-inactive-include-shells",
+    ],
   },
   { section: "layout", label: "Workspace frame & widgets", settings: ["workspace-chrome"] },
 
@@ -92,10 +119,18 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "graph", label: "Graph", settings: ["graph-width", "ref-scope"] },
   { section: "graph", label: "Authors", settings: ["graph-avatars", "github-avatars"] },
 
-  { section: "diff", label: "Opening a diff", settings: ["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"] },
+  {
+    section: "diff",
+    label: "Opening a diff",
+    settings: ["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"],
+  },
   { section: "diff", label: "Code display", settings: ["tab-width", "preferred-editor"] },
 
-  { section: "analysis", label: "When a repository opens", settings: ["auto-github-alerts", "auto-coverage"] },
+  {
+    section: "analysis",
+    label: "When a repository opens",
+    settings: ["auto-github-alerts", "auto-coverage"],
+  },
 
   { section: "agents", label: "Agent defaults", settings: ["agent-defaults", "agent-isolation"] },
   {
@@ -104,10 +139,22 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     settings: ["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads"],
   },
   { section: "agents", label: "Notifications", settings: ["session-alerts", "bell-asks"] },
-  { section: "agents", label: "Settings files and models", settings: ["agent-setting-sources", "agent-models"] },
+  {
+    section: "agents",
+    label: "Settings files and models",
+    settings: ["agent-setting-sources", "agent-models"],
+  },
   { section: "agents", label: "Custom launchers", settings: ["custom-launchers"] },
-  { section: "agents", label: "Import and support", settings: ["workspace-importer", "diagnostics-bundle", "crash-reports"] },
-  { section: "agents", label: "Manvi", settings: ["manvi-policy", "local-model-servers", "manvi-steward"] },
+  {
+    section: "agents",
+    label: "Import and support",
+    settings: ["workspace-importer", "diagnostics-bundle", "crash-reports"],
+  },
+  {
+    section: "agents",
+    label: "Manvi",
+    settings: ["manvi-policy", "local-model-servers", "manvi-steward"],
+  },
   { section: "agents", label: "On-device models", settings: ["apple-intelligence", "lappi"] },
   {
     section: "agents",
@@ -142,7 +189,12 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   {
     section: "awake",
     label: "Session and screen",
-    settings: ["awake-default-duration", "awake-auto-agents", "awake-keep-screen", "awake-tray-countdown"],
+    settings: [
+      "awake-default-duration",
+      "awake-auto-agents",
+      "awake-keep-screen",
+      "awake-tray-countdown",
+    ],
   },
   {
     section: "awake",
@@ -157,11 +209,19 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       "awake-app-nap",
     ],
   },
-  { section: "awake", label: "Battery and heat", settings: ["awake-battery-floors", "awake-thermal-rules"] },
+  {
+    section: "awake",
+    label: "Battery and heat",
+    settings: ["awake-battery-floors", "awake-thermal-rules"],
+  },
   { section: "awake", label: "Browser throttling", settings: ["awake-browser-throttling"] },
   { section: "awake", label: "iPhone Hotspot", settings: ["awake-hotspot"] },
 
-  { section: "updates", label: "Releases", settings: ["update-check", "update-betas", "update-now"] },
+  {
+    section: "updates",
+    label: "Releases",
+    settings: ["update-check", "update-betas", "update-now"],
+  },
 ];
 
 /** One group as the reader can see it right now: only the settings still on screen. */

@@ -16,8 +16,13 @@ function html(props: { testidPrefix: string; targets: SidebarFileOpenTarget[] })
 
 describe("ExplorerOpenTarget", () => {
   it("draws every target as a house segmented button, Auto included, with each host's testids", () => {
-    const body = html({ testidPrefix: "sidebar-explorer", targets: ["auto", "code", "tab", "split"] });
-    expect(body).toMatch(/class="gp-segmented[^"]*"[^>]*data-size="sm"[^>]*role="group"[^>]*aria-label="Open clicked files in"/);
+    const body = html({
+      testidPrefix: "sidebar-explorer",
+      targets: ["auto", "code", "tab", "split"],
+    });
+    expect(body).toMatch(
+      /class="gp-segmented[^"]*"[^>]*data-size="sm"[^>]*role="group"[^>]*aria-label="Open clicked files in"/,
+    );
     expect(body.match(/class="gp-seg-btn/g)?.length).toBe(4);
     for (const target of ["auto", "code", "tab", "split"]) {
       expect(body).toContain(`data-testid="sidebar-explorer-target-${target}"`);

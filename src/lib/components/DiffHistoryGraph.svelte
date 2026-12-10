@@ -251,7 +251,9 @@
     const row = rows[index];
     if (!row) return;
     cursor = index;
-    const action = resolveRowAction(row.id, armedBase, compareGesture, (id) => indexOfCommit(ids, id));
+    const action = resolveRowAction(row.id, armedBase, compareGesture, (id) =>
+      indexOfCommit(ids, id),
+    );
     switch (action.kind) {
       case "arm":
         armedPick = action.commitId;
@@ -542,7 +544,9 @@
       role="listbox"
       tabindex="0"
       aria-label="Commit history — Enter opens a commit, Shift+Enter starts a comparison"
-      aria-activedescendant={cursor >= 0 && rows[cursor] ? `${idPrefix}-${rows[cursor].id}` : undefined}
+      aria-activedescendant={cursor >= 0 && rows[cursor]
+        ? `${idPrefix}-${rows[cursor].id}`
+        : undefined}
       onscroll={onScroll}
       onkeydown={onKeydown}
       onfocus={onFocus}
@@ -550,7 +554,10 @@
       onpointerleave={onRowsLeave}
     >
       <div style="height: {rows.length * ROW}px; position: relative;">
-        <div class="absolute inset-x-0 top-0" style="transform: translate3d(0, {win.start * ROW}px, 0);">
+        <div
+          class="absolute inset-x-0 top-0"
+          style="transform: translate3d(0, {win.start * ROW}px, 0);"
+        >
           {#each visibleRows as row, i (row.id)}
             {@const index = win.start + i}
             {@const active = index === selectedIndex}
@@ -573,28 +580,34 @@
                 ? 'bg-accent/10 text-accent'
                 : isBase || armed
                   ? 'bg-accent/5 text-textPrimary'
-                  : 'text-textMuted hover:bg-surfaceHover'} {index === cursor ? 'ring-1 ring-inset ring-accent/40' : ''}"
+                  : 'text-textMuted hover:bg-surfaceHover'} {index === cursor
+                ? 'ring-1 ring-inset ring-accent/40'
+                : ''}"
               style="height: {ROW}px; padding-left: {gutter.width}px"
               onpointerenter={() => onRowEnter(index)}
               onclick={(event) => activate(index, event.shiftKey)}
             >
               {#if isBase || armed}
-                <span class="shrink-0 rounded bg-accent/15 px-1 font-mono text-micro text-accent">base</span>
+                <span class="shrink-0 rounded bg-accent/15 px-1 font-mono text-micro text-accent">
+                  base
+                </span>
               {/if}
               {#if refs.length > 0}
                 <span
                   class="gp-chip max-w-20 shrink-0 font-mono"
                   data-tone="neutral"
                   title={refs.map((ref) => ref.name).join(", ")}
-                >{refs[0].name}{refs.length > 1 ? ` +${refs.length - 1}` : ""}</span>
+                >
+                  {refs[0].name}{refs.length > 1 ? ` +${refs.length - 1}` : ""}
+                </span>
               {/if}
               <span class="min-w-0 flex-1 truncate">{commitLabel(row.summary)}</span>
               <!-- What the lanes and the card show, in words: the canvas is
                    aria-hidden, so a merge must not be a shape only. -->
               <span class="sr-only">
-                , {shortHash(row.id)} by {row.author_name || "unknown"}{row.is_merge ? ", merge commit" : ""}{active
-                  ? ", on screen"
-                  : ""}
+                , {shortHash(row.id)} by {row.author_name || "unknown"}{row.is_merge
+                  ? ", merge commit"
+                  : ""}{active ? ", on screen" : ""}
               </span>
               <span class="shrink-0 font-mono text-micro opacity-60 group-hover:hidden">
                 {$timestampFormat.text(row.timestamp)}
@@ -608,7 +621,9 @@
                   : armed
                     ? "Cancel the comparison"
                     : "Compare from this commit (Shift+click)"}
-                aria-label={armedBase && !armed ? "Compare with the first pick" : "Compare from this commit"}
+                aria-label={armedBase && !armed
+                  ? "Compare with the first pick"
+                  : "Compare from this commit"}
                 data-compare-button
                 onclick={(event) => {
                   event.stopPropagation();
@@ -624,8 +639,12 @@
 
       {#if loadError}
         <div class="flex items-center gap-2 px-2.5 py-1.5 text-meta text-warn" role="status">
-          <span class="min-w-0 flex-1 truncate" title={loadError}>Couldn't load older history. {loadError}</span>
-          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onLoadMore}>Try again</button>
+          <span class="min-w-0 flex-1 truncate" title={loadError}>
+            Couldn't load older history. {loadError}
+          </span>
+          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onLoadMore}>
+            Try again
+          </button>
         </div>
       {:else if loadingMore}
         <p class="px-2.5 py-1.5 text-meta text-textMuted" role="status">Loading older history…</p>
@@ -667,7 +686,10 @@
       {mainlineName}
       {hasMore}
     >
-      <div class="max-h-56 overflow-hidden px-3 pb-2.5 text-meta [overflow-wrap:anywhere]" data-card-details>
+      <div
+        class="max-h-56 overflow-hidden px-3 pb-2.5 text-meta [overflow-wrap:anywhere]"
+        data-card-details
+      >
         {#if !cardInfo || cardInfo.body.state === "loading"}
           <p class="text-textMuted">Reading the commit message…</p>
         {:else if cardInfo.body.state === "error"}
@@ -705,7 +727,9 @@
 
         <p class="mt-2 text-micro text-textMuted">
           {#if cardCompare}
-            Click to compare <span class="font-mono">{compareLabel(cardCompare.base, cardCompare.target)}</span>
+            Click to compare <span class="font-mono">
+              {compareLabel(cardCompare.base, cardCompare.target)}
+            </span>
           {:else}
             Click to open · Shift+click to compare
           {/if}

@@ -41,11 +41,19 @@
   /** Run ids the user closed the managed line for; in memory, like the agent rows. */
   let dismissedRuns = $state<ReadonlySet<string>>(new Set());
   let pendingDismissed = $state(false);
-  const unreconciled = $derived($sessionLedgerStore.reconcile_pending === true && !pendingDismissed);
-  const managedRuns = $derived($interruptedManagedStore.runs.filter((run) => !dismissedRuns.has(run.id)));
+  const unreconciled = $derived(
+    $sessionLedgerStore.reconcile_pending === true && !pendingDismissed,
+  );
+  const managedRuns = $derived(
+    $interruptedManagedStore.runs.filter((run) => !dismissedRuns.has(run.id)),
+  );
   const agentsVisible = $derived(hasUndismissedInterrupted(summary, dismissed));
-  const managedFailed = $derived($interruptedManagedStore.status === "failed" && managedRuns.length === 0 && !pendingDismissed);
-  const visible = $derived(agentsVisible || unreconciled || managedFailed || managedRuns.length > 0);
+  const managedFailed = $derived(
+    $interruptedManagedStore.status === "failed" && managedRuns.length === 0 && !pendingDismissed,
+  );
+  const visible = $derived(
+    agentsVisible || unreconciled || managedFailed || managedRuns.length > 0,
+  );
 
   onMount(() => {
     void refreshInterruptedManaged();
@@ -54,7 +62,10 @@
 
   function dismiss() {
     dismissed = new Set([...dismissed, ...summary.agents.map((offer) => offer.row_id)]);
-    dismissedRuns = new Set([...dismissedRuns, ...$interruptedManagedStore.runs.map((run) => run.id)]);
+    dismissedRuns = new Set([
+      ...dismissedRuns,
+      ...$interruptedManagedStore.runs.map((run) => run.id),
+    ]);
     pendingDismissed = true;
   }
 
@@ -63,7 +74,9 @@
     reopening = true;
     failedCount = 0;
     try {
-      const outcome = await reopenAllSessionLedgerOffers(summary.resumable, { delayMs: REOPEN_PACE_MS });
+      const outcome = await reopenAllSessionLedgerOffers(summary.resumable, {
+        delayMs: REOPEN_PACE_MS,
+      });
       failedCount = outcome.failed;
       const parts = [`Reopened ${outcome.reopened} agent${outcome.reopened === 1 ? "" : "s"}.`];
       if (outcome.failed > 0) parts.push(`${outcome.failed} could not be reopened; see Review.`);
@@ -102,7 +115,9 @@
 {#if visible}
   <div
     class="gp-notice flex items-center justify-between gap-2 flex-wrap mx-2 mt-1"
-    data-tone={(agentsVisible && summary.resumable.length > 0) || managedRuns.length > 0 ? "warn" : "unknown"}
+    data-tone={(agentsVisible && summary.resumable.length > 0) || managedRuns.length > 0
+      ? "warn"
+      : "unknown"}
     role="region"
     aria-label="Interrupted agent sessions"
     data-testid="interrupted-agents-notice"
@@ -122,10 +137,18 @@
         </span>
       {/if}
       {#if managedFailed}
-        <span class="text-textMuted" data-tone="unknown" data-testid="interrupted-managed-unread">Waylode couldn't check whether managed agents were interrupted.</span>
+        <span class="text-textMuted" data-tone="unknown" data-testid="interrupted-managed-unread">
+          Waylode couldn't check whether managed agents were interrupted.
+        </span>
       {/if}
       {#if unreconciled}
-        <span class="text-textMuted" data-tone="unknown" data-testid="interrupted-unreconciled-text">{LEDGER_UNRECONCILED_TEXT}</span>
+        <span
+          class="text-textMuted"
+          data-tone="unknown"
+          data-testid="interrupted-unreconciled-text"
+        >
+          {LEDGER_UNRECONCILED_TEXT}
+        </span>
       {/if}
     </div>
     <div class="flex items-center gap-1 shrink-0">
@@ -153,7 +176,13 @@
         </button>
       {/if}
       {#if agentsVisible}
-        <button type="button" class="gp-btn" data-size="sm" data-testid="interrupted-agents-review" onclick={() => void review()}>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          data-testid="interrupted-agents-review"
+          onclick={() => void review()}
+        >
           Review
         </button>
       {/if}

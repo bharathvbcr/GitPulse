@@ -21,7 +21,14 @@ export type { ReleaseInfo };
  * - `unknown` is everything the rule does not name, including a payload that
  *   carried no outcome at all.
  */
-export const RUN_OUTCOMES = ["in_flight", "passed", "failed", "cancelled", "needs_person", "unknown"] as const;
+export const RUN_OUTCOMES = [
+  "in_flight",
+  "passed",
+  "failed",
+  "cancelled",
+  "needs_person",
+  "unknown",
+] as const;
 export type RunOutcome = (typeof RUN_OUTCOMES)[number];
 
 /** A wire value as an outcome; anything this build does not name is `unknown`, never a verdict. */
@@ -242,7 +249,13 @@ export type PrMergeMethod = "merge" | "squash" | "rebase";
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
-  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
+  | {
+      kind: "merge";
+      number: number;
+      method: PrMergeMethod;
+      delete_branch: boolean;
+      head_oid: string;
+    };
 
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`

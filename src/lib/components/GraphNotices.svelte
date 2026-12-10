@@ -49,15 +49,13 @@
 </script>
 
 {#if notices.length > 0}
-  <div
-    class="shrink-0 px-3 py-1 text-meta text-textMuted"
-    data-testid="graph-notices"
-  >
+  <div class="shrink-0 px-3 py-1 text-meta text-textMuted" data-testid="graph-notices">
     <div class="flex items-center gap-1.5">
       <EyeOff size={11} class="shrink-0 opacity-70" />
       {#if many}
         <button
-          class="gp-icon-btn shrink-0" data-size="sm"
+          class="gp-icon-btn shrink-0"
+          data-size="sm"
           aria-expanded={expanded}
           aria-label={expanded ? "Collapse notices" : "Expand notices"}
           onclick={() => (expanded = !expanded)}
@@ -76,7 +74,9 @@
         <span class="shrink-0 opacity-80">{summary.overflow}</span>
       {/if}
       <button
-        class="gp-btn shrink-0" data-variant="ghost" data-size="sm"
+        class="gp-btn shrink-0"
+        data-variant="ghost"
+        data-size="sm"
         onclick={() => window.dispatchEvent(new CustomEvent("gitpulse:settings"))}
       >
         Settings

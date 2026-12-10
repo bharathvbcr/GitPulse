@@ -21,7 +21,9 @@ export async function setThemeAndLand(
   const started = performance.now();
   while (!root.classList.contains(theme) || root.classList.contains(other)) {
     if (performance.now() - started > deadlineMs) {
-      throw new Error(`theme "${theme}" did not land within ${deadlineMs} ms: root classes "${root.className}"`);
+      throw new Error(
+        `theme "${theme}" did not land within ${deadlineMs} ms: root classes "${root.className}"`,
+      );
     }
     await new Promise((resolve) => setTimeout(resolve, 16));
   }

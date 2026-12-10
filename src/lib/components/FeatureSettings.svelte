@@ -55,7 +55,11 @@
   const entries = $derived(FEATURE_CATALOG.filter((entry) => entry.kind === KIND[group]));
   const pinned = $derived(
     PINNED_FEATURES.filter((entry) =>
-      group === "views" ? entry.id.startsWith("view:") : group === "sections" ? entry.id.startsWith("section:") : false,
+      group === "views"
+        ? entry.id.startsWith("view:")
+        : group === "sections"
+          ? entry.id.startsWith("section:")
+          : false,
     ),
   );
   const features = $derived($featureStore);
@@ -77,8 +81,8 @@
 
 {#if features.unreadable}
   <p class="text-micro text-warning" role="alert">
-    The features block in tools.json couldn't be read, so everything is on and changes are
-    refused until it is fixed or removed.{features.error ? ` ${features.error}` : ""}
+    The features block in tools.json couldn't be read, so everything is on and changes are refused
+    until it is fixed or removed.{features.error ? ` ${features.error}` : ""}
   </p>
 {:else if features.error}
   <p class="text-micro text-warning" role="alert">{features.error}</p>
@@ -99,7 +103,9 @@
   {#each pinned as entry (entry.id)}
     <div data-feature-id={entry.id} data-locked="true">
       <Checkbox
-        label={entry.id.startsWith("view:") ? "Work" : entry.id.replace("section:", "").replace(":", " → ")}
+        label={entry.id.startsWith("view:")
+          ? "Work"
+          : entry.id.replace("section:", "").replace(":", " → ")}
         description={`Always on. ${entry.reason}`}
         checked={true}
         disabled={true}

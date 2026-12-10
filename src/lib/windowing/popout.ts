@@ -27,7 +27,11 @@ export function parsePopoutQuery(search: string): PopoutTarget | null {
   return { kind: rawKind, repoPath };
 }
 
-export function buildPopoutUrl(kind: PopoutKind, repoPath: string | null, baseHref?: string): string {
+export function buildPopoutUrl(
+  kind: PopoutKind,
+  repoPath: string | null,
+  baseHref?: string,
+): string {
   const origin =
     baseHref ??
     (typeof window !== "undefined" && window.location?.href

@@ -14,7 +14,10 @@
    * A dialog guarding unsaved or in-flight work passes `dismissable={false}`
    * and keeps its own Cancel button as the only way out.
    */
-  export function closesOnKey(event: { key: string; isComposing?: boolean; keyCode?: number }, dismissable: boolean): boolean {
+  export function closesOnKey(
+    event: { key: string; isComposing?: boolean; keyCode?: number },
+    dismissable: boolean,
+  ): boolean {
     return dismissable && isDialogEscape(event);
   }
 
@@ -26,9 +29,10 @@
    * Enter dismiss it, so look in the body, then the footer, and fall back to
    * the card itself.
    */
-  export function preferredFocus<E extends FocusableProbe, C extends { querySelector(selectors: string): Region<E> | null }>(
-    card: C,
-  ): E | C {
+  export function preferredFocus<
+    E extends FocusableProbe,
+    C extends { querySelector(selectors: string): Region<E> | null },
+  >(card: C): E | C {
     for (const part of ["[data-dialog-body]", "[data-dialog-footer]"]) {
       const region = card.querySelector(part);
       const first = region ? enumerateFocusables(region)[0] : undefined;
@@ -164,9 +168,7 @@
   }
 
   const sheetRadius = $derived(
-    edge === "left"
-      ? "0 var(--gp-r-xl) var(--gp-r-xl) 0"
-      : "var(--gp-r-xl) 0 0 var(--gp-r-xl)",
+    edge === "left" ? "0 var(--gp-r-xl) var(--gp-r-xl) 0" : "var(--gp-r-xl) 0 0 var(--gp-r-xl)",
   );
 </script>
 
@@ -219,7 +221,8 @@
         onkeydown={onKeydown}
         in:scale|global={cardScale()}
         out:scale|global={cardScaleOut()}
-        class="gp-card gp-gpu flex max-h-[85vh] w-full select-text flex-col overflow-hidden shadow-float {size === 'lg'
+        class="gp-card gp-gpu flex max-h-[85vh] w-full select-text flex-col overflow-hidden shadow-float {size ===
+        'lg'
           ? 'max-w-180'
           : 'max-w-120'}"
         style="border-radius: var(--gp-r-xl); --gp-r-outer: var(--gp-r-xl);"
@@ -236,7 +239,13 @@
       {#if typeof title === "string"}{title}{:else}{@render title()}{/if}
     </h2>
     {#if dismissable}
-      <button type="button" class="gp-icon-btn -mr-1.5 -mt-1 shrink-0" data-size="md" aria-label="Close" onclick={close}>
+      <button
+        type="button"
+        class="gp-icon-btn -mr-1.5 -mt-1 shrink-0"
+        data-size="md"
+        aria-label="Close"
+        onclick={close}
+      >
         <X size={16} />
       </button>
     {/if}

@@ -26,10 +26,18 @@
     busy?: string | null;
     /** The approvals have not been read yet (not the same as "couldn't be read"). */
     pending?: boolean;
-    onGrant: (runnerId: string, tier: ApprovalTier, remotePath: string | null) => void | Promise<void>;
+    onGrant: (
+      runnerId: string,
+      tier: ApprovalTier,
+      remotePath: string | null,
+    ) => void | Promise<void>;
     onRevoke: (approvalId: string) => void | Promise<void>;
     /** `account`: the named sign-in account to hand over, null for the unnamed token. */
-    onToggleSignin: (approvalId: string, enabled: boolean, account: string | null) => void | Promise<void>;
+    onToggleSignin: (
+      approvalId: string,
+      enabled: boolean,
+      account: string | null,
+    ) => void | Promise<void>;
     /** `account`: the name to save the token under, null for the unnamed token. */
     onSaveToken: (token: string, account: string | null) => void | Promise<void>;
     onRemoveToken: (account: string | null) => void | Promise<void>;
@@ -43,11 +51,15 @@
   let pickedAccount = $state<Record<string, string>>({});
 
   const namedAccounts = $derived(list?.signin_accounts ?? []);
-  const tokenAccountError = $derived(tokenAccount.trim() ? signinAccountNameError(tokenAccount) : null);
+  const tokenAccountError = $derived(
+    tokenAccount.trim() ? signinAccountNameError(tokenAccount) : null,
+  );
 
   /** The account a row shows: the one in use while the switch is on, else the one picked for turning it on. */
   function rowAccount(approval: ApprovalView): string {
-    return approval.use_mac_signin ? (approval.mac_signin_account ?? "") : (pickedAccount[approval.id] ?? "");
+    return approval.use_mac_signin
+      ? (approval.mac_signin_account ?? "")
+      : (pickedAccount[approval.id] ?? "");
   }
 
   function pickAccount(approval: ApprovalView, value: string) {
@@ -84,41 +96,64 @@
     <span>Approved hosts &amp; Mac sign-in</span>
   </h4>
   <p class="text-micro text-textMuted">
-    A host or folder must be approved here, on this computer, before a session starts on it. Waylode asks you in a
-    dialog on this computer each time. Nothing else can grant or revoke an approval.
+    A host or folder must be approved here, on this computer, before a session starts on it. Waylode
+    asks you in a dialog on this computer each time. Nothing else can grant or revoke an approval.
   </p>
 
   {#if list === null && pending}
     <p class="text-meta text-textMuted" data-testid="approvals-pending">Reading approvals…</p>
   {:else if list === null}
-    <p class="text-meta text-textMuted" data-testid="approvals-unavailable">Approvals couldn't be read.</p>
+    <p class="text-meta text-textMuted" data-testid="approvals-unavailable">
+      Approvals couldn't be read.
+    </p>
   {:else}
     {#if list.truncated || list.refused > 0}
-      <div class="gp-notice text-meta" data-tone="warn" role="status" data-testid="approvals-partial">
+      <div
+        class="gp-notice text-meta"
+        data-tone="warn"
+        role="status"
+        data-testid="approvals-partial"
+      >
         {#if list.truncated}This is not every approval: there are more than are read at once.{/if}
         {#if list.refused > 0}
-          {list.refused} entr{list.refused === 1 ? "y" : "ies"} in the approvals folder couldn't be used and
+          {list.refused} entr{list.refused === 1 ? "y" : "ies"} in the approvals folder couldn't be used
+          and
           {list.refused === 1 ? "is" : "are"} not shown.
         {/if}
       </div>
     {/if}
 
     {#if list.approvals.length === 0}
-      <p class="text-meta text-textMuted" data-testid="approvals-empty">No host or folder is approved yet.</p>
+      <p class="text-meta text-textMuted" data-testid="approvals-empty">
+        No host or folder is approved yet.
+      </p>
     {:else}
       <ul class="flex flex-col gap-2">
         {#each list.approvals as approval (approval.id)}
-          <li class="gp-card p-2.5 flex flex-col gap-1.5 bg-background/40" data-testid="approval-row">
+          <li
+            class="gp-card p-2.5 flex flex-col gap-1.5 bg-background/40"
+            data-testid="approval-row"
+          >
             <div class="flex items-center justify-between gap-2 flex-wrap">
               <div class="min-w-0">
                 <div class="text-xs font-medium text-textPrimary truncate">
                   {approval.runner_label}
-                  <span class="gp-chip ml-1" data-tone="neutral">{approval.tier === "host" ? "Host" : "Folder"}</span>
-                  <span class="gp-chip ml-1" data-tone={approval.status === "valid" ? "ok" : "warn"} data-testid="approval-status">
-                    {approval.status === "valid" ? "valid" : "unverified (host not readable just now)"}
+                  <span class="gp-chip ml-1" data-tone="neutral">
+                    {approval.tier === "host" ? "Host" : "Folder"}
+                  </span>
+                  <span
+                    class="gp-chip ml-1"
+                    data-tone={approval.status === "valid" ? "ok" : "warn"}
+                    data-testid="approval-status"
+                  >
+                    {approval.status === "valid"
+                      ? "valid"
+                      : "unverified (host not readable just now)"}
                   </span>
                   {#if approval.mac_signin_label}
-                    <span class="gp-chip ml-1" data-tone="warn" data-testid="approval-signin-label">{approval.mac_signin_label}</span>
+                    <span class="gp-chip ml-1" data-tone="warn" data-testid="approval-signin-label">
+                      {approval.mac_signin_label}
+                    </span>
                   {/if}
                 </div>
                 <div class="text-micro text-textMuted font-mono truncate">
@@ -141,7 +176,12 @@
                 label="Use my Mac's Claude sign-in on this host"
                 checked={approval.use_mac_signin}
                 disabled={busy === `signin:${approval.id}`}
-                onchange={(next) => void onToggleSignin(approval.id, next, next ? rowAccount(approval) || null : null)}
+                onchange={(next) =>
+                  void onToggleSignin(
+                    approval.id,
+                    next,
+                    next ? rowAccount(approval) || null : null,
+                  )}
               />
               {#if namedAccounts.length > 0}
                 <select
@@ -168,7 +208,9 @@
       <ul class="text-micro text-textMuted flex flex-col gap-0.5" data-testid="approvals-ended">
         {#each list.ended as ended (ended.id)}
           <li>
-            Ended: <span class="font-mono">{ended.remote_path}</span> ({ENDED_REASON[ended.reason] ?? ended.reason})
+            Ended: <span class="font-mono">{ended.remote_path}</span> ({ENDED_REASON[
+              ended.reason
+            ] ?? ended.reason})
           </li>
         {/each}
       </ul>
@@ -179,12 +221,21 @@
     class="gp-card p-3 flex flex-col gap-2 bg-background/60"
     onsubmit={(event) => {
       event.preventDefault();
-      void onGrant(selectedRunner, grantFolder.trim() ? "folder" : "host", grantFolder.trim() || null);
+      void onGrant(
+        selectedRunner,
+        grantFolder.trim() ? "folder" : "host",
+        grantFolder.trim() || null,
+      );
     }}
   >
     <div class="gp-label">Approve a host or folder</div>
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-      <select class="gp-select" bind:value={grantRunnerId} aria-label="Runner to approve" data-testid="approval-runner-select">
+      <select
+        class="gp-select"
+        bind:value={grantRunnerId}
+        aria-label="Runner to approve"
+        data-testid="approval-runner-select"
+      >
         {#each runners as runner (runner.id)}
           <option value={runner.id}>{runner.label} ({runner.alias})</option>
         {/each}
@@ -212,19 +263,25 @@
     </div>
   </form>
 
-  <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={submitToken} data-testid="signin-token-form">
+  <form
+    class="gp-card p-3 flex flex-col gap-2 bg-background/60"
+    onsubmit={submitToken}
+    data-testid="signin-token-form"
+  >
     <div class="gp-label">Mac sign-in token</div>
     <p class="text-micro text-textMuted">
-      Run <code class="font-mono">claude setup-token</code> in your own terminal and paste the result here. For a host
-      with the switch above on, Waylode hands that token to the Claude agent it starts there, once, through a pipe,
-      never on a command line. Claude Code can strip it from the commands the agent runs (its subprocess scrub, one
-      layer and not a guarantee), but other processes running as you on that host, or a compromised host, can still
-      take it. It lasts a year and the provider documents no way to revoke it.
+      Run <code class="font-mono">claude setup-token</code> in your own terminal and paste the result
+      here. For a host with the switch above on, Waylode hands that token to the Claude agent it starts
+      there, once, through a pipe, never on a command line. Claude Code can strip it from the commands
+      the agent runs (its subprocess scrub, one layer and not a guarantee), but other processes running
+      as you on that host, or a compromised host, can still take it. It lasts a year and the provider
+      documents no way to revoke it.
     </p>
     <p class="text-micro text-textMuted">
-      On a Mac the token is an app-owned login-Keychain item that Waylode creates and reads itself, not through
-      <code class="font-mono">/usr/bin/security</code>, so the Keychain asks you before any other process reads it. The
-      saved Claude API key is stored the same way.
+      On a Mac the token is an app-owned login-Keychain item that Waylode creates and reads itself,
+      not through
+      <code class="font-mono">/usr/bin/security</code>, so the Keychain asks you before any other
+      process reads it. The saved Claude API key is stored the same way.
     </p>
     <div class="flex items-center gap-2">
       <input
@@ -260,12 +317,15 @@
       </button>
     </div>
     {#if tokenAccountError}
-      <p class="text-micro text-danger" role="alert" data-testid="signin-token-account-error">{tokenAccountError}</p>
+      <p class="text-micro text-danger" role="alert" data-testid="signin-token-account-error">
+        {tokenAccountError}
+      </p>
     {/if}
     <p class="text-micro text-textMuted">
-      Give each Claude account its own name (for example <code class="font-mono">work</code>) to keep several; leave the
-      name blank for the unnamed token. Each host above uses the account picked beside its switch; a session can
-      pick another saved account when it starts, and Waylode asks you to confirm it each time.
+      Give each Claude account its own name (for example <code class="font-mono">work</code>) to
+      keep several; leave the name blank for the unnamed token. Each host above uses the account
+      picked beside its switch; a session can pick another saved account when it starts, and Waylode
+      asks you to confirm it each time.
     </p>
     <ul class="flex flex-col gap-1" data-testid="signin-accounts">
       <li class="flex items-center justify-between gap-2">
@@ -286,7 +346,9 @@
       {#each namedAccounts as account (account.name)}
         <li class="flex items-center justify-between gap-2" data-testid="signin-account-row">
           <span class="text-micro text-textMuted">
-            <span class="font-mono text-textPrimary">{account.name}</span> · {tokenSavedLabel(account.saved)}
+            <span class="font-mono text-textPrimary">{account.name}</span> · {tokenSavedLabel(
+              account.saved,
+            )}
           </span>
           <button
             type="button"

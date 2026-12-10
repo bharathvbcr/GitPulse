@@ -130,10 +130,7 @@
     type DocsSearchHit,
     type DocsStatus,
   } from "../docs/client";
-  import {
-    DOCS_SEARCH_DEFAULT_LIMIT,
-    docGraphToLoad,
-  } from "../docs/docGraphPayload";
+  import { DOCS_SEARCH_DEFAULT_LIMIT, docGraphToLoad } from "../docs/docGraphPayload";
   import {
     brokenLinksHonesty,
     brokenLinksSection,
@@ -149,10 +146,7 @@
   import ScrollCue from "./ScrollCue.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { openSetupWizard } from "../tools/onboardingStore";
-  import {
-    classifyMapFailure,
-    mapFailureMessage,
-  } from "../tools/externalTools";
+  import { classifyMapFailure, mapFailureMessage } from "../tools/externalTools";
 
   const macos = isMacOS();
   // Same glass pill the header's section tabs glide. Labels stay put.
@@ -169,43 +163,56 @@
    * `counts.nodes_truncated` the same way. Freshness comes from `cmd_devmap_status`.
    */
 
-  type MapView =
-    | "navigator"
-    | "files"
-    | "symbols"
-    | "subsystems"
-    | "docs"
-    | "docgraph"
-    | "links";
+  type MapView = "navigator" | "files" | "symbols" | "subsystems" | "docs" | "docgraph" | "links";
 
   const MAP_VIEWS: ReadonlyArray<{ id: MapView; label: string; title?: string }> = [
     { id: "navigator", label: "Navigator" },
     // These titles are written for someone new to the map: the tab tooltip and
     // the canvas's "About this view" hint both show them (one copy).
-    { id: "files", label: "Files", title: [
-      "How your files depend on each other.",
-      "Each dot is a file, coloured by language; a line means one file imports another. " +
-        "Large repositories show only the most connected files — the count line says how many.",
-      "Click a file to see its connections; double-click to open it.",
-    ].join("\n") },
-    { id: "symbols", label: "Symbols", title: [
-      "How functions, types and other symbols use each other.",
-      "Each dot is a symbol, coloured by language; a line means one calls or references another. " +
-        "Large repositories show only the most connected symbols — the count line says how many.",
-      "Click a symbol to see its connections; double-click to open its file.",
-    ].join("\n") },
-    { id: "subsystems", label: "Subsystems", title: [
-      "The big picture: the main areas of the code and how they connect.",
-      "Each dot is a subsystem (a folder-level area); " +
-        "a line joins areas whose code depends on each other. Not every folder is a subsystem.",
-      "Click a subsystem to see what it connects to.",
-    ].join("\n") },
-    { id: "docgraph", label: "Doc graph", title: [
-      "How your Markdown documents link to each other.",
-      "Each dot is a document; a line means one links to another.",
-    ].join("\n") },
+    {
+      id: "files",
+      label: "Files",
+      title: [
+        "How your files depend on each other.",
+        "Each dot is a file, coloured by language; a line means one file imports another. " +
+          "Large repositories show only the most connected files — the count line says how many.",
+        "Click a file to see its connections; double-click to open it.",
+      ].join("\n"),
+    },
+    {
+      id: "symbols",
+      label: "Symbols",
+      title: [
+        "How functions, types and other symbols use each other.",
+        "Each dot is a symbol, coloured by language; a line means one calls or references another. " +
+          "Large repositories show only the most connected symbols — the count line says how many.",
+        "Click a symbol to see its connections; double-click to open its file.",
+      ].join("\n"),
+    },
+    {
+      id: "subsystems",
+      label: "Subsystems",
+      title: [
+        "The big picture: the main areas of the code and how they connect.",
+        "Each dot is a subsystem (a folder-level area); " +
+          "a line joins areas whose code depends on each other. Not every folder is a subsystem.",
+        "Click a subsystem to see what it connects to.",
+      ].join("\n"),
+    },
+    {
+      id: "docgraph",
+      label: "Doc graph",
+      title: [
+        "How your Markdown documents link to each other.",
+        "Each dot is a document; a line means one links to another.",
+      ].join("\n"),
+    },
     { id: "docs", label: "Docs", title: "Repository markdown search and broken links" },
-    { id: "links", label: "Links", title: "Cross-repository import link candidates from the workspace registry" },
+    {
+      id: "links",
+      label: "Links",
+      title: "Cross-repository import link candidates from the workspace registry",
+    },
   ];
 
   const CODE_GRAPH_VIEWS = new Set<MapView>(["files", "symbols", "subsystems", "docgraph"]);
@@ -232,13 +239,29 @@
    * repository changes, and (for the hits) when a new search answers.
    */
   type PreviewList =
-    | "important" | "entry" | "critical" | "tests" | "neighbors"
-    | "unwired" | "deadSymbols" | "unreachable"
-    | "hits" | "broken" | "links";
+    | "important"
+    | "entry"
+    | "critical"
+    | "tests"
+    | "neighbors"
+    | "unwired"
+    | "deadSymbols"
+    | "unreachable"
+    | "hits"
+    | "broken"
+    | "links";
   const collapsedLists = (): Record<PreviewList, boolean> => ({
-    important: false, entry: false, critical: false, tests: false, neighbors: false,
-    unwired: false, deadSymbols: false, unreachable: false,
-    hits: false, broken: false, links: false,
+    important: false,
+    entry: false,
+    critical: false,
+    tests: false,
+    neighbors: false,
+    unwired: false,
+    deadSymbols: false,
+    unreachable: false,
+    hits: false,
+    broken: false,
+    links: false,
   });
   let expandedLists = $state<Record<PreviewList, boolean>>(collapsedLists());
 
@@ -290,7 +313,7 @@
   let linksLoading = $state(false);
   let linksError = $state<string | null>(null);
 
-  const map = $derived(load?.available ? load.map ?? null : null);
+  const map = $derived(load?.available ? (load.map ?? null) : null);
   const statusPayload = $derived(
     (cliStatus?.available ? cliStatus.status : null) as DevmapStatusPayload | null,
   );
@@ -359,7 +382,10 @@
    * the pause ends or Build is pressed.
    */
   function indexPausedText(reason: string | null): string {
-    return boundStrip(reason) ?? "Index too slow: automatic indexing is paused. Press Build to index now.";
+    return (
+      boundStrip(reason) ??
+      "Index too slow: automatic indexing is paused. Press Build to index now."
+    );
   }
   const indexPaused = $derived.by((): string | null => {
     if (!currentRepo || !load?.available) return null;
@@ -367,8 +393,12 @@
     return snapshot?.phase === "paused" ? indexPausedText(snapshot.reason) : null;
   });
   // A deferred probe did not run, so the tool is not known to be absent.
-  const cliKnownAbsent = $derived(cliStatus != null && !cliStatus.available && !isStatusDeferred(cliStatus));
-  const deferredStatus = $derived(isStatusDeferred(cliStatus) ? deferredStripText(cliStatus.deferral) : null);
+  const cliKnownAbsent = $derived(
+    cliStatus != null && !cliStatus.available && !isStatusDeferred(cliStatus),
+  );
+  const deferredStatus = $derived(
+    isStatusDeferred(cliStatus) ? deferredStripText(cliStatus.deferral) : null,
+  );
   const areaRows = $derived(map ? buildAreaTree(map.subsystems) : []);
   const filtering = $derived(treeFilter.trim() !== "");
   const treeCollapsed = $derived(filtering ? NO_KEYS : collapsed);
@@ -401,7 +431,8 @@
   const unavailableAnalyses = $derived(
     map
       ? Object.entries(map.liveness_meta?.unavailable ?? {}).filter(
-          ([name]) => !(name === "unreachable_files" && map.liveness_unreachable_unreliable === true),
+          ([name]) =>
+            !(name === "unreachable_files" && map.liveness_unreachable_unreliable === true),
         )
       : [],
   );
@@ -409,38 +440,44 @@
     const reason = statusPayload?.degraded_reason;
     return typeof reason === "string" && reason.trim() !== "" ? boundStrip(reason) : null;
   });
-  const overviewStats = $derived.by((): ReadonlyArray<{ label: string; value: string; title: string }> => {
-    if (!map) return [];
-    const meta = map.liveness_meta;
-    const stat = (label: string, cap: RepoMapCapMeta) => {
-      const value = formatCap(cap.shown, cap.total, cap.truncated);
-      const capped = cap.truncated || cap.shown < cap.total;
-      return {
-        label,
-        value,
-        title: capped ? `${label}: ${cap.shown} shown of ${cap.total}. The index caps what it lists.` : `${label}: ${value}`,
+  const overviewStats = $derived.by(
+    (): ReadonlyArray<{ label: string; value: string; title: string }> => {
+      if (!map) return [];
+      const meta = map.liveness_meta;
+      const stat = (label: string, cap: RepoMapCapMeta) => {
+        const value = formatCap(cap.shown, cap.total, cap.truncated);
+        const capped = cap.truncated || cap.shown < cap.total;
+        return {
+          label,
+          value,
+          title: capped
+            ? `${label}: ${cap.shown} shown of ${cap.total}. The index caps what it lists.`
+            : `${label}: ${value}`,
+        };
       };
-    };
-    const languages = map.languages ?? [];
-    const languageList = languages.length > 0 ? languages.join(", ") : "None listed";
-    return [
-      stat("Subsystems", meta.subsystems),
-      stat("Entry roots", meta.entry_roots),
-      stat("Important files", meta.important_files),
-      stat("Unwired candidates", meta.unwired),
-      stat("Dead symbol candidates", meta.dead_symbol),
-      { label: "Languages", value: languageList, title: languageList },
-    ];
-  });
+      const languages = map.languages ?? [];
+      const languageList = languages.length > 0 ? languages.join(", ") : "None listed";
+      return [
+        stat("Subsystems", meta.subsystems),
+        stat("Entry roots", meta.entry_roots),
+        stat("Important files", meta.important_files),
+        stat("Unwired candidates", meta.unwired),
+        stat("Dead symbol candidates", meta.dead_symbol),
+        { label: "Languages", value: languageList, title: languageList },
+      ];
+    },
+  );
   const docsHonesty = $derived(docsStatusHonesty(docsStatus));
   const searchHonesty = $derived(docsSearchHonesty(docsHits, DOCS_SEARCH_DEFAULT_LIMIT));
   const brokenDisplay = $derived(brokenLinksHonesty(brokenLinks, BROKEN_LINKS_DISPLAY_CAP));
-  const searchPrompt = $derived(docsSearchPrompt(docsQuery, searchedQuery, docsHits.length, docsSearching, docsError !== null));
+  const searchPrompt = $derived(
+    docsSearchPrompt(docsQuery, searchedQuery, docsHits.length, docsSearching, docsError !== null),
+  );
   const hitsStale = $derived(docsHitsStale(docsQuery, searchedQuery, docsHits.length));
   const brokenSection = $derived(
     brokenLinksSection({ loading: brokenLoading, error: brokenError, links: brokenLinks }),
   );
-  const linksHonesty =$derived(linkCandidatesHonesty(linkResult));
+  const linksHonesty = $derived(linkCandidatesHonesty(linkResult));
 
   const currentRepo = $derived($currentRepoPath);
   const indexSnapshots = liveIndex.snapshots;
@@ -476,7 +513,16 @@
   const copyRequests = trackedRequests("copy-logs");
 
   function cancelRequests() {
-    for (const requests of [mapRequests, graphRequests, docsRequests, searchRequests, linkRequests, buildRequests, copyRequests]) requests.next();
+    for (const requests of [
+      mapRequests,
+      graphRequests,
+      docsRequests,
+      searchRequests,
+      linkRequests,
+      buildRequests,
+      copyRequests,
+    ])
+      requests.next();
   }
   onDestroy(cancelRequests);
   onDestroy(() => {
@@ -492,7 +538,8 @@
     untrack(() => {
       if (path && path === observedRepo) {
         if (index && index !== observedIndex) void reload(path);
-        else if (content !== observedContent && (mapView === "docs" || mapView === "docgraph")) reloadView(path, mapView);
+        else if (content !== observedContent && (mapView === "docs" || mapView === "docgraph"))
+          reloadView(path, mapView);
       }
       observedRepo = path;
       observedIndex = index;
@@ -501,7 +548,10 @@
   });
 
   function reportMapFailure(operation: string, repo: string, error: unknown): string {
-    return reportPanelError("code-map", `Operation: ${operation}\nRepository: ${repo}\n${formatError(error)}`);
+    return reportPanelError(
+      "code-map",
+      `Operation: ${operation}\nRepository: ${repo}\n${formatError(error)}`,
+    );
   }
 
   async function reload(path?: string, refreshView = true) {
@@ -547,7 +597,8 @@
     graphLoading = true;
     const request = graphRequests.next();
     const view = mapView;
-    const live = () => graphRequests.isCurrent(request) && currentRepo === repoPath && mapView === view;
+    const live = () =>
+      graphRequests.isCurrent(request) && currentRepo === repoPath && mapView === view;
     try {
       let result: GraphVizLoad;
       if (view === "files") {
@@ -568,11 +619,7 @@
         available: false,
         reason: reportMapFailure(view, repoPath, err),
         kind:
-          view === "subsystems"
-            ? "map_preview"
-            : view === "docgraph"
-              ? "doc_graph"
-              : "code_graph",
+          view === "subsystems" ? "map_preview" : view === "docgraph" ? "doc_graph" : "code_graph",
         payload: null,
       };
     } finally {
@@ -584,7 +631,8 @@
     const repoPath = path ?? $repoStore.currentPath;
     if (!repoPath) return;
     const request = docsRequests.next();
-    const live = () => docsRequests.isCurrent(request) && currentRepo === repoPath && mapView === "docs";
+    const live = () =>
+      docsRequests.isCurrent(request) && currentRepo === repoPath && mapView === "docs";
     brokenError = null;
     brokenLoading = true;
     let statusCommitted = false;
@@ -623,7 +671,11 @@
     }
     docsSearching = true;
     docsError = null;
-    const live = () => searchRequests.isCurrent(request) && currentRepo === repoPath && docsQuery.trim() === q && mapView === "docs";
+    const live = () =>
+      searchRequests.isCurrent(request) &&
+      currentRepo === repoPath &&
+      docsQuery.trim() === q &&
+      mapView === "docs";
     try {
       const hits = await docsSearch(repoPath, q, DOCS_SEARCH_DEFAULT_LIMIT);
       if (live()) {
@@ -656,7 +708,8 @@
     linksLoading = true;
     linksError = null;
     const request = linkRequests.next();
-    const live = () => linkRequests.isCurrent(request) && currentRepo === registryRoot && mapView === "links";
+    const live = () =>
+      linkRequests.isCurrent(request) && currentRepo === registryRoot && mapView === "links";
     try {
       const result = await getWorkspaceLinkCandidates(registryRoot);
       if (!live()) return;
@@ -699,11 +752,18 @@
     clearNote();
     errorMsg = null;
     try {
-      const outcome = kind === "build" ? await buildDevmap(repoPath) : await refreshDevmap(repoPath);
+      const outcome =
+        kind === "build" ? await buildDevmap(repoPath) : await refreshDevmap(repoPath);
       if (!live()) return;
       if (!outcome.ok) {
-        setNote(reportMapFailure(kind, repoPath,
-          buildFailureReason(outcome, outcome.stdout.trim() || `the code map ${kind} failed`)), "error");
+        setNote(
+          reportMapFailure(
+            kind,
+            repoPath,
+            buildFailureReason(outcome, outcome.stdout.trim() || `the code map ${kind} failed`),
+          ),
+          "error",
+        );
       } else {
         setNote(`Map ${kind === "build" ? "built" : "refreshed"}.`, "ok");
       }
@@ -726,16 +786,29 @@
     copyingLogs = true;
     copyLogsNote = null;
     try {
-      const result = await copyDevmapLogs({
-        repository, view: mapView, building, cli: cliStatus,
-        map: load ? { available: load.available, path: load.path, reason: load.reason } : null,
-        graph: graphLoad ? { available: graphLoad.available, kind: graphLoad.kind, reason: graphLoad.reason } : null,
-        liveIndex: liveIndex.get(repository),
-        errors: [errorMsg, actionNote, docsError, brokenError, linksError],
-      }, live);
-      if (live()) copyLogsNote = result === "copied" ? "Code map logs copied." : "Couldn't copy the code map logs. Try again.";
+      const result = await copyDevmapLogs(
+        {
+          repository,
+          view: mapView,
+          building,
+          cli: cliStatus,
+          map: load ? { available: load.available, path: load.path, reason: load.reason } : null,
+          graph: graphLoad
+            ? { available: graphLoad.available, kind: graphLoad.kind, reason: graphLoad.reason }
+            : null,
+          liveIndex: liveIndex.get(repository),
+          errors: [errorMsg, actionNote, docsError, brokenError, linksError],
+        },
+        live,
+      );
+      if (live())
+        copyLogsNote =
+          result === "copied"
+            ? "Code map logs copied."
+            : "Couldn't copy the code map logs. Try again.";
     } catch (error) {
-      if (live()) copyLogsNote = `Couldn't copy the code map logs. ${reportMapFailure("copy logs", repository, error)}`;
+      if (live())
+        copyLogsNote = `Couldn't copy the code map logs. ${reportMapFailure("copy logs", repository, error)}`;
     } finally {
       if (live()) copyingLogs = false;
     }
@@ -867,7 +940,8 @@
     if (ancestors.some((k) => collapsed.has(k))) {
       collapsed = new Set([...collapsed].filter((k) => !ancestors.includes(k)));
     }
-    if (!visibleAreaRows(areaRows, collapsed, treeFilter).some((r) => r.key === key)) treeFilter = "";
+    if (!visibleAreaRows(areaRows, collapsed, treeFilter).some((r) => r.key === key))
+      treeFilter = "";
     selectedKey = key;
     focusRow(key);
   }
@@ -926,7 +1000,11 @@
   let tablistEl: HTMLDivElement | undefined = $state();
 
   function onTablistKeydown(e: KeyboardEvent) {
-    const move = handleTablistKeydown(e.key, MAP_VIEWS.findIndex((v) => v.id === mapView), MAP_VIEWS.length);
+    const move = handleTablistKeydown(
+      e.key,
+      MAP_VIEWS.findIndex((v) => v.id === mapView),
+      MAP_VIEWS.length,
+    );
     if (!move) return;
     e.preventDefault();
     setView(MAP_VIEWS[move.index].id);
@@ -998,27 +1076,41 @@
       <span
         class={statusPayload.is_fresh ? "text-ok" : "gp-chip"}
         data-tone={statusPayload.is_fresh ? undefined : "warn"}
-        title={statusPayload.is_fresh ? "The index matches your files" : "The index no longer matches your files. Refresh the index to update it."}
+        title={statusPayload.is_fresh
+          ? "The index matches your files"
+          : "The index no longer matches your files. Refresh the index to update it."}
       >
         {statusPayload.is_fresh ? "Fresh" : "Stale"}
       </span>
       <span title="Index build number">index {statusPayload.generation_id ?? "—"}</span>
       {#if statusPayload.schema_outdated}
-        <span class="gp-chip" data-tone="danger" title="The index format is older than this version of Waylode expects">
-          index format out of date ({statusPayload.schema_version ?? "?"} → {statusPayload.expected_schema_version ?? "?"})
+        <span
+          class="gp-chip"
+          data-tone="danger"
+          title="The index format is older than this version of Waylode expects"
+        >
+          index format out of date ({statusPayload.schema_version ?? "?"} → {statusPayload.expected_schema_version ??
+            "?"})
         </span>
       {:else if statusPayload.schema_version != null}
         <span>format {statusPayload.schema_version}</span>
       {/if}
       {#if statusPayload.node_count != null}
-        <span>{statusPayload.node_count.toLocaleString()} nodes · {statusPayload.edge_count?.toLocaleString() ?? "?"} edges</span>
+        <span>
+          {statusPayload.node_count.toLocaleString()} nodes · {statusPayload.edge_count?.toLocaleString() ??
+            "?"} edges
+        </span>
       {/if}
       {#if coverageGapSummary(statusPayload)}
-        <span class="gp-chip" data-tone="warn" title="Languages and files the index couldn't fully cover">
+        <span
+          class="gp-chip"
+          data-tone="warn"
+          title="Languages and files the index couldn't fully cover"
+        >
           gaps: {coverageGapSummary(statusPayload)}
         </span>
       {/if}
-    <!-- `mapFailureMessage` bounds what it returns, but these fallbacks reach
+      <!-- `mapFailureMessage` bounds what it returns, but these fallbacks reach
          the strip without passing through it, and both are process output. -->
     {:else if deferredStatus}
       <!-- Deferred under load: not an error, and never "Fresh". The text carries
@@ -1033,13 +1125,19 @@
       </span>
       <span data-testid="map-status-last-good">{deferredStatus.detail}</span>
     {:else if cliStatus && !cliStatus.available}
-      <span class="text-warn">{mapFailureText ?? boundStrip(cliStatus.reason) ?? "The code map tool isn't installed"}</span>
+      <span class="text-warn">
+        {mapFailureText ?? boundStrip(cliStatus.reason) ?? "The code map tool isn't installed"}
+      </span>
     {:else if load && !load.available}
-      <span class="text-warn">{mapFailureText ?? boundStrip(load.reason) ?? "The code map isn't available"}</span>
+      <span class="text-warn">
+        {mapFailureText ?? boundStrip(load.reason) ?? "The code map isn't available"}
+      </span>
     {:else if statusLoading}
       <span data-testid="map-status-pending">Checking index status…</span>
     {:else}
-      <span class="text-warn" data-testid="map-status-unknown">Couldn't read the index status.</span>
+      <span class="text-warn" data-testid="map-status-unknown">
+        Couldn't read the index status.
+      </span>
     {/if}
     <span class="ml-auto flex items-center gap-1.5">
       <button
@@ -1156,7 +1254,13 @@
   </div>
 
   {#if actionNote}
-    <div class={["gp-notice shrink-0", actionNoteKind === "error" ? "gp-notice-error" : "text-textMuted"]} role="status">
+    <div
+      class={[
+        "gp-notice shrink-0",
+        actionNoteKind === "error" ? "gp-notice-error" : "text-textMuted",
+      ]}
+      role="status"
+    >
       {boundStrip(actionNote)}
     </div>
   {/if}
@@ -1167,581 +1271,666 @@
     id={panelId("map-view", mapView)}
     aria-labelledby={tabId("map-view", mapView)}
   >
-  {#if CODE_GRAPH_VIEWS.has(mapView)}
-    <div class="flex-1 min-h-0 flex flex-col">
-      <CodeGraphCanvas scopeKey={JSON.stringify([currentRepo, mapView])} load={graphLoad} loading={graphLoading} onOpenNode={openGraphNode} focusNodeId={mapView === "subsystems" ? focusNodeId : null} about={MAP_VIEWS.find((v) => v.id === mapView)?.title} />
-    </div>
-  {:else if mapView === "docs"}
-    <PageBody testId="docs-panel">
-      {#if docsStatus}
-        <p class="text-meta text-textMuted" role="status">
-          {docsStatus.noteCount} note{docsStatus.noteCount === 1 ? "" : "s"} indexed
-        </p>
-      {/if}
-      {#if docsHonesty}
-        <p class="text-micro text-warn" role="note" data-testid="docs-status-honesty">
-          {docsHonesty}
-        </p>
-      {/if}
-
-      <section aria-labelledby="docs-search-heading">
-        <h3 id="docs-search-heading" class="gp-label mb-1.5">
-          Search docs
-        </h3>
-        <form
-          class="flex gap-2 items-center"
-          onsubmit={(e) => {
-            e.preventDefault();
-            void runDocsSearch();
-          }}
-        >
-          <input
-            type="search"
-            class="gp-field flex-1"
-            placeholder="Full-text markdown search…"
-            bind:value={docsQuery}
-            aria-label="Search repository markdown"
-          />
-          <button type="submit" class="gp-btn text-meta px-2 py-1" disabled={docsSearching || !$repoStore.currentPath || !docsQuery.trim()}>
-            {docsSearching ? "Searching…" : "Search"}
-          </button>
-        </form>
-        {#if searchHonesty}
-          <p class="mt-1 text-micro text-warn" data-testid="docs-search-honesty">
-            {searchHonesty}
-          </p>
-        {/if}
-        {#if docsError}
-          <p class="mt-2 text-meta text-danger" role="alert" data-testid="docs-search-error">{boundStrip(docsError)}</p>
-        {/if}
-        {#if searchPrompt === "none"}
-          <p class="mt-2 text-meta text-textMuted" data-testid="docs-no-hits">No hits for "{searchedQuery}".</p>
-        {:else if searchPrompt === "press-enter"}
-          <p class="mt-2 text-meta text-textMuted" data-testid="docs-search-prompt">Press Enter to search.</p>
-        {/if}
-        {#if docsHits.length > 0}
-          {#if hitsStale}
-            <p class="mt-2 text-micro text-textMuted" data-testid="docs-hits-stale">Results for "{searchedQuery}"</p>
-          {/if}
-          <ul class="mt-2 space-y-1.5" class:opacity-60={hitsStale}>
-            {#each keyedList(previewSlice(docsHits, expandedLists.hits, LIST_PREVIEW_ROWS), (hit) => JSON.stringify([hit.path, hit.line, hit.score])) as { item: hit, key: renderKey } (renderKey)}
-              <li>
-                <button
-                  type="button"
-                  class="w-full text-left rounded-md px-2 py-1.5 hover:bg-surfaceHover/70"
-                  title="{hit.path}:{hit.line}"
-                  onclick={() => openHit(hit)}
-                >
-                  <span class="font-mono text-meta text-accent block truncate">{hit.path}:{hit.line}</span>
-                  <span class="text-meta text-textPrimary block truncate">{hit.title}</span>
-                  <span class="text-micro text-textMuted block truncate">{hit.context}</span>
-                </button>
-              </li>
-            {/each}
-          </ul>
-          <div class="mt-1.5">
-            <ListPreviewToggle total={docsHits.length} noun="hits" bind:expanded={expandedLists.hits} />
-          </div>
-        {/if}
-      </section>
-
-      <section aria-labelledby="docs-broken-heading">
-        <h3 id="docs-broken-heading" class="gp-label mb-1.5">
-          Broken links
-          {#if brokenSection === "list" || brokenSection === "empty"}
-            <span class="font-normal ml-1">({brokenLinks.length})</span>
-          {/if}
-        </h3>
-        {#if brokenSection === "loading"}
-          <Skeleton variant="rect" count={2} height="2.75rem" />
-        {:else if brokenSection === "error"}
-          <p class="text-meta text-danger" role="alert" data-testid="docs-broken-error">Couldn't check links. {boundStrip(brokenError)}</p>
-          <button type="button" class="gp-btn text-meta px-2 py-0.5 mt-1" onclick={() => void reloadDocs()}>Try again</button>
-        {:else if brokenSection === "empty"}
-          <p class="text-meta text-textMuted">None found in the indexed vault.</p>
-        {:else}
-          {#if brokenDisplay.honesty}
-            <p class="mb-1 text-micro text-warn" data-testid="docs-broken-honesty">
-              {brokenDisplay.honesty}
-            </p>
-          {/if}
-          <ul class="space-y-0.5">
-            {#each keyedList(previewSlice(brokenDisplay.shown, expandedLists.broken, LIST_PREVIEW_ROWS), (link) => JSON.stringify([link.source, link.target])) as { item: link, key: renderKey } (renderKey)}
-              <li class="text-meta">
-                <button
-                  type="button"
-                  class="gp-btn font-mono max-w-full"
-                  title={link.source}
-                  onclick={() => openFile(link.source)}
-                >
-                  <span class="truncate">{link.source}</span>
-                </button>
-                <span class="text-textMuted"> → </span>
-                <span class="font-mono text-textMuted break-all">{link.target}</span>
-              </li>
-            {/each}
-          </ul>
-          <div class="mt-1.5">
-            <ListPreviewToggle total={brokenDisplay.shown.length} noun="broken links" bind:expanded={expandedLists.broken} />
-          </div>
-        {/if}
-      </section>
-    </PageBody>
-  {:else if mapView === "links"}
-    <PageBody testId="link-candidates-panel">
-      <header>
-        <h3 class="gp-label">Cross-repository link candidates</h3>
-        <p class="text-meta text-textMuted mt-0.5">
-          Import-graph edges between registered workspace repositories — not name-matched call edges.
-        </p>
-      </header>
-      {#if linksHonesty}
-        <p class="text-micro text-textMuted" role="status" data-testid="link-candidates-honesty">
-          {linksHonesty}
-        </p>
-      {/if}
-      {#if linksError}
-        <p class="text-meta text-danger" role="alert">{boundStrip(linksError)}</p>
-      {/if}
-      {#if linksLoading}
-        <Skeleton variant="rect" count={2} height="2.75rem" />
-      {:else if linkResult && linkResult.links.length > 0}
-        <ul class="space-y-1.5">
-          {#each keyedList(previewSlice(linkResult.links, expandedLists.links, LIST_PREVIEW_ROWS), (link) => JSON.stringify([link.from_repo, link.from_file, link.module_specifier, link.to_repo])) as { item: link, key: renderKey } (renderKey)}
-            <li class="gp-card px-2 py-1.5 text-meta">
-              <div class="font-mono text-textPrimary truncate" title="[{link.from_repo}] {link.from_file}">
-                [{link.from_repo}] {link.from_file}
-              </div>
-              <div class="text-textMuted mt-0.5">
-                <span class="font-mono">{link.module_specifier}</span>
-                <span> → </span>
-                <span class="font-mono text-accent">[{link.to_repo}]</span>
-              </div>
-              {#if link.evidence}
-                <div class="text-micro text-textMuted mt-0.5 truncate" title={link.evidence}>
-                  {link.evidence}
-                </div>
-              {/if}
-            </li>
-          {/each}
-        </ul>
-        <ListPreviewToggle total={linkResult.links.length} noun="link candidates" bind:expanded={expandedLists.links} />
-      {/if}
-      <div>
-        <button
-          type="button"
-          class="gp-btn text-meta px-2 py-1"
-          disabled={linksLoading || !$repoStore.currentPath}
-          onclick={() => void reloadLinks()}
-        >
-          Refresh links
-        </button>
-      </div>
-    </PageBody>
-  {:else if loading && !map}
-    <!-- The test id is how harness/diagnostics.html tells a panel still
-         loading from one that has its map: the skeleton carries no text. -->
-    <div class="flex-1 p-4 flex flex-col gap-3" aria-busy="true" data-testid="map-loading">
-      <Skeleton variant="text" width="40%" height="1rem" />
-      <Skeleton variant="card" />
-      <Skeleton variant="text" count={5} />
-    </div>
-  {:else if !map}
-    {#if indexBusy && indexActivity}
-      <div class="flex-1 flex flex-col items-center justify-center gap-2 p-6 text-center" role="status">
-        <p class="text-sm text-textPrimary">Building the code map</p>
-        <p class="text-meta text-textMuted flex items-center gap-1.5" aria-busy="true" data-testid="map-index-progress">
-          <Loader2 size={12} class="animate-spin" aria-hidden="true" />
-          {indexActivity}
-        </p>
-      </div>
-    {:else}
-      <div class="flex-1 flex items-center justify-center" role="status">
-        <EmptyState
-          icon={Network}
-          title="No code map yet"
-          hint={mapFailureText ?? boundStrip(errorMsg) ?? "Build the code map to navigate subsystems, entry points and area tests."}
-          action={{
-            label: building && buildKind === "build" ? "Building…" : "Build index",
-            onClick: () => void runBuild("build"),
-            variant: "secondary",
-            disabled: building || !$repoStore.currentPath || buildBlockedReason != null,
-            title: buildBlockedReason ?? "Build the map index",
-            busy: building && buildKind === "build",
-          }}
+    {#if CODE_GRAPH_VIEWS.has(mapView)}
+      <div class="flex-1 min-h-0 flex flex-col">
+        <CodeGraphCanvas
+          scopeKey={JSON.stringify([currentRepo, mapView])}
+          load={graphLoad}
+          loading={graphLoading}
+          onOpenNode={openGraphNode}
+          focusNodeId={mapView === "subsystems" ? focusNodeId : null}
+          about={MAP_VIEWS.find((v) => v.id === mapView)?.title}
         />
       </div>
-    {/if}
-  {:else}
-    {@const doc = map as RepoMapDocument}
-    <div class="flex-1 flex min-h-0">
-      <!-- Subsystem tree: a floating card, its gutter coming from the card margin -->
-      <nav
-        class="gp-float-card w-64 max-w-[40%] min-w-40 shrink-0 flex flex-col"
-        data-repomap-subsystems-card
-        aria-label="Subsystems"
-      >
-        <div class="shrink-0 space-y-2 px-2.5 pt-2.5 pb-2">
-          <div class="gp-label">
-            Subsystems
-            <span class="font-normal ml-1">
-              {formatCap(
-                doc.liveness_meta.subsystems.shown,
-                doc.liveness_meta.subsystems.total,
-                doc.liveness_meta.subsystems.truncated,
-              )}
-            </span>
-          </div>
-          {#if doc.liveness_meta.subsystems.truncated}
-            <span class="gp-chip" data-tone="warn" data-testid="map-subsystems-cap">
-              Showing {doc.liveness_meta.subsystems.shown} of {doc.liveness_meta.subsystems.total}
-              {#if doc.liveness_meta.subsystems.dropped_no_area > 0}
-                · {doc.liveness_meta.subsystems.dropped_no_area} dropped (no area)
-              {/if}
-            </span>
-          {/if}
-          <input
-            type="search"
-            class="gp-field w-full"
-            placeholder="Filter areas"
-            aria-label="Filter subsystem areas"
-            bind:value={treeFilter}
-          />
-        </div>
-        <div
-          bind:this={treeEl}
-          role="tree"
-          aria-label="Subsystem areas"
-          class="min-h-0 flex-1 overflow-y-auto px-1 pb-2"
-        >
-          {#each visibleRows as row (row.key)}
-            {@const isSelected = row.subsystemIndex !== null && row.key === selectedRow?.key}
-            {@const open = row.hasChildren && !treeCollapsed.has(row.key)}
-            {@const rowSummary = row.subsystemIndex === null ? "" : summaryWithoutArea(doc.subsystems[row.subsystemIndex])}
-            <div
-              role="treeitem"
-              data-row-key={row.key}
-              tabindex={row.key === tabStopKey ? 0 : -1}
-              aria-level={row.depth + 1}
-              aria-expanded={row.hasChildren ? open : undefined}
-              aria-selected={row.subsystemIndex === null ? undefined : isSelected}
-              title={row.area}
-              style="padding-left: {0.25 + row.depth * 0.875}rem"
-              class="flex cursor-pointer items-start gap-1 rounded-md py-1.5 pr-2 text-xs outline-none hover:bg-surfaceHover/70 focus-visible:ring-1 focus-visible:ring-accent/60 {isSelected
-                ? 'bg-accent/15 text-textPrimary'
-                : 'text-textMuted'}"
-              onclick={() => onRowClick(row)}
-              onkeydown={(e) => onRowKeydown(e, row)}
+    {:else if mapView === "docs"}
+      <PageBody testId="docs-panel">
+        {#if docsStatus}
+          <p class="text-meta text-textMuted" role="status">
+            {docsStatus.noteCount} note{docsStatus.noteCount === 1 ? "" : "s"} indexed
+          </p>
+        {/if}
+        {#if docsHonesty}
+          <p class="text-micro text-warn" role="note" data-testid="docs-status-honesty">
+            {docsHonesty}
+          </p>
+        {/if}
+
+        <section aria-labelledby="docs-search-heading">
+          <h3 id="docs-search-heading" class="gp-label mb-1.5">Search docs</h3>
+          <form
+            class="flex gap-2 items-center"
+            onsubmit={(e) => {
+              e.preventDefault();
+              void runDocsSearch();
+            }}
+          >
+            <input
+              type="search"
+              class="gp-field flex-1"
+              placeholder="Full-text markdown search…"
+              bind:value={docsQuery}
+              aria-label="Search repository markdown"
+            />
+            <button
+              type="submit"
+              class="gp-btn text-meta px-2 py-1"
+              disabled={docsSearching || !$repoStore.currentPath || !docsQuery.trim()}
             >
-              <span class="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center" aria-hidden="true">
-                {#if row.hasChildren}
-                  {#if open}<ChevronDown size={12} />{:else}<ChevronRight size={12} />{/if}
-                {/if}
-              </span>
-              <span class="min-w-0 flex-1">
-                <span class="flex items-center gap-1.5">
-                  <span class="min-w-0 flex-1 truncate font-mono">{row.label}</span>
-                  {#if row.duplicateCount > 1}
-                    <span
-                      class="gp-chip shrink-0"
-                      title="{row.duplicateCount} subsystems share this area"
-                    >×{row.duplicateCount}</span>
-                  {/if}
-                </span>
-                {#if rowSummary}
-                  <span class="block truncate opacity-80" title={rowSummary}>{rowSummary}</span>
-                {/if}
-              </span>
-            </div>
-          {:else}
-            {#if areaRows.length === 0}
-              <p class="px-2 py-2 text-xs text-textMuted" role="status" data-testid="map-no-subsystems">
-                This map lists no subsystems{doc.liveness_meta.subsystems.dropped_no_area > 0
-                  ? `; ${doc.liveness_meta.subsystems.dropped_no_area} had no area and were dropped`
-                  : ""}. Build the index again to regenerate it.
+              {docsSearching ? "Searching…" : "Search"}
+            </button>
+          </form>
+          {#if searchHonesty}
+            <p class="mt-1 text-micro text-warn" data-testid="docs-search-honesty">
+              {searchHonesty}
+            </p>
+          {/if}
+          {#if docsError}
+            <p class="mt-2 text-meta text-danger" role="alert" data-testid="docs-search-error">
+              {boundStrip(docsError)}
+            </p>
+          {/if}
+          {#if searchPrompt === "none"}
+            <p class="mt-2 text-meta text-textMuted" data-testid="docs-no-hits">
+              No hits for "{searchedQuery}".
+            </p>
+          {:else if searchPrompt === "press-enter"}
+            <p class="mt-2 text-meta text-textMuted" data-testid="docs-search-prompt">
+              Press Enter to search.
+            </p>
+          {/if}
+          {#if docsHits.length > 0}
+            {#if hitsStale}
+              <p class="mt-2 text-micro text-textMuted" data-testid="docs-hits-stale">
+                Results for "{searchedQuery}"
               </p>
-            {:else}
-              <p class="px-2 py-2 text-xs text-textMuted" role="status">No areas match "{treeFilter.trim()}".</p>
             {/if}
-          {/each}
-        </div>
-      </nav>
-
-      <!-- Detail: the page body, so spacing steps with the pane's own width -->
-      <PageBody class="flex-1 min-w-0" testId="map-detail">
-        {#if doc.graph_degraded}
-          <div class="gp-notice" data-tone="warn" role="status" data-testid="map-graph-degraded">
-            <div class="min-w-0 flex-1">
-              <span class="font-medium">The code map is degraded.</span>
-              {#if doc.graph_degraded_reason}{boundStrip(doc.graph_degraded_reason)}{/if}
-              Caller, unwired and dead-code lists below can be incomplete. Build the index again to regenerate it.
+            <ul class="mt-2 space-y-1.5" class:opacity-60={hitsStale}>
+              {#each keyedList( previewSlice(docsHits, expandedLists.hits, LIST_PREVIEW_ROWS), (hit) => JSON.stringify( [hit.path, hit.line, hit.score] ) ) as { item: hit, key: renderKey } (renderKey)}
+                <li>
+                  <button
+                    type="button"
+                    class="w-full text-left rounded-md px-2 py-1.5 hover:bg-surfaceHover/70"
+                    title="{hit.path}:{hit.line}"
+                    onclick={() => openHit(hit)}
+                  >
+                    <span class="font-mono text-meta text-accent block truncate">
+                      {hit.path}:{hit.line}
+                    </span>
+                    <span class="text-meta text-textPrimary block truncate">{hit.title}</span>
+                    <span class="text-micro text-textMuted block truncate">{hit.context}</span>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+            <div class="mt-1.5">
+              <ListPreviewToggle
+                total={docsHits.length}
+                noun="hits"
+                bind:expanded={expandedLists.hits}
+              />
             </div>
-          </div>
-        {/if}
-        {#if statusPayload && statusPayload.is_fresh === false}
-          <div class="gp-notice" data-tone="warn" role="status" data-testid="map-index-stale">
-            <div class="min-w-0 flex-1">
-              <span class="font-medium">The index is out of date.</span>
-              This map shows your files as of the last index build. Refresh the index to update it.
-              {#if (statusPayload.pending_count ?? 0) > 0}
-                {statusPayload.pending_count} pending {statusPayload.pending_count === 1 ? "update is" : "updates are"} not indexed yet.
-              {/if}
-              {#if degradedStatusReason}
-                <p class="mt-1 text-meta text-textMuted" data-testid="map-index-reason">{degradedStatusReason}</p>
-              {/if}
-            </div>
-          </div>
-        {:else if degradedStatusReason}
-          <!-- Current, but the index says it is not whole: a fresh index with a
-               reason must not read as clean. -->
-          <div class="gp-notice" data-tone="warn" role="status" data-testid="map-index-degraded">
-            <div class="min-w-0 flex-1">
-              <span class="font-medium">The index is degraded.</span>
-              It matches your files, but the code map can be incomplete.
-              <p class="mt-1 text-meta text-textMuted" data-testid="map-index-reason">{degradedStatusReason}</p>
-            </div>
-          </div>
-        {/if}
-        {#if unavailableAnalyses.length > 0}
-          <div class="gp-notice" data-tone="unknown" role="status" data-testid="map-unavailable">
-            <div class="min-w-0 flex-1">
-              <span class="font-medium">Couldn't check {unavailableAnalyses.map(([name]) => unavailableAnalysisLabel(name)).join(", ")}.</span>
-              Anything missing from those lists was not checked.
-              <ul class="mt-1 space-y-0.5 text-meta text-textMuted">
-                {#each unavailableAnalyses as [name, reason] (name)}
-                  <li class="break-words">{unavailableAnalysisLabel(name)}: {boundStrip(reason)}</li>
-                {/each}
-              </ul>
-            </div>
-          </div>
-        {/if}
-
-        <section aria-labelledby="map-overview" class="gp-card space-y-3 p-3" data-testid="map-overview">
-          <h2 id="map-overview" class="text-sm font-medium text-textPrimary">Overview</h2>
-          <dl class="grid grid-cols-2 gap-x-4 gap-y-2 text-xs @2xl:grid-cols-3">
-            {#each overviewStats as stat (stat.label)}
-              <div class="min-w-0">
-                <dt class="gp-label">{stat.label}</dt>
-                <dd class="m-0 truncate text-textPrimary" title={stat.title}>{stat.value}</dd>
-              </div>
-            {/each}
-          </dl>
-          <div>
-            <h3 id="map-important" class="gp-label mb-1">
-              Important files
-              <span class="font-normal ml-1">
-                {formatCap(
-                  doc.liveness_meta.important_files.shown,
-                  doc.liveness_meta.important_files.total,
-                  doc.liveness_meta.important_files.truncated,
-                )}
-              </span>
-            </h3>
-            {#if importantFiles.length === 0}
-              <p class="text-meta text-textMuted">None listed.</p>
-            {:else}
-              {@render pathList(importantFiles, "important", "files")}
-            {/if}
-          </div>
+          {/if}
         </section>
 
-        {#if selected}
-          {@const detailSummary = summaryWithoutArea(selected)}
-          <header class="flex items-start justify-between gap-3">
-            <div class="min-w-0">
-              <h2 class="font-mono text-sm text-textPrimary break-all">{selected.area}</h2>
-              {#if detailSummary}
-                <p class="text-meta text-textMuted mt-0.5">{detailSummary}</p>
-              {/if}
-              {#if selectedRow && selectedRow.duplicateCount > 1}
-                <p class="text-meta text-textMuted mt-0.5" data-testid="map-duplicate-area">
-                  {selectedRow.duplicateCount} subsystems share this area; showing the first.
-                </p>
-              {/if}
-            </div>
+        <section aria-labelledby="docs-broken-heading">
+          <h3 id="docs-broken-heading" class="gp-label mb-1.5">
+            Broken links
+            {#if brokenSection === "list" || brokenSection === "empty"}
+              <span class="font-normal ml-1">({brokenLinks.length})</span>
+            {/if}
+          </h3>
+          {#if brokenSection === "loading"}
+            <Skeleton variant="rect" count={2} height="2.75rem" />
+          {:else if brokenSection === "error"}
+            <p class="text-meta text-danger" role="alert" data-testid="docs-broken-error">
+              Couldn't check links. {boundStrip(brokenError)}
+            </p>
             <button
               type="button"
-              class="gp-btn shrink-0"
-              title="Open the subsystem map focused on this subsystem"
-              onclick={() => showOnMap(selected)}
+              class="gp-btn text-meta px-2 py-0.5 mt-1"
+              onclick={() => void reloadDocs()}
             >
-              Show on map
+              Try again
             </button>
-          </header>
-
-          <section aria-labelledby="map-entry-points">
-            <h3 id="map-entry-points" class="gp-label mb-1">
-              Entry points
-            </h3>
-            {#if selected.entry_points.length === 0}
-              <p class="text-meta text-textMuted">None listed.</p>
-            {:else}
-              {@render pathList(selected.entry_points, "entry", "entry points")}
-            {/if}
-          </section>
-
-          <section aria-labelledby="map-critical">
-            <h3 id="map-critical" class="gp-label mb-1">
-              Critical files
-            </h3>
-            {#if selected.critical_files.length === 0}
-              <p class="text-meta text-textMuted">None listed.</p>
-            {:else}
-              {@render pathList(selected.critical_files, "critical", "critical files")}
-            {/if}
-          </section>
-
-          <section aria-labelledby="map-tests">
-            <h3 id="map-tests" class="gp-label mb-1">
-              Tests
-              {#if tests}
-                <span class="font-normal ml-1">
-                  {formatCap(tests.paths.length, tests.total, tests.truncated)}
-                </span>
-              {/if}
-            </h3>
-            {#if !tests || tests.paths.length === 0}
-              <p class="text-meta text-textMuted">
-                {tests && tests.total > 0
-                  ? `Sample empty; the index lists ${tests.total} test file(s).`
-                  : "No test role files in this area."}
+          {:else if brokenSection === "empty"}
+            <p class="text-meta text-textMuted">None found in the indexed vault.</p>
+          {:else}
+            {#if brokenDisplay.honesty}
+              <p class="mb-1 text-micro text-warn" data-testid="docs-broken-honesty">
+                {brokenDisplay.honesty}
               </p>
+            {/if}
+            <ul class="space-y-0.5">
+              {#each keyedList( previewSlice(brokenDisplay.shown, expandedLists.broken, LIST_PREVIEW_ROWS), (link) => JSON.stringify( [link.source, link.target] ) ) as { item: link, key: renderKey } (renderKey)}
+                <li class="text-meta">
+                  <button
+                    type="button"
+                    class="gp-btn font-mono max-w-full"
+                    title={link.source}
+                    onclick={() => openFile(link.source)}
+                  >
+                    <span class="truncate">{link.source}</span>
+                  </button>
+                  <span class="text-textMuted"> → </span>
+                  <span class="font-mono text-textMuted break-all">{link.target}</span>
+                </li>
+              {/each}
+            </ul>
+            <div class="mt-1.5">
+              <ListPreviewToggle
+                total={brokenDisplay.shown.length}
+                noun="broken links"
+                bind:expanded={expandedLists.broken}
+              />
+            </div>
+          {/if}
+        </section>
+      </PageBody>
+    {:else if mapView === "links"}
+      <PageBody testId="link-candidates-panel">
+        <header>
+          <h3 class="gp-label">Cross-repository link candidates</h3>
+          <p class="text-meta text-textMuted mt-0.5">
+            Import-graph edges between registered workspace repositories — not name-matched call
+            edges.
+          </p>
+        </header>
+        {#if linksHonesty}
+          <p class="text-micro text-textMuted" role="status" data-testid="link-candidates-honesty">
+            {linksHonesty}
+          </p>
+        {/if}
+        {#if linksError}
+          <p class="text-meta text-danger" role="alert">{boundStrip(linksError)}</p>
+        {/if}
+        {#if linksLoading}
+          <Skeleton variant="rect" count={2} height="2.75rem" />
+        {:else if linkResult && linkResult.links.length > 0}
+          <ul class="space-y-1.5">
+            {#each keyedList( previewSlice(linkResult.links, expandedLists.links, LIST_PREVIEW_ROWS), (link) => JSON.stringify( [link.from_repo, link.from_file, link.module_specifier, link.to_repo] ) ) as { item: link, key: renderKey } (renderKey)}
+              <li class="gp-card px-2 py-1.5 text-meta">
+                <div
+                  class="font-mono text-textPrimary truncate"
+                  title="[{link.from_repo}] {link.from_file}"
+                >
+                  [{link.from_repo}] {link.from_file}
+                </div>
+                <div class="text-textMuted mt-0.5">
+                  <span class="font-mono">{link.module_specifier}</span>
+                  <span> → </span>
+                  <span class="font-mono text-accent">[{link.to_repo}]</span>
+                </div>
+                {#if link.evidence}
+                  <div class="text-micro text-textMuted mt-0.5 truncate" title={link.evidence}>
+                    {link.evidence}
+                  </div>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+          <ListPreviewToggle
+            total={linkResult.links.length}
+            noun="link candidates"
+            bind:expanded={expandedLists.links}
+          />
+        {/if}
+        <div>
+          <button
+            type="button"
+            class="gp-btn text-meta px-2 py-1"
+            disabled={linksLoading || !$repoStore.currentPath}
+            onclick={() => void reloadLinks()}
+          >
+            Refresh links
+          </button>
+        </div>
+      </PageBody>
+    {:else if loading && !map}
+      <!-- The test id is how harness/diagnostics.html tells a panel still
+         loading from one that has its map: the skeleton carries no text. -->
+      <div class="flex-1 p-4 flex flex-col gap-3" aria-busy="true" data-testid="map-loading">
+        <Skeleton variant="text" width="40%" height="1rem" />
+        <Skeleton variant="card" />
+        <Skeleton variant="text" count={5} />
+      </div>
+    {:else if !map}
+      {#if indexBusy && indexActivity}
+        <div
+          class="flex-1 flex flex-col items-center justify-center gap-2 p-6 text-center"
+          role="status"
+        >
+          <p class="text-sm text-textPrimary">Building the code map</p>
+          <p
+            class="text-meta text-textMuted flex items-center gap-1.5"
+            aria-busy="true"
+            data-testid="map-index-progress"
+          >
+            <Loader2 size={12} class="animate-spin" aria-hidden="true" />
+            {indexActivity}
+          </p>
+        </div>
+      {:else}
+        <div class="flex-1 flex items-center justify-center" role="status">
+          <EmptyState
+            icon={Network}
+            title="No code map yet"
+            hint={mapFailureText ??
+              boundStrip(errorMsg) ??
+              "Build the code map to navigate subsystems, entry points and area tests."}
+            action={{
+              label: building && buildKind === "build" ? "Building…" : "Build index",
+              onClick: () => void runBuild("build"),
+              variant: "secondary",
+              disabled: building || !$repoStore.currentPath || buildBlockedReason != null,
+              title: buildBlockedReason ?? "Build the map index",
+              busy: building && buildKind === "build",
+            }}
+          />
+        </div>
+      {/if}
+    {:else}
+      {@const doc = map as RepoMapDocument}
+      <div class="flex-1 flex min-h-0">
+        <!-- Subsystem tree: a floating card, its gutter coming from the card margin -->
+        <nav
+          class="gp-float-card w-64 max-w-[40%] min-w-40 shrink-0 flex flex-col"
+          data-repomap-subsystems-card
+          aria-label="Subsystems"
+        >
+          <div class="shrink-0 space-y-2 px-2.5 pt-2.5 pb-2">
+            <div class="gp-label">
+              Subsystems
+              <span class="font-normal ml-1">
+                {formatCap(
+                  doc.liveness_meta.subsystems.shown,
+                  doc.liveness_meta.subsystems.total,
+                  doc.liveness_meta.subsystems.truncated,
+                )}
+              </span>
+            </div>
+            {#if doc.liveness_meta.subsystems.truncated}
+              <span class="gp-chip" data-tone="warn" data-testid="map-subsystems-cap">
+                Showing {doc.liveness_meta.subsystems.shown} of {doc.liveness_meta.subsystems.total}
+                {#if doc.liveness_meta.subsystems.dropped_no_area > 0}
+                  · {doc.liveness_meta.subsystems.dropped_no_area} dropped (no area)
+                {/if}
+              </span>
+            {/if}
+            <input
+              type="search"
+              class="gp-field w-full"
+              placeholder="Filter areas"
+              aria-label="Filter subsystem areas"
+              bind:value={treeFilter}
+            />
+          </div>
+          <div
+            bind:this={treeEl}
+            role="tree"
+            aria-label="Subsystem areas"
+            class="min-h-0 flex-1 overflow-y-auto px-1 pb-2"
+          >
+            {#each visibleRows as row (row.key)}
+              {@const isSelected = row.subsystemIndex !== null && row.key === selectedRow?.key}
+              {@const open = row.hasChildren && !treeCollapsed.has(row.key)}
+              {@const rowSummary =
+                row.subsystemIndex === null
+                  ? ""
+                  : summaryWithoutArea(doc.subsystems[row.subsystemIndex])}
+              <div
+                role="treeitem"
+                data-row-key={row.key}
+                tabindex={row.key === tabStopKey ? 0 : -1}
+                aria-level={row.depth + 1}
+                aria-expanded={row.hasChildren ? open : undefined}
+                aria-selected={row.subsystemIndex === null ? undefined : isSelected}
+                title={row.area}
+                style="padding-left: {0.25 + row.depth * 0.875}rem"
+                class="flex cursor-pointer items-start gap-1 rounded-md py-1.5 pr-2 text-xs outline-none hover:bg-surfaceHover/70 focus-visible:ring-1 focus-visible:ring-accent/60 {isSelected
+                  ? 'bg-accent/15 text-textPrimary'
+                  : 'text-textMuted'}"
+                onclick={() => onRowClick(row)}
+                onkeydown={(e) => onRowKeydown(e, row)}
+              >
+                <span
+                  class="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center"
+                  aria-hidden="true"
+                >
+                  {#if row.hasChildren}
+                    {#if open}<ChevronDown size={12} />{:else}<ChevronRight size={12} />{/if}
+                  {/if}
+                </span>
+                <span class="min-w-0 flex-1">
+                  <span class="flex items-center gap-1.5">
+                    <span class="min-w-0 flex-1 truncate font-mono">{row.label}</span>
+                    {#if row.duplicateCount > 1}
+                      <span
+                        class="gp-chip shrink-0"
+                        title="{row.duplicateCount} subsystems share this area"
+                      >
+                        ×{row.duplicateCount}
+                      </span>
+                    {/if}
+                  </span>
+                  {#if rowSummary}
+                    <span class="block truncate opacity-80" title={rowSummary}>{rowSummary}</span>
+                  {/if}
+                </span>
+              </div>
             {:else}
-              {@render pathList(tests.paths, "tests", "test files")}
-              {#if tests.truncated}
-                <p class="mt-1 text-micro text-warn">
-                  Sample of {tests.paths.length}; {tests.total} total for this area.
+              {#if areaRows.length === 0}
+                <p
+                  class="px-2 py-2 text-xs text-textMuted"
+                  role="status"
+                  data-testid="map-no-subsystems"
+                >
+                  This map lists no subsystems{doc.liveness_meta.subsystems.dropped_no_area > 0
+                    ? `; ${doc.liveness_meta.subsystems.dropped_no_area} had no area and were dropped`
+                    : ""}. Build the index again to regenerate it.
+                </p>
+              {:else}
+                <p class="px-2 py-2 text-xs text-textMuted" role="status">
+                  No areas match "{treeFilter.trim()}".
                 </p>
               {/if}
-            {/if}
-          </section>
+            {/each}
+          </div>
+        </nav>
 
-          {#if selected.neighbors.length > 0}
-            <section aria-labelledby="map-neighbors">
-              <h3 id="map-neighbors" class="gp-label mb-1">
-                Neighbors
-              </h3>
-              <div class="space-y-1">
-                <ul class="flex flex-wrap gap-1.5">
-                  {#each previewSlice(selected.neighbors, expandedLists.neighbors, LIST_PREVIEW_ROWS) as neighbor, i (`${neighbor}#${i}`)}
-                    {@const neighborKey = neighborRowKey(areaRows, neighbor)}
-                    <li class="min-w-0 max-w-full">
-                      {#if neighborKey}
-                        <button
-                          type="button"
-                          class="gp-btn font-mono max-w-full"
-                          title="Select {neighbor} in the tree"
-                          onclick={() => selectKey(neighborKey)}
-                        >
-                          <span class="truncate">{neighbor}</span>
-                        </button>
-                      {:else}
-                        <span class="gp-chip font-mono text-textMuted" title="{neighbor} is not in this map's subsystem list">{neighbor}</span>
-                      {/if}
+        <!-- Detail: the page body, so spacing steps with the pane's own width -->
+        <PageBody class="flex-1 min-w-0" testId="map-detail">
+          {#if doc.graph_degraded}
+            <div class="gp-notice" data-tone="warn" role="status" data-testid="map-graph-degraded">
+              <div class="min-w-0 flex-1">
+                <span class="font-medium">The code map is degraded.</span>
+                {#if doc.graph_degraded_reason}{boundStrip(doc.graph_degraded_reason)}{/if}
+                Caller, unwired and dead-code lists below can be incomplete. Build the index again to
+                regenerate it.
+              </div>
+            </div>
+          {/if}
+          {#if statusPayload && statusPayload.is_fresh === false}
+            <div class="gp-notice" data-tone="warn" role="status" data-testid="map-index-stale">
+              <div class="min-w-0 flex-1">
+                <span class="font-medium">The index is out of date.</span>
+                This map shows your files as of the last index build. Refresh the index to update it.
+                {#if (statusPayload.pending_count ?? 0) > 0}
+                  {statusPayload.pending_count} pending {statusPayload.pending_count === 1
+                    ? "update is"
+                    : "updates are"} not indexed yet.
+                {/if}
+                {#if degradedStatusReason}
+                  <p class="mt-1 text-meta text-textMuted" data-testid="map-index-reason">
+                    {degradedStatusReason}
+                  </p>
+                {/if}
+              </div>
+            </div>
+          {:else if degradedStatusReason}
+            <!-- Current, but the index says it is not whole: a fresh index with a
+               reason must not read as clean. -->
+            <div class="gp-notice" data-tone="warn" role="status" data-testid="map-index-degraded">
+              <div class="min-w-0 flex-1">
+                <span class="font-medium">The index is degraded.</span>
+                It matches your files, but the code map can be incomplete.
+                <p class="mt-1 text-meta text-textMuted" data-testid="map-index-reason">
+                  {degradedStatusReason}
+                </p>
+              </div>
+            </div>
+          {/if}
+          {#if unavailableAnalyses.length > 0}
+            <div class="gp-notice" data-tone="unknown" role="status" data-testid="map-unavailable">
+              <div class="min-w-0 flex-1">
+                <span class="font-medium">
+                  Couldn't check {unavailableAnalyses
+                    .map(([name]) => unavailableAnalysisLabel(name))
+                    .join(", ")}.
+                </span>
+                Anything missing from those lists was not checked.
+                <ul class="mt-1 space-y-0.5 text-meta text-textMuted">
+                  {#each unavailableAnalyses as [name, reason] (name)}
+                    <li class="break-words">
+                      {unavailableAnalysisLabel(name)}: {boundStrip(reason)}
                     </li>
                   {/each}
                 </ul>
-                <ListPreviewToggle total={selected.neighbors.length} noun="neighbors" bind:expanded={expandedLists.neighbors} />
               </div>
-            </section>
+            </div>
           {/if}
-        {/if}
 
-        <!-- Dead / unwired candidates (prefer over unreachable). Repository-wide,
+          <section
+            aria-labelledby="map-overview"
+            class="gp-card space-y-3 p-3"
+            data-testid="map-overview"
+          >
+            <h2 id="map-overview" class="text-sm font-medium text-textPrimary">Overview</h2>
+            <dl class="grid grid-cols-2 gap-x-4 gap-y-2 text-xs @2xl:grid-cols-3">
+              {#each overviewStats as stat (stat.label)}
+                <div class="min-w-0">
+                  <dt class="gp-label">{stat.label}</dt>
+                  <dd class="m-0 truncate text-textPrimary" title={stat.title}>{stat.value}</dd>
+                </div>
+              {/each}
+            </dl>
+            <div>
+              <h3 id="map-important" class="gp-label mb-1">
+                Important files
+                <span class="font-normal ml-1">
+                  {formatCap(
+                    doc.liveness_meta.important_files.shown,
+                    doc.liveness_meta.important_files.total,
+                    doc.liveness_meta.important_files.truncated,
+                  )}
+                </span>
+              </h3>
+              {#if importantFiles.length === 0}
+                <p class="text-meta text-textMuted">None listed.</p>
+              {:else}
+                {@render pathList(importantFiles, "important", "files")}
+              {/if}
+            </div>
+          </section>
+
+          {#if selected}
+            {@const detailSummary = summaryWithoutArea(selected)}
+            <header class="flex items-start justify-between gap-3">
+              <div class="min-w-0">
+                <h2 class="font-mono text-sm text-textPrimary break-all">{selected.area}</h2>
+                {#if detailSummary}
+                  <p class="text-meta text-textMuted mt-0.5">{detailSummary}</p>
+                {/if}
+                {#if selectedRow && selectedRow.duplicateCount > 1}
+                  <p class="text-meta text-textMuted mt-0.5" data-testid="map-duplicate-area">
+                    {selectedRow.duplicateCount} subsystems share this area; showing the first.
+                  </p>
+                {/if}
+              </div>
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                title="Open the subsystem map focused on this subsystem"
+                onclick={() => showOnMap(selected)}
+              >
+                Show on map
+              </button>
+            </header>
+
+            <section aria-labelledby="map-entry-points">
+              <h3 id="map-entry-points" class="gp-label mb-1">Entry points</h3>
+              {#if selected.entry_points.length === 0}
+                <p class="text-meta text-textMuted">None listed.</p>
+              {:else}
+                {@render pathList(selected.entry_points, "entry", "entry points")}
+              {/if}
+            </section>
+
+            <section aria-labelledby="map-critical">
+              <h3 id="map-critical" class="gp-label mb-1">Critical files</h3>
+              {#if selected.critical_files.length === 0}
+                <p class="text-meta text-textMuted">None listed.</p>
+              {:else}
+                {@render pathList(selected.critical_files, "critical", "critical files")}
+              {/if}
+            </section>
+
+            <section aria-labelledby="map-tests">
+              <h3 id="map-tests" class="gp-label mb-1">
+                Tests
+                {#if tests}
+                  <span class="font-normal ml-1">
+                    {formatCap(tests.paths.length, tests.total, tests.truncated)}
+                  </span>
+                {/if}
+              </h3>
+              {#if !tests || tests.paths.length === 0}
+                <p class="text-meta text-textMuted">
+                  {tests && tests.total > 0
+                    ? `Sample empty; the index lists ${tests.total} test file(s).`
+                    : "No test role files in this area."}
+                </p>
+              {:else}
+                {@render pathList(tests.paths, "tests", "test files")}
+                {#if tests.truncated}
+                  <p class="mt-1 text-micro text-warn">
+                    Sample of {tests.paths.length}; {tests.total} total for this area.
+                  </p>
+                {/if}
+              {/if}
+            </section>
+
+            {#if selected.neighbors.length > 0}
+              <section aria-labelledby="map-neighbors">
+                <h3 id="map-neighbors" class="gp-label mb-1">Neighbors</h3>
+                <div class="space-y-1">
+                  <ul class="flex flex-wrap gap-1.5">
+                    {#each previewSlice(selected.neighbors, expandedLists.neighbors, LIST_PREVIEW_ROWS) as neighbor, i (`${neighbor}#${i}`)}
+                      {@const neighborKey = neighborRowKey(areaRows, neighbor)}
+                      <li class="min-w-0 max-w-full">
+                        {#if neighborKey}
+                          <button
+                            type="button"
+                            class="gp-btn font-mono max-w-full"
+                            title="Select {neighbor} in the tree"
+                            onclick={() => selectKey(neighborKey)}
+                          >
+                            <span class="truncate">{neighbor}</span>
+                          </button>
+                        {:else}
+                          <span
+                            class="gp-chip font-mono text-textMuted"
+                            title="{neighbor} is not in this map's subsystem list"
+                          >
+                            {neighbor}
+                          </span>
+                        {/if}
+                      </li>
+                    {/each}
+                  </ul>
+                  <ListPreviewToggle
+                    total={selected.neighbors.length}
+                    noun="neighbors"
+                    bind:expanded={expandedLists.neighbors}
+                  />
+                </div>
+              </section>
+            {/if}
+          {/if}
+
+          <!-- Dead / unwired candidates (prefer over unreachable). Repository-wide,
              not part of the selected subsystem, and the heading says so. -->
-        {#if deadLists}
-          <section class="space-y-3" aria-labelledby="map-repo-wide">
-            <h2 id="map-repo-wide" class="text-sm font-medium text-textPrimary">Across the repository</h2>
-            <div>
-              <h3 class="gp-label mb-1">
-                Unwired candidates
-                <span class="font-normal ml-1">
-                  {formatCap(
-                    doc.liveness_meta.unwired.shown,
-                    doc.liveness_meta.unwired.total,
-                    doc.liveness_meta.unwired.truncated,
-                  )}
-                </span>
-              </h3>
-              {#if deadLists.unwired.length === 0}
-                <p class="text-meta text-textMuted">
-                  {doc.liveness_meta.unwired.total > 0
-                    ? `Sample empty; the index lists ${doc.liveness_meta.unwired.total} unwired file(s).`
-                    : "None in this sample."}
-                </p>
-              {:else}
-                {@render pathList(deadLists.unwired, "unwired", "unwired files")}
-              {/if}
-              {#if unwiredExclusionSummary(doc.liveness_meta.unwired).length > 0}
-                <p class="mt-1 text-micro text-textMuted">
-                  Excluded: {unwiredExclusionSummary(doc.liveness_meta.unwired).join(", ")}
-                </p>
-              {/if}
-            </div>
-            <div>
-              <h3 class="gp-label mb-1">
-                Dead symbol candidates
-                <span class="font-normal ml-1">
-                  {formatCap(
-                    doc.liveness_meta.dead_symbol.shown,
-                    doc.liveness_meta.dead_symbol.total,
-                    doc.liveness_meta.dead_symbol.truncated,
-                  )}
-                </span>
-              </h3>
-              {#if deadLists.deadSymbols.length === 0}
-                <p class="text-meta text-textMuted">
-                  {doc.liveness_meta.dead_symbol.total > 0
-                    ? `Sample empty; the index lists ${doc.liveness_meta.dead_symbol.total} dead symbol candidate(s).`
-                    : "None in this sample."}
-                </p>
-              {:else}
-                {@render textList(deadLists.deadSymbols, "deadSymbols", "dead symbols")}
-              {/if}
-            </div>
-            {#if deadLists.unreachableSuppressed}
-              <p class="text-micro text-warn">
-                Unreachable files are hidden because the index marks that list as unreliable.
-                Prefer unwired and dead-symbol candidates above.
-              </p>
-            {:else if deadLists.unreachable.length > 0}
+          {#if deadLists}
+            <section class="space-y-3" aria-labelledby="map-repo-wide">
+              <h2 id="map-repo-wide" class="text-sm font-medium text-textPrimary">
+                Across the repository
+              </h2>
               <div>
                 <h3 class="gp-label mb-1">
-                  Unreachable files (secondary)
+                  Unwired candidates
+                  <span class="font-normal ml-1">
+                    {formatCap(
+                      doc.liveness_meta.unwired.shown,
+                      doc.liveness_meta.unwired.total,
+                      doc.liveness_meta.unwired.truncated,
+                    )}
+                  </span>
                 </h3>
-                {@render textList(deadLists.unreachable, "unreachable", "unreachable files")}
+                {#if deadLists.unwired.length === 0}
+                  <p class="text-meta text-textMuted">
+                    {doc.liveness_meta.unwired.total > 0
+                      ? `Sample empty; the index lists ${doc.liveness_meta.unwired.total} unwired file(s).`
+                      : "None in this sample."}
+                  </p>
+                {:else}
+                  {@render pathList(deadLists.unwired, "unwired", "unwired files")}
+                {/if}
+                {#if unwiredExclusionSummary(doc.liveness_meta.unwired).length > 0}
+                  <p class="mt-1 text-micro text-textMuted">
+                    Excluded: {unwiredExclusionSummary(doc.liveness_meta.unwired).join(", ")}
+                  </p>
+                {/if}
               </div>
-            {/if}
-          </section>
-        {/if}
+              <div>
+                <h3 class="gp-label mb-1">
+                  Dead symbol candidates
+                  <span class="font-normal ml-1">
+                    {formatCap(
+                      doc.liveness_meta.dead_symbol.shown,
+                      doc.liveness_meta.dead_symbol.total,
+                      doc.liveness_meta.dead_symbol.truncated,
+                    )}
+                  </span>
+                </h3>
+                {#if deadLists.deadSymbols.length === 0}
+                  <p class="text-meta text-textMuted">
+                    {doc.liveness_meta.dead_symbol.total > 0
+                      ? `Sample empty; the index lists ${doc.liveness_meta.dead_symbol.total} dead symbol candidate(s).`
+                      : "None in this sample."}
+                  </p>
+                {:else}
+                  {@render textList(deadLists.deadSymbols, "deadSymbols", "dead symbols")}
+                {/if}
+              </div>
+              {#if deadLists.unreachableSuppressed}
+                <p class="text-micro text-warn">
+                  Unreachable files are hidden because the index marks that list as unreliable.
+                  Prefer unwired and dead-symbol candidates above.
+                </p>
+              {:else if deadLists.unreachable.length > 0}
+                <div>
+                  <h3 class="gp-label mb-1">Unreachable files (secondary)</h3>
+                  {@render textList(deadLists.unreachable, "unreachable", "unreachable files")}
+                </div>
+              {/if}
+            </section>
+          {/if}
 
-        {#if doc.liveness_meta.entry_roots.truncated || doc.liveness_meta.subsystems.role_files_truncated}
-          <p class="text-micro text-textMuted">
-            Caps:
-            entry roots {formatCap(
-              doc.liveness_meta.entry_roots.shown,
-              doc.liveness_meta.entry_roots.total,
-              doc.liveness_meta.entry_roots.truncated,
-            )}
-            · role files {formatCap(
-              doc.liveness_meta.subsystems.role_files_shown,
-              doc.liveness_meta.subsystems.role_files_total,
-              doc.liveness_meta.subsystems.role_files_truncated,
-            )}
-            · neighbors {formatCap(
-              doc.liveness_meta.subsystems.neighbors_shown,
-              doc.liveness_meta.subsystems.neighbors_total,
-              doc.liveness_meta.subsystems.neighbors_truncated,
-            )}
-            · handoffs {formatCap(
-              doc.liveness_meta.subsystems.handoff_paths_shown,
-              doc.liveness_meta.subsystems.handoff_paths_total,
-              doc.liveness_meta.subsystems.handoff_paths_truncated,
-            )}
-          </p>
-        {/if}
-      </PageBody>
-    </div>
-  {/if}
+          {#if doc.liveness_meta.entry_roots.truncated || doc.liveness_meta.subsystems.role_files_truncated}
+            <p class="text-micro text-textMuted">
+              Caps: entry roots {formatCap(
+                doc.liveness_meta.entry_roots.shown,
+                doc.liveness_meta.entry_roots.total,
+                doc.liveness_meta.entry_roots.truncated,
+              )}
+              · role files {formatCap(
+                doc.liveness_meta.subsystems.role_files_shown,
+                doc.liveness_meta.subsystems.role_files_total,
+                doc.liveness_meta.subsystems.role_files_truncated,
+              )}
+              · neighbors {formatCap(
+                doc.liveness_meta.subsystems.neighbors_shown,
+                doc.liveness_meta.subsystems.neighbors_total,
+                doc.liveness_meta.subsystems.neighbors_truncated,
+              )}
+              · handoffs {formatCap(
+                doc.liveness_meta.subsystems.handoff_paths_shown,
+                doc.liveness_meta.subsystems.handoff_paths_total,
+                doc.liveness_meta.subsystems.handoff_paths_truncated,
+              )}
+            </p>
+          {/if}
+        </PageBody>
+      </div>
+    {/if}
   </div>
 </div>

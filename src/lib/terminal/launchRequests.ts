@@ -1,5 +1,13 @@
 import { writable } from "svelte/store";
-import { isResumableSessionRef, isSessionId, normalizePaneFilePath, type LauncherKind, type ResumeLaunch, type SessionKind, type TabKind } from "./tabs";
+import {
+  isResumableSessionRef,
+  isSessionId,
+  normalizePaneFilePath,
+  type LauncherKind,
+  type ResumeLaunch,
+  type SessionKind,
+  type TabKind,
+} from "./tabs";
 import { PERMISSION_MODES, type PermissionMode } from "./agentDefaults";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { AGENT_PROMPT_MAX_BYTES } from "./agentPromptText";
@@ -44,7 +52,11 @@ export function agentPromptArgs(launcher: SessionKind, prompt?: string): string[
   if (!isPromptLauncher(launcher)) {
     throw new Error("Initial prompts require Claude Code, Codex, Grok, or Antigravity");
   }
-  if (!prompt.trim() || prompt.includes("\0") || new TextEncoder().encode(prompt).length > AGENT_PROMPT_MAX_BYTES) {
+  if (
+    !prompt.trim() ||
+    prompt.includes("\0") ||
+    new TextEncoder().encode(prompt).length > AGENT_PROMPT_MAX_BYTES
+  ) {
     throw new Error("Agent prompt must be nonempty, contain no NUL, and fit within 16000 bytes");
   }
   // Antigravity reads prompts only from `--prompt-interactive` / `--print`, never positionally.
@@ -57,9 +69,15 @@ export function agentPromptArgs(launcher: SessionKind, prompt?: string): string[
  * request to `cmd_terminal_spawn` (`S2-07`: the Rust owner `terminal_command::resume`
  * builds `--resume` / `--conversation` / `--continue`, never the frontend).
  */
-export function resumeArgs(sessionId: string, prompt?: string, provider: "claude" | "agy" = "claude"): string[] {
+export function resumeArgs(
+  sessionId: string,
+  prompt?: string,
+  provider: "claude" | "agy" = "claude",
+): string[] {
   if (!isResumableSessionRef(sessionId, provider)) {
-    throw new Error("Only a Claude Code or Antigravity conversation with a valid session id can be resumed.");
+    throw new Error(
+      "Only a Claude Code or Antigravity conversation with a valid session id can be resumed.",
+    );
   }
   return [...(agentPromptArgs(provider, prompt) ?? [])];
 }
@@ -153,7 +171,8 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
     signal?: AbortSignal,
     timeoutMessage = "The terminal did not open. Try again or copy the prompt.",
   ): Promise<void> {
-    if (!fields.repoPath.trim()) return Promise.reject(new Error("Open a repository before starting a terminal session"));
+    if (!fields.repoPath.trim())
+      return Promise.reject(new Error("Open a repository before starting a terminal session"));
     if (signal?.aborted) return Promise.reject(new Error(TERMINAL_SESSION_CANCELED));
     if (busy) return Promise.reject(new Error(TERMINAL_SESSION_PENDING));
     return new Promise<void>((resolve, reject) => {
@@ -182,20 +201,28 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
     subscribe: store.subscribe,
     sessions: { subscribe: sessions.subscribe },
     remember(session: AgentTerminal) {
-      sessions.update(rows => [...rows.filter(row => row.id !== session.id), session].slice(-16));
+      sessions.update((rows) =>
+        [...rows.filter((row) => row.id !== session.id), session].slice(-16),
+      );
     },
     update(id: string, status: string) {
-      sessions.update(rows => rows.map(row => row.id === id ? { ...row, status } : row));
+      sessions.update((rows) => rows.map((row) => (row.id === id ? { ...row, status } : row)));
     },
     forget(id: string) {
-      sessions.update(rows => rows.filter(row => row.id !== id));
+      sessions.update((rows) => rows.filter((row) => row.id !== id));
     },
     async request(
       repoPath: string,
       launcher: SessionKind,
       prompt?: string,
       signal?: AbortSignal,
-      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode },
+      options?: {
+        autoWake?: boolean;
+        resume?: ResumeLaunch;
+        name?: string;
+        purpose?: LaunchPurpose;
+        permissionMode?: PermissionMode;
+      },
     ): Promise<void> {
       // Validates here, at the boundary, so a bad prompt is refused before a
       // panel is asked to open a tab for it. A promptless launch returns null
@@ -204,13 +231,17 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
       if (options?.resume) {
         if (options.resume.fork) {
           if (launcher !== "claude" || !isSessionId(options.resume.sessionId)) {
-            throw new Error("Forking a conversation requires Claude Code with a valid session UUID.");
+            throw new Error(
+              "Forking a conversation requires Claude Code with a valid session UUID.",
+            );
           }
         } else if (
-          (launcher !== "claude" && launcher !== "agy")
-          || !isResumableSessionRef(options.resume.sessionId, launcher)
+          (launcher !== "claude" && launcher !== "agy") ||
+          !isResumableSessionRef(options.resume.sessionId, launcher)
         ) {
-          throw new Error("Only a Claude Code or Antigravity conversation with a valid session id can be resumed.");
+          throw new Error(
+            "Only a Claude Code or Antigravity conversation with a valid session id can be resumed.",
+          );
         }
       }
       // The one place every session start passes (palette, shortcuts, the pill,
@@ -254,7 +285,8 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
      * loopback ones.
      */
     async requestBrowser(repoPath: string, url: string, signal?: AbortSignal): Promise<void> {
-      if (!url.trim() || url.length > 2048) throw new Error("A browser session needs an address of at most 2048 characters");
+      if (!url.trim() || url.length > 2048)
+        throw new Error("A browser session needs an address of at most 2048 characters");
       return enqueue({ repoPath, launcher: "browser", url: url.trim() }, signal);
     },
     /**
@@ -295,10 +327,17 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
      * could take it, the panel never claimed it, or `signal` aborted. `checkout`
      * is the checkout of the file the text is about.
      */
-    async requestReference(repoPath: string, reference: string, checkout: string, signal?: AbortSignal): Promise<void> {
+    async requestReference(
+      repoPath: string,
+      reference: string,
+      checkout: string,
+      signal?: AbortSignal,
+    ): Promise<void> {
       if (!reference.trim()) throw new Error("There is nothing to send.");
       if (new TextEncoder().encode(reference).length > AGENT_MESSAGE_MAX_BYTES) {
-        throw new Error(`The text is longer than the ${AGENT_MESSAGE_MAX_BYTES} bytes that can be sent to an agent.`);
+        throw new Error(
+          `The text is longer than the ${AGENT_MESSAGE_MAX_BYTES} bytes that can be sent to an agent.`,
+        );
       }
       return enqueue(
         { repoPath, launcher: "reference", reference, referenceCheckout: checkout },
@@ -316,7 +355,10 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
      * after the request treats it like a queued launch and opens no tab of
      * its own; a decline or an error clears it.
      */
-    awaiting(repoPath: string, options: PathIdentityOptions = { caseInsensitive: isCaseInsensitiveFs() }): boolean {
+    awaiting(
+      repoPath: string,
+      options: PathIdentityOptions = { caseInsensitive: isCaseInsensitiveFs() },
+    ): boolean {
       return awaitingTrust.some((held) => sameRepo(held, repoPath, options));
     },
     /**
@@ -324,7 +366,10 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
      * identity — the panel holds its tab's path, the caller whatever path it
      * had, and one checkout spelled two ways is still one.
      */
-    take(repoPath: string, options: PathIdentityOptions = { caseInsensitive: isCaseInsensitiveFs() }): LaunchRequest | null {
+    take(
+      repoPath: string,
+      options: PathIdentityOptions = { caseInsensitive: isCaseInsensitiveFs() },
+    ): LaunchRequest | null {
       if (!pending || !sameRepo(pending.repoPath, repoPath, options)) return null;
       const request = pending;
       pending = null;
@@ -335,7 +380,8 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
 }
 
 export const terminalLaunchRequests = createTerminalLaunchRequests({
-  ensureTrusted: (repoPath) => requestRepositoryTrust(repoPath, "Trust Repository", undefined, { offerExtension: false }),
+  ensureTrusted: (repoPath) =>
+    requestRepositoryTrust(repoPath, "Trust Repository", undefined, { offerExtension: false }),
 });
 
 /** How a claimed file request is to be opened in the panel that claimed it. */
@@ -363,7 +409,10 @@ export interface ClaimedFileOpen {
  * vitest does not run) is testable.
  */
 export function claimedFileOpen(
-  request: Pick<LaunchRequest, "launcher" | "filePath" | "line" | "column" | "fileOpenMode" | "fileFocus" | "fileKeep">,
+  request: Pick<
+    LaunchRequest,
+    "launcher" | "filePath" | "line" | "column" | "fileOpenMode" | "fileFocus" | "fileKeep"
+  >,
 ): ClaimedFileOpen | null {
   if (request.launcher !== "file" || !request.filePath) return null;
   const mode = request.fileOpenMode === "tab" ? "tab" : "split";
@@ -416,17 +465,11 @@ export function parseAgentKickoffRequest(payload: unknown): AgentKickoffRequest 
   } catch {
     return null;
   }
-  const branch =
-    typeof raw.branch === "string"
-      ? raw.branch.trim()
-      : undefined;
+  const branch = typeof raw.branch === "string" ? raw.branch.trim() : undefined;
   if (branch !== undefined && (branch.length > 256 || /[\0\r\n]/.test(branch))) {
     return null;
   }
-  const worktreePath =
-    typeof raw.worktree_path === "string"
-      ? raw.worktree_path.trim()
-      : undefined;
+  const worktreePath = typeof raw.worktree_path === "string" ? raw.worktree_path.trim() : undefined;
   if (worktreePath !== undefined && (worktreePath.length > 4096 || worktreePath.includes("\0"))) {
     return null;
   }

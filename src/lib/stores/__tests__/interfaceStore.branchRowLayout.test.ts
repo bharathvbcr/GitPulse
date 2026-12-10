@@ -53,10 +53,13 @@ describe("branch row layout default", () => {
   });
 
   it("is three lines again after a reset", async () => {
-    const after = await withStored({ branchRowLayout: "one-line", branchRowLayoutRev: 1 }, (store) => {
-      store.reset();
-      return get(store).branchRowLayout;
-    });
+    const after = await withStored(
+      { branchRowLayout: "one-line", branchRowLayoutRev: 1 },
+      (store) => {
+        store.reset();
+        return get(store).branchRowLayout;
+      },
+    );
     expect(after).toBe("three-line");
   });
 });

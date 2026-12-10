@@ -54,15 +54,35 @@ export interface BuiltinBackdrop {
 }
 
 export const BUILTIN_BACKDROPS: readonly BuiltinBackdrop[] = [
-  { id: "neural", label: "Neural HUD", description: "A node graph under heads-up display rings, in cyan." },
-  { id: "reactor", label: "Reactor", description: "A glowing ringed core on red and gold plating." },
+  {
+    id: "neural",
+    label: "Neural HUD",
+    description: "A node graph under heads-up display rings, in cyan.",
+  },
+  {
+    id: "reactor",
+    label: "Reactor",
+    description: "A glowing ringed core on red and gold plating.",
+  },
   { id: "hex", label: "Hex plate", description: "Hexagonal armour plating, lit in red." },
   { id: "circuit", label: "Circuit", description: "Phosphor-green circuit traces." },
   { id: "horizon", label: "Horizon", description: "A retro sun over a perspective grid." },
-  { id: "scanlines", label: "CRT", description: "Amber phosphor scanlines with a curved-glass glow." },
-  { id: "blueprint", label: "Blueprint", description: "A drafting grid with dimension lines and a part outline." },
+  {
+    id: "scanlines",
+    label: "CRT",
+    description: "Amber phosphor scanlines with a curved-glass glow.",
+  },
+  {
+    id: "blueprint",
+    label: "Blueprint",
+    description: "A drafting grid with dimension lines and a part outline.",
+  },
   { id: "nebula", label: "Nebula", description: "A starfield with violet and teal gas clouds." },
-  { id: "orbit", label: "Orbit", description: "A ringed planet with orbit tracks and a small moon." },
+  {
+    id: "orbit",
+    label: "Orbit",
+    description: "A ringed planet with orbit tracks and a small moon.",
+  },
   { id: "skyline", label: "Skyline", description: "A neon city skyline at night." },
   { id: "warp", label: "Warp", description: "Star streaks rushing toward a bright centre." },
 ];
@@ -97,7 +117,15 @@ function svg(defs: string, body: string): string {
 }
 
 /** Ring of `count` tick marks around (cx, cy) between radii r1 and r2. */
-function ticks(cx: number, cy: number, r1: number, r2: number, count: number, stroke: string, width: number): string {
+function ticks(
+  cx: number,
+  cy: number,
+  r1: number,
+  r2: number,
+  count: number,
+  stroke: string,
+  width: number,
+): string {
   let path = "";
   for (let i = 0; i < count; i += 1) {
     const a = (i / count) * Math.PI * 2;
@@ -138,9 +166,7 @@ function neural(): string {
       }
     }
   }
-  const dots = nodes
-    .map(([x, y, r]) => `<circle cx="${n(x)}" cy="${n(y)}" r="${n(r)}"/>`)
-    .join("");
+  const dots = nodes.map(([x, y, r]) => `<circle cx="${n(x)}" cy="${n(y)}" r="${n(r)}"/>`).join("");
   const halos = nodes
     .filter((_, index) => index % 6 === 0)
     .map(([x, y, r]) => `<circle cx="${n(x)}" cy="${n(y)}" r="${n(r * 5)}"/>`)
@@ -181,7 +207,8 @@ function reactor(): string {
     const a1 = i * 36 + 32;
     const r0 = 118;
     const r1 = 196;
-    const p = (r: number, a: number) => `${n(cx + Math.cos(rad(a)) * r)} ${n(cy + Math.sin(rad(a)) * r)}`;
+    const p = (r: number, a: number) =>
+      `${n(cx + Math.cos(rad(a)) * r)} ${n(cy + Math.sin(rad(a)) * r)}`;
     coils += `M${p(r0, a0)}L${p(r1, a0)}A${r1} ${r1} 0 0 1 ${p(r1, a1)}L${p(r0, a1)}A${r0} ${r0} 0 0 0 ${p(r0, a0)}Z`;
   }
   const random = rng(0x2e4c);
@@ -316,8 +343,20 @@ function scanlines(): string {
       `<rect width="${W}" height="${H}" fill="url(#bloom)"/>` +
       `<rect width="${W}" height="${H}" fill="url(#lines)"/>` +
       `<g fill="#ffb000" fill-opacity=".5" font-family="monospace" font-size="22">` +
-      ["$ git log --graph", "* 4f2a9c1 merge worktrees", "|\\", "| * 9b0e3d2 fix(terminal)", "* | 1c7f5aa feat(themes)", "|/", "* 06c1ca2 manvi: cloud pill", "$ _"]
-        .map((line, index) => `<text x="140" y="${260 + index * 44}">${line.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</text>`)
+      [
+        "$ git log --graph",
+        "* 4f2a9c1 merge worktrees",
+        "|\\",
+        "| * 9b0e3d2 fix(terminal)",
+        "* | 1c7f5aa feat(themes)",
+        "|/",
+        "* 06c1ca2 manvi: cloud pill",
+        "$ _",
+      ]
+        .map(
+          (line, index) =>
+            `<text x="140" y="${260 + index * 44}">${line.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</text>`,
+        )
         .join("") +
       `</g>`,
   );
@@ -391,13 +430,13 @@ function skyline(): string {
   let back = "";
   let front = "";
   let windows = "";
-  for (let x = 0; x < W; ) {
+  for (let x = 0; x < W;) {
     const w = 50 + random() * 90;
     const h = 220 + random() * 320;
     back += `<rect x="${n(x)}" y="${n(H - h - 60)}" width="${n(w)}" height="${n(h + 60)}"/>`;
     x += w + 6;
   }
-  for (let x = -20; x < W; ) {
+  for (let x = -20; x < W;) {
     const w = 70 + random() * 120;
     const h = 140 + random() * 260;
     const top = H - h;
@@ -483,7 +522,13 @@ export interface MotionLayer {
   readonly delay?: number;
 }
 
-function glintField(seed: number, colors: readonly string[], count: number, top = 0, bottom = H): string {
+function glintField(
+  seed: number,
+  colors: readonly string[],
+  count: number,
+  top = 0,
+  bottom = H,
+): string {
   const random = rng(seed);
   let dots = "";
   for (let i = 0; i < count; i += 1) {

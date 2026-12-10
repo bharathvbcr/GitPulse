@@ -191,11 +191,16 @@ async function testHydrationFaultIsolation() {
 
   await h1.store.openRepo("/test/repo");
   const state1 = get(h1.store);
-  assert(state1.error === null, "Store openRepo completed with null error despite all metadata commands failing");
+  assert(
+    state1.error === null,
+    "Store openRepo completed with null error despite all metadata commands failing",
+  );
   assert(state1.statuses.length === 1, "State statuses intact");
   assert(state1.branches.length === 2, "State branches intact");
   assert(state1.tags.length === 0, "State tags empty fallback");
-  console.log("  ✓ All 4 metadata failures isolated cleanly without polluting status or branch data.");
+  console.log(
+    "  ✓ All 4 metadata failures isolated cleanly without polluting status or branch data.",
+  );
 
   // Scenario 2: Combinatorial single-command metadata failures
   console.log("  Testing combinatorial isolated metadata command failures...");
@@ -210,12 +215,24 @@ async function testHydrationFaultIsolation() {
     const h = createHydrationHarness(combo);
     const meta = await h.store.loadMetadataFacet("/test/repo");
     if (combo.failTags) {
-      assert(meta.tagsFailed === true && meta.stashFailed === false, "Isolated tag failure isolated from stash");
-      assert(meta.tags.length === 0 && meta.stashEntries.length === 1, "Stash succeeded while tags failed");
+      assert(
+        meta.tagsFailed === true && meta.stashFailed === false,
+        "Isolated tag failure isolated from stash",
+      );
+      assert(
+        meta.tags.length === 0 && meta.stashEntries.length === 1,
+        "Stash succeeded while tags failed",
+      );
     }
     if (combo.failStash) {
-      assert(meta.stashFailed === true && meta.tagsFailed === false, "Isolated stash failure isolated from tags");
-      assert(meta.stashEntries.length === 0 && meta.tags.length === 1, "Tags succeeded while stash failed");
+      assert(
+        meta.stashFailed === true && meta.tagsFailed === false,
+        "Isolated stash failure isolated from tags",
+      );
+      assert(
+        meta.stashEntries.length === 0 && meta.tags.length === 1,
+        "Tags succeeded while stash failed",
+      );
     }
     const status = await h.store.loadFileStatusFacet("/test/repo");
     assert(status.statuses.length === 1, `Status facet unaffected when ${combo.name}`);
@@ -225,21 +242,29 @@ async function testHydrationFaultIsolation() {
   console.log("  ✓ Combinatorial metadata failures verified.");
 
   // Scenario 3: Status command failure does NOT pollute branch or metadata facets
-  console.log("  Testing bidirectional isolation: Status failure does not break branches or metadata...");
+  console.log(
+    "  Testing bidirectional isolation: Status failure does not break branches or metadata...",
+  );
   const hStatusFail = createHydrationHarness({ failStatus: true });
   let statusErrorCaught = false;
   try {
     await hStatusFail.store.loadFileStatusFacet("/test/repo");
   } catch (err: unknown) {
     statusErrorCaught = true;
-    assert(err.message.includes("cmd_get_status catastrophic failure"), "Expected status error caught");
+    assert(
+      err.message.includes("cmd_get_status catastrophic failure"),
+      "Expected status error caught",
+    );
   }
   assert(statusErrorCaught, "loadFileStatusFacet rejected as expected on status error");
 
   const branchClean = await hStatusFail.store.loadBranchGraphFacet("/test/repo");
   assert(branchClean.branches.length === 2, "Branch graph succeeded despite status failure");
   const metaClean = await hStatusFail.store.loadMetadataFacet("/test/repo");
-  assert(metaClean.tags.length === 1 && metaClean.tagsFailed === false, "Metadata succeeded despite status failure");
+  assert(
+    metaClean.tags.length === 1 && metaClean.tagsFailed === false,
+    "Metadata succeeded despite status failure",
+  );
   console.log("  ✓ Bidirectional fault isolation verified.");
 
   // Scenario 4: Exact process invocation counts under Lane 2 decoupled hydration
@@ -285,7 +310,10 @@ async function main() {
 
 // The stores it builds keep their poll timers alive; without this the script
 // printed its verdict and then never exited.
-main().then(() => process.exit(0), (err) => {
-  console.error("Fatal stress test failure:", err);
-  process.exit(1);
-});
+main().then(
+  () => process.exit(0),
+  (err) => {
+    console.error("Fatal stress test failure:", err);
+    process.exit(1);
+  },
+);

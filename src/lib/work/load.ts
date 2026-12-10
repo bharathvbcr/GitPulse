@@ -80,21 +80,26 @@ function noteFailure(
  * The caller renders a projection either way, because a screen that vanishes
  * on one bad source tells the reader less than one that says which source.
  */
-export async function loadWork(
-  repoPath: string,
-  deps: WorkLoadDeps = {},
-): Promise<WorkProjection> {
+export async function loadWork(repoPath: string, deps: WorkLoadDeps = {}): Promise<WorkProjection> {
   // The real IPC shares one GitHub read with the other panels; an injected
   // `invoke` is a test's private seam and is called as given.
   const nativeCall = deps.invoke ?? invoke;
   const sharesGitHub = deps.invoke === undefined;
   const deadline = Date.now() + workTimeout(deps.timeoutMs);
-  const call: typeof invoke = async <T>(command: string, args?: Parameters<typeof invoke>[1], options?: Parameters<typeof invoke>[2]): Promise<T> => {
+  const call: typeof invoke = async <T>(
+    command: string,
+    args?: Parameters<typeof invoke>[1],
+    options?: Parameters<typeof invoke>[2],
+  ): Promise<T> => {
     if (deps.signal?.aborted) throw new Error("Overview refresh superseded");
-    const read = sharesGitHub && command === "cmd_github_context"
-      ? () => readGitHubContext<T>(repoPath, { force: deps.forceGitHub === true })
-      : () => nativeCall<T>(command, args, options);
-    const result = await withDeadline(read, deadline - Date.now(), { signal: deps.signal, message: WORK_DEADLINE_MESSAGE });
+    const read =
+      sharesGitHub && command === "cmd_github_context"
+        ? () => readGitHubContext<T>(repoPath, { force: deps.forceGitHub === true })
+        : () => nativeCall<T>(command, args, options);
+    const result = await withDeadline(read, deadline - Date.now(), {
+      signal: deps.signal,
+      message: WORK_DEADLINE_MESSAGE,
+    });
     validateWorkResponse(command, result);
     return result;
   };
@@ -174,7 +179,7 @@ export async function loadWork(
     // source, not an idle worktree — showing nothing because the check
     // itself broke is the failure mode that strands a user mid-rebase with
     // a UI insisting everything is fine.
-    const distinct = [...new Map(worktrees.v.map(w => [w.path, w])).values()];
+    const distinct = [...new Map(worktrees.v.map((w) => [w.path, w])).values()];
     input.worktrees = distinct;
     const candidates = distinct.filter((w) => !w.is_bare);
     const probes = candidates.slice(0, MAX_OPERATION_PROBES);
@@ -224,9 +229,13 @@ export async function loadWork(
     // A section that failed inside an otherwise usable context degrades this
     // source too: the runs list being empty because `gh` choked is not the
     // same fact as there being no runs.
-    const details = [github.v.prs_error, github.v.runs_error, ...(github.v.warnings ?? []),
+    const details = [
+      github.v.prs_error,
+      github.v.runs_error,
+      ...(github.v.warnings ?? []),
       github.v.prs_truncated ? "pull request list truncated" : "",
-      github.v.runs_truncated ? "workflow run list truncated" : ""].filter(Boolean);
+      github.v.runs_truncated ? "workflow run list truncated" : "",
+    ].filter(Boolean);
     sources.github = details.length ? failed(details.join("; ")) : { ...READ };
     input.pullRequests = github.v.pull_requests;
     // Row 2's glance shows the branch's pull request from this read.
@@ -291,10 +300,15 @@ export async function loadWork(
   }
 
   // Titles for the tasks that ended up on screen.
-  const allTaskIds = [...new Set([...(input.leases ?? []).map(l => l.task_id), ...Object.values(input.bindings)])];
+  const allTaskIds = [
+    ...new Set([...(input.leases ?? []).map((l) => l.task_id), ...Object.values(input.bindings)]),
+  ];
   const taskIds = allTaskIds.slice(0, MAX_TITLE_LOOKUPS);
-  if (taskIds.length < allTaskIds.length) sources.tasks = noteFailure(sources.tasks,
-    `titles loaded for ${taskIds.length} of ${allTaskIds.length} tasks; other rows use task IDs`);
+  if (taskIds.length < allTaskIds.length)
+    sources.tasks = noteFailure(
+      sources.tasks,
+      `titles loaded for ${taskIds.length} of ${allTaskIds.length} tasks; other rows use task IDs`,
+    );
   if (taskIds.length > 0) {
     const titles: Record<string, string> = Object.create(null);
     try {
@@ -304,7 +318,10 @@ export async function loadWork(
         if (title) titles[taskId] = title;
       }
     } catch (e) {
-      sources.tasks = noteFailure(sources.tasks, `task titles couldn't be read (${formatError(e)}); using task IDs`);
+      sources.tasks = noteFailure(
+        sources.tasks,
+        `task titles couldn't be read (${formatError(e)}); using task IDs`,
+      );
     }
     input.titles = titles;
   }

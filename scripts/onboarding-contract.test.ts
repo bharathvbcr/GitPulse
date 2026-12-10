@@ -3,9 +3,11 @@ import { describe, expect, it } from "vitest";
 
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 describe("onboarding integration and native permission purposes", () => {
-  it.each(["Desktop", "Documents", "Downloads"])("explains repository access to %s", folder => {
+  it.each(["Desktop", "Documents", "Downloads"])("explains repository access to %s", (folder) => {
     const plist = read("src-tauri/Info.plist");
-    const purpose = plist.match(new RegExp(`<key>NS${folder}FolderUsageDescription</key>\\s*<string>([^<]+)</string>`))?.[1];
+    const purpose = plist.match(
+      new RegExp(`<key>NS${folder}FolderUsageDescription</key>\\s*<string>([^<]+)</string>`),
+    )?.[1];
     expect(purpose).toContain("repositories you open");
     expect(purpose).toContain("Git operations you request");
   });
@@ -21,8 +23,12 @@ describe("onboarding integration and native permission purposes", () => {
     // The tour rides its own chunk (19 KB the entry chunk was over budget for):
     // App mounts the gate, which reads the saved tour at launch and loads the
     // tour through the shared loader only once it is open.
-    expect(app).toContain('import ProductTour from "./lib/components/onboarding/ProductTourGate.svelte";');
-    expect(app).not.toContain('import ProductTour from "./lib/components/onboarding/ProductTour.svelte"');
+    expect(app).toContain(
+      'import ProductTour from "./lib/components/onboarding/ProductTourGate.svelte";',
+    );
+    expect(app).not.toContain(
+      'import ProductTour from "./lib/components/onboarding/ProductTour.svelte"',
+    );
     expect(app).not.toContain("load={loadProductTour}");
     const gate = read("src/lib/components/onboarding/ProductTourGate.svelte");
     expect(gate).toContain('import { loadProductTour } from "../lazyLoaders";');
@@ -32,9 +38,9 @@ describe("onboarding integration and native permission purposes", () => {
     expect(app).toContain("onSettings={() => (isSettingsModalOpen = true)}");
     expect(app).toContain('onTools={() => openSetupWizard("devmap", "explain")}');
     expect(app).toContain("onTasks={() => interfaceStore.setTasksOpen(true)}");
-    expect(app).toContain('repoStore.setActiveTab(view)');
-    expect(app).toContain('repositoryPath={$repoStore.currentPath}');
-    expect(app).toContain('settingsOpen={isSettingsModalOpen}');
+    expect(app).toContain("repoStore.setActiveTab(view)");
+    expect(app).toContain("repositoryPath={$repoStore.currentPath}");
+    expect(app).toContain("settingsOpen={isSettingsModalOpen}");
     const repoTabs = read("src/lib/components/RepoTabBar.svelte");
     expect(repoTabs).toContain('data-tour="repository"');
     expect(read("src/lib/components/ViewTabBar.svelte")).toContain('data-tour="views"');

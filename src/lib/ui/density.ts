@@ -21,12 +21,7 @@ import type { Density } from "./appearance/density";
  * turn virtualization off rather than changing the height here.
  */
 export type DensitySurface =
-  | "diff"
-  | "code"
-  | "fileTree"
-  | "blame"
-  | "coverageFile"
-  | "coverageSource";
+  "diff" | "code" | "fileTree" | "blame" | "coverageFile" | "coverageSource";
 
 const ROW_HEIGHTS: Record<DensitySurface, Record<DensityMode, number>> = {
   // Diff and code lines are monospace text at a fixed leading; one step down

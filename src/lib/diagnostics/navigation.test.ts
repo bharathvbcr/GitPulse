@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { installNavigationDiagnostics, QUIET_MS, SETTLE_LIMIT_MS, SLOW_NAVIGATION_MS } from "./navigation";
+import {
+  installNavigationDiagnostics,
+  QUIET_MS,
+  SETTLE_LIMIT_MS,
+  SLOW_NAVIGATION_MS,
+} from "./navigation";
 
 describe("navigation diagnostics", () => {
   beforeEach(() => vi.useFakeTimers());
@@ -9,16 +14,28 @@ describe("navigation diagnostics", () => {
     let time = 0;
     const frames: Array<() => void> = [];
     let onChange: (() => void) | null = null;
-    const disconnect = vi.fn(() => { onChange = null; });
-    const warn = vi.fn();
-    const nav = installNavigationDiagnostics({ warn }, {
-      now: () => time,
-      frame: (callback) => { frames.push(callback); },
-      observe: (callback) => { onChange = callback; return disconnect; },
-      visible: () => visible,
+    const disconnect = vi.fn(() => {
+      onChange = null;
     });
+    const warn = vi.fn();
+    const nav = installNavigationDiagnostics(
+      { warn },
+      {
+        now: () => time,
+        frame: (callback) => {
+          frames.push(callback);
+        },
+        observe: (callback) => {
+          onChange = callback;
+          return disconnect;
+        },
+        visible: () => visible,
+      },
+    );
     return {
-      nav, warn, disconnect,
+      nav,
+      warn,
+      disconnect,
       /** Runs one animation frame `elapsed` ms from now. */
       async frame(elapsed: number) {
         time += elapsed;
@@ -69,7 +86,11 @@ describe("navigation diagnostics", () => {
 
   it("calls the second visit to a destination warm and keeps both distributions", async () => {
     const p = probe();
-    for (const [key, settleAfter] of [["a", 300], ["b", 40], ["a", 260]] as const) {
+    for (const [key, settleAfter] of [
+      ["a", 300],
+      ["b", 40],
+      ["a", 260],
+    ] as const) {
       p.nav.navigate(key, "repository/code");
       await p.frame(10);
       await p.frame(10);
@@ -82,7 +103,9 @@ describe("navigation diagnostics", () => {
     expect(p.warn).toHaveBeenCalledTimes(2);
     const line = p.warn.mock.calls[1][1] as string;
     expect(line).toContain("worst: warm repository/code settled_ms=260");
-    expect(line).toContain("cold n=2 p50=40 p95=300 max=300 ms, warm n=1 p50=260 p95=260 max=260 ms");
+    expect(line).toContain(
+      "cold n=2 p50=40 p95=300 max=300 ms, warm n=1 p50=260 p95=260 max=260 ms",
+    );
   });
 
   it("does not report a superseded navigation as fast or slow, only counts it", async () => {

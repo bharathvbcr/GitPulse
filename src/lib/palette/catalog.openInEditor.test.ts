@@ -10,8 +10,13 @@ vi.mock("../desktop/openInEditor", () => ({ openInPreferredEditor }));
 const snapshot = (patch: Partial<RepoState> = {}): RepoState => ({ ...get(repoStore), ...patch });
 const ready = (patch: Partial<RepoState> = {}) =>
   snapshot({
-    activeTabId: "tab-1", currentPath: "/repo", currentBranch: "main", isLoading: false, isBare: false,
-    operation: { operation: null, probeFailed: false }, ...patch,
+    activeTabId: "tab-1",
+    currentPath: "/repo",
+    currentBranch: "main",
+    isLoading: false,
+    isBare: false,
+    operation: { operation: null, probeFailed: false },
+    ...patch,
   } as Partial<RepoState>);
 const command = (state: RepoState) => {
   const found = buildCommands(state, () => {}).find((item) => item.id === "file-open-in-editor");
@@ -20,7 +25,14 @@ const command = (state: RepoState) => {
 };
 const owner = {};
 const select = (path: string, startLine: number) =>
-  setActiveSelection(owner, { path, startLine, endLine: startLine + 2, sendReference() {}, sendContent() {}, addToTray() {} });
+  setActiveSelection(owner, {
+    path,
+    startLine,
+    endLine: startLine + 2,
+    sendReference() {},
+    sendContent() {},
+    addToTray() {},
+  });
 
 beforeEach(() => {
   openInPreferredEditor.mockClear();
@@ -40,7 +52,9 @@ describe("palette: open the active file in the external editor", () => {
 
   it("opens the plain file when the viewer has no selection", async () => {
     await command(ready({ selectedFilePath: "src/a.ts" })).action();
-    expect(openInPreferredEditor).toHaveBeenCalledExactlyOnceWith("/repo", "src/a.ts", { line: undefined });
+    expect(openInPreferredEditor).toHaveBeenCalledExactlyOnceWith("/repo", "src/a.ts", {
+      line: undefined,
+    });
   });
 
   it("opens at the selection's first line when the selection is in that same file", async () => {
@@ -48,7 +62,9 @@ describe("palette: open the active file in the external editor", () => {
     const item = command(ready({ selectedFilePath: "src/a.ts" }));
     expect(item.description).toContain("at line 42");
     await item.action();
-    expect(openInPreferredEditor).toHaveBeenCalledExactlyOnceWith("/repo", "src/a.ts", { line: 42 });
+    expect(openInPreferredEditor).toHaveBeenCalledExactlyOnceWith("/repo", "src/a.ts", {
+      line: 42,
+    });
   });
 
   it("ignores a selection that belongs to a different file", async () => {
@@ -56,7 +72,9 @@ describe("palette: open the active file in the external editor", () => {
     const item = command(ready({ selectedFilePath: "src/a.ts" }));
     expect(item.description).not.toContain("at line");
     await item.action();
-    expect(openInPreferredEditor).toHaveBeenCalledExactlyOnceWith("/repo", "src/a.ts", { line: undefined });
+    expect(openInPreferredEditor).toHaveBeenCalledExactlyOnceWith("/repo", "src/a.ts", {
+      line: undefined,
+    });
   });
 
   it("matches the selection's file by repository path, so a case-only difference is the same file on a case-insensitive host", async () => {
@@ -64,7 +82,9 @@ describe("palette: open the active file in the external editor", () => {
     const { isCaseInsensitiveFs } = await import("../repos/paths");
     select("SRC/A.ts", 9);
     await command(ready({ selectedFilePath: "src/a.ts" })).action();
-    expect(openInPreferredEditor).toHaveBeenCalledExactlyOnceWith("/repo", "src/a.ts", { line: isCaseInsensitiveFs() ? 9 : undefined });
+    expect(openInPreferredEditor).toHaveBeenCalledExactlyOnceWith("/repo", "src/a.ts", {
+      line: isCaseInsensitiveFs() ? 9 : undefined,
+    });
   });
 
   it("reads the selection when the command runs, not when the palette was built", async () => {
@@ -76,12 +96,16 @@ describe("palette: open the active file in the external editor", () => {
 
   it("refuses to run after the active repository changed", async () => {
     vi.spyOn(repoStore, "targetIsActive").mockReturnValue(false);
-    await expect(command(ready({ selectedFilePath: "src/a.ts" })).action()).rejects.toThrow("active repository changed");
+    await expect(command(ready({ selectedFilePath: "src/a.ts" })).action()).rejects.toThrow(
+      "active repository changed",
+    );
     expect(openInPreferredEditor).not.toHaveBeenCalled();
   });
 
   it("lets the launcher's failure reach the palette, which shows it", async () => {
     openInPreferredEditor.mockRejectedValueOnce(new Error("Zed is not installed"));
-    await expect(command(ready({ selectedFilePath: "src/a.ts" })).action()).rejects.toThrow("Zed is not installed");
+    await expect(command(ready({ selectedFilePath: "src/a.ts" })).action()).rejects.toThrow(
+      "Zed is not installed",
+    );
   });
 });

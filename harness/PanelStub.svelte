@@ -12,19 +12,37 @@
     onToggleDockMode?: () => void;
     onClose?: () => void;
   }
-  let { repoPath = null, visible = true, dockMode = "docked", onToggleDockMode, onClose }: Props = $props();
+  let {
+    repoPath = null,
+    visible = true,
+    dockMode = "docked",
+    onToggleDockMode,
+    onClose,
+  }: Props = $props();
 </script>
 
-<div class="flex-1 flex flex-col gap-2 p-3 text-xs text-textPrimary" data-panel-stub data-visible={visible}>
+<div
+  class="flex-1 flex flex-col gap-2 p-3 text-xs text-textPrimary"
+  data-panel-stub
+  data-visible={visible}
+>
   <div class="flex items-center gap-2">
     <span class="gp-label">Terminal · {repoPath}</span>
     {#if onToggleDockMode}
-      <button type="button" class="gp-btn" data-size="sm" data-stub-mode-toggle onclick={onToggleDockMode}>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        data-stub-mode-toggle
+        onclick={onToggleDockMode}
+      >
         {dockMode === "overlay" ? "Dock" : "Float"}
       </button>
     {/if}
     {#if onClose}
-      <button type="button" class="gp-btn" data-size="sm" data-stub-close onclick={onClose}>Hide</button>
+      <button type="button" class="gp-btn" data-size="sm" data-stub-close onclick={onClose}>
+        Hide
+      </button>
     {/if}
   </div>
   <div class="font-mono text-meta text-textMuted">$ git status</div>

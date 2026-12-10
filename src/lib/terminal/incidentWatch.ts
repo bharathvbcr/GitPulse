@@ -13,7 +13,9 @@ import { checkTranscripts } from "./transcripts";
 export function describeResumeReport(report: ResumeReport): string | null {
   if (report.started === report.offered) return null;
   const parts = [
-    report.deferred > 0 ? `${report.deferred} waiting for a free terminal slot (each starts when one frees)` : null,
+    report.deferred > 0
+      ? `${report.deferred} waiting for a free terminal slot (each starts when one frees)`
+      : null,
     report.failed > 0 ? `${report.failed} couldn't start (each tab says why)` : null,
     report.missing > 0 ? `${report.missing} no longer had a tab to resume in` : null,
   ].filter((part): part is string => part !== null);

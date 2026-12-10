@@ -26,7 +26,7 @@ afterEach(async () => {
 describe("ViewBar", () => {
   it("is the Views landmark: the switcher, the Terminal pill and Refresh, in that order", () => {
     const body = bar();
-    expect(body).toContain('<nav');
+    expect(body).toContain("<nav");
     expect(body).toContain('aria-label="Views"');
     const switcher = body.indexOf("data-view-group=");
     const terminal = body.indexOf('data-testid="terminal-pill"');
@@ -57,7 +57,8 @@ describe("ViewBar", () => {
   });
 
   /** The opening tags of the repository-only groups, in source order. */
-  const repoOnlyTags = (body: string) => body.match(/<div\b[^>]*data-viewbar-repo-only[^>]*>/g) ?? [];
+  const repoOnlyTags = (body: string) =>
+    body.match(/<div\b[^>]*data-viewbar-repo-only[^>]*>/g) ?? [];
 
   it("keeps every control live on the repository surface, with no surface name", () => {
     const body = bar();
@@ -76,7 +77,11 @@ describe("ViewBar", () => {
   // was inert and invisible. Now only the repository-only groups are; the
   // search field stays live as the repository palette.
   it("under a global surface stays mounted, its repository-only controls inert and hidden, the surface named, the search field live", () => {
-    for (const [surface, label] of [["fleet", "Fleet"], ["agents", "Agents"], ["tasks", "Tasks"]] as const) {
+    for (const [surface, label] of [
+      ["fleet", "Fleet"],
+      ["agents", "Agents"],
+      ["tasks", "Tasks"],
+    ] as const) {
       interfaceStore.setGlobalSurface(surface);
       const body = bar();
       // Mounted at the same height: the nav and its controls are still there.
@@ -96,7 +101,9 @@ describe("ViewBar", () => {
       // whatever page the last active tab was on.
       expect(body).toContain('id="gitpulse-page-search"');
       expect(body).toContain('data-page-search="palette"');
-      expect(body.indexOf("data-viewbar-repo-only")).toBeLessThan(body.indexOf('id="gitpulse-page-search"'));
+      expect(body.indexOf("data-viewbar-repo-only")).toBeLessThan(
+        body.indexOf('id="gitpulse-page-search"'),
+      );
       // It names the repository it searches.
       expect(body).toContain("Search view-bar: commands, / files, @ branches, # commits");
       expect(body).toContain('aria-label="Search view-bar"');
@@ -111,7 +118,9 @@ describe("ViewBar", () => {
 
   it("is not rendered by App on the welcome screen", () => {
     const app = readFileSync(new URL("../../App.svelte", import.meta.url), "utf8");
-    expect(app).toMatch(/\{#if \$repoStore\.currentPath\}\s*<ViewBar \{conflictedCount\} \/>\s*\{\/if\}/);
+    expect(app).toMatch(
+      /\{#if \$repoStore\.currentPath\}\s*<ViewBar \{conflictedCount\} \/>\s*\{\/if\}/,
+    );
   });
 
   it("moves the uncommitted chip out of the switcher and into the trailing cluster", () => {

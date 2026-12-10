@@ -31,7 +31,12 @@ interface Gate {
 function createGatedInvoke() {
   const gates: Gate[] = [];
   const invoke: InvokeFn = (cmd, args) => {
-    const gate: Gate = { cmd, args: (args ?? {}) as Record<string, unknown>, d: deferred(), settled: false };
+    const gate: Gate = {
+      cmd,
+      args: (args ?? {}) as Record<string, unknown>,
+      d: deferred(),
+      settled: false,
+    };
     gates.push(gate);
     return gate.d.promise as Promise<never>;
   };
@@ -170,11 +175,20 @@ describe("graphStore stress", () => {
         if (snap.visiblePath !== null && snap.isLoading) {
           const feeding = backend
             .live()
-            .some((g) => g.cmd === "cmd_get_commit_graph" && String(g.args.repoPath) === snap.visiblePath);
-          expect(feeding, `op ${step}: isLoading stuck with no outstanding fetch for ${snap.visiblePath}`).toBe(true);
+            .some(
+              (g) =>
+                g.cmd === "cmd_get_commit_graph" && String(g.args.repoPath) === snap.visiblePath,
+            );
+          expect(
+            feeding,
+            `op ${step}: isLoading stuck with no outstanding fetch for ${snap.visiblePath}`,
+          ).toBe(true);
         }
         if (snap.visiblePath !== null && !snap.isLoading && snap.error === null) {
-          expect(snap.rows.length, `op ${step}: silent empty state for ${snap.visiblePath}`).toBeGreaterThan(0);
+          expect(
+            snap.rows.length,
+            `op ${step}: silent empty state for ${snap.visiblePath}`,
+          ).toBeGreaterThan(0);
         }
       }
     }
@@ -191,7 +205,7 @@ describe("graphStore stress", () => {
     if (s.visiblePath !== null) {
       expect(
         s.isLoading,
-        `loader stranded on ${s.visiblePath}: rows=${s.rows.length} error=${JSON.stringify(s.error)}`
+        `loader stranded on ${s.visiblePath}: rows=${s.rows.length} error=${JSON.stringify(s.error)}`,
       ).toBe(false);
       // rows=[] + idle + no error is only legal when nothing is visible
       // (showRepo(null)/evict semantics) — payloads here are never empty.
@@ -336,7 +350,12 @@ describe("graphStore stress", () => {
         if (String(args?.commitId).startsWith("base")) {
           return Promise.resolve(detailsFor(String(args?.commitId)) as never);
         }
-        const gate: Gate = { cmd, args: (args ?? {}) as Record<string, unknown>, d: deferred(), settled: false };
+        const gate: Gate = {
+          cmd,
+          args: (args ?? {}) as Record<string, unknown>,
+          d: deferred(),
+          settled: false,
+        };
         gates.push(gate);
         return gate.d.promise as Promise<never>;
       }

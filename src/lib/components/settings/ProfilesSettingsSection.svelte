@@ -65,7 +65,12 @@
       }
       interfaceStore.applySettingsPatch(res.patch);
       interfaceStore.saveProfile(
-        buildSavedProfile($interfaceStore, `import-${Date.now()}`, res.name, $featureStore.disabled),
+        buildSavedProfile(
+          $interfaceStore,
+          `import-${Date.now()}`,
+          res.name,
+          $featureStore.disabled,
+        ),
       );
       statusMsg =
         res.skippedFields.length > 0
@@ -118,7 +123,9 @@
             : 'border-edge bg-background/40 hover:border-border'}"
           onclick={() => void applyPreset(preset.id)}
         >
-          <div class="flex items-center justify-between gap-1 text-xs font-semibold text-textPrimary">
+          <div
+            class="flex items-center justify-between gap-1 text-xs font-semibold text-textPrimary"
+          >
             <span>{preset.name}</span>
             {#if active}<Check size={12} class="text-accent" />{/if}
           </div>

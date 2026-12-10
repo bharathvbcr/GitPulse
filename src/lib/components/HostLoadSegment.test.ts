@@ -63,7 +63,9 @@ describe("HostLoadSegment", () => {
   });
 
   it("omits unavailable GPU indicators on hosts without GPU telemetry", () => {
-    publishHostLoadPulseForTests(samplePulse({ gpu_pct: null, thermal: null, thermal_temp_c: null }));
+    publishHostLoadPulseForTests(
+      samplePulse({ gpu_pct: null, thermal: null, thermal_temp_c: null }),
+    );
     const body = render(HostLoadSegment, { props: { detail: "full" } }).body;
     expect(body).toContain('data-metric-kind="cpu"');
     expect(body).toContain('data-metric-kind="memory"');

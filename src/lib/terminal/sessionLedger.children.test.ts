@@ -42,9 +42,24 @@ function offer(row_id: string, overrides: Partial<SessionLedgerOffer> = {}): Ses
 
 function run(id: string, overrides: Partial<TaskRun> = {}): TaskRun {
   return {
-    kind: "managed", id, revision: 1, updated_at: 1000, task_id: `task-${id}`, source_revision: 1, task_title: "T",
-    repository_id: "repo", provider: "claude", permission_mode: "ask", state: "exited", cwd: "/repo",
-    created_at: 1, expires_at: 2, session_id: null, exit_code: null, reason: "", outcome_uncertain: true,
+    kind: "managed",
+    id,
+    revision: 1,
+    updated_at: 1000,
+    task_id: `task-${id}`,
+    source_revision: 1,
+    task_title: "T",
+    repository_id: "repo",
+    provider: "claude",
+    permission_mode: "ask",
+    state: "exited",
+    cwd: "/repo",
+    created_at: 1,
+    expires_at: 2,
+    session_id: null,
+    exit_code: null,
+    reason: "",
+    outcome_uncertain: true,
     finished_at: 1000,
     ...overrides,
   } as TaskRun;
@@ -64,7 +79,9 @@ describe("orchestrated children", () => {
   it("folds children under an offered parent and treats an absent parent as a normal offer", () => {
     expect(topLevelOffers([parent, kidA, kidB, orphan]).map((o) => o.row_id)).toEqual(["p", "o"]);
     expect(offerRows([kidA, parent, kidB]).map((r) => [r.offer.row_id, r.child])).toEqual([
-      ["p", false], ["ka", true], ["kb", true],
+      ["p", false],
+      ["ka", true],
+      ["kb", true],
     ]);
   });
 
@@ -72,10 +89,15 @@ describe("orchestrated children", () => {
     const summary = summarizeInterrupted([parent, kidA, kidB]);
     expect(interruptedNoticeText(summary)).toBe("1 agent session was interrupted.");
     expect(summary.resumable.map((o) => o.row_id)).toEqual(["p"]);
-    const check = vi.fn(async (rowId: string) => ({ offer: [parent, kidA, kidB].find((o) => o.row_id === rowId)! }));
+    const check = vi.fn(async (rowId: string) => ({
+      offer: [parent, kidA, kidB].find((o) => o.row_id === rowId)!,
+    }));
     const repo = {
-      showRepositorySurface: vi.fn(), snapshot: () => ({ openTabs: [{ id: "t", path: "/work/a" }], activeTabId: "t" }),
-      activateTab: vi.fn(async () => {}), openRepo: vi.fn(async () => true), setTerminalOpen: vi.fn(() => true),
+      showRepositorySurface: vi.fn(),
+      snapshot: () => ({ openTabs: [{ id: "t", path: "/work/a" }], activeTabId: "t" }),
+      activateTab: vi.fn(async () => {}),
+      openRepo: vi.fn(async () => true),
+      setTerminalOpen: vi.fn(() => true),
       identity: { caseInsensitive: false },
     };
     const enqueue = vi.fn();
@@ -99,12 +121,19 @@ describe("orchestrated children", () => {
 
 describe("unreconciled ledger", () => {
   it("normalizes reconcile_pending, absent as false", () => {
-    expect(normalizeSessionLedgerView({ offers: [], reconcile_pending: true }).reconcile_pending).toBe(true);
+    expect(
+      normalizeSessionLedgerView({ offers: [], reconcile_pending: true }).reconcile_pending,
+    ).toBe(true);
     expect(normalizeSessionLedgerView({ offers: [] }).reconcile_pending ?? false).toBe(false);
   });
 
   it("does not stay silent while the ledger is unreconciled", () => {
-    setSessionLedgerViewForTest({ offers: [], reopenable_count: 0, unreadable_count: 0, reconcile_pending: true });
+    setSessionLedgerViewForTest({
+      offers: [],
+      reopenable_count: 0,
+      unreadable_count: 0,
+      reconcile_pending: true,
+    });
     const { body } = render(InterruptedAgentsNotice);
     expect(body).toContain("interrupted-agents-notice");
     expect(body).toContain("check which agents survived yet");
@@ -119,17 +148,27 @@ describe("interrupted managed agents", () => {
     const old = run("old", { finished_at: now - 7 * 3600 });
     const observed = run("seen", { outcome_uncertain: false, finished_at: now - 60 });
     const terminal = run("term", { kind: "external_terminal", finished_at: now - 60 });
-    expect(recentUncertainManagedRuns([old, observed, terminal, kept], now).map((r) => r.id)).toEqual(["new"]);
+    expect(
+      recentUncertainManagedRuns([old, observed, terminal, kept], now).map((r) => r.id),
+    ).toEqual(["new"]);
   });
 
   it("reports a failed read as failed, never as none", async () => {
-    await refreshInterruptedManaged(async () => { throw new Error("store down"); }, 0);
+    await refreshInterruptedManaged(async () => {
+      throw new Error("store down");
+    }, 0);
     const { body } = render(InterruptedAgentsNotice);
     expect(body).toContain("interrupted-managed-unread");
   });
 
   it("counts them on their own line with an action that opens the first task", async () => {
-    await refreshInterruptedManaged(async () => ({ runs: [run("a", { finished_at: 990 }), run("b", { finished_at: 995 })], complete: true }), 1000);
+    await refreshInterruptedManaged(
+      async () => ({
+        runs: [run("a", { finished_at: 990 }), run("b", { finished_at: 995 })],
+        complete: true,
+      }),
+      1000,
+    );
     const { body } = render(InterruptedAgentsNotice);
     expect(body).toContain("2 managed agents were interrupted");
     expect(body).toContain("interrupted-managed-open");

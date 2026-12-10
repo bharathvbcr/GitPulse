@@ -114,7 +114,14 @@
     if (!path || !plan || applying) return;
     // The app's own dialog: the native confirm answers null under WKWebView,
     // which read as "no" and left Apply doing nothing.
-    if (!(await askConfirm({ title: "Apply integration changes?", message: applyConfirmText(plan), confirmLabel: "Apply" }))) return;
+    if (
+      !(await askConfirm({
+        title: "Apply integration changes?",
+        message: applyConfirmText(plan),
+        confirmLabel: "Apply",
+      }))
+    )
+      return;
     applying = host;
     try {
       const outcome = acceptPreview(host, await applyDevmapIntegration(path, host));
@@ -151,7 +158,8 @@
     <h4 class="text-textPrimary text-meta font-medium">Agent host integration</h4>
     <button
       type="button"
-      class="gp-btn" data-size="sm"
+      class="gp-btn"
+      data-size="sm"
       disabled={loading || !repoPath}
       onclick={() => repoPath && void survey(repoPath)}
     >
@@ -162,12 +170,18 @@
 
   <p class="text-textMuted text-micro leading-snug">
     Writes agent guides, editor rules, MCP entries and skills into
-    {#if repoPath}<span class="font-mono">{displayName(repoPath)}</span>{:else}the open
-      repository{/if}. Previewed first; nothing is written until you apply.
+    {#if repoPath}<span class="font-mono">{displayName(repoPath)}</span>{:else}the open repository{/if}.
+    Previewed first; nothing is written until you apply.
   </p>
 
   {#if loadError}
-    <div class="gp-notice" data-tone={loadErrorTone} role={loadErrorTone === "danger" ? "alert" : "status"}>{loadError}</div>
+    <div
+      class="gp-notice"
+      data-tone={loadErrorTone}
+      role={loadErrorTone === "danger" ? "alert" : "status"}
+    >
+      {loadError}
+    </div>
   {/if}
 
   {#if !repoPath}
@@ -195,16 +209,12 @@
               {:else}
                 <ChevronRight
                   size={11}
-                  class="text-textMuted transition-transform {expanded === host
-                    ? 'rotate-90'
-                    : ''}"
+                  class="text-textMuted transition-transform {expanded === host ? 'rotate-90' : ''}"
                 />
               {/if}
             </span>
             <span class="min-w-0 flex-1">
-              <span class="text-textPrimary block text-meta font-medium"
-                >{hostLabel(host)}</span
-              >
+              <span class="text-textPrimary block text-meta font-medium">{hostLabel(host)}</span>
               <span class="text-textMuted block text-micro leading-snug">
                 {planSummary(plan)}
               </span>
@@ -220,24 +230,21 @@
                   {#each plan.entries as entry, i (`${entry.kind}:${entry.path}:${i}`)}
                     <li class="text-micro leading-snug">
                       <span
-                        class="font-medium {entry.changed
-                          ? 'text-textPrimary'
-                          : 'text-textMuted'}"
+                        class="font-medium {entry.changed ? 'text-textPrimary' : 'text-textMuted'}"
                       >
                         {kindLabel(entry.kind)}
                       </span>
                       <span class="text-textMuted"> · {entry.disposition}</span>
                       {#if entry.outside_repo}
-                        <span class="text-warn">
-                          · outside this repository</span
-                        >
+                        <span class="text-warn"> · outside this repository</span>
                       {/if}
-                      <span class="text-textMuted block font-mono break-all opacity-70"
-                        >{entry.path}</span
-                      >
+                      <span class="text-textMuted block font-mono break-all opacity-70">
+                        {entry.path}
+                      </span>
                       {#if entry.note}
-                        <span class="text-textMuted block leading-snug opacity-80">{entry.note}</span
-                        >
+                        <span class="text-textMuted block leading-snug opacity-80">
+                          {entry.note}
+                        </span>
                       {/if}
                     </li>
                   {/each}
@@ -256,14 +263,13 @@
               {/each}
 
               {#if plan.applied}
-                <p class="text-micro leading-snug text-ok">
-                  Written.
-                </p>
+                <p class="text-micro leading-snug text-ok">Written.</p>
               {/if}
 
               <button
                 type="button"
-                class="gp-btn" data-size="sm"
+                class="gp-btn"
+                data-size="sm"
                 disabled={applying !== null || !canApply(plan)}
                 onclick={() => void apply(host)}
               >

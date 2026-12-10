@@ -1,14 +1,9 @@
 import { get } from "svelte/store";
 import { askText } from "../stores/modalStore";
-import {
-  repoStore,
-  type FileStatus,
-  type MutationOutcome,
-} from "../stores/repoStore";
+import { repoStore, type FileStatus, type MutationOutcome } from "../stores/repoStore";
 
 export const QUICK_COMMIT_NO_REPO = "No repository is open.";
-export const QUICK_COMMIT_CONFLICTS =
-  "Resolve merge conflicts before committing.";
+export const QUICK_COMMIT_CONFLICTS = "Resolve merge conflicts before committing.";
 export const QUICK_COMMIT_EMPTY = "Nothing to commit.";
 export const QUICK_COMMIT_BLANK_MESSAGE = "Commit message must not be empty.";
 
@@ -87,7 +82,11 @@ export async function promptQuickCommit(
     return { ok: false, error: QUICK_COMMIT_BLANK_MESSAGE };
   }
   const latest = deps.getState();
-  if (latest.currentPath !== state.currentPath || latest.currentBranch !== state.currentBranch || latest.generation !== state.generation) {
+  if (
+    latest.currentPath !== state.currentPath ||
+    latest.currentBranch !== state.currentBranch ||
+    latest.generation !== state.generation
+  ) {
     const error = "Repository changed while the commit dialog was open. Run Quick Commit again.";
     deps.setError(error);
     return { ok: false, error };
@@ -97,7 +96,11 @@ export async function promptQuickCommit(
     return { ok: false, error: QUICK_COMMIT_CONFLICTS };
   }
   const outcome = await deps.commitAll(message);
-  if (outcome.ok && deps.getState().currentPath === state.currentPath && deps.getState().generation === state.generation) {
+  if (
+    outcome.ok &&
+    deps.getState().currentPath === state.currentPath &&
+    deps.getState().generation === state.generation
+  ) {
     deps.setDraft("");
     deps.setAmending(false);
   }

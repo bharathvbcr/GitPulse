@@ -38,7 +38,9 @@ export interface RecipientCandidate {
 }
 
 /** Sessions text can be typed into: not a browser, not a file pane. */
-export function eligibleRecipients(candidates: readonly RecipientCandidate[]): RecipientCandidate[] {
+export function eligibleRecipients(
+  candidates: readonly RecipientCandidate[],
+): RecipientCandidate[] {
   return candidates.filter((c) => c.live && c.launcher !== "browser" && c.launcher !== "file");
 }
 
@@ -55,7 +57,8 @@ export function pickRecipient(
   const sticky = options.stickyId ? eligible.find((c) => c.id === options.stickyId) : undefined;
   if (sticky) return sticky;
   const here = (c: RecipientCandidate) =>
-    options.checkout !== null && sameRepo(c.checkout, options.checkout, { caseInsensitive: isCaseInsensitiveFs() });
+    options.checkout !== null &&
+    sameRepo(c.checkout, options.checkout, { caseInsensitive: isCaseInsensitiveFs() });
   const rank = (c: RecipientCandidate) =>
     (here(c) ? 0 : 4) + (isPromptLauncher(c.launcher) ? 0 : 2) + (c.visible ? 0 : 1);
   // Array.prototype.sort is stable: equal ranks keep tab order.
@@ -69,7 +72,9 @@ export function recipientLabel(candidate: RecipientCandidate): string {
 
 /** A picker row: the label, and the tab's title where that tells apart two sessions that would read alike. */
 export function recipientOptionLabel(candidate: RecipientCandidate): string {
-  return candidate.name ? `${recipientLabel(candidate)} (${candidate.name})` : recipientLabel(candidate);
+  return candidate.name
+    ? `${recipientLabel(candidate)} (${candidate.name})`
+    : recipientLabel(candidate);
 }
 
 /** What a viewer shows for a repository: the session text will go to, and every one it could go to. */
@@ -87,16 +92,22 @@ export function recipientView(
 }
 
 /** The candidates each open terminal panel last published, by repository path. */
-export const recipientDirectory = writable<Readonly<Record<string, readonly RecipientCandidate[]>>>({});
+export const recipientDirectory = writable<Readonly<Record<string, readonly RecipientCandidate[]>>>(
+  {},
+);
 /** The session the person picked, by repository path. */
 export const recipientChoice = writable<Readonly<Record<string, string>>>({});
 
 /** Published by the panel whenever its tabs or their liveness change. */
-export function publishRecipients(repoPath: string, candidates: readonly RecipientCandidate[]): void {
+export function publishRecipients(
+  repoPath: string,
+  candidates: readonly RecipientCandidate[],
+): void {
   recipientDirectory.update((all) => ({ ...all, [repoPath]: candidates }));
   // A pick that is no longer eligible is dropped, so it cannot revive if the id is ever reused.
   const sticky = get(recipientChoice)[repoPath];
-  if (sticky && !eligibleRecipients(candidates).some((c) => c.id === sticky)) chooseRecipient(repoPath, null);
+  if (sticky && !eligibleRecipients(candidates).some((c) => c.id === sticky))
+    chooseRecipient(repoPath, null);
 }
 
 /** The panel for `repoPath` is gone: its sessions can no longer be sent to. */
@@ -107,5 +118,7 @@ export function forgetRecipients(repoPath: string): void {
 
 /** Remember the person's pick for `repoPath`, or forget it with null. */
 export function chooseRecipient(repoPath: string, id: string | null): void {
-  recipientChoice.update(({ [repoPath]: _old, ...rest }) => (id ? { ...rest, [repoPath]: id } : rest));
+  recipientChoice.update(({ [repoPath]: _old, ...rest }) =>
+    id ? { ...rest, [repoPath]: id } : rest,
+  );
 }

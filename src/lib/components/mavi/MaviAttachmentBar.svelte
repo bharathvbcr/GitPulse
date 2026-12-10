@@ -69,7 +69,9 @@
             aria-label={`Open ${item.name}`}
             onclick={() => onOpenFile?.(rel)}
           >
-            <span class="mavi-att-thumb-wrap shrink-0 flex items-center justify-center overflow-hidden">
+            <span
+              class="mavi-att-thumb-wrap shrink-0 flex items-center justify-center overflow-hidden"
+            >
               {#if item.kind === "image" && item.previewDataUrl}
                 <img src={item.previewDataUrl} alt={item.name} class="mavi-att-thumb" />
               {:else if item.kind === "image"}
@@ -84,7 +86,12 @@
               <span class="flex items-center gap-1 min-w-0">
                 <span class="text-xs font-medium text-textPrimary truncate">{item.name}</span>
                 {#if item.warning}
-                  <span class="gp-chip shrink-0" data-tone="warn" title={item.warning} aria-label={item.warning}>
+                  <span
+                    class="gp-chip shrink-0"
+                    data-tone="warn"
+                    title={item.warning}
+                    aria-label={item.warning}
+                  >
                     <TriangleAlert size={10} aria-hidden="true" />
                   </span>
                 {/if}
@@ -107,7 +114,9 @@
           </button>
         {:else}
           <div class="flex items-center gap-2 min-w-0 flex-1" title={itemTitle(item)}>
-            <span class="mavi-att-thumb-wrap shrink-0 flex items-center justify-center overflow-hidden">
+            <span
+              class="mavi-att-thumb-wrap shrink-0 flex items-center justify-center overflow-hidden"
+            >
               {#if item.kind === "image" && item.previewDataUrl}
                 <img src={item.previewDataUrl} alt={item.name} class="mavi-att-thumb" />
               {:else if item.kind === "image"}
@@ -122,7 +131,12 @@
               <span class="flex items-center gap-1 min-w-0">
                 <span class="text-xs font-medium text-textPrimary truncate">{item.name}</span>
                 {#if item.warning}
-                  <span class="gp-chip shrink-0" data-tone="warn" title={item.warning} aria-label={item.warning}>
+                  <span
+                    class="gp-chip shrink-0"
+                    data-tone="warn"
+                    title={item.warning}
+                    aria-label={item.warning}
+                  >
                     <TriangleAlert size={10} aria-hidden="true" />
                   </span>
                 {/if}

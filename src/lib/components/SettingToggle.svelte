@@ -33,7 +33,9 @@
 
 <div class="flex items-start justify-between gap-3 py-1.5">
   <div class="min-w-0" class:opacity-40={disabled}>
-    <label class="text-textPrimary text-meta font-medium cursor-pointer" for={switchId}>{label}</label>
+    <label class="text-textPrimary text-meta font-medium cursor-pointer" for={switchId}>
+      {label}
+    </label>
     {#if description}
       <div class="text-textMuted text-micro mt-0.5">{description}</div>
     {/if}

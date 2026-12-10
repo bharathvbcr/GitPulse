@@ -79,7 +79,9 @@ describe("header motion tokens (HEADER_SPEC section 6)", () => {
   });
 
   it("fades row 2's controls over the tokens, and settles at once when motion is reduced", () => {
-    const animate = vi.fn(() => ({ onfinish: null, oncancel: null, cancel: vi.fn() }) as unknown as Animation);
+    const animate = vi.fn(
+      () => ({ onfinish: null, oncancel: null, cancel: vi.fn() }) as unknown as Animation,
+    );
     const element = { animate } as unknown as HTMLElement;
     const onDone = vi.fn();
     expect(swapRow(element, false, onDone, REDUCED)).toBeNull();
@@ -88,7 +90,10 @@ describe("header motion tokens (HEADER_SPEC section 6)", () => {
 
     swapRow(element, false, vi.fn(), FULL);
     swapRow(element, true, vi.fn(), FULL);
-    const calls = animate.mock.calls as unknown as [Record<string, unknown>, { duration: number }][];
+    const calls = animate.mock.calls as unknown as [
+      Record<string, unknown>,
+      { duration: number },
+    ][];
     expect(Object.keys(calls[0][0])).toEqual(["opacity"]);
     expect(calls[0][1].duration).toBe(EXIT_MS.fast);
     expect(calls[1][1].duration).toBe(DURATION_MS.fast);
@@ -100,7 +105,9 @@ describe("where the header uses it", () => {
 
   it("opens and closes repository tabs and stacks", () => {
     // On the keyed item's own wrapper: a transition on the shell, inside an {#if} of the each, would be local to that {#if} and not play.
-    expect(tabBar).toMatch(/<div class="flex shrink-0 items-center" data-tab-motion in:tabEnter out:tabExit>/);
+    expect(tabBar).toMatch(
+      /<div class="flex shrink-0 items-center" data-tab-motion in:tabEnter out:tabExit>/,
+    );
     expect(tabBar.match(/in:tabEnter/g)).toHaveLength(1);
   });
 

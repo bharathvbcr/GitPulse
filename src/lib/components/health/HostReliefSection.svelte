@@ -21,7 +21,9 @@
   // only while the supervisor's account is still that one: once it moves on
   // (the pause ended, or it reported again) the note is gone.
   let requestedAgainst = $state<string | null>(null);
-  const requested = $derived(requestedAgainst !== null && requestedAgainst === reliefStatusKey($hostRelief));
+  const requested = $derived(
+    requestedAgainst !== null && requestedAgainst === reliefStatusKey($hostRelief),
+  );
   let error = $state("");
   // Ages are read from the clock each time the status is read, which is as
   // often as the poll that keeps it fresh.
@@ -37,8 +39,11 @@
   const endNote = $derived.by(() => {
     if (!endRequest) return "";
     const current = $hostRelief;
-    const status = current && (current.state === "fresh" || current.state === "stale") ? current.status : null;
-    const result = status ? endRequestOutcome(status, endRequest.tree, endRequest.at) : { state: "waiting" as const };
+    const status =
+      current && (current.state === "fresh" || current.state === "stale") ? current.status : null;
+    const result = status
+      ? endRequestOutcome(status, endRequest.tree, endRequest.at)
+      : { state: "waiting" as const };
     switch (result.state) {
       case "ended":
         return "Ended: every process of it is gone.";
@@ -105,5 +110,10 @@
   note={endNote || note}
   onresume={() => void resumeAll()}
   onend={(tree) => void askTree(tree, requestEndTree, null)}
-  onpause={(tree) => void askTree(tree, requestPauseTree, "Pause requested. The supervisor pauses it on its next check, if it still qualifies.")}
+  onpause={(tree) =>
+    void askTree(
+      tree,
+      requestPauseTree,
+      "Pause requested. The supervisor pauses it on its next check, if it still qualifies.",
+    )}
 />

@@ -65,7 +65,9 @@ describe("Mac appearance boundary", () => {
     const selected = body.match(/aria-selected="true"/g) ?? [];
     expect(current).toHaveLength(1);
     expect(selected).toHaveLength(1);
-    expect(body.match(/class="gp-liquid-selection gp-gpu"/g)).toHaveLength(current.length + selected.length);
+    expect(body.match(/class="gp-liquid-selection gp-gpu"/g)).toHaveLength(
+      current.length + selected.length,
+    );
     expect(body).toContain('aria-hidden="true"');
   });
 
@@ -75,7 +77,8 @@ describe("Mac appearance boundary", () => {
     vi.stubGlobal("window", { matchMedia: () => ({ matches: reduced }) });
     const { duration } = liquidSelection();
     expect(typeof duration).toBe("function");
-    if (typeof duration !== "function") throw new Error("Liquid motion must resolve live preferences");
+    if (typeof duration !== "function")
+      throw new Error("Liquid motion must resolve live preferences");
     expect(duration(80)).toBe(280);
     reduced = true;
     expect(duration(80)).toBe(0);

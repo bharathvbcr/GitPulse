@@ -44,9 +44,7 @@ describe("DiagnosticsModal", () => {
     expect(body).toContain("Clear frontend");
     // The frontend can be empty immediately after a backend crash. Copy must
     // remain available so the durable log can still be exported after relaunch.
-    expect(source).not.toContain(
-      'onclick={copyReport} disabled={$diagnostics.length === 0}',
-    );
+    expect(source).not.toContain("onclick={copyReport} disabled={$diagnostics.length === 0}");
     const copyLabel = body.indexOf("<span>Copy report</span>");
     const copyButton = body.lastIndexOf("<button", copyLabel);
     expect(copyLabel).toBeGreaterThan(copyButton);
@@ -117,7 +115,9 @@ describe("DiagnosticsModal grouping", () => {
     expect(body).toContain("×3");
     expect(body).toContain("×2");
     // The grouped card is a disclosure, closed until asked for.
-    expect(body).toMatch(/<button[^>]*aria-expanded="false"[^>]*aria-controls="diagnostic-occurrences-/);
+    expect(body).toMatch(
+      /<button[^>]*aria-expanded="false"[^>]*aria-controls="diagnostic-occurrences-/,
+    );
     expect(body).not.toContain('aria-label="Occurrences"');
     diagnostics.clear();
   });
@@ -161,11 +161,11 @@ describe("withBackendLogSection", () => {
 });
 
 describe("DiagnosticsModal backend log context", () => {
-  const persisted = (
-    path: string,
-    lines: string[] = [],
-    degraded: string | null = null,
-  ) => ({ path, lines, degraded });
+  const persisted = (path: string, lines: string[] = [], degraded: string | null = null) => ({
+    path,
+    lines,
+    degraded,
+  });
 
   it("loads both backend sources together while the modal is open", () => {
     const load = source.indexOf("async function loadBackendContext");
@@ -199,9 +199,7 @@ describe("DiagnosticsModal backend log context", () => {
     expect(isCurrentBackendLoad(4, 4, true)).toBe(true);
     expect(isCurrentBackendLoad(3, 4, true)).toBe(false);
     expect(isCurrentBackendLoad(4, 4, false)).toBe(false);
-    expect(source).toContain(
-      "isCurrentBackendLoad(generation, backendLoadGeneration, isOpen)",
-    );
+    expect(source).toContain("isCurrentBackendLoad(generation, backendLoadGeneration, isOpen)");
   });
 
   it("states every backend condition and keeps the durable section in copied reports", () => {
@@ -276,7 +274,14 @@ describe("DiagnosticsModal selective copying", () => {
     const groups = groupDiagnostics([
       { id: 1, at: 1000, severity: "error", source: "repo", message: "clone failed", count: 1 },
       { id: 2, at: 2000, severity: "warning", source: "console", message: "slow tick", count: 1 },
-      { id: 3, at: 3000, severity: "error", source: "pane-crash", message: "graph blew up", count: 1 },
+      {
+        id: 3,
+        at: 3000,
+        severity: "error",
+        source: "pane-crash",
+        message: "graph blew up",
+        count: 1,
+      },
     ]);
     const crashGroup = groups.find((g) => g.source === "pane-crash")!;
     const cloneGroup = groups.find((g) => g.source === "repo")!;
@@ -344,7 +349,12 @@ describe("DiagnosticsModal log files section", () => {
 
   it("offers every log action by name, and the detailed switch says it lasts until restart", () => {
     const { body } = render(DiagnosticsModal, { props: { isOpen: true } });
-    for (const label of ["Open logs folder", "Copy folder path", "Copy recent log", "Report an issue"]) {
+    for (const label of [
+      "Open logs folder",
+      "Copy folder path",
+      "Copy recent log",
+      "Report an issue",
+    ]) {
       expect(body).toContain(`<span>${label}</span>`);
     }
     // The switch only renders once the report has loaded; its wording is fixed in the template.

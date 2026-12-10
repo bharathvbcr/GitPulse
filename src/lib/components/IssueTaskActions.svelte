@@ -1,6 +1,13 @@
 <script lang="ts">
   import { onMount, untrack, type Snippet } from "svelte";
-  import { AlertTriangle, Bug, CheckCircle2, ListPlus, LoaderCircle, RefreshCw } from "@lucide/svelte";
+  import {
+    AlertTriangle,
+    Bug,
+    CheckCircle2,
+    ListPlus,
+    LoaderCircle,
+    RefreshCw,
+  } from "@lucide/svelte";
   import { bindForegroundChanges } from "../runtime/foreground";
   import { isTauri } from "../platform";
   import { createListenerTracker } from "../dom/listenerTracker";
@@ -12,7 +19,11 @@
   import { toastStore } from "../stores/toastStore";
   import { verdictLabel } from "../stores/harnessStore";
   import type { IssueInfo } from "../ops/model";
-  import { registerRepository, subscribeWorkbenchChanges, type TaskCard } from "../workbench/client";
+  import {
+    registerRepository,
+    subscribeWorkbenchChanges,
+    type TaskCard,
+  } from "../workbench/client";
   import { createLiveLoader, createLiveReturn, liveOnScreen } from "../workbench/liveLoader";
   import {
     batchCreateTasksFromIssues,
@@ -69,7 +80,9 @@
   let taskAddingNumber = $state<number | null>(null);
   let batchAdding = $state(false);
 
-  const unimportedIssues = $derived(issues.filter((issue) => !findTaskForIssue(repoTasks, issue.number)));
+  const unimportedIssues = $derived(
+    issues.filter((issue) => !findTaskForIssue(repoTasks, issue.number)),
+  );
   // Unknown, not zero: with no catalog every issue would look new.
   const unimportedCount = $derived(repoTasks === null ? 0 : unimportedIssues.length);
   const importPaused = $derived(repoTasks === null && issues.length > 0);
@@ -94,7 +107,10 @@
     reporting = true;
     notice = null;
     try {
-      const labels = issueLabels.split(",").map((label) => label.trim()).filter(Boolean);
+      const labels = issueLabels
+        .split(",")
+        .map((label) => label.trim())
+        .filter(Boolean);
       const outcome = await repoStore.reportIssue(title, issueBody, labels);
       if (!outcome.ok) {
         say(outcome.error ?? "Couldn't report the issue.", { tone: "danger" });
@@ -130,9 +146,13 @@
       const repo = $repoStore.currentPath;
       if (repo) await loadRepoTasks(repo);
     },
-    onError: (cause) => { repoTasksError = failure("read", "the task list", cause); },
+    onError: (cause) => {
+      repoTasksError = failure("read", "the task list", cause);
+    },
   });
-  function scheduleRefreshRepoTasks() { repoTaskLoader.schedule(); }
+  function scheduleRefreshRepoTasks() {
+    repoTaskLoader.schedule();
+  }
 
   async function loadRepoTasks(repoPath: string = $repoStore.currentPath ?? "") {
     if (!repoPath) {
@@ -143,7 +163,12 @@
     const currentGen = ++repoTasksGeneration;
     try {
       const registered = await registerRepository(repoPath);
-      if ($repoStore.currentPath !== repoPath || !registered?.id || currentGen !== repoTasksGeneration) return;
+      if (
+        $repoStore.currentPath !== repoPath ||
+        !registered?.id ||
+        currentGen !== repoTasksGeneration
+      )
+        return;
       const tasks = await listAllRepositoryTasks(registered.id);
       if ($repoStore.currentPath === repoPath && currentGen === repoTasksGeneration) {
         repoTasks = tasks;
@@ -177,10 +202,13 @@
       if ($repoStore.currentPath === repoPath) {
         repoTasks = [saved, ...(repoTasks ?? []).filter((t) => t.id !== saved.id)];
         toastStore.success(`Created task for issue #${issue.number}`);
-        say(`Task [#${issue.number}] created. Available on the Tasks board for agent handoff.`, { tasks: true });
+        say(`Task [#${issue.number}] created. Available on the Tasks board for agent handoff.`, {
+          tasks: true,
+        });
       }
     } catch (err) {
-      if ($repoStore.currentPath === repoPath) say(failure("create", "the task", err), { tone: "danger" });
+      if ($repoStore.currentPath === repoPath)
+        say(failure("create", "the task", err), { tone: "danger" });
     } finally {
       taskAddingNumber = null;
     }
@@ -216,14 +244,21 @@
           toastStore.success(
             `Created ${result.created.length} task${result.created.length === 1 ? "" : "s"} from GitHub issues`,
           );
-          say(`Added ${result.created.length} task${result.created.length === 1 ? "" : "s"} to Tasks board for agent handoff.`, { tasks: true });
+          say(
+            `Added ${result.created.length} task${result.created.length === 1 ? "" : "s"} to Tasks board for agent handoff.`,
+            { tasks: true },
+          );
         }
         if (result.errors.length > 0) {
-          say(`Added ${result.created.length} tasks. Couldn't add ${result.errors.length}. ${result.errors[0].error}`, { tone: "danger", tasks: result.created.length > 0 });
+          say(
+            `Added ${result.created.length} tasks. Couldn't add ${result.errors.length}. ${result.errors[0].error}`,
+            { tone: "danger", tasks: result.created.length > 0 },
+          );
         }
       }
     } catch (err) {
-      if ($repoStore.currentPath === repoPath) say(failure("add", "issues to tasks", err), { tone: "danger" });
+      if ($repoStore.currentPath === repoPath)
+        say(failure("add", "issues to tasks", err), { tone: "danger" });
     } finally {
       batchAdding = false;
     }
@@ -236,24 +271,29 @@
       // list, so it is made only while the subscription stands; a failed one
       // says so and the task list keeps following the issue list.
       tasksFollowChanges = true;
-      listeners.track(subscribeWorkbenchChanges({
-        changed: scheduleRefreshRepoTasks,
-        unavailable: (message) => {
-          tasksFollowChanges = false;
-          say(`Live updates unavailable: ${message}. Tasks refresh when the issue list does.`);
-        },
-      }));
+      listeners.track(
+        subscribeWorkbenchChanges({
+          changed: scheduleRefreshRepoTasks,
+          unavailable: (message) => {
+            tasksFollowChanges = false;
+            say(`Live updates unavailable: ${message}. Tasks refresh when the issue list does.`);
+          },
+        }),
+      );
     }
     const returned = createLiveReturn();
     const onForeground = () => {
-      const visible = liveOnScreen(), back = returned(visible);
+      const visible = liveOnScreen(),
+        back = returned(visible);
       if (!visible) {
         repoTaskLoader.reset();
         return;
       }
       if (back) scheduleRefreshRepoTasks();
     };
-    listeners.track(bindForegroundChanges(document, typeof window === "undefined" ? null : window, onForeground));
+    listeners.track(
+      bindForegroundChanges(document, typeof window === "undefined" ? null : window, onForeground),
+    );
     return () => {
       tasksFollowChanges = false;
       listeners.dispose();
@@ -359,7 +399,9 @@
         {:else}
           <ListPlus size={12} class="text-accent" />
           <span>Add all to tasks</span>
-          {#if unimportedCount > 0}<span class="gp-chip" data-tone="neutral" data-kind="count">{unimportedCount}</span>{/if}
+          {#if unimportedCount > 0}<span class="gp-chip" data-tone="neutral" data-kind="count">
+              {unimportedCount}
+            </span>{/if}
         {/if}
       </button>
     {/if}
@@ -367,20 +409,45 @@
 
   {#if reportOpen}
     <div class="gp-card mb-3 space-y-2 p-3">
-      <input class="gp-field w-full" maxlength="256" placeholder="Issue title" aria-label="Issue title" bind:value={issueTitle} />
+      <input
+        class="gp-field w-full"
+        maxlength="256"
+        placeholder="Issue title"
+        aria-label="Issue title"
+        bind:value={issueTitle}
+      />
       <textarea
         class="gp-field gp-field-multi min-h-20 w-full"
         maxlength="65536"
         placeholder="What happened, what you expected, and how to reproduce it"
         aria-label="Issue description"
-        bind:value={issueBody}
-      ></textarea>
+        bind:value={issueBody}></textarea>
       <div class="flex gap-2">
-        <input class="gp-field min-w-0 flex-1" placeholder="Labels, comma-separated" aria-label="Issue labels" bind:value={issueLabels} />
-        <button type="button" class="gp-btn" data-variant="primary" onclick={reportIssue} disabled={!issueTitle.trim() || working}>
-          {#if reporting}<LoaderCircle size={13} class="animate-spin" />{:else}<Bug size={13} />{/if} Report issue
+        <input
+          class="gp-field min-w-0 flex-1"
+          placeholder="Labels, comma-separated"
+          aria-label="Issue labels"
+          bind:value={issueLabels}
+        />
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="primary"
+          onclick={reportIssue}
+          disabled={!issueTitle.trim() || working}
+        >
+          {#if reporting}<LoaderCircle size={13} class="animate-spin" />{:else}<Bug
+              size={13}
+            />{/if} Report issue
         </button>
-        <button type="button" class="gp-btn" onclick={() => (reportOpen = false)} disabled={reporting}>Cancel</button>
+        <button
+          type="button"
+          class="gp-btn"
+          onclick={() => (reportOpen = false)}
+          disabled={reporting}
+        >
+          Cancel
+        </button>
       </div>
     </div>
   {/if}
@@ -388,7 +455,10 @@
   {#if importPaused && repoTasksError}
     <div class="gp-notice mb-2" data-tone="unknown" role="status">
       <AlertTriangle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
-      <span class="min-w-0 flex-1">Task import paused. Couldn't read the existing task list ({repoTasksError}), so issues are not checked against it.</span>
+      <span class="min-w-0 flex-1">
+        Task import paused. Couldn't read the existing task list ({repoTasksError}), so issues are
+        not checked against it.
+      </span>
     </div>
   {/if}
 
@@ -396,7 +466,9 @@
     <div class="gp-notice mb-2" data-tone={notice.tone} role="status">
       <span class="min-w-0 flex-1">{notice.text}</span>
       {#if notice.tasks}
-        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={openTasksView}>Open Tasks</button>
+        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={openTasksView}>
+          Open Tasks
+        </button>
       {/if}
     </div>
   {/if}

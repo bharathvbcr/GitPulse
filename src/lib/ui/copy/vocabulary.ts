@@ -104,7 +104,10 @@ export const VERBS: readonly VerbEntry[] = [
   { verb: "Fetch", meaning: "Contact the remote." },
   { verb: "Rescan", meaning: "Run a scanner again (coverage, secrets, health)." },
   { verb: "Rebuild", meaning: "Regenerate an index." },
-  { verb: "Try again", meaning: "Repeat an action that just failed. Only ever offered after a failure." },
+  {
+    verb: "Try again",
+    meaning: "Repeat an action that just failed. Only ever offered after a failure.",
+  },
   { verb: "Delete", meaning: "Destroy permanently (a branch, a worktree, a file)." },
   { verb: "Discard", meaning: "Throw away uncommitted changes." },
   { verb: "Remove", meaning: "Take something out of a list without destroying it." },
@@ -383,6 +386,9 @@ export const VOICE_TERMS: readonly BannedTerm[] = [
  * order. Pure and stateless. An empty result means no listed pattern matched,
  * which is weaker than "the copy is clean": see the note on each pattern.
  */
-export function findBannedTerms(text: string, terms: readonly BannedTerm[] = BANNED_UI_TERMS): BannedTerm[] {
+export function findBannedTerms(
+  text: string,
+  terms: readonly BannedTerm[] = BANNED_UI_TERMS,
+): BannedTerm[] {
   return terms.filter((banned) => banned.pattern.test(text));
 }

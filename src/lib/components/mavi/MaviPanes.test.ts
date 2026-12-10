@@ -96,17 +96,31 @@ describe("MaviView split panes", () => {
     html = render(MaviView).body;
     expect(count(html, 'data-testid="mavi-pane"')).toBe(4);
     expect(count(html, 'data-testid="mavi-split-btn"')).toBe(4);
-    expect(html.match(/data-testid="mavi-split-btn"[^>]*disabled/g) ?? html.match(/disabled[^>]*data-testid="mavi-split-btn"/g)).toHaveLength(4);
+    expect(
+      html.match(/data-testid="mavi-split-btn"[^>]*disabled/g) ??
+        html.match(/disabled[^>]*data-testid="mavi-split-btn"/g),
+    ).toHaveLength(4);
   });
 
   it("lists the context waiting for a thread's next message", () => {
     maviStore.sharedContext = {
-      b: [{ id: "c1", fromKey: "a", fromTitle: "Map the parser", kind: "summary", text: "Tokenizer is the hot spot.", createdAt: 1 }],
+      b: [
+        {
+          id: "c1",
+          fromKey: "a",
+          fromTitle: "Map the parser",
+          kind: "summary",
+          text: "Tokenizer is the hot spot.",
+          createdAt: 1,
+        },
+      ],
     };
     const html = render(MaviSharedContextBar, { props: { threadKey: "b" } }).body;
     expect(html).toContain("Goes with your next message");
     expect(html).toContain("work summary from “Map the parser”");
     expect(html).toContain("Tokenizer is the hot spot.");
-    expect(render(MaviSharedContextBar, { props: { threadKey: "a" } }).body).not.toContain("Goes with your next message");
+    expect(render(MaviSharedContextBar, { props: { threadKey: "a" } }).body).not.toContain(
+      "Goes with your next message",
+    );
   });
 });

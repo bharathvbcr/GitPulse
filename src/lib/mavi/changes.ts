@@ -69,13 +69,15 @@ export function hunksFromInput(tool: Pick<ToolItem, "name" | "input">): MaviHunk
     // Lines the edit keeps at either end are context, not a removal and an
     // addition of the same text.
     let head = 0;
-    while (head < oldLines.length && head < newLines.length && oldLines[head] === newLines[head]) head += 1;
+    while (head < oldLines.length && head < newLines.length && oldLines[head] === newLines[head])
+      head += 1;
     let tail = 0;
     while (
       tail < oldLines.length - head &&
       tail < newLines.length - head &&
       oldLines[oldLines.length - 1 - tail] === newLines[newLines.length - 1 - tail]
-    ) tail += 1;
+    )
+      tail += 1;
     const removed = oldLines.slice(head, oldLines.length - tail);
     const added = newLines.slice(head, newLines.length - tail);
     return {
@@ -98,7 +100,9 @@ export function hunksFromInput(tool: Pick<ToolItem, "name" | "input">): MaviHunk
     return input.edits
       .map((e) => (e && typeof e === "object" ? (e as Record<string, unknown>) : null))
       .filter((e): e is Record<string, unknown> => !!e && typeof e.new_string === "string")
-      .map((e) => one(typeof e.old_string === "string" ? e.old_string : "", e.new_string as string));
+      .map((e) =>
+        one(typeof e.old_string === "string" ? e.old_string : "", e.new_string as string),
+      );
   }
   if (tool.name === "Write" && typeof input.content === "string") {
     return [one("", input.content)];
@@ -142,7 +146,8 @@ function editOf(tool: ToolItem): ChangeEdit | null {
   };
 }
 
-export type ChangeScope = { readonly kind: "turn"; readonly turn: number } | { readonly kind: "thread" };
+export type ChangeScope =
+  { readonly kind: "turn"; readonly turn: number } | { readonly kind: "thread" };
 
 /**
  * Every file the scope changed, attributed edits first (by first touch), then
@@ -157,7 +162,11 @@ function counts(edit: ChangeEdit): boolean {
   return edit.state === "applied" || edit.state === "applying";
 }
 
-export function collectChanges(state: ThreadState, root: string | null, scope: ChangeScope): FileChange[] {
+export function collectChanges(
+  state: ThreadState,
+  root: string | null,
+  scope: ChangeScope,
+): FileChange[] {
   const inScope = (turn: number) => scope.kind === "thread" || turn === scope.turn;
   const byPath = new Map<string, { edits: ChangeEdit[]; turns: Set<number> }>();
   for (const item of state.items) {
@@ -295,7 +304,13 @@ export function describeCode(code: string | null): string {
 /** Hunks of a unified patch for one file (the host's `git diff` output). */
 export function parsePatch(patch: string): { hunks: MaviHunk[]; binary: boolean } {
   const hunks: MaviHunk[] = [];
-  let current: { oldStart: number; oldLines: number; newStart: number; newLines: number; lines: string[] } | null = null;
+  let current: {
+    oldStart: number;
+    oldLines: number;
+    newStart: number;
+    newLines: number;
+    lines: string[];
+  } | null = null;
   let binary = false;
   for (const line of patch.split("\n")) {
     const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
@@ -312,7 +327,8 @@ export function parsePatch(patch: string): { hunks: MaviHunk[]; binary: boolean 
     }
     if (/^Binary files /.test(line)) binary = true;
     if (!current) continue;
-    if (line.startsWith("+") || line.startsWith("-") || line.startsWith(" ")) current.lines.push(line);
+    if (line.startsWith("+") || line.startsWith("-") || line.startsWith(" "))
+      current.lines.push(line);
     else if (line.startsWith("\\")) continue;
   }
   return { hunks, binary };

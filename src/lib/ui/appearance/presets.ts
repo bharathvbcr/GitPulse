@@ -365,7 +365,14 @@ export function presetPatch(
   };
 }
 
-type ClearableFields = "customTheme" | "customThemeByAppearance" | "backdrop" | "materialIntensity" | "radiusScale" | "fontUi" | "fontMono";
+type ClearableFields =
+  | "customTheme"
+  | "customThemeByAppearance"
+  | "backdrop"
+  | "materialIntensity"
+  | "radiusScale"
+  | "fontUi"
+  | "fontMono";
 
 export function clearThemePatch(
   current: Pick<AppearancePrefs, ClearableFields>,
@@ -377,8 +384,12 @@ export function clearThemePatch(
     current.customTheme;
   if (theme === null) return {};
   const stamped = themeToPatch(theme);
-  const keptUnless = <K extends "radiusScale" | "fontUi" | "fontMono">(key: K): Partial<AppearancePrefs> =>
-    stamped[key] !== undefined && current[key] === stamped[key] ? { [key]: APPEARANCE_DEFAULTS[key] } : {};
+  const keptUnless = <K extends "radiusScale" | "fontUi" | "fontMono">(
+    key: K,
+  ): Partial<AppearancePrefs> =>
+    stamped[key] !== undefined && current[key] === stamped[key]
+      ? { [key]: APPEARANCE_DEFAULTS[key] }
+      : {};
   const preset = THEME_PRESETS.find((candidate) => sameTheme(candidate.theme, theme));
   const appearance: Appearance | null = preset ? preset.theme.appearance : null;
   const nextByApp = {
@@ -387,12 +398,15 @@ export function clearThemePatch(
     [theme.appearance]: null,
   };
   return {
-    customTheme: current.customTheme && sameTheme(current.customTheme, theme) ? null : current.customTheme,
+    customTheme:
+      current.customTheme && sameTheme(current.customTheme, theme) ? null : current.customTheme,
     customThemeByAppearance: nextByApp,
     ...keptUnless("radiusScale"),
     ...keptUnless("fontUi"),
     ...keptUnless("fontMono"),
-    ...(preset && current.backdrop === preset.backdrop ? { backdrop: APPEARANCE_DEFAULTS.backdrop } : {}),
+    ...(preset && current.backdrop === preset.backdrop
+      ? { backdrop: APPEARANCE_DEFAULTS.backdrop }
+      : {}),
     ...(preset && appearance && current.materialIntensity[appearance] === preset.material
       ? {
           materialIntensity: {
@@ -425,7 +439,11 @@ export function themePreview(theme: GitPulseTheme): ThemePreview {
   const known = previews.get(theme);
   if (known) return known;
   const result = deriveTokens(
-    { base: theme.colors.base, accent: theme.colors.accent, contrast: theme.colors.contrast ?? SHIPPED_CONTRAST },
+    {
+      base: theme.colors.base,
+      accent: theme.colors.accent,
+      contrast: theme.colors.contrast ?? SHIPPED_CONTRAST,
+    },
     theme.appearance,
   );
   const rgb = (triplet: string) => `rgb(${triplet})`;

@@ -139,7 +139,10 @@ describe("summarizeWorkspace", () => {
   });
 
   it("never declares all clear while one repository is unknown", () => {
-    const summary = summarizeWorkspace([input(), input({ path: "/r/b", label: "b", loadFailed: true })]);
+    const summary = summarizeWorkspace([
+      input(),
+      input({ path: "/r/b", label: "b", loadFailed: true }),
+    ]);
     expect(summary.allClear).toBe(false);
     expect(summary.unknown).toBe(1);
   });
@@ -163,7 +166,10 @@ describe("summarizeWorkspace", () => {
   });
 
   it("counts examined repositories including the clean ones", () => {
-    const summary = summarizeWorkspace([input(), input({ path: "/r/b", label: "b", changedFiles: 1 })]);
+    const summary = summarizeWorkspace([
+      input(),
+      input({ path: "/r/b", label: "b", changedFiles: 1 }),
+    ]);
     expect(summary.examined).toBe(2);
     expect(summary.repos).toHaveLength(1);
   });
@@ -177,11 +183,7 @@ describe("summarizeWorkspace", () => {
 
 describe("shouldWarnBeforeClosing", () => {
   it("warns on uncommitted work, conflicts, and parked operations", () => {
-    for (const extra of [
-      { changedFiles: 1 },
-      { conflictedFiles: 1 },
-      { operation: parked() },
-    ]) {
+    for (const extra of [{ changedFiles: 1 }, { conflictedFiles: 1 }, { operation: parked() }]) {
       expect(
         shouldWarnBeforeClosing(summarizeWorkspace([input(extra)])),
         JSON.stringify(extra),
@@ -245,7 +247,6 @@ describe("bulkSkipReason", () => {
     expect(bulkSkipReason(input({ changedFiles: 12 }))).toBeNull();
   });
 });
-
 
 describe("wipDestination", () => {
   it("sends a conflicted or parked repository to the resolver", () => {

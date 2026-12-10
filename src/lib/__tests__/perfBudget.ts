@@ -74,7 +74,6 @@ export function expectWithinBudget(actualMs: number, units: number, label: strin
   const unitMs = referenceUnitMs();
   const allowedMs = units * unitMs;
   if (process.env.GITPULSE_PERF_REPORT) {
-     
     console.log(
       `PERF ${label}: observed ${(actualMs / unitMs).toFixed(1)} units (budget ${units})`,
     );

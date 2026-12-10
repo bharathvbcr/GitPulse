@@ -74,7 +74,12 @@ export function formatCompactTokens(tokens: number): string {
 export function inferContextWindowTokens(model: string | null | undefined): number {
   const m = (model ?? "").toLowerCase();
   if (!m) return 200_000;
-  if (m.includes("1m") || m.includes("gemini-2") || m.includes("gemini-1.5") || m.includes("gpt-4.1")) {
+  if (
+    m.includes("1m") ||
+    m.includes("gemini-2") ||
+    m.includes("gemini-1.5") ||
+    m.includes("gpt-4.1")
+  ) {
     return 1_000_000;
   }
   if (m.includes("gpt-5") || m.includes("o3") || m.includes("o4") || m.includes("codex")) {
@@ -98,7 +103,9 @@ export const spendApi = {
  * Uses conservative Sonnet-class blended rates as fallback only when `reportedUsd === 0`
  * and tokens > 0.
  */
-export function estimateUsdFromTokens(tokens: Pick<TokenTotals, "input" | "output" | "cacheRead" | "cacheCreation">): number {
+export function estimateUsdFromTokens(
+  tokens: Pick<TokenTotals, "input" | "output" | "cacheRead" | "cacheCreation">,
+): number {
   const inputRate = 3 / 1_000_000;
   const outputRate = 15 / 1_000_000;
   const cacheReadRate = 0.3 / 1_000_000;
@@ -140,8 +147,7 @@ export function computeLiveSpendHud(input: {
   const runTokenTotal = runTokens ? runTokens.total : 0;
   const totalTokens = Math.max(summaryTokens, runTokenTotal);
 
-  const estimatedRunUsd =
-    runTokens && runTokens.total > 0 ? estimateUsdFromTokens(runTokens) : 0;
+  const estimatedRunUsd = runTokens && runTokens.total > 0 ? estimateUsdFromTokens(runTokens) : 0;
   const summaryCost = summary ? summary.today_cost_usd : 0;
   const costUsd = Math.max(summaryCost, liveCostFromMavi, estimatedRunUsd);
 
@@ -151,12 +157,15 @@ export function computeLiveSpendHud(input: {
     maviSummaries[0]?.model ??
     summary?.sessions[0]?.model ??
     null;
-  const contextWindowTokens = activeModel || totalTokens > 0 ? inferContextWindowTokens(activeModel) : null;
+  const contextWindowTokens =
+    activeModel || totalTokens > 0 ? inferContextWindowTokens(activeModel) : null;
 
   // Estimate context fill from latest session row or run tokens when available.
   const latestSession = summary?.sessions[0];
   const contextTokens = latestSession
-    ? latestSession.input_tokens + latestSession.cache_read_tokens + latestSession.cache_creation_tokens
+    ? latestSession.input_tokens +
+      latestSession.cache_read_tokens +
+      latestSession.cache_creation_tokens
     : runTokens
       ? runTokens.input + runTokens.cacheRead + runTokens.cacheCreation
       : 0;

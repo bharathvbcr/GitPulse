@@ -26,11 +26,7 @@ export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
 export const RELAY_CLOSE_REVOKED_OR_DOWNGRADED = WS_CLOSE_REVOKED;
 
 export type ConnectionState =
-  | "disconnected"
-  | "connecting"
-  | "handshaking"
-  | "connected"
-  | "revoked";
+  "disconnected" | "connecting" | "handshaking" | "connected" | "revoked";
 
 export interface ControlPlaneState {
   readonly connectionState: ConnectionState;
@@ -358,11 +354,7 @@ export class ControlPlaneClient {
    * Sends PTY input ONLY when Opus P0-7 Desktop time-boxed consent + local biometric step-up
    * are both valid. Fails closed otherwise.
    */
-  sendPtyInput(
-    sessionKey: string,
-    dataB64: string,
-    biometricAttestedAtMs: number | null,
-  ): void {
+  sendPtyInput(sessionKey: string, dataB64: string, biometricAttestedAtMs: number | null): void {
     const grant = this.state.ptyGrants[sessionKey];
     const unlocked = isPtyInputUnlocked({
       grant,
@@ -469,7 +461,8 @@ export class ControlPlaneClient {
         const remaining = this.state.openTickets.filter((t) => t.ticket_id !== event.ticket_id);
         this.setState({
           hostEpoch: event.host_epoch ?? this.state.hostEpoch,
-          lastSeq: event.seq !== undefined ? Math.max(this.state.lastSeq, event.seq) : this.state.lastSeq,
+          lastSeq:
+            event.seq !== undefined ? Math.max(this.state.lastSeq, event.seq) : this.state.lastSeq,
           openTickets: remaining,
         });
         if (event.outcome === "not_applied") {

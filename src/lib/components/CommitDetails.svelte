@@ -4,7 +4,12 @@
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { graphStore, normalizeDiffPayload } from "../stores/graphStore";
   import { resolveCurrentCommitId } from "../graph/currentCommit";
-  import { harnessStore, aiReadiness, describeAiTarget, type AiGeneration } from "../stores/harnessStore";
+  import {
+    harnessStore,
+    aiReadiness,
+    describeAiTarget,
+    type AiGeneration,
+  } from "../stores/harnessStore";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import {
     GitCommit,
@@ -80,7 +85,12 @@
     ),
   );
   let paneCeiling = $derived(
-    fitPaneHeight(COMMIT_PANE_BOUNDS.max, containerHeight, COMMIT_PANE_MIN_VIEW_HEIGHT, COMMIT_PANE_BOUNDS),
+    fitPaneHeight(
+      COMMIT_PANE_BOUNDS.max,
+      containerHeight,
+      COMMIT_PANE_MIN_VIEW_HEIGHT,
+      COMMIT_PANE_BOUNDS,
+    ),
   );
 
   $effect(() => {
@@ -150,7 +160,9 @@
   // Where Graph's Suspects list ranked this commit, whichever list it was
   // selected from: the verdict travels with the commit, not with the list.
   let suspect = $derived(
-    selectedCommit ? (suspectMarks($suspectsQuery, $currentRepoPath).get(selectedCommit.id) ?? null) : null,
+    selectedCommit
+      ? (suspectMarks($suspectsQuery, $currentRepoPath).get(selectedCommit.id) ?? null)
+      : null,
   );
   let filterActive = $derived(
     $filterStore.searchQuery.trim() !== "" || Boolean($filterStore.selectedBranch),
@@ -158,7 +170,9 @@
   // What the list that selected this commit calls it (a reflog selector), for
   // the branch-here and reset-here prompts.
   let actionLabel = $derived(labelFor($historySelectionLabel, selectedCommit?.id));
-  let readDetails = $derived(details !== null && details.id === selectedCommit?.id ? details : null);
+  let readDetails = $derived(
+    details !== null && details.id === selectedCommit?.id ? details : null,
+  );
   let headerSummary = $derived(
     offGraph && readDetails ? readDetails.summary : (selectedCommit?.summary ?? ""),
   );
@@ -193,7 +207,9 @@
     return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
   }
   let detailsFailure = $derived(
-    detailsStatus === "error" ? describeFailure({ verb: "load", object: "commit details" }, detailsError) : null,
+    detailsStatus === "error"
+      ? describeFailure({ verb: "load", object: "commit details" }, detailsError)
+      : null,
   );
   let diffFailure = $derived(
     diffError ? describeFailure({ verb: "read", object: "this diff" }, diffError) : null,
@@ -393,7 +409,10 @@
 </script>
 
 {#if selectedCommit}
-  {@const sig = signatureLabel(details?.signature_check, details != null && details.signature_check === undefined)}
+  {@const sig = signatureLabel(
+    details?.signature_check,
+    details != null && details.signature_check === undefined,
+  )}
   <div
     bind:this={host}
     class="shrink-0 bg-background flex flex-col font-sans select-none overflow-hidden"
@@ -434,12 +453,17 @@
           {#if copiedSha}
             <Check size={11} class="text-ok" />
           {:else}
-            <Copy size={10} class="text-textMuted opacity-0 group-hover/sha:opacity-100 group-focus-within/sha:opacity-100 transition-opacity" />
+            <Copy
+              size={10}
+              class="text-textMuted opacity-0 group-hover/sha:opacity-100 group-focus-within/sha:opacity-100 transition-opacity"
+            />
           {/if}
         </button>
 
         <div class="flex items-center gap-1.5 min-w-0 group/msg">
-          <span class="text-xs font-medium text-textPrimary truncate select-text">{headerSummary}</span>
+          <span class="text-xs font-medium text-textPrimary truncate select-text">
+            {headerSummary}
+          </span>
           {#if offGraph}
             <!-- HEAD moves and Suspects keep their selection when a reload
                  stops drawing it, so "not drawn" has two causes. A suspect is
@@ -452,10 +476,14 @@
               title={filtered
                 ? "The loaded graph does not draw this commit: the commit filter or the page size leaves it out. It stays selected because it was chosen from HEAD's moves or Suspects."
                 : "The loaded graph does not draw this commit. It was selected from HEAD's moves (the reflog); a reset or amend may have left it reachable only from there, or the page size leaves it out."}
-            >{filtered ? "Not in the loaded graph" : "Not in the graph"}</span>
+            >
+              {filtered ? "Not in the loaded graph" : "Not in the graph"}
+            </span>
           {/if}
           {#if suspect}
-            <span class="gp-chip shrink-0" data-tone="danger" title={suspect.title}>suspect #{suspect.rank}</span>
+            <span class="gp-chip shrink-0" data-tone="danger" title={suspect.title}>
+              suspect #{suspect.rank}
+            </span>
           {/if}
           <button
             type="button"
@@ -474,8 +502,19 @@
         </div>
       </div>
       <div class="flex items-center gap-4 text-meta text-textMuted shrink-0">
-        <span class="flex items-center gap-1.5 select-text"><AuthorAvatar name={headerAuthor} email={headerAuthorEmail} class="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-micro font-semibold text-white" ariaHidden /> {headerAuthor || "—"}</span>
-        <span class="flex items-center gap-1.5 select-text"><Calendar size={13} /> {details?.author_date || (offGraph ? "—" : formatDate(selectedCommit.timestamp))}</span>
+        <span class="flex items-center gap-1.5 select-text">
+          <AuthorAvatar
+            name={headerAuthor}
+            email={headerAuthorEmail}
+            class="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-micro font-semibold text-white"
+            ariaHidden
+          />
+          {headerAuthor || "—"}
+        </span>
+        <span class="flex items-center gap-1.5 select-text">
+          <Calendar size={13} />
+          {details?.author_date || (offGraph ? "—" : formatDate(selectedCommit.timestamp))}
+        </span>
         <span class="flex items-center gap-1 {sig.ok ? 'text-ok' : 'text-textMuted'}">
           {#if sig.ok}
             <ShieldCheck size={13} />
@@ -520,18 +559,34 @@
     {#if suspect}
       <!-- The Suspects verdict on this commit, under whichever list selected it.
            Told apart from the header by its tint, not by a rule. -->
-      <div class="flex items-center gap-2 bg-danger/5 px-4 py-1 text-micro text-textSecondary min-w-0" aria-label="Suspect verdict">
+      <div
+        class="flex items-center gap-2 bg-danger/5 px-4 py-1 text-micro text-textSecondary min-w-0"
+        aria-label="Suspect verdict"
+      >
         <span
           class="gp-chip shrink-0"
           data-tone={evidenceTone(suspect.suspect.evidence)}
           title={evidenceTitle(suspect.suspect.evidence)}
-        >{evidenceLabel(suspect.suspect.evidence)}</span>
-        <span class="shrink-0 font-mono tabular-nums text-textMuted" title="Call edges from the symptom to the nearest symbol this commit touched.">
+        >
+          {evidenceLabel(suspect.suspect.evidence)}
+        </span>
+        <span
+          class="shrink-0 font-mono tabular-nums text-textMuted"
+          title="Call edges from the symptom to the nearest symbol this commit touched."
+        >
           {hopsLabel(suspect.suspect.nearest_distance)}
         </span>
         {#if suspect.suspect.touched.length > 0}
-          <span class="min-w-0 truncate font-mono" title={suspect.suspect.touched.map((t) => t.qualified_name).join("\n")}>
-            touched {suspect.suspect.touched.slice(0, 3).map((t) => t.qualified_name).join(", ")}{suspect.suspect.touched.length > 3 ? ` +${suspect.suspect.touched.length - 3} more` : ""}
+          <span
+            class="min-w-0 truncate font-mono"
+            title={suspect.suspect.touched.map((t) => t.qualified_name).join("\n")}
+          >
+            touched {suspect.suspect.touched
+              .slice(0, 3)
+              .map((t) => t.qualified_name)
+              .join(", ")}{suspect.suspect.touched.length > 3
+              ? ` +${suspect.suspect.touched.length - 3} more`
+              : ""}
           </span>
         {/if}
       </div>
@@ -542,15 +597,23 @@
         <div class="gp-label px-2 py-1">
           Changed files ({details ? filesSummary.count : "--"})
           {#if details}
-            <span class="font-mono text-ok ml-1">+{details.total_additions}{filesSummary.partial ? "+" : ""}</span>
-            <span class="font-mono text-danger">-{details.total_deletions}{filesSummary.partial ? "+" : ""}</span>
+            <span class="font-mono text-ok ml-1">
+              +{details.total_additions}{filesSummary.partial ? "+" : ""}
+            </span>
+            <span class="font-mono text-danger">
+              -{details.total_deletions}{filesSummary.partial ? "+" : ""}
+            </span>
           {/if}
         </div>
         {#if detailsFailure}
           <div class="px-2 py-1">
             <div class="gp-notice" data-tone="danger" role="alert">
-              <span class="min-w-0 flex-1 break-words text-meta">{failureLine(detailsFailure)}</span>
-              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={retryDetails}>Try again</button>
+              <span class="min-w-0 flex-1 break-words text-meta">
+                {failureLine(detailsFailure)}
+              </span>
+              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={retryDetails}>
+                Try again
+              </button>
             </div>
           </div>
         {/if}
@@ -560,7 +623,9 @@
           </div>
         {/if}
         {#if details && details.co_authors.length > 0}
-          <div class="px-2 py-1 text-meta text-textMuted select-text">Co-authors: {details.co_authors.join(", ")}</div>
+          <div class="px-2 py-1 text-meta text-textMuted select-text">
+            Co-authors: {details.co_authors.join(", ")}
+          </div>
         {/if}
 
         <!-- Explanation of the commit. In local mode the diff goes to a local server;
@@ -572,7 +637,7 @@
             disabled={isExplaining || !aiReady || !currentCommitId}
             title={aiReady
               ? `Explain this commit with ${aiTarget}`
-              : ($aiReadiness.reason || "No model is available to explain this commit.")}
+              : $aiReadiness.reason || "No model is available to explain this commit."}
             class="gp-btn"
             data-size="sm"
           >
@@ -647,7 +712,9 @@
             data-size="sm"
             onclick={() => (fileListLimit = details!.changed_files.length)}
           >
-            Show {hiddenFileCount.toLocaleString()} more changed file{hiddenFileCount === 1 ? "" : "s"}
+            Show {hiddenFileCount.toLocaleString()} more changed file{hiddenFileCount === 1
+              ? ""
+              : "s"}
           </button>
         {/if}
       </div>
@@ -661,11 +728,15 @@
           <div class="flex flex-1 items-center justify-center px-4 font-sans">
             <div class="gp-notice" data-tone="danger" role="alert">
               <span class="min-w-0 flex-1 break-words text-meta">{failureLine(diffFailure)}</span>
-              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={retryDiff}>Try again</button>
+              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={retryDiff}>
+                Try again
+              </button>
             </div>
           </div>
         {:else if previewLines.length > 0}
-          <pre class="whitespace-pre text-textPrimary text-meta select-text">{previewLines.join("\n")}</pre>
+          <pre class="whitespace-pre text-textPrimary text-meta select-text">{previewLines.join(
+              "\n",
+            )}</pre>
           {#if previewTruncated}
             <button
               class="gp-btn mt-2 self-start font-sans"
@@ -684,7 +755,12 @@
             compact
           />
         {:else}
-          <EmptyState icon={GitCommit} title="No commit selected" hint="Select a commit to load its diff." compact />
+          <EmptyState
+            icon={GitCommit}
+            title="No commit selected"
+            hint="Select a commit to load its diff."
+            compact
+          />
         {/if}
       </div>
     </div>

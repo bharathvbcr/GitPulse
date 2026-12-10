@@ -15,7 +15,9 @@ const panel = readFileSync(join(here, "TerminalPanel.svelte"), "utf8");
  * thing on the real components; these keep the structure from drifting back.
  */
 describe("TerminalSession: transient rows do not take height from the grid", () => {
-  const template = session.slice(session.indexOf('<div class="h-full w-full flex flex-col min-h-0 min-w-0">'));
+  const template = session.slice(
+    session.indexOf('<div class="h-full w-full flex flex-col min-h-0 min-w-0">'),
+  );
   const overlayStart = template.indexOf("data-terminal-overlays");
   const gridWrapper = template.indexOf('<div class="flex-1 min-h-0 relative p-2">');
   const gridStart = template.indexOf("bind:this={container}");
@@ -45,12 +47,16 @@ describe("TerminalSession: transient rows do not take height from the grid", () 
 
   it("keeps the find bar a search landmark and the notes live regions", () => {
     expect(template).toContain('role="search" aria-label="Find in terminal"');
-    expect(template.slice(template.indexOf("{#if warning}"), template.indexOf("{#if slowInput}"))).toContain('role="status"');
+    expect(
+      template.slice(template.indexOf("{#if warning}"), template.indexOf("{#if slowInput}")),
+    ).toContain('role="status"');
   });
 });
 
 describe("TerminalPanel: notices and popovers float over the panes", () => {
-  const body = panel.indexOf('class="flex-1 min-h-0 min-w-0 flex overflow-hidden" class:hidden={mode !== "shell"}');
+  const body = panel.indexOf(
+    'class="flex-1 min-h-0 min-w-0 flex overflow-hidden" class:hidden={mode !== "shell"}',
+  );
   const header = panel.indexOf('data-terminal-overlay="header"');
   const notices = panel.indexOf('data-terminal-overlay="notices"');
 
@@ -95,7 +101,10 @@ describe("overlays never trap content", () => {
   });
 
   it("scrolls a find match out from under the find bar after every search", () => {
-    const body = session.slice(session.indexOf("function runFind("), session.indexOf("function handleFindKey"));
+    const body = session.slice(
+      session.indexOf("function runFind("),
+      session.indexOf("function handleFindKey"),
+    );
     expect(body).toContain("clearMatchFromFindBar()");
     expect(session).toContain("linesToClearOverlay(");
   });

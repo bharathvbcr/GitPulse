@@ -174,14 +174,17 @@ export function createAgentPlaneStore(deps: AgentPlaneStoreDeps = {}): AgentPlan
       }
     });
     if (mine !== epoch) return;
-    const finished = probes.map((probe, index) => probe ?? {
-      path: reading[index].path,
-      label: reading[index].label,
-      snapshot: null,
-      error: "The read did not finish.",
-      skipped: false,
-      skipReason: "" as const,
-    });
+    const finished = probes.map(
+      (probe, index) =>
+        probe ?? {
+          path: reading[index].path,
+          label: reading[index].label,
+          snapshot: null,
+          error: "The read did not finish.",
+          skipped: false,
+          skipReason: "" as const,
+        },
+    );
     store.set({
       probes: [...finished, ...overflow.map((target) => skip(target, "cap"))],
       scanning: false,

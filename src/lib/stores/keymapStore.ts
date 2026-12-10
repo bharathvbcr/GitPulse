@@ -54,10 +54,7 @@ export interface KeyEventLike {
 }
 
 export type KeyMatchResult =
-  | { kind: "action"; action: string }
-  | { kind: "terminal" }
-  | { kind: "unbound" }
-  | null;
+  { kind: "action"; action: string } | { kind: "terminal" } | { kind: "unbound" } | null;
 
 export interface KeybindingConflict {
   scope: string;
@@ -80,27 +77,117 @@ const STORAGE_KEY = "waylode.keymap.v1";
 
 /** Canonical action catalog shown in Settings Keybindings Editor & LeaderHud. */
 export const KEY_ACTION_CATALOG: readonly KeyActionDescriptor[] = [
-  { id: "palette.open", label: "Command palette", scope: "global", description: "Open command palette" },
-  { id: "shortcuts.open", label: "Keyboard shortcuts", scope: "global", description: "Open shortcuts sheet" },
+  {
+    id: "palette.open",
+    label: "Command palette",
+    scope: "global",
+    description: "Open command palette",
+  },
+  {
+    id: "shortcuts.open",
+    label: "Keyboard shortcuts",
+    scope: "global",
+    description: "Open shortcuts sheet",
+  },
   { id: "settings.open", label: "Settings", scope: "global", description: "Open Settings modal" },
-  { id: "terminal.dock", label: "Toggle Terminal dock", scope: "global", description: "Show or hide terminal dock" },
-  { id: "agent.next", label: "Next agent", scope: "global", description: "Cycle to next agent session" },
-  { id: "agent.prev", label: "Previous agent", scope: "global", description: "Cycle to previous agent session" },
-  { id: "agent.next_urgent", label: "Next urgent agent", scope: "global", description: "Jump to next agent needing input" },
+  {
+    id: "terminal.dock",
+    label: "Toggle Terminal dock",
+    scope: "global",
+    description: "Show or hide terminal dock",
+  },
+  {
+    id: "agent.next",
+    label: "Next agent",
+    scope: "global",
+    description: "Cycle to next agent session",
+  },
+  {
+    id: "agent.prev",
+    label: "Previous agent",
+    scope: "global",
+    description: "Cycle to previous agent session",
+  },
+  {
+    id: "agent.next_urgent",
+    label: "Next urgent agent",
+    scope: "global",
+    description: "Jump to next agent needing input",
+  },
   { id: "agents.open", label: "Open Agents", scope: "global", description: "Open Agents surface" },
   { id: "fleet.open", label: "Open Fleet", scope: "global", description: "Open Fleet surface" },
-  { id: "focus.toggle", label: "Toggle Agent Focus", scope: "global", description: "Hide secondary views and focus Work + Mavi + Dock" },
-  { id: "mavi.approve", label: "Approve Mavi request", scope: "global", description: "Approve active Mavi permission prompt (⌘Enter)" },
-  { id: "mavi.deny", label: "Deny Mavi request", scope: "global", description: "Deny active Mavi permission prompt (⌘⌫)" },
-  { id: "mavi.next_waiting", label: "Next waiting Mavi thread", scope: "global", description: "Jump to next Mavi thread awaiting input (]w)" },
-  { id: "mavi.prev_waiting", label: "Previous waiting Mavi thread", scope: "global", description: "Jump to previous Mavi thread awaiting input ([w)" },
-  { id: "worktree.next_review", label: "Next worktree review", scope: "global", description: "Step to next worktree in review stepper (]l)" },
-  { id: "worktree.prev_review", label: "Previous worktree review", scope: "global", description: "Step to previous worktree in review stepper ([l)" },
-  { id: "diff.next_file", label: "Next diff file", scope: "diff", description: "Jump to next file in diff rail (]f)" },
-  { id: "diff.prev_file", label: "Previous diff file", scope: "diff", description: "Jump to previous file in diff rail ([f)" },
-  { id: "diff.stage_line", label: "Stage diff line", scope: "diff", description: "Stage selected line or hunk (s)" },
-  { id: "diff.unstage_line", label: "Unstage diff line", scope: "diff", description: "Unstage selected line or hunk (u)" },
-  { id: "code.goto_definition", label: "Go to definition", scope: "global", description: "Jump to DevMap symbol definition (F12 / gd)" },
+  {
+    id: "focus.toggle",
+    label: "Toggle Agent Focus",
+    scope: "global",
+    description: "Hide secondary views and focus Work + Mavi + Dock",
+  },
+  {
+    id: "mavi.approve",
+    label: "Approve Mavi request",
+    scope: "global",
+    description: "Approve active Mavi permission prompt (⌘Enter)",
+  },
+  {
+    id: "mavi.deny",
+    label: "Deny Mavi request",
+    scope: "global",
+    description: "Deny active Mavi permission prompt (⌘⌫)",
+  },
+  {
+    id: "mavi.next_waiting",
+    label: "Next waiting Mavi thread",
+    scope: "global",
+    description: "Jump to next Mavi thread awaiting input (]w)",
+  },
+  {
+    id: "mavi.prev_waiting",
+    label: "Previous waiting Mavi thread",
+    scope: "global",
+    description: "Jump to previous Mavi thread awaiting input ([w)",
+  },
+  {
+    id: "worktree.next_review",
+    label: "Next worktree review",
+    scope: "global",
+    description: "Step to next worktree in review stepper (]l)",
+  },
+  {
+    id: "worktree.prev_review",
+    label: "Previous worktree review",
+    scope: "global",
+    description: "Step to previous worktree in review stepper ([l)",
+  },
+  {
+    id: "diff.next_file",
+    label: "Next diff file",
+    scope: "diff",
+    description: "Jump to next file in diff rail (]f)",
+  },
+  {
+    id: "diff.prev_file",
+    label: "Previous diff file",
+    scope: "diff",
+    description: "Jump to previous file in diff rail ([f)",
+  },
+  {
+    id: "diff.stage_line",
+    label: "Stage diff line",
+    scope: "diff",
+    description: "Stage selected line or hunk (s)",
+  },
+  {
+    id: "diff.unstage_line",
+    label: "Unstage diff line",
+    scope: "diff",
+    description: "Unstage selected line or hunk (u)",
+  },
+  {
+    id: "code.goto_definition",
+    label: "Go to definition",
+    scope: "global",
+    description: "Jump to DevMap symbol definition (F12 / gd)",
+  },
   { id: "zoom.in", label: "Zoom in", scope: "global", description: "Increase interface zoom" },
   { id: "zoom.out", label: "Zoom out", scope: "global", description: "Decrease interface zoom" },
   { id: "zoom.reset", label: "Actual size", scope: "global", description: "Reset interface zoom" },
@@ -234,11 +321,7 @@ export function canonicalAction(raw: string): string {
 /** Hardcoded, unbindable escape hatch: Ctrl+Alt+Shift+Escape. */
 export function isEscapeHatchEvent(e: KeyEventLike): boolean {
   return (
-    e.ctrlKey &&
-    e.altKey &&
-    e.shiftKey &&
-    !e.metaKey &&
-    (e.key === "Escape" || e.code === "Escape")
+    e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey && (e.key === "Escape" || e.code === "Escape")
   );
 }
 
@@ -270,7 +353,8 @@ export function normalizeChord(raw: string, mac: boolean): string | null {
   const mods = new Set<string>();
   for (const m of parts) {
     const l = m.trim().toLowerCase();
-    if (l === "cmdorctrl" || l === "commandorcontrol" || l === "mod") mods.add(mac ? "cmd" : "ctrl");
+    if (l === "cmdorctrl" || l === "commandorcontrol" || l === "mod")
+      mods.add(mac ? "cmd" : "ctrl");
     else if (l === "cmd" || l === "command" || l === "meta" || l === "super") mods.add("cmd");
     else if (l === "ctrl" || l === "control") mods.add("ctrl");
     else if (l === "alt" || l === "option" || l === "opt") mods.add("alt");
@@ -437,10 +521,7 @@ function lookupMap(
   return null;
 }
 
-function lookupSequence(
-  map: Record<string, string> | undefined,
-  sequence: string,
-): KeyMatchResult {
+function lookupSequence(map: Record<string, string> | undefined, sequence: string): KeyMatchResult {
   if (!map || sequence.length < 2) return null;
   const lowerSeq = sequence.toLowerCase();
   for (const [raw, rawAction] of Object.entries(map)) {
@@ -454,10 +535,7 @@ function lookupSequence(
   return null;
 }
 
-function mapHasSequencePrefix(
-  map: Record<string, string> | undefined,
-  prefix: string,
-): boolean {
+function mapHasSequencePrefix(map: Record<string, string> | undefined, prefix: string): boolean {
   if (!map || prefix.length !== 1) return false;
   const lowerPrefix = prefix.toLowerCase();
   for (const [raw, rawAction] of Object.entries(map)) {
@@ -484,9 +562,10 @@ export function sanitizeUserKeysConfig(raw: unknown): UserKeysConfig {
     return cloneDefaultKeys();
   }
   const obj = raw as Record<string, unknown>;
-  const viewsRaw = obj.views && typeof obj.views === "object" && !Array.isArray(obj.views)
-    ? (obj.views as Record<string, unknown>)
-    : {};
+  const viewsRaw =
+    obj.views && typeof obj.views === "object" && !Array.isArray(obj.views)
+      ? (obj.views as Record<string, unknown>)
+      : {};
   const views: Record<string, Record<string, string>> = {};
   for (const [k, v] of Object.entries(viewsRaw)) {
     views[k] = sanitizeRecord(v);
@@ -673,7 +752,8 @@ function createKeymapStore() {
   function applyPreset(preset: KeymapPresetId): void {
     clearLeaderTimer();
     const keys = cloneDefaultKeys(preset);
-    const leaderKey = preset === "vim-triage" && !state.leaderKey ? "Space" : state.leaderKey || "Ctrl+Space";
+    const leaderKey =
+      preset === "vim-triage" && !state.leaderKey ? "Space" : state.leaderKey || "Ctrl+Space";
     publish(
       {
         ...state,
@@ -735,11 +815,7 @@ function createKeymapStore() {
     exitLeader,
     isLeaderTrigger,
     resolve,
-    resolveSequence: (
-      prefix: string,
-      e: KeyEventLike,
-      scope: KeyScope,
-    ): KeyMatchResult => {
+    resolveSequence: (prefix: string, e: KeyEventLike, scope: KeyScope): KeyMatchResult => {
       if (isEscapeHatchEvent(e)) return null;
       if (e.metaKey || e.ctrlKey || e.altKey || e.key.length !== 1) return null;
       const sequence = `${prefix}${e.key}`;
@@ -762,7 +838,10 @@ function createKeymapStore() {
       if (scope === "terminal" && mapHasSequencePrefix(state.keys.terminal, prefix)) return true;
       if (scope === "tasks" && mapHasSequencePrefix(state.keys.tasks, prefix)) return true;
       if (scope === "diff" && mapHasSequencePrefix(state.keys.diff, prefix)) return true;
-      if (scope.startsWith("view:") && mapHasSequencePrefix(state.keys.views[scope.slice(5)], prefix)) {
+      if (
+        scope.startsWith("view:") &&
+        mapHasSequencePrefix(state.keys.views[scope.slice(5)], prefix)
+      ) {
         return true;
       }
       return mapHasSequencePrefix(state.keys.global, prefix);
@@ -785,8 +864,9 @@ export const KEYMAP_ACTION_EVENT = "waylode:keymap-action";
 /** Dispatches a cancelable surface keymap action event; returns true if consumed. */
 export function dispatchKeymapSurfaceAction(
   action: string,
-  target: Pick<EventTarget, "dispatchEvent"> | null | undefined =
-    typeof window !== "undefined" ? window : null,
+  target: Pick<EventTarget, "dispatchEvent"> | null | undefined = typeof window !== "undefined"
+    ? window
+    : null,
 ): boolean {
   if (!target || typeof CustomEvent === "undefined") return false;
   const event = new CustomEvent<{ action: string }>(KEYMAP_ACTION_EVENT, {

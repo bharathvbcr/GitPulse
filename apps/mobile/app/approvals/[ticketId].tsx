@@ -35,8 +35,8 @@ export default function ApprovalTicketScreen() {
       <View style={styles.emptyWrap}>
         <Text style={styles.emptyTitle}>Ticket No Longer Pending</Text>
         <Text style={styles.emptyBody}>
-          This approval request was already resolved locally on desktop, cancelled (user returned
-          or pressed Esc/Ctrl-C), or expired.
+          This approval request was already resolved locally on desktop, cancelled (user returned or
+          pressed Esc/Ctrl-C), or expired.
         </Text>
         <Pressable style={styles.backBtn} onPress={() => router.back()}>
           <Text style={styles.btnText}>Return to Inbox</Text>
@@ -71,19 +71,17 @@ export default function ApprovalTicketScreen() {
           <Text style={styles.metaRow}>Repo: {ticket.repo_label ?? ticket.cwd}</Text>
           <Text style={styles.metaRow}>CWD: {ticket.cwd}</Text>
           <Text style={styles.metaRow}>Dedup Key: {ticket.dedup_key}</Text>
-          <Text style={styles.metaRow}>
-            input_sha256: {ticket.input_sha256.slice(0, 20)}…
-          </Text>
+          <Text style={styles.metaRow}>input_sha256: {ticket.input_sha256.slice(0, 20)}…</Text>
           <Text style={styles.metaRow}>Expires in: {expiresInSec}s</Text>
         </View>
 
         <View style={styles.securityNotice}>
           <Text style={styles.securityTitle}>Hardware-Signed Full-Bytes Verification</Text>
           <Text style={styles.securityText}>
-            Tapping below opens the native OS confirmation sheet. Rust recomputes{" "}
-            `input_sha256` from the exact canonical bytes rendered on screen before your Secure
-            Enclave / StrongBox P-256 key signs `allow_once`, `deny`, or `deny_and_interrupt`.
-            Parameter overrides (`updatedInput` / `updatedPermissions`) are disabled by protocol.
+            Tapping below opens the native OS confirmation sheet. Rust recomputes `input_sha256`
+            from the exact canonical bytes rendered on screen before your Secure Enclave / StrongBox
+            P-256 key signs `allow_once`, `deny`, or `deny_and_interrupt`. Parameter overrides
+            (`updatedInput` / `updatedPermissions`) are disabled by protocol.
           </Text>
         </View>
 
@@ -104,8 +102,8 @@ export default function ApprovalTicketScreen() {
             <Text style={styles.outcomeTitle}>Outcome: {outcome.status.toUpperCase()}</Text>
             {outcome.signed_decision && (
               <Text style={styles.outcomeText}>
-                Signed `{outcome.signed_decision.decision}` with hardware P-256 key and
-                dispatched to host `{outcome.signed_decision.host_id}`.
+                Signed `{outcome.signed_decision.decision}` with hardware P-256 key and dispatched
+                to host `{outcome.signed_decision.host_id}`.
               </Text>
             )}
             {outcome.status === "hash_mismatch" && (
@@ -114,9 +112,7 @@ export default function ApprovalTicketScreen() {
                 value). Signing refused — approve at desktop only.
               </Text>
             )}
-            {outcome.error_message && (
-              <Text style={styles.errorText}>{outcome.error_message}</Text>
-            )}
+            {outcome.error_message && <Text style={styles.errorText}>{outcome.error_message}</Text>}
           </View>
         )}
       </View>

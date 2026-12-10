@@ -23,7 +23,8 @@ function init(overrides: Partial<InitReport> = {}): InitReport {
     exclude: { status: "added", file: "/w/a/.git/info/exclude", pattern: "/.devmap/" },
     workspace_registry: "/w/a/.devmap/workspace.json",
     workspace_reason: null,
-    skipped_untrusted: [], skipped_unavailable: [],
+    skipped_untrusted: [],
+    skipped_unavailable: [],
     devmap_available: true,
     ...overrides,
   };
@@ -111,7 +112,12 @@ describe("runIndexSweep", () => {
   it("records a refusal the CLI reported as JSON on stdout, with nothing on stderr", async () => {
     const result = await runIndexSweep(targets("a"), {
       initialize: async () => init(),
-      build: async () => built({ ok: false, stderr: "", report: { error: "refusing to build: .devmap is a symlink" } }),
+      build: async () =>
+        built({
+          ok: false,
+          stderr: "",
+          report: { error: "refusing to build: .devmap is a symlink" },
+        }),
     });
     expect(result.outcomes[0].reason).toBe("refusing to build: .devmap is a symlink");
   });
@@ -132,7 +138,10 @@ describe("runIndexSweep", () => {
       },
       build: async () => built(),
     });
-    expect(result.outcomes[0]).toMatchObject({ status: "failed", reason: "REPOSITORY_TRUST_REQUIRED" });
+    expect(result.outcomes[0]).toMatchObject({
+      status: "failed",
+      reason: "REPOSITORY_TRUST_REQUIRED",
+    });
     expect(result.outcomes[1].status).toBe("indexed");
   });
 
@@ -187,7 +196,10 @@ describe("runIndexSweep", () => {
   });
 
   it("does nothing, loudly, with no open repositories", async () => {
-    const result = await runIndexSweep([], { initialize: async () => init(), build: async () => built() });
+    const result = await runIndexSweep([], {
+      initialize: async () => init(),
+      build: async () => built(),
+    });
     expect(result.outcomes).toEqual([]);
     expect(summarizeIndexSweep(result)).toBe("No open repositories to index.");
   });

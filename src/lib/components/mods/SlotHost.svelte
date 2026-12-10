@@ -16,7 +16,8 @@
     $slotRegistry.filter(
       (entry) =>
         entry.slot === slot &&
-        (!entry.requiresFeature || !isFeatureDisabled(entry.requiresFeature, $featureStore.disabled)),
+        (!entry.requiresFeature ||
+          !isFeatureDisabled(entry.requiresFeature, $featureStore.disabled)),
     ),
   );
 
@@ -63,7 +64,10 @@
         <span class="gp-separator h-3! w-px!" aria-hidden="true"></span>
       {:else if n.kind === "progress"}
         {@const pct = Math.max(0, Math.min(100, Math.round((n.value / (n.max || 100)) * 100)))}
-        <span class="inline-flex items-center gap-1 text-micro text-textMuted" title="{n.label}: {pct}%">
+        <span
+          class="inline-flex items-center gap-1 text-micro text-textMuted"
+          title="{n.label}: {pct}%"
+        >
           <span class="truncate max-w-20">{n.label}</span>
           <span class="font-mono tabular-nums">{pct}%</span>
         </span>

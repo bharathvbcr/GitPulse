@@ -8,7 +8,8 @@ import type { Page, TaskCard, TaskStatus } from "./client";
  */
 export function suggestSignature(columns: Partial<Record<TaskStatus, Page<TaskCard>>>): string {
   const parts: string[] = [];
-  for (const page of Object.values(columns)) for (const card of page?.items ?? []) parts.push(`${card.id}:${card.status}:${card.priority}`);
+  for (const page of Object.values(columns))
+    for (const card of page?.items ?? []) parts.push(`${card.id}:${card.status}:${card.priority}`);
   return parts.sort().join("|");
 }
 

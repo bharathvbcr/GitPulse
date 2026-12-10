@@ -89,7 +89,12 @@ export function toOneLine(text: string, max: number = DETAIL_MAX_CHARS): string 
   const collapsed = text.replace(ANSI_ESCAPE, "").replace(CONTROL_OR_SPACE, " ").trim();
   const points = Array.from(collapsed);
   if (points.length <= limit) return collapsed;
-  return points.slice(0, limit - 1).join("").trimEnd() + ELLIPSIS;
+  return (
+    points
+      .slice(0, limit - 1)
+      .join("")
+      .trimEnd() + ELLIPSIS
+  );
 }
 
 function bareWord(text: string, fallback: string): string {
@@ -132,7 +137,11 @@ export function mirrorUserFacingError(source: string, message: string): void {
  * rejected. The headline is built only from `action`; the reason is
  * `describeError(err)`, flattened to one line and capped.
  */
-export function describeFailure(action: FailureAction, err: unknown, opts: FailureOptions = {}): FailureCopy {
+export function describeFailure(
+  action: FailureAction,
+  err: unknown,
+  opts: FailureOptions = {},
+): FailureCopy {
   const verb = bareWord(action.verb, "finish").toLowerCase();
   const object = bareWord(action.object, "that");
   const headline = `Couldn't ${verb} ${object}${object.endsWith(ELLIPSIS) ? "" : "."}`;

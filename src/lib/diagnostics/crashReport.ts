@@ -181,7 +181,8 @@ type Describable = Pick<CrashMarker, "kind" | "recovered">;
 
 /** The dialog's headline for each kind of crash. */
 export function crashHeadline(marker: Describable): string {
-  if (marker.recovered && marker.kind === "panic") return "Waylode recovered from an internal error";
+  if (marker.recovered && marker.kind === "panic")
+    return "Waylode recovered from an internal error";
   switch (marker.kind) {
     case "panic":
       return "Waylode quit unexpectedly";
@@ -218,7 +219,8 @@ export function isQuietCrash(marker: Describable): boolean {
  * else has. The backend refuses the same crashes; the browser path stays open.
  */
 export function postBlockedReason(marker: Pick<CrashMarker, "build" | "build_id">): string | null {
-  if (marker.build === "debug") return "That crash is from a debug build, which does not post reports.";
+  if (marker.build === "debug")
+    return "That crash is from a debug build, which does not post reports.";
   if (marker.build_id.includes("-dirty")) {
     return "That crash is from a build with uncommitted changes, which does not post reports.";
   }
@@ -364,9 +366,16 @@ export function buildReport(view: CrashReportView, options: { includeLogs: boole
 export function withLogs(text: string, view: CrashReportView, include: boolean): string {
   const section = logsSection(view);
   if (include) {
-    return text.includes(section) ? text : truncateUtf8(text.trimEnd() + "\n\n" + section, MAX_BODY_BYTES);
+    return text.includes(section)
+      ? text
+      : truncateUtf8(text.trimEnd() + "\n\n" + section, MAX_BODY_BYTES);
   }
-  return text.includes(section) ? text.replace("\n\n" + section, "").replace(section, "").trimEnd() : text;
+  return text.includes(section)
+    ? text
+        .replace("\n\n" + section, "")
+        .replace(section, "")
+        .trimEnd()
+    : text;
 }
 
 export interface IssuePayload {
@@ -380,10 +389,12 @@ export function payloadProblem(payload: IssuePayload): string | null {
   if (!title) return "The title is empty.";
   if ([...title].length > 256) return "The title is longer than 256 characters.";
   if (TITLE_CONTROLS.test(title)) return "The title contains a line break or control character.";
-  if (FORMAT_CHARS.test(title)) return "The title contains an invisible or text-direction character.";
+  if (FORMAT_CHARS.test(title))
+    return "The title contains an invisible or text-direction character.";
   if (utf8Length(payload.body) > 64 * 1024) return "The report is longer than 64 KiB.";
   if (BODY_CONTROLS.test(payload.body)) return "The report contains a control character.";
-  if (FORMAT_CHARS.test(payload.body)) return "The report contains an invisible or text-direction character.";
+  if (FORMAT_CHARS.test(payload.body))
+    return "The report contains an invisible or text-direction character.";
   if (!payload.body.trim()) return "The report is empty.";
   return null;
 }
@@ -442,7 +453,8 @@ export function buildIssueUrl(
   // The signature and id lines go first: a link is cut from its end, and the
   // lines that find a duplicate must survive the cut.
   const { footer, rest } = splitFooter(outgoingText(view, report));
-  const clean = [...footer, `Similar reports: ${similarReportsUrl(view)}`].join("\n") + "\n\n" + rest;
+  const clean =
+    [...footer, `Similar reports: ${similarReportsUrl(view)}`].join("\n") + "\n\n" + rest;
   const whole = fixed(clean);
   if (whole.length <= budget) return { url: whole, truncated: false };
   const room = budget - fixed("").length - encodedLength(URL_TRUNCATION_NOTE);
@@ -484,13 +496,20 @@ export interface CrashDeps {
  * The crash to offer, or null. When the offer is off nothing is asked of the
  * backend at all, so turning the setting off is not a quiet way of reading it.
  */
-export async function loadPendingCrash(deps: CrashDeps, offerEnabled: boolean): Promise<CrashReportView | null> {
+export async function loadPendingCrash(
+  deps: CrashDeps,
+  offerEnabled: boolean,
+): Promise<CrashReportView | null> {
   if (!offerEnabled) return null;
   return deps.pending();
 }
 
 /** "Don't send" and "Don't ask again for this crash". */
-export async function resolveCrash(deps: CrashDeps, view: CrashReportView, dontAskAgain: boolean): Promise<void> {
+export async function resolveCrash(
+  deps: CrashDeps,
+  view: CrashReportView,
+  dontAskAgain: boolean,
+): Promise<void> {
   await deps.resolve({ signature: view.signature, dontAskAgain });
 }
 
@@ -561,6 +580,10 @@ export function plusOneComment(view: CrashReportView): string {
 }
 
 /** "Add a +1 comment" on one of the issues the duplicate search listed. */
-export async function commentOnIssue(deps: CrashDeps, view: CrashReportView, issueNumber: number): Promise<string> {
+export async function commentOnIssue(
+  deps: CrashDeps,
+  view: CrashReportView,
+  issueNumber: number,
+): Promise<string> {
   return deps.comment({ signature: view.signature, issueNumber, body: plusOneComment(view) });
 }

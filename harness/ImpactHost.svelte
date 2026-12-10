@@ -50,8 +50,9 @@
     <button
       class="gp-btn"
       onclick={() => themeStore.setTheme($themeStore === "dark" ? "light" : "dark")}
-      >Toggle theme</button
     >
+      Toggle theme
+    </button>
   </div>
 
   <div
@@ -64,15 +65,15 @@
       data-impact-header
       class="flex shrink-0 select-none flex-wrap items-center gap-x-2 gap-y-1 border-b border-border/60 bg-surface/60 px-3 py-1.5 font-sans text-xs"
     >
-      <span class="min-w-0 truncate font-medium text-textPrimary"
-        >Sources/ExpanderEngine/Engine/AXContextChecker.swift</span
-      >
+      <span class="min-w-0 truncate font-medium text-textPrimary">
+        Sources/ExpanderEngine/Engine/AXContextChecker.swift
+      </span>
       <span class="shrink-0 rounded bg-warn/15 px-1 font-mono text-[10px] text-warn">M</span>
       <span class="shrink-0 font-mono text-[10px] tabular-nums text-textMuted">+44 −3</span>
       <span class="shrink-0 text-[10px] text-textMuted">77 lines</span>
-      <span class="shrink-0 rounded-full border border-border/70 px-1.5 text-[10px] text-textMuted"
-        >unstaged</span
-      >
+      <span class="shrink-0 rounded-full border border-border/70 px-1.5 text-[10px] text-textMuted">
+        unstaged
+      </span>
       <span
         data-impact-chip
         class="shrink-0 rounded-full border border-accent/30 bg-accent/15 px-2 py-0.5 text-[10px] text-accent"
@@ -110,12 +111,12 @@
                   ? 'bg-emerald-500'
                   : 'bg-amber-500'}"
             ></span>
-            <span class="min-w-0 shrink truncate font-mono text-textSecondary"
-              >{formatPathParts(file.file_path).name}</span
-            >
-            <span class="min-w-0 flex-1 truncate text-right text-textMuted"
-              >{fileGlance(file)}</span
-            >
+            <span class="min-w-0 shrink truncate font-mono text-textSecondary">
+              {formatPathParts(file.file_path).name}
+            </span>
+            <span class="min-w-0 flex-1 truncate text-right text-textMuted">
+              {fileGlance(file)}
+            </span>
           </li>
         {/each}
       </ul>
@@ -144,15 +145,19 @@
           <button
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center rounded-none shadow-none whitespace-nowrap"
-            data-variant="primary">Commit (2)</button
+            data-variant="primary"
           >
+            Commit (2)
+          </button>
           <span class="w-px shrink-0 self-stretch bg-white/40" aria-hidden="true"></span>
           <button
             type="button"
             class="gp-btn rounded-none px-2.5 shadow-none"
             data-variant="primary"
-            aria-label="Ask agent">✦</button
+            aria-label="Ask agent"
           >
+            ✦
+          </button>
         </div>
       </div>
     </div>

@@ -37,8 +37,15 @@
 </script>
 
 <div class="@container flex items-center gap-1.5 min-w-0" data-explorer-open-target>
-  <span class="text-micro text-textMuted shrink-0 @max-[17rem]:hidden" aria-hidden="true">Open in</span>
-  <div class="gp-segmented flex flex-1 min-w-0" data-size="sm" role="group" aria-label="Open clicked files in">
+  <span class="text-micro text-textMuted shrink-0 @max-[17rem]:hidden" aria-hidden="true">
+    Open in
+  </span>
+  <div
+    class="gp-segmented flex flex-1 min-w-0"
+    data-size="sm"
+    role="group"
+    aria-label="Open clicked files in"
+  >
     {#each targets as target (target)}
       {@const Icon = ICONS[target]}
       <button

@@ -12,7 +12,9 @@ import {
 } from "./repoLogoStore";
 import type { LogoBlob } from "./repoLogo";
 
-const PNG = btoa(String.fromCharCode(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d));
+const PNG = btoa(
+  String.fromCharCode(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d),
+);
 
 function memoryStorage(seed: Record<string, string> = {}) {
   const data = new Map(Object.entries(seed));
@@ -35,14 +37,16 @@ interface Harness {
   clock: { now: number };
 }
 
-function harness(options: {
-  files?: Record<string, readonly string[]>;
-  blobs?: Record<string, LogoBlob | "refuse">;
-  listRefused?: boolean;
-  storage?: ReturnType<typeof memoryStorage>;
-  concurrency?: number;
-  clock?: { now: number };
-} = {}): Harness {
+function harness(
+  options: {
+    files?: Record<string, readonly string[]>;
+    blobs?: Record<string, LogoBlob | "refuse">;
+    listRefused?: boolean;
+    storage?: ReturnType<typeof memoryStorage>;
+    concurrency?: number;
+    clock?: { now: number };
+  } = {},
+): Harness {
   const clock = options.clock ?? { now: 1_000_000 };
   const list = vi.fn(async (repoPath: string) => {
     if (options.listRefused) throw new Error("Repository not trusted");
@@ -54,7 +58,13 @@ function harness(options: {
     return answer;
   });
   const storage = options.storage ?? memoryStorage();
-  const deps: RepoLogoDeps = { list, blob, storage, now: () => clock.now, concurrency: options.concurrency };
+  const deps: RepoLogoDeps = {
+    list,
+    blob,
+    storage,
+    now: () => clock.now,
+    concurrency: options.concurrency,
+  };
   return { store: createRepoLogoStore(deps), list, blob, storage, clock };
 }
 
@@ -64,17 +74,27 @@ describe("createRepoLogoStore", () => {
   it("shows the best candidate that draws and remembers which file it was", async () => {
     const h = harness({
       files: { "/r": ["assets/logo.png", "src-tauri/icons/128x128.png", "README.md"] },
-      blobs: { "assets/logo.png": { base64: "bm90IGEgcG5n" }, "src-tauri/icons/128x128.png": { base64: PNG } },
+      blobs: {
+        "assets/logo.png": { base64: "bm90IGEgcG5n" },
+        "src-tauri/icons/128x128.png": { base64: PNG },
+      },
     });
     h.store.request(target);
     await flush();
     const state = get(h.store)[target.key];
     // The logo.png ranks first but is not a PNG; the next candidate wins.
-    expect(state).toMatchObject({ status: "ready", path: "src-tauri/icons/128x128.png", source: "auto" });
+    expect(state).toMatchObject({
+      status: "ready",
+      path: "src-tauri/icons/128x128.png",
+      source: "auto",
+    });
     expect(state.url).toBe(`data:image/png;base64,${PNG}`);
 
     // The next launch reads the remembered file and lists nothing.
-    const again = harness({ storage: h.storage, blobs: { "src-tauri/icons/128x128.png": { base64: PNG } } });
+    const again = harness({
+      storage: h.storage,
+      blobs: { "src-tauri/icons/128x128.png": { base64: PNG } },
+    });
     again.store.request(target);
     await flush();
     expect(again.list).not.toHaveBeenCalled();
@@ -88,7 +108,11 @@ describe("createRepoLogoStore", () => {
     await flush();
     expect(get(h.store)[target.key].status).toBe("none");
 
-    const soon = harness({ storage: h.storage, clock: { now: h.clock.now + 1000 }, files: { "/r": ["logo.svg"] } });
+    const soon = harness({
+      storage: h.storage,
+      clock: { now: h.clock.now + 1000 },
+      files: { "/r": ["logo.svg"] },
+    });
     soon.store.request(target);
     await flush();
     expect(soon.list).not.toHaveBeenCalled();
@@ -143,7 +167,10 @@ describe("createRepoLogoStore", () => {
   });
 
   it("calls every-read-refused unavailable rather than 'no logo'", async () => {
-    const h = harness({ files: { "/r": ["logo.png", "icon.png"] }, blobs: { "logo.png": "refuse", "icon.png": "refuse" } });
+    const h = harness({
+      files: { "/r": ["logo.png", "icon.png"] },
+      blobs: { "logo.png": "refuse", "icon.png": "refuse" },
+    });
     h.store.request(target);
     await flush();
     expect(get(h.store)[target.key].status).toBe("unavailable");
@@ -202,23 +229,41 @@ describe("createRepoLogoStore", () => {
     expect(h.store.choiceFor(target.key)).toEqual({ kind: "initials" });
 
     await h.store.choose(target, { kind: "file", path: "art/mark.png" });
-    expect(get(h.store)[target.key]).toMatchObject({ status: "ready", path: "art/mark.png", source: "file" });
+    expect(get(h.store)[target.key]).toMatchObject({
+      status: "ready",
+      path: "art/mark.png",
+      source: "file",
+    });
     const reloaded = loadRememberedLogos(h.storage).get(target.key);
     expect(reloaded).toMatchObject({ path: "art/mark.png", choice: "file" });
 
     await h.store.choose(target, { kind: "auto" });
-    expect(get(h.store)[target.key]).toMatchObject({ status: "ready", path: "logo.png", source: "auto" });
+    expect(get(h.store)[target.key]).toMatchObject({
+      status: "ready",
+      path: "logo.png",
+      source: "auto",
+    });
     expect(h.store.choiceFor(target.key)).toEqual({ kind: "auto" });
   });
 
   it("falls back to the automatic pick when a chosen file is gone, without losing the choice", async () => {
     const seed = memoryStorage({
-      [REPO_LOGO_STORAGE_KEY]: JSON.stringify([[target.key, { path: "gone.png", at: 1, choice: "file" }]]),
+      [REPO_LOGO_STORAGE_KEY]: JSON.stringify([
+        [target.key, { path: "gone.png", at: 1, choice: "file" }],
+      ]),
     });
-    const h = harness({ storage: seed, files: { "/r": ["logo.png"] }, blobs: { "logo.png": { base64: PNG } } });
+    const h = harness({
+      storage: seed,
+      files: { "/r": ["logo.png"] },
+      blobs: { "logo.png": { base64: PNG } },
+    });
     h.store.request(target);
     await flush();
-    expect(get(h.store)[target.key]).toMatchObject({ status: "ready", path: "logo.png", source: "auto" });
+    expect(get(h.store)[target.key]).toMatchObject({
+      status: "ready",
+      path: "logo.png",
+      source: "auto",
+    });
     expect(h.store.choiceFor(target.key)).toEqual({ kind: "file", path: "gone.png" });
   });
 
@@ -262,7 +307,11 @@ describe("createRepoLogoStore", () => {
   it("offers readable images for a person to choose from", async () => {
     const h = harness({
       files: { "/r": ["logo.png", "docs/screenshot.png", "broken.png", "main.rs"] },
-      blobs: { "logo.png": { base64: PNG }, "docs/screenshot.png": { base64: PNG }, "broken.png": { base64: "AAAA" } },
+      blobs: {
+        "logo.png": { base64: PNG },
+        "docs/screenshot.png": { base64: PNG },
+        "broken.png": { base64: "AAAA" },
+      },
     });
     const found = await h.store.candidates(target);
     expect(found.map((c) => c.path)).toEqual(["logo.png", "docs/screenshot.png"]);
@@ -271,7 +320,10 @@ describe("createRepoLogoStore", () => {
 
 describe("browsing a repository's images", () => {
   it("lists every image from the same listing the picker reads", async () => {
-    const h = harness({ files: { "/r": ["logo.png", "tests/a.png", "main.rs"] }, blobs: { "logo.png": { base64: PNG } } });
+    const h = harness({
+      files: { "/r": ["logo.png", "tests/a.png", "main.rs"] },
+      blobs: { "logo.png": { base64: PNG } },
+    });
     await h.store.candidates(target);
     const list = await h.store.images(target);
     expect(list).toEqual({ paths: ["logo.png", "tests/a.png"], total: 2 });
@@ -290,7 +342,12 @@ describe("browsing a repository's images", () => {
 
   it("previews an image once, null for one that is not drawable, and rejects a refused read", async () => {
     const h = harness({
-      blobs: { "logo.png": { base64: PNG }, "fake.png": { base64: "AAAA" }, "huge.svg": { text: "x" }, "gone.png": "refuse" },
+      blobs: {
+        "logo.png": { base64: PNG },
+        "fake.png": { base64: "AAAA" },
+        "huge.svg": { text: "x" },
+        "gone.png": "refuse",
+      },
     });
     expect(await h.store.preview(target, "logo.png")).toMatch(/^data:image\/png;base64,/);
     expect(await h.store.preview(target, "logo.png")).toMatch(/^data:image\/png;base64,/);
@@ -331,12 +388,25 @@ describe("browsing a repository's images", () => {
       await flush();
     }
     expect(peak).toBe(3);
-    expect(await Promise.all(reads)).toEqual(["ok", "ok", "ok", "ok", "ok", "rejected", "rejected", "rejected"]);
+    expect(await Promise.all(reads)).toEqual([
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "rejected",
+      "rejected",
+      "rejected",
+    ]);
     expect(h.blob).toHaveBeenCalledTimes(5);
   });
 
   it("does not hold up the tabs' own lookups while thumbnails load", async () => {
-    const h = harness({ files: { "/r": ["logo.png"] }, blobs: { "logo.png": { base64: PNG } }, concurrency: 1 });
+    const h = harness({
+      files: { "/r": ["logo.png"] },
+      blobs: { "logo.png": { base64: PNG } },
+      concurrency: 1,
+    });
     const stall: (() => void)[] = [];
     h.blob.mockImplementation(async (_repo: string, path: string) => {
       if (path.startsWith("slow")) await new Promise<void>((release) => stall.push(release));
@@ -350,12 +420,14 @@ describe("browsing a repository's images", () => {
   });
 
   it("bounds the thumbnails it holds by size and lets a closed browser release them", async () => {
-    const big = (n: number) => btoa(String.fromCharCode(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a) + "x".repeat(n));
+    const big = (n: number) =>
+      btoa(String.fromCharCode(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a) + "x".repeat(n));
     // ~300 KiB of base64 each, so 60 of them exceed MAX_PREVIEW_CHARS.
     const blobs: Record<string, LogoBlob> = {};
     for (let i = 0; i < 60; i++) blobs[`shot${i}.png`] = { base64: big(225 * 1024) };
     const h = harness({ blobs });
-    for (let i = 0; i < 60; i++) expect(await h.store.preview(target, `shot${i}.png`)).not.toBeNull();
+    for (let i = 0; i < 60; i++)
+      expect(await h.store.preview(target, `shot${i}.png`)).not.toBeNull();
     const held = h.store.previewFootprint();
     expect(held.chars).toBeLessThanOrEqual(MAX_PREVIEW_CHARS);
     expect(held.count).toBeLessThan(60);
@@ -407,7 +479,11 @@ describe("browsing a repository's images", () => {
       blobs: { "logo.png": { base64: PNG }, "art/mark.png": { base64: PNG } },
     });
     await h.store.choose(target, { kind: "file", path: "art/mark.png" });
-    expect(get(h.store)[target.key]).toMatchObject({ status: "ready", path: "art/mark.png", source: "file" });
+    expect(get(h.store)[target.key]).toMatchObject({
+      status: "ready",
+      path: "art/mark.png",
+      source: "file",
+    });
     expect(h.store.choiceFor(target.key)).toEqual({ kind: "file", path: "art/mark.png" });
   });
 });
@@ -431,7 +507,7 @@ describe("loadRememberedLogos", () => {
   });
 
   it("reads an object-shaped or unparsable store as empty", () => {
-    expect(loadRememberedLogos(memoryStorage({ [REPO_LOGO_STORAGE_KEY]: "{\"a\":1}" })).size).toBe(0);
+    expect(loadRememberedLogos(memoryStorage({ [REPO_LOGO_STORAGE_KEY]: '{"a":1}' })).size).toBe(0);
     expect(loadRememberedLogos(memoryStorage({ [REPO_LOGO_STORAGE_KEY]: "{" })).size).toBe(0);
     expect(loadRememberedLogos(null).size).toBe(0);
   });

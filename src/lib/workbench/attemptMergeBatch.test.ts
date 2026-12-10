@@ -76,9 +76,27 @@ describe("mergeVerifiedAttemptBatch", () => {
       }
       if (cmd === "cmd_list_worktrees") {
         return [
-          entry({ path: "/work/repo", head: "main0", branch: "main", is_main: true, dirty_files: 0 }),
-          entry({ path: WT_A, head: "headA", branch: "gitpulse/a", is_main: false, dirty_files: 0 }),
-          entry({ path: WT_B, head: "headB", branch: "gitpulse/b", is_main: false, dirty_files: 0 }),
+          entry({
+            path: "/work/repo",
+            head: "main0",
+            branch: "main",
+            is_main: true,
+            dirty_files: 0,
+          }),
+          entry({
+            path: WT_A,
+            head: "headA",
+            branch: "gitpulse/a",
+            is_main: false,
+            dirty_files: 0,
+          }),
+          entry({
+            path: WT_B,
+            head: "headB",
+            branch: "gitpulse/b",
+            is_main: false,
+            dirty_files: 0,
+          }),
         ];
       }
       if (cmd === "cmd_worktree_merge_batch") {
@@ -136,10 +154,23 @@ describe("mergeVerifiedAttemptBatch", () => {
       throw new Error(`unexpected ${cmd}`);
     });
 
-    repoState.set({ openTabs: [{ id: "tab-a", path: WT_A }, { id: "tab-b", path: WT_B }] });
+    repoState.set({
+      openTabs: [
+        { id: "tab-a", path: WT_A },
+        { id: "tab-b", path: WT_B },
+      ],
+    });
     const results = await mergeVerifiedAttemptBatch([
-      { run: { id: "r1", cwd: WT_A, state: "exited", expires_at: 0 }, expectedHead: "headA", taskId: "t1" },
-      { run: { id: "r2", cwd: WT_B, state: "exited", expires_at: 0 }, expectedHead: "headB", taskId: "t2" },
+      {
+        run: { id: "r1", cwd: WT_A, state: "exited", expires_at: 0 },
+        expectedHead: "headA",
+        taskId: "t1",
+      },
+      {
+        run: { id: "r2", cwd: WT_B, state: "exited", expires_at: 0 },
+        expectedHead: "headB",
+        taskId: "t2",
+      },
     ]);
 
     expect(results[0]).toEqual({
@@ -154,7 +185,9 @@ describe("mergeVerifiedAttemptBatch", () => {
     expect(results[1].ok).toBe(false);
     if (!results[1].ok) {
       expect(results[1].cause).toBeInstanceOf(MergeTeardownFailure);
-      expect((results[1].cause as InstanceType<typeof MergeTeardownFailure>).failure.code).toBe("conflict");
+      expect((results[1].cause as InstanceType<typeof MergeTeardownFailure>).failure.code).toBe(
+        "conflict",
+      );
     }
     expect(closeTab).toHaveBeenCalledTimes(1);
     expect(closeTab).toHaveBeenCalledWith("tab-a");
@@ -192,8 +225,20 @@ describe("mergeVerifiedAttemptBatch", () => {
       }
       if (cmd === "cmd_list_worktrees") {
         return [
-          entry({ path: "/work/repo", head: "main0", branch: "main", is_main: true, dirty_files: 0 }),
-          entry({ path: WT_A, head: "headA", branch: "gitpulse/a", is_main: false, dirty_files: 0 }),
+          entry({
+            path: "/work/repo",
+            head: "main0",
+            branch: "main",
+            is_main: true,
+            dirty_files: 0,
+          }),
+          entry({
+            path: WT_A,
+            head: "headA",
+            branch: "gitpulse/a",
+            is_main: false,
+            dirty_files: 0,
+          }),
         ];
       }
       if (cmd === "cmd_worktree_merge_teardown") {
@@ -219,7 +264,11 @@ describe("mergeVerifiedAttemptBatch", () => {
     });
 
     const single = await mergeVerifiedAttemptBatch([
-      { run: { id: "r1", cwd: WT_A, state: "exited", expires_at: 0 }, expectedHead: "headA", taskId: "t1" },
+      {
+        run: { id: "r1", cwd: WT_A, state: "exited", expires_at: 0 },
+        expectedHead: "headA",
+        taskId: "t1",
+      },
     ]);
     expect(single).toHaveLength(1);
     expect(single[0].ok).toBe(true);

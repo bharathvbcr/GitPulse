@@ -126,7 +126,7 @@ function firstOffsetAtLeast(offsets: readonly number[], value: number): number {
 export function clampScrollTopToOffsets(
   scrollTop: number,
   offsets: readonly number[],
-  viewportHeight: number
+  viewportHeight: number,
 ): number {
   if (!Number.isFinite(scrollTop)) return 0;
   const safeScrollTop = Math.max(0, scrollTop);
@@ -156,7 +156,7 @@ export function windowFromOffsets(
   scrollTop: number,
   viewportHeight: number,
   offsets: readonly number[],
-  overscan: number
+  overscan: number,
 ): RowWindow {
   const total = rowCount(offsets);
   if (total <= 0) return { start: 0, end: 0 };
@@ -216,7 +216,7 @@ export function scrollOffsetToReveal(
   index: number,
   scrollTop: number,
   viewportHeight: number,
-  inset = 0
+  inset = 0,
 ): number | null {
   if (!Number.isInteger(index) || index < 0 || index >= rowCount(offsets)) return null;
   if (!Number.isFinite(scrollTop) || !Number.isFinite(viewportHeight) || viewportHeight <= 0) {
@@ -242,7 +242,7 @@ export function scrollOffsetToReveal(
 export function scrollOffsetToCenter(
   offsets: readonly number[],
   index: number,
-  viewportHeight: number
+  viewportHeight: number,
 ): number {
   const top = rowTop(offsets, index);
   const bias = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight / 3 : 0;

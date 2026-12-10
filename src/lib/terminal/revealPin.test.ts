@@ -3,7 +3,12 @@ import { createRevealPin, REVEAL_PIN_MS } from "./revealPin";
 
 function pin() {
   let t = 1000;
-  return { pin: createRevealPin(() => t), advance: (ms: number) => { t += ms; } };
+  return {
+    pin: createRevealPin(() => t),
+    advance: (ms: number) => {
+      t += ms;
+    },
+  };
 }
 
 describe("createRevealPin", () => {

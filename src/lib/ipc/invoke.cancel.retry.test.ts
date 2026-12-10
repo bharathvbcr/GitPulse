@@ -14,7 +14,12 @@ const CANCELLATION = { kind: "read_cancelled", message: "git read cancelled: its
 const DEFERRED = { kind: "deferred_under_load", message: "git log deferred under load after 1s" };
 
 function backend() {
-  const pending: Array<{ cmd: string; args: Record<string, unknown> | undefined; answer: (value: unknown) => void; fail: (error: unknown) => void }> = [];
+  const pending: Array<{
+    cmd: string;
+    args: Record<string, unknown> | undefined;
+    answer: (value: unknown) => void;
+    fail: (error: unknown) => void;
+  }> = [];
   const naps: Array<() => void> = [];
   const raw = (cmd: string, args?: Record<string, unknown>) =>
     new Promise<unknown>((answer, fail) => {
@@ -64,7 +69,11 @@ for (const [cmd, args] of [
       await settle();
       expect(b.cancels().map((call) => call.args)).toEqual([{ requestId: retried }]);
       // 3. The user clicks back before the attempt answers.
-      const returning = b.invoke<string>(cmd, { ...args }, { signal: new AbortController().signal });
+      const returning = b.invoke<string>(
+        cmd,
+        { ...args },
+        { signal: new AbortController().signal },
+      );
       await settle();
       b.sent(cmd)[1].fail(CANCELLATION);
       await settle();
@@ -87,7 +96,11 @@ for (const [cmd, args] of [
       await settle();
       expect(b.cancels()).toHaveLength(1);
       // A caller wanting the same read arrives, then the backoff ends.
-      const returning = b.invoke<string>(cmd, { ...args }, { signal: new AbortController().signal });
+      const returning = b.invoke<string>(
+        cmd,
+        { ...args },
+        { signal: new AbortController().signal },
+      );
       await settle();
       for (const wake of b.naps) wake();
       await settle();

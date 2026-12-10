@@ -23,7 +23,9 @@ describe("FileTreeColumn source contract", () => {
   });
 
   it("double-click resets to the old w-72 unless the pointer just dragged", () => {
-    expect(source).toContain("fileTreeColumn.setWidth(FILE_TREE_DEFAULT_WIDTH, paneWidth, reserve)");
+    expect(source).toContain(
+      "fileTreeColumn.setWidth(FILE_TREE_DEFAULT_WIDTH, paneWidth, reserve)",
+    );
     expect(source).toContain("if (Date.now() - lastDragEndAt <= 250) return;");
     expect(source).toContain("if (moved) {");
     expect(source).toContain("lastDragEndAt = Date.now();");

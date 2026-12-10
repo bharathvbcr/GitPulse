@@ -14,12 +14,7 @@
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { fade, scale } from "svelte/transition";
-  import {
-    backdropFade,
-    backdropFadeOut,
-    cardScale,
-    cardScaleOut,
-  } from "../ui/transitions";
+  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import {
     deadbranchListBackups,
     deadbranchScan,
@@ -30,10 +25,7 @@
     preselectMerged,
     severityBadge,
   } from "../branches/deadbranch";
-  import type {
-    DeadbranchBackupInfo,
-    DeadbranchScanResult,
-  } from "../branches/types";
+  import type { DeadbranchBackupInfo, DeadbranchScanResult } from "../branches/types";
   import {
     AlertCircle,
     Archive,
@@ -99,7 +91,9 @@
   /** `owner` when it is still the repository in front; otherwise says so and returns null. */
   function liveTarget(owner: MutationTarget | null, what: string): MutationTarget | null {
     if (owner && repoStore.targetIsActive(owner)) return owner;
-    toastStore.error(`${what}: the repository changed since this list was read. Rescan, then try again.`);
+    toastStore.error(
+      `${what}: the repository changed since this list was read. Rescan, then try again.`,
+    );
     return null;
   }
 
@@ -110,21 +104,21 @@
    * showing) is for the list on screen, and the list now is another's.
    * Returns true when the caller should go on and draw the banner.
    */
-  function showsHere(owner: MutationTarget, message: string, backupPath: string | null | undefined): boolean {
+  function showsHere(
+    owner: MutationTarget,
+    message: string,
+    backupPath: string | null | undefined,
+  ): boolean {
     if (repoStore.targetIsActive(owner)) return true;
-    toastStore.info(`${displayName(owner.path)}: ${message}${backupPath ? ` Backup: ${backupPath}` : ""}`);
+    toastStore.info(
+      `${displayName(owner.path)}: ${message}${backupPath ? ` Backup: ${backupPath}` : ""}`,
+    );
     return false;
   }
 
   const displayedBranches = $derived.by(() => {
     if (!scanResult) return [];
-    return filterStaleBranches(
-      scanResult.branches,
-      query,
-      minDays,
-      mergedOnly,
-      localOnly,
-    );
+    return filterStaleBranches(scanResult.branches, query, minDays, mergedOnly, localOnly);
   });
 
   const selectableBranches = $derived(
@@ -132,8 +126,7 @@
   );
 
   const allSelected = $derived(
-    selectableBranches.length > 0 &&
-      selectableBranches.every((b) => selectedRefs.has(b.full_ref)),
+    selectableBranches.length > 0 && selectableBranches.every((b) => selectedRefs.has(b.full_ref)),
   );
 
   async function runScan() {
@@ -249,7 +242,12 @@
     const branchesToClean = Array.from(selectedRefs);
 
     try {
-      const outcome = await repoStore.deadbranchClean(branchesToClean, forceDelete, createBackup, target);
+      const outcome = await repoStore.deadbranchClean(
+        branchesToClean,
+        forceDelete,
+        createBackup,
+        target,
+      );
       const res = outcome.output;
       if (!reportFailure(outcome, "Couldn't clean the branches") || !res) return;
       if (!showsHere(target, res.message, res.backup_path)) return;
@@ -338,12 +336,16 @@
             <Trash2 size={16} />
           </div>
           <div>
-            <h2 id="deadbranch-title" class="text-sm font-semibold text-textPrimary flex items-center gap-2">
+            <h2
+              id="deadbranch-title"
+              class="text-sm font-semibold text-textPrimary flex items-center gap-2"
+            >
               Clean stale branches
               <span class="gp-chip font-mono" data-tone="accent">deadbranch</span>
             </h2>
             <p class="text-xs text-textMuted mt-0.5">
-              Safely identify and remove stale or merged Git branches with automatic backups and squash-merge detection.
+              Safely identify and remove stale or merged Git branches with automatic backups and
+              squash-merge detection.
             </p>
           </div>
         </div>
@@ -391,7 +393,7 @@
           role={actionBanner.kind === "ok" ? "status" : "alert"}
         >
           <div class="flex items-center gap-2">
-            {#if actionBanner.kind === 'ok'}
+            {#if actionBanner.kind === "ok"}
               <Check size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
             {:else}
               <AlertCircle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
@@ -417,27 +419,39 @@
         <div class="grid grid-cols-4 gap-3 px-6 py-3 bg-surface text-xs shrink-0">
           <div class="flex flex-col">
             <span class="gp-label">Branches scanned</span>
-            <span class="text-base font-semibold text-textPrimary mt-0.5">{scanResult?.total_scanned ?? "—"}</span>
+            <span class="text-base font-semibold text-textPrimary mt-0.5">
+              {scanResult?.total_scanned ?? "—"}
+            </span>
           </div>
           <div class="flex flex-col">
             <span class="gp-label">Stale (&gt;{minDays}d)</span>
-            <span class="text-base font-semibold text-warn mt-0.5">{scanResult?.stale_count ?? "—"}</span>
+            <span class="text-base font-semibold text-warn mt-0.5">
+              {scanResult?.stale_count ?? "—"}
+            </span>
           </div>
           <div class="flex flex-col">
             <span class="gp-label">Total merged</span>
-            <span class="text-base font-semibold text-ok mt-0.5">{scanResult?.merged_count ?? "—"}</span>
+            <span class="text-base font-semibold text-ok mt-0.5">
+              {scanResult?.merged_count ?? "—"}
+            </span>
           </div>
           <div class="flex flex-col">
             <span class="gp-label flex items-center gap-1">
               Squash-merged
-              <span class="text-micro text-accent font-mono" title="Detected via git merge-tree">merge-tree</span>
+              <span class="text-micro text-accent font-mono" title="Detected via git merge-tree">
+                merge-tree
+              </span>
             </span>
-            <span class="text-base font-semibold text-ok mt-0.5">{scanResult?.squash_merged_count ?? "—"}</span>
+            <span class="text-base font-semibold text-ok mt-0.5">
+              {scanResult?.squash_merged_count ?? "—"}
+            </span>
           </div>
         </div>
 
         <!-- Filter Controls -->
-        <div class="px-6 py-3 bg-surfaceSecondary/20 flex flex-wrap items-center gap-4 text-xs shrink-0">
+        <div
+          class="px-6 py-3 bg-surfaceSecondary/20 flex flex-wrap items-center gap-4 text-xs shrink-0"
+        >
           <!-- Search input -->
           <div class="relative flex-1 min-w-44">
             <Search size={13} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted" />
@@ -475,7 +489,9 @@
             }}
           />
 
-          <span title="Use git merge-tree to check if changes were incorporated via GitHub/GitLab squash merge">
+          <span
+            title="Use git merge-tree to check if changes were incorporated via GitHub/GitLab squash merge"
+          >
             <Checkbox
               label="Check squash-merges"
               checked={checkSquash}
@@ -512,15 +528,30 @@
           {#if loading}
             <div class="p-6" aria-busy="true">
               <Skeleton variant="tree-row" count={5} />
-              <p class="mt-3 text-center text-xs text-textMuted">Scanning branches and squash-merges…</p>
+              <p class="mt-3 text-center text-xs text-textMuted">
+                Scanning branches and squash-merges…
+              </p>
             </div>
           {:else if !scanResult && actionBanner}
             <!-- A scan that could not run is not a clean repository: say it could not be determined. -->
             <div class="p-6">
-              <div class="gp-notice mx-0! mt-0! flex items-center gap-2" data-tone="unknown" role="status">
+              <div
+                class="gp-notice mx-0! mt-0! flex items-center gap-2"
+                data-tone="unknown"
+                role="status"
+              >
                 <AlertCircle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
-                <span class="min-w-0 flex-1">Couldn't scan branches, so none is shown as stale or clean.</span>
-                <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void runScan()}>Rescan</button>
+                <span class="min-w-0 flex-1">
+                  Couldn't scan branches, so none is shown as stale or clean.
+                </span>
+                <button
+                  type="button"
+                  class="gp-btn shrink-0"
+                  data-size="sm"
+                  onclick={() => void runScan()}
+                >
+                  Rescan
+                </button>
               </div>
             </div>
           {:else if displayedBranches.length === 0}
@@ -553,7 +584,9 @@
               {@const disabled = branch.is_protected || branch.is_current_or_worktree}
 
               <div
-                class="px-6 py-2.5 flex items-center gap-3 text-xs hover:bg-surfaceHover/50 transition-colors {disabled ? 'opacity-50 bg-surfaceSecondary/40' : ''}"
+                class="px-6 py-2.5 flex items-center gap-3 text-xs hover:bg-surfaceHover/50 transition-colors {disabled
+                  ? 'opacity-50 bg-surfaceSecondary/40'
+                  : ''}"
               >
                 <Checkbox
                   checked={isSelected}
@@ -587,7 +620,11 @@
                 <!-- Merge Status Column -->
                 <div class="w-32 shrink-0 flex items-center gap-1.5">
                   {#if branch.merged_by_tree}
-                    <span class="gp-chip" data-tone="ok" title="All changes incorporated into trunk via squash/rebase merge">
+                    <span
+                      class="gp-chip"
+                      data-tone="ok"
+                      title="All changes incorporated into trunk via squash/rebase merge"
+                    >
                       <GitMerge size={10} />
                       Squash-merged
                     </span>
@@ -597,12 +634,14 @@
                       Merged
                     </span>
                   {:else}
-                    <span class="gp-chip" data-tone="warn">
-                      Unmerged
-                    </span>
+                    <span class="gp-chip" data-tone="warn"> Unmerged </span>
                   {/if}
                   {#if branch.upstream_gone && !branch.is_merged}
-                    <span class="gp-chip" data-tone="danger" title="The upstream was deleted, but nothing shows this branch's commits reached the default branch">
+                    <span
+                      class="gp-chip"
+                      data-tone="danger"
+                      title="The upstream was deleted, but nothing shows this branch's commits reached the default branch"
+                    >
                       Upstream gone
                     </span>
                   {/if}
@@ -610,7 +649,9 @@
 
                 <!-- Age Column -->
                 <div class="w-28 shrink-0 flex items-center gap-1.5">
-                  <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-micro font-medium {badge.bgClass} {badge.textClass} {badge.borderClass}">
+                  <span
+                    class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-micro font-medium {badge.bgClass} {badge.textClass} {badge.borderClass}"
+                  >
                     <Clock size={10} />
                     {formatBranchAge(branch.age_days)}
                   </span>
@@ -626,7 +667,9 @@
         </div>
 
         <!-- Footer / Clean Execution Bar -->
-        <div class="px-6 py-4 bg-surfaceSecondary/40 flex items-center justify-between gap-4 text-xs shrink-0">
+        <div
+          class="px-6 py-4 bg-surfaceSecondary/40 flex items-center justify-between gap-4 text-xs shrink-0"
+        >
           <div class="flex items-center gap-4">
             <Checkbox
               label="Create backup file before deletion"
@@ -656,21 +699,33 @@
               disabled={selectedRefs.size === 0 || actionInProgress}
             >
               <Trash2 size={13} />
-              <span>{actionInProgress ? "Cleaning…" : `Clean selected (${selectedRefs.size})`}</span>
+              <span>
+                {actionInProgress ? "Cleaning…" : `Clean selected (${selectedRefs.size})`}
+              </span>
             </button>
           </div>
         </div>
-
       {:else}
         <!-- Backups List View -->
         <div class="flex-1 overflow-y-auto min-h-72 p-6 flex flex-col gap-1">
           {#if backupsError}
-            <div role="alert" class="gp-notice mx-0! mt-0! flex flex-col items-center justify-center gap-2 py-8 text-center" data-tone="unknown">
+            <div
+              role="alert"
+              class="gp-notice mx-0! mt-0! flex flex-col items-center justify-center gap-2 py-8 text-center"
+              data-tone="unknown"
+            >
               <AlertCircle size={24} style="color: var(--gp-notice-ink)" aria-hidden="true" />
               <p class="text-sm font-medium text-textPrimary">Couldn't read branch backups.</p>
               <p class="text-xs text-textMuted break-words max-w-md">{backupsError}</p>
-              <button type="button" class="gp-btn mt-1" data-size="sm" disabled={backupsLoading} onclick={() => void loadBackups()}>
-                <RefreshCw size={12} class={backupsLoading ? "animate-spin" : ""} /> {backupsLoading ? "Trying again…" : "Try again"}
+              <button
+                type="button"
+                class="gp-btn mt-1"
+                data-size="sm"
+                disabled={backupsLoading}
+                onclick={() => void loadBackups()}
+              >
+                <RefreshCw size={12} class={backupsLoading ? "animate-spin" : ""} />
+                {backupsLoading ? "Trying again…" : "Try again"}
               </button>
             </div>
           {:else if backups.length === 0}
@@ -683,13 +738,17 @@
           {:else}
             <div class="mb-4">
               <h3 class="text-xs font-semibold text-textPrimary">Saved branch backups</h3>
-              <p class="text-meta text-textMuted">Backups contain exact branch tips and SHAs for instant restoration.</p>
+              <p class="text-meta text-textMuted">
+                Backups contain exact branch tips and SHAs for instant restoration.
+              </p>
             </div>
 
             {#each backups as b (b.path)}
               <div class="py-3 flex items-center justify-between gap-4">
                 <div class="flex items-center gap-3 min-w-0">
-                  <div class="w-8 h-8 rounded-lg bg-surfaceHover flex items-center justify-center text-accent shrink-0">
+                  <div
+                    class="w-8 h-8 rounded-lg bg-surfaceHover flex items-center justify-center text-accent shrink-0"
+                  >
                     <Archive size={14} />
                   </div>
                   <div class="min-w-0">
@@ -700,7 +759,8 @@
                       </span>
                     </p>
                     <p class="text-meta text-textMuted truncate mt-0.5">
-                      Created {formatBackupTimestamp(b.timestamp)} · <span class="font-mono">{b.path}</span>
+                      Created {formatBackupTimestamp(b.timestamp)} ·
+                      <span class="font-mono">{b.path}</span>
                     </p>
                   </div>
                 </div>

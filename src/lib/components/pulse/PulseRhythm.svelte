@@ -29,11 +29,15 @@
       <Zap size={14} class="text-accent shrink-0" />
     </div>
     <div class="flex items-baseline gap-1.5 mt-1">
-      <span class="text-display font-semibold tracking-tight text-textPrimary">{rhythm.currentStreak}</span>
-      <span class="text-xs text-textMuted font-normal">day{rhythm.currentStreak === 1 ? '' : 's'}</span>
+      <span class="text-display font-semibold tracking-tight text-textPrimary">
+        {rhythm.currentStreak}
+      </span>
+      <span class="text-xs text-textMuted font-normal">
+        day{rhythm.currentStreak === 1 ? "" : "s"}
+      </span>
     </div>
     <div class="text-micro text-textMuted mt-1 truncate">
-      {rhythm.currentStreak > 0 ? 'Consecutive active days' : 'No commits today or yesterday'}
+      {rhythm.currentStreak > 0 ? "Consecutive active days" : "No commits today or yesterday"}
     </div>
   </div>
 
@@ -44,12 +48,14 @@
       <Flame size={14} class="text-accent shrink-0" />
     </div>
     <div class="flex items-baseline gap-1.5 mt-1">
-      <span class="text-display font-semibold tracking-tight text-textPrimary">{rhythm.longestStreak}</span>
-      <span class="text-xs text-textMuted font-normal">day{rhythm.longestStreak === 1 ? '' : 's'}</span>
+      <span class="text-display font-semibold tracking-tight text-textPrimary">
+        {rhythm.longestStreak}
+      </span>
+      <span class="text-xs text-textMuted font-normal">
+        day{rhythm.longestStreak === 1 ? "" : "s"}
+      </span>
     </div>
-    <div class="text-micro text-textMuted mt-1 truncate">
-      Peak continuous cadence
-    </div>
+    <div class="text-micro text-textMuted mt-1 truncate">Peak continuous cadence</div>
   </div>
 
   <!-- Active in 90 Days -->
@@ -59,7 +65,9 @@
       <Calendar size={14} class="text-accent shrink-0" />
     </div>
     <div class="flex items-baseline gap-1.5 mt-1">
-      <span class="text-display font-semibold tracking-tight text-textPrimary">{rhythm.activeDaysInWindow}</span>
+      <span class="text-display font-semibold tracking-tight text-textPrimary">
+        {rhythm.activeDaysInWindow}
+      </span>
       <span class="text-xs text-textMuted font-normal">of {rhythm.totalDaysInWindow} days</span>
     </div>
     <div class="text-micro text-textMuted mt-1 flex items-center justify-between">
@@ -77,16 +85,19 @@
       <Hourglass size={14} class="text-textMuted shrink-0" />
     </div>
     <div class="flex items-baseline gap-1.5 mt-1">
-      <span class="text-display font-semibold tracking-tight text-textPrimary">{rhythm.longestInactiveGap}</span>
-      <span class="text-xs text-textMuted font-normal">day{rhythm.longestInactiveGap === 1 ? '' : 's'}</span>
+      <span class="text-display font-semibold tracking-tight text-textPrimary">
+        {rhythm.longestInactiveGap}
+      </span>
+      <span class="text-xs text-textMuted font-normal">
+        day{rhythm.longestInactiveGap === 1 ? "" : "s"}
+      </span>
     </div>
-    <div class="text-micro text-textMuted mt-1 truncate">
-      Quiet stretch in the last 90 days
-    </div>
+    <div class="text-micro text-textMuted mt-1 truncate">Quiet stretch in the last 90 days</div>
   </div>
 </div>
 {#if truncated}
   <p class="text-meta text-textMuted -mt-1">
-    Streak and gap are computed from the scanned window. Older history exists and is not shown as a longer gap.
+    Streak and gap are computed from the scanned window. Older history exists and is not shown as a
+    longer gap.
   </p>
 {/if}

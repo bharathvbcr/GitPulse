@@ -48,13 +48,25 @@
     class?: string;
   }
 
-  let { title, description, level = 2, leading, meta, actions, toolbar, descriptionTestId, class: className = "" }: Props = $props();
+  let {
+    title,
+    description,
+    level = 2,
+    leading,
+    meta,
+    actions,
+    toolbar,
+    descriptionTestId,
+    class: className = "",
+  }: Props = $props();
 </script>
 
 <header
   class={["gp-header", className]}
   data-page-header
-  style="height: auto; min-height: var(--gp-header-h); flex-wrap: wrap; row-gap: var(--gp-space-1);{toolbar ? ' padding-top: var(--gp-space-2);' : ''}"
+  style="height: auto; min-height: var(--gp-header-h); flex-wrap: wrap; row-gap: var(--gp-space-1);{toolbar
+    ? ' padding-top: var(--gp-space-2);'
+    : ''}"
 >
   {@render leading?.()}
   {#if level === 1}
@@ -64,12 +76,29 @@
   {/if}
   {@render meta?.()}
   {#if description}
-    <p class="m-0 min-w-0 flex-1 truncate text-meta text-textMuted" data-page-header-description data-testid={descriptionTestId} title={description}>{description}</p>
+    <p
+      class="m-0 min-w-0 flex-1 truncate text-meta text-textMuted"
+      data-page-header-description
+      data-testid={descriptionTestId}
+      title={description}
+    >
+      {description}
+    </p>
   {/if}
   {#if actions}
-    <div class="gp-header-actions" style="flex-shrink: 1; min-width: 0; flex-wrap: wrap; justify-content: flex-end;">{@render actions()}</div>
+    <div
+      class="gp-header-actions"
+      style="flex-shrink: 1; min-width: 0; flex-wrap: wrap; justify-content: flex-end;"
+    >
+      {@render actions()}
+    </div>
   {/if}
   {#if toolbar}
-    <div data-page-header-toolbar style="flex-basis: 100%; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--gp-space-1) var(--gp-space-3); padding-bottom: var(--gp-space-2);">{@render toolbar()}</div>
+    <div
+      data-page-header-toolbar
+      style="flex-basis: 100%; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--gp-space-1) var(--gp-space-3); padding-bottom: var(--gp-space-2);"
+    >
+      {@render toolbar()}
+    </div>
   {/if}
 </header>

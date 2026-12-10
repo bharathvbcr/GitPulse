@@ -11,7 +11,14 @@ vi.mock("./client", async (orig) => {
   const actual = await orig<typeof import("./client")>();
   return {
     ...actual,
-    registerRepository: vi.fn(async () => ({ id: "repo1", revision: 1, updated_at: 1, name: "r", identity_key: "k", remote_url: null })),
+    registerRepository: vi.fn(async () => ({
+      id: "repo1",
+      revision: 1,
+      updated_at: 1,
+      name: "r",
+      identity_key: "k",
+      remote_url: null,
+    })),
     putTask: vi.fn(async (input: Record<string, unknown>) => {
       puts.push(input);
       return { ...input, revision: 1 };
@@ -19,12 +26,26 @@ vi.mock("./client", async (orig) => {
   };
 });
 
-const issues = [{ number: 1, title: "Existing issue", url: "https://example.invalid/1", labels: [], state: "OPEN", author: "a", created_at: "", updated_at: "", body: "" }];
+const issues = [
+  {
+    number: 1,
+    title: "Existing issue",
+    url: "https://example.invalid/1",
+    labels: [],
+    state: "OPEN",
+    author: "a",
+    created_at: "",
+    updated_at: "",
+    body: "",
+  },
+];
 
 describe("ft-038e6ba5 batch issue import with an unread task catalog", () => {
   it("refuses, writing nothing, while the catalog is unread (null)", async () => {
     const { batchCreateTasksFromIssues, TASK_CATALOG_UNREAD_MESSAGE } = await import("./issueTask");
-    await expect(batchCreateTasksFromIssues(issues as never, "/r", null)).rejects.toThrow(TASK_CATALOG_UNREAD_MESSAGE);
+    await expect(batchCreateTasksFromIssues(issues as never, "/r", null)).rejects.toThrow(
+      TASK_CATALOG_UNREAD_MESSAGE,
+    );
     expect(puts.length, "items.put calls for an unreadable catalog").toBe(0);
   });
 
@@ -36,10 +57,15 @@ describe("ft-038e6ba5 batch issue import with an unread task catalog", () => {
 });
 
 describe("IssueTaskActions keeps an unread catalog distinct from an empty one", () => {
-  const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "components", "IssueTaskActions.svelte"), "utf8");
+  const source = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "..", "components", "IssueTaskActions.svelte"),
+    "utf8",
+  );
   it("types the catalog as nullable and clears it on a failed read", () => {
     expect(source).toContain("let repoTasks = $state<TaskCard[] | null>(null);");
-    expect(source).toMatch(/catch \(err\) \{[^}]*repoTasks = null;\s*repoTasksError = failure\("read", "the task list", err\);/s);
+    expect(source).toMatch(
+      /catch \(err\) \{[^}]*repoTasks = null;\s*repoTasksError = failure\("read", "the task list", err\);/s,
+    );
     expect(source).not.toMatch(/repoTasks = \[\];/);
   });
   it("gates single and batch import on a known catalog and offers a retry", () => {

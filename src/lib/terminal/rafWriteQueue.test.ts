@@ -258,7 +258,9 @@ describe("rafWriteQueue leading-edge write", () => {
   it("writes a small chunk at once when nothing is queued", () => {
     const r = make(8);
     let settled = false;
-    r.queue.enqueue(Uint8Array.of(1, 2, 3), () => { settled = true; });
+    r.queue.enqueue(Uint8Array.of(1, 2, 3), () => {
+      settled = true;
+    });
     expect(r.writes.length).toBe(1);
     expect(r.writes[0].bytes).toEqual([1, 2, 3]);
     r.writes[0].written();
@@ -332,8 +334,15 @@ describe("rafWriteQueue leading-edge write", () => {
     const queue = createRafWriteQueue({
       leadingBytes: 8,
       leadingWhen: () => echo,
-      write: (b, w) => { writes.push([...b]); w(); },
-      raf(cb) { const id = nextId++; frames.set(id, () => cb(0)); return id; },
+      write: (b, w) => {
+        writes.push([...b]);
+        w();
+      },
+      raf(cb) {
+        const id = nextId++;
+        frames.set(id, () => cb(0));
+        return id;
+      },
       caf: (id) => void frames.delete(id),
       setTimer: () => 0,
       clearTimer() {},
@@ -364,7 +373,9 @@ describe("the pane's write queue", () => {
       "utf8",
     );
     expect(LEADING_WRITE_MAX_BYTES).toBeLessThanOrEqual(8192);
-    expect(source).toMatch(/createRafWriteQueue\(\{\s*leadingBytes: LEADING_WRITE_MAX_BYTES,\s*leadingWhen: \(\) => performance\.now\(\) - lastKeystrokeAt < ECHO_WINDOW_MS,/);
+    expect(source).toMatch(
+      /createRafWriteQueue\(\{\s*leadingBytes: LEADING_WRITE_MAX_BYTES,\s*leadingWhen: \(\) => performance\.now\(\) - lastKeystrokeAt < ECHO_WINDOW_MS,/,
+    );
   });
 });
 
@@ -452,7 +463,9 @@ describe("rafWriteQueue slow lane (pane not on screen)", () => {
         stalledSince = null;
         outstanding += chunk.length;
         sent += chunk.length;
-        r.queue.enqueue(chunk, () => { outstanding -= chunk.length; });
+        r.queue.enqueue(chunk, () => {
+          outstanding -= chunk.length;
+        });
       } else {
         stalledSince ??= Date.now();
         vi.advanceTimersByTime(10);
@@ -468,7 +481,9 @@ describe("rafWriteQueue slow lane (pane not on screen)", () => {
   it("a slow lane never holds credit past the interval when little arrives", () => {
     const r = slowRig({ slow: () => true, ack: true });
     let owed = 0;
-    r.queue.enqueue(new Uint8Array(100), () => { owed -= 100; });
+    r.queue.enqueue(new Uint8Array(100), () => {
+      owed -= 100;
+    });
     owed += 100;
     vi.advanceTimersByTime(SLOW_LANE_INTERVAL_MS + 1);
     expect(owed).toBe(0);
@@ -481,7 +496,9 @@ describe("the pane's slow lane wiring", () => {
     "utf8",
   );
   it("is slow while off screen and flushes when it comes on screen", () => {
-    expect(source).toMatch(/slow: \(\) => !onscreen && performance\.now\(\) - startedAt > SLOW_LANE_GRACE_MS,/);
+    expect(source).toMatch(
+      /slow: \(\) => !onscreen && performance\.now\(\) - startedAt > SLOW_LANE_GRACE_MS,/,
+    );
     expect(source).toMatch(/if \(onscreen\) untrack\(\(\) => \{[^}]*rafWrites\.flushSync\(\)/);
   });
 });

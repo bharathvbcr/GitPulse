@@ -27,6 +27,8 @@ describe("terminal explorer sidebar store gestures", () => {
     expect(get(store).width).toBe(TERMINAL_EXPLORER_WIDTH_MAX);
     expect(storage.getItem(EXPLORER_SIDEBAR_STORAGE_KEY)).toBeNull();
     store.setWidth(get(store).width);
-    expect(JSON.parse(storage.getItem(EXPLORER_SIDEBAR_STORAGE_KEY) ?? "{}").width).toBe(TERMINAL_EXPLORER_WIDTH_MAX);
+    expect(JSON.parse(storage.getItem(EXPLORER_SIDEBAR_STORAGE_KEY) ?? "{}").width).toBe(
+      TERMINAL_EXPLORER_WIDTH_MAX,
+    );
   });
 });

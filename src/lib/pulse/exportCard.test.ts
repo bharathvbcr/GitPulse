@@ -56,7 +56,7 @@ describe("generatePulseSvgCard structure", () => {
 
   it("emits pure ASCII so no renderer has to guess an encoding", () => {
     const svg = card({ repoName: "café-résumé", authorScope: "Ünal Öztürk" });
-     
+
     expect(/^[\x20-\x7E\n]*$/.test(svg)).toBe(true);
     expect(svg).toContain("&#8212;"); // em dash, as a character reference
   });
@@ -274,7 +274,10 @@ describe("generatePulseSvgCard scope line", () => {
   });
 
   it("collapses a single-day window to one date", () => {
-    const scope = textOf(card({ windowStart: "2026-09-02", windowEnd: "2026-09-02" }), "gp-scope")[0];
+    const scope = textOf(
+      card({ windowStart: "2026-09-02", windowEnd: "2026-09-02" }),
+      "gp-scope",
+    )[0];
     expect(scope).toContain("2 Sep 2026");
     expect(scope).not.toContain("&#8211;"); // no en dash range
   });
@@ -285,13 +288,19 @@ describe("generatePulseSvgCard scope line", () => {
   });
 
   it("reads dates as written rather than shifting them through UTC", () => {
-    const scope = textOf(card({ windowStart: "2026-01-01", windowEnd: "2026-01-01" }), "gp-scope")[0];
+    const scope = textOf(
+      card({ windowStart: "2026-01-01", windowEnd: "2026-01-01" }),
+      "gp-scope",
+    )[0];
     expect(scope).toContain("1 Jan 2026");
     expect(scope).not.toContain("Dec 2025");
   });
 
   it("ignores a malformed date instead of printing NaN", () => {
-    const scope = textOf(card({ windowStart: "not-a-date", windowEnd: "2026-13-45" }), "gp-scope")[0];
+    const scope = textOf(
+      card({ windowStart: "not-a-date", windowEnd: "2026-13-45" }),
+      "gp-scope",
+    )[0];
     expect(scope).not.toContain("NaN");
     expect(scope).not.toContain("undefined");
   });

@@ -24,17 +24,10 @@ export type ExternalTool = "devmap" | "manvi";
 export type DevcouncilInAppPreset = "devmap" | "analysis";
 
 export type ToolLookup =
-  | "explicit_env"
-  | "saved_config"
-  | "path_search"
-  | "missing"
-  | "explicit_missing";
+  "explicit_env" | "saved_config" | "path_search" | "missing" | "explicit_missing";
 
 export type InstallRung =
-  | "already_on_path"
-  | "prebuilt_release"
-  | "toolchain_remote"
-  | "local_checkout";
+  "already_on_path" | "prebuilt_release" | "toolchain_remote" | "local_checkout";
 
 export interface RungStatus {
   rung: InstallRung;
@@ -180,8 +173,12 @@ export async function installExternalTool(
     ...(preset ? { preset } : {}),
   };
   const outcome = await invoke<InstallOutcome>("cmd_external_tool_install", payload);
-  if (!outcome.ok && outcome.rung === "local_checkout" && outcome.source_used &&
-      outcome.reason_kind === "repository_trust_required") {
+  if (
+    !outcome.ok &&
+    outcome.rung === "local_checkout" &&
+    outcome.source_used &&
+    outcome.reason_kind === "repository_trust_required"
+  ) {
     if (!(await requestRepositoryTrust(outcome.source_used, "Trust and Install"))) {
       return { ...outcome, cancelled: true, reason: "Repository trust was declined" };
     }

@@ -45,9 +45,7 @@ export function versionText(version: VersionReading): string {
 
 /** Components GitPulse or its host needs that are not installed. */
 export function missingNeeded(components: readonly ComponentStatus[]): ComponentStatus[] {
-  return components.filter(
-    (component) => !component.installed && component.need !== "optional",
-  );
+  return components.filter((component) => !component.installed && component.need !== "optional");
 }
 
 export function missingSummary(components: readonly ComponentStatus[]): string {
@@ -97,7 +95,5 @@ export function presetSummary(preset: {
   missing: string[];
 }): string {
   const head = `${preset.present} of ${preset.total} installed`;
-  return preset.missing.length > 0
-    ? `${head} — missing ${preset.missing.join(", ")}`
-    : head;
+  return preset.missing.length > 0 ? `${head} — missing ${preset.missing.join(", ")}` : head;
 }

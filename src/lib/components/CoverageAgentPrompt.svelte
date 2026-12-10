@@ -1,17 +1,34 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
   import { Check, Clipboard, LoaderCircle, Terminal, RefreshCw } from "@lucide/svelte";
-  import { formatCoverageAgentPrompt, type CoverageExclusionNotice, type CoverageAgentFocus } from "../coverage/report";
+  import {
+    formatCoverageAgentPrompt,
+    type CoverageExclusionNotice,
+    type CoverageAgentFocus,
+  } from "../coverage/report";
   import type { CoverageReport } from "../coverage/types";
   import { copyText } from "../desktop/clipboard";
   import { repoStore } from "../stores/repoStore";
-  import { PROMPT_LAUNCHERS, terminalLaunchRequests, type PromptLauncher } from "../terminal/launchRequests";
+  import {
+    PROMPT_LAUNCHERS,
+    terminalLaunchRequests,
+    type PromptLauncher,
+  } from "../terminal/launchRequests";
   import { PROVIDER_LABELS } from "../workbench/taskHandoff";
   import { describeFailure, type FailureCopy } from "../ui/copy/describeFailure";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import Checkbox from "./Checkbox.svelte";
 
-  let { repoPath, report, exclusions = [], scanFailed = false, focus, selectedScope = $bindable(false), onRescan, scanning = false }: {
+  let {
+    repoPath,
+    report,
+    exclusions = [],
+    scanFailed = false,
+    focus,
+    selectedScope = $bindable(false),
+    onRescan,
+    scanning = false,
+  }: {
     repoPath: string | null;
     report: CoverageReport | null;
     exclusions?: readonly CoverageExclusionNotice[];
@@ -22,16 +39,32 @@
     scanning?: boolean;
   } = $props();
 
-  const prompt = $derived(formatCoverageAgentPrompt(report, repoPath ?? "Open a repository first", exclusions, scanFailed, selectedScope ? focus : undefined));
+  const prompt = $derived(
+    formatCoverageAgentPrompt(
+      report,
+      repoPath ?? "Open a repository first",
+      exclusions,
+      scanFailed,
+      selectedScope ? focus : undefined,
+    ),
+  );
   const agentSessions = terminalLaunchRequests.sessions;
   // One checkout, however it is spelled: the same rule the tab strip and the
   // terminal registry match on.
   const pathOptions = { caseInsensitive: isCaseInsensitiveFs() };
-  const recentSession = $derived(repoPath
-    ? $agentSessions.filter(session => sameRepo(session.repoPath, repoPath, pathOptions)).at(-1)
-    : undefined);
+  const recentSession = $derived(
+    repoPath
+      ? $agentSessions.filter((session) => sameRepo(session.repoPath, repoPath, pathOptions)).at(-1)
+      : undefined,
+  );
   let launcher = $state<PromptLauncher>("claude");
-  const actionLabel = $derived(selectedScope && focus ? "Improve this file" : report && report.overall.lines_found > 0 ? "Improve coverage" : "Generate coverage");
+  const actionLabel = $derived(
+    selectedScope && focus
+      ? "Improve this file"
+      : report && report.overall.lines_found > 0
+        ? "Improve coverage"
+        : "Generate coverage",
+  );
   let copied = $state(false);
   let copying = $state(false);
   let launching = $state(false);
@@ -71,9 +104,14 @@
     if (ok) {
       copied = true;
       clearTimeout(copyTimer);
-      copyTimer = setTimeout(() => { copied = false; }, 1800);
+      copyTimer = setTimeout(() => {
+        copied = false;
+      }, 1800);
     } else {
-      failure = describeFailure({ verb: "copy", object: "the prompt" }, "Select and copy it from the preview.");
+      failure = describeFailure(
+        { verb: "copy", object: "the prompt" },
+        "Select and copy it from the preview.",
+      );
       previewOpen = true;
     }
   }
@@ -85,10 +123,17 @@
     notice = null;
     launchController = new AbortController();
     try {
-      const opened = terminalLaunchRequests.request(repoPath, launcher, prompt, launchController.signal);
+      const opened = terminalLaunchRequests.request(
+        repoPath,
+        launcher,
+        prompt,
+        launchController.signal,
+      );
       repoStore.setTerminalOpen(true);
       await opened;
-      if (!destroyed) notice = "Agent session opened in the terminal. Follow progress below, then Rescan coverage.";
+      if (!destroyed)
+        notice =
+          "Agent session opened in the terminal. Follow progress below, then Rescan coverage.";
     } catch (err: unknown) {
       if (!destroyed) failure = describeFailure({ verb: "run", object: "the agent" }, err);
     } finally {
@@ -108,12 +153,17 @@
   tooltip, and the preview stays a `<details>` — a chip on this row when
   closed, a full-width panel when open.
 -->
-<section aria-label="Generate coverage with a coding agent" class="shrink-0 bg-surface/40 px-4 py-1.5 font-sans max-h-[45%] overflow-y-auto">
+<section
+  aria-label="Generate coverage with a coding agent"
+  class="shrink-0 bg-surface/40 px-4 py-1.5 font-sans max-h-[45%] overflow-y-auto"
+>
   <div class="flex flex-wrap items-center gap-x-2 gap-y-1.5">
     <Terminal size={13} class="shrink-0 text-textMuted" />
     <span class="gp-label shrink-0">Agent</span>
     <select aria-label="Coverage coding agent" bind:value={launcher} class="gp-select max-w-40">
-      {#each PROMPT_LAUNCHERS as kind (kind)}<option value={kind}>{PROVIDER_LABELS[kind]}</option>{/each}
+      {#each PROMPT_LAUNCHERS as kind (kind)}<option value={kind}>
+          {PROVIDER_LABELS[kind]}
+        </option>{/each}
     </select>
     <button
       type="button"
@@ -125,7 +175,10 @@
       disabled={!repoPath || launching}
       onclick={() => void runAgent(launcher)}
     >
-      {#if launching}<LoaderCircle size={12} class="animate-spin" />{:else}<Terminal size={12} />{/if} {actionLabel}
+      {#if launching}<LoaderCircle size={12} class="animate-spin" />{:else}<Terminal
+          size={12}
+        />{/if}
+      {actionLabel}
     </button>
     <button
       type="button"
@@ -136,38 +189,96 @@
       onclick={() => void copyPrompt()}
       aria-label={copied ? "Agent prompt copied" : "Copy agent prompt"}
     >
-      {#if copying}<LoaderCircle size={12} class="animate-spin" />{:else if copied}<Check size={12} />{:else}<Clipboard size={12} />{/if}
+      {#if copying}<LoaderCircle size={12} class="animate-spin" />{:else if copied}<Check
+          size={12}
+        />{:else}<Clipboard size={12} />{/if}
       {copied ? "Copied" : "Copy prompt"}
     </button>
     {#if focus}
-      <span class="gp-chip min-w-0" data-tone="neutral" title="Scope the prompt to {focus.file.path}">
-        <Checkbox id={focusId} ariaLabel="Focus on {focus.file.path}" checked={selectedScope} onchange={(next) => { selectedScope = next; }} />
-        <label for={focusId} class="min-w-0 cursor-pointer truncate hover:text-textPrimary">Focus on {focus.file.path}</label>
+      <span
+        class="gp-chip min-w-0"
+        data-tone="neutral"
+        title="Scope the prompt to {focus.file.path}"
+      >
+        <Checkbox
+          id={focusId}
+          ariaLabel="Focus on {focus.file.path}"
+          checked={selectedScope}
+          onchange={(next) => {
+            selectedScope = next;
+          }}
+        />
+        <label for={focusId} class="min-w-0 cursor-pointer truncate hover:text-textPrimary">
+          Focus on {focus.file.path}
+        </label>
       </span>
     {/if}
     <!-- Full width only while open, so the closed disclosure costs this row's
          tail rather than a row of its own. -->
-    <details class="text-meta {previewOpen ? 'w-full' : 'ml-auto shrink-0'}" bind:open={previewOpen}>
-      <summary class="gp-chip w-fit cursor-pointer hover:text-textPrimary" data-tone="neutral" data-kind="label">Preview prompt</summary>
-      <p class="my-2 text-textMuted">Includes this checkout’s path, accepted report locations and coverage snapshot. The agent runs tests using its configured permissions; artifacts appear after Rescan.</p>
-      <textarea aria-label="Coverage agent prompt" readonly value={prompt} spellcheck={false} class="gp-field gp-field-multi h-48 w-full resize-y p-3 font-mono text-meta leading-relaxed"></textarea>
+    <details
+      class="text-meta {previewOpen ? 'w-full' : 'ml-auto shrink-0'}"
+      bind:open={previewOpen}
+    >
+      <summary
+        class="gp-chip w-fit cursor-pointer hover:text-textPrimary"
+        data-tone="neutral"
+        data-kind="label"
+      >
+        Preview prompt
+      </summary>
+      <p class="my-2 text-textMuted">
+        Includes this checkout’s path, accepted report locations and coverage snapshot. The agent
+        runs tests using its configured permissions; artifacts appear after Rescan.
+      </p>
+      <textarea
+        aria-label="Coverage agent prompt"
+        readonly
+        value={prompt}
+        spellcheck={false}
+        class="gp-field gp-field-multi h-48 w-full resize-y p-3 font-mono text-meta leading-relaxed"
+      ></textarea>
     </details>
   </div>
   {#if recentSession}
     <div class="mt-1.5 flex flex-wrap items-center gap-2 text-meta">
-      <span class="text-textMuted">{PROVIDER_LABELS[recentSession.launcher]} session: {recentSession.status}</span>
-      <button type="button" class="gp-btn" data-size="sm" onclick={() => { repoStore.setTerminalOpen(true); recentSession?.reveal(); }}>View agent session</button>
-      <button type="button" class="gp-btn" data-size="sm" disabled={scanning} onclick={onRescan}><RefreshCw size={11} /> Rescan results</button>
-      <span class="text-textMuted">Session status does not verify coverage. Rescan after the report is written.</span>
+      <span class="text-textMuted">
+        {PROVIDER_LABELS[recentSession.launcher]} session: {recentSession.status}
+      </span>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        onclick={() => {
+          repoStore.setTerminalOpen(true);
+          recentSession?.reveal();
+        }}
+      >
+        View agent session
+      </button>
+      <button type="button" class="gp-btn" data-size="sm" disabled={scanning} onclick={onRescan}>
+        <RefreshCw size={11} /> Rescan results
+      </button>
+      <span class="text-textMuted">
+        Session status does not verify coverage. Rescan after the report is written.
+      </span>
     </div>
   {/if}
-  {#if !repoPath}<p class="mt-1.5 text-meta text-textMuted">Open a repository to generate its coverage prompt.</p>{/if}
-  {#if launching}<p role="status" class="mt-1.5 text-meta text-textMuted">Opening agent terminal…</p>{/if}
+  {#if !repoPath}<p class="mt-1.5 text-meta text-textMuted">
+      Open a repository to generate its coverage prompt.
+    </p>{/if}
+  {#if launching}<p role="status" class="mt-1.5 text-meta text-textMuted">
+      Opening agent terminal…
+    </p>{/if}
   {#if copied}<p role="status" class="sr-only">Agent prompt copied</p>{/if}
   {#if failure}
     <div class="mt-1.5">
-      <div role="alert" class="gp-notice text-meta" data-tone="danger">{failure.headline}{#if failure.detail} {failure.detail}{/if}</div>
+      <div role="alert" class="gp-notice text-meta" data-tone="danger">
+        {failure.headline}{#if failure.detail}
+          {failure.detail}{/if}
+      </div>
     </div>
   {/if}
-  {#if notice && !recentSession}<p role="status" class="mt-1.5 text-meta text-textMuted">{notice}</p>{/if}
+  {#if notice && !recentSession}<p role="status" class="mt-1.5 text-meta text-textMuted">
+      {notice}
+    </p>{/if}
 </section>

@@ -64,9 +64,14 @@ describe("SecretsSection", () => {
     expect(source).toContain("scheduleAutoScan({");
     expect(source).toContain("stillNeeded:");
     expect(source).toContain("onclick={() => scan(undefined, true)}");
-    const effect = source.slice(source.indexOf("$effect(() => {"), source.indexOf("function recordFailure"));
+    const effect = source.slice(
+      source.indexOf("$effect(() => {"),
+      source.indexOf("function recordFailure"),
+    );
     expect(effect.match(/scan\(path\)/g)).toHaveLength(2);
-    expect(effect.indexOf("inflightScans.has(path)")).toBeLessThan(effect.indexOf("void scan(path)"));
+    expect(effect.indexOf("inflightScans.has(path)")).toBeLessThan(
+      effect.indexOf("void scan(path)"),
+    );
     expect(effect).toContain("return () => {\n      stopPending();");
   });
 

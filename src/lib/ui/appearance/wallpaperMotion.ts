@@ -26,10 +26,21 @@
  * video is paused and its decoder released, and the layer is removed.
  */
 import { get, type Readable } from "svelte/store";
-import { browserAdaptiveHost, createAdaptiveTimer, type AdaptiveHost } from "../../runtime/adaptiveTimer";
+import {
+  browserAdaptiveHost,
+  createAdaptiveTimer,
+  type AdaptiveHost,
+} from "../../runtime/adaptiveTimer";
 import { readHiddenDocument } from "../../runtime/foreground";
 import type { HostLoadPulse } from "../../stores/hostLoadStore";
-import { BACKDROP_MOTION, builtinBackdropUrl, isBuiltinBackdrop, motionTextureUrl, type BackdropId, type MotionKind } from "./backdrops";
+import {
+  BACKDROP_MOTION,
+  builtinBackdropUrl,
+  isBuiltinBackdrop,
+  motionTextureUrl,
+  type BackdropId,
+  type MotionKind,
+} from "./backdrops";
 import type { WallpaperState } from "./wallpaperStore";
 
 /** Load per logical core at or under which the host counts as quiet. */
@@ -104,16 +115,30 @@ export interface MotionState {
   readonly load: number | null;
 }
 
-export const MOTION_IDLE: MotionState = { play: false, reason: "off", room: false, quiet: 0, seq: 0, load: null };
+export const MOTION_IDLE: MotionState = {
+  play: false,
+  reason: "off",
+  room: false,
+  quiet: 0,
+  seq: 0,
+  load: null,
+};
 
-type RoomReason = Extract<MotionReason, "unknown" | "sensing-off" | "battery" | "thermal" | "pressure" | "busy" | "settling" | "playing">;
+type RoomReason = Extract<
+  MotionReason,
+  "unknown" | "sensing-off" | "battery" | "thermal" | "pressure" | "busy" | "settling" | "playing"
+>;
 
 /** The host half of the decision, with its hysteresis. Pure. */
-function hostRoom(prev: MotionState, input: MotionInputs): { room: boolean; reason: RoomReason; quiet: number; load: number | null } {
+function hostRoom(
+  prev: MotionState,
+  input: MotionInputs,
+): { room: boolean; reason: RoomReason; quiet: number; load: number | null } {
   const pulse = input.pulse;
   const load = pulse?.load_per_core ?? null;
   const stop = (reason: RoomReason) => ({ room: false, reason, quiet: 0, load });
-  if (pulse === null || input.pulseAgeMs === null || input.pulseAgeMs > PULSE_EXPIRY_MS) return stop("unknown");
+  if (pulse === null || input.pulseAgeMs === null || input.pulseAgeMs > PULSE_EXPIRY_MS)
+    return stop("unknown");
   // Switched off by the reader: a different fix from a reading that failed.
   if (!pulse.enabled) return stop("sensing-off");
   if (pulse.state !== "fresh" && pulse.state !== "stale_recent") return stop("unknown");
@@ -128,7 +153,9 @@ function hostRoom(prev: MotionState, input: MotionInputs): { room: boolean; reas
   if (prev.room) return { room: true, reason: "playing", quiet: 0, load };
   if (load > QUIET_LOAD) return stop("busy");
   const quiet = input.pulseSeq !== prev.seq ? prev.quiet + 1 : prev.quiet;
-  return quiet >= QUIET_PULSES ? { room: true, reason: "playing", quiet: 0, load } : { room: false, reason: "settling", quiet, load };
+  return quiet >= QUIET_PULSES
+    ? { room: true, reason: "playing", quiet: 0, load }
+    : { room: false, reason: "settling", quiet, load };
 }
 
 /**
@@ -206,7 +233,8 @@ export function motionPlan(backdrop: BackdropId, custom: WallpaperState): Motion
       key: backdrop,
       layers: BACKDROP_MOTION[backdrop].map((layer) => ({
         kind: layer.kind,
-        url: layer.texture === "base" ? builtinBackdropUrl(backdrop) : motionTextureUrl(layer.texture),
+        url:
+          layer.texture === "base" ? builtinBackdropUrl(backdrop) : motionTextureUrl(layer.texture),
         seconds: layer.seconds,
         delay: layer.delay ?? 0,
       })),
@@ -287,7 +315,11 @@ export function renderMotion(
   }
   const key = plan.kind === "video" ? "video" : plan.key;
   let layer = existing as HTMLElement | null;
-  if (layer && (layer.dataset.wallpaperMotion !== key || (plan.kind === "video" && layer.querySelector("video")?.getAttribute("src") !== plan.src))) {
+  if (
+    layer &&
+    (layer.dataset.wallpaperMotion !== key ||
+      (plan.kind === "video" && layer.querySelector("video")?.getAttribute("src") !== plan.src))
+  ) {
     releaseVideo(layer);
     layer.remove();
     layer = null;
@@ -357,7 +389,8 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
   const now = sources.now ?? (() => Date.now());
   const root = doc.documentElement;
   const view = doc.defaultView;
-  const media = (query: string) => (view && typeof view.matchMedia === "function" ? view.matchMedia(query) : null);
+  const media = (query: string) =>
+    view && typeof view.matchMedia === "function" ? view.matchMedia(query) : null;
   const systemReduceMotion = media("(prefers-reduced-motion: reduce)");
   const systemReduceTransparency = media("(prefers-reduced-transparency: reduce)");
 
@@ -383,9 +416,12 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
       moves: plan !== null,
       nativeMaterial: drawsHere,
       reduceMotion:
-        prefs.reduceMotion || root.getAttribute("data-motion") === "reduced" || systemReduceMotion?.matches === true,
+        prefs.reduceMotion ||
+        root.getAttribute("data-motion") === "reduced" ||
+        systemReduceMotion?.matches === true,
       reduceTransparency:
-        root.getAttribute("data-transparency") === "reduced" || systemReduceTransparency?.matches === true,
+        root.getAttribute("data-transparency") === "reduced" ||
+        systemReduceTransparency?.matches === true,
       visible: doc.visibilityState !== "hidden",
       refused: plan?.kind === "video" && plan.src === refusedSrc,
       pulse: get(sources.pulse),
@@ -399,7 +435,9 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
     setState(state);
     // Expiry needs a clock only while movement is wanted.
     if (wanted && plan !== null && drawsHere && stopTimer === null) {
-      stopTimer = createAdaptiveTimer(evaluate, EXPIRY_CHECK_MS, expiryHost(), { maxMs: EXPIRY_CHECK_MAX_MS });
+      stopTimer = createAdaptiveTimer(evaluate, EXPIRY_CHECK_MS, expiryHost(), {
+        maxMs: EXPIRY_CHECK_MAX_MS,
+      });
     } else if (!(wanted && plan !== null && drawsHere) && stopTimer !== null) {
       stopTimer();
       stopTimer = null;
@@ -429,7 +467,10 @@ export function installWallpaperMotion(sources: MotionSources): () => void {
   }
   if (typeof MutationObserver !== "undefined") {
     const observer = new MutationObserver(onChange);
-    observer.observe(root, { attributes: true, attributeFilter: ["class", "data-motion", "data-transparency"] });
+    observer.observe(root, {
+      attributes: true,
+      attributeFilter: ["class", "data-motion", "data-transparency"],
+    });
     stops.push(() => observer.disconnect());
   }
   return () => {

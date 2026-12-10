@@ -16,7 +16,11 @@ const encoder = new TextEncoder();
 const byteLength = (text: string) => encoder.encode(text).length;
 
 /** `@path`, `@path#Ln` or `@path#Lx-Ly`, with the trailing space an agent needs to end the mention. */
-export function formatSelectionRef(path: string, startLine: number | null, endLine: number | null): string {
+export function formatSelectionRef(
+  path: string,
+  startLine: number | null,
+  endLine: number | null,
+): string {
   if (startLine === null) return `@${path} `;
   const end = endLine ?? startLine;
   const lo = Math.min(startLine, end);
@@ -66,7 +70,9 @@ export function composeSelectionContent(input: SelectionContentInput): Selection
   // A line holds no break of its own. The CR a CRLF file leaves at a line's end
   // is part of the break, not the text; one inside a line is shown as `\r`
   // (safeBlock), so one source line stays one line and the numbers stay true.
-  const lines = input.lines.map((line) => safeBlock(line.replace(LONE_SURROGATE, REPLACEMENT).replace(/\r$/, "")));
+  const lines = input.lines.map((line) =>
+    safeBlock(line.replace(LONE_SURROGATE, REPLACEMENT).replace(/\r$/, "")),
+  );
   const first = input.startLine;
   const last = first + lines.length - 1;
   const where = first === last ? `line ${first}` : `lines ${first}-${last}`;
@@ -91,7 +97,10 @@ export function composeSelectionContent(input: SelectionContentInput): Selection
   // Lines past the bound cannot fit, so only a prefix of them is a candidate.
   let candidate = 0;
   let running = 0;
-  while (candidate < lines.length && running + byteLength(lines[candidate]) + 1 <= AGENT_MESSAGE_MAX_BYTES) {
+  while (
+    candidate < lines.length &&
+    running + byteLength(lines[candidate]) + 1 <= AGENT_MESSAGE_MAX_BYTES
+  ) {
     running += byteLength(lines[candidate]) + 1;
     candidate += 1;
   }

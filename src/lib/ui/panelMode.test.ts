@@ -27,7 +27,10 @@ describe("panel modes", () => {
   it("falls back per field and never throws on hostile input", () => {
     expect(parsePanelModes("{nope")).toEqual(DEFAULT_PANEL_MODES);
     expect(parsePanelModes("[]")).toEqual(DEFAULT_PANEL_MODES);
-    expect(parsePanelModes('{"sidebar":"overlay","dock":"floaty"}')).toEqual({ sidebar: "overlay", dock: "docked" });
+    expect(parsePanelModes('{"sidebar":"overlay","dock":"floaty"}')).toEqual({
+      sidebar: "overlay",
+      dock: "docked",
+    });
     expect(parsePanelModes('{"sidebar":3}')).toEqual(DEFAULT_PANEL_MODES);
   });
 
@@ -36,7 +39,10 @@ describe("panel modes", () => {
     const store = createPanelModeStore(storage);
     store.toggle("sidebar");
     expect(get(store)).toEqual({ sidebar: "overlay", dock: "docked" });
-    expect(JSON.parse(storage.data[PANEL_MODE_STORAGE_KEY])).toEqual({ sidebar: "overlay", dock: "docked" });
+    expect(JSON.parse(storage.data[PANEL_MODE_STORAGE_KEY])).toEqual({
+      sidebar: "overlay",
+      dock: "docked",
+    });
     expect(get(createPanelModeStore(storage)).sidebar).toBe("overlay");
     store.toggle("sidebar");
     expect(get(store).sidebar).toBe("docked");

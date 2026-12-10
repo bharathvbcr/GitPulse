@@ -8,7 +8,8 @@ vi.mock("../diagnostics/report", async (importOriginal) => ({
 
 const { invoke } = await import("../ipc/invoke");
 const { reportPanelError } = await import("../diagnostics/report");
-const { coverageMetric, locMetric, repoMetrics, storageMetric, totalCodeLines } = await import("./repoMetrics");
+const { coverageMetric, locMetric, repoMetrics, storageMetric, totalCodeLines } =
+  await import("./repoMetrics");
 
 const invokeMock = vi.mocked(invoke);
 const reportMock = vi.mocked(reportPanelError);
@@ -33,17 +34,24 @@ describe("what each metric measures", () => {
     ["loc", locMetric, "cmd_get_language_stats"],
     ["coverage", coverageMetric, "cmd_scan_coverage"],
     ["storage", storageMetric, "cmd_storage_scan"],
-  ] as const)("%s runs its own backend command for the repository", async (_name, metric, command) => {
-    invokeMock.mockResolvedValue({ stats: [], truncated: false, scan: { truncated: false } });
-    await metric.refresh(REPO, { force: true });
-    expect(invokeMock).toHaveBeenCalledTimes(1);
-    expect(invokeMock).toHaveBeenCalledWith(command, { repoPath: REPO });
-    expect(metric.snapshot(REPO).state).toBe("ready");
-    expect(metric.snapshot(REPO).stale).toBeNull();
-  });
+  ] as const)(
+    "%s runs its own backend command for the repository",
+    async (_name, metric, command) => {
+      invokeMock.mockResolvedValue({ stats: [], truncated: false, scan: { truncated: false } });
+      await metric.refresh(REPO, { force: true });
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+      expect(invokeMock).toHaveBeenCalledWith(command, { repoPath: REPO });
+      expect(metric.snapshot(REPO).state).toBe("ready");
+      expect(metric.snapshot(REPO).stale).toBeNull();
+    },
+  );
 
   it("registers exactly the three metrics the repo-changed listener revalidates", () => {
-    expect(repoMetrics.metrics.map((metric) => metric.name)).toEqual(["loc", "coverage", "storage"]);
+    expect(repoMetrics.metrics.map((metric) => metric.name)).toEqual([
+      "loc",
+      "coverage",
+      "storage",
+    ]);
   });
 });
 
@@ -96,30 +104,39 @@ describe("failures are recorded under the panel that used to own the fetch", () 
     [locMetric, "pulse"],
     [coverageMetric, "coverage"],
     [storageMetric, "storage"],
-  ] as const)("%s shows plain copy for a runtime fault, recording the raw fault once under %s", async (metric, source) => {
-    const { INTERNAL_ERROR_COPY } = await import("../ui/formatError");
-    const { diagnostics } = await import("../diagnostics/diagnostics");
-    const { get } = await import("svelte/store");
-    diagnostics.clear();
-    try {
-      invokeMock.mockRejectedValue(new TypeError("Cannot read properties of undefined (reading 'invoke')"));
-      await metric.refresh(REPO, { force: true });
-      const snapshot = metric.snapshot(REPO);
-      expect(snapshot.state).toBe("failed");
-      expect(snapshot.error).toBe(INTERNAL_ERROR_COPY);
-      // The plain sentence is not logged as a fault of its own…
-      expect(reportMock).not.toHaveBeenCalled();
-      // …and the raw fault is in Diagnostics, once, under the metric's source.
-      const entries = get(diagnostics).filter((entry) => entry.message.includes("reading 'invoke'"));
-      expect(entries).toHaveLength(1);
-      expect(entries[0]?.source).toBe(source);
-    } finally {
+  ] as const)(
+    "%s shows plain copy for a runtime fault, recording the raw fault once under %s",
+    async (metric, source) => {
+      const { INTERNAL_ERROR_COPY } = await import("../ui/formatError");
+      const { diagnostics } = await import("../diagnostics/diagnostics");
+      const { get } = await import("svelte/store");
       diagnostics.clear();
-    }
-  });
+      try {
+        invokeMock.mockRejectedValue(
+          new TypeError("Cannot read properties of undefined (reading 'invoke')"),
+        );
+        await metric.refresh(REPO, { force: true });
+        const snapshot = metric.snapshot(REPO);
+        expect(snapshot.state).toBe("failed");
+        expect(snapshot.error).toBe(INTERNAL_ERROR_COPY);
+        // The plain sentence is not logged as a fault of its own…
+        expect(reportMock).not.toHaveBeenCalled();
+        // …and the raw fault is in Diagnostics, once, under the metric's source.
+        const entries = get(diagnostics).filter((entry) =>
+          entry.message.includes("reading 'invoke'"),
+        );
+        expect(entries).toHaveLength(1);
+        expect(entries[0]?.source).toBe(source);
+      } finally {
+        diagnostics.clear();
+      }
+    },
+  );
 
   it("redacts credentials a failed git command carried before they reach the banner", async () => {
-    invokeMock.mockRejectedValue(new Error("fatal: unable to access 'https://user:hunter2secret@example.com/r.git/'"));
+    invokeMock.mockRejectedValue(
+      new Error("fatal: unable to access 'https://user:hunter2secret@example.com/r.git/'"),
+    );
     await locMetric.refresh(REPO, { force: true });
     const message = locMetric.snapshot(REPO).error ?? "";
     expect(message).not.toContain("hunter2secret");
@@ -184,7 +201,9 @@ describe("totalCodeLines", () => {
   });
 
   it("sums code lines and counts a missing figure as zero", () => {
-    expect(totalCodeLines({ stats: [{ code_lines: 10 }, { code_lines: 5 }, {}] } as never)).toBe(15);
+    expect(totalCodeLines({ stats: [{ code_lines: 10 }, { code_lines: 5 }, {}] } as never)).toBe(
+      15,
+    );
     expect(totalCodeLines({ stats: [] } as never)).toBe(0);
   });
 
@@ -216,7 +235,16 @@ describe("totalCodeLines", () => {
 
   it("is zero, not null, for a repository that holds only documentation", () => {
     const report = {
-      stats: [{ language: "Markdown", color_hex: "#000", category: "prose", code_lines: 12, file_count: 1, percentage: 100 }],
+      stats: [
+        {
+          language: "Markdown",
+          color_hex: "#000",
+          category: "prose",
+          code_lines: 12,
+          file_count: 1,
+          percentage: 100,
+        },
+      ],
       truncated: false,
       scanned_files: 1,
       candidate_files: 1,

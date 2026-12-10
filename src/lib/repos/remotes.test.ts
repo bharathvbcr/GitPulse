@@ -129,7 +129,9 @@ describe("change consequences", () => {
   it("treats repointing a URL as destructive", () => {
     // It silently redirects where every future push lands — the most
     // consequential change here and the least obviously dangerous.
-    expect(isDestructiveRemoteChange({ kind: "seturl", name: "o", url: "u", push: true })).toBe(true);
+    expect(isDestructiveRemoteChange({ kind: "seturl", name: "o", url: "u", push: true })).toBe(
+      true,
+    );
     expect(isDestructiveRemoteChange({ kind: "remove", name: "o" })).toBe(true);
     expect(isDestructiveRemoteChange({ kind: "prune", name: "o" })).toBe(true);
     expect(isDestructiveRemoteChange({ kind: "add", name: "o", url: "u" })).toBe(false);
@@ -195,7 +197,10 @@ describe("parseRemoteList", () => {
   });
 
   it("carries has_credentials and fails closed when the backend omits it", () => {
-    const parsed = parseRemoteList({ remotes: [remote({ has_credentials: true })], truncated: false });
+    const parsed = parseRemoteList({
+      remotes: [remote({ has_credentials: true })],
+      truncated: false,
+    });
     expect(parsed.remotes[0].has_credentials).toBe(true);
     const { has_credentials: _omitted, ...legacy } = remote();
     expect(parseRemoteList({ remotes: [legacy], truncated: false }).failed).toBe(true);

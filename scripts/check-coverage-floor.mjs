@@ -53,7 +53,9 @@ function errorMessage(error) {
  */
 function parseExecutionCount(value, field, location) {
   if (!INTEGER.test(value)) {
-    throw new Error(`${location}: ${field} must be a non-negative integer, got ${JSON.stringify(value)}`);
+    throw new Error(
+      `${location}: ${field} must be a non-negative integer, got ${JSON.stringify(value)}`,
+    );
   }
   const parsed = Number(value);
   return Number.isSafeInteger(parsed) ? parsed : Number.MAX_SAFE_INTEGER;
@@ -69,7 +71,9 @@ function parseExecutionCount(value, field, location) {
  */
 function parseNonNegativeInteger(value, field, location) {
   if (!INTEGER.test(value)) {
-    throw new Error(`${location}: ${field} must be a non-negative integer, got ${JSON.stringify(value)}`);
+    throw new Error(
+      `${location}: ${field} must be a non-negative integer, got ${JSON.stringify(value)}`,
+    );
   }
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed)) {
@@ -357,7 +361,9 @@ export function evaluateCoverage(report, thresholds) {
       continue;
     }
     if (actual + Number.EPSILON < threshold) {
-      failures.push(`${metricName} ${actual.toFixed(2)}% is below required ${threshold.toFixed(2)}%`);
+      failures.push(
+        `${metricName} ${actual.toFixed(2)}% is below required ${threshold.toFixed(2)}%`,
+      );
     }
   }
   return { ok: failures.length === 0, failures };
@@ -369,9 +375,14 @@ function readReport(filePath, label) {
   try {
     stats = statSync(filePath);
   } catch (error) {
-    return { ok: false, invalid: true, error: `${label} report cannot be read: ${errorMessage(error)}` };
+    return {
+      ok: false,
+      invalid: true,
+      error: `${label} report cannot be read: ${errorMessage(error)}`,
+    };
   }
-  if (!stats.isFile()) return { ok: false, invalid: true, error: `${label} report is not a regular file` };
+  if (!stats.isFile())
+    return { ok: false, invalid: true, error: `${label} report is not a regular file` };
   if (stats.size === 0) return { ok: false, invalid: true, error: `${label} report is empty` };
   if (stats.size > MAX_LCOV_BYTES) {
     return {
@@ -456,7 +467,9 @@ function printHelp() {
   console.log("  --frontend-lines <percent>   frontend line floor (default: 90)");
   console.log("  --frontend-branches <percent> frontend branch floor (default: 85)");
   console.log("  --rust-lines <percent>       Rust line floor (default: 80)");
-  console.log("  --rust-branches <percent>    Rust branch floor (default: none; branch coverage is reported when the LCOV has it)");
+  console.log(
+    "  --rust-branches <percent>    Rust branch floor (default: none; branch coverage is reported when the LCOV has it)",
+  );
   console.log("  --json                       emit the result as JSON instead of the text report");
 }
 
@@ -491,9 +504,10 @@ export function main(argv = process.argv.slice(2)) {
     {
       label: "Rust",
       path: config.rustPath ?? path.join(config.root, "lcov.info"),
-      thresholds: config.rustBranches === null
-        ? { lines: config.rustLines }
-        : { lines: config.rustLines, branches: config.rustBranches },
+      thresholds:
+        config.rustBranches === null
+          ? { lines: config.rustLines }
+          : { lines: config.rustLines, branches: config.rustBranches },
     },
   ];
   let invalid = false;
@@ -565,7 +579,9 @@ export function main(argv = process.argv.slice(2)) {
     }
   }
   if (config.json) {
-    console.log(JSON.stringify({ ok: !invalid && !belowFloor, invalid, reports: collected }, null, 2));
+    console.log(
+      JSON.stringify({ ok: !invalid && !belowFloor, invalid, reports: collected }, null, 2),
+    );
   }
   if (invalid) return 2;
   if (belowFloor) return 1;

@@ -42,10 +42,22 @@ import type { Terminal } from "@xterm/xterm";
  * Measured by screenshot, 2026-11-30.
  */
 
-interface MeasureResult { width: number; height: number }
-interface MeasureStrategy { measure(): MeasureResult }
-interface CharSizeService { measure(): void; _measureStrategy?: MeasureStrategy; width?: number }
-interface CoreShape { _charSizeService?: CharSizeService; _coreBrowserService?: { dpr?: number } }
+interface MeasureResult {
+  width: number;
+  height: number;
+}
+interface MeasureStrategy {
+  measure(): MeasureResult;
+}
+interface CharSizeService {
+  measure(): void;
+  _measureStrategy?: MeasureStrategy;
+  width?: number;
+}
+interface CoreShape {
+  _charSizeService?: CharSizeService;
+  _coreBrowserService?: { dpr?: number };
+}
 
 /** Added to the device-pixel count so `floor(snapped * dpr)` is that count again whatever the pixel ratio's float error. */
 const GUARD = 1e-3;
@@ -68,7 +80,13 @@ export function pinCellAdvance(term: Terminal): boolean {
   const core = (term as unknown as { _core?: CoreShape })._core;
   const service = core?._charSizeService;
   const strategy = service?._measureStrategy;
-  if (!service || !strategy || typeof strategy.measure !== "function" || typeof service.measure !== "function") return false;
+  if (
+    !service ||
+    !strategy ||
+    typeof strategy.measure !== "function" ||
+    typeof service.measure !== "function"
+  )
+    return false;
   if (pinned.has(service)) return true;
   const measure = strategy.measure.bind(strategy);
   const dpr = () => {
@@ -84,7 +102,10 @@ export function pinCellAdvance(term: Terminal): boolean {
   return true;
 }
 
-interface Size { width: number; height: number }
+interface Size {
+  width: number;
+  height: number;
+}
 export interface CellDims {
   device?: { cell: Size; canvas?: Size };
   css: { cell: Size; canvas?: Size };
@@ -121,7 +142,8 @@ export function dimensionsAreCurrent(dims: CellDims, dpr: number): boolean {
 export function fitCell(dims: CellDims, dpr: number): { width: number; height: number } {
   const css = dims.css.cell;
   const device = dims.device?.cell;
-  if (!device || !(dpr > 0) || !(device.width > 0) || !(device.height > 0)) return { width: css.width, height: css.height };
+  if (!device || !(dpr > 0) || !(device.width > 0) || !(device.height > 0))
+    return { width: css.width, height: css.height };
   const whole = Math.floor(device.width);
   if (device.width - whole > 2 * GUARD) return { width: css.width, height: css.height };
   return { width: whole / dpr, height: device.height / dpr };

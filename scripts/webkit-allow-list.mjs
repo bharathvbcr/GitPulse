@@ -14,6 +14,12 @@
 export function allowWebkitPage(source, page) {
   const terminator = /("\/harness\/[^"]+\.html")\](\.contains\(url\.path\))/g;
   const lists = source.match(terminator) ?? [];
-  if (lists.length !== 1) throw new Error(`webkit-regressions.swift has ${lists.length} harness allow-lists; expected one to patch`);
-  return source.replace(terminator, (_match, last, contains) => `${last}, ${JSON.stringify(page)}]${contains}`);
+  if (lists.length !== 1)
+    throw new Error(
+      `webkit-regressions.swift has ${lists.length} harness allow-lists; expected one to patch`,
+    );
+  return source.replace(
+    terminator,
+    (_match, last, contains) => `${last}, ${JSON.stringify(page)}]${contains}`,
+  );
 }

@@ -18,13 +18,19 @@ describe("claudeCredentialProblem", () => {
   const account = { name: "main", workspace: "wrkspc_x", source: "default" };
   it("is null when an account or a saved key can run Manvi", () => {
     expect(claudeCredentialProblem({ keySaved: false, account, accountError: null })).toBeNull();
-    expect(claudeCredentialProblem({ keySaved: true, account: null, accountError: null })).toBeNull();
+    expect(
+      claudeCredentialProblem({ keySaved: true, account: null, accountError: null }),
+    ).toBeNull();
   });
   it("names an unreadable registry even when a key is saved", () => {
-    expect(claudeCredentialProblem({ keySaved: true, account: null, accountError: "no launcher" })).toContain("no launcher");
+    expect(
+      claudeCredentialProblem({ keySaved: true, account: null, accountError: "no launcher" }),
+    ).toContain("no launcher");
   });
   it("names the absence of both", () => {
-    expect(claudeCredentialProblem({ keySaved: false, account: null, accountError: null })).toContain("No Claude credential");
+    expect(
+      claudeCredentialProblem({ keySaved: false, account: null, accountError: null }),
+    ).toContain("No Claude credential");
   });
 });
 
@@ -44,14 +50,24 @@ describe("claudeCredentialStatus", () => {
   });
 
   it("keeps a broken registry distinct from no registry", () => {
-    const broken = claudeCredentialStatus({ key_saved: false, account: null, account_error: "no launcher" });
+    const broken = claudeCredentialStatus({
+      key_saved: false,
+      account: null,
+      account_error: "no launcher",
+    });
     expect(broken.accountError).toBe("no launcher");
     const absent = claudeCredentialStatus({ key_saved: false, account: null, account_error: null });
     expect(absent).toEqual({ keySaved: false, account: null, accountError: null });
   });
 
   it("refuses a malformed answer instead of reading it as no key", () => {
-    for (const raw of [false, null, {}, { key_saved: "yes" }, { key_saved: true, account: { workspace: "w" } }]) {
+    for (const raw of [
+      false,
+      null,
+      {},
+      { key_saved: "yes" },
+      { key_saved: true, account: { workspace: "w" } },
+    ]) {
       expect(() => claudeCredentialStatus(raw), JSON.stringify(raw)).toThrow();
     }
   });

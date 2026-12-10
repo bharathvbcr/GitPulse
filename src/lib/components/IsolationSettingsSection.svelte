@@ -12,11 +12,7 @@
     saveIsolationPolicy,
     setContainerRuntime,
   } from "../stores/isolationStore";
-  import type {
-    ContainerRuntimeKind,
-    EgressMode,
-    IsolationPosture,
-  } from "../isolation/types";
+  import type { ContainerRuntimeKind, EgressMode, IsolationPosture } from "../isolation/types";
 
   let {
     active = true,
@@ -45,7 +41,8 @@
     {
       value: "contained",
       label: "Contained",
-      title: "Provider-first sandbox (Claude/Codex/Agy) or Waylode Seatbelt/bwrap for Grok and shells",
+      title:
+        "Provider-first sandbox (Claude/Codex/Agy) or Waylode Seatbelt/bwrap for Grok and shells",
     },
     {
       value: "container",
@@ -60,8 +57,16 @@
     title: string;
   }[] = [
     { value: "open", label: "Open", title: "Allow outbound network connections" },
-    { value: "allowlist", label: "Allowlist", title: "Only allow listed domains through the egress proxy" },
-    { value: "deny_all", label: "Offline", title: "Disable outbound network access (--network=none)" },
+    {
+      value: "allowlist",
+      label: "Allowlist",
+      title: "Only allow listed domains through the egress proxy",
+    },
+    {
+      value: "deny_all",
+      label: "Offline",
+      title: "Disable outbound network access (--network=none)",
+    },
   ];
 
   const RUNTIME_LABELS: Record<ContainerRuntimeKind, string> = {
@@ -144,7 +149,8 @@
     <div>
       <h3 class="gp-label mb-1">Runtime isolation level</h3>
       <p class="text-textMuted text-micro leading-snug">
-        Controls how new agent and terminal sessions are sandboxed on this host. Provider sandboxes are never double-wrapped.
+        Controls how new agent and terminal sessions are sandboxed on this host. Provider sandboxes
+        are never double-wrapped.
       </p>
     </div>
     {#if view.floor && view.trustLevel === "enterprise_enforced"}
@@ -197,7 +203,9 @@
   </div>
 
   {#if view.violations.length > 0}
-    <div class="rounded border border-warn/35 bg-warn/10 px-2.5 py-2 text-micro text-textMain flex flex-col gap-1">
+    <div
+      class="rounded border border-warn/35 bg-warn/10 px-2.5 py-2 text-micro text-textMain flex flex-col gap-1"
+    >
       <div class="flex items-center gap-1.5 font-medium text-warn">
         <ShieldAlert size={12} />
         <span>
@@ -256,7 +264,9 @@
             value={view.policy.runtime}
             disabled={view.saving}
             onchange={(e) =>
-              void setContainerRuntime((e.currentTarget as HTMLSelectElement).value as ContainerRuntimeKind)}
+              void setContainerRuntime(
+                (e.currentTarget as HTMLSelectElement).value as ContainerRuntimeKind,
+              )}
           >
             {#each Object.entries(RUNTIME_LABELS) as [kind, label] (kind)}
               <option value={kind}>{label}</option>
@@ -305,11 +315,16 @@
           {:else if !view.devcontainerAudit}
             not checked
           {:else if !view.devcontainerAudit.found}
-            none in repository (plain shells use ubuntu:24.04; provider CLIs require a devcontainer image)
+            none in repository (plain shells use ubuntu:24.04; provider CLIs require a devcontainer
+            image)
           {:else if view.devcontainerAudit.admitted}
-            <span class="text-success">admitted</span> ({view.devcontainerAudit.safe_image ?? "custom build"})
+            <span class="text-success">admitted</span> ({view.devcontainerAudit.safe_image ??
+              "custom build"})
           {:else}
-            <span class="text-danger">blocked</span> ({view.devcontainerAudit.findings.length} finding{view.devcontainerAudit.findings.length === 1 ? "" : "s"})
+            <span class="text-danger">blocked</span> ({view.devcontainerAudit.findings.length} finding{view
+              .devcontainerAudit.findings.length === 1
+              ? ""
+              : "s"})
           {/if}
         </span>
         <div class="flex items-center gap-1.5">
@@ -349,7 +364,9 @@
   {/if}
 
   {#if showAuditLog}
-    <div class="rounded border border-borderSubtle bg-bgElevated p-2 text-micro flex flex-col gap-1 max-h-40 overflow-y-auto">
+    <div
+      class="rounded border border-borderSubtle bg-bgElevated p-2 text-micro flex flex-col gap-1 max-h-40 overflow-y-auto"
+    >
       {#if view.egressLog.length === 0}
         <span class="text-textMuted">No egress proxy decisions recorded in this session.</span>
       {:else}

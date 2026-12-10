@@ -4,11 +4,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import TerminalIncidentsSection from "../components/health/TerminalIncidentsSection.svelte";
-import {
-  MAX_INCIDENTS_SHOWN,
-  describeSender,
-  mergeIncident,
-} from "./terminalIncidents";
+import { MAX_INCIDENTS_SHOWN, describeSender, mergeIncident } from "./terminalIncidents";
 import { setSessionLedgerViewForTest, type SessionLedgerOffer } from "../terminal/sessionLedger";
 import type { TerminalIncident } from "../terminal/incident";
 
@@ -16,7 +12,11 @@ afterEach(() => {
   setSessionLedgerViewForTest({ offers: [], reopenable_count: 0, unreadable_count: 0 });
 });
 
-const incident = (id: string, at_ms: number, over: Partial<TerminalIncident> = {}): TerminalIncident => ({
+const incident = (
+  id: string,
+  at_ms: number,
+  over: Partial<TerminalIncident> = {},
+): TerminalIncident => ({
   id,
   signal: "Terminated: 15",
   at_ms,
@@ -35,13 +35,16 @@ describe("terminal incidents", () => {
     list = mergeIncident(list, incident("b", 300));
     list = mergeIncident(list, incident("a", 100, { sender_note: "again" }));
     expect(list.map((i) => i.id)).toEqual(["b", "a"]);
-    for (let n = 0; n < MAX_INCIDENTS_SHOWN + 10; n++) list = mergeIncident(list, incident(`x${n}`, 1000 + n));
+    for (let n = 0; n < MAX_INCIDENTS_SHOWN + 10; n++)
+      list = mergeIncident(list, incident(`x${n}`, 1000 + n));
     expect(list).toHaveLength(MAX_INCIDENTS_SHOWN);
     expect(list[0].id).toBe(`x${MAX_INCIDENTS_SHOWN + 9}`);
   });
 
   it("names the sender, or says why there is none", () => {
-    expect(describeSender(incident("a", 1, { sender: { pid: 89829, name: "pkill" } }))).toBe("pkill[89829]");
+    expect(describeSender(incident("a", 1, { sender: { pid: 89829, name: "pkill" } }))).toBe(
+      "pkill[89829]",
+    );
     expect(describeSender(incident("a", 1))).toBe("unknown (no launchd job reported a sender)");
   });
 
@@ -90,7 +93,11 @@ describe("terminal incidents", () => {
     setSessionLedgerViewForTest({
       offers: [
         base({ row_id: "row-claude-1", end_state: "app_quit", mode: "bypass" }),
-        base({ row_id: "row-claude-2", end_state: "lost", native_id: "6f0a6d1e-1111-4222-8333-444455556662" }),
+        base({
+          row_id: "row-claude-2",
+          end_state: "lost",
+          native_id: "6f0a6d1e-1111-4222-8333-444455556662",
+        }),
         base({
           row_id: "row-shell",
           launcher: "shell",

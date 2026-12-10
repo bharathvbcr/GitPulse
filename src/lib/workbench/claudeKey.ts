@@ -15,9 +15,12 @@ import { invoke } from "../ipc/invoke";
 export function claudeKeyProblem(raw: string): string | null {
   const key = raw.trim();
   if (!key) return "Paste a key first.";
-  if (!key.startsWith("sk-ant-")) return "That is not an Anthropic API key: keys start with sk-ant-.";
-  if (key.length < 20 || key.length > 256) return "An Anthropic API key is between 20 and 256 characters.";
-  if (!/^[A-Za-z0-9_-]+$/.test(key)) return "An Anthropic API key contains only letters, digits, - and _.";
+  if (!key.startsWith("sk-ant-"))
+    return "That is not an Anthropic API key: keys start with sk-ant-.";
+  if (key.length < 20 || key.length > 256)
+    return "An Anthropic API key is between 20 and 256 characters.";
+  if (!/^[A-Za-z0-9_-]+$/.test(key))
+    return "An Anthropic API key contains only letters, digits, - and _.";
   return null;
 }
 
@@ -65,9 +68,11 @@ function text(value: unknown): string | null {
 
 /** Narrows the backend's answer; anything malformed is an error, not "no key". */
 export function claudeCredentialStatus(raw: unknown): ClaudeCredentialStatus {
-  if (!raw || typeof raw !== "object") throw new Error("Unexpected Claude credential status from the backend.");
+  if (!raw || typeof raw !== "object")
+    throw new Error("Unexpected Claude credential status from the backend.");
   const value = raw as Record<string, unknown>;
-  if (typeof value.key_saved !== "boolean") throw new Error("Unexpected Claude credential status from the backend.");
+  if (typeof value.key_saved !== "boolean")
+    throw new Error("Unexpected Claude credential status from the backend.");
   let account: ClaudeAccount | null = null;
   if (value.account != null) {
     const found = value.account as Record<string, unknown>;

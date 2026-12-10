@@ -13,7 +13,11 @@
 </script>
 
 {#if findings.length > 0}
-  <ul class="flex flex-col gap-1 text-micro" data-testid="runner-probe-findings" aria-label="Checks that did not pass">
+  <ul
+    class="flex flex-col gap-1 text-micro"
+    data-testid="runner-probe-findings"
+    aria-label="Checks that did not pass"
+  >
     {#each findings as finding (finding.id)}
       <li class="flex flex-wrap items-baseline gap-1.5" data-kind={finding.kind}>
         <span class="gp-chip" data-tone={KIND_TONE[finding.kind]}>{KIND_LABEL[finding.kind]}</span>

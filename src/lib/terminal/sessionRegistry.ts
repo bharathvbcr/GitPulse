@@ -190,8 +190,13 @@ export function sessionByNativeId(
  * and runs an agent CLI, whether a tab shows it or it was left in Sessions.
  * A plain shell is not counted — its job, if any, is the shell's own.
  */
-export function runningAgents<T extends Pick<TerminalSessionRecord, "launcher" | "sessionId">>(records: readonly T[]): T[] {
-  return records.filter((record) => Boolean(record.sessionId) && record.launcher !== undefined && record.launcher !== "shell");
+export function runningAgents<T extends Pick<TerminalSessionRecord, "launcher" | "sessionId">>(
+  records: readonly T[],
+): T[] {
+  return records.filter(
+    (record) =>
+      Boolean(record.sessionId) && record.launcher !== undefined && record.launcher !== "shell",
+  );
 }
 
 /**
@@ -342,7 +347,8 @@ export function createSessionRegistry() {
        */
       handOver(next: TerminalSessionRecord) {
         if (released) throw new Error("This terminal no longer owns a session slot");
-        if (next.key !== record.key && records.has(next.key)) throw new Error("This terminal already owns a session slot");
+        if (next.key !== record.key && records.has(next.key))
+          throw new Error("This terminal already owns a session slot");
         released = true;
         records.delete(record.key);
         return admit(next);

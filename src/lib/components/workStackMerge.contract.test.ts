@@ -23,7 +23,9 @@ describe("Stack merged into Overview", () => {
   it("renders through LazyView with a stable module-scope loader, not an inline arrow", () => {
     // An inline arrow is a new loader identity on every render, which misses
     // LazyView's cache and remounts the stack viewer on every parent update.
-    expect(workSource).toMatch(/const loadStack: ViewLoader = \(\) => import\("\.\/CodeStackViewer\.svelte"\);/);
+    expect(workSource).toMatch(
+      /const loadStack: ViewLoader = \(\) => import\("\.\/CodeStackViewer\.svelte"\);/,
+    );
     expect(workSource).not.toMatch(/load=\{\s*\(\)\s*=>/);
   });
 
@@ -52,7 +54,9 @@ describe("Stack merged into Overview", () => {
   it("keeps the stack cache at module scope so closing the card preserves the last tree", () => {
     // Collapsing the card unmounts the viewer. An instance-scope cache would
     // blank the card on every reopen and present "loading" as "no stack".
-    expect(stackSource).toContain("const stackCache = createRepoPanelCache<StackHierarchyPayload>();");
+    expect(stackSource).toContain(
+      "const stackCache = createRepoPanelCache<StackHierarchyPayload>();",
+    );
   });
 
   it("keeps the restack latch and cascade intact after the move", () => {
@@ -74,12 +78,12 @@ describe("Stack merged into Overview", () => {
     expect(snippetBody).toContain("aria-expanded={open}");
     expect(snippetBody).toContain("onclick={toggle}");
     expect(workSource).toContain(
-      "{@render detailToggle(showStackDetail, () => (showStackDetail = !showStackDetail), \"Branch chains and stacked diffs\")}",
+      '{@render detailToggle(showStackDetail, () => (showStackDetail = !showStackDetail), "Branch chains and stacked diffs")}',
     );
     expect(workSource).toContain("{#if showStackDetail}");
-    expect(
-      workSource.indexOf("{@render detailToggle(showStackDetail,"),
-    ).toBeLessThan(workSource.indexOf("{#if showStackDetail}"));
+    expect(workSource.indexOf("{@render detailToggle(showStackDetail,")).toBeLessThan(
+      workSource.indexOf("{#if showStackDetail}"),
+    );
   });
 
   it("mounts <LazyView load={loadStack}> strictly inside the {#if showStackDetail} block", () => {

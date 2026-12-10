@@ -49,7 +49,9 @@ export interface PollRestInput {
 export function statusPollRestMs(input: PollRestInput): number {
   const base = STATUS_POLL_INTERVAL_MS;
   const cost =
-    input.lastDurationMs !== null && Number.isFinite(input.lastDurationMs) && input.lastDurationMs > 0
+    input.lastDurationMs !== null &&
+    Number.isFinite(input.lastDurationMs) &&
+    input.lastDurationMs > 0
       ? input.lastDurationMs * STATUS_POLL_COST_FACTOR
       : 0;
   return Math.min(STATUS_POLL_MAX_INTERVAL_MS, Math.max(base, cost));

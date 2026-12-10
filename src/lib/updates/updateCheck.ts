@@ -63,7 +63,10 @@ export const UPDATE_RECHECK_MS = 60 * 60 * 1000;
  * throttle in `shouldAutoCheck`, so without this an offline machine would
  * retry on every tick.
  */
-export function createRecheckGate(now: () => number, minMs: number = UPDATE_RECHECK_MS): () => boolean {
+export function createRecheckGate(
+  now: () => number,
+  minMs: number = UPDATE_RECHECK_MS,
+): () => boolean {
   let last = now();
   return () => {
     const t = now();
@@ -121,9 +124,7 @@ export function describeUpdateCheck(result: UpdateCheck): UpdateStatus {
     const reason = result.error?.trim();
     return {
       kind: "failed",
-      message: reason
-        ? `Couldn't check for updates. ${reason}`
-        : "Couldn't check for updates.",
+      message: reason ? `Couldn't check for updates. ${reason}` : "Couldn't check for updates.",
     };
   }
   if (result.updateAvailable) {
@@ -317,8 +318,7 @@ export function checkForAppUpdate(
     typeof optionsOrInvoke === "function"
       ? optionsOrInvoke
       : (optionsOrInvoke.invokeFn ?? defaultInvoker);
-  const manual =
-    typeof optionsOrInvoke === "function" ? false : optionsOrInvoke.manual === true;
+  const manual = typeof optionsOrInvoke === "function" ? false : optionsOrInvoke.manual === true;
   const includeBetas = get(interfaceStore).includeBetaUpdates === true;
 
   // Custom invokers in unit tests bypass the shared default coalescing map
@@ -409,9 +409,7 @@ export type UpdateNotifyOutcome = "skipped" | "current" | "notified" | "failed";
  *      opted into a toast about a background request they did not make.
  *   4. A dismissed version stays silent, but only that exact version.
  */
-export async function maybeNotifyUpdate(
-  deps: UpdateNotifyDeps,
-): Promise<UpdateNotifyOutcome> {
+export async function maybeNotifyUpdate(deps: UpdateNotifyDeps): Promise<UpdateNotifyOutcome> {
   if (!shouldAutoCheck(deps.prefs, deps.now)) return "skipped";
 
   const result = await deps.check();

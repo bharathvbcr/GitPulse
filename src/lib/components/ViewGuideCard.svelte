@@ -19,14 +19,20 @@
     <!-- The slot keeps the schematic's 76px so the card does not resize, and the
          tooltip is not re-placed, when the chunk lands. -->
     <div class="h-[76px]">
-      <LazyMount load={loadViewGuideArt} name="The view schematic" props={{ view: guide.view, section: guide.section }} />
+      <LazyMount
+        load={loadViewGuideArt}
+        name="The view schematic"
+        props={{ view: guide.view, section: guide.section }}
+      />
     </div>
   </div>
   <div class="px-3 py-2.5">
     <div class="flex items-center justify-between gap-2">
       <div class="text-xs font-semibold leading-tight text-textPrimary">{guide.title}</div>
       {#if guide.shortcut}
-        <kbd class="gp-keycap shrink-0 text-micro">{shortcutTextLabel(guide.shortcut, $hostPlatform.os)}</kbd>
+        <kbd class="gp-keycap shrink-0 text-micro">
+          {shortcutTextLabel(guide.shortcut, $hostPlatform.os)}
+        </kbd>
       {/if}
     </div>
     <p class="mt-1 text-meta leading-relaxed text-textMuted">{guide.summary}</p>

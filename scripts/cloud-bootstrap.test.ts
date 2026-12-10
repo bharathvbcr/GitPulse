@@ -1,5 +1,17 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -32,7 +44,12 @@ function sandbox() {
     writeFileSync(p, `#!/bin/bash\n${body}\n`);
     chmodSync(p, 0o755);
   };
-  const run = (script: string, args: string[], env: Record<string, string> = {}, withStubs = true) =>
+  const run = (
+    script: string,
+    args: string[],
+    env: Record<string, string> = {},
+    withStubs = true,
+  ) =>
     spawnSync("/bin/bash", [script, ...args], {
       encoding: "utf8",
       timeout: 60_000,
@@ -50,14 +67,20 @@ function sandbox() {
     mkdirSync(path.join(home, "bin"), { recursive: true });
     mkdirSync(path.join(home, "state"), { recursive: true });
     const p = path.join(home, "bin/devmap");
-    writeFileSync(p, `#!/bin/bash\nif [ "$1" = --version ]; then echo "devmap 9.9.9"; exit 0; fi\n${body}\n`);
+    writeFileSync(
+      p,
+      `#!/bin/bash\nif [ "$1" = --version ]; then echo "devmap 9.9.9"; exit 0; fi\n${body}\n`,
+    );
     chmodSync(p, 0o755);
     if (stamp !== undefined) writeFileSync(path.join(home, "state/stamp"), `${stamp}\n`);
   };
   return { dir, home, stubs, stub, run, installDevmap };
 }
 
-const PIN = /^ {2}DEVMAP_REV: ([0-9a-f]{40})$/m.exec(readFileSync(path.join(root, ".github/workflows/ci.yml"), "utf8"))?.[1] ?? "";
+const PIN =
+  /^ {2}DEVMAP_REV: ([0-9a-f]{40})$/m.exec(
+    readFileSync(path.join(root, ".github/workflows/ci.yml"), "utf8"),
+  )?.[1] ?? "";
 
 /** The additional context, whether emitted as hook JSON or as plain stdout. */
 function context(stdout: string): string {
@@ -71,7 +94,11 @@ function context(stdout: string): string {
 describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh", () => {
   it("is silent and exits 0 when CLAUDE_CODE_REMOTE is not true", () => {
     const s = sandbox();
-    const envs: Record<string, string>[] = [{}, { CLAUDE_CODE_REMOTE: "false" }, { CLAUDE_CODE_REMOTE: "1" }];
+    const envs: Record<string, string>[] = [
+      {},
+      { CLAUDE_CODE_REMOTE: "false" },
+      { CLAUDE_CODE_REMOTE: "1" },
+    ];
     for (const env of envs) {
       const r = s.run(hook, [], env);
       expect(r.status).toBe(0);
@@ -121,10 +148,16 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh", 
       const state = path.join(s.dir, `sysroot/usr/local/share/${dirName}`);
       mkdirSync(bin, { recursive: true });
       mkdirSync(state, { recursive: true });
-      writeFileSync(path.join(bin, "devmap"), '#!/bin/bash\nif [ "$1" = --version ]; then echo "devmap 9.9.9"; fi\n');
+      writeFileSync(
+        path.join(bin, "devmap"),
+        '#!/bin/bash\nif [ "$1" = --version ]; then echo "devmap 9.9.9"; fi\n',
+      );
       chmodSync(path.join(bin, "devmap"), 0o755);
       writeFileSync(path.join(state, "stamp"), `source ${PIN}\n`);
-      const text = context(s.run(hook, [], { CLAUDE_CODE_REMOTE: "true", DEVMAP_BIN_DIR: "", DEVMAP_STATE_DIR: "" }).stdout);
+      const text = context(
+        s.run(hook, [], { CLAUDE_CODE_REMOTE: "true", DEVMAP_BIN_DIR: "", DEVMAP_STATE_DIR: "" })
+          .stdout,
+      );
       expect(text).toMatch(/at the repo's pin/);
     }
   });
@@ -133,8 +166,12 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh", 
     const s = sandbox();
     s.installDevmap("true", `source ${PIN}`);
     expect(s.run(hook, [], { SSH_CONNECTION: "1.2.3.4 22 5.6.7.8 22" }).stdout).toBe("");
-    expect(context(s.run(hook, [], { WAYLODE_SESSION_BOOTSTRAP: "1" }).stdout)).toMatch(/DevMap is available/);
-    expect(context(s.run(hook, [], { GITPULSE_SESSION_BOOTSTRAP: "1" }).stdout)).toMatch(/DevMap is available/);
+    expect(context(s.run(hook, [], { WAYLODE_SESSION_BOOTSTRAP: "1" }).stdout)).toMatch(
+      /DevMap is available/,
+    );
+    expect(context(s.run(hook, [], { GITPULSE_SESSION_BOOTSTRAP: "1" }).stdout)).toMatch(
+      /DevMap is available/,
+    );
   });
 
   it("reports a failed build instead of claiming the index is ready", () => {
@@ -161,7 +198,9 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh", 
   it("is registered as the SessionStart hook and keeps the attribution block", () => {
     const settings = JSON.parse(readFileSync(path.join(root, ".claude/settings.json"), "utf8"));
     expect(settings.attribution).toEqual({ commit: "", pr: "", sessionUrl: false });
-    const commands = settings.hooks.SessionStart.flatMap((g: { hooks: { command: string }[] }) => g.hooks.map((h) => h.command));
+    const commands = settings.hooks.SessionStart.flatMap((g: { hooks: { command: string }[] }) =>
+      g.hooks.map((h) => h.command),
+    );
     expect(commands.join("\n")).toContain("scripts/cloud/session-start.sh");
     const group = settings.hooks.SessionStart[0];
     expect(group.matcher).toBe("startup|resume");
@@ -175,239 +214,289 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh", 
  * `trust`, never says the repository is trusted, and never lets a probe that
  * could not run read as available.
  */
-describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh and waylode-mcp", () => {
-  /**
-   * The system directories with every entry but timeout(1) and gtimeout, so the
-   * hook takes its own bound, as it does on a host without coreutils (GitHub's
-   * macOS runners). Made once, on first use.
-   */
-  let farm = "";
-  function withoutTimeout(): string {
-    if (farm) return farm;
-    farm = mkdtempSync(path.join(tmpdir(), "cloud-bootstrap-path-"));
-    tmps.push(farm);
-    linkFarm(farm, ["/usr/bin", "/bin"], new Set(["timeout", "gtimeout"]));
-    return farm;
-  }
+describe.skipIf(process.platform === "win32")(
+  "scripts/cloud/session-start.sh and waylode-mcp",
+  () => {
+    /**
+     * The system directories with every entry but timeout(1) and gtimeout, so the
+     * hook takes its own bound, as it does on a host without coreutils (GitHub's
+     * macOS runners). Made once, on first use.
+     */
+    let farm = "";
+    function withoutTimeout(): string {
+      if (farm) return farm;
+      farm = mkdtempSync(path.join(tmpdir(), "cloud-bootstrap-path-"));
+      tmps.push(farm);
+      linkFarm(farm, ["/usr/bin", "/bin"], new Set(["timeout", "gtimeout"]));
+      return farm;
+    }
 
-  /** Links each name found in `dirs` into `farm` once, the first directory's entry winning, leaving out `skip`. */
-  function linkFarm(farm: string, dirs: string[], skip: Set<string>): void {
-    const linked = new Set<string>();
-    for (const dir of dirs) {
-      for (const name of readdirSync(dir)) {
-        if (skip.has(name) || linked.has(name)) continue;
-        symlinkSync(path.join(dir, name), path.join(farm, name));
-        linked.add(name);
+    /** Links each name found in `dirs` into `farm` once, the first directory's entry winning, leaving out `skip`. */
+    function linkFarm(farm: string, dirs: string[], skip: Set<string>): void {
+      const linked = new Set<string>();
+      for (const dir of dirs) {
+        for (const name of readdirSync(dir)) {
+          if (skip.has(name) || linked.has(name)) continue;
+          symlinkSync(path.join(dir, name), path.join(farm, name));
+          linked.add(name);
+        }
       }
     }
-  }
 
-  // On Ubuntu /bin is /usr/bin (usrmerge), so every name comes twice, and some
-  // entries are dangling symlinks (/bin/grub-ntldr-img): existsSync() follows
-  // the farm's link to them and reads false, so the second pass linked the name
-  // again and failed with EEXIST (CI run 46797642555).
-  it("the timeout-free PATH links a name found twice once, even when it is a dangling symlink", () => {
-    const base = mkdtempSync(path.join(tmpdir(), "cloud-bootstrap-farm-"));
-    tmps.push(base);
-    const [a, b, out] = ["a", "b", "out"].map((d) => path.join(base, d));
-    [a, b, out].forEach((d) => mkdirSync(d));
-    for (const dir of [a, b]) {
-      symlinkSync(path.join(base, "nowhere"), path.join(dir, "dangling"));
-      writeFileSync(path.join(dir, "tool"), "");
+    // On Ubuntu /bin is /usr/bin (usrmerge), so every name comes twice, and some
+    // entries are dangling symlinks (/bin/grub-ntldr-img): existsSync() follows
+    // the farm's link to them and reads false, so the second pass linked the name
+    // again and failed with EEXIST (CI run 46797642555).
+    it("the timeout-free PATH links a name found twice once, even when it is a dangling symlink", () => {
+      const base = mkdtempSync(path.join(tmpdir(), "cloud-bootstrap-farm-"));
+      tmps.push(base);
+      const [a, b, out] = ["a", "b", "out"].map((d) => path.join(base, d));
+      [a, b, out].forEach((d) => mkdirSync(d));
+      for (const dir of [a, b]) {
+        symlinkSync(path.join(base, "nowhere"), path.join(dir, "dangling"));
+        writeFileSync(path.join(dir, "tool"), "");
+      }
+      writeFileSync(path.join(a, "timeout"), "");
+      linkFarm(out, [a, b], new Set(["timeout"]));
+      expect(readdirSync(out).sort()).toEqual(["dangling", "tool"]);
+      expect(lstatSync(path.join(out, "dangling")).isSymbolicLink()).toBe(true);
+    });
+
+    /** A sandbox with a devmap that builds, and a `waylode-mcp` stub that logs every call. */
+    function withMcp(
+      name: string,
+      body: string,
+      env: Record<string, string> = {},
+      opts: { noTimeout?: boolean } = {},
+    ) {
+      const s = sandbox();
+      const log = path.join(s.dir, "mcp.log");
+      s.installDevmap("true", `source ${PIN}`);
+      s.stub(
+        name,
+        `echo "$*" >> "${log}"\nif [ "$1" = --version ]; then echo "waylode-mcp 9.9.9"; exit 0; fi\n${body}`,
+      );
+      const path_: Record<string, string> = opts.noTimeout
+        ? { PATH: `${s.stubs}:${withoutTimeout()}` }
+        : {};
+      const started = Date.now();
+      const r = s.run(hook, [], { CLAUDE_CODE_REMOTE: "true", ...env, ...path_ });
+      const elapsedMs = Date.now() - started;
+      const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
+      return { r, text: context(r.stdout), calls, elapsedMs };
     }
-    writeFileSync(path.join(a, "timeout"), "");
-    linkFarm(out, [a, b], new Set(["timeout"]));
-    expect(readdirSync(out).sort()).toEqual(["dangling", "tool"]);
-    expect(lstatSync(path.join(out, "dangling")).isSymbolicLink()).toBe(true);
-  });
 
-  /** A sandbox with a devmap that builds, and a `waylode-mcp` stub that logs every call. */
-  function withMcp(name: string, body: string, env: Record<string, string> = {}, opts: { noTimeout?: boolean } = {}) {
-    const s = sandbox();
-    const log = path.join(s.dir, "mcp.log");
-    s.installDevmap("true", `source ${PIN}`);
-    s.stub(name, `echo "$*" >> "${log}"\nif [ "$1" = --version ]; then echo "waylode-mcp 9.9.9"; exit 0; fi\n${body}`);
-    const path_: Record<string, string> = opts.noTimeout ? { PATH: `${s.stubs}:${withoutTimeout()}` } : {};
-    const started = Date.now();
-    const r = s.run(hook, [], { CLAUDE_CODE_REMOTE: "true", ...env, ...path_ });
-    const elapsedMs = Date.now() - started;
-    const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
-    return { r, text: context(r.stdout), calls, elapsedMs };
-  }
+    // Without timeout(1) the hook bounds each command itself. It used to look in
+    // whole seconds, so every bounded command, however quick, held the hook for
+    // a second, and an overrun for a second more: on a macOS runner the probe
+    // tests outlived vitest's 5 s limit (CI run 46726506536).
+    it("without timeout(1), a probe that answers at once does not hold the hook for a second", () => {
+      expect(
+        spawnSync("/bin/bash", ["-c", "command -v timeout gtimeout"], {
+          env: { PATH: withoutTimeout() },
+        }).status,
+      ).not.toBe(0);
+      const { text, elapsedMs } = withMcp(
+        "waylode-mcp",
+        `echo '{"ok":true}'`,
+        {},
+        { noTimeout: true },
+      );
+      expect(text).toMatch(/answered a read-only probe/);
+      // The probe and the devmap build are each bounded: the old whole-second
+      // poll took at least 2 s for the pair.
+      expect(elapsedMs).toBeLessThan(1900);
+    });
 
-  // Without timeout(1) the hook bounds each command itself. It used to look in
-  // whole seconds, so every bounded command, however quick, held the hook for
-  // a second, and an overrun for a second more: on a macOS runner the probe
-  // tests outlived vitest's 5 s limit (CI run 46726506536).
-  it("without timeout(1), a probe that answers at once does not hold the hook for a second", () => {
-    expect(spawnSync("/bin/bash", ["-c", "command -v timeout gtimeout"], { env: { PATH: withoutTimeout() } }).status).not.toBe(0);
-    const { text, elapsedMs } = withMcp("waylode-mcp", `echo '{"ok":true}'`, {}, { noTimeout: true });
-    expect(text).toMatch(/answered a read-only probe/);
-    // The probe and the devmap build are each bounded: the old whole-second
-    // poll took at least 2 s for the pair.
-    expect(elapsedMs).toBeLessThan(1900);
-  });
+    // This used to assert elapsed < 2900 ms from spawn to exit, which counts
+    // process start-up and scheduling: loaded macOS runners measured 3012 ms
+    // (PR #92) and 2918 ms (PR #94, run 47483354952) for a probe that was cut
+    // correctly. It now asserts the cut itself. The probe would sleep 20 s and
+    // records the SIGTERM it gets; the whole-second poll this file once guarded
+    // against is the quick-probe test's job above.
+    const pidAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
 
-  // This used to assert elapsed < 2900 ms from spawn to exit, which counts
-  // process start-up and scheduling: loaded macOS runners measured 3012 ms
-  // (PR #92) and 2918 ms (PR #94, run 47483354952) for a probe that was cut
-  // correctly. It now asserts the cut itself. The probe would sleep 20 s and
-  // records the SIGTERM it gets; the whole-second poll this file once guarded
-  // against is the quick-probe test's job above.
-  const pidAlive = (pid: number): boolean => {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch {
-      return false;
-    }
-  };
+    it("without timeout(1), a probe that overruns is cut off by the hook's own bound", () => {
+      expect(
+        spawnSync("/bin/bash", ["-c", "command -v timeout gtimeout"], {
+          env: { PATH: withoutTimeout() },
+        }).status,
+      ).not.toBe(0);
+      const marks = mkdtempSync(path.join(tmpdir(), "cloud-bootstrap-probe-"));
+      tmps.push(marks);
+      const body = [
+        `trap 'echo TERM >> "${marks}/term"; exit 143' TERM`,
+        `sleep 20 & echo $! > "${marks}/sleep.pid"`,
+        "wait",
+      ].join("\n");
+      const { r, text, elapsedMs } = withMcp(
+        "waylode-mcp",
+        body,
+        { WAYLODE_MCP_PROBE_TIMEOUT: "1" },
+        { noTimeout: true },
+      );
+      // The hook ended by itself (not spawnSync's 60 s timeout) and reported the
+      // probe through its bound's exit status (124 or 137), the only path that
+      // prints this sentence.
+      expect(r.signal).toBeNull();
+      expect(r.status).toBe(0);
+      expect(text).toMatch(/did not answer a read-only probe within 1s/);
+      // The hook's SIGTERM reached the probe, and the probe's child is gone: it
+      // was cut, and its process group with it, rather than left running.
+      expect(existsSync(path.join(marks, "term"))).toBe(true);
+      const sleeper = Number(readFileSync(path.join(marks, "sleep.pid"), "utf8").trim());
+      // A killed child stays visible to signal 0 as a zombie until init reaps it,
+      // so wait (bounded) for the pid to go away before asserting it is gone.
+      for (let waited = 0; waited < 2000 && pidAlive(sleeper); waited += 25) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+      }
+      expect(pidAlive(sleeper)).toBe(false);
+      // Not cut before its 1 s bound: load only lengthens this.
+      expect(elapsedMs).toBeGreaterThanOrEqual(1000);
+      // Far below the probe's own 20 s, so a probe that ran to its end, or was
+      // waited out, cannot pass. Runs measure about 1.5 s here and 3 s on a
+      // loaded macOS runner; 10 s leaves more than three times the worst seen.
+      expect(elapsedMs).toBeLessThan(10_000);
+      // vitest's 5 s default would otherwise be the real, tighter bound.
+    }, 30_000);
 
-  it("without timeout(1), a probe that overruns is cut off by the hook's own bound", () => {
-    expect(spawnSync("/bin/bash", ["-c", "command -v timeout gtimeout"], { env: { PATH: withoutTimeout() } }).status).not.toBe(0);
-    const marks = mkdtempSync(path.join(tmpdir(), "cloud-bootstrap-probe-"));
-    tmps.push(marks);
-    const body = [
-      `trap 'echo TERM >> "${marks}/term"; exit 143' TERM`,
-      `sleep 20 & echo $! > "${marks}/sleep.pid"`,
-      "wait",
-    ].join("\n");
-    const { r, text, elapsedMs } = withMcp("waylode-mcp", body, { WAYLODE_MCP_PROBE_TIMEOUT: "1" }, { noTimeout: true });
-    // The hook ended by itself (not spawnSync's 60 s timeout) and reported the
-    // probe through its bound's exit status (124 or 137), the only path that
-    // prints this sentence.
-    expect(r.signal).toBeNull();
-    expect(r.status).toBe(0);
-    expect(text).toMatch(/did not answer a read-only probe within 1s/);
-    // The hook's SIGTERM reached the probe, and the probe's child is gone: it
-    // was cut, and its process group with it, rather than left running.
-    expect(existsSync(path.join(marks, "term"))).toBe(true);
-    const sleeper = Number(readFileSync(path.join(marks, "sleep.pid"), "utf8").trim());
-    // A killed child stays visible to signal 0 as a zombie until init reaps it,
-    // so wait (bounded) for the pid to go away before asserting it is gone.
-    for (let waited = 0; waited < 2000 && pidAlive(sleeper); waited += 25) {
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
-    }
-    expect(pidAlive(sleeper)).toBe(false);
-    // Not cut before its 1 s bound: load only lengthens this.
-    expect(elapsedMs).toBeGreaterThanOrEqual(1000);
-    // Far below the probe's own 20 s, so a probe that ran to its end, or was
-    // waited out, cannot pass. Runs measure about 1.5 s here and 3 s on a
-    // loaded macOS runner; 10 s leaves more than three times the worst seen.
-    expect(elapsedMs).toBeLessThan(10_000);
-    // vitest's 5 s default would otherwise be the real, tighter bound.
-  }, 30_000);
+    it("says it is not installed when neither name is on PATH, without a stale reason", () => {
+      const s = sandbox();
+      s.installDevmap("true", `source ${PIN}`);
+      const text = context(s.run(hook, [], { CLAUDE_CODE_REMOTE: "true" }).stdout);
+      expect(text).toMatch(/waylode-mcp .*not installed/);
+      expect(text).toMatch(/no Linux build is published/);
+      expect(text).not.toMatch(/desktop-only|not available in remote sessions/);
+    });
 
-  it("says it is not installed when neither name is on PATH, without a stale reason", () => {
-    const s = sandbox();
-    s.installDevmap("true", `source ${PIN}`);
-    const text = context(s.run(hook, [], { CLAUDE_CODE_REMOTE: "true" }).stdout);
-    expect(text).toMatch(/waylode-mcp .*not installed/);
-    expect(text).toMatch(/no Linux build is published/);
-    expect(text).not.toMatch(/desktop-only|not available in remote sessions/);
-  });
+    it("reports the version and the probe's answer, and does not call that trusted", () => {
+      const { r, text, calls } = withMcp("waylode-mcp", `echo '{"ok":true}'`);
+      expect(r.status).toBe(0);
+      expect(text).toMatch(/waylode-mcp 9\.9\.9/);
+      expect(text).toMatch(/answered a read-only probe/);
+      expect(text).toMatch(/not (a claim|proof)[^.]*trusted/);
+      expect(calls).toContain(`call waylode_status repo_path=${root} --compact --timeout-ms 15000`);
+    });
 
-  it("reports the version and the probe's answer, and does not call that trusted", () => {
-    const { r, text, calls } = withMcp("waylode-mcp", `echo '{"ok":true}'`);
-    expect(r.status).toBe(0);
-    expect(text).toMatch(/waylode-mcp 9\.9\.9/);
-    expect(text).toMatch(/answered a read-only probe/);
-    expect(text).toMatch(/not (a claim|proof)[^.]*trusted/);
-    expect(calls).toContain(`call waylode_status repo_path=${root} --compact --timeout-ms 15000`);
-  });
+    it("never runs trust, in any form, and never names the flag that skips the prompt", () => {
+      for (const body of [`echo '{"ok":true}'`, `echo "REPOSITORY_TRUST_REQUIRED: x"; exit 1`]) {
+        const { text, calls } = withMcp("waylode-mcp", body);
+        expect(
+          calls.some((call) => /(^|\s)trust(\s|$)/.test(call)),
+          calls.join("|"),
+        ).toBe(false);
+        expect(text).not.toMatch(/--yes/);
+      }
+    });
 
-  it("never runs trust, in any form, and never names the flag that skips the prompt", () => {
-    for (const body of [`echo '{"ok":true}'`, `echo "REPOSITORY_TRUST_REQUIRED: x"; exit 1`]) {
-      const { text, calls } = withMcp("waylode-mcp", body);
-      expect(calls.some((call) => /(^|\s)trust(\s|$)/.test(call)), calls.join("|")).toBe(false);
-      expect(text).not.toMatch(/--yes/);
-    }
-  });
+    it("reports a refusal as the person's step, naming the command and telling the agent not to run it", () => {
+      const { text } = withMcp(
+        "waylode-mcp",
+        `echo "REPOSITORY_TRUST_REQUIRED: not yet" >&2; exit 1`,
+      );
+      expect(text).toMatch(/refuses this repository \(REPOSITORY_TRUST_REQUIRED\)/);
+      expect(text).toMatch(/`waylode-mcp trust <path>`/);
+      expect(text).toMatch(/never run `waylode-mcp trust`/);
+      expect(text).not.toMatch(/answered a read-only probe/);
+    });
 
-  it("reports a refusal as the person's step, naming the command and telling the agent not to run it", () => {
-    const { text } = withMcp("waylode-mcp", `echo "REPOSITORY_TRUST_REQUIRED: not yet" >&2; exit 1`);
-    expect(text).toMatch(/refuses this repository \(REPOSITORY_TRUST_REQUIRED\)/);
-    expect(text).toMatch(/`waylode-mcp trust <path>`/);
-    expect(text).toMatch(/never run `waylode-mcp trust`/);
-    expect(text).not.toMatch(/answered a read-only probe/);
-  });
+    it("reports a probe that timed out as unavailable, not as a refusal or an answer", () => {
+      const { text } = withMcp("waylode-mcp", "sleep 20", { WAYLODE_MCP_PROBE_TIMEOUT: "1" });
+      expect(text).toMatch(/did not answer a read-only probe within 1s/);
+      expect(text).toMatch(/UNAVAILABLE/);
+      expect(text).not.toMatch(/answered a read-only probe|refuses this repository/);
+    });
 
-  it("reports a probe that timed out as unavailable, not as a refusal or an answer", () => {
-    const { text } = withMcp("waylode-mcp", "sleep 20", { WAYLODE_MCP_PROBE_TIMEOUT: "1" });
-    expect(text).toMatch(/did not answer a read-only probe within 1s/);
-    expect(text).toMatch(/UNAVAILABLE/);
-    expect(text).not.toMatch(/answered a read-only probe|refuses this repository/);
-  });
+    it("reports a probe that failed with its exit status, not as an answer", () => {
+      const { text } = withMcp("waylode-mcp", `echo "boom" >&2; exit 2`);
+      expect(text).toMatch(/probe failed \(exit 2/);
+      expect(text).toMatch(/UNAVAILABLE/);
+      expect(text).not.toMatch(/answered a read-only probe/);
+    });
 
-  it("reports a probe that failed with its exit status, not as an answer", () => {
-    const { text } = withMcp("waylode-mcp", `echo "boom" >&2; exit 2`);
-    expect(text).toMatch(/probe failed \(exit 2/);
-    expect(text).toMatch(/UNAVAILABLE/);
-    expect(text).not.toMatch(/answered a read-only probe/);
-  });
+    it("reads exit 3 (an answer that says part of it is incomplete) as an answer, not as a dead server", () => {
+      // The real waylode-mcp exits 3 on waylode_status for a repository whose code graph is not built
+      // yet, which is the state this hook runs in: it must not call a working server UNAVAILABLE.
+      const { text } = withMcp("waylode-mcp", `echo '{"codeintel":{"available":false}}'; exit 3`);
+      expect(text).toMatch(/answered a read-only probe/);
+      expect(text).toMatch(/exit 3: it reported part of its answer as incomplete/);
+      expect(text).not.toMatch(/UNAVAILABLE|probe failed/);
+    });
 
-  it("reads exit 3 (an answer that says part of it is incomplete) as an answer, not as a dead server", () => {
-    // The real waylode-mcp exits 3 on waylode_status for a repository whose code graph is not built
-    // yet, which is the state this hook runs in: it must not call a working server UNAVAILABLE.
-    const { text } = withMcp("waylode-mcp", `echo '{"codeintel":{"available":false}}'; exit 3`);
-    expect(text).toMatch(/answered a read-only probe/);
-    expect(text).toMatch(/exit 3: it reported part of its answer as incomplete/);
-    expect(text).not.toMatch(/UNAVAILABLE|probe failed/);
-  });
+    it("does not call an empty exit-0 probe an answer", () => {
+      const { text } = withMcp("waylode-mcp", "exit 0");
+      expect(text).toMatch(/probe failed \(exit 0: no output\)/);
+      expect(text).toMatch(/UNAVAILABLE/);
+      expect(text).not.toMatch(/answered a read-only probe/);
+    });
 
-  it("does not call an empty exit-0 probe an answer", () => {
-    const { text } = withMcp("waylode-mcp", "exit 0");
-    expect(text).toMatch(/probe failed \(exit 0: no output\)/);
-    expect(text).toMatch(/UNAVAILABLE/);
-    expect(text).not.toMatch(/answered a read-only probe/);
-  });
+    it("reads the CLI's own deadline (exit 4) as unavailable", () => {
+      const { text } = withMcp("waylode-mcp", "exit 4");
+      expect(text).toMatch(/within its own 15s deadline/);
+      expect(text).toMatch(/UNAVAILABLE/);
+      expect(text).not.toMatch(/answered a read-only probe/);
+    });
 
-  it("reads the CLI's own deadline (exit 4) as unavailable", () => {
-    const { text } = withMcp("waylode-mcp", "exit 4");
-    expect(text).toMatch(/within its own 15s deadline/);
-    expect(text).toMatch(/UNAVAILABLE/);
-    expect(text).not.toMatch(/answered a read-only probe/);
-  });
+    it("does not read a successful answer that merely contains a refusal word as a refusal", () => {
+      const { text } = withMcp(
+        "waylode-mcp",
+        `echo '{"title":"fix untrusted_repository REPOSITORY_TRUST_REQUIRED"}'`,
+      );
+      expect(text).toMatch(/answered a read-only probe/);
+      expect(text).not.toMatch(/refuses this repository/);
+    });
 
-  it("does not read a successful answer that merely contains a refusal word as a refusal", () => {
-    const { text } = withMcp("waylode-mcp", `echo '{"title":"fix untrusted_repository REPOSITORY_TRUST_REQUIRED"}'`);
-    expect(text).toMatch(/answered a read-only probe/);
-    expect(text).not.toMatch(/refuses this repository/);
-  });
+    it("still reports a trust refusal that arrives with exit 3 as a refusal", () => {
+      const { text } = withMcp("waylode-mcp", `echo "REPOSITORY_TRUST_REQUIRED: not yet"; exit 3`);
+      expect(text).toMatch(/refuses this repository/);
+      expect(text).not.toMatch(/answered a read-only probe/);
+    });
 
-  it("still reports a trust refusal that arrives with exit 3 as a refusal", () => {
-    const { text } = withMcp("waylode-mcp", `echo "REPOSITORY_TRUST_REQUIRED: not yet"; exit 3`);
-    expect(text).toMatch(/refuses this repository/);
-    expect(text).not.toMatch(/answered a read-only probe/);
-  });
+    it("names `waylode-mcp trust` in the agent files and the cloud doc once the trust CLI exists in the tree", () => {
+      expect(
+        existsSync(path.join(root, "src-tauri/src/trust_cli.rs")),
+        "trust_cli.rs moved: update this test",
+      ).toBe(true);
+      for (const file of ["AGENTS.md", "CLAUDE.md", "docs/CLOUD_SESSIONS.md"]) {
+        const text = readFileSync(path.join(root, file), "utf8");
+        expect(text, file).toMatch(/waylode-mcp trust/);
+        expect(text, file).not.toMatch(
+          /made in the desktop app on the machine that holds it|desktop-only trust grant/,
+        );
+      }
+    });
 
-  it("names `waylode-mcp trust` in the agent files and the cloud doc once the trust CLI exists in the tree", () => {
-    expect(existsSync(path.join(root, "src-tauri/src/trust_cli.rs")), "trust_cli.rs moved: update this test").toBe(true);
-    for (const file of ["AGENTS.md", "CLAUDE.md", "docs/CLOUD_SESSIONS.md"]) {
-      const text = readFileSync(path.join(root, file), "utf8");
-      expect(text, file).toMatch(/waylode-mcp trust/);
-      expect(text, file).not.toMatch(/made in the desktop app on the machine that holds it|desktop-only trust grant/);
-    }
-  });
+    it("falls back to the legacy name and says which one it found", () => {
+      const { text, calls } = withMcp("gitpulse-mcp", `echo '{"ok":true}'`);
+      expect(text).toMatch(/gitpulse-mcp 9\.9\.9|waylode-mcp 9\.9\.9/);
+      expect(text).toMatch(/\(legacy gitpulse-mcp\)/);
+      expect(calls.length).toBeGreaterThan(1);
+    });
 
-  it("falls back to the legacy name and says which one it found", () => {
-    const { text, calls } = withMcp("gitpulse-mcp", `echo '{"ok":true}'`);
-    expect(text).toMatch(/gitpulse-mcp 9\.9\.9|waylode-mcp 9\.9\.9/);
-    expect(text).toMatch(/\(legacy gitpulse-mcp\)/);
-    expect(calls.length).toBeGreaterThan(1);
-  });
-
-  it("still reports waylode-mcp when devmap is missing", () => {
-    const s = sandbox();
-    s.stub("waylode-mcp", `if [ "$1" = --version ]; then echo "waylode-mcp 9.9.9"; exit 0; fi\necho '{"ok":true}'`);
-    const text = context(s.run(hook, [], { CLAUDE_CODE_REMOTE: "true" }).stdout);
-    expect(text).toMatch(/UNAVAILABLE/);
-    expect(text).toMatch(/answered a read-only probe/);
-  });
-});
+    it("still reports waylode-mcp when devmap is missing", () => {
+      const s = sandbox();
+      s.stub(
+        "waylode-mcp",
+        `if [ "$1" = --version ]; then echo "waylode-mcp 9.9.9"; exit 0; fi\necho '{"ok":true}'`,
+      );
+      const text = context(s.run(hook, [], { CLAUDE_CODE_REMOTE: "true" }).stdout);
+      expect(text).toMatch(/UNAVAILABLE/);
+      expect(text).toMatch(/answered a read-only probe/);
+    });
+  },
+);
 
 describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
-  const pin = /^ {2}DEVMAP_REV: ([0-9a-f]{40})$/m.exec(readFileSync(path.join(root, ".github/workflows/ci.yml"), "utf8"))?.[1];
+  const pin = /^ {2}DEVMAP_REV: ([0-9a-f]{40})$/m.exec(
+    readFileSync(path.join(root, ".github/workflows/ci.yml"), "utf8"),
+  )?.[1];
 
   it("finds the pin in ci.yml", () => expect(pin).toBeDefined());
 
@@ -418,7 +507,9 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     const last = r.stdout.trim().split("\n").at(-1) ?? "";
     expect(last).toMatch(/^devmap: UNAVAILABLE: cargo not found/);
     expect(r.stdout).not.toMatch(/devmap: AVAILABLE/);
-    expect(r.stdout).toMatch(/waylode-mcp \(legacy gitpulse-mcp\): no published Linux build; not installed by this script/);
+    expect(r.stdout).toMatch(
+      /waylode-mcp \(legacy gitpulse-mcp\): no published Linux build; not installed by this script/,
+    );
     expect(r.stdout).not.toMatch(/desktop-only trust/);
     expect(existsSync(path.join(s.home, "bin/devmap"))).toBe(false);
     expect(s.run(setup, ["--strict"], {}, false).status).toBe(1);
@@ -442,7 +533,9 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     );
     const first = s.run(setup, []);
     expect(first.status).toBe(0);
-    expect(first.stdout.trim().split("\n").at(-1)).toMatch(/^devmap: AVAILABLE devmap 9\.9\.9 .*built from source at pinned rev/);
+    expect(first.stdout.trim().split("\n").at(-1)).toMatch(
+      /^devmap: AVAILABLE devmap 9\.9\.9 .*built from source at pinned rev/,
+    );
     const calls = readFileSync(log, "utf8");
     expect(calls).toContain(`--rev ${pin}`);
     expect(calls).toContain("--locked");
@@ -485,8 +578,11 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
 
   it("bounds the stderr tail it reports to 5 lines and 600 characters", () => {
     const s = sandbox();
-    s.stub("cargo", `for i in 1 2 3 4 5 6 7 8; do echo "line$i ${"x".repeat(200)}" >&2; done\nexit 1`);
-    const last = (s.run(setup, []).stdout.trim().split("\n").at(-1) ?? "");
+    s.stub(
+      "cargo",
+      `for i in 1 2 3 4 5 6 7 8; do echo "line$i ${"x".repeat(200)}" >&2; done\nexit 1`,
+    );
+    const last = s.run(setup, []).stdout.trim().split("\n").at(-1) ?? "";
     const tail = last.split("last output: ")[1] ?? "";
     expect(tail.length).toBeLessThanOrEqual(600);
     expect(last).not.toContain("line1 ");
@@ -495,7 +591,10 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
 
   it("names a network error only when the output shows one", () => {
     const s = sandbox();
-    s.stub("cargo", "echo 'fatal: unable to access https://github.com/x: Could not resolve host: github.com' >&2\nexit 101");
+    s.stub(
+      "cargo",
+      "echo 'fatal: unable to access https://github.com/x: Could not resolve host: github.com' >&2\nexit 101",
+    );
     expect(s.run(setup, []).stdout).toMatch(/output shows a network error/);
   });
 
@@ -504,13 +603,18 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     s.stub("cargo", "exec sleep 30");
     const r = s.run(setup, [], { DEVMAP_INSTALL_TIMEOUT: "1" });
     expect(r.status).toBe(0);
-    expect(r.stdout.trim().split("\n").at(-1)).toMatch(/^devmap: UNAVAILABLE: cargo install .* timed out after 1s \(exit 124\)/);
+    expect(r.stdout.trim().split("\n").at(-1)).toMatch(
+      /^devmap: UNAVAILABLE: cargo install .* timed out after 1s \(exit 124\)/,
+    );
   });
 
   it("rebuilds when the pin changes", () => {
     const s = sandbox();
     const log = path.join(s.dir, "cargo.log");
-    s.stub("cargo", `echo "$*" >> "${log}"\nroot=""\nwhile [ $# -gt 0 ]; do [ "$1" = --root ] && root="$2"; shift; done\nmkdir -p "$root/bin"\nprintf '#!/bin/bash\\necho "devmap 9.9.9"\\n' > "$root/bin/devmap"\nchmod +x "$root/bin/devmap"`);
+    s.stub(
+      "cargo",
+      `echo "$*" >> "${log}"\nroot=""\nwhile [ $# -gt 0 ]; do [ "$1" = --root ] && root="$2"; shift; done\nmkdir -p "$root/bin"\nprintf '#!/bin/bash\\necho "devmap 9.9.9"\\n' > "$root/bin/devmap"\nchmod +x "$root/bin/devmap"`,
+    );
     s.run(setup, [], { DEVMAP_REV: "a".repeat(40) });
     s.run(setup, [], { DEVMAP_REV: "b".repeat(40) });
     expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(2);
@@ -526,7 +630,11 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
   const lastLine = (out: string) => out.trim().split("\n").at(-1) ?? "";
 
   it("keeps its exit-0 contract with no HOME at all", () => {
-    const r = spawnSync("/bin/bash", [setup], { encoding: "utf8", timeout: 60_000, env: { PATH: "/usr/bin:/bin" } });
+    const r = spawnSync("/bin/bash", [setup], {
+      encoding: "utf8",
+      timeout: 60_000,
+      env: { PATH: "/usr/bin:/bin" },
+    });
     expect(r.status).toBe(0);
     expect(r.stderr).not.toMatch(/unbound variable/);
     expect(lastLine(r.stdout)).toMatch(/^devmap: UNAVAILABLE/);
@@ -547,7 +655,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
   it("as root installs a real 0755 copy and a world-readable stamp in waylode-devmap, not a symlink into root's home", () => {
     const s = sandbox();
     s.stub("cargo", cargoOk);
-    s.stub("id", 'echo 0');
+    s.stub("id", "echo 0");
     const r = s.run(setup, [], { DEVMAP_BIN_DIR: "", DEVMAP_STATE_DIR: "" });
     expect(r.status).toBe(0);
     const bin = path.join(s.dir, "sysroot/usr/local/bin/devmap");
@@ -566,7 +674,9 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     expect(lastLine(s.run(setup, []).stdout)).toContain(`pin ${PIN.slice(0, 12)} from repo ci.yml`);
     const s2 = sandbox();
     s2.stub("cargo", cargoOk);
-    expect(lastLine(s2.run(setup, [], { DEVMAP_REV: "e".repeat(40) }).stdout)).toContain("pin eeeeeeeeeeee from env DEVMAP_REV");
+    expect(lastLine(s2.run(setup, [], { DEVMAP_REV: "e".repeat(40) }).stdout)).toContain(
+      "pin eeeeeeeeeeee from env DEVMAP_REV",
+    );
   });
 
   it("labels a pin fetched from GitHub main when the repo is not present (WAYLODE_RAW_BASE and legacy GITPULSE_RAW_BASE)", () => {
@@ -576,7 +686,9 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     const pasted = path.join(s.dir, "pasted/setup.sh");
     mkdirSync(path.dirname(pasted));
     copyFileSync(setup, pasted);
-    expect(lastLine(s.run(pasted, []).stdout)).toContain("pin dddddddddddd from github main ci.yml");
+    expect(lastLine(s.run(pasted, []).stdout)).toContain(
+      "pin dddddddddddd from github main ci.yml",
+    );
   });
 
   it("kills the build's children, not just cargo, when it overruns", () => {
@@ -589,7 +701,9 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
   });
 
   it("the devcontainer setup calls the same installer", () => {
-    expect(readFileSync(path.join(root, ".devcontainer/setup.sh"), "utf8")).toContain("scripts/cloud/setup.sh");
+    expect(readFileSync(path.join(root, ".devcontainer/setup.sh"), "utf8")).toContain(
+      "scripts/cloud/setup.sh",
+    );
   });
 });
 
@@ -605,7 +719,9 @@ describe("supply-chain pins (OpenSSF Scorecard: PinnedDependencies, BinaryArtifa
     const curls = setupSh.split("\n").filter((line) => /^\s*curl\s+-/.test(line));
     expect(curls).toHaveLength(1); // the body of fetch_pinned, nothing else
     expect(setupSh).toMatch(/echo "\$2 {2}\$DOWNLOAD_DIR\/\$3" \| sha256sum -c -/);
-    const digests = [...setupSh.matchAll(/^\s*(?:ACTIONLINT|BUN)_SHA256=(\S+)$/gm)].map((m) => m[1]);
+    const digests = [...setupSh.matchAll(/^\s*(?:ACTIONLINT|BUN)_SHA256=(\S+)$/gm)].map(
+      (m) => m[1],
+    );
     expect(digests).toHaveLength(4); // two tools x two architectures
     for (const digest of digests) expect(digest).toMatch(/^[0-9a-f]{64}$/);
     const fetches = setupSh.split("\n").filter((line) => /^\s*fetch_pinned\s+"/.test(line));
@@ -613,7 +729,9 @@ describe("supply-chain pins (OpenSSF Scorecard: PinnedDependencies, BinaryArtifa
   });
 
   it("the devcontainer installs the bun version package.json names", () => {
-    const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")) as { packageManager: string };
+    const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")) as {
+      packageManager: string;
+    };
     expect(setupSh).toContain(`BUN_VERSION=${pkg.packageManager.replace("bun@", "")} `);
   });
 
@@ -630,7 +748,11 @@ describe("supply-chain pins (OpenSSF Scorecard: PinnedDependencies, BinaryArtifa
     walk(framework);
     expect(found).toEqual([]);
     const manifest = JSON.parse(readFileSync(path.join(framework, "PATCHES.json"), "utf8")) as {
-      crates: { name: string; files: Record<string, string>; changes: Record<string, { patched: string | null }> }[];
+      crates: {
+        name: string;
+        files: Record<string, string>;
+        changes: Record<string, { patched: string | null }>;
+      }[];
     };
     const wry = manifest.crates.find((crate) => crate.name === "wry");
     expect(wry?.files["examples/custom_protocol/wasm.wasm"]).toBeUndefined();
@@ -642,15 +764,27 @@ describe("supply-chain pins (OpenSSF Scorecard: PinnedDependencies, BinaryArtifa
     const vulnerable = (version: string) => {
       const [major, minor, patch] = parse(version);
       const pre = version.includes("-");
-      if (major === 5) return major === 5 && minor === 0 && patch === 0 && /^5\.0\.0-(beta|alpha|rc\.[01]$)/.test(version) && pre;
+      if (major === 5)
+        return (
+          major === 5 &&
+          minor === 0 &&
+          patch === 0 &&
+          /^5\.0\.0-(beta|alpha|rc\.[01]$)/.test(version) &&
+          pre
+        );
       if (major === 4) return minor < 1 || (minor === 1 && patch < 11);
       return major >= 2;
     };
     for (const lock of ["bun.lock", "packages/waylode-core/bun.lock", "apps/mobile/bun.lock"]) {
       const text = readFileSync(path.join(root, lock), "utf8");
-      const resolved = [...text.matchAll(/"(vitest|@vitest\/mocker)": \["[^"@]*(?:@vitest\/mocker|vitest)@([^"]+)"/g)];
+      const resolved = [
+        ...text.matchAll(
+          /"(vitest|@vitest\/mocker)": \["[^"@]*(?:@vitest\/mocker|vitest)@([^"]+)"/g,
+        ),
+      ];
       expect(resolved.length, `${lock} resolves vitest`).toBeGreaterThan(0);
-      for (const [, name, version] of resolved) expect(vulnerable(version), `${lock}: ${name}@${version}`).toBe(false);
+      for (const [, name, version] of resolved)
+        expect(vulnerable(version), `${lock}: ${name}@${version}`).toBe(false);
     }
   });
 });

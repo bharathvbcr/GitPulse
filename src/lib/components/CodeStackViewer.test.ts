@@ -8,7 +8,7 @@ import CodeStackViewer from "./CodeStackViewer.svelte";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "CodeStackViewer.svelte"),
-  "utf8"
+  "utf8",
 );
 
 describe("CodeStackViewer restack safety", () => {
@@ -54,7 +54,10 @@ describe("CodeStackViewer restack safety", () => {
     // Each rebase settles inside runStep, which journals on both paths and
     // holds no liveness check of its own — so a superseded cascade cannot
     // return past a rebase that really ran and leave it out of the journal.
-    const body = source.slice(source.indexOf("async function runStep"), source.lastIndexOf("</script>"));
+    const body = source.slice(
+      source.indexOf("async function runStep"),
+      source.lastIndexOf("</script>"),
+    );
     const step = body.slice(0, body.indexOf("\n  }"));
     expect(step).not.toContain("guard.isLive()");
     const settled = step.indexOf('await invoke("cmd_restack"');
@@ -108,7 +111,10 @@ describe("CodeStackViewer load correctness", () => {
     expect(effect).toContain("inflight?.cancel();");
     expect(effect).toMatch(/return \(\) => \{/);
     // WorkView mounts the view lazily, only while the branch-chains detail is open.
-    const work = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "WorkView.svelte"), "utf8");
+    const work = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "WorkView.svelte"),
+      "utf8",
+    );
     expect(work).toMatch(/\{#if showStackDetail\}\s*<[^>]*>\s*<LazyView load=\{loadStack\}/);
   });
 
@@ -163,7 +169,10 @@ describe("CodeStackViewer cascade contracts", () => {
     // first rewrite — which is the tree the reader was looking at.
     expect(source).toContain("cascadePlan(stackNodes, node.branch_name)");
     expect(source).toContain("forkPoint: step.forkPoint");
-    const fn = source.slice(source.indexOf("async function restack"), source.indexOf("async function runStep"));
+    const fn = source.slice(
+      source.indexOf("async function restack"),
+      source.indexOf("async function runStep"),
+    );
     const plan = fn.indexOf("cascadePlan(");
     const firstInvoke = fn.indexOf("runStep(");
     expect(plan).toBeGreaterThan(-1);
@@ -175,7 +184,10 @@ describe("CodeStackViewer cascade contracts", () => {
     // rewrites commits on all of them.
     expect(source).toContain("askConfirm(");
     expect(source).toContain("describeCascade(steps)");
-    const fn = source.slice(source.indexOf("async function restack"), source.indexOf("async function runStep"));
+    const fn = source.slice(
+      source.indexOf("async function restack"),
+      source.indexOf("async function runStep"),
+    );
     expect(fn.indexOf("askConfirm(")).toBeLessThan(fn.indexOf("runStep("));
   });
 
@@ -183,7 +195,7 @@ describe("CodeStackViewer cascade contracts", () => {
     // Two of four branches rebased and then a failure leaves a repository the
     // reader has to know about; the error alone describes it as if nothing
     // had happened.
-    expect(source).toContain("Rebased: ${done.join(\", \")}");
+    expect(source).toContain('Rebased: ${done.join(", ")}');
     expect(source).toContain("Still on their old base:");
     expect(source).toContain("No branch was rebased.");
   });
@@ -194,15 +206,24 @@ describe("CodeStackViewer cascade contracts", () => {
     // screen saying nothing had happened. Clearing belongs to the next
     // attempt, which does it before its first await; a watcher tick is not
     // an attempt.
-    const load = source.slice(source.indexOf("async function loadStack"), source.indexOf("async function restack"));
+    const load = source.slice(
+      source.indexOf("async function loadStack"),
+      source.indexOf("async function restack"),
+    );
     expect(load).not.toContain("restackError = null");
-    const attempt = source.slice(source.indexOf("async function restack"), source.indexOf("async function runStep"));
+    const attempt = source.slice(
+      source.indexOf("async function restack"),
+      source.indexOf("async function runStep"),
+    );
     expect(attempt.indexOf("restackError = null;")).toBeLessThan(attempt.indexOf("await runStep("));
   });
 
   it("reloads the tree once any branch has moved", () => {
     // A stale tree is what a second click would plan its fork points from.
-    const fn = source.slice(source.indexOf("async function restack"), source.indexOf("async function runStep"));
+    const fn = source.slice(
+      source.indexOf("async function restack"),
+      source.indexOf("async function runStep"),
+    );
     const caught = fn.indexOf("} catch");
     expect(fn.indexOf("if (done.length > 0)", caught)).toBeGreaterThan(caught);
   });

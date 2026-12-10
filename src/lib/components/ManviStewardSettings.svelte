@@ -19,7 +19,10 @@
     saveManviStewardRepoOverride,
     saveManviStewardSettings,
   } from "../stores/stewardStore";
-  import type { ManviStewardSettings as StewardSettingsModel, RepoStewardOverride } from "../steward/types";
+  import type {
+    ManviStewardSettings as StewardSettingsModel,
+    RepoStewardOverride,
+  } from "../steward/types";
 
   let {
     active = true,
@@ -45,8 +48,16 @@
   ];
 
   const SCOPE_CHOICES: readonly { value: "global" | "custom"; label: string; title: string }[] = [
-    { value: "global", label: "Use global", title: "Follow the global Manvi steward settings for this repository" },
-    { value: "custom", label: "Override repository", title: "Set custom steward switches for this repository and all its worktrees" },
+    {
+      value: "global",
+      label: "Use global",
+      title: "Follow the global Manvi steward settings for this repository",
+    },
+    {
+      value: "custom",
+      label: "Override repository",
+      title: "Set custom steward switches for this repository and all its worktrees",
+    },
   ];
 
   let busy = $state(false);
@@ -212,7 +223,12 @@
   });
 </script>
 
-<section id={manviSectionId("steward")} tabindex="-1" class="gp-card p-4 space-y-3 text-meta" data-testid="manvi-steward-settings">
+<section
+  id={manviSectionId("steward")}
+  tabindex="-1"
+  class="gp-card p-4 space-y-3 text-meta"
+  data-testid="manvi-steward-settings"
+>
   <div class="flex items-center justify-between gap-2">
     <div class="flex items-center gap-2 min-w-0">
       <BrandMark mark="manvi" size={16} class="shrink-0" />
@@ -236,8 +252,8 @@
     Uses your configured Manvi model (cloud or local) every few minutes to watch memory pressure,
     CPU load, thermal state and free disk space. When agent sessions ignore normal guards, the
     steward messages active sessions. Slowing agents under critical load and reclaiming leftover
-    build caches when disk space is critical stay off until you switch them on below, and apply
-    only in trusted repositories.
+    build caches when disk space is critical stay off until you switch them on below, and apply only
+    in trusted repositories.
   </p>
 
   {#if view.manvi_state === "ready"}
@@ -248,7 +264,9 @@
           Manvi active ({view.manvi_mode === "cloud" ? "cloud" : "local"} · {view.manvi_model})
         </div>
         {#if view.manvi_detail}
-          <p class="text-textMuted text-micro break-all">{redactDiagnosticText(view.manvi_detail)}</p>
+          <p class="text-textMuted text-micro break-all">
+            {redactDiagnosticText(view.manvi_detail)}
+          </p>
         {/if}
       </div>
     </div>
@@ -257,7 +275,9 @@
       <ShieldAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
       <div class="min-w-0 flex-1 space-y-1">
         <div class="font-medium">Anthropic rejected the API key</div>
-        <p class="text-textMuted text-micro leading-relaxed">{redactDiagnosticText(view.manvi_detail)}</p>
+        <p class="text-textMuted text-micro leading-relaxed">
+          {redactDiagnosticText(view.manvi_detail)}
+        </p>
       </div>
     </div>
   {:else if view.manvi_state === "failed" || view.manvi_state === "deferred" || view.manvi_state === "unchecked"}
@@ -326,7 +346,8 @@
           Critical slowdown active · {view.throttled_count} background agent worker processes throttled
         </div>
         <p class="text-textMuted text-micro">
-          Heavy build commands are refused and rapid shell calls are paced until severe host pressure clears.
+          Heavy build commands are refused and rapid shell calls are paced until severe host
+          pressure clears.
         </p>
       </div>
     </div>
@@ -395,7 +416,10 @@
   </div>
 
   {#if repoPath && repoCommonDir}
-    <div class="rounded-xl border border-edge bg-surfaceHover/40 p-3 space-y-2" data-testid="manvi-steward-repo-scope">
+    <div
+      class="rounded-xl border border-edge bg-surfaceHover/40 p-3 space-y-2"
+      data-testid="manvi-steward-repo-scope"
+    >
       <div class="flex flex-wrap items-center justify-between gap-2">
         <span class="gp-label">Current repository scope</span>
         <SettingSegment
@@ -442,12 +466,17 @@
   {/if}
 
   {#if latestTick}
-    <div class="rounded-xl border border-edge bg-surfaceHover/40 p-2.5 space-y-1 text-micro" data-testid="manvi-steward-last-tick">
+    <div
+      class="rounded-xl border border-edge bg-surfaceHover/40 p-2.5 space-y-1 text-micro"
+      data-testid="manvi-steward-last-tick"
+    >
       <div class="flex flex-wrap items-center justify-between gap-2 text-textPrimary font-medium">
         <span>
           Last check: {formatTimestamp(latestTick.ran_at_ms)} · {humanizeToken(latestTick.outcome)}
           {#if latestTick.tier && latestTick.tier !== "clear"}
-            ({humanizeToken(latestTick.tier)}{latestTick.binding ? ` · ${humanizeToken(latestTick.binding)}` : ""})
+            ({humanizeToken(latestTick.tier)}{latestTick.binding
+              ? ` · ${humanizeToken(latestTick.binding)}`
+              : ""})
           {/if}
         </span>
         {#if latestTick.reclaimed_bytes > 0}
@@ -462,7 +491,8 @@
       {/if}
       {#if latestTick.messaged_sessions > 0 || latestTick.throttled_processes > 0}
         <p class="text-textMuted">
-          Messaged {latestTick.messaged_sessions} sessions across {latestTick.messaged_repositories} repositories · Throttled {latestTick.throttled_processes} worker processes
+          Messaged {latestTick.messaged_sessions} sessions across {latestTick.messaged_repositories} repositories
+          · Throttled {latestTick.throttled_processes} worker processes
         </p>
       {/if}
       {#if latestTick.cleaned_items.length > 0}

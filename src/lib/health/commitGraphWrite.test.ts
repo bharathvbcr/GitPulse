@@ -12,7 +12,15 @@ import {
 } from "./commitGraphWrite";
 
 function report(state: CommitGraphState): CommitGraphReport {
-  return { state, layout: "none", layers: 0, commits: null, bloom: null, head_covered: null, note: null };
+  return {
+    state,
+    layout: "none",
+    layers: 0,
+    commits: null,
+    bloom: null,
+    head_covered: null,
+    note: null,
+  };
 }
 
 const PLAN: CommitGraphWritePlan = {
@@ -30,7 +38,9 @@ const OUTCOME: CommitGraphWriteOutcome = {
   report: report("present"),
 };
 
-function harness(overrides: Partial<Record<string, (args: Record<string, unknown>) => unknown>> = {}) {
+function harness(
+  overrides: Partial<Record<string, (args: Record<string, unknown>) => unknown>> = {},
+) {
   const calls: Array<{ command: string; args: Record<string, unknown> }> = [];
   const invoke = vi.fn(async (command: string, args: Record<string, unknown>) => {
     calls.push({ command, args });
@@ -138,7 +148,10 @@ describe("the write flow", () => {
     expect(step()).toMatchObject({ phase: "running", cancelling: false });
     await flow.cancel();
     expect(step()).toMatchObject({ phase: "running", cancelling: true });
-    expect(calls.at(-1)).toEqual({ command: "cmd_commit_graph_write_cancel", args: { repoPath: "/repo" } });
+    expect(calls.at(-1)).toEqual({
+      command: "cmd_commit_graph_write_cancel",
+      args: { repoPath: "/repo" },
+    });
     finish({ policy: {}, output: { ...OUTCOME, cancelled: true } });
     await running;
     expect(step()).toMatchObject({ phase: "done", outcome: { cancelled: true } });
@@ -166,7 +179,9 @@ describe("the write flow", () => {
     await flow.open();
     expect(calls).toEqual([]);
     await flow.cancel();
-    expect(calls).toEqual([{ command: "cmd_commit_graph_write_cancel", args: { repoPath: "/repo" } }]);
+    expect(calls).toEqual([
+      { command: "cmd_commit_graph_write_cancel", args: { repoPath: "/repo" } },
+    ]);
     flow.syncInFlight(false);
     expect(step()).toEqual({ phase: "idle" });
   });
@@ -193,7 +208,10 @@ describe("the write flow", () => {
     });
     await flow.open();
     await flow.confirm();
-    expect(step()).toMatchObject({ phase: "failed", message: expect.stringContaining("timed out") });
+    expect(step()).toMatchObject({
+      phase: "failed",
+      message: expect.stringContaining("timed out"),
+    });
     expect(onWritten).not.toHaveBeenCalled();
   });
 });

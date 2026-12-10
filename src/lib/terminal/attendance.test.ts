@@ -182,7 +182,8 @@ describe("terminal attendance, off-screen sessions", () => {
 
   it("never sends more background sessions than the host accepts", async () => {
     const { attendance, sentBackground, clock } = harness();
-    for (let index = 0; index < MAX_BACKGROUND_SESSIONS + 20; index += 1) attendance.report(`term-${index}`, false);
+    for (let index = 0; index < MAX_BACKGROUND_SESSIONS + 20; index += 1)
+      attendance.report(`term-${index}`, false);
     clock.run();
     await Promise.resolve();
     expect(sentBackground[0]).toHaveLength(MAX_BACKGROUND_SESSIONS);

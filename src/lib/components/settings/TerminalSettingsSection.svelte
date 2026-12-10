@@ -33,7 +33,9 @@
     <div class="flex items-center justify-between gap-4">
       <div>
         <div class="text-xs font-medium text-textPrimary">Dock placement</div>
-        <p class="text-micro text-textMuted">Where the docked terminal sits relative to the repository view.</p>
+        <p class="text-micro text-textMuted">
+          Where the docked terminal sits relative to the repository view.
+        </p>
       </div>
       <SettingSegment
         options={DOCK_POSITIONS}
@@ -45,7 +47,9 @@
     <div class="flex items-center justify-between gap-4">
       <div>
         <div class="text-xs font-medium text-textPrimary">Default new tab</div>
-        <p class="text-micro text-textMuted">Session type started by + and {shortcutTextLabel("⌃`", $hostPlatform.os)} when empty.</p>
+        <p class="text-micro text-textMuted">
+          Session type started by + and {shortcutTextLabel("⌃`", $hostPlatform.os)} when empty.
+        </p>
       </div>
       <select
         class="gp-select text-xs"
@@ -76,7 +80,8 @@
         max={TERMINAL_FONT_MAX}
         step={1}
         value={$interfaceStore.terminalFontSize}
-        oninput={(e) => interfaceStore.setTerminalFontSize(Number((e.currentTarget as HTMLInputElement).value))}
+        oninput={(e) =>
+          interfaceStore.setTerminalFontSize(Number((e.currentTarget as HTMLInputElement).value))}
       />
     </div>
     <div class="flex items-center justify-between gap-4">
@@ -91,7 +96,8 @@
         max={TERMINAL_SCROLLBACK_MAX}
         placeholder={String(TERMINAL_SCROLLBACK_DEFAULT)}
         value={$interfaceStore.terminalScrollback}
-        onchange={(e) => interfaceStore.setTerminalScrollback(Number((e.currentTarget as HTMLInputElement).value))}
+        onchange={(e) =>
+          interfaceStore.setTerminalScrollback(Number((e.currentTarget as HTMLInputElement).value))}
       />
     </div>
     <div class="flex items-center justify-between gap-4">
@@ -106,7 +112,10 @@
         max={TERMINAL_SCROLLBACK_MAX}
         placeholder={String(TERMINAL_AGENT_SCROLLBACK_DEFAULT)}
         value={$interfaceStore.terminalAgentScrollback}
-        onchange={(e) => interfaceStore.setTerminalAgentScrollback(Number((e.currentTarget as HTMLInputElement).value))}
+        onchange={(e) =>
+          interfaceStore.setTerminalAgentScrollback(
+            Number((e.currentTarget as HTMLInputElement).value),
+          )}
       />
     </div>
   </section>

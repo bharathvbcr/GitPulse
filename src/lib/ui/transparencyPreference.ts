@@ -67,10 +67,7 @@ export function setUserTransparencyReduced(
 }
 
 /** Stamps `reduced` or `unknown`; clears the attribute for `standard`. */
-export function applyTransparency(
-  state: Transparency,
-  target?: TransparencyTarget | null,
-): void {
+export function applyTransparency(state: Transparency, target?: TransparencyTarget | null): void {
   systemState = state;
   const root = target ?? documentRoot();
   if (!root) return;

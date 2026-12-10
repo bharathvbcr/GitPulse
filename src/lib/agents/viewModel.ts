@@ -2,7 +2,13 @@
  * Pure view-model helpers for the Global Agents plane: multi-word search,
  * smart repository grouping, running/done state predicates, and filter counts.
  */
-import { countAgentRows, applyAgentTree, type AgentFilter, type AgentRow, type AttentionReason } from "./plane";
+import {
+  countAgentRows,
+  applyAgentTree,
+  type AgentFilter,
+  type AgentRow,
+  type AttentionReason,
+} from "./plane";
 import { displayName, identityKey, type PathIdentityOptions } from "../repos/paths";
 import { agentKindLabel } from "../work/agentWorktree";
 import type { MaviAgentRow } from "../mavi/agentsRows";
@@ -59,14 +65,14 @@ function rowSearchText(row: AgentRow): string {
 }
 
 function tokenizeQuery(query: string): string[] {
-  return query
-    .trim()
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean);
+  return query.trim().toLowerCase().split(/\s+/).filter(Boolean);
 }
 
-function matchesTreeTokens(row: AgentRow, tokens: readonly string[], inheritedText: string): boolean {
+function matchesTreeTokens(
+  row: AgentRow,
+  tokens: readonly string[],
+  inheritedText: string,
+): boolean {
   const combined = inheritedText ? `${inheritedText}\n${rowSearchText(row)}` : rowSearchText(row);
   if (tokens.every((token) => combined.includes(token))) return true;
   return row.children.some((child) => matchesTreeTokens(child, tokens, combined));
@@ -106,7 +112,11 @@ export function searchMaviRows(rows: readonly MaviAgentRow[], query: string): Ma
 
 function rowAttentionTier(row: AgentRow): 0 | 1 | 2 | null {
   if (row.attentionUrgency === "error" || row.attention.includes("error")) return 0;
-  if (row.attentionUrgency === "blocking" || row.attention.some((reason) => BLOCKING_REASONS.has(reason))) return 1;
+  if (
+    row.attentionUrgency === "blocking" ||
+    row.attention.some((reason) => BLOCKING_REASONS.has(reason))
+  )
+    return 1;
   if (row.attention.some((reason) => DONE_OR_NOTICE_REASONS.has(reason))) return 2;
   return null;
 }
@@ -130,7 +140,11 @@ export function collectAttentionAndDoneRows(roots: readonly AgentRow[]): AgentRo
     if (tierDiff !== 0) return tierDiff;
     const atDiff = (b.attentionAt ?? 0) - (a.attentionAt ?? 0);
     if (atDiff !== 0) return atDiff;
-    return a.repoLabel.localeCompare(b.repoLabel) || a.session.localeCompare(b.session) || a.id.localeCompare(b.id);
+    return (
+      a.repoLabel.localeCompare(b.repoLabel) ||
+      a.session.localeCompare(b.session) ||
+      a.id.localeCompare(b.id)
+    );
   });
   return collected;
 }
@@ -173,7 +187,11 @@ function rowHasBlockingAttention(row: AgentRow): boolean {
   return row.attention.some((reason) => BLOCKING_REASONS.has(reason));
 }
 
-function summarizeGroupCounts(roots: readonly AgentRow[]): { running: number; attention: number; done: number } {
+function summarizeGroupCounts(roots: readonly AgentRow[]): {
+  running: number;
+  attention: number;
+  done: number;
+} {
   let running = 0;
   let attention = 0;
   let done = 0;
@@ -205,7 +223,8 @@ export function groupAgentTreeByRepo(
     if (existing) {
       existing.roots.push(row);
     } else {
-      const repoLabel = row.repoLabel || (row.repoPath ? displayName(row.repoPath) : "Repository not resolved");
+      const repoLabel =
+        row.repoLabel || (row.repoPath ? displayName(row.repoPath) : "Repository not resolved");
       buckets.set(normalized, {
         repoPath: row.repoPath || row.checkoutPath || "",
         repoLabel,

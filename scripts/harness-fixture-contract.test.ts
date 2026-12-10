@@ -164,7 +164,9 @@ const parsedResponseCommands = [
 ].map((match) => match[1]);
 
 const harnessDir = fileURLToPath(new URL("../harness", import.meta.url));
-const harnessFixtureFiles = readdirSync(harnessDir).filter((name) => /\.(html|js|ts|svelte)$/.test(name));
+const harnessFixtureFiles = readdirSync(harnessDir).filter((name) =>
+  /\.(html|js|ts|svelte)$/.test(name),
+);
 
 describe("harness fixtures speak the CodeintelResponse wire shape", () => {
   it("derives both the command list and the files to scan", () => {
@@ -185,8 +187,9 @@ describe("harness fixtures speak the CodeintelResponse wire shape", () => {
     it(`${file} carries a freshness object for ${mocked.join(", ")}`, () => {
       // `fresh: null` plus a reason is a legitimate answer; a missing object and
       // a bare boolean are both rejected by parseSourceFreshness.
-      expect(body, `${file} mocks ${mocked.join(", ")} without a source_freshness object`)
-        .toMatch(/source_freshness\s*:\s*\{/);
+      expect(body, `${file} mocks ${mocked.join(", ")} without a source_freshness object`).toMatch(
+        /source_freshness\s*:\s*\{/,
+      );
     });
   }
 });
@@ -215,12 +218,19 @@ describe("the stress harness can arm what it claims to stress", () => {
   });
 
   it("finds terminal tabs by attributes TerminalPanel actually renders", () => {
-    const selectors = [...new Set([...fixtures.matchAll(/\[(data-terminal-[\w-]+)/g)].map((match) => match[1]))];
+    const selectors = [
+      ...new Set([...fixtures.matchAll(/\[(data-terminal-[\w-]+)/g)].map((match) => match[1])),
+    ];
     // The opener is the one the scenario cannot arm without; a list that lost
     // it would turn this into a check of nothing.
     expect(selectors).toContain("data-terminal-new");
-    const missing = selectors.filter((name) => !new RegExp(`\\b${name}(?=[\\s=>])`).test(terminalPanel));
-    expect(missing, `stress.html selects ${missing.join(", ")}, which TerminalPanel.svelte never renders`).toEqual([]);
+    const missing = selectors.filter(
+      (name) => !new RegExp(`\\b${name}(?=[\\s=>])`).test(terminalPanel),
+    );
+    expect(
+      missing,
+      `stress.html selects ${missing.join(", ")}, which TerminalPanel.svelte never renders`,
+    ).toEqual([]);
   });
 });
 
@@ -234,24 +244,39 @@ describe("the stress harness can arm what it claims to stress", () => {
  */
 describe("harness pages fake host values only through hostOverrides.js", () => {
   const dir = fileURLToPath(new URL("../harness/", import.meta.url));
-  const files = readdirSync(dir).filter((name) => /\.(html|js|ts)$/.test(name) && name !== "hostOverrides.js");
-  const code = (name: string) => readFileSync(dir + name, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`])\/\/[^\n]*/g, "$1");
+  const files = readdirSync(dir).filter(
+    (name) => /\.(html|js|ts)$/.test(name) && name !== "hostOverrides.js",
+  );
+  const code = (name: string) =>
+    readFileSync(dir + name, "utf8")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/(^|[^:"'`])\/\/[^\n]*/g, "$1");
   const users = files.filter((name) => code(name).includes("__gpStubs"));
 
   it("finds the pages that fake a host value", () => {
     // A rename that emptied this list would leave the checks below checking nothing.
-    expect(users).toEqual(expect.arrayContaining(["terminal.html", "tasksChecks.js", "settings.html", "svg-preview.html"]));
+    expect(users).toEqual(
+      expect.arrayContaining([
+        "terminal.html",
+        "tasksChecks.js",
+        "settings.html",
+        "svg-preview.html",
+      ]),
+    );
   });
 
   it("redefines no navigator, window or document property mid-run", () => {
-    const offenders = files.filter((name) => /Object\.defineProperty\(\s*(?:window\.)?(?:navigator|window|document)\s*,/.test(code(name)));
+    const offenders = files.filter((name) =>
+      /Object\.defineProperty\(\s*(?:window\.)?(?:navigator|window|document)\s*,/.test(code(name)),
+    );
     expect(offenders).toEqual([]);
   });
 
   it("loads hostOverrides.js as a classic script before the first module on every page that uses it", () => {
     const html = files.filter((name) => name.endsWith(".html"));
     // A page uses the stubs itself or through a checks module it loads.
-    const usesStubs = (page: string) => users.some((user) => user === page || code(page).includes(`./${user}`));
+    const usesStubs = (page: string) =>
+      users.some((user) => user === page || code(page).includes(`./${user}`));
     const pages = html.filter(usesStubs);
     expect(pages.length).toBeGreaterThan(10);
     const late = pages.filter((page) => {
@@ -260,15 +285,30 @@ describe("harness pages fake host values only through hostOverrides.js", () => {
       const firstScript = text.search(/<script\b/);
       return tag === -1 || tag !== firstScript;
     });
-    expect(late, `${late.join(", ")} use __gpStubs without loading hostOverrides.js first`).toEqual([]);
+    expect(late, `${late.join(", ")} use __gpStubs without loading hostOverrides.js first`).toEqual(
+      [],
+    );
   });
 
   it("wraps each property it is asked to fake, and refuses a key it does not know", () => {
     const shared = readFileSync(dir + "hostOverrides.js", "utf8");
-    for (const [target, name] of [["window", "innerWidth"], ["window", "innerHeight"], ["document", "hidden"], ["navigator", "clipboard"], ["window", "ClipboardItem"]]) {
+    for (const [target, name] of [
+      ["window", "innerWidth"],
+      ["window", "innerHeight"],
+      ["document", "hidden"],
+      ["navigator", "clipboard"],
+      ["window", "ClipboardItem"],
+    ]) {
       expect(shared).toContain(`wrap(${target}, "${name}", "${name}")`);
     }
-    const keys = new Set([...files.map(code).join("\n").matchAll(/__gpStubs\.(?:set|clear)\("(\w+)"/g)].map((m) => m[1]));
+    const keys = new Set(
+      [
+        ...files
+          .map(code)
+          .join("\n")
+          .matchAll(/__gpStubs\.(?:set|clear)\("(\w+)"/g),
+      ].map((m) => m[1]),
+    );
     const unknown = [...keys].filter((key) => !shared.includes(`"${key}")`));
     expect(unknown).toEqual([]);
   });

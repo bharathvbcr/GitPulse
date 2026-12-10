@@ -37,7 +37,22 @@
 
 <!-- Probes the checks read computed style from: a menu and a float over live
      content, and a panel that wears the material ladder's surface fill. -->
-<div id="probe-menu" class="gp-menu" style="position: fixed; left: 600px; top: 20px; width: 120px; height: 40px"></div>
-<div id="probe-float" class="shadow-float" style="position: fixed; left: 600px; top: 80px; width: 120px; height: 40px"></div>
-<div id="probe-surface" class="bg-surface" style="position: fixed; left: 600px; top: 140px; width: 120px; height: 40px"></div>
-<div id="probe-radius" style="position: fixed; left: 600px; top: 200px; width: 40px; height: 40px; border-radius: var(--gp-r-md)"></div>
+<div
+  id="probe-menu"
+  class="gp-menu"
+  style="position: fixed; left: 600px; top: 20px; width: 120px; height: 40px"
+></div>
+<div
+  id="probe-float"
+  class="shadow-float"
+  style="position: fixed; left: 600px; top: 80px; width: 120px; height: 40px"
+></div>
+<div
+  id="probe-surface"
+  class="bg-surface"
+  style="position: fixed; left: 600px; top: 140px; width: 120px; height: 40px"
+></div>
+<div
+  id="probe-radius"
+  style="position: fixed; left: 600px; top: 200px; width: 40px; height: 40px; border-radius: var(--gp-r-md)"
+></div>

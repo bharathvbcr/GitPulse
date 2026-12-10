@@ -118,7 +118,10 @@ describe("TerminalSession PTY contracts", () => {
   });
 
   it("switches xterm to the Unicode 11 width table where it builds the terminal, before anything is written", () => {
-    const ensureBody = source.slice(source.indexOf("function ensureTerm"), source.indexOf("function refitIfResized"));
+    const ensureBody = source.slice(
+      source.indexOf("function ensureTerm"),
+      source.indexOf("function refitIfResized"),
+    );
     expect(source.match(/new Unicode11Addon\(\)/g)?.length).toBe(1);
     expect(source.match(/unicode\.activeVersion = "11"/g)?.length).toBe(1);
     const load = ensureBody.indexOf("created.loadAddon(new Unicode11Addon());");
@@ -136,15 +139,18 @@ describe("TerminalSession PTY contracts", () => {
       source.indexOf("function refitIfResized"),
     );
     expect(ensureBody).toContain("scrollback: sessionScrollback()");
-    expect(ensureBody).toContain("...macOptionOptions(get(hostPlatform).os, get(interfaceStore).terminalOptionAsMeta)");
+    expect(ensureBody).toContain(
+      "...macOptionOptions(get(hostPlatform).os, get(interfaceStore).terminalOptionAsMeta)",
+    );
     expect(ensureBody).not.toMatch(/scrollback:\s*\d/);
   });
 
   it("releases scrollback only for an ended session that is off screen", () => {
-    expect(source).toContain("shouldReleaseEndedBuffer(exited ? \"exited\" : \"running\", onscreen)");
+    expect(source).toContain('shouldReleaseEndedBuffer(exited ? "exited" : "running", onscreen)');
     // The release puts the configured limit back once the trim is done; a
     // terminal left at 0 reflows into a buffer shorter than its screen.
-    const releaseCall = "releaseEndedScrollback(current, terminalScrollbackFor({ launcher, taskRunId }, $interfaceStore))";
+    const releaseCall =
+      "releaseEndedScrollback(current, terminalScrollbackFor({ launcher, taskRunId }, $interfaceStore))";
     expect(source).toContain(releaseCall);
     // Once per release: a second trim after the hidden dock was fitted to a
     // sliver discards the rows that reflow back onto the last screen.
@@ -163,7 +169,9 @@ describe("TerminalSession PTY contracts", () => {
   it("applies the Option-as-Meta setting to live sessions", () => {
     expect(source).toContain("$interfaceStore.terminalOptionAsMeta");
     expect(source).toContain("term.options.macOptionIsMeta = options.macOptionIsMeta");
-    expect(source).toContain("term.options.macOptionClickForcesSelection = options.macOptionClickForcesSelection");
+    expect(source).toContain(
+      "term.options.macOptionClickForcesSelection = options.macOptionClickForcesSelection",
+    );
   });
 
   it("decouples creation from attachment: ensureTerm never opens a container", () => {
@@ -341,12 +349,16 @@ describe("TerminalSession surface colour", () => {
   it("opens split file links in hosted worktrees with subdir fallbackPath, passes hintArtifactDir, and clears OSC 7501 badges on clear", () => {
     expect(source).not.toContain("!checkout && onOpenFileSplit");
     expect(source).not.toContain("!checkout && artifact.repo_relative_path");
-    expect(source).toContain("onOpenFileSplit?.(resolved.path, resolved.line, resolved.column, resolved.fallbackPath)");
+    expect(source).toContain(
+      "onOpenFileSplit?.(resolved.path, resolved.line, resolved.column, resolved.fallbackPath)",
+    );
     expect(source).toContain("hintArtifactDir:");
     expect(source).toContain('parsed.state === "clear" ? null : parsed');
     // Spec 004 T-41: a status reaches the tab only through the origin check,
     // and every clear goes through it too, so a late read cannot revive one.
-    expect(source).toContain('if (parsed) osc7501Origin.onStatus(parsed.state === "clear" ? null : parsed);');
+    expect(source).toContain(
+      'if (parsed) osc7501Origin.onStatus(parsed.state === "clear" ? null : parsed);',
+    );
     expect(source).not.toContain("onAgentStatus?.(parsed");
     expect(source).not.toContain("onAgentStatus?.(null)");
     expect(source).toContain("emit: (status) => onAgentStatus?.(status),");
@@ -367,13 +379,16 @@ describe("TerminalSession linkification", () => {
     // xterm. If either reached an opener without `resolveLinkAction`, the
     // scheme allowlist and the repository containment check would apply to
     // one kind of link and not the other.
-    const activations = [...source.matchAll(/activate: \([^)]*\) => \{([^}]*)\}/g)].map(m => m[1]);
+    const activations = [...source.matchAll(/activate: \([^)]*\) => \{([^}]*)\}/g)].map(
+      (m) => m[1],
+    );
     expect(activations.length).toBeGreaterThanOrEqual(2);
     for (const body of activations) expect(body).toContain("activateLink(");
     // `activateLink` is the only caller of the openers, and it asks first.
     expect(source).toContain("const action = resolveLinkAction(text, workPath)");
-    expect(source.indexOf("resolveLinkAction(text, workPath)"))
-      .toBeLessThan(source.indexOf("await openExternal("));
+    expect(source.indexOf("resolveLinkAction(text, workPath)")).toBeLessThan(
+      source.indexOf("await openExternal("),
+    );
   });
 
   it("keeps xterm's own OSC 8 protocol filter switched on", () => {
@@ -407,7 +422,9 @@ describe("TerminalSession prompt box", () => {
   it("renders it outside the xterm container, whose paste and key capture would take its input", () => {
     const containerAt = source.indexOf("bind:this={container}");
     const composerAt = source.indexOf("<AgentComposer");
-    const statusRowAt = source.indexOf('{#if error || exited || spawning || shellPath || hoveredLink');
+    const statusRowAt = source.indexOf(
+      "{#if error || exited || spawning || shellPath || hoveredLink",
+    );
     expect(containerAt).toBeGreaterThan(0);
     expect(composerAt).toBeGreaterThan(containerAt);
     expect(statusRowAt).toBeGreaterThan(composerAt);
@@ -432,7 +449,9 @@ describe("TerminalSession prompt box", () => {
 
   it("sends Return only to the session that took the text", () => {
     expect(source).toContain("target = { term, lifecycle };");
-    expect(source).toContain('if (term !== target.term || lifecycle !== target.lifecycle) return "The session restarted before the prompt was submitted.";');
+    expect(source).toContain(
+      'if (term !== target.term || lifecycle !== target.lifecycle) return "The session restarted before the prompt was submitted.";',
+    );
   });
 });
 
@@ -479,8 +498,10 @@ describe("TerminalSession GPU wiring", () => {
     );
     const revealStart = source.indexOf("export function reveal(");
     const revealBody = source.slice(revealStart, source.indexOf("\n  }", revealStart));
-    expect(revealBody.indexOf('fitNow(cause);')).toBeGreaterThan(-1);
-    expect(revealBody.indexOf('fitNow(cause);')).toBeLessThan(revealBody.indexOf('fits.settle(undefined, cause);'));
+    expect(revealBody.indexOf("fitNow(cause);")).toBeGreaterThan(-1);
+    expect(revealBody.indexOf("fitNow(cause);")).toBeLessThan(
+      revealBody.indexOf("fits.settle(undefined, cause);"),
+    );
     expect(source).toContain("scrollbackSnapshots.capture(");
     expect(source).toContain("scrollbackSnapshots.take(");
   });
@@ -517,7 +538,9 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     for (const site of ["acknowledgeBypass", "declineBypass"]) {
       const start = source.indexOf(`async function ${site}(`);
       expect(start, `${site} is not async`).toBeGreaterThan(-1);
-      expect(source.slice(start, source.indexOf("\n  }", start))).toContain("await handBackFocus();");
+      expect(source.slice(start, source.indexOf("\n  }", start))).toContain(
+        "await handBackFocus();",
+      );
     }
   });
 
@@ -527,7 +550,9 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     // the registry, while `active` and the prompt do not change.
     const start = source.indexOf("export function reveal(");
     const body = source.slice(start, source.indexOf("\n  }", start));
-    const ask = body.indexOf("if (awaitingAcknowledgement) declineButton?.focus({ preventScroll: true });");
+    const ask = body.indexOf(
+      "if (awaitingAcknowledgement) declineButton?.focus({ preventScroll: true });",
+    );
     expect(ask).toBeGreaterThan(-1);
     expect(ask).toBeLessThan(body.indexOf("findInput?.focus()"));
     expect(ask).toBeLessThan(body.indexOf("term?.focus()"));
@@ -543,14 +568,27 @@ describe("TerminalSession bypass prompt and status announcements", () => {
 
   it("mounts one polite live region before any status text can land in it", () => {
     const { body } = render(TerminalSession, {
-      props: { repoPath: "/r", tabId: "t1", launcher: "shell", active: true, onTitle: () => {}, onChord: () => false },
+      props: {
+        repoPath: "/r",
+        tabId: "t1",
+        launcher: "shell",
+        active: true,
+        onTitle: () => {},
+        onChord: () => false,
+      },
     });
     // Present and empty while nothing is spawning or ended: the region exists
     // first, and the words arrive in it.
-    expect(body).toMatch(/<span class="sr-only" role="status" aria-live="polite" data-terminal-announcer="">\s*<\/span>/);
-    expect(source).toContain("const statusAnnouncement = $derived(spawning ? startingLabel : !error && exited ? endedLabel : \"\");");
+    expect(body).toMatch(
+      /<span class="sr-only" role="status" aria-live="polite" data-terminal-announcer="">\s*<\/span>/,
+    );
+    expect(source).toContain(
+      'const statusAnnouncement = $derived(spawning ? startingLabel : !error && exited ? endedLabel : "");',
+    );
     const region = source.indexOf("data-terminal-announcer");
-    expect(region).toBeGreaterThan(source.indexOf("<div class=\"h-full w-full flex flex-col min-h-0 min-w-0\">"));
+    expect(region).toBeGreaterThan(
+      source.indexOf('<div class="h-full w-full flex flex-col min-h-0 min-w-0">'),
+    );
     expect(region).toBeLessThan(source.indexOf("{#if spawning}"));
     expect(region).toBeLessThan(source.indexOf("{#if error || exited || spawning"));
   });
@@ -564,7 +602,10 @@ describe("TerminalSession bypass prompt and status announcements", () => {
   it("announces the error assertively, in full", () => {
     // The text is the error itself, or, for a trust refusal, the sentence that
     // names the Trust button beside it; never a truncated or tooltip-only one.
-    const alert = source.match(/<span role="alert"[^>]*>\{(?:error|trustNeeded[\s\S]*?: error)\}<\/span>/)?.[0] ?? "";
+    const alert =
+      source.match(
+        /<span role="alert"[^>]*>\{(?:error|trustNeeded[\s\S]*?: error)\}<\/span>/,
+      )?.[0] ?? "";
     expect(alert).not.toBe("");
     expect(alert).not.toContain("truncate");
     expect(alert).toContain("break-words");
@@ -602,16 +643,24 @@ describe("TerminalSession bypass prompt and status announcements", () => {
 
   it("shows the Preview chip only for a port the session listens on, and takes it down when the server stops", () => {
     // A URL in the output is a hint; it never sets the chip by itself.
-    expect(source).toMatch(/if \(readyUrl\) \{\s*devServer\.hint\(readyUrl\);\s*askDevServerRadar\(\);/);
+    expect(source).toMatch(
+      /if \(readyUrl\) \{\s*devServer\.hint\(readyUrl\);\s*askDevServerRadar\(\);/,
+    );
     expect(source).not.toContain("devServerUrl = readyUrl");
     // A shown chip is asked about again on its own cadence and when a command finishes.
-    expect(source).toContain("createAdaptiveTimer(() => askDevServerRadar(), DEV_SERVER_RECHECK_MS)");
+    expect(source).toContain(
+      "createAdaptiveTimer(() => askDevServerRadar(), DEV_SERVER_RECHECK_MS)",
+    );
     expect(source).toContain("devServerUrl = devServer.answer(ports, options);");
-    expect(source).toContain("if (!devServerUrl || devServerUrl === dismissedDevServerUrl || !onscreen");
+    expect(source).toContain(
+      "if (!devServerUrl || devServerUrl === dismissedDevServerUrl || !onscreen",
+    );
     // Replayed history names no server running now.
     expect(source).toMatch(/const readyUrl = replay\s*\?\s*null\s*:\s*scanChunkForServerUrl\(/);
     const finished = source.slice(source.indexOf('if (mark.kind === "command_finished") {'));
-    expect(finished.slice(0, 400)).toContain("if (devServerUrl) askDevServerRadar({ commandEnded: true });");
+    expect(finished.slice(0, 400)).toContain(
+      "if (devServerUrl) askDevServerRadar({ commandEnded: true });",
+    );
     // A restarted or ended session shows nothing.
     expect(source).toContain("devServerUrl = null;\n            devServer.reset();");
     expect(source).toMatch(/if \(exited\) \{[^}]*devServer\.reset\(\);\s*devServerUrl = null;/);
@@ -619,8 +668,12 @@ describe("TerminalSession bypass prompt and status announcements", () => {
 
   it("threads fork-session launches through conversationForStart with a fresh sessionId and resumes forkedId on restart", () => {
     expect(source).toContain("let forkedId: string | null = null;");
-    expect(source).toContain("const resumeId = resumeOverride ?? forkedId ?? resume?.sessionId ?? null;");
-    expect(source).toContain("const fork = Boolean(!hadResumeOverride && !forkedId && !attachTo && resume?.fork && resumeId);");
+    expect(source).toContain(
+      "const resumeId = resumeOverride ?? forkedId ?? resume?.sessionId ?? null;",
+    );
+    expect(source).toContain(
+      "const fork = Boolean(!hadResumeOverride && !forkedId && !attachTo && resume?.fork && resumeId);",
+    );
     expect(source).toContain("sessionId: !spawnResume || spawnResume.fork ? hostedId : null,");
     expect(source).toContain("if (resume?.fork && !forkedId) forkedId = hostedId;");
   });
@@ -651,11 +704,19 @@ describe("TerminalSession bypass prompt and status announcements", () => {
   });
 
   it("offers HTML preview and code+preview actions when right-clicking an HTML link, bare HTML cell token, or selected HTML path", () => {
-    expect(source).toContain("isCellInTerminalRange(hoveredLinkRange, pointerCell.row1, pointerCell.col1)");
-    expect(source).toContain("resolveTerminalHtmlCandidate(hoveredAtPointer, workPath, activeCwdSubdir)");
-    expect(source).toContain("resolveTerminalHtmlCandidate(pointerToken, workPath, activeCwdSubdir)");
+    expect(source).toContain(
+      "isCellInTerminalRange(hoveredLinkRange, pointerCell.row1, pointerCell.col1)",
+    );
+    expect(source).toContain(
+      "resolveTerminalHtmlCandidate(hoveredAtPointer, workPath, activeCwdSubdir)",
+    );
+    expect(source).toContain(
+      "resolveTerminalHtmlCandidate(pointerToken, workPath, activeCwdSubdir)",
+    );
     expect(source).toContain("resolveTerminalHtmlCandidate(selected, workPath, activeCwdSubdir)");
-    expect(source).toContain("extractTerminalTokenAtCell(linkBuffer(current), cell.row1, cell.col1)");
+    expect(source).toContain(
+      "extractTerminalTokenAtCell(linkBuffer(current), cell.row1, cell.col1)",
+    );
     expect(source).toContain('data-testid="terminal-ctx-html-preview"');
     expect(source).toContain('data-testid="terminal-ctx-html-split"');
     expect(source).toContain('data-testid="terminal-ctx-html-code"');
@@ -664,13 +725,21 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain('openContextHtml(target, "preview"); }, { focusTerminal: false }');
     expect(source).toContain('openContextHtml(target, "split"); }, { focusTerminal: false }');
     expect(source).toContain('openContextHtml(target, "code"); }, { focusTerminal: false }');
-    expect(source).toContain("requestHtmlViewMode(workPath, target.path, mode, Date.now(), target.fallbackPath)");
+    expect(source).toContain(
+      "requestHtmlViewMode(workPath, target.path, mode, Date.now(), target.fallbackPath)",
+    );
   });
 
   it("gives .svg paths Preview hover verb parity and right-click Preview, Code & Preview, and SVG Code actions", () => {
-    expect(source).toContain('(isHtmlFile(action.path) || isSvgFile(action.path)) && action.line === null ? "Preview" : "Open"');
-    expect(source).toContain("resolveTerminalSvgCandidate(hoveredAtPointer, workPath, activeCwdSubdir)");
-    expect(source).toContain("resolveTerminalSvgCandidate(pointerToken, workPath, activeCwdSubdir)");
+    expect(source).toContain(
+      '(isHtmlFile(action.path) || isSvgFile(action.path)) && action.line === null ? "Preview" : "Open"',
+    );
+    expect(source).toContain(
+      "resolveTerminalSvgCandidate(hoveredAtPointer, workPath, activeCwdSubdir)",
+    );
+    expect(source).toContain(
+      "resolveTerminalSvgCandidate(pointerToken, workPath, activeCwdSubdir)",
+    );
     expect(source).toContain("resolveTerminalSvgCandidate(selected, workPath, activeCwdSubdir)");
     expect(source).toContain('data-testid="terminal-ctx-svg-preview"');
     expect(source).toContain('data-testid="terminal-ctx-svg-split"');
@@ -680,12 +749,17 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain('openContextSvg(target, "preview"); }, { focusTerminal: false }');
     expect(source).toContain('openContextSvg(target, "split"); }, { focusTerminal: false }');
     expect(source).toContain('openContextSvg(target, "code"); }, { focusTerminal: false }');
-    expect(source).toContain("requestSvgViewMode(workPath, target.path, mode, Date.now(), target.fallbackPath)");
+    expect(source).toContain(
+      "requestSvgViewMode(workPath, target.path, mode, Date.now(), target.fallbackPath)",
+    );
   });
 });
 
 describe("TerminalSession cross-repo, external, and directory links", () => {
-  const missing = (canonicalPath: string, folderPath: string | null = null): ResolvedPathTarget => ({
+  const missing = (
+    canonicalPath: string,
+    folderPath: string | null = null,
+  ): ResolvedPathTarget => ({
     exists: false,
     targetKind: "missing",
     canonicalPath,
@@ -715,7 +789,9 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
     expect(source).toContain("let activeOsc7Path = $state<string | null>(null);");
     expect(source).toContain("activeOsc7Path = oscPath;");
     expect(source).toContain("allowExternalPaths: true,");
-    expect(source).toContain("openRepoPaths: get(repoStore).openTabs.map((t) => t.path).filter(Boolean),");
+    expect(source).toContain(
+      "openRepoPaths: get(repoStore).openTabs.map((t) => t.path).filter(Boolean),",
+    );
     expect(source).toContain("cwdPath: activeOsc7Path,");
     expect(source).toContain("resolveLinkAction(text, workPath, activeCwdSubdir, opts)");
     expect(source).toContain("resolveLinkAction(text, workPath, null, opts)");
@@ -805,13 +881,25 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
     expect(res.target).toEqual(hit);
     expect(res.error).toBeNull();
     expect(calls).toEqual([
-      { path: "packages/sub/rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/GitPulse" },
+      {
+        path: "packages/sub/rust/devmap-cli/src/main.rs",
+        baseDir: "/Users/someone/Code/devtools/GitPulse",
+      },
       { path: "rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/GitPulse" },
-      { path: "packages/sub/rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/Manvi" },
+      {
+        path: "packages/sub/rust/devmap-cli/src/main.rs",
+        baseDir: "/Users/someone/Code/devtools/Manvi",
+      },
       { path: "rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/Manvi" },
-      { path: "packages/sub/rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/BrokenRepo" },
+      {
+        path: "packages/sub/rust/devmap-cli/src/main.rs",
+        baseDir: "/Users/someone/Code/devtools/BrokenRepo",
+      },
       { path: "rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/BrokenRepo" },
-      { path: "packages/sub/rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/DevCouncil" },
+      {
+        path: "packages/sub/rust/devmap-cli/src/main.rs",
+        baseDir: "/Users/someone/Code/devtools/DevCouncil",
+      },
       { path: "rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/DevCouncil" },
     ]);
   });
@@ -911,7 +999,9 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
         },
         { os: "macos", canSplit: true },
       ),
-    ).toBe("Open rust/devmap-cli/src/main.rs in DevCouncil (line 88) beside terminal (⌘-click to open repo)");
+    ).toBe(
+      "Open rust/devmap-cli/src/main.rs in DevCouncil (line 88) beside terminal (⌘-click to open repo)",
+    );
 
     expect(
       formatTerminalLinkTitle(

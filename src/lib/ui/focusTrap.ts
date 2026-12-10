@@ -36,9 +36,9 @@ function isHiddenFromTabOrder(el: FocusableProbe): boolean {
  * Pure apart from reading the container: safe to exercise with fixture
  * objects in unit tests.
  */
-export function enumerateFocusables<T extends FocusableProbe>(
-  container: { querySelectorAll(selectors: string): ArrayLike<T> },
-): T[] {
+export function enumerateFocusables<T extends FocusableProbe>(container: {
+  querySelectorAll(selectors: string): ArrayLike<T>;
+}): T[] {
   const found: T[] = [];
   const candidates = container.querySelectorAll(FOCUSABLE_SELECTOR);
   for (let i = 0; i < candidates.length; i += 1) {
@@ -60,8 +60,7 @@ function ownerDocumentOf(node: Node): Documentish {
   );
 }
 
-const wrap = (index: number, length: number): number =>
-  ((index % length) + length) % length;
+const wrap = (index: number, length: number): number => ((index % length) + length) % length;
 
 // instanceof against DOM globals must be guarded: this module is imported
 // (and unit-tested) in plain Node where `HTMLElement`/`Element` are absent.
@@ -128,9 +127,7 @@ export function trapFocus(node: HTMLElement, options: TrapFocusOptions = {}) {
     return { update(_next: TrapFocusOptions) {}, destroy() {} };
   }
 
-  const previous = isHtmlElement(document.activeElement)
-    ? document.activeElement
-    : null;
+  const previous = isHtmlElement(document.activeElement) ? document.activeElement : null;
   let config = options;
 
   const placeInitialFocus = () => {
@@ -141,9 +138,7 @@ export function trapFocus(node: HTMLElement, options: TrapFocusOptions = {}) {
       preferred.focus();
       return;
     }
-    const first = enumerateFocusables(node).find(
-      (el): el is HTMLElement => isHtmlElement(el),
-    );
+    const first = enumerateFocusables(node).find((el): el is HTMLElement => isHtmlElement(el));
     if (first) first.focus();
     else if (node.hasAttribute("tabindex")) node.focus();
   };
@@ -196,9 +191,7 @@ export function focusAdjacentToMenuOpener(
   if (candidates.length === 0) return;
 
   const openerIndex = opener ? candidates.indexOf(opener) : -1;
-  let target = openerIndex >= 0
-    ? candidates[openerIndex + (backwards ? -1 : 1)]
-    : undefined;
+  let target = openerIndex >= 0 ? candidates[openerIndex + (backwards ? -1 : 1)] : undefined;
   if (!target && opener?.isConnected) {
     const direction = backwards ? POSITION_PRECEDING : POSITION_FOLLOWING;
     const ordered = backwards ? [...candidates].reverse() : candidates;

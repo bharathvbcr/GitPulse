@@ -182,9 +182,7 @@
   const knownBackends = $derived(backends && backends.checked ? backends.backends : []);
 
   /** True when the listing on screen cannot be read as the whole picture. */
-  const bounded = $derived(
-    Boolean(rollouts && (rollouts.truncated || rollouts.walk_incomplete)),
-  );
+  const bounded = $derived(Boolean(rollouts && (rollouts.truncated || rollouts.walk_incomplete)));
   const backendsBounded = $derived(
     Boolean(backends && (backends.truncated || backends.walk_incomplete)),
   );
@@ -234,7 +232,9 @@
   /** Copies the diagnostics, stamped with the moment of copying. */
   async function copyDiagnostics(): Promise<void> {
     diagnosticsCopyFailed = false;
-    const copied = await diagnosticsFlash.copy(formatFirebaseDiagnostics(diagnosticsInput(Date.now())));
+    const copied = await diagnosticsFlash.copy(
+      formatFirebaseDiagnostics(diagnosticsInput(Date.now())),
+    );
     // A copy that did not happen must not look like one that did: the reader
     // would paste whatever was on the clipboard before into a bug report.
     diagnosticsCopyFailed = !copied;
@@ -390,11 +390,7 @@
     rolloutsGuard = guard;
     rolloutsLoading = true;
     try {
-      const result = await listFirebaseRollouts(
-        repoPath,
-        selectedProjectId,
-        selectedBackend,
-      );
+      const result = await listFirebaseRollouts(repoPath, selectedProjectId, selectedBackend);
       if (!guard.isLive()) return;
       harnessStore.recordVerdict(result?.policy ?? null, repoPath);
       lastVerdict = result?.policy ?? null;
@@ -521,7 +517,9 @@
       deployOutcome = result.output;
       deployError = null;
       if (!result.output.created) {
-        reportPanelError("firebase", result.output.error ?? "Rollout was not created", { severity: "error" });
+        reportPanelError("firebase", result.output.error ?? "Rollout was not created", {
+          severity: "error",
+        });
       }
       // Disarmed either way. On success a second click would deploy again —
       // upstream allocates a new rollout id per call — and on a refusal the
@@ -617,18 +615,28 @@
   account: FirebaseAccount | null,
   raw: string | null,
 )}
-  <div class="gp-notice mb-2 text-meta" data-tone={failure.kind === "unknown" ? "unknown" : "warn"} data-failure-kind={failure.kind}>
+  <div
+    class="gp-notice mb-2 text-meta"
+    data-tone={failure.kind === "unknown" ? "unknown" : "warn"}
+    data-failure-kind={failure.kind}
+  >
     <div class="min-w-0 flex-1">
       <div>
         <span class="font-medium">{lead}: {failure.title}</span>
-        <span class="text-micro opacity-70"> · {FAILURE_KIND_LABEL[failure.kind] ?? failure.kind}</span>
+        <span class="text-micro opacity-70">
+          · {FAILURE_KIND_LABEL[failure.kind] ?? failure.kind}
+        </span>
       </div>
       <p class="mt-0.5">{failure.next_step}</p>
       {#if failure.permission || failure.role || failure.api}
         <p class="mt-0.5 text-micro">
-          {#if failure.permission}Permission <span class="font-mono">{failure.permission}</span>{/if}
-          {#if failure.role} · Role <span class="font-mono">{failure.role}</span>{/if}
-          {#if failure.api} · API <span class="font-mono">{failure.api}</span>{/if}
+          {#if failure.permission}Permission <span class="font-mono">
+              {failure.permission}
+            </span>{/if}
+          {#if failure.role}
+            · Role <span class="font-mono">{failure.role}</span>{/if}
+          {#if failure.api}
+            · API <span class="font-mono">{failure.api}</span>{/if}
         </p>
       {/if}
       {#if account}
@@ -636,8 +644,14 @@
       {/if}
       {#if raw}
         <details class="mt-0.5">
-          <summary class="cursor-pointer text-micro opacity-70 hover:opacity-100">What the CLI said</summary>
-          <p class="mt-1 font-mono text-micro leading-relaxed whitespace-pre-wrap wrap-break-word opacity-90">{raw}</p>
+          <summary class="cursor-pointer text-micro opacity-70 hover:opacity-100">
+            What the CLI said
+          </summary>
+          <p
+            class="mt-1 font-mono text-micro leading-relaxed whitespace-pre-wrap wrap-break-word opacity-90"
+          >
+            {raw}
+          </p>
         </details>
       {/if}
     </div>
@@ -686,7 +700,12 @@
            classification separates both from a CLI that crashed at startup,
            which the 2.0 beta rendered as an unexplained "permissions" error. -->
       {#if status.cli.failure}
-        {@render failureNotice("Firebase CLI unavailable", status.cli.failure, null, status.cli.reason)}
+        {@render failureNotice(
+          "Firebase CLI unavailable",
+          status.cli.failure,
+          null,
+          status.cli.reason,
+        )}
       {:else}
         <div class="gp-notice" data-tone="warn">
           {status.cli.reason ?? "The Firebase CLI is not available."}
@@ -702,8 +721,8 @@
              ours to assume. A capped picker that looks complete would hide the
              very project the reader came to select. -->
         <div class="gp-notice mb-2 text-meta" data-tone="warn">
-          .firebaserc names more project aliases than are listed here. This is not complete
-          coverage of the file.
+          .firebaserc names more project aliases than are listed here. This is not complete coverage
+          of the file.
         </div>
       {/if}
 
@@ -713,9 +732,9 @@
              below still answers. Said plainly so an empty listing is not read as
              a broken panel. -->
         <div class="gp-prose mb-2 text-meta text-textMuted">
-          firebase.json carries no <span class="font-mono">apphosting</span> key, so this
-          checkout is not configured to deploy to App Hosting. Backends that already exist
-          on the project are still listed below.
+          firebase.json carries no <span class="font-mono">apphosting</span> key, so this checkout is
+          not configured to deploy to App Hosting. Backends that already exist on the project are still
+          listed below.
         </div>
       {/if}
 
@@ -730,7 +749,9 @@
             <option value="">Select a project…</option>
             {#each keyedList(status.projects, (p) => p.alias) as { key, item } (key)}
               <option value={item.alias}>
-                {item.alias} — {item.project_id}{item.alias === status.default_alias ? " (default)" : ""}
+                {item.alias} — {item.project_id}{item.alias === status.default_alias
+                  ? " (default)"
+                  : ""}
               </option>
             {/each}
           </select>
@@ -765,21 +786,27 @@
         </label>
 
         <button
-          class="gp-btn" data-size="md"
+          class="gp-btn"
+          data-size="md"
           disabled={!selectedProjectId || backendsLoading}
           onclick={() => void loadBackends()}
         >
-          {#if backendsLoading}<LoaderCircle size={12} class="animate-spin" />{:else}<Server size={12} />{/if}
+          {#if backendsLoading}<LoaderCircle size={12} class="animate-spin" />{:else}<Server
+              size={12}
+            />{/if}
           List backends
         </button>
 
         {#if rolloutListing?.available}
           <button
-            class="gp-btn" data-size="md"
+            class="gp-btn"
+            data-size="md"
             disabled={!selectedProjectId || !selectedBackend || rolloutsLoading}
             onclick={() => void loadRollouts()}
           >
-            {#if rolloutsLoading}<LoaderCircle size={12} class="animate-spin" />{:else}<RefreshCw size={12} />{/if}
+            {#if rolloutsLoading}<LoaderCircle size={12} class="animate-spin" />{:else}<RefreshCw
+                size={12}
+              />{/if}
             Check rollouts
           </button>
         {/if}
@@ -789,10 +816,10 @@
            App Hosting API when it is off, and that is a change to the user's
            Google Cloud project, not a read. -->
       <p class="gp-prose mb-3 text-meta text-textMuted">
-        Listing backends or rollouts runs the Firebase CLI as your signed-in Google account.
-        If the App Hosting API is not enabled on
-        <span class="font-mono">{selectedProjectId || "the project"}</span>,
-        the CLI enables it — a change to your Google Cloud project.
+        Listing backends or rollouts runs the Firebase CLI as your signed-in Google account. If the
+        App Hosting API is not enabled on
+        <span class="font-mono">{selectedProjectId || "the project"}</span>, the CLI enables it — a
+        change to your Google Cloud project.
       </p>
 
       {#if rolloutListing && !rolloutListing.available}
@@ -809,7 +836,12 @@
           Backend listing unavailable: {backendsError}
         </div>
       {:else if backends && !backends.checked && backends.failure}
-        {@render failureNotice("Backend listing did not run", backends.failure, backends.account, backends.error)}
+        {@render failureNotice(
+          "Backend listing did not run",
+          backends.failure,
+          backends.account,
+          backends.error,
+        )}
       {:else if backends && !backends.checked}
         <div class="gp-notice mb-2" data-tone="warn">
           Backend listing did not run: {backends.error ?? "no reason was reported"}
@@ -840,18 +872,49 @@
       {#if rolloutsError}
         <div class="gp-notice" data-tone="warn">
           <div class="min-w-0 flex-1">Rollout listing unavailable: {rolloutsError}</div>
-          <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={rolloutsLoading} onclick={() => void loadRollouts()}>Rescan</button>
+          <button
+            type="button"
+            class="gp-btn shrink-0"
+            data-size="sm"
+            disabled={rolloutsLoading}
+            onclick={() => void loadRollouts()}
+          >
+            Rescan
+          </button>
         </div>
       {:else if rollouts && !rollouts.checked && rollouts.failure}
-        {@render failureNotice("Rollout listing did not run", rollouts.failure, rollouts.account, rollouts.error)}
-        <button type="button" class="gp-btn mb-2" data-size="sm" disabled={rolloutsLoading} onclick={() => void loadRollouts()}>Rescan</button>
+        {@render failureNotice(
+          "Rollout listing did not run",
+          rollouts.failure,
+          rollouts.account,
+          rollouts.error,
+        )}
+        <button
+          type="button"
+          class="gp-btn mb-2"
+          data-size="sm"
+          disabled={rolloutsLoading}
+          onclick={() => void loadRollouts()}
+        >
+          Rescan
+        </button>
       {:else if rollouts && !rollouts.checked}
         <!-- `checked` is what separates "we could not ask" from "we asked and
              this backend has never deployed". Only the second may render as an
              empty listing. -->
         <div class="gp-notice" data-tone="unknown">
-          <div class="min-w-0 flex-1">Rollout listing did not run: {rollouts.error ?? "no reason was reported"}</div>
-          <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={rolloutsLoading} onclick={() => void loadRollouts()}>Rescan</button>
+          <div class="min-w-0 flex-1">
+            Rollout listing did not run: {rollouts.error ?? "no reason was reported"}
+          </div>
+          <button
+            type="button"
+            class="gp-btn shrink-0"
+            data-size="sm"
+            disabled={rolloutsLoading}
+            onclick={() => void loadRollouts()}
+          >
+            Rescan
+          </button>
         </div>
       {:else if rolloutsLoading && !rollouts}
         <Skeleton variant="rect" height="7rem" />
@@ -875,9 +938,7 @@
             {#if live.commit}
               <span class="font-mono">{shortSha(live.commit.hash)}</span>
               {#if !live.commit.present_locally}
-                <span class="text-warn text-meta">
-                  (not in this checkout)
-                </span>
+                <span class="text-warn text-meta"> (not in this checkout) </span>
               {/if}
               {#if live.commit.message}
                 <span class="text-textMuted"> · {live.commit.message}</span>
@@ -990,7 +1051,8 @@
             </label>
             {#if !deployArmed}
               <button
-                class="gp-btn" data-size="md"
+                class="gp-btn"
+                data-size="md"
                 disabled={Boolean(deployProblem) || deployRunning}
                 onclick={() => {
                   deployError = null;
@@ -1002,18 +1064,15 @@
               </button>
             {:else}
               <button
-                class="gp-btn" data-variant="danger" data-size="md"
+                class="gp-btn"
+                data-variant="danger"
+                data-size="md"
                 disabled={deployRunning}
                 onclick={() => void deploy()}
               >
                 Deploy {shortSha(deploySha.trim())} to {selectedBackend}
               </button>
-              <button
-                class="gp-btn" data-size="md"
-                onclick={() => disarmDeploy()}
-              >
-                Cancel
-              </button>
+              <button class="gp-btn" data-size="md" onclick={() => disarmDeploy()}> Cancel </button>
             {/if}
           </div>
 
@@ -1031,10 +1090,10 @@
                 This starts a build of <span class="font-mono">{shortSha(deploySha.trim())}</span>
                 and moves production traffic on
                 <span class="font-mono">{selectedBackend}</span> in
-                <span class="font-mono">{selectedProjectId}</span> to it. App Hosting has no
-                rollback command, so Waylode cannot undo this — reverting means deploying an
-                earlier commit. The commit must exist in the backend's connected GitHub
-                repository, which is not necessarily this checkout.
+                <span class="font-mono">{selectedProjectId}</span> to it. App Hosting has no rollback
+                command, so Waylode cannot undo this — reverting means deploying an earlier commit. The
+                commit must exist in the backend's connected GitHub repository, which is not necessarily
+                this checkout.
               </div>
             </div>
           {/if}
@@ -1063,14 +1122,17 @@
                 </div>
               {:else}
                 <div class="gp-notice" data-tone="danger">
-                  Rollout was not created: {deployOutcome.error ?? "the Firebase CLI gave no reason"}
+                  Rollout was not created: {deployOutcome.error ??
+                    "the Firebase CLI gave no reason"}
                 </div>
               {/if}
             </div>
           {:else if deployOutcome}
             <div class="gp-notice mt-2" data-tone="ok">
               <div class="min-w-0 flex-1">
-                Rollout started for <span class="font-mono">{shortSha(deployOutcome.git_commit)}</span>
+                Rollout started for <span class="font-mono">
+                  {shortSha(deployOutcome.git_commit)}
+                </span>
                 on <span class="font-mono">{deployOutcome.backend_id}</span>.
                 {#if deployOutcome.unconfirmed}
                   <!-- A zero exit means the rollout began. Saying "it worked"
@@ -1107,12 +1169,15 @@
       {#if diagnosticsCopied}
         <span class="text-micro text-textMuted" role="status">Copied</span>
       {:else if diagnosticsCopyFailed}
-        <span class="text-micro text-warn" role="status">Couldn't copy — select the text under Diagnostics instead.</span>
+        <span class="text-micro text-warn" role="status">
+          Couldn't copy — select the text under Diagnostics instead.
+        </span>
       {/if}
     </div>
     <details class="mt-1">
       <summary class="cursor-pointer text-micro text-textMuted">Diagnostics</summary>
-      <pre class="mt-1 max-h-72 overflow-auto whitespace-pre-wrap wrap-break-word rounded-lg bg-background p-2 font-mono text-micro leading-relaxed text-textPrimary select-text gp-scroll">{diagnosticsPreview}</pre>
+      <pre
+        class="mt-1 max-h-72 overflow-auto whitespace-pre-wrap wrap-break-word rounded-lg bg-background p-2 font-mono text-micro leading-relaxed text-textPrimary select-text gp-scroll">{diagnosticsPreview}</pre>
     </details>
   {/if}
 </section>

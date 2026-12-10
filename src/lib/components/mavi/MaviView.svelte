@@ -170,11 +170,13 @@
     // screen: the window visible, and not covered by an expanded terminal
     // dock (which keeps the view mounted but inert underneath it).
     const covered = () => !!viewEl?.closest("[inert]");
-    const visible = () => maviStore.setViewing(document.visibilityState === "visible" && !covered());
+    const visible = () =>
+      maviStore.setViewing(document.visibilityState === "visible" && !covered());
     visible();
     document.addEventListener("visibilitychange", visible);
     const pane = viewEl?.closest(".gp-view");
-    const watch = typeof MutationObserver === "undefined" || !pane ? null : new MutationObserver(visible);
+    const watch =
+      typeof MutationObserver === "undefined" || !pane ? null : new MutationObserver(visible);
     if (pane) watch?.observe(pane, { attributes: true, attributeFilter: ["inert"] });
     return () => {
       document.removeEventListener("visibilitychange", visible);
@@ -215,7 +217,9 @@
   async function openInSplit(key: string | null = null) {
     const id = await maviStore.split(key);
     if (id === null) {
-      toastStore.info(`Close a pane first: Mavi shows at most ${MAX_MAVI_PANES} conversations side by side.`);
+      toastStore.info(
+        `Close a pane first: Mavi shows at most ${MAX_MAVI_PANES} conversations side by side.`,
+      );
       return;
     }
     focusPath = null;
@@ -333,16 +337,18 @@
         onpointercancel={endRailResize}
         onkeydown={railResizeKeydown}
         ondblclick={() => {
-          if (Date.now() - lastRailDragEndAt > 250) maviPrefs.setRailWidth(MAVI_RAIL_WIDTH_BOUNDS.default);
+          if (Date.now() - lastRailDragEndAt > 250)
+            maviPrefs.setRailWidth(MAVI_RAIL_WIDTH_BOUNDS.default);
         }}
       ></div>
     </div>
   {/if}
 
-
   <div class="mavi-panes flex-1 flex flex-col min-w-0 min-h-0">
     {#if initError}
-      <p class="gp-notice gp-notice-error text-meta" role="alert">Mavi couldn't reach its host: {initError}</p>
+      <p class="gp-notice gp-notice-error text-meta" role="alert">
+        Mavi couldn't reach its host: {initError}
+      </p>
     {/if}
     <div class="flex-1 flex min-w-0 min-h-0 overflow-x-auto" data-testid="mavi-pane-row">
       {#each maviStore.panes as pane, index (pane.id)}
@@ -406,7 +412,8 @@
         onpointercancel={endChangesResize}
         onkeydown={changesResizeKeydown}
         ondblclick={() => {
-          if (Date.now() - lastChangesDragEndAt > 250) maviPrefs.setChangesWidth(MAVI_CHANGES_WIDTH_BOUNDS.default);
+          if (Date.now() - lastChangesDragEndAt > 250)
+            maviPrefs.setChangesWidth(MAVI_CHANGES_WIDTH_BOUNDS.default);
         }}
       ></div>
       {#key record.key}
@@ -421,7 +428,6 @@
       {/key}
     </div>
   {/if}
-
 
   <MaviEndSessionDialog
     bind:open={endDialogOpen}

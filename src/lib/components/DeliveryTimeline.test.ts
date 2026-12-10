@@ -59,7 +59,9 @@ describe("DeliveryTimeline preview contracts", () => {
     expect(source).not.toContain('from "../github/runActions"');
     expect(source).toContain("previewSlice(rows, expanded, TIMELINE_PREVIEW_COUNT)");
     // The control is the shared one, not a local button with its own label.
-    expect(source).toContain("<ListPreviewToggle total={rows.length} noun={sampleNoun} bind:expanded />");
+    expect(source).toContain(
+      "<ListPreviewToggle total={rows.length} noun={sampleNoun} bind:expanded />",
+    );
   });
 
   it("measures the full sample even when the list is collapsed", () => {
@@ -158,7 +160,7 @@ describe("DeliveryTimeline collapsed listing", () => {
     });
     expect(countAttr(body, "data-delivery-row=")).toBe(TIMELINE_PREVIEW_COUNT);
     expect(body).not.toContain("Show all");
-    expect(body).not.toContain('data-delivery-expand');
+    expect(body).not.toContain("data-delivery-expand");
   });
 
   it("never dresses a failed listing as an empty preview", () => {
@@ -194,7 +196,9 @@ describe("DeliveryTimeline rescan action", () => {
   });
 
   it("does not offer it when the listing was read", () => {
-    const body = render(DeliveryTimeline, { props: { ...unread, checked: true, onRescan: () => {} } }).body;
+    const body = render(DeliveryTimeline, {
+      props: { ...unread, checked: true, onRescan: () => {} },
+    }).body;
     expect(body).not.toContain("Rescan");
   });
 });

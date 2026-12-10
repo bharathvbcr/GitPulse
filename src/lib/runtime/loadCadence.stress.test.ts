@@ -25,7 +25,14 @@ function assertClosed(decision: ReturnType<typeof decideCadence>, label: string)
 
 describe("decideCadence", () => {
   it("refuses intervals that would spin", () => {
-    for (const baseMs of [0, -1, -0, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    for (const baseMs of [
+      0,
+      -1,
+      -0,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
       const decision = decideCadence({ baseMs, lagMs: 0, paused: false });
       assertClosed(decision, String(baseMs));
       expect(decision.run).toBe(false);
@@ -34,7 +41,11 @@ describe("decideCadence", () => {
   });
 
   it("treats a missing pause flag as paused", () => {
-    const decision = decideCadence({ baseMs: 1_000, lagMs: 0, paused: undefined as unknown as boolean });
+    const decision = decideCadence({
+      baseMs: 1_000,
+      lagMs: 0,
+      paused: undefined as unknown as boolean,
+    });
     expect(decision.run).toBe(false);
     expect(decision.delayMs).toBe(0);
     expect(decision.reason).toContain("not a boolean");
@@ -47,7 +58,9 @@ describe("decideCadence", () => {
 
   it("keeps the base period while the loop is inside the quiet band", () => {
     expect(decideCadence({ baseMs: 2_000, lagMs: 0, paused: false }).delayMs).toBe(2_000);
-    expect(decideCadence({ baseMs: 2_000, lagMs: LAG_STRETCH_MS - 1, paused: false }).delayMs).toBe(2_000);
+    expect(decideCadence({ baseMs: 2_000, lagMs: LAG_STRETCH_MS - 1, paused: false }).delayMs).toBe(
+      2_000,
+    );
   });
 
   it("stretches once at the late threshold and again when the loop is hard-late", () => {
@@ -56,7 +69,9 @@ describe("decideCadence", () => {
       delayMs: 4_000,
       reason: "event loop late",
     });
-    expect(decideCadence({ baseMs: 2_000, lagMs: LAG_HARD_MS - 1, paused: false }).delayMs).toBe(4_000);
+    expect(decideCadence({ baseMs: 2_000, lagMs: LAG_HARD_MS - 1, paused: false }).delayMs).toBe(
+      4_000,
+    );
     expect(decideCadence({ baseMs: 2_000, lagMs: LAG_HARD_MS, paused: false })).toMatchObject({
       delayMs: 8_000,
       reason: "event loop hard-late",
@@ -65,7 +80,11 @@ describe("decideCadence", () => {
 
   it("does not treat a sleep-sized gap as load", () => {
     const decision = decideCadence({ baseMs: 6_000, lagMs: SUSPEND_GAP_MS, paused: false });
-    expect(decision).toMatchObject({ run: true, delayMs: 6_000, reason: "suspend gap is not load" });
+    expect(decision).toMatchObject({
+      run: true,
+      delayMs: 6_000,
+      reason: "suspend gap is not load",
+    });
   });
 
   it("treats a broken lag reading as pressure rather than as a quiet machine", () => {
@@ -101,8 +120,18 @@ describe("decideCadence", () => {
   it("holds the invariants across a seeded storm of hostile inputs", () => {
     const rand = mulberry32(0xca5e11ce);
     const hostile = [
-      0, -1, 1, 16, 250, 750, 30_000, Number.NaN, Number.POSITIVE_INFINITY,
-      Number.NEGATIVE_INFINITY, Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER,
+      0,
+      -1,
+      1,
+      16,
+      250,
+      750,
+      30_000,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER,
+      Number.MIN_SAFE_INTEGER,
     ];
     for (let i = 0; i < 20_000; i += 1) {
       const pick = (n: number) => hostile[Math.floor(rand() * hostile.length)] ?? n;

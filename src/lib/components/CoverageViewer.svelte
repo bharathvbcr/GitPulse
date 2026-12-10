@@ -46,11 +46,7 @@
   import { diagnostics } from "../diagnostics/diagnostics";
   import { reportPanelError } from "../diagnostics/report";
   import { coverageMetric } from "../metrics/repoMetrics";
-  import {
-    coverageBarColor,
-    coverageHitClass,
-    formatCoveragePercent,
-  } from "../coverage/format";
+  import { coverageBarColor, coverageHitClass, formatCoveragePercent } from "../coverage/format";
   import { buildHitMap, fetchFileCoverage, hitBadgeClass } from "../coverage/fileCoverage";
   import {
     buildCoverageIssueDraft,
@@ -81,7 +77,11 @@
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import { copyText, createCopyFlash } from "../desktop/clipboard";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { buildRunnablePlanSteps, tokenizeCommand, type RunnablePlanStep } from "../terminal/tokenize";
+  import {
+    buildRunnablePlanSteps,
+    tokenizeCommand,
+    type RunnablePlanStep,
+  } from "../terminal/tokenize";
   import {
     formatRunDetail,
     formatRunSummary,
@@ -95,7 +95,15 @@
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import CoverageAgentPrompt from "./CoverageAgentPrompt.svelte";
-  import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus, type CoverageFilter, type CoverageSort } from "../coverage/explorer";
+  import {
+    filterCoverageFiles,
+    missedLineBlocks,
+    moveMissedBlock,
+    coverageScanReasons,
+    coverageScanStatus,
+    type CoverageFilter,
+    type CoverageSort,
+  } from "../coverage/explorer";
   import { isImeComposition } from "../keyboard/imeGuard";
 
   let report: CoverageReport | null = $state(null);
@@ -136,13 +144,23 @@
     void artifactsRepo;
     artifactsExpanded = false;
   });
-  const visibleFiles = $derived.by(() => filterCoverageFiles(report?.files ?? [], fileQuery, languageFilter, coverageFilter, fileSort));
-  const filterLanguages = $derived.by(() => [...new Set(report?.files.map(file => file.language) ?? [])].sort());
-  const selectedFile = $derived.by(() => report?.files.find(file => file.path.toLowerCase() === selectedPath?.toLowerCase()));
-  const missedBlocks = $derived(isLoadingFile || !fileLoaded || fileError ? [] : missedLineBlocks(hitMap, sourceLines.length));
-  const activeBlockIndex = $derived(missedBlocks.findIndex(block => block.start === activeMissed));
+  const visibleFiles = $derived.by(() =>
+    filterCoverageFiles(report?.files ?? [], fileQuery, languageFilter, coverageFilter, fileSort),
+  );
+  const filterLanguages = $derived.by(() =>
+    [...new Set(report?.files.map((file) => file.language) ?? [])].sort(),
+  );
+  const selectedFile = $derived.by(() =>
+    report?.files.find((file) => file.path.toLowerCase() === selectedPath?.toLowerCase()),
+  );
+  const missedBlocks = $derived(
+    isLoadingFile || !fileLoaded || fileError ? [] : missedLineBlocks(hitMap, sourceLines.length),
+  );
+  const activeBlockIndex = $derived(
+    missedBlocks.findIndex((block) => block.start === activeMissed),
+  );
   const activeBlock = $derived(missedBlocks[activeBlockIndex]);
-  const selectedVisible = $derived(visibleFiles.some(file => file.path === selectedFile?.path));
+  const selectedVisible = $derived(visibleFiles.some((file) => file.path === selectedFile?.path));
 
   $effect(() => {
     void visibleFiles;
@@ -151,7 +169,10 @@
     });
   });
   $effect(() => {
-    if (!selectedFile) untrack(() => { selectedScope = false; });
+    if (!selectedFile)
+      untrack(() => {
+        selectedScope = false;
+      });
   });
 
   function clearFileFilters() {
@@ -162,13 +183,29 @@
 
   function jumpMissed(direction: 1 | -1) {
     activeMissed = moveMissedBlock(missedBlocks, activeMissed, direction);
-    if (activeMissed !== null) sourceScrollTop = Math.max(0, (activeMissed - 3) * rowHeight("coverageSource", $densityStore));
+    if (activeMissed !== null)
+      sourceScrollTop = Math.max(
+        0,
+        (activeMissed - 3) * rowHeight("coverageSource", $densityStore),
+      );
   }
 
   function coverageKey(event: KeyboardEvent) {
     if (!(event.target instanceof Node) || !coverageRoot?.contains(event.target)) return;
-    if (event.defaultPrevented || isImeComposition(event) || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    if (event.target instanceof HTMLElement && event.target.closest("input, textarea, select, [contenteditable=true]")) return;
+    if (
+      event.defaultPrevented ||
+      isImeComposition(event) ||
+      !event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey
+    )
+      return;
+    if (
+      event.target instanceof HTMLElement &&
+      event.target.closest("input, textarea, select, [contenteditable=true]")
+    )
+      return;
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     if (!missedBlocks.length) return;
     event.preventDefault();
@@ -474,7 +511,12 @@
    * pressing one mid-script cancelled the script into a permanent "running".
    */
   let runControlsDisabled = $derived(
-    runningMissing || runningAll || anyScriptRunning || anyStepRunning || isScanning || issueSubmitting,
+    runningMissing ||
+      runningAll ||
+      anyScriptRunning ||
+      anyStepRunning ||
+      isScanning ||
+      issueSubmitting,
   );
   /**
    * Every run that did not deliver coverage, in the shape the diagnostics
@@ -560,7 +602,8 @@
       runningAll ||
       runningMissing ||
       anyScriptRunning
-    ) return;
+    )
+      return;
     issueSubmitting = true;
     issueNotice = null;
     issueError = null;
@@ -768,10 +811,7 @@
       };
 
       if (!passed) {
-        diagnostics.error(
-          "coverage",
-          failureLogEntry(actionLabel, res.exit_code, detail),
-        );
+        diagnostics.error("coverage", failureLogEntry(actionLabel, res.exit_code, detail));
       }
     } catch (err: unknown) {
       passed = false;
@@ -1011,9 +1051,7 @@
         detail,
         summary,
         runId,
-        ...(recovery
-          ? { recovery: { note: recovery.note, limitation: recovery.limitation } }
-          : {}),
+        ...(recovery ? { recovery: { note: recovery.note, limitation: recovery.limitation } } : {}),
       };
 
       if (!passed) {
@@ -1056,10 +1094,7 @@
    * the rescan itself failed — and callers must not read that as either
    * answer.
    */
-  async function familyGainedCoverage(
-    family: string,
-    guard: AsyncGuard,
-  ): Promise<boolean | null> {
+  async function familyGainedCoverage(family: string, guard: AsyncGuard): Promise<boolean | null> {
     const fresh = await rescanAwaited();
     if (!guard.isLive() || !fresh) return null;
     return fresh.families.some((row) => row?.family === family && row.found === true);
@@ -1201,7 +1236,8 @@
       anyScriptRunning ||
       issueSubmitting ||
       missingPipelines.length === 0
-    ) return;
+    )
+      return;
     runningMissing = true;
     const batchGuard = beginOps();
     const batch = missingPipelines;
@@ -1240,7 +1276,9 @@
   $effect(() => {
     const selected = storeSelection;
     if (selected) {
-      untrack(() => { selectedPath = selected; });
+      untrack(() => {
+        selectedPath = selected;
+      });
     }
   });
 
@@ -1339,7 +1377,9 @@
 
   // Keep a pending detail load alive across unrelated store publications.
   // Only its repository, selected path or measurement version owns cleanup.
-  const coverageDetailKey = $derived(`${$currentRepoPath ?? "\u0000"}\u0000${selectedPath ?? "\u0000"}\u0000${reportVersion}`);
+  const coverageDetailKey = $derived(
+    `${$currentRepoPath ?? "\u0000"}\u0000${selectedPath ?? "\u0000"}\u0000${reportVersion}`,
+  );
   $effect(() => {
     void coverageDetailKey;
     return untrack(() => {
@@ -1388,7 +1428,7 @@
                   return { ok: false as const, reason };
                 }
                 return { ok: false as const, reason: reportPanelError("coverage", err) };
-              }
+              },
             ),
           ]);
           if (cancelled) return;
@@ -1437,18 +1477,26 @@
   // Every error headline is "Couldn't <verb> <object>." from describeFailure;
   // the backend text rides along as the reason, never as the headline.
   const scanFailure = $derived<FailureCopy | null>(
-    scanError === null ? null : describeFailure({ verb: report ? "rescan" : "scan", object: "coverage" }, scanError),
+    scanError === null
+      ? null
+      : describeFailure({ verb: report ? "rescan" : "scan", object: "coverage" }, scanError),
   );
   const issueFailure = $derived<FailureCopy | null>(
-    issueError === null ? null : describeFailure({ verb: "create", object: "the issue" }, issueError),
+    issueError === null
+      ? null
+      : describeFailure({ verb: "create", object: "the issue" }, issueError),
   );
   const aiFailure = $derived<FailureCopy | null>(
     aiError === null ? null : describeFailure({ verb: "analyze", object: "coverage" }, aiError),
   );
   const fileFailure = $derived<FailureCopy | null>(
-    fileError === null ? null : describeFailure({ verb: "read", object: "line coverage" }, fileError),
+    fileError === null
+      ? null
+      : describeFailure({ verb: "read", object: "line coverage" }, fileError),
   );
-  const prevBlockTip = $derived(`Previous missed block (${shortcutTextLabel("⌥↑", $hostPlatform.os)})`);
+  const prevBlockTip = $derived(
+    `Previous missed block (${shortcutTextLabel("⌥↑", $hostPlatform.os)})`,
+  );
   const nextBlockTip = $derived(`Next missed block (${shortcutTextLabel("⌥↓", $hostPlatform.os)})`);
 </script>
 
@@ -1467,143 +1515,182 @@
       title="Run with Manvi: {cmd}"
       disabled={runControlsDisabled}
       onclick={() => void runCoverageScript(view.family, cmd, { durationHint: view.durationHint })}
-    >{cmd}</button>
+    >
+      {cmd}
+    </button>
   {/each}
 {/snippet}
 
-
 <svelte:window onkeydown={coverageKey} />
-<div role="region" aria-label="Test coverage" bind:this={coverageRoot} class="flex-1 min-h-0 min-w-0 flex flex-col bg-background h-full text-xs overflow-hidden">
+<div
+  role="region"
+  aria-label="Test coverage"
+  bind:this={coverageRoot}
+  class="flex-1 min-h-0 min-w-0 flex flex-col bg-background h-full text-xs overflow-hidden"
+>
   <!-- One header, not three bands. The measurement, the word that qualifies it
        and the facts about the scan belong to the same statement, and splitting
        them across stacked full-width strips cost ~100px above the data while
        leaving "Partial coverage" sitting alone with no cause beside it. -->
   <div data-coverage-header class="shrink-0 font-sans">
-  <PageHeader
-    title="Coverage"
-    description={`Last scanned: ${lastScanAt === null ? "not yet" : new Date(lastScanAt).toLocaleString()}`}
-  >
-    {#snippet meta()}
-      {#if report && report.overall.lines_found > 0}
-        <div class="flex items-baseline gap-2 shrink-0">
-          <span
-            class="text-sm font-semibold tabular-nums"
-            style="color: {coverageBarColor(report.overall.percentage)}"
-          >{formatCoveragePercent(report.overall.percentage)}</span>
-          <span class="text-textMuted tabular-nums">
-            {report.overall.lines_hit.toLocaleString()} / {report.overall.lines_found.toLocaleString()} lines
-          </span>
-        </div>
-      {:else if report}
-        <!-- No artifact contributed a line record. Painting a red 0.0% here
+    <PageHeader
+      title="Coverage"
+      description={`Last scanned: ${lastScanAt === null ? "not yet" : new Date(lastScanAt).toLocaleString()}`}
+    >
+      {#snippet meta()}
+        {#if report && report.overall.lines_found > 0}
+          <div class="flex items-baseline gap-2 shrink-0">
+            <span
+              class="text-sm font-semibold tabular-nums"
+              style="color: {coverageBarColor(report.overall.percentage)}"
+            >
+              {formatCoveragePercent(report.overall.percentage)}
+            </span>
+            <span class="text-textMuted tabular-nums">
+              {report.overall.lines_hit.toLocaleString()} / {report.overall.lines_found.toLocaleString()}
+              lines
+            </span>
+          </div>
+        {:else if report}
+          <!-- No artifact contributed a line record. Painting a red 0.0% here
              states a measurement the scan never made — the same badge a repo
              with real, fully uncovered code would get. -->
-        <span class="text-textMuted" title="No parsable coverage artifact contributed line records">
-          No coverage data
-        </span>
-      {/if}
+          <span
+            class="text-textMuted"
+            title="No parsable coverage artifact contributed line records"
+          >
+            No coverage data
+          </span>
+        {/if}
 
-      <!-- The status word carries its own reasons. "Partial coverage" has six
+        <!-- The status word carries its own reasons. "Partial coverage" has six
            possible causes and named none of them, so the one question it
            raises had no answer anywhere on screen. -->
-      <span
-        role="status"
-        class="gp-chip shrink-0"
-        data-tone={scanStatusPartial ? "warn" : "neutral"}
-        data-kind="label"
-        title={scanStatusTitle}
-      >
-        {#if scanStatusPartial}<TriangleAlert size={11} class="shrink-0" />{/if}
-        {coverageScanStatus(report, isScanning, scanError !== null, coverageExclusions.length > 0)}
-      </span>
-      {#if scanReasons.length > 0}
-        <span class="text-meta text-warn truncate min-w-0" title={scanStatusTitle}>{scanReasons[0]}{scanReasons.length > 1 ? ` · +${scanReasons.length - 1} more` : ""}</span>
-      {/if}
-      <!-- Qualifies a report that was read. With nothing parsed there is no
-           artifact whose age could be unknown, and the caveat was noise. -->
-      {#if report?.artifacts.some((artifact) => !artifact.skipped)}
         <span
-          class="text-meta text-faint shrink-0"
-          title="The scanner does not receive artifact generation timestamps or test outcomes, so it cannot say how old a report on disk is."
-        >Artifact age unknown</span>
-      {/if}
-      {#if scanError}<button type="button" class="gp-btn shrink-0" data-size="sm" disabled={isScanning} onclick={rescan}>Try again</button>{/if}
-    {/snippet}
-    {#snippet actions()}
-      <button
-        type="button"
-        class="gp-icon-btn" data-size="sm"
-        class:text-ok={reportCopied}
-        title={reportCopied ? "Coverage report copied" : "Copy coverage report"}
-        aria-label={reportCopied ? "Coverage report copied" : "Copy coverage report"}
-        onclick={() => void copyCoverageReport()}
-        disabled={!report || !$repoStore.currentPath}
-      >
-        {#if reportCopied}
-          <Check size={13} />
-        {:else}
-          <Clipboard size={13} />
+          role="status"
+          class="gp-chip shrink-0"
+          data-tone={scanStatusPartial ? "warn" : "neutral"}
+          data-kind="label"
+          title={scanStatusTitle}
+        >
+          {#if scanStatusPartial}<TriangleAlert size={11} class="shrink-0" />{/if}
+          {coverageScanStatus(
+            report,
+            isScanning,
+            scanError !== null,
+            coverageExclusions.length > 0,
+          )}
+        </span>
+        {#if scanReasons.length > 0}
+          <span class="text-meta text-warn truncate min-w-0" title={scanStatusTitle}>
+            {scanReasons[0]}{scanReasons.length > 1 ? ` · +${scanReasons.length - 1} more` : ""}
+          </span>
         {/if}
-      </button>
-      <button
-        type="button"
-        class="gp-icon-btn" data-size="sm"
-        class:text-accent={aiOpen}
-        title="Manvi: analyze coverage with the selected model"
-        aria-label="Manvi: analyze coverage with the selected model"
-        onclick={() => (aiOpen = !aiOpen)}
-        disabled={!report}
-      >
-        <Sparkles size={13} />
-      </button>
-      <button
-        type="button"
-        class="gp-icon-btn" data-size="sm"
-        title="Create a guarded GitHub issue from this coverage snapshot"
-        aria-label="Create a guarded GitHub issue from this coverage snapshot"
-        onclick={() => void reportCoverageIssue()}
-        disabled={!report || issueSubmitting || isScanning || generating || runningAll || runningMissing || anyScriptRunning}
-      >
-        {#if issueSubmitting}
-          <LoaderCircle size={13} class="animate-spin" />
-        {:else}
-          <Bug size={13} />
+        <!-- Qualifies a report that was read. With nothing parsed there is no
+           artifact whose age could be unknown, and the caveat was noise. -->
+        {#if report?.artifacts.some((artifact) => !artifact.skipped)}
+          <span
+            class="text-meta text-faint shrink-0"
+            title="The scanner does not receive artifact generation timestamps or test outcomes, so it cannot say how old a report on disk is."
+          >
+            Artifact age unknown
+          </span>
         {/if}
-      </button>
-      {#if missingPipelines.length > 0}
+        {#if scanError}<button
+            type="button"
+            class="gp-btn shrink-0"
+            data-size="sm"
+            disabled={isScanning}
+            onclick={rescan}
+          >
+            Try again
+          </button>{/if}
+      {/snippet}
+      {#snippet actions()}
         <button
           type="button"
-          class="gp-btn"
-          data-variant="primary"
+          class="gp-icon-btn"
           data-size="sm"
-          title="Generate each missing language with Manvi. Rust needs cargo-llvm-cov; a full run can take several minutes."
-          onclick={() => void runMissingCoverage()}
-          disabled={runControlsDisabled}
+          class:text-ok={reportCopied}
+          title={reportCopied ? "Coverage report copied" : "Copy coverage report"}
+          aria-label={reportCopied ? "Coverage report copied" : "Copy coverage report"}
+          onclick={() => void copyCoverageReport()}
+          disabled={!report || !$repoStore.currentPath}
         >
-          {#if runningMissing}
-            <LoaderCircle size={11} class="animate-spin" />
-            Running…
+          {#if reportCopied}
+            <Check size={13} />
           {:else}
-            <Play size={11} />
-            Run with Manvi
+            <Clipboard size={13} />
           {/if}
         </button>
-      {/if}
-      <!-- The caveat that used to run along the status band lives on the
+        <button
+          type="button"
+          class="gp-icon-btn"
+          data-size="sm"
+          class:text-accent={aiOpen}
+          title="Manvi: analyze coverage with the selected model"
+          aria-label="Manvi: analyze coverage with the selected model"
+          onclick={() => (aiOpen = !aiOpen)}
+          disabled={!report}
+        >
+          <Sparkles size={13} />
+        </button>
+        <button
+          type="button"
+          class="gp-icon-btn"
+          data-size="sm"
+          title="Create a guarded GitHub issue from this coverage snapshot"
+          aria-label="Create a guarded GitHub issue from this coverage snapshot"
+          onclick={() => void reportCoverageIssue()}
+          disabled={!report ||
+            issueSubmitting ||
+            isScanning ||
+            generating ||
+            runningAll ||
+            runningMissing ||
+            anyScriptRunning}
+        >
+          {#if issueSubmitting}
+            <LoaderCircle size={13} class="animate-spin" />
+          {:else}
+            <Bug size={13} />
+          {/if}
+        </button>
+        {#if missingPipelines.length > 0}
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            title="Generate each missing language with Manvi. Rust needs cargo-llvm-cov; a full run can take several minutes."
+            onclick={() => void runMissingCoverage()}
+            disabled={runControlsDisabled}
+          >
+            {#if runningMissing}
+              <LoaderCircle size={11} class="animate-spin" />
+              Running…
+            {:else}
+              <Play size={11} />
+              Run with Manvi
+            {/if}
+          </button>
+        {/if}
+        <!-- The caveat that used to run along the status band lives on the
            control it qualifies. "rescanning does not rerun tests" is only ever
            read by someone about to press this button. -->
-      <button
-        type="button"
-        class="gp-icon-btn" data-size="sm"
-        aria-label="Rescan coverage artifacts"
-        title="Rescan coverage artifacts — re-reads the reports already on disk; it does not rerun tests"
-        onclick={rescan}
-        disabled={isScanning}
-      >
-        <RefreshCw size={13} class={isScanning ? "animate-spin" : ""} />
-      </button>
-    {/snippet}
-  </PageHeader>
+        <button
+          type="button"
+          class="gp-icon-btn"
+          data-size="sm"
+          aria-label="Rescan coverage artifacts"
+          title="Rescan coverage artifacts — re-reads the reports already on disk; it does not rerun tests"
+          onclick={rescan}
+          disabled={isScanning}
+        >
+          <RefreshCw size={13} class={isScanning ? "animate-spin" : ""} />
+        </button>
+      {/snippet}
+    </PageHeader>
   </div>
 
   {#if report && scanError}
@@ -1641,7 +1728,9 @@
           <TriangleAlert size={13} class="mt-px shrink-0" style="color: var(--gp-notice-ink)" />
           <div class="min-w-0 flex-1 truncate" title={issueError}>
             <span class="font-medium">{issueFailure?.headline}</span>
-            {#if issueFailure?.detail}<span class="text-textMuted"> {issueFailure.detail}</span>{/if}
+            {#if issueFailure?.detail}<span class="text-textMuted">
+                {issueFailure.detail}
+              </span>{/if}
           </div>
         </div>
       {:else}
@@ -1649,7 +1738,12 @@
           <Check size={13} class="mt-px shrink-0" style="color: var(--gp-notice-ink)" />
           <div class="min-w-0 flex-1 truncate">{issueNotice}</div>
           {#if issueUrl}
-            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void openCoverageIssue()}>
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              onclick={() => void openCoverageIssue()}
+            >
               Open issue
             </button>
           {/if}
@@ -1671,48 +1765,81 @@
            after it past the right edge, behind a scrollbar macOS hides, so the
            Rust row and its Run button were simply not on screen. -->
       {#if stripFamilies.length > 0 || report.truncated}
-      <div class="px-4 py-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 min-w-0">
-        {#each stripFamilies as view (view.family)}
-          <div data-coverage-family={view.family} class="flex flex-wrap items-center gap-x-1.5 gap-y-1 min-w-0 max-w-full" title="{view.status.expected_formats.join(', ')} · {view.status.expected_paths.join(', ')}">
-            <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {view.status.color_hex}"></span>
-            <span class="text-textPrimary/80 shrink-0">{view.status.languages.join(", ") || view.label}</span>
-            <span class="text-faint shrink-0">no report</span>
-            {#if view.toolDetail}
-              <span class="text-warn truncate min-w-0 max-w-[32rem]" data-width-cap="one truncating line of tool output beside the family label" title={view.toolDetail}>{view.toolDetail}</span>
-            {/if}
-            {#if view.pipeline}
-              <button
-                type="button"
-                class="gp-btn shrink-0"
-                data-size="sm"
-                title={view.durationHint || "Generate coverage artifacts with Manvi"}
-                disabled={runControlsDisabled}
-                onclick={() => void runCoverageFamily(view.family)}
-              >Run {view.label} coverage</button>
-            {/if}
-            {@render commandChips(view)}
-          </div>
-        {/each}
-        {#if foundViews.length > 0}
-          <span
-            class="shrink-0 text-faint"
-            title={foundViews.map((view) => `${view.status.languages.join(", ")} (${view.family}): ${view.status.expected_paths.join(", ")}`).join("\n")}
-          >{foundViews.length} other {foundViews.length === 1 ? "report" : "reports"} found</span>
-        {/if}
-        {#if report.truncated}
-          <!-- "scan capped" alone leaves the reader to assume the numbers on
+        <div class="px-4 py-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 min-w-0">
+          {#each stripFamilies as view (view.family)}
+            <div
+              data-coverage-family={view.family}
+              class="flex flex-wrap items-center gap-x-1.5 gap-y-1 min-w-0 max-w-full"
+              title="{view.status.expected_formats.join(', ')} · {view.status.expected_paths.join(
+                ', ',
+              )}"
+            >
+              <span
+                class="w-2 h-2 rounded-full shrink-0"
+                style="background-color: {view.status.color_hex}"
+              ></span>
+              <span class="text-textPrimary/80 shrink-0">
+                {view.status.languages.join(", ") || view.label}
+              </span>
+              <span class="text-faint shrink-0">no report</span>
+              {#if view.toolDetail}
+                <span
+                  class="text-warn truncate min-w-0 max-w-[32rem]"
+                  data-width-cap="one truncating line of tool output beside the family label"
+                  title={view.toolDetail}
+                >
+                  {view.toolDetail}
+                </span>
+              {/if}
+              {#if view.pipeline}
+                <button
+                  type="button"
+                  class="gp-btn shrink-0"
+                  data-size="sm"
+                  title={view.durationHint || "Generate coverage artifacts with Manvi"}
+                  disabled={runControlsDisabled}
+                  onclick={() => void runCoverageFamily(view.family)}
+                >
+                  Run {view.label} coverage
+                </button>
+              {/if}
+              {@render commandChips(view)}
+            </div>
+          {/each}
+          {#if foundViews.length > 0}
+            <span
+              class="shrink-0 text-faint"
+              title={foundViews
+                .map(
+                  (view) =>
+                    `${view.status.languages.join(", ")} (${view.family}): ${view.status.expected_paths.join(", ")}`,
+                )
+                .join("\n")}
+            >
+              {foundViews.length} other {foundViews.length === 1 ? "report" : "reports"} found
+            </span>
+          {/if}
+          {#if report.truncated}
+            <!-- "scan capped" alone leaves the reader to assume the numbers on
                screen are the repository. Where the scanner published exact
                retained/observed counts, name them: the totals above are a
                sample of that size, not the whole tree. -->
-          <span
-            class="text-warn shrink-0 font-medium"
-            title={cappedDetail || "Some coverage data was dropped to bound the scan"}
-          >Scan capped{cappedDetail ? `: ${cappedDetail}` : ""}</span>
-        {/if}
-      </div>
+            <span
+              class="text-warn shrink-0 font-medium"
+              title={cappedDetail || "Some coverage data was dropped to bound the scan"}
+            >
+              Scan capped{cappedDetail ? `: ${cappedDetail}` : ""}
+            </span>
+          {/if}
+        </div>
       {/if}
       {#if Object.keys(scriptStatuses).length > 0}
-        <div class="px-4 pb-1.5 space-y-0.5 max-h-24 overflow-auto {stripFamilies.length === 0 && !report.truncated ? 'pt-1.5' : ''}">
+        <div
+          class="px-4 pb-1.5 space-y-0.5 max-h-24 overflow-auto {stripFamilies.length === 0 &&
+          !report.truncated
+            ? 'pt-1.5'
+            : ''}"
+        >
           {#if unsuccessfulScripts.length > 0}
             <div class="flex items-center justify-between gap-2 pb-0.5">
               <span class="gp-label">Unsuccessful coverage</span>
@@ -1729,7 +1856,11 @@
                   <span class="text-ok">Copied</span>
                 {:else}
                   <Clipboard size={10} />
-                  <span>Copy failure diagnostics{unsuccessfulScripts.length > 1 ? ` (${unsuccessfulScripts.length})` : ""}</span>
+                  <span>
+                    Copy failure diagnostics{unsuccessfulScripts.length > 1
+                      ? ` (${unsuccessfulScripts.length})`
+                      : ""}
+                  </span>
                 {/if}
               </button>
             </div>
@@ -1761,11 +1892,16 @@
                 <X size={10} class="text-danger shrink-0" />
                 <span class="text-danger/90 shrink-0">failed</span>
               {/if}
-              <span class="font-mono text-textPrimary/80 truncate min-w-0 max-w-[45%] shrink-0" title={status.label}>{status.label}</span>
+              <span
+                class="font-mono text-textPrimary/80 truncate min-w-0 max-w-[45%] shrink-0"
+                title={status.label}
+              >
+                {status.label}
+              </span>
               {#if status.recovery}
-                <span class="text-warn/80 truncate" title={status.recovery.note}
-                  >{status.recovery.note}</span
-                >
+                <span class="text-warn/80 truncate" title={status.recovery.note}>
+                  {status.recovery.note}
+                </span>
               {:else if status.summary || briefDetail(status.detail)}
                 <!-- The summary is the line that names the cause; the hover
                      says what kind of failure that is, from the same
@@ -1773,8 +1909,14 @@
                 <span
                   data-coverage-run-summary
                   class="text-faint truncate"
-                  title={(status.status === "failed" ? coverageFailureHint(status.label, status.detail) : null) ?? status.summary ?? briefDetail(status.detail)}
-                >{status.summary || briefDetail(status.detail)}</span>
+                  title={(status.status === "failed"
+                    ? coverageFailureHint(status.label, status.detail)
+                    : null) ??
+                    status.summary ??
+                    briefDetail(status.detail)}
+                >
+                  {status.summary || briefDetail(status.detail)}
+                </span>
               {/if}
               {#if status.status === "failed" || status.status === "no_data"}
                 <button
@@ -1803,32 +1945,55 @@
     <!-- The shared cue, not a fade class on the strip itself: a fade utility
          on the scroller painted its gradient across the whole bar. -->
     <div class="relative">
-    <div bind:this={languageStrip} class="px-4 py-2 flex items-center gap-3 overflow-x-auto font-sans">
-      <span class="gp-label shrink-0">By language</span>
-      <!-- Fixed track width, not `min-w-36`. The bar length encodes the
+      <div
+        bind:this={languageStrip}
+        class="px-4 py-2 flex items-center gap-3 overflow-x-auto font-sans"
+      >
+        <span class="gp-label shrink-0">By language</span>
+        <!-- Fixed track width, not `min-w-36`. The bar length encodes the
            percentage, so a track that grows with the label made 98.2% Rust and
            80.2% Go paint near-identical fills: the one comparison this row
            exists to support was the one it could not be read for. -->
-      {#each report.languages as lang (lang.language)}
-        <div class="shrink-0 w-44" title="{lang.language}: {lang.lines_hit.toLocaleString()} of {lang.lines_found.toLocaleString()} lines across {lang.files} {lang.files === 1 ? 'file' : 'files'}">
-          <div class="flex items-center justify-between gap-2 mb-1">
-            <span class="flex items-center gap-1.5 min-w-0">
-              <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {lang.color_hex}"></span>
-              <span class="truncate text-textPrimary/80">{lang.language}</span>
-              <span class="text-micro text-faint shrink-0">{lang.files}</span>
-            </span>
-            <span class="tabular-nums shrink-0" style="color: {coverageBarColor(lang.percentage)}">{formatCoveragePercent(lang.percentage)}</span>
-          </div>
-          <div data-coverage-bar={lang.language} class="h-1.5 rounded-full bg-surfaceHover overflow-hidden">
+        {#each report.languages as lang (lang.language)}
+          <div
+            class="shrink-0 w-44"
+            title="{lang.language}: {lang.lines_hit.toLocaleString()} of {lang.lines_found.toLocaleString()} lines across {lang.files} {lang.files ===
+            1
+              ? 'file'
+              : 'files'}"
+          >
+            <div class="flex items-center justify-between gap-2 mb-1">
+              <span class="flex items-center gap-1.5 min-w-0">
+                <span
+                  class="w-2 h-2 rounded-full shrink-0"
+                  style="background-color: {lang.color_hex}"
+                ></span>
+                <span class="truncate text-textPrimary/80">{lang.language}</span>
+                <span class="text-micro text-faint shrink-0">{lang.files}</span>
+              </span>
+              <span
+                class="tabular-nums shrink-0"
+                style="color: {coverageBarColor(lang.percentage)}"
+              >
+                {formatCoveragePercent(lang.percentage)}
+              </span>
+            </div>
             <div
-              class="h-full rounded-full"
-              style="width: {Math.min(100, Math.max(0, lang.percentage))}%; background-color: {coverageBarColor(lang.percentage)};"
-            ></div>
+              data-coverage-bar={lang.language}
+              class="h-1.5 rounded-full bg-surfaceHover overflow-hidden"
+            >
+              <div
+                class="h-full rounded-full"
+                style="width: {Math.min(
+                  100,
+                  Math.max(0, lang.percentage),
+                )}%; background-color: {coverageBarColor(lang.percentage)};"
+              ></div>
+            </div>
           </div>
-        </div>
-      {/each}
-    </div>
-    <ScrollCue target={languageStrip} axis="x" />
+        {/each}
+      </div>
+      <ScrollCue target={languageStrip} axis="x" />
     </div>
   {/if}
 
@@ -1836,62 +2001,148 @@
        against the file list it sends the agent into rather than pushing the
        measurement down the page. -->
   {#key $repoStore.currentPath}
-    <CoverageAgentPrompt repoPath={$repoStore.currentPath} {report} exclusions={coverageExclusions} scanFailed={scanError !== null}
-      onRescan={rescan} scanning={isScanning} bind:selectedScope
-      focus={selectedFile ? { file: selectedFile, blocks: missedBlocks, detailAvailable: !isLoadingFile && fileLoaded && !fileError, partial: linesTruncated || scanTruncated || report?.truncated === true } : undefined} />
+    <CoverageAgentPrompt
+      repoPath={$repoStore.currentPath}
+      {report}
+      exclusions={coverageExclusions}
+      scanFailed={scanError !== null}
+      onRescan={rescan}
+      scanning={isScanning}
+      bind:selectedScope
+      focus={selectedFile
+        ? {
+            file: selectedFile,
+            blocks: missedBlocks,
+            detailAvailable: !isLoadingFile && fileLoaded && !fileError,
+            partial: linesTruncated || scanTruncated || report?.truncated === true,
+          }
+        : undefined}
+    />
   {/key}
 
   <div class="flex-1 flex min-h-0 min-w-0">
-    <div class="gp-float-card w-72 max-w-[40%] min-w-40 shrink-0 flex flex-col p-1.5 min-h-0" data-coverage-file-card>
+    <div
+      class="gp-float-card w-72 max-w-[40%] min-w-40 shrink-0 flex flex-col p-1.5 min-h-0"
+      data-coverage-file-card
+    >
       {#if isScanning && !report}
-        <div class="flex-1 flex items-center justify-center text-textMuted font-sans">Scanning coverage…</div>
+        <div class="flex-1 flex items-center justify-center text-textMuted font-sans">
+          Scanning coverage…
+        </div>
       {:else if report && report.files.length > 0}
         <!-- The app's own field and select chrome (`gp-field` / `gp-select`),
              which ~20 other panels already wear. These four controls were the
              only square-cornered system widgets in the window, which is most
              of why this pane read as unfinished next to the rest. -->
         <div class="p-1 space-y-1.5 font-sans shrink-0">
-          <input type="search" aria-label="Search coverage files" placeholder="Search files…" bind:value={fileQuery} class="gp-field w-full" />
+          <input
+            type="search"
+            aria-label="Search coverage files"
+            placeholder="Search files…"
+            bind:value={fileQuery}
+            class="gp-field w-full"
+          />
           <div class="flex gap-1">
-            <select aria-label="Filter coverage language" bind:value={languageFilter} class="gp-select flex-1 min-w-0">
-              <option value="">All languages</option>{#each filterLanguages as language, _i2 (_i2)}<option value={language}>{language}</option>{/each}
+            <select
+              aria-label="Filter coverage language"
+              bind:value={languageFilter}
+              class="gp-select flex-1 min-w-0"
+            >
+              <option value="">
+                All languages
+              </option>{#each filterLanguages as language, _i2 (_i2)}<option value={language}>
+                  {language}
+                </option>{/each}
             </select>
-            <select aria-label="Filter coverage gaps" bind:value={coverageFilter} class="gp-select flex-1 min-w-0">
-              <option value="all">All files</option><option value="missed">With missed lines</option><option value="below80">Below 80%</option>
+            <select
+              aria-label="Filter coverage gaps"
+              bind:value={coverageFilter}
+              class="gp-select flex-1 min-w-0"
+            >
+              <option value="all">All files</option><option value="missed">
+                With missed lines
+              </option><option value="below80">Below 80%</option>
             </select>
           </div>
           <select aria-label="Sort coverage files" bind:value={fileSort} class="gp-select w-full">
-            <option value="missed">Sort: most missed lines</option><option value="coverage">Sort: lowest coverage</option><option value="path">Sort: file path</option>
+            <option value="missed">Sort: most missed lines</option><option value="coverage">
+              Sort: lowest coverage
+            </option><option value="path">Sort: file path</option>
           </select>
-          <div class="flex flex-wrap items-center justify-between gap-1 px-1 text-micro text-textMuted">
-            <span role="status">Showing {visibleFiles.length} of {report.files.length} scanned files{report.truncated ? " · partial scan" : ""}</span>
-            {#if fileQuery || languageFilter || coverageFilter !== "all"}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Clear filters</button>{/if}
+          <div
+            class="flex flex-wrap items-center justify-between gap-1 px-1 text-micro text-textMuted"
+          >
+            <span role="status">
+              Showing {visibleFiles.length} of {report.files.length} scanned files{report.truncated
+                ? " · partial scan"
+                : ""}
+            </span>
+            {#if fileQuery || languageFilter || coverageFilter !== "all"}<button
+                type="button"
+                class="gp-btn"
+                data-variant="ghost"
+                data-size="sm"
+                onclick={clearFileFilters}
+              >
+                Clear filters
+              </button>{/if}
           </div>
         </div>
         {#if visibleFiles.length === 0}
-          <div class="p-3 text-textMuted font-sans">No files match these filters. <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Show all files</button></div>
+          <div class="p-3 text-textMuted font-sans">
+            No files match these filters. <button
+              type="button"
+              class="gp-btn"
+              data-variant="ghost"
+              data-size="sm"
+              onclick={clearFileFilters}
+            >
+              Show all files
+            </button>
+          </div>
         {/if}
         <!-- Virtualized: the scan cap allows 4,000 files, and a keyed each of
              that size mounts ~20k nodes and re-diffs them on every selection. -->
-        <VirtualList items={visibleFiles} bind:scrollTop={fileScrollTop} rowHeight={rowHeight("coverageFile", $densityStore)} overscan={20} class="flex-1">
+        <VirtualList
+          items={visibleFiles}
+          bind:scrollTop={fileScrollTop}
+          rowHeight={rowHeight("coverageFile", $densityStore)}
+          overscan={20}
+          class="flex-1"
+        >
           {#snippet row(file)}
             {#if file}
               {@const label = pathLabel(file.path)}
               <button
                 type="button"
                 onclick={() => selectFile(file.path)}
-                aria-label={`${file.path}, ${file.lines_found > 0 ? formatCoveragePercent(file.percentage) : 'unmeasured'}, ${Math.max(0, file.lines_found - file.lines_hit)} missed lines`}
+                aria-label={`${file.path}, ${file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "unmeasured"}, ${Math.max(0, file.lines_found - file.lines_hit)} missed lines`}
                 aria-current={selectedPath === file.path ? "true" : undefined}
                 style:height={`${rowHeight("coverageFile", $densityStore)}px`}
-                class="w-full px-2.5 rounded-full text-left flex items-center gap-2 transition-colors {selectedPath === file.path ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
+                class="w-full px-2.5 rounded-full text-left flex items-center gap-2 transition-colors {selectedPath ===
+                file.path
+                  ? 'bg-accent/15 ring-1 ring-inset ring-accent/30'
+                  : 'hover:bg-surfaceHover'}"
               >
-                <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {file.color_hex}"></span>
-                <span class="min-w-0 flex-1 truncate font-mono text-meta text-textPrimary" title={file.path}
-                  >{label.name}{#if label.dir}<span class="ml-1.5 text-micro text-textMuted"
-                      >{label.dir}</span
-                    >{/if}</span
+                <span
+                  class="w-2 h-2 rounded-full shrink-0"
+                  style="background-color: {file.color_hex}"
+                ></span>
+                <span
+                  class="min-w-0 flex-1 truncate font-mono text-meta text-textPrimary"
+                  title={file.path}
                 >
-                <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
+                  {label.name}{#if label.dir}<span class="ml-1.5 text-micro text-textMuted">
+                      {label.dir}
+                    </span>{/if}
+                </span>
+                <span
+                  class="tabular-nums shrink-0"
+                  title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`}
+                  style="color: {coverageBarColor(file.percentage)}"
+                >
+                  {file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}
+                </span>
               </button>
             {/if}
           {/snippet}
@@ -1902,7 +2153,9 @@
         <div data-coverage-sidebar-empty class="p-3 text-textMuted font-sans space-y-1">
           <p>No covered files yet.</p>
           <p class="text-meta text-textMuted">
-            {familyViews.length === 0 ? "No programming languages were found to scan." : "Generate a report for each language on the right, then they appear here."}
+            {familyViews.length === 0
+              ? "No programming languages were found to scan."
+              : "Generate a report for each language on the right, then they appear here."}
           </p>
         </div>
       {:else if scanError}
@@ -1912,7 +2165,9 @@
             <div class="min-w-0 flex-1 space-y-2">
               <div title={scanError}>
                 <span class="font-medium">{scanFailure?.headline}</span>
-                {#if scanFailure?.detail}<span class="text-textMuted"> {scanFailure.detail}</span>{/if}
+                {#if scanFailure?.detail}<span class="text-textMuted">
+                    {scanFailure.detail}
+                  </span>{/if}
               </div>
               <button
                 type="button"
@@ -1953,7 +2208,11 @@
           {/each}
         </div>
         <div class="px-2 pb-2 empty:hidden">
-          <ListPreviewToggle total={report.artifacts.length} noun="coverage reports" bind:expanded={artifactsExpanded} />
+          <ListPreviewToggle
+            total={report.artifacts.length}
+            noun="coverage reports"
+            bind:expanded={artifactsExpanded}
+          />
         </div>
       {/if}
     </div>
@@ -1965,20 +2224,70 @@
              particular used to sit in the app header, a pane away from the
              only thing it explains. -->
         <div class="px-3 py-1.5 font-sans flex flex-wrap items-center gap-x-2 gap-y-1 shrink-0">
-          <span class="min-w-0 flex-1 truncate text-textPrimary" title={selectedPath}>{selectedPath}</span>
+          <span class="min-w-0 flex-1 truncate text-textPrimary" title={selectedPath}>
+            {selectedPath}
+          </span>
           <div class="flex items-center gap-1 shrink-0">
-            <button type="button" class="gp-btn" data-size="sm" aria-label="Previous missed block" title={prevBlockTip} aria-keyshortcuts="Alt+ArrowUp" disabled={!missedBlocks.length} onclick={() => jumpMissed(-1)}>↑ Prev</button>
-            <button type="button" class="gp-btn" data-size="sm" aria-label="Next missed block" title={nextBlockTip} aria-keyshortcuts="Alt+ArrowDown" disabled={!missedBlocks.length} onclick={() => jumpMissed(1)}>↓ Next</button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              aria-label="Previous missed block"
+              title={prevBlockTip}
+              aria-keyshortcuts="Alt+ArrowUp"
+              disabled={!missedBlocks.length}
+              onclick={() => jumpMissed(-1)}
+            >
+              ↑ Prev
+            </button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              aria-label="Next missed block"
+              title={nextBlockTip}
+              aria-keyshortcuts="Alt+ArrowDown"
+              disabled={!missedBlocks.length}
+              onclick={() => jumpMissed(1)}
+            >
+              ↓ Next
+            </button>
           </div>
-          <span class="text-meta text-textMuted shrink-0 tabular-nums" role="status">{isLoadingFile ? "Loading line details…" : !fileLoaded || fileError ? "Line details unavailable" : missedBlocks.length ? `${activeBlockIndex < 0 ? missedBlocks.length : `${activeBlockIndex + 1} of ${missedBlocks.length}`} missed blocks${activeBlock ? ` · lines ${activeBlock.start}–${activeBlock.end}` : ""}` : "No missed lines in available details"}</span>
-          {#if selectedFile && !selectedVisible}<span class="text-meta text-textMuted shrink-0">Selected file is outside the current filters.</span>{/if}
+          <span class="text-meta text-textMuted shrink-0 tabular-nums" role="status">
+            {isLoadingFile
+              ? "Loading line details…"
+              : !fileLoaded || fileError
+                ? "Line details unavailable"
+                : missedBlocks.length
+                  ? `${activeBlockIndex < 0 ? missedBlocks.length : `${activeBlockIndex + 1} of ${missedBlocks.length}`} missed blocks${activeBlock ? ` · lines ${activeBlock.start}–${activeBlock.end}` : ""}`
+                  : "No missed lines in available details"}
+          </span>
+          {#if selectedFile && !selectedVisible}<span class="text-meta text-textMuted shrink-0">
+              Selected file is outside the current filters.
+            </span>{/if}
           <span class="w-px self-stretch bg-border/60 shrink-0" aria-hidden="true"></span>
-          <div class="flex items-center gap-2 text-micro text-textMuted shrink-0" aria-label="Gutter legend">
-            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-ok/50"></span> hit</span>
-            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-danger/50"></span> missed</span>
-            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-unknown/30"></span> uninstrumented</span>
+          <div
+            class="flex items-center gap-2 text-micro text-textMuted shrink-0"
+            aria-label="Gutter legend"
+          >
+            <span class="flex items-center gap-1">
+              <span class="w-2 h-2 rounded-full bg-ok/50"></span> hit
+            </span>
+            <span class="flex items-center gap-1">
+              <span class="w-2 h-2 rounded-full bg-danger/50"></span> missed
+            </span>
+            <span class="flex items-center gap-1">
+              <span class="w-2 h-2 rounded-full bg-unknown/30"></span> uninstrumented
+            </span>
           </div>
-          {#if selectedFile}<button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => (selectedScope = true)}>Improve this file’s coverage</button>{/if}
+          {#if selectedFile}<button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              onclick={() => (selectedScope = true)}
+            >
+              Improve this file’s coverage
+            </button>{/if}
         </div>
       {/if}
       {#if scanTruncated && !noCoverageFiles}
@@ -1990,7 +2299,10 @@
         <div class="px-4 py-1.5 font-sans shrink-0">
           <div class="gp-notice text-meta" data-tone="unknown" role="status">
             <TriangleAlert size={12} class="mt-px shrink-0" style="color: var(--gp-notice-ink)" />
-            <div class="min-w-0 flex-1">The scan did not read every artifact — missing gutters here mean unknown, not uncovered.</div>
+            <div class="min-w-0 flex-1">
+              The scan did not read every artifact — missing gutters here mean unknown, not
+              uncovered.
+            </div>
           </div>
         </div>
       {/if}
@@ -1998,7 +2310,9 @@
         <div class="px-4 py-1.5 font-sans shrink-0">
           <div class="gp-notice text-meta" data-tone="warn" role="status">
             <TriangleAlert size={12} class="mt-px shrink-0" style="color: var(--gp-notice-ink)" />
-            <div class="min-w-0 flex-1">Gutter view capped for display; totals still reflect the full file.</div>
+            <div class="min-w-0 flex-1">
+              Gutter view capped for display; totals still reflect the full file.
+            </div>
           </div>
         </div>
       {/if}
@@ -2011,102 +2325,150 @@
           <div class="space-y-1">
             <h3 class="text-sm font-medium text-textPrimary">No coverage data yet</h3>
             <p class="text-meta text-textMuted">
-              No report on disk contributed line records{report.truncated ? ", and the scan did not read every artifact" : ""}.
-              That is unmeasured, not 0%. Generate a report for each language below; the panel rescans when a run finishes.
+              No report on disk contributed line records{report.truncated
+                ? ", and the scan did not read every artifact"
+                : ""}. That is unmeasured, not 0%. Generate a report for each language below; the
+              panel rescans when a run finishes.
             </p>
           </div>
           <div class="gp-page-grid [--gp-page-col:24rem]">
-          {#each familyViews as view (view.family)}
-            {@const skipped = report.artifacts.filter((artifact) => artifact.skipped && artifact.family === view.family)}
-            <section
-              data-coverage-family-card={view.family}
-              aria-label="{view.label} coverage"
-              class="rounded-xl border border-edge bg-surface/40 p-3 space-y-2"
-            >
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {view.status.color_hex}"></span>
-                <span class="text-textPrimary font-medium">{view.status.languages.join(", ") || view.label}</span>
-                <span class="text-meta text-faint">no report</span>
-                {#if view.pipeline}
-                  <button
-                    type="button"
-                    class="gp-btn ml-auto"
-                    data-variant="primary"
-                    data-size="sm"
-                    title={view.durationHint || "Generate missing coverage artifacts with Manvi"}
-                    onclick={() => void runCoverageFamily(view.family)}
-                    disabled={runControlsDisabled}
-                  >
-                    {#if activeFamily === view.family}
-                      <LoaderCircle size={11} class="animate-spin" />
-                      Running…
-                    {:else}
-                      <Play size={11} />
-                      Run {view.label} coverage
-                    {/if}
-                  </button>
+            {#each familyViews as view (view.family)}
+              {@const skipped = report.artifacts.filter(
+                (artifact) => artifact.skipped && artifact.family === view.family,
+              )}
+              <section
+                data-coverage-family-card={view.family}
+                aria-label="{view.label} coverage"
+                class="rounded-xl border border-edge bg-surface/40 p-3 space-y-2"
+              >
+                <div class="flex flex-wrap items-center gap-2">
+                  <span
+                    class="w-2 h-2 rounded-full shrink-0"
+                    style="background-color: {view.status.color_hex}"
+                  ></span>
+                  <span class="text-textPrimary font-medium">
+                    {view.status.languages.join(", ") || view.label}
+                  </span>
+                  <span class="text-meta text-faint">no report</span>
+                  {#if view.pipeline}
+                    <button
+                      type="button"
+                      class="gp-btn ml-auto"
+                      data-variant="primary"
+                      data-size="sm"
+                      title={view.durationHint || "Generate missing coverage artifacts with Manvi"}
+                      onclick={() => void runCoverageFamily(view.family)}
+                      disabled={runControlsDisabled}
+                    >
+                      {#if activeFamily === view.family}
+                        <LoaderCircle size={11} class="animate-spin" />
+                        Running…
+                      {:else}
+                        <Play size={11} />
+                        Run {view.label} coverage
+                      {/if}
+                    </button>
+                  {/if}
+                </div>
+                {#if view.toolDetail}
+                  <p class="text-meta text-warn">{view.toolDetail}</p>
                 {/if}
-              </div>
-              {#if view.toolDetail}
-                <p class="text-meta text-warn">{view.toolDetail}</p>
-              {/if}
-              {#each skipped as artifact, i (`${i}:${artifact.path}`)}
-                <!-- Found but unusable is a different fact from not found:
+                {#each skipped as artifact, i (`${i}:${artifact.path}`)}
+                  <!-- Found but unusable is a different fact from not found:
                      a failed `go test` leaves exactly this empty profile. -->
-                <p class="text-meta text-warn">
-                  Found <span class="font-mono">{artifact.path}</span> but skipped it{artifact.skip_reason ? `: ${artifact.skip_reason}` : ""}.
+                  <p class="text-meta text-warn">
+                    Found <span class="font-mono">{artifact.path}</span> but skipped it{artifact.skip_reason
+                      ? `: ${artifact.skip_reason}`
+                      : ""}.
+                  </p>
+                {/each}
+                {#if view.pipeline}
+                  {@const setup = view.pipeline.steps.filter((step) => step.kind === "setup")}
+                  {#if setup.length > 0}
+                    <p class="text-meta text-textMuted">
+                      First installs: {#each setup as step, i (step.command)}<code
+                          class="font-mono text-textPrimary/80"
+                        >
+                          {step.command}
+                        </code>{i < setup.length - 1 ? ", " : ""}{/each}
+                    </p>
+                  {/if}
+                  {#if view.commands.length > 0}
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="text-meta text-textMuted shrink-0">Runs</span>
+                      {@render commandChips(view)}
+                    </div>
+                  {:else}
+                    <p class="text-meta text-textMuted">
+                      Then runs: {#each view.pipeline.steps.filter((step) => step.kind === "generate") as step (step.command)}<code
+                          class="font-mono text-textPrimary/80"
+                        >
+                          {step.command}
+                        </code>&#32;{/each}
+                    </p>
+                  {/if}
+                  {#if view.durationHint}
+                    <p class="text-meta text-textMuted">{view.durationHint}</p>
+                  {/if}
+                {/if}
+                <p class="text-micro text-faint">
+                  Reads {view.status.expected_formats.join(", ")} reports, such as {view.status.expected_paths.join(
+                    ", ",
+                  )}.
                 </p>
-              {/each}
-              {#if view.pipeline}
-                {@const setup = view.pipeline.steps.filter((step) => step.kind === "setup")}
-                {#if setup.length > 0}
-                  <p class="text-meta text-textMuted">
-                    First installs: {#each setup as step, i (step.command)}<code class="font-mono text-textPrimary/80">{step.command}</code>{i < setup.length - 1 ? ", " : ""}{/each}
-                  </p>
-                {/if}
-                {#if view.commands.length > 0}
-                  <div class="flex flex-wrap items-center gap-1.5">
-                    <span class="text-meta text-textMuted shrink-0">Runs</span>
-                    {@render commandChips(view)}
-                  </div>
-                {:else}
-                  <p class="text-meta text-textMuted">
-                    Then runs: {#each view.pipeline.steps.filter((step) => step.kind === "generate") as step (step.command)}<code class="font-mono text-textPrimary/80">{step.command}</code>&#32;{/each}
-                  </p>
-                {/if}
-                {#if view.durationHint}
-                  <p class="text-meta text-textMuted">{view.durationHint}</p>
-                {/if}
-              {/if}
-              <p class="text-micro text-faint">
-                Reads {view.status.expected_formats.join(", ")} reports, such as {view.status.expected_paths.join(", ")}.
-              </p>
-            </section>
-          {/each}
+              </section>
+            {/each}
           </div>
           {#if familyViews.length === 0}
             <p class="text-textMuted">No programming languages found to scan.</p>
           {/if}
         </div>
       {:else if isLoadingFile && sourceLines.length === 0}
-        <div class="h-full flex items-center justify-center text-textMuted font-sans">Loading {selectedPath}…</div>
+        <div class="h-full flex items-center justify-center text-textMuted font-sans">
+          Loading {selectedPath}…
+        </div>
       {:else if fileError}
         <div class="h-full flex items-center justify-center font-sans p-4">
           <div class="gp-notice" data-tone="danger" role="alert">
             <TriangleAlert size={13} class="mt-px shrink-0" style="color: var(--gp-notice-ink)" />
             <div class="min-w-0 flex-1" title={fileError}>
               <span class="font-medium">{fileFailure?.headline}</span>
-              {#if fileFailure?.detail}<span class="text-textMuted"> {fileFailure.detail}</span>{/if}
+              {#if fileFailure?.detail}<span class="text-textMuted">
+                  {fileFailure.detail}
+                </span>{/if}
             </div>
           </div>
         </div>
       {:else if sourceLines.length > 0}
-        <VirtualList items={sourceLines} contentWidth bind:scrollTop={sourceScrollTop} rowHeight={rowHeight("coverageSource", $densityStore)} overscan={15} class="flex-1 min-h-0">
+        <VirtualList
+          items={sourceLines}
+          contentWidth
+          bind:scrollTop={sourceScrollTop}
+          rowHeight={rowHeight("coverageSource", $densityStore)}
+          overscan={15}
+          class="flex-1 min-h-0"
+        >
           {#snippet row(line, index)}
             {#if line !== undefined}
               {@const hits = hitMap.get(index + 1)}
-              <div data-coverage-line={index + 1} data-missed-active={activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end ? "true" : undefined} class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(hits)}" class:ring-1={activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end} class:ring-inset={!!activeBlock} class:ring-accent={!!activeBlock} style:height={`${rowHeight("coverageSource", $densityStore)}px`}>
-                <span class="w-10 px-2 text-right text-faint text-micro select-none shrink-0">{index + 1}</span>
+              <div
+                data-coverage-line={index + 1}
+                data-missed-active={activeBlock &&
+                index + 1 >= activeBlock.start &&
+                index + 1 <= activeBlock.end
+                  ? "true"
+                  : undefined}
+                class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(hits)}"
+                class:ring-1={activeBlock &&
+                  index + 1 >= activeBlock.start &&
+                  index + 1 <= activeBlock.end}
+                class:ring-inset={!!activeBlock}
+                class:ring-accent={!!activeBlock}
+                style:height={`${rowHeight("coverageSource", $densityStore)}px`}
+              >
+                <span class="w-10 px-2 text-right text-faint text-micro select-none shrink-0">
+                  {index + 1}
+                </span>
                 <span class={hitBadgeClass(hits)}>{hits === undefined ? "·" : hits}</span>
                 <span class="px-3 whitespace-pre overflow-hidden text-textPrimary">{line}</span>
               </div>
@@ -2120,7 +2482,9 @@
       {:else if selectedPath}
         <EmptyState
           icon={FileCode}
-          title={!contentError && hitMap.size === 0 ? "Not in any coverage report" : "No source available"}
+          title={!contentError && hitMap.size === 0
+            ? "Not in any coverage report"
+            : "No source available"}
           hint={contentError
             ? `The source for this path couldn't be loaded: ${contentError}`
             : hitMap.size === 0
@@ -2139,7 +2503,10 @@
     </div>
 
     {#if aiOpen && report}
-      <aside class="gp-float-card w-88 shrink-0 flex flex-col font-sans" data-coverage-analysis-card>
+      <aside
+        class="gp-float-card w-88 shrink-0 flex flex-col font-sans"
+        data-coverage-analysis-card
+      >
         <div class="px-3 py-2 space-y-2 shrink-0">
           <h3 class="gp-label flex items-center gap-1.5">
             <Sparkles size={11} class="text-accent" />
@@ -2154,7 +2521,8 @@
             data-size="md"
             title={aiReady
               ? `Send the rendered coverage report to ${aiTarget}`
-              : $aiReadiness.reason || "No model is available. The exact error will be reported if none is reachable."}
+              : $aiReadiness.reason ||
+                "No model is available. The exact error will be reported if none is reachable."}
           >
             {#if generating}
               <LoaderCircle size={12} class="animate-spin" />
@@ -2169,7 +2537,11 @@
         {#if !aiReady}
           <div class="px-3 py-2 shrink-0">
             <div class="gp-notice text-meta" data-tone="info" role="status">
-              <div class="min-w-0 flex-1">{$aiReadiness.target === "cloud" ? $aiReadiness.reason : "No local model server found. Start Ollama, LM Studio, llama.cpp, vLLM or Jan."}</div>
+              <div class="min-w-0 flex-1">
+                {$aiReadiness.target === "cloud"
+                  ? $aiReadiness.reason
+                  : "No local model server found. Start Ollama, LM Studio, llama.cpp, vLLM or Jan."}
+              </div>
             </div>
           </div>
         {/if}
@@ -2191,8 +2563,12 @@
               Sending the coverage report to {aiTarget}…
             </div>
           {:else if aiGeneration}
-            <p class="text-meta text-textMuted font-mono truncate" title="{aiGeneration.model} · {aiGeneration.context_source}">
-              {aiGeneration.model} · {aiGeneration.elapsed_ms} ms · {aiGeneration.prompt_tokens}/{aiGeneration.completion_tokens} tokens · {aiGeneration.context_source}
+            <p
+              class="text-meta text-textMuted font-mono truncate"
+              title="{aiGeneration.model} · {aiGeneration.context_source}"
+            >
+              {aiGeneration.model} · {aiGeneration.elapsed_ms} ms · {aiGeneration.prompt_tokens}/{aiGeneration.completion_tokens}
+              tokens · {aiGeneration.context_source}
             </p>
             {#if aiGeneration.warnings.length > 0}
               <ul class="space-y-1">
@@ -2201,9 +2577,17 @@
                 {/each}
               </ul>
             {/if}
-            <div class="whitespace-pre-wrap select-all leading-relaxed text-textSecondary">{aiGeneration.text}</div>
+            <div class="whitespace-pre-wrap select-all leading-relaxed text-textSecondary">
+              {aiGeneration.text}
+            </div>
             <div class="flex justify-end">
-              <button type="button" onclick={copyGeneration} class="gp-btn" data-size="sm" title="Copy the analysis">
+              <button
+                type="button"
+                onclick={copyGeneration}
+                class="gp-btn"
+                data-size="sm"
+                title="Copy the analysis"
+              >
                 <Clipboard size={12} />
                 {generationCopied ? "Copied" : "Copy"}
               </button>
@@ -2272,7 +2656,9 @@
                     </div>
 
                     {#if step.command}
-                      <div class="px-2.5 py-1.5 rounded-lg bg-surface border border-edgeSoft font-mono text-meta text-textPrimary truncate">
+                      <div
+                        class="px-2.5 py-1.5 rounded-lg bg-surface border border-edgeSoft font-mono text-meta text-textPrimary truncate"
+                      >
                         {step.command}
                       </div>
                     {/if}
@@ -2283,7 +2669,9 @@
 
                     {#if res?.detail}
                       <div class="relative group">
-                        <div class="p-2 pr-7 rounded bg-surface/80 border border-edgeSoft font-mono text-micro text-textMuted whitespace-pre-wrap max-h-32 overflow-y-auto">
+                        <div
+                          class="p-2 pr-7 rounded bg-surface/80 border border-edgeSoft font-mono text-micro text-textMuted whitespace-pre-wrap max-h-32 overflow-y-auto"
+                        >
                           {res.detail}
                         </div>
                         <button
@@ -2308,7 +2696,8 @@
             {/if}
           {:else}
             <p class="text-textMuted text-meta leading-relaxed">
-              Ask the selected model what these results mean and which commands would raise coverage.
+              Ask the selected model what these results mean and which commands would raise
+              coverage.
             </p>
           {/if}
         </div>

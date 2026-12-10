@@ -16,7 +16,11 @@ const repo = vi.hoisted(() => ({
 }));
 
 vi.mock("./repoStore", () => {
-  const inner = writable<RepoSession>({ currentPath: "/work/app", activeTab: "code", terminalOpen: false });
+  const inner = writable<RepoSession>({
+    currentPath: "/work/app",
+    activeTab: "code",
+    terminalOpen: false,
+  });
   repo.setSession = inner.set;
   return {
     repoStore: {

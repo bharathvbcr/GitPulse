@@ -1,11 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import {
-    Image as ImageIcon,
-    Binary,
-    Maximize2,
-    ExternalLink,
-  } from "@lucide/svelte";
+  import { Image as ImageIcon, Binary, Maximize2, ExternalLink } from "@lucide/svelte";
   import { openInDefaultApp } from "../../desktop/openInShell";
   import { repoStore } from "../../stores/repoStore";
   import type { LineEnding } from "../../files/types";
@@ -77,8 +72,8 @@
   );
   let isMarkdown = $derived(
     filePath.toLowerCase().endsWith(".md") ||
-    filePath.toLowerCase().endsWith(".markdown") ||
-    filePath.toLowerCase().endsWith(".mdx")
+      filePath.toLowerCase().endsWith(".markdown") ||
+      filePath.toLowerCase().endsWith(".mdx"),
   );
   let isHtml = $derived(!blob.is_binary && isHtmlFile(filePath));
 
@@ -149,62 +144,85 @@
     <div class="relative shrink-0 select-none" data-tip-place="above">
       <div bind:this={imageBar} class="gp-header-scroll">
         <div class="flex items-center justify-between gap-2 px-3 py-2 min-w-max w-full">
-      <div class="flex items-center gap-2 shrink-0">
-        <ImageIcon size={13} class="text-info" />
-        <span class="font-medium text-textPrimary">{blob.mime}</span>
-        {#if naturalWidth && naturalHeight}
-          <span class="text-faint">•</span>
-          <span class="font-mono text-textMuted">{naturalWidth} × {naturalHeight} px</span>
-        {/if}
-      </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <ImageIcon size={13} class="text-info" />
+            <span class="font-medium text-textPrimary">{blob.mime}</span>
+            {#if naturalWidth && naturalHeight}
+              <span class="text-faint">•</span>
+              <span class="font-mono text-textMuted">{naturalWidth} × {naturalHeight} px</span>
+            {/if}
+          </div>
 
-      <div class="flex items-center gap-2 shrink-0">
-        <button
-          type="button"
-          onclick={() => { imageFit = true; imageZoom = 100; }}
-          aria-pressed={imageFit}
-          class="gp-btn text-meta {imageFit ? 'border-accent/65 bg-accent/15 text-accent' : ''}"
-          data-size="sm"
-        >
-          <Maximize2 size={11} />
-          <span>Fit screen</span>
-        </button>
+          <div class="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onclick={() => {
+                imageFit = true;
+                imageZoom = 100;
+              }}
+              aria-pressed={imageFit}
+              class="gp-btn text-meta {imageFit ? 'border-accent/65 bg-accent/15 text-accent' : ''}"
+              data-size="sm"
+            >
+              <Maximize2 size={11} />
+              <span>Fit screen</span>
+            </button>
 
-        <button
-          type="button"
-          onclick={() => { imageFit = false; imageZoom = 100; }}
-          aria-pressed={!imageFit && imageZoom === 100}
-          class="gp-btn text-meta {!imageFit && imageZoom === 100 ? 'border-accent/65 bg-accent/15 text-accent' : ''}"
-          data-size="sm"
-        >
-          <span>1:1 actual</span>
-        </button>
+            <button
+              type="button"
+              onclick={() => {
+                imageFit = false;
+                imageZoom = 100;
+              }}
+              aria-pressed={!imageFit && imageZoom === 100}
+              class="gp-btn text-meta {!imageFit && imageZoom === 100
+                ? 'border-accent/65 bg-accent/15 text-accent'
+                : ''}"
+              data-size="sm"
+            >
+              <span>1:1 actual</span>
+            </button>
 
-        <div class="flex items-center rounded-full border border-edge bg-surface px-1 gap-1">
-          <button
-            type="button"
-            onclick={() => { imageFit = false; imageZoom = Math.max(25, imageZoom - 25); }}
-            aria-label="Zoom out"
-            class="gp-icon-btn text-xs"
-            data-size="sm"
-          >−</button>
-          <span class="text-micro font-mono text-textMuted min-w-10 text-center">{imageZoom}%</span>
-          <button
-            type="button"
-            onclick={() => { imageFit = false; imageZoom = Math.min(500, imageZoom + 25); }}
-            aria-label="Zoom in"
-            class="gp-icon-btn text-xs"
-            data-size="sm"
-          >+</button>
-        </div>
-      </div>
+            <div class="flex items-center rounded-full border border-edge bg-surface px-1 gap-1">
+              <button
+                type="button"
+                onclick={() => {
+                  imageFit = false;
+                  imageZoom = Math.max(25, imageZoom - 25);
+                }}
+                aria-label="Zoom out"
+                class="gp-icon-btn text-xs"
+                data-size="sm"
+              >
+                −
+              </button>
+              <span class="text-micro font-mono text-textMuted min-w-10 text-center">
+                {imageZoom}%
+              </span>
+              <button
+                type="button"
+                onclick={() => {
+                  imageFit = false;
+                  imageZoom = Math.min(500, imageZoom + 25);
+                }}
+                aria-label="Zoom in"
+                class="gp-icon-btn text-xs"
+                data-size="sm"
+              >
+                +
+              </button>
+            </div>
+          </div>
         </div>
       </div>
       <ScrollCue target={imageBar} axis="x" />
     </div>
 
     <!-- Image Canvas Area with Transparency Grid (`m-auto` keeps top-left reachable when zoomed) -->
-    <div class="flex-1 min-h-0 flex p-8 overflow-auto gp-scroll bg-background/80 relative" data-raster-stage>
+    <div
+      class="flex-1 min-h-0 flex p-8 overflow-auto gp-scroll bg-background/80 relative"
+      data-raster-stage
+    >
       <div
         class="m-auto shrink-0 rounded-xl border border-edgeStrong shadow-card p-2 bg-[radial-gradient(rgb(var(--c-border)/0.6)_1px,transparent_1px)] bg-size-[16px_16px] flex items-center justify-center {imageFit
           ? 'max-w-full max-h-full overflow-hidden'
@@ -270,25 +288,25 @@
     <div class="relative shrink-0 select-none" data-tip-place="above">
       <div bind:this={binaryBar} class="gp-header-scroll">
         <div class="flex items-center justify-between gap-2 px-3 py-2 min-w-max w-full">
-      <div class="flex items-center gap-2 shrink-0">
-        <Binary size={13} class="text-warn" />
-        <span class="font-semibold text-textPrimary">Binary file</span>
-        <span class="text-faint">•</span>
-        <span class="font-mono text-textMuted">{blob.mime}</span>
-      </div>
-      {#if !readOnly}
-      <div class="flex items-center gap-2 shrink-0">
-        <button
-          type="button"
-          onclick={openMediaInDefaultApp}
-          class="gp-btn text-meta"
-          data-size="sm"
-        >
-          <ExternalLink size={12} />
-          <span>Open in external app</span>
-        </button>
-      </div>
-      {/if}
+          <div class="flex items-center gap-2 shrink-0">
+            <Binary size={13} class="text-warn" />
+            <span class="font-semibold text-textPrimary">Binary file</span>
+            <span class="text-faint">•</span>
+            <span class="font-mono text-textMuted">{blob.mime}</span>
+          </div>
+          {#if !readOnly}
+            <div class="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onclick={openMediaInDefaultApp}
+                class="gp-btn text-meta"
+                data-size="sm"
+              >
+                <ExternalLink size={12} />
+                <span>Open in external app</span>
+              </button>
+            </div>
+          {/if}
         </div>
       </div>
       <ScrollCue target={binaryBar} axis="x" />
@@ -298,7 +316,7 @@
       <div class="space-y-1">
         <div class="flex items-center gap-4 text-faint pb-1 select-none font-semibold min-w-max">
           <span class="w-20">Offset</span>
-          <span class="flex-1">00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F</span>
+          <span class="flex-1">00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F</span>
           <span class="w-36">Decoded ASCII</span>
         </div>
         {#each hexRows as r, _i (_i)}

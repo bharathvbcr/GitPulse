@@ -167,8 +167,18 @@ describe("Tier 3: Cross-Feature Combinations (Pairwise Coverage)", () => {
     // Model resolved symbol graph
     const resolvedNodes = [
       { id: "node-1", qualifiedName: "QueryBuilder", type: "class" },
-      { id: "node-2", qualifiedName: "QueryBuilder.filter", type: "method", returnType: "QueryBuilder" },
-      { id: "node-3", qualifiedName: "QueryBuilder.execute", type: "method", returnType: "QueryResult" },
+      {
+        id: "node-2",
+        qualifiedName: "QueryBuilder.filter",
+        type: "method",
+        returnType: "QueryBuilder",
+      },
+      {
+        id: "node-3",
+        qualifiedName: "QueryBuilder.execute",
+        type: "method",
+        returnType: "QueryResult",
+      },
     ];
 
     const resolvedEdges = [

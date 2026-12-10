@@ -23,7 +23,12 @@ export interface ClaudeModelSelection {
 export type ModelSelection = LocalModelSelection | ClaudeModelSelection;
 
 /** The Claude models Manvi's Anthropic adapter knows, newest tier first. */
-export const CLAUDE_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"] as const;
+export const CLAUDE_MODELS = [
+  "claude-opus-5-5",
+  "claude-sonnet-5-5",
+  "claude-haiku-5-5",
+  "claude-fable-5-1",
+] as const;
 
 /** What `manvi use --json` told the backend, as far as a selection needs it. */
 export interface ManviChoice {
@@ -66,7 +71,9 @@ export function effectiveSelection(state: SelectionState): ModelSelection | null
  * Refuse empty, oversized or control-laden selections, local ones that are not
  * on loopback, and Claude ones that are not a `claude-` model id.
  */
-export function normalizeSelection(selection: ModelSelection | null | undefined): ModelSelection | null {
+export function normalizeSelection(
+  selection: ModelSelection | null | undefined,
+): ModelSelection | null {
   if (!selection) return null;
   if (selection.provider === "anthropic") {
     const model = typeof selection.model === "string" ? selection.model.trim() : "";
@@ -83,7 +90,9 @@ export function normalizeSelection(selection: ModelSelection | null | undefined)
 }
 
 /** Wire shape for enhancements.generate|configuration|wake|worker. */
-export function selectionWire(selection: ModelSelection | null | undefined): { model?: ModelSelection } {
+export function selectionWire(selection: ModelSelection | null | undefined): {
+  model?: ModelSelection;
+} {
   const normalized = normalizeSelection(selection);
   return normalized ? { model: normalized } : {};
 }
@@ -106,13 +115,22 @@ export function explainEnhancementFailure(text: string): EnhancementFailureAdvic
   const raw = (text ?? "").trim();
   const lower = raw.toLowerCase();
   if (!raw) return { guidance: "Enhancement failed.", action: "retry" };
-  if (lower.includes("not served") || lower.includes("errnotserved") || lower.includes("capability is unavailable")) {
+  if (
+    lower.includes("not served") ||
+    lower.includes("errnotserved") ||
+    lower.includes("capability is unavailable")
+  ) {
     return {
       guidance: "That model is not served on the selected local server. Pick another model.",
       action: "change_model",
     };
   }
-  if (lower.includes("stopmaxtokens") || lower.includes("max tokens") || lower.includes("token limit") || /\bstop[_\s-]?reason\b.*\blength\b/.test(lower)) {
+  if (
+    lower.includes("stopmaxtokens") ||
+    lower.includes("max tokens") ||
+    lower.includes("token limit") ||
+    /\bstop[_\s-]?reason\b.*\blength\b/.test(lower)
+  ) {
     return {
       guidance: "The model hit its output limit before finishing. Shorten the notes or try again.",
       action: "retry",
@@ -136,7 +154,11 @@ export function explainEnhancementFailure(text: string): EnhancementFailureAdvic
       action: "wait",
     };
   }
-  if (lower.includes("timeout") || lower.includes("unavailable") || lower.includes("still starting")) {
+  if (
+    lower.includes("timeout") ||
+    lower.includes("unavailable") ||
+    lower.includes("still starting")
+  ) {
     return {
       guidance: "Manvi is still starting; try again.",
       action: "retry",

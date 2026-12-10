@@ -15,8 +15,18 @@ import {
 
 const main = "/work/repo";
 const wt = "/work/repo-wt/feature-x";
-const tab = (id: string, launcher: RecipientCandidate["launcher"], checkout = main, extra: Partial<RecipientCandidate> = {}): RecipientCandidate => ({
-  id, launcher, checkout, live: true, visible: false, ...extra,
+const tab = (
+  id: string,
+  launcher: RecipientCandidate["launcher"],
+  checkout = main,
+  extra: Partial<RecipientCandidate> = {},
+): RecipientCandidate => ({
+  id,
+  launcher,
+  checkout,
+  live: true,
+  visible: false,
+  ...extra,
 });
 
 beforeEach(() => {
@@ -27,7 +37,9 @@ beforeEach(() => {
 describe("pickRecipient", () => {
   it("is null when nothing can take text: no sessions, only ended ones, a browser, a file pane", () => {
     expect(pickRecipient([], { checkout: main })).toBeNull();
-    expect(pickRecipient([tab("a", "claude", main, { live: false })], { checkout: main })).toBeNull();
+    expect(
+      pickRecipient([tab("a", "claude", main, { live: false })], { checkout: main }),
+    ).toBeNull();
     expect(pickRecipient([tab("b", "browser"), tab("f", "file")], { checkout: main })).toBeNull();
   });
 
@@ -38,16 +50,30 @@ describe("pickRecipient", () => {
   });
 
   it("within a checkout takes an agent before a shell and a visible session before a hidden one", () => {
-    expect(pickRecipient([tab("s", "shell", main, { visible: true }), tab("c", "claude")], { checkout: main })?.id).toBe("c");
-    expect(pickRecipient([tab("c1", "claude"), tab("c2", "codex", main, { visible: true })], { checkout: main })?.id).toBe("c2");
+    expect(
+      pickRecipient([tab("s", "shell", main, { visible: true }), tab("c", "claude")], {
+        checkout: main,
+      })?.id,
+    ).toBe("c");
+    expect(
+      pickRecipient([tab("c1", "claude"), tab("c2", "codex", main, { visible: true })], {
+        checkout: main,
+      })?.id,
+    ).toBe("c2");
   });
 
   it("falls back to any checkout when none matches, ranking the same way", () => {
-    expect(pickRecipient([tab("s", "shell", wt, { visible: true }), tab("c", "claude", wt)], { checkout: main })?.id).toBe("c");
+    expect(
+      pickRecipient([tab("s", "shell", wt, { visible: true }), tab("c", "claude", wt)], {
+        checkout: main,
+      })?.id,
+    ).toBe("c");
   });
 
   it("keeps tab order among equals", () => {
-    expect(pickRecipient([tab("one", "claude"), tab("two", "claude")], { checkout: main })?.id).toBe("one");
+    expect(
+      pickRecipient([tab("one", "claude"), tab("two", "claude")], { checkout: main })?.id,
+    ).toBe("one");
   });
 
   it("honours the person's pick over the rule, until that session is no longer eligible", () => {
@@ -58,13 +84,20 @@ describe("pickRecipient", () => {
   });
 
   it("matches a checkout by identity, not by spelling", () => {
-    expect(pickRecipient([tab("a", "claude", "/work/repo/"), tab("b", "claude", wt)], { checkout: "/work/repo" })?.id).toBe("a");
+    expect(
+      pickRecipient([tab("a", "claude", "/work/repo/"), tab("b", "claude", wt)], {
+        checkout: "/work/repo",
+      })?.id,
+    ).toBe("a");
   });
 });
 
 describe("recipientView and label", () => {
   it("lists every eligible session so a picker has something to offer", () => {
-    const view = recipientView([tab("a", "claude"), tab("b", "shell", wt), tab("x", "claude", main, { live: false })], { checkout: main });
+    const view = recipientView(
+      [tab("a", "claude"), tab("b", "shell", wt), tab("x", "claude", main, { live: false })],
+      { checkout: main },
+    );
     expect(view.options.map((c) => c.id)).toEqual(["a", "b"]);
     expect(view.chosen?.id).toBe("a");
   });

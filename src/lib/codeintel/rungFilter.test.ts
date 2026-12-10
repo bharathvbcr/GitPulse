@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  rungHistogramLine,
-  rungParam,
-  shouldShowRungControl,
-} from "./rungFilter";
+import { rungHistogramLine, rungParam, shouldShowRungControl } from "./rungFilter";
 
 describe("rungFilter", () => {
   it("omits min_rung when 'all' is selected", () => {

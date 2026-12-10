@@ -61,7 +61,11 @@ function deferred<T>() {
 
 describe("answerFromPayload", () => {
   it("never claims fewer rows than it lists", () => {
-    const answer = answerFromPayload(payload([suspect("a"), suspect("b")], { total: 1 }), "f", "HEAD~5");
+    const answer = answerFromPayload(
+      payload([suspect("a"), suspect("b")], { total: 1 }),
+      "f",
+      "HEAD~5",
+    );
     expect(answer.total).toBe(2);
   });
 

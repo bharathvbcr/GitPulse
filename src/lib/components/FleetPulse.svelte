@@ -88,11 +88,7 @@
   );
 </script>
 
-<section
-  class="@container shrink-0 px-4 py-2.5"
-  aria-label="Fleet pulse"
-  data-testid="fleet-pulse"
->
+<section class="@container shrink-0 px-4 py-2.5" aria-label="Fleet pulse" data-testid="fleet-pulse">
   <div class="flex items-center gap-2">
     <button
       type="button"
@@ -118,8 +114,10 @@
         <span
           class="text-warn text-micro font-semibold"
           title="At least one repository's history was capped, so these counts are floors."
-          data-testid="fleet-pulse-partial">≥</span
+          data-testid="fleet-pulse-partial"
         >
+          ≥
+        </span>
       {/if}
     {/if}
 
@@ -189,8 +187,13 @@
           />
           <div class="flex items-center gap-3 text-micro text-textMuted tabular-nums flex-wrap">
             <span>{pulse.activeDays} of {pulse.windowDays} days active</span>
-            <span class="inline-flex items-center gap-1" title="Authors summed per repository — someone working in three repositories counts three times, because the sweep reports counts, never identities.">
-              <Users size={10} />{pulse.authorSlots} author {pulse.authorSlots === 1 ? "slot" : "slots"}
+            <span
+              class="inline-flex items-center gap-1"
+              title="Authors summed per repository — someone working in three repositories counts three times, because the sweep reports counts, never identities."
+            >
+              <Users size={10} />{pulse.authorSlots} author {pulse.authorSlots === 1
+                ? "slot"
+                : "slots"}
             </span>
             <span>counted across {pulse.counted} of {pulse.eligible}</span>
           </div>
@@ -211,12 +214,18 @@
                   >
                     <Flame size={10} class="text-warn shrink-0" />
                     <span class="truncate flex-1 text-textPrimary">{repo.label}</span>
-                    <span class="tabular-nums text-textMuted shrink-0">{repo.recent}/{TREND_DAYS}d</span>
+                    <span class="tabular-nums text-textMuted shrink-0">
+                      {repo.recent}/{TREND_DAYS}d
+                    </span>
                   </button>
                 </li>
               {/each}
             </ul>
-            <ListPreviewToggle total={pulse.busiest.length} noun="repositories" bind:expanded={busiestExpanded} />
+            <ListPreviewToggle
+              total={pulse.busiest.length}
+              noun="repositories"
+              bind:expanded={busiestExpanded}
+            />
           {:else}
             <p class="text-meta text-textMuted">Nothing committed in the window.</p>
           {/if}
@@ -239,8 +248,9 @@
                       class="gp-row flex-1 min-w-0 text-left text-meta truncate text-textPrimary"
                       onclick={() => onSelect?.(repo.path)}
                       title="{repo.path} — no commits in the window. Click to find its row."
-                      >{repo.label}</button
                     >
+                      {repo.label}
+                    </button>
                     <button
                       type="button"
                       class="gp-icon-btn"
@@ -256,7 +266,11 @@
                   </li>
                 {/each}
               </ul>
-              <ListPreviewToggle total={pulse.dormant.length} noun="repositories" bind:expanded={dormantExpanded} />
+              <ListPreviewToggle
+                total={pulse.dormant.length}
+                noun="repositories"
+                bind:expanded={dormantExpanded}
+              />
             </div>
           {/if}
         </div>
@@ -276,15 +290,18 @@
               <span
                 class="text-warn text-micro font-semibold"
                 title="At least one language scan stopped at a budget, so this mix is drawn from floors."
-                data-testid="fleet-languages-partial">≥</span
+                data-testid="fleet-languages-partial"
               >
+                ≥
+              </span>
             {/if}
             {#if languages.withoutBreakdown > 0}
               <span
                 class="text-micro text-textMuted"
                 title="These repositories have a line count on file but no language breakdown — rescan them to include their mix here."
-                >{languages.withoutBreakdown} without a breakdown</span
               >
+                {languages.withoutBreakdown} without a breakdown
+              </span>
             {/if}
           </div>
           <FleetLanguageBar stats={languageStats} height={8} label="Fleet language mix" />

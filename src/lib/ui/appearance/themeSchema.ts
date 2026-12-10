@@ -82,7 +82,10 @@ export interface GitPulseTheme {
   readonly name: string;
   readonly appearance: ThemeAppearance;
   readonly colors: ThemeColors;
-  readonly field?: { readonly hues: readonly [string, string, string, string]; readonly gain: number };
+  readonly field?: {
+    readonly hues: readonly [string, string, string, string];
+    readonly gain: number;
+  };
   readonly shape?: { readonly radiusScale: number };
   readonly fonts?: { readonly ui: string; readonly mono: string };
   readonly ansi?: Readonly<Partial<Record<AnsiColorKey, string>>>;
@@ -264,7 +267,17 @@ class Reader {
   }
 }
 
-const COLOR_KEYS = ["base", "accent", "contrast", "ok", "warn", "danger", "info", "text", "textMuted"] as const;
+const COLOR_KEYS = [
+  "base",
+  "accent",
+  "contrast",
+  "ok",
+  "warn",
+  "danger",
+  "info",
+  "text",
+  "textMuted",
+] as const;
 const HEX_COLOR_KEYS = ["ok", "warn", "danger", "info", "text", "textMuted"] as const;
 
 function readColors(reader: Reader, input: unknown): ThemeColors | undefined {
@@ -276,7 +289,9 @@ function readColors(reader: Reader, input: unknown): ThemeColors | undefined {
   const accent = accentInput === undefined ? undefined : reader.hex(accentInput, "colors.accent");
   const contrastInput = reader.own(object, "contrast");
   const contrast =
-    contrastInput === undefined ? undefined : reader.number(contrastInput, "colors.contrast", CONTRAST_RANGE);
+    contrastInput === undefined
+      ? undefined
+      : reader.number(contrastInput, "colors.contrast", CONTRAST_RANGE);
 
   const optional: { -readonly [K in (typeof HEX_COLOR_KEYS)[number]]?: string } = {};
   for (const key of HEX_COLOR_KEYS) {
@@ -302,12 +317,16 @@ function readField(reader: Reader, input: unknown): GitPulseTheme["field"] {
   if (!Array.isArray(huesInput) || huesInput.length !== 4) {
     reader.error("field.hues", "must be an array of exactly four hex colors");
   } else {
-    const read = huesInput.map((item: unknown, index: number) => reader.hex(item, `field.hues[${index}]`));
+    const read = huesInput.map((item: unknown, index: number) =>
+      reader.hex(item, `field.hues[${index}]`),
+    );
     const [a, b, c, d] = read;
-    if (a !== undefined && b !== undefined && c !== undefined && d !== undefined) hues = [a, b, c, d];
+    if (a !== undefined && b !== undefined && c !== undefined && d !== undefined)
+      hues = [a, b, c, d];
   }
   const gainInput = reader.required(object, "gain", "field.gain");
-  const gain = gainInput === undefined ? undefined : reader.number(gainInput, "field.gain", GAIN_RANGE);
+  const gain =
+    gainInput === undefined ? undefined : reader.number(gainInput, "field.gain", GAIN_RANGE);
   return hues !== undefined && gain !== undefined ? { hues, gain } : undefined;
 }
 
@@ -391,11 +410,20 @@ export function validateTheme(input: unknown): ThemeValidation {
   const fontsInput = reader.own(root, "fonts");
   const fonts = fontsInput === undefined ? undefined : readFonts(reader, fontsInput);
   const ansiInput = reader.own(root, "ansi");
-  const ansi = ansiInput === undefined ? undefined : readHexMap(reader, ansiInput, "ansi", ANSI_COLOR_KEYS);
+  const ansi =
+    ansiInput === undefined ? undefined : readHexMap(reader, ansiInput, "ansi", ANSI_COLOR_KEYS);
   const syntaxInput = reader.own(root, "syntax");
-  const syntax = syntaxInput === undefined ? undefined : readHexMap(reader, syntaxInput, "syntax", THEME_SYNTAX_KEYS);
+  const syntax =
+    syntaxInput === undefined
+      ? undefined
+      : readHexMap(reader, syntaxInput, "syntax", THEME_SYNTAX_KEYS);
 
-  if (reader.errors.length > 0 || name === undefined || appearance === undefined || colors === undefined) {
+  if (
+    reader.errors.length > 0 ||
+    name === undefined ||
+    appearance === undefined ||
+    colors === undefined
+  ) {
     return { ok: false, errors: reader.errors };
   }
   const theme: GitPulseTheme = {
