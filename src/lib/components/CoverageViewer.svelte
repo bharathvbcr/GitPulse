@@ -33,6 +33,7 @@
     LoaderCircle,
     Clipboard,
     Play,
+    Square,
     Check,
     X,
     Bug,
@@ -356,11 +357,13 @@
   let generationCopied = $state(false);
   let generationInflight: AsyncGuard | null = null;
   let opsInflight: AsyncGuard | null = null;
+  let opsAbort: AbortController | null = null;
+  let stoppingOps = $state(false);
   let stepResults: Record<
     string,
     {
       running: boolean;
-      status?: "passed" | "failed";
+      status?: "passed" | "failed" | "cancelled";
       detail?: string;
       summary?: string;
       duration_ms?: number;
@@ -462,6 +465,32 @@
   );
   let anyScriptRunning = $derived(Object.values(scriptStatuses).some((status) => status.running));
   let anyStepRunning = $derived(Object.values(stepResults).some((result) => result.running));
+  let anyOpRunning = $derived(runningMissing || runningAll || anyScriptRunning || anyStepRunning);
+  let runStartedAt = $state<number | null>(null);
+  let elapsedSecs = $state(0);
+
+  $effect(() => {
+    if (!anyOpRunning) {
+      runStartedAt = null;
+      elapsedSecs = 0;
+      stoppingOps = false;
+      return;
+    }
+    const started = untrack(() => runStartedAt) ?? Date.now();
+    runStartedAt = started;
+    elapsedSecs = Math.max(0, Math.floor((Date.now() - started) / 1000));
+    const timer = window.setInterval(() => {
+      elapsedSecs = Math.max(0, Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  });
+
+  function formatElapsed(secs: number): string {
+    if (secs < 60) return `${secs}s`;
+    const mins = Math.floor(secs / 60);
+    const rem = secs % 60;
+    return `${mins}m ${rem < 10 ? `0${rem}` : rem}s`;
+  }
   /**
    * One predicate for "no coverage command may start right now". It was
    * copy-pasted across five buttons, and one copy already differed from the
@@ -499,16 +528,33 @@
   });
 
   function beginOps(): AsyncGuard {
+    opsAbort?.abort();
     opsInflight?.cancel();
+    opsAbort = new AbortController();
+    stoppingOps = false;
     const guard = createAsyncGuard();
     opsInflight = guard;
     return guard;
+  }
+
+  /**
+   * Requests OS-level cancellation of the active backend coverage command while
+   * keeping `opsInflight` live so the returned partial stdout/stderr tails are
+   * recorded in the status row and available for diagnostics copy.
+   */
+  function stopActiveOps() {
+    if (!anyOpRunning || stoppingOps) return;
+    stoppingOps = true;
+    opsAbort?.abort();
   }
 
   /** Drops all MANVI state; called on repo switch so stale output never leaks across repos. */
   function resetManvi() {
     generationInflight?.cancel();
     generationInflight = null;
+    opsAbort?.abort();
+    opsAbort = null;
+    stoppingOps = false;
     opsInflight?.cancel();
     opsInflight = null;
     generating = false;
@@ -745,6 +791,7 @@
   ): Promise<boolean> {
     let passed = false;
     const actionLabel = step.command ?? step.text;
+    const signal = opsAbort?.signal;
     try {
       const res = await runManviAction({
         repoPath,
@@ -752,6 +799,7 @@
         actionKind: "coverage",
         journalKind: "coverage-step",
         label: actionLabel,
+        signal,
       });
       passed = runPassed(res);
       if (!guard.isLive()) return false;
@@ -760,14 +808,14 @@
       const summary = formatRunSummary(res);
       stepResults[step.id] = {
         running: false,
-        status: passed ? "passed" : "failed",
+        status: res.cancelled ? "cancelled" : passed ? "passed" : "failed",
         detail,
         summary,
         duration_ms: res.duration_ms,
         runId,
       };
 
-      if (!passed) {
+      if (!passed && !res.cancelled) {
         diagnostics.error(
           "coverage",
           failureLogEntry(actionLabel, res.exit_code, detail),
@@ -795,7 +843,7 @@
     const guard = beginOps();
     try {
       for (const step of aiSteps) {
-        if (!guard.isLive()) break;
+        if (!guard.isLive() || opsAbort?.signal.aborted) break;
         if (step.argv && step.argv.length > 0) {
           const ok = await runStep(step, guard);
           if (!ok) break;
@@ -877,8 +925,10 @@
     const label = (step: CoverageRecoveryStep, body: string) =>
       plan.steps.length > 1 ? `${step.command}:\n${body}` : body;
     let last: { res: TerminalRunResult; step: CoverageRecoveryStep } | null = null;
+    const signal = opsAbort?.signal;
     for (const step of plan.steps) {
-      const res = await invokeCoverageCommand(step.argv, repoPath, step.command);
+      if (!guard.isLive() || signal?.aborted) return null;
+      const res = await invokeCoverageCommand(step.argv, repoPath, step.command, signal);
       if (!guard.isLive()) return null;
       details.push(label(step, formatRunDetail(res)));
       last = { res, step };
@@ -912,6 +962,7 @@
     argv: string[],
     repoPath: string,
     actionLabel: string,
+    signal?: AbortSignal,
   ): Promise<TerminalRunResult> {
     return runManviAction({
       repoPath,
@@ -919,6 +970,7 @@
       actionKind: "coverage_generator",
       journalKind: "coverage-script",
       label: actionLabel,
+      signal,
     });
   }
 
@@ -956,7 +1008,8 @@
       return false;
     }
     const guard = options.guard ?? beginOps();
-    if (!guard.isLive()) return false;
+    const signal = opsAbort?.signal;
+    if (!guard.isLive() || signal?.aborted) return false;
     const runId = ++nextRunId;
     scriptStatuses[key] = {
       label,
@@ -967,7 +1020,7 @@
 
     let passed = false;
     try {
-      const res = await invokeCoverageCommand(tokenized.argv, repoPath, command);
+      const res = await invokeCoverageCommand(tokenized.argv, repoPath, command, signal);
       if (!guard.isLive()) return false;
 
       passed = runPassed(res);
@@ -976,7 +1029,7 @@
       let exitCode = res.exit_code;
       let recovery: CoverageRecovery | null = null;
 
-      if (!passed && (options.recover ?? true)) {
+      if (!passed && !res.cancelled && (options.recover ?? true)) {
         // Exactly one recovery, and only for a cause GitPulse can both name
         // and act on. It cannot recurse: `planCoverageRecovery` refuses a
         // command that already carries what it would add.
@@ -1007,7 +1060,7 @@
       scriptStatuses[key] = {
         label,
         running: false,
-        status: passed ? "passed" : "failed",
+        status: res.cancelled ? "cancelled" : passed ? "passed" : "failed",
         detail,
         summary,
         runId,
@@ -1016,7 +1069,7 @@
           : {}),
       };
 
-      if (!passed) {
+      if (!passed && !res.cancelled) {
         diagnostics.error("coverage", failureLogEntry(command, exitCode, detail));
       }
     } catch (err: unknown) {
@@ -1111,7 +1164,7 @@
     const setup = pipeline.steps.filter((step) => step.kind === "setup");
     const generate = pipeline.steps.filter((step) => step.kind === "generate");
     for (const step of setup) {
-      if (!guard.isLive()) return false;
+      if (!guard.isLive() || opsAbort?.signal.aborted) return false;
       const passed = await runCoverageScript(step.family, step.command, {
         rescan: false,
         guard,
@@ -1130,7 +1183,7 @@
 
     let ranClean = false;
     for (const step of generate) {
-      if (!guard.isLive()) return false;
+      if (!guard.isLive() || opsAbort?.signal.aborted) return false;
       const key = scriptKey(step.family, step.command);
       const passed = await runCoverageScript(step.family, step.command, {
         rescan: false,
@@ -1140,8 +1193,8 @@
       });
       if (!passed) {
         // Cumulative sets need every module; alternative runners get to fall
-        // through to the next candidate.
-        if (pipeline.mode === "all") return false;
+        // through to the next candidate unless the user stopped the run.
+        if (opsAbort?.signal.aborted || pipeline.mode === "all") return false;
         continue;
       }
       ranClean = true;
@@ -1207,7 +1260,7 @@
     const batch = missingPipelines;
     try {
       for (const pipeline of batch) {
-        if (!batchGuard.isLive()) return;
+        if (!batchGuard.isLive() || opsAbort?.signal.aborted) return;
         // One language's failure must not skip the others (JS must still run
         // if Rust's llvm-cov install fails).
         activeFamily = pipeline.family;
@@ -1224,6 +1277,8 @@
     return () => {
       scanInflight?.cancel();
       generationInflight?.cancel();
+      opsAbort?.abort();
+      opsAbort = null;
       opsInflight?.cancel();
       reportFlash.dispose();
       aiFlash.dispose();
@@ -1569,7 +1624,22 @@
           <Bug size={13} />
         {/if}
       </button>
-      {#if missingPipelines.length > 0}
+      {#if anyOpRunning}
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="danger"
+          data-size="sm"
+          data-coverage-stop
+          title="Stop the active coverage command"
+          onclick={stopActiveOps}
+          disabled={stoppingOps}
+        >
+          <Square size={10} />
+          {stoppingOps ? "Stopping…" : "Stop"}
+          <span class="tabular-nums text-micro opacity-80">{formatElapsed(elapsedSecs)}</span>
+        </button>
+      {:else if missingPipelines.length > 0}
         <button
           type="button"
           class="gp-btn"
@@ -1579,13 +1649,8 @@
           onclick={() => void runMissingCoverage()}
           disabled={runControlsDisabled}
         >
-          {#if runningMissing}
-            <LoaderCircle size={11} class="animate-spin" />
-            Running…
-          {:else}
-            <Play size={11} />
-            Run with Manvi
-          {/if}
+          <Play size={11} />
+          Run with Manvi
         </button>
       {/if}
       <!-- The caveat that used to run along the status band lives on the
@@ -1663,7 +1728,7 @@
        whole strip carried no information and cost a band. The count moved
        into `unfoundViews`'s trailing summary, which keeps the found families
        and their expected paths one hover away. -->
-  {#if report && (stripFamilies.length > 0 || report.truncated || Object.keys(scriptStatuses).length > 0)}
+  {#if report && (stripFamilies.length > 0 || report.truncated || Object.keys(scriptStatuses).length > 0 || anyOpRunning)}
     <div data-coverage-family-strip class="font-sans shrink-0">
       <!-- Wraps; it does not scroll. With `overflow-x-auto` a long reason on
            one family (Python's "No Python tests found …") pushed every family
@@ -1710,8 +1775,28 @@
         {/if}
       </div>
       {/if}
-      {#if Object.keys(scriptStatuses).length > 0}
+      {#if Object.keys(scriptStatuses).length > 0 || anyStepRunning}
         <div class="px-4 pb-1.5 space-y-0.5 max-h-24 overflow-auto {stripFamilies.length === 0 && !report.truncated ? 'pt-1.5' : ''}">
+          {#if anyStepRunning && !anyScriptRunning}
+            <div class="flex items-center gap-2 text-micro min-w-0">
+              <LoaderCircle size={10} class="animate-spin text-accent shrink-0" />
+              <span class="text-textMuted shrink-0">running</span>
+              <span class="tabular-nums text-faint shrink-0" data-coverage-elapsed>{formatElapsed(elapsedSecs)}</span>
+              <span class="font-mono text-textPrimary/80 truncate min-w-0">Manvi coverage step</span>
+              <button
+                type="button"
+                onclick={stopActiveOps}
+                disabled={stoppingOps}
+                class="gp-btn ml-auto shrink-0"
+                data-variant="danger"
+                data-size="sm"
+                title="Stop the active coverage step"
+              >
+                <Square size={9} />
+                <span>{stoppingOps ? "Stopping…" : "Stop"}</span>
+              </button>
+            </div>
+          {/if}
           {#if unsuccessfulScripts.length > 0}
             <div class="flex items-center justify-between gap-2 pb-0.5">
               <span class="gp-label">Unsuccessful coverage</span>
@@ -1738,6 +1823,7 @@
               {#if status.running}
                 <LoaderCircle size={10} class="animate-spin text-accent shrink-0" />
                 <span class="text-textMuted shrink-0">running</span>
+                <span class="tabular-nums text-faint shrink-0" data-coverage-elapsed>{formatElapsed(elapsedSecs)}</span>
               {:else if status.status === "passed" && status.recovery}
                 <!-- Passed only after an automatic retry that dropped files
                      from measurement. Deliberately not the green checkmark:
@@ -1755,7 +1841,7 @@
                 <span class="text-warn/90 shrink-0 whitespace-nowrap">no coverage produced</span>
               {:else if status.status === "cancelled"}
                 <X size={10} class="text-textMuted shrink-0" />
-                <span class="text-textMuted shrink-0 whitespace-nowrap">not recorded</span>
+                <span class="text-textMuted shrink-0 whitespace-nowrap">{status.detail ? "stopped" : "not recorded"}</span>
               {:else}
                 <X size={10} class="text-danger shrink-0" />
                 <span class="text-danger/90 shrink-0">failed</span>
@@ -1775,13 +1861,26 @@
                   title={(status.status === "failed" ? coverageFailureHint(status.label, status.detail) : null) ?? status.summary ?? briefDetail(status.detail)}
                 >{status.summary || briefDetail(status.detail)}</span>
               {/if}
-              {#if status.status === "failed" || status.status === "no_data"}
+              {#if status.running}
+                <button
+                  type="button"
+                  onclick={stopActiveOps}
+                  disabled={stoppingOps}
+                  class="gp-btn ml-auto shrink-0"
+                  data-variant="danger"
+                  data-size="sm"
+                  title="Stop {status.label}"
+                >
+                  <Square size={9} />
+                  <span>{stoppingOps ? "Stopping…" : "Stop"}</span>
+                </button>
+              {:else if status.status === "failed" || status.status === "no_data" || (status.status === "cancelled" && status.detail)}
                 <button
                   type="button"
                   onclick={() => void copyFailedScript(key, status)}
                   class="gp-icon-btn ml-auto shrink-0"
                   data-size="sm"
-                  title="Copy failure diagnostics for {status.label}"
+                  title="Copy diagnostics for {status.label}"
                   aria-label="Copy failure diagnostics for {status.label}"
                 >
                   {#if copiedScriptKey === key}

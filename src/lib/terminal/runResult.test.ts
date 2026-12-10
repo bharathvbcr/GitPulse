@@ -12,6 +12,7 @@ function result(overrides: Partial<TerminalRunResult> = {}): TerminalRunResult {
     gated: true,
     policy: null,
     timed_out: false,
+    cancelled: false,
     exit_code: 1,
     stdout_tail: "",
     stderr_tail: "",
@@ -63,6 +64,27 @@ describe("formatRunDetail never discards a captured stream", () => {
     expect(detail).toContain("No output was captured before the timeout.");
   });
 
+  it("keeps stdout and stderr captured before a user stop", () => {
+    const detail = formatRunDetail(
+      result({
+        cancelled: true,
+        exit_code: null,
+        stdout_tail: "compiled 12/40 crates",
+        stderr_tail: "warning: slow macro",
+        duration_ms: 4200,
+      }),
+    );
+    expect(detail).toContain("Stopped after 4.2s.");
+    expect(detail).toContain("stderr:\nwarning: slow macro");
+    expect(detail).toContain("stdout:\ncompiled 12/40 crates");
+  });
+
+  it("says so plainly when a stopped run captured nothing", () => {
+    const detail = formatRunDetail(result({ cancelled: true, exit_code: null, duration_ms: 1500 }));
+    expect(detail).toContain("Stopped after 1.5s.");
+    expect(detail).toContain("No output was captured before it was stopped.");
+  });
+
   it("marks a clipped tail as clipped in every branch", () => {
     for (const res of [
       result({ truncated: true, stdout_tail: "a" }),
@@ -96,8 +118,9 @@ describe("runPassed", () => {
     expect(runPassed(result({ exit_code: 1 }))).toBe(false);
     expect(runPassed(result({ exit_code: null }))).toBe(false);
     // A killed process can still report exit 0 on some platforms; the timeout
-    // flag is authoritative.
+    // and cancelled flags are authoritative.
     expect(runPassed(result({ exit_code: 0, timed_out: true }))).toBe(false);
+    expect(runPassed(result({ exit_code: 0, cancelled: true }))).toBe(false);
   });
 });
 

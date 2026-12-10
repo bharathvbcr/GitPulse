@@ -28,7 +28,18 @@ export type ManviActionRequest = {
   journalKind: string;
   /** The journal entry's label. */
   label: string;
+  /** Optional abort signal to terminate the running OS child process group. */
+  signal?: AbortSignal;
 };
+
+let nextManviRunSeq = 0;
+
+function generateManviRunId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `manvi-${crypto.randomUUID()}`;
+  }
+  return `manvi-${Date.now()}-${++nextManviRunSeq}`;
+}
 
 /**
  * The single place a Manvi step crosses IPC from a panel. It runs the command
@@ -38,22 +49,43 @@ export type ManviActionRequest = {
  * state; a rejection is rethrown after being recorded.
  */
 export async function runManviAction(request: ManviActionRequest): Promise<TerminalRunResult> {
-  const { repoPath, argv, actionKind, journalKind, label } = request;
+  const { repoPath, argv, actionKind, journalKind, label, signal } = request;
+  const runId = signal ? generateManviRunId() : undefined;
+  const payload: Record<string, unknown> = {
+    repoPath,
+    args: argv,
+    actionKind,
+    timeoutSecs: MANVI_ACTION_TIMEOUT_SECS,
+  };
+  if (runId) {
+    payload.runId = runId;
+  }
+
+  let cancelSent = false;
+  const sendCancel = () => {
+    if (!runId || cancelSent) return;
+    cancelSent = true;
+    void invoke<boolean>("cmd_manvi_cancel_action", { runId }).catch(() => false);
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      sendCancel();
+    } else {
+      signal.addEventListener("abort", sendCancel, { once: true });
+    }
+  }
+
   let res: TerminalRunResult;
   try {
-    res = await invoke<TerminalRunResult>(
-      "cmd_manvi_run_action",
-      {
-        repoPath,
-        args: argv,
-        actionKind,
-        timeoutSecs: MANVI_ACTION_TIMEOUT_SECS,
-      },
-      { deadlineMs: MANVI_ACTION_TIMEOUT_SECS * 1000 + MANVI_ACTION_GRACE_MS },
-    );
+    res = await invoke<TerminalRunResult>("cmd_manvi_run_action", payload, {
+      deadlineMs: MANVI_ACTION_TIMEOUT_SECS * 1000 + MANVI_ACTION_GRACE_MS,
+    });
   } catch (err) {
     harnessStore.recordAction({ repoPath, kind: journalKind, label, ok: false });
     throw err;
+  } finally {
+    signal?.removeEventListener("abort", sendCancel);
   }
   harnessStore.recordAction({
     repoPath,

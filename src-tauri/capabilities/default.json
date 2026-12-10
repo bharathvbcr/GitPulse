@@ -270,6 +270,7 @@
     "allow-cmd-lock-worktree",
     "allow-cmd-main-hibernate",
     "allow-cmd-main-ready",
+    "allow-cmd-manvi-cancel-action",
     "allow-cmd-manvi-run-action",
     "allow-cmd-manvi-steward-run-now",
     "allow-cmd-manvi-steward-save",
