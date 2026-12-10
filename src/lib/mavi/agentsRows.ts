@@ -25,6 +25,8 @@ export interface MaviAgentRow {
   /** The repository (local) or `host:dir` (SSH) it runs in. */
   readonly where: string;
   readonly root: string | null;
+  readonly repoPath?: string | null;
+  readonly branch?: string | null;
   readonly ssh: boolean;
   /** Whether its agent process is running now. */
   readonly live: boolean;
@@ -111,6 +113,8 @@ export function maviAgentRows(
       title: record.title,
       where: targetLabel(record.target),
       root,
+      repoPath: record.target.kind === "local" ? (record.parentRepo || record.target.root) : null,
+      branch: record.branch ?? null,
       ssh: record.target.kind === "ssh",
       live,
       presence: presenceOf(record, summary),

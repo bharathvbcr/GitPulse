@@ -45,6 +45,32 @@ export interface ThreadRecord {
   workSummary?: ThreadWorkSummary | null;
   /** Last known cumulative USD spend so stopped threads retain their cost. */
   costUsd?: number;
+  /** Parent repository path when Mavi created a sibling worktree for this thread. */
+  parentRepo?: string | null;
+  /** Sibling worktree path on disk when Mavi created a worktree for this thread. */
+  worktreePath?: string | null;
+  /** Branch checked out for this thread (e.g. `mavi/<slug>` for owned worktrees). */
+  branch?: string | null;
+  /** True only when Mavi itself created this thread's sibling worktree. */
+  ownedByMavi?: boolean;
+}
+
+export interface OwnedMaviWorktree {
+  readonly parentRepo: string;
+  readonly worktreePath: string;
+  readonly branch: string | null;
+}
+
+/** True only for local threads whose sibling worktree was created by Mavi. */
+export function ownedMaviWorktreeOf(
+  record: Pick<ThreadRecord, "target" | "parentRepo" | "worktreePath" | "branch" | "ownedByMavi"> | null | undefined,
+): OwnedMaviWorktree | null {
+  if (!record || record.ownedByMavi !== true || record.target.kind !== "local") return null;
+  const parentRepo = typeof record.parentRepo === "string" ? record.parentRepo.trim() : "";
+  const worktreePath = typeof record.worktreePath === "string" ? record.worktreePath.trim() : "";
+  if (!parentRepo || !worktreePath) return null;
+  const branch = typeof record.branch === "string" && record.branch.trim().length > 0 ? record.branch.trim() : null;
+  return { parentRepo, worktreePath, branch };
 }
 
 function isValidConversationId(value: unknown, backend: MaviBackend): value is string {
@@ -111,6 +137,10 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
           ? r.launcherLabel.trim().slice(0, 120)
           : null;
       const costUsd = typeof r.costUsd === "number" && Number.isFinite(r.costUsd) && r.costUsd > 0 ? r.costUsd : undefined;
+      const parentRepo = typeof r.parentRepo === "string" && r.parentRepo.trim().length > 0 ? r.parentRepo.trim() : null;
+      const worktreePath = typeof r.worktreePath === "string" && r.worktreePath.trim().length > 0 ? r.worktreePath.trim() : null;
+      const branch = typeof r.branch === "string" && r.branch.trim().length > 0 ? r.branch.trim().slice(0, 200) : null;
+      const ownedByMavi = r.ownedByMavi === true && r.target.kind === "local" && parentRepo !== null && worktreePath !== null;
       out.push({
         key: r.key,
         // Kept so a reloaded page reattaches to an agent that is still running;
@@ -132,6 +162,10 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         movedToTerminalAt: typeof r.movedToTerminalAt === "number" ? r.movedToTerminalAt : null,
         ...(workSummary ? { workSummary } : {}),
         ...(costUsd !== undefined ? { costUsd } : {}),
+        ...(parentRepo ? { parentRepo } : {}),
+        ...(worktreePath ? { worktreePath } : {}),
+        ...(branch ? { branch } : {}),
+        ...(ownedByMavi ? { ownedByMavi: true } : {}),
       });
       if (out.length >= MAX_THREAD_RECORDS) break;
     }

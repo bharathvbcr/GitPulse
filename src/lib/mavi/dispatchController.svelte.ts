@@ -41,6 +41,8 @@ export interface DispatchWorktreeOption {
 export type ProvisionedWorktree =
   | {
       readonly ok: true;
+      /** The repository the worktree was created from. */
+      readonly parentRepo: string;
       readonly path: string;
       readonly branch: string;
       readonly startPoint: string | null;
@@ -349,7 +351,15 @@ export function createDispatchController(options: DispatchControllerOptions = {}
     customBranch = name;
   }
 
-  async function provisionNewWorktree(fallbackTitle?: string): Promise<ProvisionedWorktree> {
+  /**
+   * Creates the sibling worktree. Repository setup hooks run only when the
+   * caller passes `runHooks: true`, which it must do only after the person
+   * approved the exact hooks file text (`cmd_approve_worktree_hooks`).
+   */
+  async function provisionNewWorktree(
+    fallbackTitle?: string,
+    provisionOptions: { readonly runHooks?: boolean } = {},
+  ): Promise<ProvisionedWorktree> {
     if (!selectedRepoPath) {
       return { ok: false, error: "Select an open repository first." };
     }
@@ -367,7 +377,7 @@ export function createDispatchController(options: DispatchControllerOptions = {}
         startPoint: startPoint || null,
         detach: false,
         cowCaches: true,
-        runHooks: false,
+        runHooks: provisionOptions.runHooks === true,
         zeroCopyDevmap: false,
         seedDevmap: true,
         sparsePaths: null,
@@ -384,6 +394,7 @@ export function createDispatchController(options: DispatchControllerOptions = {}
     const notices = worktreeSetupNotices(outcome.output ?? {}, "create");
     return {
       ok: true,
+      parentRepo: selectedRepoPath,
       path: outcome.output?.path ?? plan.path,
       branch: plan.branch,
       startPoint: startPoint || null,

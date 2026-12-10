@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   canonicalLocalRoot,
+  ownedMaviWorktreeOf,
   disambiguatedTargetLabels,
   readThreadRecords,
   statusTone,
@@ -187,6 +188,50 @@ describe("thread records in storage", () => {
     // Writing without storage, or into storage that refuses, does not throw.
     writeThreadRecords(null, [record("a")]);
     writeThreadRecords({ getItem: () => null, setItem: () => { throw new Error("full"); } }, [record("a")]);
+  });
+
+  it("persists worktree ownership metadata and rejects incomplete ownedByMavi records", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("owned", {
+        target: { kind: "local", root: "/code/app.wt-fix" },
+        parentRepo: "/code/app",
+        worktreePath: "/code/app.wt-fix",
+        branch: "mavi/fix-1234",
+        ownedByMavi: true,
+      }),
+      record("incomplete", {
+        target: { kind: "local", root: "/code/app" },
+        ownedByMavi: true,
+      }),
+      record("ssh-owned", {
+        target: { kind: "ssh", host: "gpu", dir: "~/app" },
+        parentRepo: "/code/app",
+        worktreePath: "/code/app.wt-ssh",
+        branch: "mavi/ssh-1234",
+        ownedByMavi: true,
+      }),
+    ]);
+
+    const loaded = readThreadRecords(storage);
+    const owned = loaded.find((r) => r.key === "owned")!;
+    const incomplete = loaded.find((r) => r.key === "incomplete")!;
+    const sshOwned = loaded.find((r) => r.key === "ssh-owned")!;
+
+    expect(owned.ownedByMavi).toBe(true);
+    expect(owned.parentRepo).toBe("/code/app");
+    expect(owned.worktreePath).toBe("/code/app.wt-fix");
+    expect(owned.branch).toBe("mavi/fix-1234");
+    expect(ownedMaviWorktreeOf(owned)).toEqual({
+      parentRepo: "/code/app",
+      worktreePath: "/code/app.wt-fix",
+      branch: "mavi/fix-1234",
+    });
+
+    expect(incomplete.ownedByMavi).toBeUndefined();
+    expect(ownedMaviWorktreeOf(incomplete)).toBeNull();
+    expect(sshOwned.ownedByMavi).toBeUndefined();
+    expect(ownedMaviWorktreeOf(sshOwned)).toBeNull();
   });
 });
 

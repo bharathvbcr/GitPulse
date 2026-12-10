@@ -55,6 +55,7 @@
     type TriggerKind,
   } from "../../mavi/composerTriggers";
   import { isTauri } from "../../platform";
+  import { invoke } from "../../ipc/invoke";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { agentDefaults, agentDefaultsStore, saveAgentDefaults } from "../../stores/agentDefaultsStore";
@@ -63,6 +64,7 @@
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
   import { queryWorkspaceFiles } from "../../files/workspaceTreeClient";
   import { createDispatchController, type DispatchMode } from "../../mavi/dispatchController.svelte";
+  import type { WorktreeHooksPreview } from "../../branches/types";
   import { toastStore } from "../../stores/toastStore";
   import { displayName } from "../../repos/paths";
   import { shortcutTextLabel } from "../../ui/platformCopy";
@@ -429,6 +431,79 @@
     dispatch.destroy();
   });
 
+  // Repository setup hooks run shell commands from a file the working tree
+  // controls, so they stay opt-in and require explicit byte-for-byte consent.
+  let runHooks = $state(false);
+  let hooksPreview = $state<WorktreeHooksPreview | null>(null);
+  let hooksError = $state<string | null>(null);
+  let hooksBusy = $state(false);
+  let hooksRequestSeq = 0;
+  /** The repository the new worktree would be created from (the dispatch selection). */
+  let hooksRepo = $derived(dispatch.selectedRepoPath || null);
+  let lastHooksRepo: string | null = untrack(() => hooksRepo);
+
+  $effect(() => {
+    const repo = hooksRepo;
+    if (repo !== lastHooksRepo) {
+      lastHooksRepo = repo;
+      hooksRequestSeq += 1;
+      runHooks = false;
+      hooksPreview = null;
+      hooksError = null;
+      hooksBusy = false;
+    }
+  });
+
+  $effect(() => {
+    if (!newWorktree) {
+      hooksRequestSeq += 1;
+      hooksPreview = null;
+      hooksError = null;
+      hooksBusy = false;
+    }
+  });
+
+  async function readHooksPreview() {
+    const repo = hooksRepo;
+    const seq = ++hooksRequestSeq;
+    hooksPreview = null;
+    hooksError = null;
+    if (!repo || !newWorktree || !runHooks) {
+      hooksBusy = false;
+      return;
+    }
+    hooksBusy = true;
+    try {
+      const preview = await invoke<WorktreeHooksPreview | null>("cmd_preview_worktree_hooks", { repoPath: repo });
+      if (seq === hooksRequestSeq && hooksRepo === repo) hooksPreview = preview;
+    } catch (err: unknown) {
+      if (seq === hooksRequestSeq && hooksRepo === repo) {
+        hooksError = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      if (seq === hooksRequestSeq) hooksBusy = false;
+    }
+  }
+
+  async function approveHooks() {
+    const repo = hooksRepo;
+    const shown = hooksPreview;
+    if (!repo || !shown) return;
+    const seq = ++hooksRequestSeq;
+    hooksBusy = true;
+    hooksError = null;
+    try {
+      await invoke("cmd_approve_worktree_hooks", { repoPath: repo, content: shown.content });
+    } catch (err: unknown) {
+      if (seq === hooksRequestSeq && hooksRepo === repo) {
+        hooksError = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      if (seq === hooksRequestSeq) hooksBusy = false;
+    }
+    if (seq === hooksRequestSeq && hooksRepo === repo) await readHooksPreview();
+  }
+
   let starting = $state(false);
   let error = $state<string | null>(null);
 
@@ -476,9 +551,16 @@
     maviPrefs.sendKey === "enter" ? "↵" : shortcutTextLabel("⌘↵", $hostPlatform.os),
   );
   let probeOk = $derived(probe?.kind === "ok" || probe?.kind === "not_a_repo");
+  let hooksApprovalBlocked = $derived(
+    (where === "local" || isTerminalFallback) &&
+      newWorktree &&
+      runHooks &&
+      (hooksBusy || (hooksPreview !== null && !hooksPreview.approved)),
+  );
   let ready = $derived(
     (activeHarness.available || (where === "ssh" && supportsSsh)) &&
       (message.trim().length > 0 || attachments.length > 0) &&
+      !hooksApprovalBlocked &&
       (isTerminalFallback
         ? Boolean(dispatch.selectedRepoPath) && !dispatch.blockReason
         : !localContainerBlocked &&
@@ -763,24 +845,47 @@
     void attachFiles(images);
   }
 
-  async function resolveLocalRepoPath(): Promise<string | null> {
+  interface LocalCheckout {
+    readonly path: string;
+    /** Set only when this form just created a sibling worktree, which Mavi then owns. */
+    readonly created: { readonly parentRepo: string; readonly worktreePath: string; readonly branch: string } | null;
+  }
+
+  /** The branch an already-open checkout or existing worktree has checked out, if known. */
+  function checkoutBranch(path: string): string | null {
+    const worktree = dispatch.existingWorktrees.find((wt) => wt.info.path === path);
+    if (worktree) return worktree.info.branch ?? null;
+    return dispatch.openRepos.find((repo) => repo.path === path)?.branch ?? null;
+  }
+
+  async function resolveLocalCheckout(): Promise<LocalCheckout | null> {
     if (dispatch.mode === "new") {
-      const outcome = await dispatch.provisionNewWorktree(message || fallbackTitleForAttachments(attachments));
+      if (runHooks && hooksPreview && !hooksPreview.approved) {
+        error = `Approve ${hooksPreview.file} or disable setup hooks before creating the worktree.`;
+        return null;
+      }
+      const outcome = await dispatch.provisionNewWorktree(message || fallbackTitleForAttachments(attachments), {
+        runHooks: runHooks && Boolean(hooksPreview?.approved),
+      });
       if (!outcome.ok) {
         error = outcome.error;
         return null;
       }
       for (const notice of outcome.notices) toastStore.warning(notice);
-      return outcome.path;
+      return {
+        path: outcome.path,
+        created: { parentRepo: outcome.parentRepo, worktreePath: outcome.path, branch: outcome.branch },
+      };
     }
     if (dispatch.mode === "existing") {
       if (!dispatch.selectedWorktreePath) {
         error = "Select an idle worktree first.";
         return null;
       }
-      return dispatch.selectedWorktreePath;
+      return { path: dispatch.selectedWorktreePath, created: null };
     }
-    return dispatch.selectedRepoPath || null;
+    const path = dispatch.selectedRepoPath || null;
+    return path ? { path, created: null } : null;
   }
 
   async function start() {
@@ -790,8 +895,9 @@
     try {
       const finalMessage = message.trim();
       if (isTerminalFallback) {
-        const repoPath = await resolveLocalRepoPath();
-        if (!repoPath) return;
+        const checkout = await resolveLocalCheckout();
+        if (!checkout) return;
+        const repoPath = checkout.path;
         if (agyModelDiffersFromDefault && applyAgyModelAsDefault) {
           await persistAgyModelDefault(model);
         }
@@ -811,9 +917,12 @@
       }
 
       let repoPath: string | null = null;
+      let createdWorktree: LocalCheckout["created"] = null;
       if (where === "local") {
-        repoPath = await resolveLocalRepoPath();
-        if (!repoPath) return;
+        const checkout = await resolveLocalCheckout();
+        if (!checkout) return;
+        repoPath = checkout.path;
+        createdWorktree = checkout.created;
       }
       const key = await maviStore.create({
         target:
@@ -829,6 +938,15 @@
         model: model.trim() || undefined,
         firstMessage: finalMessage,
         attachments: supportsAttachments && attachments.length > 0 ? [...attachments] : undefined,
+        branch: createdWorktree?.branch ?? (where === "local" && repoPath ? checkoutBranch(repoPath) : null),
+        worktree: createdWorktree
+          ? {
+              parentRepo: createdWorktree.parentRepo,
+              worktreePath: createdWorktree.worktreePath,
+              branch: createdWorktree.branch,
+              ownedByMavi: true,
+            }
+          : undefined,
       });
       onStarted(key);
     } catch (e) {
@@ -1267,7 +1385,10 @@
                           aria-pressed={dispatch.mode === opt.id}
                           disabled={opt.id === "current" && dispatch.currentOccupancy.busy}
                           title={opt.id === "current" && dispatch.currentOccupancy.busy ? dispatch.currentOccupancy.reason ?? "Checkout is occupied" : undefined}
-                          onclick={() => dispatch.setMode(opt.id)}
+                          onclick={() => {
+                            dispatch.setMode(opt.id);
+                            if (opt.id === "new" && runHooks) void readHooksPreview();
+                          }}
                         >
                           {opt.label}
                         </button>
@@ -1335,6 +1456,47 @@
                         <p class="text-micro text-textMuted font-mono truncate" title={dispatch.worktreePlan.path}>
                           {dispatch.worktreePlan.branch} → {displayName(dispatch.worktreePlan.path)}
                         </p>
+                      {/if}
+                      <Checkbox
+                        label="Run setup hooks (.gitpulse/hooks)"
+                        description="Runs approved post_create commands in the new worktree."
+                        checked={runHooks}
+                        onchange={(next) => {
+                          runHooks = next;
+                          void readHooksPreview();
+                        }}
+                      />
+                      {#if runHooks}
+                        <div class="rounded-xl bg-surface p-2 text-micro text-textMuted" data-testid="mavi-worktree-hooks-consent">
+                          {#if hooksError}
+                            <p class="text-danger">{hooksError}</p>
+                          {:else if hooksBusy && !hooksPreview}
+                            <p>Reading the hooks file…</p>
+                          {:else if !hooksPreview}
+                            <p>This repository has no hooks file.</p>
+                          {:else}
+                            <p>
+                              {hooksPreview.file} runs these shell commands in the new worktree:
+                            </p>
+                            <pre class="mt-1 max-h-32 overflow-auto whitespace-pre-wrap font-mono text-textPrimary">{hooksPreview.content}</pre>
+                            {#if hooksPreview.approved}
+                              <p class="mt-1 text-ok">Approved. Editing the file asks again.</p>
+                            {:else}
+                              <p class="mt-1 text-warn">Not approved: nothing runs until you approve exactly this text.</p>
+                              <button
+                                type="button"
+                                class="gp-btn mt-1.5"
+                                data-variant="primary"
+                                data-size="sm"
+                                data-testid="mavi-approve-hooks-btn"
+                                disabled={hooksBusy}
+                                onclick={() => void approveHooks()}
+                              >
+                                Approve these hooks
+                              </button>
+                            {/if}
+                          {/if}
+                        </div>
                       {/if}
                     {/if}
                   {:else}
@@ -1452,6 +1614,18 @@
         <span class="gp-chip text-micro" data-kind="label" data-tone="neutral">SSH</span>
       </div>
       {#if supportsAttachments && attachments.some((a) => a.kind !== "image")}
+  {#if hooksApprovalBlocked && openPopover !== "target" && hooksPreview && !hooksPreview.approved}
+    <div class="gp-notice text-meta w-full mx-0 flex flex-wrap items-center justify-between gap-2" data-tone="warn" role="status">
+      <span>Setup hooks in <span class="font-mono">{hooksPreview.file}</span> require approval before starting.</span>
+      <button type="button" class="gp-btn" data-size="sm" data-variant="primary" onclick={() => togglePopover("target")}>
+        Review &amp; approve hooks
+      </button>
+    </div>
+  {/if}
+
+  {#if where === "ssh" && agent === "claude"}
+    <div class="mavi-ssh w-full flex flex-col gap-2.5 px-1">
+      {#if attachments.some((a) => a.kind !== "image")}
         <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
           Local file paths cannot be read directly on the remote SSH host; inline images still work.
         </p>
