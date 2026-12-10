@@ -274,6 +274,45 @@ describe("failure reporting a CI reader can see", () => {
     const { annotation } = await import("./browser-regressions.mjs");
     expect(annotation("Chrome a:b,c", "one\ntwo 50%")).toBe("::error title=Chrome a%3Ab%2Cc::one%0Atwo 50%25");
   });
+
+  it("checks focus-visible computed styles across all five target harnesses in default and forced-colors modes", async () => {
+    const { FOCUS_VISIBLE_HARNESSES, hasVisibleFocusStyle } = await import("./browser-regressions.mjs");
+    expect(FOCUS_VISIBLE_HARNESSES).toEqual(["svg-preview", "terminal", "tasks", "branches", "conflicts"]);
+
+    const bare = {
+      outlineStyle: "none",
+      outlineWidth: "0px",
+      outlineColor: "rgb(0, 0, 0)",
+      boxShadow: "none",
+      borderColor: "rgb(100, 100, 100)",
+      restBorderColor: "rgb(100, 100, 100)",
+    };
+    const ringWithTransparentOutline = {
+      ...bare,
+      outlineStyle: "solid",
+      outlineWidth: "2px",
+      outlineColor: "rgba(0, 0, 0, 0)",
+      boxShadow: "rgb(20, 24, 34) 0px 0px 0px 1px, rgba(96, 165, 250, 0.28) 0px 0px 0px 3px",
+    };
+    const forcedOutline = {
+      ...bare,
+      outlineStyle: "solid",
+      outlineWidth: "2px",
+      outlineColor: "rgb(0, 120, 215)",
+    };
+
+    // Missing indicator fails in both modes.
+    expect(hasVisibleFocusStyle({ element: bare, wrapper: null }, false)).toBe(false);
+    expect(hasVisibleFocusStyle({ element: bare, wrapper: null }, true)).toBe(false);
+    // gp-focus-ring passes in both default and forced-colors modes.
+    expect(hasVisibleFocusStyle({ element: ringWithTransparentOutline, wrapper: null }, false)).toBe(true);
+    expect(hasVisibleFocusStyle({ element: ringWithTransparentOutline, wrapper: null }, true)).toBe(true);
+    // gp-focus-within-field wrapper passes even when the inner input suppresses its own outline.
+    expect(hasVisibleFocusStyle({ element: bare, wrapper: ringWithTransparentOutline }, false)).toBe(true);
+    expect(hasVisibleFocusStyle({ element: bare, wrapper: forcedOutline }, true)).toBe(true);
+    // A box-shadow alone fails forced-colors mode when outline is suppressed.
+    expect(hasVisibleFocusStyle({ element: { ...bare, boxShadow: "0 0 0 3px blue" }, wrapper: null }, true)).toBe(false);
+  });
 });
 
 describe("the watchdog only ever signals the Chrome it launched", () => {

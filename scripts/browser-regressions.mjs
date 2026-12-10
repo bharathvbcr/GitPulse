@@ -11,6 +11,7 @@ import { createServer } from "vite";
 const run = promisify(execFile);
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const BROWSER_HARNESSES = Object.freeze(["diagnostics", "devmap", "pull-requests", "search", "conflicts", "uncommitted", "diff-history", "sidebar-graph", "reflog", "coverage", "health", "blame", "branches", "hygiene", "palette", "status", "tasks", "task-materials", "task-runs", "onboarding", "firebase", "delivery", "terminal", "impact", "secrets", "markdown", "html-preview", "svg-preview", "repo-tabs", "scroll-cue", "agent-composer", "agents", "agent-capacity", "repo-churn", "diff", "file-tree", "file-viewer", "github-panel", "fleet", "tab-switch", "send-to-agent", "frame-rate", "mutation-routing", "browser-session", "primitives", "settings", "appearance", "hidden-pane", "overview"]);
+export const FOCUS_VISIBLE_HARNESSES = Object.freeze(["svg-preview", "terminal", "tasks", "branches", "conflicts"]);
 
 /**
  * How long one page may take, from server start to verdict.
@@ -683,6 +684,299 @@ export function annotation(title, message) {
   return `::error title=${escape(title, true)}::${escape(message, false)}`;
 }
 
+/**
+ * Evaluates a computed-style sample captured from a keyboard-focused control
+ * (and its nearest composite field wrapper, if any) in default or
+ * `forced-colors: active` mode.
+ *
+ * @typedef {{ outlineStyle: string, outlineWidth: string, outlineColor: string, boxShadow: string, borderColor: string, restBorderColor: string }} StyleSample
+ * @typedef {{ element: StyleSample, wrapper: StyleSample | null }} FocusStyleSnapshot
+ * @param {FocusStyleSnapshot} snapshot
+ * @param {boolean} forcedColors
+ * @returns {boolean}
+ */
+export function hasVisibleFocusStyle(snapshot, forcedColors) {
+  const isTransparent = (/** @type {string} */ color) =>
+    !color || color === "transparent" || /^rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0(?:\.0+)?\s*\)$/i.test(color.trim());
+  const hasOutline = (/** @type {StyleSample | null} */ s, allowTransparent) => {
+    if (!s) return false;
+    const width = Number.parseFloat(s.outlineWidth);
+    if (!Number.isFinite(width) || width <= 0 || s.outlineStyle === "none") return false;
+    return allowTransparent ? width >= 2 : !isTransparent(s.outlineColor);
+  };
+  const hasShadow = (/** @type {StyleSample | null} */ s) =>
+    Boolean(s && s.boxShadow && s.boxShadow !== "none");
+  const hasBorderShift = (/** @type {StyleSample | null} */ s) =>
+    Boolean(s && s.borderColor && s.restBorderColor && s.borderColor !== s.restBorderColor);
+
+  if (forcedColors) {
+    return hasOutline(snapshot.element, true) || hasOutline(snapshot.wrapper, true);
+  }
+  return (
+    hasShadow(snapshot.element) ||
+    hasShadow(snapshot.wrapper) ||
+    hasOutline(snapshot.element, false) ||
+    hasOutline(snapshot.wrapper, false) ||
+    hasBorderShift(snapshot.element) ||
+    hasBorderShift(snapshot.wrapper)
+  );
+}
+
+/**
+ * Keyboard focus-visible computed-style gate across mounted harness pages in
+ * both default mode and `forced-colors: active` mode via Chrome DevTools
+ * Protocol (no external Playwright runtime required).
+ * @param {string | null} [sharedViteCacheDir]
+ */
+export async function runFocusVisibleChecks(sharedViteCacheDir = null) {
+  const profile = await mkdtemp(path.join(tmpdir(), "gitpulse-focus-"));
+  /** @type {import('vite').ViteDevServer | undefined} */
+  let server;
+  /** @type {import('node:child_process').ChildProcess | undefined} */
+  let chromeProc;
+  const undo = () => {
+    killBrowserProcess(chromeProc, true);
+    rmSync(profile, { recursive: true, force: true, maxRetries: 3 });
+  };
+  live.add(undo);
+
+  /**
+   * @typedef {{ harness: string, setup?: string, targets: { label: string, selector: string }[] }} FocusPlan
+   * @type {FocusPlan[]}
+   */
+  const plans = [
+    {
+      harness: "svg-preview",
+      targets: [
+        { label: "SVG preview stage (gp-focus-ring)", selector: "[data-svg-stage]" },
+      ],
+    },
+    {
+      harness: "terminal",
+      setup: `(() => {
+        const btn = document.querySelector('button[aria-label="Find in terminal"]');
+        if (btn && !document.querySelector('input[aria-label="Find in terminal output"]')) btn.click();
+      })()`,
+      targets: [
+        { label: "Terminal find input (gp-focus-within-field)", selector: 'input[aria-label="Find in terminal output"]' },
+      ],
+    },
+    {
+      harness: "tasks",
+      setup: `(() => {
+        if (!document.querySelector('[data-testid="task-criteria-section"]')) {
+          const newBtn = [...document.querySelectorAll('button')].find(b => b.textContent?.trim() === 'New task');
+          if (newBtn) newBtn.click();
+        }
+        const add = document.querySelector('.subtask-add-input');
+        if (add && !document.querySelector('.subtask-item .subtask-text')) {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+          setter?.call(add, 'Focus visible check');
+          add.dispatchEvent(new Event('input', { bubbles: true }));
+          add.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        }
+      })()`,
+      targets: [
+        { label: "TaskEditor subtask criterion (gp-focus-within-field)", selector: ".subtask-item .subtask-text" },
+      ],
+    },
+    {
+      harness: "branches",
+      targets: [
+        { label: "BranchList filter input (gp-field)", selector: 'input[placeholder="Filter branches…"]' },
+      ],
+    },
+    {
+      harness: "conflicts",
+      setup: `(() => {
+        const details = document.querySelector('details.custom-resolution');
+        if (details && !details.hasAttribute('open')) details.setAttribute('open', '');
+      })()`,
+      targets: [
+        { label: "ConflictEditor file search input", selector: ".file-search input" },
+        { label: "ConflictEditor resolution textarea", selector: "details.custom-resolution textarea" },
+      ],
+    },
+  ];
+
+  try {
+    server = await createServer({
+      cacheDir: process.env.GITPULSE_VITE_CACHE_DIR || sharedViteCacheDir || path.join(profile, "vite-cache"),
+      optimizeDeps: { entries: FOCUS_VISIBLE_HARNESSES.map((h) => `harness/${h}.html`) },
+      server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false, watch: null },
+    });
+    await server.listen();
+    const address = server.httpServer?.address();
+    if (!address || typeof address === "string") throw new Error("Vite did not bind a test port for focus checks");
+
+    const chrome = chromeBinary();
+    const args = [
+      "--headless",
+      `--user-data-dir=${profile}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-background-networking",
+      "--window-size=1400,1000",
+      "--enable-unsafe-swiftshader",
+      "--remote-debugging-port=0",
+      "about:blank",
+    ];
+    if (process.platform === "linux") args.unshift("--no-sandbox");
+    chromeProc = spawn(chrome, args, { stdio: ["ignore", "ignore", "pipe"], detached: process.platform !== "win32" });
+    if (chromeProc.pid) {
+      spawn(process.execPath, ["-e", WATCHDOG, String(process.pid), String(chromeProc.pid), profile], { detached: true, stdio: "ignore" }).unref();
+    }
+
+    const debugPort = await new Promise((resolve, reject) => {
+      let buf = "";
+      const timer = setTimeout(() => reject(new Error("Chrome did not expose a DevTools port within 15s")), 15_000);
+      chromeProc?.once("exit", (code) => { clearTimeout(timer); reject(new Error(`Chrome exited early (${code})`)); });
+      chromeProc?.stderr?.on("data", (chunk) => {
+        buf += chunk.toString();
+        const match = /ws:\/\/127\.0\.0\.1:(\d+)\/devtools\/browser\/[^\s]+/.exec(buf);
+        if (match) {
+          clearTimeout(timer);
+          resolve(match[1]);
+        }
+      });
+    });
+
+    /** @type {Array<{ webSocketDebuggerUrl?: string, type?: string }>} */
+    const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
+    const pageTarget = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl) ?? targets[0];
+    if (!pageTarget?.webSocketDebuggerUrl) throw new Error("No DevTools page target found");
+
+    const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+      ws.addEventListener("open", () => resolve(undefined), { once: true });
+      ws.addEventListener("error", (err) => reject(err), { once: true });
+    });
+
+    let seq = 1;
+    /** @param {string} method @param {Record<string, unknown>} [params] */
+    const send = (method, params = {}) =>
+      new Promise((resolve, reject) => {
+        const id = seq++;
+        const onMsg = (/** @type {MessageEvent} */ ev) => {
+          const msg = JSON.parse(String(ev.data));
+          if (msg.id !== id) return;
+          ws.removeEventListener("message", onMsg);
+          if (msg.error) reject(new Error(`${method}: ${msg.error.message}`));
+          else resolve(msg.result);
+        };
+        ws.addEventListener("message", onMsg);
+        ws.send(JSON.stringify({ id, method, params }));
+      });
+
+    /** @param {string} expression */
+    const evalJs = async (expression) => {
+      const res = /** @type {any} */ (await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }));
+      if (res?.exceptionDetails) throw new Error(`Page eval error: ${res.exceptionDetails.text ?? JSON.stringify(res.exceptionDetails)}`);
+      return res?.result?.value;
+    };
+
+    const sleep = (/** @type {number} */ ms) => new Promise((r) => setTimeout(r, ms));
+    await send("Page.enable");
+
+    let passed = 0;
+    const failures = [];
+
+    for (const plan of plans) {
+      await send("Emulation.setEmulatedMedia", { features: [{ name: "forced-colors", value: "none" }] });
+      await send("Page.navigate", { url: `http://127.0.0.1:${address.port}/harness/${plan.harness}.html` });
+
+      for (const target of plan.targets) {
+        let ready = false;
+        const waitUntil = Date.now() + 20_000;
+        while (Date.now() < waitUntil) {
+          if (plan.setup) {
+            try { await evalJs(plan.setup); } catch { /* retry until mounted */ }
+          }
+          const found = await evalJs(`Boolean(document.querySelector(${JSON.stringify(target.selector)}))`);
+          if (found) {
+            ready = true;
+            break;
+          }
+          await sleep(100);
+        }
+        if (!ready) {
+          failures.push(`${plan.harness}: timed out waiting for ${target.selector}`);
+          continue;
+        }
+
+        for (const forcedColors of [false, true]) {
+          await send("Emulation.setEmulatedMedia", {
+            features: [{ name: "forced-colors", value: forcedColors ? "active" : "none" }],
+          });
+          await evalJs(`document.activeElement && document.activeElement instanceof HTMLElement && document.activeElement.blur()`);
+          await sleep(50);
+
+          const rest = await evalJs(`(() => {
+            const el = document.querySelector(${JSON.stringify(target.selector)});
+            if (!el) return null;
+            const wrap = el.closest('.gp-focus-within-field, .gp-field, .file-search');
+            return {
+              elBorder: getComputedStyle(el).borderColor,
+              wrapBorder: wrap ? getComputedStyle(wrap).borderColor : '',
+            };
+          })()`);
+
+          // Trigger keyboard focus modality in Chromium so :focus-visible matches natively.
+          await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Shift", code: "ShiftLeft", windowsVirtualKeyCode: 16 });
+          await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Shift", code: "ShiftLeft", windowsVirtualKeyCode: 16 });
+
+          const snapshot = /** @type {FocusStyleSnapshot | null} */ (await evalJs(`(async () => {
+            const el = document.querySelector(${JSON.stringify(target.selector)});
+            if (!el || !(el instanceof HTMLElement)) return null;
+            el.focus({ focusVisible: true });
+            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const read = (node, restBorder) => {
+              const cs = getComputedStyle(node);
+              return {
+                outlineStyle: cs.outlineStyle,
+                outlineWidth: cs.outlineWidth,
+                outlineColor: cs.outlineColor,
+                boxShadow: cs.boxShadow,
+                borderColor: cs.borderColor,
+                restBorderColor: restBorder,
+              };
+            };
+            const wrap = el.closest('.gp-focus-within-field, .gp-field, .file-search');
+            return {
+              element: read(el, ${JSON.stringify(rest?.elBorder ?? "")}),
+              wrapper: wrap && wrap !== el ? read(wrap, ${JSON.stringify(rest?.wrapBorder ?? "")}) : null,
+            };
+          })()`));
+
+          const mode = forcedColors ? "forced-colors: active" : "default";
+          if (!snapshot || !hasVisibleFocusStyle(snapshot, forcedColors)) {
+            failures.push(`${plan.harness} [${mode}] ${target.label}: missing focus indicator (${JSON.stringify(snapshot)})`);
+          } else {
+            passed += 1;
+          }
+        }
+      }
+    }
+
+    ws.close();
+    if (failures.length) {
+      throw new Error(`Focus-visible computed-style checks failed:\n  ${failures.join("\n  ")}`);
+    }
+    console.log(`${passed}/${passed} focus-visible computed-style checks passed across ${FOCUS_VISIBLE_HARNESSES.join(", ")} (default + forced-colors: active)`);
+  } finally {
+    if (chromeProc && chromeProc.exitCode === null && chromeProc.signalCode === null) {
+      const closed = waitForProcessClose(chromeProc);
+      killBrowserProcess(chromeProc, true);
+      await closed;
+    } else {
+      chromeProc?.stderr?.destroy();
+    }
+    await server?.close();
+    await removeTempDirSafe(profile);
+    live.delete(undo);
+  }
+}
+
 /** `--all` derives the run from BROWSER_HARNESSES so a new harness is guarded the
  * moment it is registered. Hand-listed subsets are how `palette` went unrun: it
  * was runnable and failing for a release while no caller named it.
@@ -692,6 +986,11 @@ async function main() {
   const nativeBinary = engine === "webview" ? await ensureNativeRunner(process.argv.includes("--rebuild-native")) : null;
   const label = engineDisplayName(engine);
   const harnessIndex = process.argv.indexOf("--harness");
+  if (process.argv.includes("--focus")) {
+    if (engine !== "chrome") throw new Error("--focus computed-style checks require the chrome engine");
+    await runFocusVisibleChecks();
+    return;
+  }
   if (process.argv.includes("--all")) {
     if (harnessIndex !== -1) throw new Error("Use either --all or --harness, not both");
     // Share one ephemeral Vite dependency cache across the sweep when the
@@ -724,6 +1023,19 @@ async function main() {
           }
         }
       }
+      if (engine === "chrome") {
+        console.log("--- focus-visible ---");
+        try {
+          await runFocusVisibleChecks(ownedViteCache);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          console.error(message);
+          failed.push("focus-visible");
+          if (process.env.GITHUB_ACTIONS) {
+            console.log(annotation(`${label} focus-visible`, message.slice(0, 2000)));
+          }
+        }
+      }
     } finally {
       if (ownedViteCache) {
         await removeTempDirSafe(ownedViteCache);
@@ -736,6 +1048,9 @@ async function main() {
   const harness = harnessIndex === -1 ? "diagnostics" : process.argv[harnessIndex + 1];
   if (!BROWSER_HARNESSES.includes(harness)) throw new Error(`Unknown browser harness; use ${BROWSER_HARNESSES.join(", ")}`);
   await runHarness(harness, engine, nativeBinary);
+  if (harnessIndex === -1 && engine === "chrome") {
+    await runFocusVisibleChecks();
+  }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -93,12 +93,11 @@ describe("FileTreePanel source contracts", () => {
     expect(ringRuleStart).toBeGreaterThan(-1);
     const ringRule = css.slice(ringRuleStart, css.indexOf("}", ringRuleStart) + 1);
     expect(ringRule).toContain("box-shadow: var(--ring-focus)");
-    // The ring goes to controls you operate, never to a text box you type in.
+    // The ring goes to controls you operate, never to a text box you type in,
+    // and unwrapped text inputs keep user-agent outlines (WCAG G149) rather
+    // than being globally suppressed.
     expect(ringRule).not.toMatch(/(^|[\s,])input:focus-visible/);
-    const textRuleStart = css.indexOf("input:not([type=\"checkbox\"]");
-    expect(textRuleStart).toBeGreaterThan(-1);
-    const textRule = css.slice(textRuleStart, css.indexOf("}", textRuleStart) + 1);
-    expect(textRule).not.toContain("box-shadow");
+    expect(css).not.toContain("input:not([type=\"checkbox\"]");
     const forcedAt = css.indexOf("@media (forced-colors: active)");
     expect(forcedAt).toBeGreaterThan(-1);
     const forced = css.slice(forcedAt, css.indexOf("}", css.indexOf("{", css.indexOf("{", forcedAt) + 1)) + 1);

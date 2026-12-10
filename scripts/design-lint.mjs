@@ -1960,6 +1960,46 @@ export const RULES = [
       });
     },
   },
+  {
+    id: 20,
+    name: "focus-outline-suppression",
+    summary: "unguarded outline-none / focus:outline-hidden or unlayered :focus { outline: none } without a focus primitive",
+    svelte: true,
+    ts: false,
+    css: true,
+    run(m, report) {
+      const FOCUS_PRIMITIVES = new Set(["gp-focus-ring", "gp-focus-within-field", "gp-field", "gp-field-multi", "gp-select"]);
+      const hasFocusPrimitive = (/** @type {ClassSource} */ cs) =>
+        cs.tokens.some(
+          (o) =>
+            FOCUS_PRIMITIVES.has(o.util) ||
+            (o.variants.some((v) => v === "focus" || v === "focus-visible") && /^ring(?:-\d|-[a-z]|-\[|$)/.test(o.util)),
+        );
+      if (m.kind === "svelte") {
+        eachToken(m, (t, cs) => {
+          const isBanned = t.util === "outline-none" || (t.util === "outline-hidden" && t.variants.includes("focus"));
+          if (!isBanned) return;
+          if (hasFocusPrimitive(cs)) return;
+          report(t.start, `${t.raw}: do not suppress focus outlines without gp-focus-ring or gp-focus-within-field (WCAG SC 2.4.7)`);
+        });
+      }
+      for (const d of m.decls) {
+        if (d.prop !== "outline" || !/^(?:none|0(?:[a-z%]+)?)$/i.test(d.value.trim())) continue;
+        if (!/:focus(?:-visible|-within)?\b/.test(d.rule.selector)) continue;
+        let layered = false;
+        for (let p = d.rule.parent; p; p = p.parent) {
+          if (p.at && /^@(?:layer|utility)\b/.test(p.selector)) {
+            layered = true;
+            break;
+          }
+        }
+        if (layered) continue;
+        if (/\.(?:gp-focus-ring|gp-focus-within-field|gp-focus-flash)\b/.test(d.rule.selector)) continue;
+        if (d.rule.decls.some((o) => o.prop === "box-shadow" && o.value.includes("--ring-focus"))) continue;
+        report(d.start, `unlayered ${d.rule.selector} { outline: ${d.value.trim()} }: hides focus in forced-colors mode; use gp-focus-ring or gp-focus-within-field (WCAG SC 2.4.7 / F78)`);
+      }
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------

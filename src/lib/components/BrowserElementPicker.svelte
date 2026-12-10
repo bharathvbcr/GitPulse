@@ -1397,7 +1397,7 @@
   <!-- Search / Selector query bar -->
   {#if searchOpen}
     <div
-      class="absolute top-12 left-1/2 -translate-x-1/2 w-[min(520px,calc(100%-20px))] flex items-center gap-1.5 rounded-full border border-edgeStrong bg-surface px-2.5 py-1 shadow-pop cursor-default"
+      class="absolute top-12 left-1/2 -translate-x-1/2 w-[min(520px,calc(100%-20px))] flex items-center gap-1.5 rounded-full border border-edgeStrong bg-surface px-2.5 py-1 shadow-pop cursor-default gp-focus-within-field"
       data-testid="browser-pick-search"
       onpointerenter={() => {
         hoverCursor = null;
@@ -1419,7 +1419,7 @@
         placeholder="Selector, @role, or text…"
         aria-label="Search elements"
         data-testid="browser-pick-search-input"
-        class="flex-1 min-w-0 bg-transparent text-meta font-mono text-textPrimary outline-none placeholder:text-textMuted"
+        class="flex-1 min-w-0 bg-transparent text-meta font-mono text-textPrimary placeholder:text-textMuted"
         oninput={handleSearchInput}
       />
       {#if lastExecutedQuery}

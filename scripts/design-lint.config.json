@@ -42,5 +42,60 @@
       "reason": "An invisible native <select> (opacity 0, inset 0) sits over a gp-select face that draws the chosen model with its own icon. The native element keeps keyboard, screen-reader role and the platform popup; the painting is the gp-select span beside it."
     }
   ],
-  "deferred": []
+  "deferred": [
+    {
+      "file": "src/app.css",
+      "rules": [20],
+      "owner": "focus-visible-migration",
+      "reason": "Pre-existing unlayered .gp-view-flyout-item:focus-visible outline: none held to baseline ratchet pending follow-up migration."
+    },
+    {
+      "file": "src/lib/components/BranchCleanupModal.svelte",
+      "rules": [20],
+      "owner": "focus-visible-migration",
+      "reason": "Pre-existing focus:outline-hidden on modal container held to baseline ratchet."
+    },
+    {
+      "file": "src/lib/components/BranchList.svelte",
+      "rules": [20],
+      "owner": "focus-visible-migration",
+      "reason": "Pre-existing focus:outline-hidden usages held to baseline ratchet."
+    },
+    {
+      "file": "src/lib/components/CommitRow.svelte",
+      "rules": [20],
+      "owner": "focus-visible-migration",
+      "reason": "Pre-existing focus:outline-hidden on context menu held to baseline ratchet."
+    },
+    {
+      "file": "src/lib/components/DockConsoleSection.svelte",
+      "rules": [20],
+      "owner": "focus-visible-migration",
+      "reason": "Pre-existing focus:outline-hidden on console input held to baseline ratchet."
+    },
+    {
+      "file": "src/lib/components/SettingsModal.svelte",
+      "rules": [20],
+      "owner": "focus-visible-migration",
+      "reason": "Pre-existing focus:outline-hidden on settings search input held to baseline ratchet."
+    },
+    {
+      "file": "src/lib/components/ViewSectionPanel.svelte",
+      "rules": [20],
+      "owner": "focus-visible-migration",
+      "reason": "Pre-existing focus:outline-hidden on section panel held to baseline ratchet."
+    },
+    {
+      "file": "src/lib/components/health/HealthSection.svelte",
+      "rules": [20],
+      "owner": "focus-visible-migration",
+      "reason": "Pre-existing focus:outline-hidden on health section held to baseline ratchet."
+    },
+    {
+      "file": "src/lib/components/onboarding/ProductTour.svelte",
+      "rules": [20],
+      "owner": "focus-visible-migration",
+      "reason": "Pre-existing outline-none on programmatic heading focus held to baseline ratchet."
+    }
+  ]
 }

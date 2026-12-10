@@ -968,7 +968,7 @@
                     {#if criteriaRows.length > 0}
                       <ol class="subtasks-list" data-testid="task-subtasks-list" aria-label="Acceptance criteria">
                         {#each criteriaRows as item, index}
-                          <li class="subtask-item" data-testid="task-subtask-item-{index}">
+                          <li class="subtask-item gp-focus-within-field" data-testid="task-subtask-item-{index}">
                             <span class="subtask-n tabular-nums" aria-hidden="true">{index + 1}</span>
                             <!-- A text box one line tall that grows with its text, so a
                                  long criterion is read whole rather than scrolled
@@ -1251,7 +1251,6 @@
   .subtask-n{flex-shrink:0;min-width:1.2em;padding-top:4px;text-align:right;font-size:var(--text-micro);color:rgb(var(--c-text-muted))}
   /* The row is the field: no second border inside the bordered row. */
   .subtask-item .subtask-text{flex:1;min-width:0;padding:3px 2px;border:0;border-radius:var(--gp-r-xs);background:transparent;color:inherit;font:inherit;font-size:var(--text-meta);line-height:1.4;resize:none;overflow:hidden;overflow-wrap:anywhere}
-  .subtask-item .subtask-text:focus{outline:none}
   .subtask-moves{display:inline-flex;flex-shrink:0;opacity:.6}
   .subtask-item:hover .subtask-moves,.subtask-item:focus-within .subtask-moves{opacity:1}
   .subtask-move{background:transparent;border:0;cursor:pointer;padding:2px;display:inline-flex;align-items:center;color:rgb(var(--c-text-muted));border-radius:var(--gp-r-xs)}

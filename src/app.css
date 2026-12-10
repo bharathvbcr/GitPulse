@@ -895,6 +895,9 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     @apply outline-hidden;
     border-color: var(--field-focus-edge);
   }
+  & :is(input, textarea):focus-visible {
+    outline: none;
+  }
   &::placeholder {
     -webkit-text-fill-color: rgb(var(--c-text-faint));
   }
@@ -939,6 +942,34 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   &:disabled,
   &[aria-disabled="true"] {
     resize: none;
+  }
+}
+
+@utility gp-focus-ring {
+  /* Shared keyboard focus indicator (WCAG SC 2.4.7, C40, G195): two-color ring
+     using a surface offset plus --ring-focus, paired with a transparent outline
+     fallback so forced-colors: active always paints a system outline. */
+  &:focus-visible {
+    outline: 2px solid transparent;
+    outline-offset: 2px;
+    box-shadow: 0 0 0 1px rgb(var(--c-surface)), var(--ring-focus);
+  }
+}
+
+@utility gp-focus-within-field {
+  /* Composite field focus indicator for search/filter bars and inline wrappers:
+     the wrapper paints the focus ring and edge while keeping the inner input
+     free of a duplicate outline in standard mode. */
+  &:focus-within {
+    border-color: var(--field-focus-edge);
+    outline: 2px solid transparent;
+    outline-offset: 2px;
+    box-shadow: 0 0 0 1px rgb(var(--c-surface)), var(--ring-focus);
+  }
+
+  & :is(input, textarea):focus,
+  & :is(input, textarea):focus-visible {
+    outline: none;
   }
 }
 
@@ -1430,11 +1461,6 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     outline: none;
     box-shadow: var(--ring-focus);
   }
-
-  input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]):focus-visible,
-  textarea:focus-visible {
-    outline: none;
-  }
 }
 
 @layer utilities {
@@ -1458,6 +1484,9 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     input:focus-visible,
     textarea:focus-visible,
     select:focus-visible,
+    .gp-focus-ring:focus-visible,
+    .gp-focus-within-field:focus-within,
+    .gp-field:focus-within,
     .gp-focus-flash:focus-visible {
       outline: 2px solid Highlight;
       outline-offset: 2px;
