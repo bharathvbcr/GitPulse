@@ -13,11 +13,16 @@
  */
 
 import {
+  assertCleanSignedAgentLifecycle,
   assertCleanSignedApprovalDecision,
   assertCleanSignedSteeringConfirm,
+  type AgentLifecycleReq,
+  type AgentLifecycleResp,
   type ApprovalResolvedEvent,
   type ApprovalTicket,
   type ControlPlaneEvent,
+  type SessionDiffReq,
+  type SessionDiffResp,
   type SessionSnapshot,
   type SignedApprovalDecision,
   type SteeringConfirmReq,
@@ -103,6 +108,8 @@ export interface ControlPlaneClientCallbacks {
     session_key: string;
     expired_at: number;
   }) => void;
+  onSessionDiffResp?: (resp: SessionDiffResp) => void;
+  onAgentLifecycleResp?: (resp: AgentLifecycleResp) => void;
   onRevoked?: (reason: string) => void;
 }
 
@@ -276,6 +283,9 @@ export class ControlPlaneClient {
     if (event.type === "steering_confirm_req" && event.req.signed !== undefined) {
       assertCleanSignedSteeringConfirm(event.req.signed);
     }
+    if (event.type === "agent_lifecycle_req") {
+      assertCleanSignedAgentLifecycle(event.req.signed);
+    }
     this.ws.send(JSON.stringify(event));
   }
 
@@ -293,6 +303,17 @@ export class ControlPlaneClient {
   /** Step 2 of two-step confirm steering. */
   public sendSteeringConfirm(req: SteeringConfirmReq): void {
     this.sendEvent({ type: "steering_confirm_req", req });
+  }
+
+  /** Requests bounded read-only diff hunks for a session from the host. */
+  public sendSessionDiffReq(req: SessionDiffReq): void {
+    this.sendEvent({ type: "session_diff_req", req });
+  }
+
+  /** Sends a hardware-signed standalone agent lifecycle command (`interrupt`, `stop`, `resume`). */
+  public sendAgentLifecycle(req: AgentLifecycleReq): void {
+    assertCleanSignedAgentLifecycle(req.signed);
+    this.sendEvent({ type: "agent_lifecycle_req", req });
   }
 
   /** Requests a fresh authoritative `inbox_snapshot` from the host. */
@@ -372,6 +393,25 @@ export class ControlPlaneClient {
           session_key: event.session_key,
           expired_at: event.expired_at,
         });
+        break;
+      }
+      case "session_diff_resp": {
+        this.callbacks.onSessionDiffResp?.(event.resp);
+        break;
+      }
+      case "agent_lifecycle_resp": {
+        if (event.resp.status === "applied") {
+          const existing = this.sessions.get(event.resp.session_key);
+          if (existing) {
+            this.sessions.set(event.resp.session_key, {
+              ...existing,
+              presence: event.resp.presence ?? existing.presence,
+              fully_idle: event.resp.fully_idle ?? existing.fully_idle,
+              updated_at_ms: event.resp.updated_at_ms,
+            });
+          }
+        }
+        this.callbacks.onAgentLifecycleResp?.(event.resp);
         break;
       }
       case "cursor_gap": {
@@ -486,4 +526,11 @@ export class ControlPlaneClient {
   }
 }
 
-export type { SteeringPreviewResp, SteeringConfirmResp };
+export type {
+  SteeringPreviewResp,
+  SteeringConfirmResp,
+  SessionDiffReq,
+  SessionDiffResp,
+  AgentLifecycleReq,
+  AgentLifecycleResp,
+};

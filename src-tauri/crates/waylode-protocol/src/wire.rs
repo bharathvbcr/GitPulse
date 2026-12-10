@@ -36,6 +36,21 @@ pub const MAX_PTY_FRAME_BYTES: usize = 16 * 1024;
 /// Maximum total size of an encrypted `preview_ct` blob for APNs/FCM NSE wake pushes (2 KiB, Opus R8).
 pub const MAX_PREVIEW_CT_BYTES: usize = 2048;
 
+/// Maximum serialized byte budget for a single session's [`WorkspaceSummary`] (4 KiB).
+pub const MAX_WORKSPACE_SUMMARY_BYTES: usize = 4 * 1024;
+
+/// Maximum number of top modified file summaries carried in a [`WorkspaceSummary`].
+pub const MAX_WORKSPACE_TOP_FILES: usize = 12;
+
+/// Maximum number of impacted files or affected tests carried in a compact [`BlastRadiusSummary`].
+pub const MAX_BLAST_RADIUS_ITEMS: usize = 8;
+
+/// Maximum serialized byte budget for a [`SessionDiffResp`] payload (48 KiB, safely under [`MAX_CONTROL_FRAME_BYTES`]).
+pub const MAX_SESSION_DIFF_RESP_BYTES: usize = 48 * 1024;
+
+/// Maximum plaintext byte budget for an [`ControlPlaneEvent::InboxSnapshot`] frame (60 KiB, leaving headroom for Noise AEAD overhead within [`MAX_CONTROL_FRAME_BYTES`]).
+pub const MAX_INBOX_SNAPSHOT_PLAINTEXT_BYTES: usize = 60 * 1024;
+
 /// Traffic class carried by an opaque `GPTF` v1 [`OuterFrame`].
 ///
 /// Visible to `gitpulse-relay` strictly for ring-buffer retention and rate-limiting:
@@ -168,6 +183,207 @@ pub struct SubagentSummary {
     pub started_at_ms: i64,
     /// Unix epoch milliseconds of the last observed event.
     pub updated_at_ms: i64,
+    /// Whether this sub-agent's attention stream is actively observed by host probes.
+    /// `Some(false)` indicates unobserved sub-agent attention (surfaces in the `"gaps"` filter).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_observed: Option<bool>,
+}
+
+/// Compact summary of a single dirty file in a session's working tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFileSummary {
+    /// Repository-relative POSIX path.
+    pub path: String,
+    /// Short Git status code (e.g. `"M"`, `"A"`, `"D"`, `"??"`).
+    pub status_code: String,
+    /// Added line count.
+    #[serde(default)]
+    pub additions: u32,
+    /// Deleted line count.
+    #[serde(default)]
+    pub deletions: u32,
+    /// True when the file has staged changes in the index.
+    #[serde(default)]
+    pub staged: bool,
+}
+
+/// Compact DevMap blast-radius summary carried inside [`WorkspaceSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlastRadiusSummary {
+    /// Primary modified symbol or module analyzed for blast radius.
+    pub target_symbol: String,
+    /// Bounded list of impacted repository-relative file paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub impacted_files: Vec<String>,
+    /// Number of direct callers referencing `target_symbol`.
+    #[serde(default)]
+    pub direct_callers: u32,
+    /// Bounded list of affected test identifiers or paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub affected_tests: Vec<String>,
+    /// Count of changed lines not attributed to a known symbol.
+    #[serde(default)]
+    pub unattributed_count: u32,
+    /// True when the graph walk did not complete.
+    #[serde(default)]
+    pub walk_incomplete: bool,
+    /// True when results were truncated to stay within budget.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Strictly size-bounded workspace diff & blast-radius summary carried in [`SessionSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSummary {
+    /// Total dirty files measured in the worktree.
+    pub total_dirty_files: u32,
+    /// Number of files with staged changes.
+    #[serde(default)]
+    pub staged_files: u32,
+    /// Number of files with unstaged tracked modifications.
+    #[serde(default)]
+    pub unstaged_files: u32,
+    /// Number of untracked files.
+    #[serde(default)]
+    pub untracked_files: u32,
+    /// Bounded top modified file paths (sorted by churn/priority).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_files: Vec<WorkspaceFileSummary>,
+    /// True when `top_files` or nested fields were trimmed to enforce the per-session byte budget.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Optional compact DevMap blast-radius summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blast_radius: Option<BlastRadiusSummary>,
+}
+
+impl WorkspaceSummary {
+    /// Enforces the strict per-session byte budget (`<= max_bytes`, default [`MAX_WORKSPACE_SUMMARY_BYTES`]).
+    ///
+    /// Progressively trims `top_files`, `blast_radius` lists, and long paths so a single session
+    /// can never bloat [`ControlPlaneEvent::InboxSnapshot`] past [`MAX_CONTROL_FRAME_BYTES`].
+    pub fn enforce_budget(&mut self, max_bytes: usize) {
+        const MAX_PATH_BYTES: usize = 160;
+        const MAX_SYMBOL_BYTES: usize = 128;
+
+        if self.top_files.len() > MAX_WORKSPACE_TOP_FILES {
+            self.top_files.truncate(MAX_WORKSPACE_TOP_FILES);
+            self.truncated = true;
+        }
+        for file in &mut self.top_files {
+            if truncate_utf8_in_place(&mut file.path, MAX_PATH_BYTES) {
+                self.truncated = true;
+            }
+        }
+        if let Some(br) = &mut self.blast_radius {
+            if truncate_utf8_in_place(&mut br.target_symbol, MAX_SYMBOL_BYTES) {
+                br.truncated = true;
+                self.truncated = true;
+            }
+            if br.impacted_files.len() > MAX_BLAST_RADIUS_ITEMS {
+                br.impacted_files.truncate(MAX_BLAST_RADIUS_ITEMS);
+                br.truncated = true;
+                self.truncated = true;
+            }
+            for p in &mut br.impacted_files {
+                if truncate_utf8_in_place(p, MAX_PATH_BYTES) {
+                    br.truncated = true;
+                    self.truncated = true;
+                }
+            }
+            if br.affected_tests.len() > MAX_BLAST_RADIUS_ITEMS {
+                br.affected_tests.truncate(MAX_BLAST_RADIUS_ITEMS);
+                br.truncated = true;
+                self.truncated = true;
+            }
+            for t in &mut br.affected_tests {
+                if truncate_utf8_in_place(t, MAX_PATH_BYTES) {
+                    br.truncated = true;
+                    self.truncated = true;
+                }
+            }
+        }
+
+        // Iteratively shed detail until serialized JSON fits within `max_bytes`.
+        while serde_json::to_vec(self)
+            .map(|b| b.len() > max_bytes)
+            .unwrap_or(true)
+        {
+            if !self.top_files.is_empty() {
+                self.top_files.pop();
+                self.truncated = true;
+                continue;
+            }
+            if let Some(br) = &mut self.blast_radius {
+                if !br.affected_tests.is_empty() {
+                    br.affected_tests.pop();
+                    br.truncated = true;
+                    self.truncated = true;
+                    continue;
+                }
+                if !br.impacted_files.is_empty() {
+                    br.impacted_files.pop();
+                    br.truncated = true;
+                    self.truncated = true;
+                    continue;
+                }
+                self.blast_radius = None;
+                self.truncated = true;
+                continue;
+            }
+            break;
+        }
+    }
+}
+
+fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) -> bool {
+    if s.len() <= max_bytes {
+        return false;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    true
+}
+
+/// Bounds `workspace_summary` payloads across a list of [`SessionSnapshot`]s so that the
+/// resulting [`ControlPlaneEvent::InboxSnapshot`] never exceeds [`MAX_INBOX_SNAPSHOT_PLAINTEXT_BYTES`].
+pub fn bound_inbox_snapshot_sessions(sessions: &mut [SessionSnapshot]) {
+    if sessions.is_empty() {
+        return;
+    }
+    let per_session_budget = (MAX_INBOX_SNAPSHOT_PLAINTEXT_BYTES / 2 / sessions.len())
+        .clamp(256, MAX_WORKSPACE_SUMMARY_BYTES);
+    for session in sessions.iter_mut() {
+        if let Some(summary) = &mut session.workspace_summary {
+            summary.enforce_budget(per_session_budget);
+        }
+    }
+    // Final pass: if total serialized sessions still exceed the snapshot plaintext budget,
+    // strip `top_files` and `blast_radius` from summaries while keeping counts intact.
+    let exceeds = |items: &[SessionSnapshot]| {
+        serde_json::to_vec(items)
+            .map(|b| b.len() > MAX_INBOX_SNAPSHOT_PLAINTEXT_BYTES)
+            .unwrap_or(true)
+    };
+    if exceeds(sessions) {
+        for session in sessions.iter_mut() {
+            if let Some(summary) = &mut session.workspace_summary {
+                if !summary.top_files.is_empty() || summary.blast_radius.is_some() {
+                    summary.top_files.clear();
+                    summary.blast_radius = None;
+                    summary.truncated = true;
+                }
+            }
+        }
+    }
+    if exceeds(sessions) {
+        for session in sessions.iter_mut() {
+            session.workspace_summary = None;
+        }
+    }
 }
 
 /// Wire summary of an agent session in `inbox_snapshot` / `session_delta`.
@@ -213,6 +429,9 @@ pub struct SessionSnapshot {
     /// Dirty file count if measured (`None` = unmeasured, never treated as 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dirty_files: Option<u32>,
+    /// Strictly size-bounded workspace diff & blast-radius summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_summary: Option<WorkspaceSummary>,
     /// Unix epoch milliseconds of the snapshot/update.
     pub updated_at_ms: i64,
 }
@@ -488,6 +707,178 @@ pub struct SteeringConfirmResp {
     pub reason: Option<String>,
 }
 
+/// Unified diff hunks for a single changed file returned by [`SessionDiffResp`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffHunkFile {
+    /// Repository-relative POSIX path.
+    pub path: String,
+    /// Added line count.
+    #[serde(default)]
+    pub additions: u32,
+    /// Deleted line count.
+    #[serde(default)]
+    pub deletions: u32,
+    /// Unified diff text for this file (may be truncated to respect frame byte budgets).
+    pub unified_diff: String,
+    /// True when this file's diff was truncated to fit within the byte budget.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Read-only on-demand request to fetch unified diff hunks for a session's worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDiffReq {
+    /// Client-generated correlation identifier.
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Optional single repository-relative file path to inspect. When `None`, fetches a bounded page of dirty files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    /// True to inspect staged (`--cached`) diff; false for unstaged worktree diff.
+    #[serde(default)]
+    pub staged: bool,
+    /// True to ignore whitespace changes (`-w`).
+    #[serde(default)]
+    pub ignore_whitespace: bool,
+    /// Zero-based file pagination offset when `file_path` is `None`.
+    #[serde(default)]
+    pub page_offset: u32,
+    /// Optional client-requested maximum byte budget (clamped on host to [`MAX_SESSION_DIFF_RESP_BYTES`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u32>,
+}
+
+/// Host response to [`SessionDiffReq`] containing bounded read-only unified diff hunks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDiffResp {
+    /// Correlation identifier echoing [`SessionDiffReq::request_id`].
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Bounded list of unified diff files for this request/page.
+    #[serde(default)]
+    pub files: Vec<DiffHunkFile>,
+    /// Total dirty files available in the session worktree.
+    #[serde(default)]
+    pub total_files: u32,
+    /// Echoed pagination offset.
+    #[serde(default)]
+    pub page_offset: u32,
+    /// True when additional files remain beyond this page.
+    #[serde(default)]
+    pub has_more: bool,
+    /// True when one or more diffs were truncated to stay under [`MAX_SESSION_DIFF_RESP_BYTES`].
+    #[serde(default)]
+    pub truncated: bool,
+    /// Optional human-readable truncation reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_reason: Option<String>,
+    /// Optional error string when the read-only diff could not be produced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Standalone remote agent lifecycle action permitted without a pending approval ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentLifecycleAction {
+    /// Interrupt the agent's active turn while keeping the session alive.
+    Interrupt,
+    /// Stop/terminate the running agent process or runner session.
+    Stop,
+    /// Resume/wake a paused or idle session when supported by the harness.
+    Resume,
+}
+
+impl AgentLifecycleAction {
+    /// Canonical lowercase snake_case wire representation used in signing bytes.
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Interrupt => "interrupt",
+            Self::Stop => "stop",
+            Self::Resume => "resume",
+        }
+    }
+}
+
+/// Hardware P-256 signed standalone agent lifecycle command.
+///
+/// Uses `#[serde(deny_unknown_fields)]` so smuggling extra keys fails closed at deserialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedAgentLifecycle {
+    /// Target host device identifier.
+    pub host_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Idempotent client request identifier matching [`AgentLifecycleReq::request_id`].
+    pub request_id: String,
+    /// Requested lifecycle action (`interrupt`, `stop`, or `resume`).
+    pub action: AgentLifecycleAction,
+    /// Fresh per-request nonce to prevent replay.
+    pub nonce: String,
+    /// Unix epoch seconds when signed.
+    pub issued_at: i64,
+    /// Unix epoch seconds after which the signed request expires.
+    pub expires_at: i64,
+    /// Mobile signer device identifier (must match verified [`DeviceCertificate`]).
+    pub device_id: String,
+    /// Standard base64-encoded ASN.1 DER ECDSA-P256-SHA256 signature from hardware key.
+    pub sig_p256_der_b64: String,
+}
+
+/// Hardware-signed request to interrupt, stop, or resume a host agent session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLifecycleReq {
+    /// Idempotent client request identifier.
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Requested lifecycle action.
+    pub action: AgentLifecycleAction,
+    /// Mandatory hardware P-256 signature binding `(host_id, session_key, request_id, action)`.
+    pub signed: SignedAgentLifecycle,
+}
+
+/// Result status of an [`AgentLifecycleReq`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentLifecycleStatus {
+    /// Lifecycle action was applied on the host.
+    Applied,
+    /// Target session harness does not support this lifecycle action (e.g. idle resume on Antigravity).
+    Unsupported,
+    /// Target session was not found or already exited.
+    NotFound,
+    /// Request failed cryptographic, revocation, replay, or policy verification.
+    Rejected,
+}
+
+/// Host response to [`AgentLifecycleReq`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLifecycleResp {
+    /// Echoed idempotent request identifier.
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Echoed lifecycle action.
+    pub action: AgentLifecycleAction,
+    /// Resulting execution status.
+    pub status: AgentLifecycleStatus,
+    /// Updated session presence state after applying the action, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence: Option<String>,
+    /// Updated `fully_idle` flag after applying the action, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fully_idle: Option<bool>,
+    /// Human-readable confirmation or error reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Unix epoch milliseconds when the host completed the lifecycle request.
+    pub updated_at_ms: i64,
+}
+
 /// Device category enrolled in a [`DeviceCertificate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -553,6 +944,7 @@ pub struct SignedRevocationList {
 /// Inner E2EE control-plane event / RPC envelope carried inside Noise `IK` ciphertext.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum ControlPlaneEvent {
     /// Full state snapshot re-announcing every session and open approval ticket (Opus R6).
     InboxSnapshot {
@@ -709,6 +1101,26 @@ pub enum ControlPlaneEvent {
     RevocationListUpdate {
         /// Signed revocation list.
         list: SignedRevocationList,
+    },
+    /// Read-only on-demand request for unified diff hunks in a session's worktree.
+    SessionDiffReq {
+        /// Diff request parameters.
+        req: SessionDiffReq,
+    },
+    /// Bounded read-only unified diff response for a session's worktree.
+    SessionDiffResp {
+        /// Diff response payload.
+        resp: SessionDiffResp,
+    },
+    /// Hardware-signed standalone agent lifecycle request (`interrupt`, `stop`, `resume`).
+    AgentLifecycleReq {
+        /// Lifecycle request payload.
+        req: AgentLifecycleReq,
+    },
+    /// Host response to a standalone agent lifecycle request.
+    AgentLifecycleResp {
+        /// Lifecycle response payload.
+        resp: AgentLifecycleResp,
     },
     /// Application-level keepalive ping.
     Ping {

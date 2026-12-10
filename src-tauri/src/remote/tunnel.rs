@@ -24,14 +24,18 @@ pub use waylode_protocol::canonical::{
     derive_pairing_safety_code, derive_pairing_safety_code_b64, steering_text_sha256_hex,
 };
 pub use waylode_protocol::crypto::{
-    seal_preview, sign_relay_request, verify_approval_decision, verify_steering_confirm,
+    seal_preview, sign_relay_request, verify_agent_lifecycle, verify_approval_decision,
+    verify_steering_confirm,
     EpochHandshakeReplayGuard, NoiseHandshake, RelayAuthHeaders, RevocationPolicy, TunnelSession,
     DEVICE_HEADER, NOISE_PARAMS, REPLAY_WINDOW_SIZE, SIGNATURE_HEADER, TIMESTAMP_HEADER,
 };
 pub use waylode_protocol::wire::{
-    ApprovalChannel, ApprovalDecisionKind, ApprovalOutcome, ApprovalResolvedEvent, ApprovalTicket,
-    CapabilitySet, ControlPlaneEvent, DeviceCertificate, FrameClass, OuterFrame, SessionSnapshot,
-    SignedApprovalDecision, SignedSteeringConfirm, SubagentSummary, WakePushFrame, WakePushKind,
+    bound_inbox_snapshot_sessions, AgentLifecycleAction, AgentLifecycleReq, AgentLifecycleResp,
+    AgentLifecycleStatus, ApprovalChannel, ApprovalDecisionKind, ApprovalOutcome,
+    ApprovalResolvedEvent, ApprovalTicket, BlastRadiusSummary, CapabilitySet, ControlPlaneEvent,
+    DeviceCertificate, DiffHunkFile, FrameClass, OuterFrame, SessionDiffReq, SessionDiffResp,
+    SessionSnapshot, SignedAgentLifecycle, SignedApprovalDecision, SignedSteeringConfirm,
+    SubagentSummary, WakePushFrame, WakePushKind, WorkspaceFileSummary, WorkspaceSummary,
     GPTF_VERSION, MAX_CONTROL_FRAME_BYTES, MAX_PREVIEW_CT_BYTES, MAX_PTY_FRAME_BYTES,
 };
 use waylode_protocol::ProtocolError;
@@ -1461,7 +1465,8 @@ where
     E: std::fmt::Display,
 {
     let open_approvals = snapshot_provider.open_approvals();
-    let sessions = snapshot_provider.sessions();
+    let mut sessions = snapshot_provider.sessions();
+    bound_inbox_snapshot_sessions(&mut sessions);
     let frames = {
         let mut mgr = noise_mgr
             .lock()

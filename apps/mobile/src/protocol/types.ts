@@ -1,19 +1,25 @@
 import {
+  assertValidSignedAgentLifecycle,
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
+  type AgentLifecycleAction,
   type ApprovalDecisionKind,
   type DevicePublicKeys,
+  type SignedAgentLifecycle,
   type SignedApprovalDecision,
   type SignedSteeringConfirm,
 } from "@waylode/crypto";
 import { derivePairingSafetyCode } from "./safetyCode";
 
 export {
+  assertValidSignedAgentLifecycle,
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
   derivePairingSafetyCode,
+  type AgentLifecycleAction,
   type ApprovalDecisionKind,
   type DevicePublicKeys,
+  type SignedAgentLifecycle,
   type SignedApprovalDecision,
   type SignedSteeringConfirm,
 };
@@ -90,11 +96,30 @@ export interface BlastRadiusSummary {
   readonly truncated: boolean;
 }
 
+export interface WorkspaceFileSummary {
+  readonly path: string;
+  readonly status_code: string;
+  readonly additions: number;
+  readonly deletions: number;
+  readonly staged: boolean;
+}
+
+export interface WorkspaceSummary {
+  readonly total_dirty_files: number;
+  readonly staged_files: number;
+  readonly unstaged_files: number;
+  readonly untracked_files: number;
+  readonly top_files: readonly WorkspaceFileSummary[];
+  readonly truncated: boolean;
+  readonly blast_radius?: BlastRadiusSummary;
+}
+
 export interface DiffHunkFile {
   readonly path: string;
   readonly additions: number;
   readonly deletions: number;
   readonly unified_diff: string;
+  readonly truncated?: boolean;
 }
 
 /** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `SessionSnapshot` (board #18). */
@@ -107,7 +132,7 @@ export interface SessionSnapshot {
   readonly branch?: string;
   readonly harness: HarnessKind;
   readonly title: string;
-  readonly presence: "running" | "idle" | "parked" | "waiting_approval" | string;
+  readonly presence: "running" | "idle" | "parked" | "waiting_approval" | "exited" | string;
   readonly fully_idle: boolean;
   readonly provider_session_id?: string;
   readonly attention?: string;
@@ -116,6 +141,7 @@ export interface SessionSnapshot {
   readonly active_subagents: readonly SubagentSummary[];
   readonly pending_approval_ids: readonly string[];
   readonly dirty_files?: number;
+  readonly workspace_summary?: WorkspaceSummary;
   readonly updated_at_ms: number;
   // Optional mobile detail enrichments hydrated on session detail view
   readonly blast_radius?: BlastRadiusSummary;
@@ -204,6 +230,48 @@ export interface SteeringConfirmResp {
   readonly route_used?: string;
   readonly expires_at?: number;
   readonly reason?: string;
+}
+
+export interface SessionDiffReq {
+  readonly request_id: string;
+  readonly session_key: string;
+  readonly file_path?: string;
+  readonly staged?: boolean;
+  readonly ignore_whitespace?: boolean;
+  readonly page_offset?: number;
+  readonly max_bytes?: number;
+}
+
+export interface SessionDiffResp {
+  readonly request_id: string;
+  readonly session_key: string;
+  readonly files: readonly DiffHunkFile[];
+  readonly total_files: number;
+  readonly page_offset: number;
+  readonly has_more: boolean;
+  readonly truncated: boolean;
+  readonly truncation_reason?: string;
+  readonly error?: string;
+}
+
+export interface AgentLifecycleReq {
+  readonly request_id: string;
+  readonly session_key: string;
+  readonly action: AgentLifecycleAction;
+  readonly signed: SignedAgentLifecycle;
+}
+
+export type AgentLifecycleStatus = "applied" | "unsupported" | "not_found" | "rejected";
+
+export interface AgentLifecycleResp {
+  readonly request_id: string;
+  readonly session_key: string;
+  readonly action: AgentLifecycleAction;
+  readonly status: AgentLifecycleStatus;
+  readonly presence?: string;
+  readonly fully_idle?: boolean;
+  readonly reason?: string;
+  readonly updated_at_ms: number;
 }
 
 export interface PtyConsentGrant {
@@ -455,6 +523,22 @@ export type ControlPlaneEvent =
       readonly type: "revocation_list_update";
       readonly revocation_list: SignedRevocationList;
     }
+  | {
+      readonly type: "session_diff_req";
+      readonly req: SessionDiffReq;
+    }
+  | {
+      readonly type: "session_diff_resp";
+      readonly resp: SessionDiffResp;
+    }
+  | {
+      readonly type: "agent_lifecycle_req";
+      readonly req: AgentLifecycleReq;
+    }
+  | {
+      readonly type: "agent_lifecycle_resp";
+      readonly resp: AgentLifecycleResp;
+    }
   | { readonly type: "ping"; readonly ts_ms: number }
   | { readonly type: "pong"; readonly ts_ms: number };
 
@@ -555,6 +639,50 @@ export function deriveCapabilityBadges(session: SessionSnapshot): CapabilityBadg
   }
 
   return badges;
+}
+
+export type InboxFilter = "all" | "approvals" | "attention" | "gaps" | HarnessKind;
+
+/**
+ * Filters inbox sessions according to the active filter chip.
+ * For `"gaps"`, returns ONLY sessions affected by active probe gaps (matching `repo_path`
+ * or `worktree_path`) or carrying a sub-agent with `attention_observed === false`.
+ */
+export function filterInboxSessions(
+  sessions: readonly SessionSnapshot[],
+  probeGaps: readonly ProbeGap[],
+  filter: InboxFilter,
+): readonly SessionSnapshot[] {
+  if (filter === "all") return sessions;
+  if (filter === "gaps") {
+    const gapPaths = new Set(probeGaps.map((g) => g.repo_path));
+    return sessions.filter(
+      (s) =>
+        gapPaths.has(s.repo_path) ||
+        gapPaths.has(s.worktree_path) ||
+        s.active_subagents.some((sub) => sub.attention_observed === false),
+    );
+  }
+  if (filter === "approvals") {
+    return sessions.filter((s) => s.pending_approval_ids.length > 0);
+  }
+  if (filter === "attention") {
+    return sessions.filter(
+      (s) => Boolean(s.attention) || s.pending_approval_ids.length > 0,
+    );
+  }
+  return sessions.filter((s) => s.harness === filter);
+}
+
+/**
+ * Returns the measured dirty file count for a session (`undefined` when unmeasured,
+ * never coerced to `0`).
+ */
+export function getSessionDirtyFileCount(session: SessionSnapshot): number | undefined {
+  if (session.workspace_summary !== undefined) {
+    return session.workspace_summary.total_dirty_files;
+  }
+  return session.dirty_files;
 }
 
 /** A pairing QR is single-use and short-lived: reject anything valid for longer. */

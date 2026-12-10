@@ -24,6 +24,7 @@ export default function RootLayout() {
           />
           <Stack.Screen name="sessions/[key]" options={{ title: "Session Detail" }} />
           <Stack.Screen name="sessions/[key]/diff" options={{ title: "Uncommitted Diff" }} />
+          <Stack.Screen name="diff/[sessionKey]" options={{ title: "Diff Hunks" }} />
           <Stack.Screen name="pair" options={{ title: "QR Pairing & Devices" }} />
           <Stack.Screen
             name="pty/[sessionKey]"

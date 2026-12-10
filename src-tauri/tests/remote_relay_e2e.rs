@@ -1173,6 +1173,7 @@ async fn live_relay_free_gate_pro_noise_ik_approvals_steering_and_4003_revocatio
         active_subagents: Vec::new(),
         pending_approval_ids: vec![wire_ticket.ticket_id.clone()],
         dirty_files: Some(1),
+        workspace_summary: None,
         updated_at_ms: now_unix_ms(),
     };
 

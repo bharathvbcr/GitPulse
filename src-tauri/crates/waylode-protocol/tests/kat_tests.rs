@@ -1088,9 +1088,11 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
                     label: Some("protocol-builder".to_string()),
                     started_at_ms: 1_800_000_000_000,
                     updated_at_ms: 1_800_000_005_000,
+                    attention_observed: None,
                 }],
                 pending_approval_ids: vec![],
                 dirty_files: Some(3),
+                workspace_summary: None,
                 updated_at_ms: 1_800_000_005_000,
             }],
             open_approvals: vec![ApprovalTicket {
@@ -1457,4 +1459,275 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
     )
     .unwrap();
     assert_eq!(re_signed, signed_steer);
+}
+
+#[test]
+fn kat_workspace_summary_and_inbox_snapshot_enforce_byte_budgets() {
+    use waylode_protocol::wire::{
+        bound_inbox_snapshot_sessions, ApprovalChannel, BlastRadiusSummary, CapabilitySet,
+        ControlPlaneEvent, SessionSnapshot, SubagentSummary, WorkspaceFileSummary,
+        WorkspaceSummary, MAX_CONTROL_FRAME_BYTES, MAX_INBOX_SNAPSHOT_PLAINTEXT_BYTES,
+        MAX_WORKSPACE_SUMMARY_BYTES,
+    };
+
+    let mut huge_summary = WorkspaceSummary {
+        total_dirty_files: 80,
+        staged_files: 10,
+        unstaged_files: 50,
+        untracked_files: 20,
+        top_files: (0..80)
+            .map(|i| WorkspaceFileSummary {
+                path: format!("src/very/deep/nested/module_{i}/subpath/component_file_{i}.rs"),
+                status_code: "M".to_string(),
+                additions: 120 + i,
+                deletions: 40 + i,
+                staged: i % 2 == 0,
+            })
+            .collect(),
+        truncated: false,
+        blast_radius: Some(BlastRadiusSummary {
+            target_symbol: "waylode::remote::tunnel::run_host_tunnel_once".to_string(),
+            impacted_files: (0..30)
+                .map(|i| format!("src-tauri/src/remote/impacted_file_{i}.rs"))
+                .collect(),
+            direct_callers: 14,
+            affected_tests: (0..30)
+                .map(|i| format!("remote::tests::affected_test_case_{i}"))
+                .collect(),
+            unattributed_count: 3,
+            walk_incomplete: false,
+            truncated: false,
+        }),
+    };
+
+    huge_summary.enforce_budget(MAX_WORKSPACE_SUMMARY_BYTES);
+    let encoded = serde_json::to_vec(&huge_summary).unwrap();
+    assert!(
+        encoded.len() <= MAX_WORKSPACE_SUMMARY_BYTES,
+        "summary {} bytes > {}",
+        encoded.len(),
+        MAX_WORKSPACE_SUMMARY_BYTES
+    );
+    assert!(huge_summary.truncated);
+
+    // 40 sessions with full workspace summaries must still fit under MAX_CONTROL_FRAME_BYTES.
+    let mut sessions: Vec<SessionSnapshot> = (0..40)
+        .map(|i| SessionSnapshot {
+            session_key: format!("claude:repo:{i}"),
+            repo_path: format!("/Users/dev/repos/project-{i}"),
+            repo_label: format!("project-{i}"),
+            worktree_path: format!("/Users/dev/repos/project-{i}"),
+            branch: Some("feat/snapshot-diffs".to_string()),
+            harness: "claude".to_string(),
+            title: format!("Session {i}"),
+            presence: "live".to_string(),
+            fully_idle: false,
+            provider_session_id: None,
+            attention: None,
+            attention_detail: None,
+            capabilities: CapabilitySet {
+                harness: "claude".to_string(),
+                approval_channel: ApprovalChannel::PresenceGatedHook,
+                supports_remote_approval: true,
+                supports_active_steering: true,
+                supports_idle_wake: true,
+                ungated: false,
+                queued_steering_ttl_sec: None,
+                pty_input_enabled: false,
+            },
+            active_subagents: vec![SubagentSummary {
+                agent_id: format!("sub-{i}"),
+                parent_session_id: format!("claude:repo:{i}"),
+                kind: "worker".to_string(),
+                status: "running".to_string(),
+                label: Some("diff worker".to_string()),
+                started_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_001_000,
+                attention_observed: Some(i % 2 == 0),
+            }],
+            pending_approval_ids: vec![],
+            dirty_files: Some(80),
+            workspace_summary: Some(huge_summary.clone()),
+            updated_at_ms: 1_700_000_002_000,
+        })
+        .collect();
+
+    bound_inbox_snapshot_sessions(&mut sessions);
+
+    let snapshot = ControlPlaneEvent::InboxSnapshot {
+        host_id: "dev_host_01".to_string(),
+        host_epoch: 7,
+        seq: 99,
+        sessions,
+        open_approvals: vec![],
+        generated_at_ms: 1_700_000_003_000,
+    };
+    let snapshot_bytes = serde_json::to_vec(&snapshot).unwrap();
+    assert!(
+        snapshot_bytes.len() <= MAX_INBOX_SNAPSHOT_PLAINTEXT_BYTES + 256,
+        "bounded inbox_snapshot {} bytes exceeded target",
+        snapshot_bytes.len()
+    );
+    assert!(
+        snapshot_bytes.len() < MAX_CONTROL_FRAME_BYTES,
+        "inbox_snapshot {} bytes must stay strictly below MAX_CONTROL_FRAME_BYTES ({})",
+        snapshot_bytes.len(),
+        MAX_CONTROL_FRAME_BYTES
+    );
+}
+
+#[test]
+fn kat_p256_agent_lifecycle_verify_and_session_diff_roundtrip() {
+    use waylode_protocol::crypto::{sign_agent_lifecycle_software, verify_agent_lifecycle};
+    use waylode_protocol::wire::{
+        AgentLifecycleAction, AgentLifecycleReq, AgentLifecycleResp, AgentLifecycleStatus,
+        ControlPlaneEvent, DiffHunkFile, SessionDiffReq, SessionDiffResp, SignedAgentLifecycle,
+    };
+
+    let (identity_pub, _host_cert, mobile_cert) = fixture_certs();
+    let rev_list =
+        issue_revocation_list(&IDENTITY_SEED, 1, NOW - 60, NOW + 3600, vec![]).expect("rev list");
+
+    let signed = sign_agent_lifecycle_software(
+        &MOBILE_P256_SECRET,
+        &mobile_cert.device_id,
+        "dev_host_01",
+        "claude:repo:1",
+        "req-stop-1",
+        AgentLifecycleAction::Stop,
+        "nonce-stop-01",
+        NOW,
+        NOW + 300,
+    )
+    .expect("sign lifecycle");
+
+    // Valid P-256 signature verifies.
+    let verified = verify_agent_lifecycle(
+        &signed,
+        &mobile_cert,
+        &identity_pub,
+        "dev_host_01",
+        "claude:repo:1",
+        "req-stop-1",
+        AgentLifecycleAction::Stop,
+        RevocationPolicy::Enforced {
+            list: &rev_list,
+            min_version: 1,
+        },
+        NOW,
+    )
+    .expect("verify lifecycle");
+    assert_eq!(verified, AgentLifecycleAction::Stop);
+
+    // Action tamper fails closed with BindingMismatch.
+    assert!(matches!(
+        verify_agent_lifecycle(
+            &signed,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "claude:repo:1",
+            "req-stop-1",
+            AgentLifecycleAction::Resume,
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
+            NOW,
+        ),
+        Err(ProtocolError::BindingMismatch(_))
+    ));
+
+    // Revoked device fails closed.
+    let revoked_list = issue_revocation_list(
+        &IDENTITY_SEED,
+        2,
+        NOW - 60,
+        NOW + 3600,
+        vec![mobile_cert.device_id.clone()],
+    )
+    .expect("revoked list");
+    assert!(matches!(
+        verify_agent_lifecycle(
+            &signed,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "claude:repo:1",
+            "req-stop-1",
+            AgentLifecycleAction::Stop,
+            RevocationPolicy::Enforced {
+                list: &revoked_list,
+                min_version: 2,
+            },
+            NOW,
+        ),
+        Err(ProtocolError::Revoked(_))
+    ));
+
+    // Unknown field smuggling fails closed (`#[serde(deny_unknown_fields)]`).
+    let mut raw = serde_json::to_value(&signed).unwrap();
+    raw.as_object_mut()
+        .unwrap()
+        .insert("force_push".to_string(), json!(true));
+    assert!(serde_json::from_value::<SignedAgentLifecycle>(raw).is_err());
+
+    // ControlPlaneEvent round-trip for SessionDiffReq/Resp and AgentLifecycleReq/Resp.
+    let events = vec![
+        ControlPlaneEvent::SessionDiffReq {
+            req: SessionDiffReq {
+                request_id: "diff-1".to_string(),
+                session_key: "claude:repo:1".to_string(),
+                file_path: Some("src/main.rs".to_string()),
+                staged: false,
+                ignore_whitespace: false,
+                page_offset: 0,
+                max_bytes: Some(16_384),
+            },
+        },
+        ControlPlaneEvent::SessionDiffResp {
+            resp: SessionDiffResp {
+                request_id: "diff-1".to_string(),
+                session_key: "claude:repo:1".to_string(),
+                files: vec![DiffHunkFile {
+                    path: "src/main.rs".to_string(),
+                    additions: 2,
+                    deletions: 1,
+                    unified_diff: "@@ -1,1 +1,2 @@\n-old\n+new\n+line\n".to_string(),
+                    truncated: false,
+                }],
+                total_files: 1,
+                page_offset: 0,
+                has_more: false,
+                truncated: false,
+                truncation_reason: None,
+                error: None,
+            },
+        },
+        ControlPlaneEvent::AgentLifecycleReq {
+            req: AgentLifecycleReq {
+                request_id: "req-stop-1".to_string(),
+                session_key: "claude:repo:1".to_string(),
+                action: AgentLifecycleAction::Stop,
+                signed,
+            },
+        },
+        ControlPlaneEvent::AgentLifecycleResp {
+            resp: AgentLifecycleResp {
+                request_id: "req-stop-1".to_string(),
+                session_key: "claude:repo:1".to_string(),
+                action: AgentLifecycleAction::Stop,
+                status: AgentLifecycleStatus::Applied,
+                presence: Some("exited".to_string()),
+                fully_idle: Some(true),
+                reason: Some("Stopped runner session".to_string()),
+                updated_at_ms: 1_700_000_004_000,
+            },
+        },
+    ];
+    for event in events {
+        let json_str = serde_json::to_string(&event).unwrap();
+        let decoded: ControlPlaneEvent = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(decoded, event);
+    }
 }

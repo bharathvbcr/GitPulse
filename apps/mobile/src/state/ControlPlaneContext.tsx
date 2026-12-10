@@ -10,8 +10,10 @@ import {
 } from "react";
 import {
   WaylodeCrypto,
+  type AgentLifecycleAction,
   type DevicePublicKeys,
   type NativeApprovalSheetOutcome,
+  type NativeLifecycleSheetOutcome,
   type NativeSteeringSheetOutcome,
 } from "@waylode/crypto";
 import {
@@ -29,10 +31,13 @@ import {
 } from "../client/relayEnrollment";
 import {
   derivePairingSafetyCode,
+  type AgentLifecycleResp,
   type ApprovalTicket,
   type PairingEnrollmentRequest,
   type PairingEnrollmentResult,
   type PairingQrPayload,
+  type SessionDiffReq,
+  type SessionDiffResp,
   type SessionSnapshot,
   type SignedApprovalDecision,
   type SteeringConfirmReq,
@@ -261,6 +266,14 @@ export interface ControlPlaneContextValue {
   readonly confirmSteering: (req: SteeringConfirmReq) => Promise<SteeringConfirmResp>;
   readonly subscribePtySession: (sessionKey: string, maxSnapshotBytes?: number) => void;
   readonly unlockPtySession: (sessionKey: string, stepUp: SignedApprovalDecision) => void;
+  readonly requestSessionDiff: (req: SessionDiffReq) => Promise<SessionDiffResp>;
+  readonly launchNativeLifecycleSheet: (
+    session: SessionSnapshot,
+    action: AgentLifecycleAction,
+  ) => Promise<{
+    sheet: NativeLifecycleSheetOutcome;
+    resp?: AgentLifecycleResp;
+  }>;
   readonly sendPtyInput: (
     sessionKey: string,
     dataB64: string,
@@ -822,6 +835,32 @@ export function ControlPlaneProvider({
       subscribePtySession: (sessionKey, maxSnapshotBytes) =>
         client.subscribePtySession(sessionKey, maxSnapshotBytes),
       unlockPtySession: (sessionKey, stepUp) => client.unlockPtySession(sessionKey, stepUp),
+      requestSessionDiff: (req) => client.requestSessionDiff(req),
+      async launchNativeLifecycleSheet(
+        session: SessionSnapshot,
+        action: AgentLifecycleAction,
+      ) {
+        const requestId = `life-${action}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const sheet = await WaylodeCrypto.presentLifecycleConfirmSheet({
+          host_id: session.host_id ?? "local-host",
+          session_key: session.session_key,
+          request_id: requestId,
+          action,
+          repo_label: session.repo_label,
+          harness_label: session.harness,
+          session_title: session.title,
+        });
+        if (sheet.status === "signed" && sheet.signed_lifecycle) {
+          const resp = await client.sendAgentLifecycle({
+            request_id: requestId,
+            session_key: session.session_key,
+            action,
+            signed: sheet.signed_lifecycle,
+          });
+          return { sheet, resp };
+        }
+        return { sheet };
+      },
       sendPtyInput: (sessionKey, dataB64, biometricAttestedAtMs) =>
         client.sendPtyInput(sessionKey, dataB64, biometricAttestedAtMs),
       sendPtyResize: (sessionKey, cols, rows, biometricAttestedAtMs) =>

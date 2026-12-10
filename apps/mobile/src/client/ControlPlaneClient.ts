@@ -5,10 +5,13 @@ import {
   WS_CLOSE_REVOKED,
 } from "@waylode/core/client";
 import {
+  assertValidSignedAgentLifecycle,
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
   deriveDevicePairingSafetyCode,
   type ApprovalResolvedEvent,
+  type AgentLifecycleReq,
+  type AgentLifecycleResp,
   type ApprovalTicket,
   type BannerAlert,
   type ControlPlaneEvent,
@@ -20,6 +23,8 @@ import {
   type PendingMutationStatus,
   type ProbeGap,
   type PtyConsentGrant,
+  type SessionDiffReq,
+  type SessionDiffResp,
   type SessionSnapshot,
   type SignedApprovalDecision,
   type SteeringConfirmReq,
@@ -112,6 +117,8 @@ export interface ControlPlaneTransport {
   ): Promise<TResponse>;
   previewSteering?(req: SteeringPreviewReq): Promise<SteeringPreviewResp>;
   confirmSteering?(req: SteeringConfirmReq): Promise<SteeringConfirmResp>;
+  requestSessionDiff?(req: SessionDiffReq): Promise<SessionDiffResp>;
+  sendAgentLifecycle?(req: AgentLifecycleReq): Promise<AgentLifecycleResp>;
   revokeDevice?(deviceId: string): Promise<void>;
   submitPairingEnrollment?(req: PairingEnrollmentRequest): Promise<PairingEnrollmentResult>;
 }
@@ -213,6 +220,8 @@ export class ControlPlaneClient {
       snapshot: { data_b64: string; truncated: boolean; cols?: number; rows?: number },
     ) => void
   >();
+  private pendingDiffRequests = new Map<string, (resp: SessionDiffResp) => void>();
+  private pendingLifecycleRequests = new Map<string, (resp: AgentLifecycleResp) => void>();
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
@@ -627,6 +636,126 @@ export class ControlPlaneClient {
       session_key: sessionKey,
       consent_grant_id: consentGrantId,
       step_up: stepUp,
+    });
+  }
+
+  /**
+   * Fetches read-only unified diff hunks for a session (single file or bounded page)
+   * over the encrypted control-plane tunnel (`session_diff_req` -> `session_diff_resp`).
+   */
+  async requestSessionDiff(req: SessionDiffReq): Promise<SessionDiffResp> {
+    if (!req.request_id || req.request_id.trim().length === 0) {
+      throw new Error("SessionDiffReq requires a non-empty request_id.");
+    }
+    if (this.options.transport.requestSessionDiff) {
+      return this.options.transport.requestSessionDiff(req);
+    }
+    if (!this.tunnel) {
+      const cached = this.state.sessions.find((s) => s.session_key === req.session_key);
+      const cachedFiles = cached?.diff_files ?? [];
+      const filtered = req.file_path
+        ? cachedFiles.filter((f) => f.path === req.file_path)
+        : cachedFiles;
+      return {
+        request_id: req.request_id,
+        session_key: req.session_key,
+        files: filtered,
+        total_files: cachedFiles.length,
+        page_offset: req.page_offset ?? 0,
+        has_more: false,
+        truncated: false,
+        error:
+          filtered.length === 0
+            ? "Host tunnel is disconnected; reconnect to fetch live diff hunks."
+            : undefined,
+      };
+    }
+
+    return new Promise<SessionDiffResp>((resolve) => {
+      const timeout = this.scheduleTimer(() => {
+        if (this.pendingDiffRequests.delete(req.request_id)) {
+          resolve({
+            request_id: req.request_id,
+            session_key: req.session_key,
+            files: [],
+            total_files: 0,
+            page_offset: req.page_offset ?? 0,
+            has_more: false,
+            truncated: false,
+            error: "Timed out waiting for host session_diff_resp.",
+          });
+        }
+      }, 15_000);
+
+      this.pendingDiffRequests.set(req.request_id, (resp) => {
+        this.clearTimer(timeout);
+        resolve(resp);
+      });
+
+      this.sendControlFrame({
+        type: "session_diff_req",
+        req,
+      });
+    });
+  }
+
+  /**
+   * Sends a hardware P-256 signed standalone agent lifecycle command (`interrupt`, `stop`, `resume`)
+   * over the encrypted tunnel and awaits `agent_lifecycle_resp`.
+   */
+  async sendAgentLifecycle(req: AgentLifecycleReq): Promise<AgentLifecycleResp> {
+    if (!req.request_id || req.request_id.trim().length === 0) {
+      throw new Error("AgentLifecycleReq requires an idempotent request_id.");
+    }
+    assertValidSignedAgentLifecycle(req.signed);
+    if (
+      req.signed.request_id !== req.request_id ||
+      req.signed.session_key !== req.session_key ||
+      req.signed.action !== req.action
+    ) {
+      throw new Error(
+        "SECURITY VIOLATION: AgentLifecycleReq fields do not match SignedAgentLifecycle envelope.",
+      );
+    }
+    if (this.options.transport.sendAgentLifecycle) {
+      const resp = await this.options.transport.sendAgentLifecycle(req);
+      this.applyLifecycleRespState(resp);
+      return resp;
+    }
+    if (!this.tunnel) {
+      return {
+        request_id: req.request_id,
+        session_key: req.session_key,
+        action: req.action,
+        status: "rejected",
+        reason: "Host tunnel is disconnected.",
+        updated_at_ms: this.now(),
+      };
+    }
+
+    return new Promise<AgentLifecycleResp>((resolve) => {
+      const timeout = this.scheduleTimer(() => {
+        if (this.pendingLifecycleRequests.delete(req.request_id)) {
+          resolve({
+            request_id: req.request_id,
+            session_key: req.session_key,
+            action: req.action,
+            status: "rejected",
+            reason: "Timed out waiting for host agent_lifecycle_resp.",
+            updated_at_ms: this.now(),
+          });
+        }
+      }, 15_000);
+
+      this.pendingLifecycleRequests.set(req.request_id, (resp) => {
+        this.clearTimer(timeout);
+        resolve(resp);
+      });
+
+      this.sendControlFrame({
+        type: "agent_lifecycle_req",
+        req,
+      });
     });
   }
 
@@ -1138,6 +1267,25 @@ export class ControlPlaneClient {
         break;
       }
 
+      case "session_diff_resp": {
+        const resolver = this.pendingDiffRequests.get(event.resp.request_id);
+        if (resolver) {
+          this.pendingDiffRequests.delete(event.resp.request_id);
+          resolver(event.resp);
+        }
+        break;
+      }
+
+      case "agent_lifecycle_resp": {
+        this.applyLifecycleRespState(event.resp);
+        const resolver = this.pendingLifecycleRequests.get(event.resp.request_id);
+        if (resolver) {
+          this.pendingLifecycleRequests.delete(event.resp.request_id);
+          resolver(event.resp);
+        }
+        break;
+      }
+
       case "ping": {
         // Reply only while a tunnel is live; sendControlFrame fails closed otherwise.
         if (this.tunnel && this.state.connectionState === "connected") {
@@ -1158,6 +1306,8 @@ export class ControlPlaneClient {
 
       case "approval_decide":
       case "snapshot_resync_req":
+      case "session_diff_req":
+      case "agent_lifecycle_req":
       case "pty_subscribe":
       case "pty_unlock_session":
       case "pty_input":
@@ -1427,6 +1577,21 @@ export class ControlPlaneClient {
     if (changed) {
       this.setState({ pendingMutations: nextMutations });
     }
+  }
+
+  private applyLifecycleRespState(resp: AgentLifecycleResp): void {
+    if (resp.status !== "applied") return;
+    const idx = this.state.sessions.findIndex((s) => s.session_key === resp.session_key);
+    if (idx < 0) return;
+    const prev = this.state.sessions[idx];
+    const nextSessions = [...this.state.sessions];
+    nextSessions[idx] = {
+      ...prev,
+      presence: resp.presence ?? prev.presence,
+      fully_idle: resp.fully_idle ?? prev.fully_idle,
+      updated_at_ms: resp.updated_at_ms,
+    };
+    this.setState({ sessions: nextSessions });
   }
 
   private handleRawMessage(raw: string): void {

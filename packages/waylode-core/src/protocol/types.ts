@@ -9,6 +9,11 @@ export const MAX_CERT_TTL_SECS = 30 * 24 * 60 * 60;
 export const MAX_CONTROL_FRAME_BYTES = 64 * 1024;
 export const MAX_PTY_FRAME_BYTES = 16 * 1024;
 export const MAX_PREVIEW_CT_BYTES = 2048;
+export const MAX_WORKSPACE_SUMMARY_BYTES = 4 * 1024;
+export const MAX_WORKSPACE_TOP_FILES = 12;
+export const MAX_BLAST_RADIUS_ITEMS = 8;
+export const MAX_SESSION_DIFF_RESP_BYTES = 48 * 1024;
+export const MAX_INBOX_SNAPSHOT_PLAINTEXT_BYTES = 60 * 1024;
 
 export type FrameClass = "control" | "approval" | "pty";
 
@@ -67,6 +72,35 @@ export interface SubagentSummary {
   label?: string;
   started_at_ms: number;
   updated_at_ms: number;
+  attention_observed?: boolean;
+}
+
+export interface WorkspaceFileSummary {
+  path: string;
+  status_code: string;
+  additions: number;
+  deletions: number;
+  staged: boolean;
+}
+
+export interface BlastRadiusSummary {
+  target_symbol: string;
+  impacted_files: string[];
+  direct_callers: number;
+  affected_tests: string[];
+  unattributed_count: number;
+  walk_incomplete: boolean;
+  truncated: boolean;
+}
+
+export interface WorkspaceSummary {
+  total_dirty_files: number;
+  staged_files: number;
+  unstaged_files: number;
+  untracked_files: number;
+  top_files: WorkspaceFileSummary[];
+  truncated: boolean;
+  blast_radius?: BlastRadiusSummary;
 }
 
 export interface SessionSnapshot {
@@ -86,6 +120,7 @@ export interface SessionSnapshot {
   active_subagents: SubagentSummary[];
   pending_approval_ids: string[];
   dirty_files?: number;
+  workspace_summary?: WorkspaceSummary;
   updated_at_ms: number;
 }
 
@@ -290,6 +325,114 @@ export interface SteeringConfirmResp {
   reason?: string;
 }
 
+export interface DiffHunkFile {
+  path: string;
+  additions: number;
+  deletions: number;
+  unified_diff: string;
+  truncated?: boolean;
+}
+
+export interface SessionDiffReq {
+  request_id: string;
+  session_key: string;
+  file_path?: string;
+  staged?: boolean;
+  ignore_whitespace?: boolean;
+  page_offset?: number;
+  max_bytes?: number;
+}
+
+export interface SessionDiffResp {
+  request_id: string;
+  session_key: string;
+  files: DiffHunkFile[];
+  total_files: number;
+  page_offset: number;
+  has_more: boolean;
+  truncated: boolean;
+  truncation_reason?: string;
+  error?: string;
+}
+
+export const AGENT_LIFECYCLE_ACTIONS = ["interrupt", "stop", "resume"] as const;
+export type AgentLifecycleAction = (typeof AGENT_LIFECYCLE_ACTIONS)[number];
+
+export interface SignedAgentLifecycle {
+  host_id: string;
+  session_key: string;
+  request_id: string;
+  action: AgentLifecycleAction;
+  nonce: string;
+  issued_at: number;
+  expires_at: number;
+  device_id: string;
+  sig_p256_der_b64: string;
+}
+
+const ALLOWED_LIFECYCLE_SIGN_KEYS = new Set<string>([
+  "host_id",
+  "session_key",
+  "request_id",
+  "action",
+  "nonce",
+  "issued_at",
+  "expires_at",
+  "device_id",
+  "sig_p256_der_b64",
+]);
+
+export function isValidAgentLifecycleAction(
+  value: unknown,
+): value is AgentLifecycleAction {
+  return value === "interrupt" || value === "stop" || value === "resume";
+}
+
+/**
+ * Defense-in-depth boundary check rejecting unexpected keys or invalid actions
+ * on `SignedAgentLifecycle` before transmission.
+ */
+export function assertCleanSignedAgentLifecycle(
+  candidate: unknown,
+): asserts candidate is SignedAgentLifecycle {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    throw new Error("SignedAgentLifecycle must be a plain object");
+  }
+  const obj = candidate as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_LIFECYCLE_SIGN_KEYS.has(key)) {
+      throw new Error(`Forbidden field on SignedAgentLifecycle: ${key}`);
+    }
+  }
+  if (!isValidAgentLifecycleAction(obj.action)) {
+    throw new Error(`Invalid AgentLifecycleAction: ${String(obj.action)}`);
+  }
+}
+
+export interface AgentLifecycleReq {
+  request_id: string;
+  session_key: string;
+  action: AgentLifecycleAction;
+  signed: SignedAgentLifecycle;
+}
+
+export type AgentLifecycleStatus =
+  | "applied"
+  | "unsupported"
+  | "not_found"
+  | "rejected";
+
+export interface AgentLifecycleResp {
+  request_id: string;
+  session_key: string;
+  action: AgentLifecycleAction;
+  status: AgentLifecycleStatus;
+  presence?: string;
+  fully_idle?: boolean;
+  reason?: string;
+  updated_at_ms: number;
+}
+
 export type DeviceKind = "desktop" | "mobile";
 
 export interface DeviceCertificate {
@@ -413,6 +556,22 @@ export type ControlPlaneEvent =
   | {
       type: "revocation_list_update";
       list: SignedRevocationList;
+    }
+  | {
+      type: "session_diff_req";
+      req: SessionDiffReq;
+    }
+  | {
+      type: "session_diff_resp";
+      resp: SessionDiffResp;
+    }
+  | {
+      type: "agent_lifecycle_req";
+      req: AgentLifecycleReq;
+    }
+  | {
+      type: "agent_lifecycle_resp";
+      resp: AgentLifecycleResp;
     }
   | {
       type: "ping";

@@ -11,14 +11,14 @@ import { ProbeGapCard } from "@/components/ProbeGapCard";
 import { SubagentTree } from "@/components/SubagentTree";
 import {
   deriveCapabilityBadges,
-  type HarnessKind,
+  filterInboxSessions,
+  getSessionDirtyFileCount,
+  type InboxFilter,
   type SessionSnapshot,
 } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 import { Button, Chip, MONO_FONT_FAMILY, MonoText, ScreenLayout } from "@/ui";
-
-type InboxFilter = "all" | "approvals" | "attention" | "gaps" | HarnessKind;
 
 const FILTERS: ReadonlyArray<{ id: InboxFilter; label: string }> = [
   { id: "all", label: "All" },
@@ -37,18 +37,10 @@ export default function UnifiedInboxScreen() {
   const [filter, setFilter] = useState<InboxFilter>("all");
   const isReadOnly = state.connectionState !== "connected";
 
-  const filteredSessions = useMemo<readonly SessionSnapshot[]>(() => {
-    if (filter === "all" || filter === "gaps") return state.sessions;
-    if (filter === "approvals") {
-      return state.sessions.filter((s) => s.pending_approval_ids.length > 0);
-    }
-    if (filter === "attention") {
-      return state.sessions.filter(
-        (s) => Boolean(s.attention) || s.pending_approval_ids.length > 0,
-      );
-    }
-    return state.sessions.filter((s) => s.harness === filter);
-  }, [state.sessions, filter]);
+  const filteredSessions = useMemo<readonly SessionSnapshot[]>(
+    () => filterInboxSessions(state.sessions, state.probeGaps, filter),
+    [state.sessions, state.probeGaps, filter],
+  );
 
   return (
     <ScreenLayout keyboardAvoiding={false}>
@@ -186,6 +178,7 @@ export default function UnifiedInboxScreen() {
         ) : (
           filteredSessions.map((session) => {
             const badges = deriveCapabilityBadges(session);
+            const dirtyCount = getSessionDirtyFileCount(session);
             return (
               <Pressable
                 key={session.session_key}
@@ -218,6 +211,27 @@ export default function UnifiedInboxScreen() {
                 </MonoText>
 
                 <View style={styles.badgesWrap}>
+                  {dirtyCount !== undefined && (
+                    <View
+                      style={[
+                        styles.dirtyBadge,
+                        dirtyCount > 0 ? styles.dirtyBadgeWarn : styles.dirtyBadgeClean,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.dirtyBadgeText,
+                          dirtyCount > 0
+                            ? styles.dirtyBadgeTextWarn
+                            : styles.dirtyBadgeTextClean,
+                        ]}
+                      >
+                        {dirtyCount > 0
+                          ? `${dirtyCount} dirty ${dirtyCount === 1 ? "file" : "files"}`
+                          : "Clean tree"}
+                      </Text>
+                    </View>
+                  )}
                   {badges.map((badge) => (
                     <CapabilityBadge key={badge.label} badge={badge} />
                   ))}
@@ -318,6 +332,30 @@ const styles = StyleSheet.create({
   sessionTitle: { color: colors.text, fontSize: 13, marginTop: 4 },
   branchText: { color: colors.textMuted, fontSize: 11, marginTop: 2 },
   badgesWrap: { flexDirection: "row", flexWrap: "wrap", gap: spacing.xs, marginTop: spacing.sm },
+  dirtyBadge: {
+    borderWidth: 1,
+    borderRadius: radii.pill,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 2,
+  },
+  dirtyBadgeWarn: {
+    backgroundColor: colors.warningBg,
+    borderColor: colors.warning,
+  },
+  dirtyBadgeClean: {
+    backgroundColor: colors.surfaceElevated,
+    borderColor: colors.border,
+  },
+  dirtyBadgeText: {
+    fontSize: 11,
+    fontWeight: "700",
+  },
+  dirtyBadgeTextWarn: {
+    color: colors.warning,
+  },
+  dirtyBadgeTextClean: {
+    color: colors.textMuted,
+  },
   attentionLine: { color: colors.warning, fontSize: 12, marginTop: spacing.sm, fontWeight: "600" },
   emptyCard: {
     backgroundColor: colors.surface,

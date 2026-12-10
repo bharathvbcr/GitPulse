@@ -16,14 +16,14 @@
 //!   silently bypassing revocation checks.
 
 use crate::canonical::{
-    approval_signing_bytes, canonical_tool_input_bytes, input_sha256_hex,
+    approval_signing_bytes, canonical_tool_input_bytes, input_sha256_hex, lifecycle_signing_bytes,
     parse_canonical_json_value, steering_signing_bytes, steering_text_sha256_hex,
 };
 use crate::crypto::{self, RelayAuthHeaders, RevocationPolicy};
 use crate::error::{ProtocolError, Result};
 use crate::wire::{
-    ApprovalDecisionKind, DeviceCertificate, SignedApprovalDecision, SignedRevocationList,
-    SignedSteeringConfirm,
+    AgentLifecycleAction, ApprovalDecisionKind, DeviceCertificate, SignedAgentLifecycle,
+    SignedApprovalDecision, SignedRevocationList, SignedSteeringConfirm,
 };
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
@@ -317,6 +317,69 @@ pub fn verify_steering_confirm(
         expected_session_key,
         expected_request_id,
         expected_route,
+        RevocationPolicy::Enforced {
+            list: &revocations,
+            min_version: min_revocation_version,
+        },
+        now_sec,
+    )
+}
+
+/// Builds the exact domain-separated bytes (`gitpulse-lifecycle/v1\n` + canonical JSON)
+/// signed by the mobile hardware P-256 key for a standalone [`SignedAgentLifecycle`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_lifecycle_signing_bytes(
+    host_id: &str,
+    session_key: &str,
+    request_id: &str,
+    action: AgentLifecycleAction,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Vec<u8>> {
+    lifecycle_signing_bytes(
+        host_id,
+        session_key,
+        request_id,
+        action,
+        nonce,
+        issued_at,
+        expires_at,
+    )
+}
+
+/// Verifies a JSON-encoded [`SignedAgentLifecycle`] against a JSON-encoded
+/// [`DeviceCertificate`], a Keychain-pinned 32-byte Account `IdentityKey` Ed25519 public key,
+/// expected `(host_id, session_key, request_id, action)`, and a **mandatory**
+/// JSON-encoded [`SignedRevocationList`].
+#[allow(clippy::too_many_arguments)]
+pub fn verify_agent_lifecycle(
+    signed_json: &str,
+    cert_json: &str,
+    identity_pub_ed25519: &[u8],
+    expected_host_id: &str,
+    expected_session_key: &str,
+    expected_request_id: &str,
+    expected_action: AgentLifecycleAction,
+    revocations_json: &str,
+    min_revocation_version: u64,
+    now_sec: i64,
+) -> Result<AgentLifecycleAction> {
+    let signed: SignedAgentLifecycle = serde_json::from_str(signed_json)
+        .map_err(|e| ProtocolError::Json(format!("signed_json: {e}")))?;
+    let cert: DeviceCertificate = serde_json::from_str(cert_json)
+        .map_err(|e| ProtocolError::Json(format!("cert_json: {e}")))?;
+    let revocations: SignedRevocationList = serde_json::from_str(revocations_json)
+        .map_err(|e| ProtocolError::Json(format!("revocations_json: {e}")))?;
+    let identity_pub = slice_to_array32(identity_pub_ed25519, "identity_pub_ed25519")?;
+    crypto::verify_agent_lifecycle(
+        &signed,
+        &cert,
+        &identity_pub,
+        expected_host_id,
+        expected_session_key,
+        expected_request_id,
+        expected_action,
         RevocationPolicy::Enforced {
             list: &revocations,
             min_version: min_revocation_version,

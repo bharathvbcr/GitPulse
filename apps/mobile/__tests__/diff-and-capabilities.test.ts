@@ -13,8 +13,11 @@ import {
 import {
   deriveCapabilityBadges,
   derivePairingSafetyCode,
+  filterInboxSessions,
+  getSessionDirtyFileCount,
   parsePairingQrPayload,
   type ApprovalTicket,
+  type ProbeGap,
   type SessionSnapshot,
 } from "../src/protocol/types";
 
@@ -407,5 +410,92 @@ describe("Flat-span mobile diff model & QR pairing parser", () => {
 
     expect(() => parsePairingQrPayload("not-json")).toThrow(/not valid JSON/i);
     expect(() => parsePairingQrPayload(JSON.stringify({ v: 2 }))).toThrow(/Unsupported/i);
+  });
+});
+
+describe("Inbox gaps filter and dirty file count helpers", () => {
+  it("filters sessions by gaps using active ProbeGaps and unobserved subagents", () => {
+    const cleanSession = makeSession({
+      session_key: "claude:repo-a:1",
+      harness: "claude",
+      repo_path: "/repo-a",
+      worktree_path: "/repo-a",
+      active_subagents: [
+        {
+          agent_id: "sub-1",
+          parent_session_id: "claude:repo-a:1",
+          kind: "subagent",
+          label: "Observed subagent",
+          status: "working",
+          started_at_ms: 1_700_000_000_000,
+          updated_at_ms: 1_700_000_000_000,
+          attention_observed: true,
+        },
+      ],
+    });
+    const probeGapSession = makeSession({
+      session_key: "codex:repo-b:2",
+      harness: "codex",
+      repo_path: "/repo-b",
+      worktree_path: "/repo-b",
+    });
+    const unobservedSubagentSession = makeSession({
+      session_key: "claude:repo-c:3",
+      harness: "claude",
+      repo_path: "/repo-c",
+      worktree_path: "/repo-c",
+      active_subagents: [
+        {
+          agent_id: "sub-2",
+          parent_session_id: "claude:repo-c:3",
+          kind: "subagent",
+          label: "Unobserved subagent",
+          status: "working",
+          started_at_ms: 1_700_000_000_000,
+          updated_at_ms: 1_700_000_000_000,
+          attention_observed: false,
+        },
+      ],
+    });
+
+    const probeGaps: ProbeGap[] = [
+      {
+        id: "gap-1",
+        repo_path: "/repo-b",
+        label: "Codex probe gap",
+        kind: "failed",
+        reason: "Codex app-server socket unavailable",
+      },
+    ];
+
+    const sessions = [cleanSession, probeGapSession, unobservedSubagentSession];
+    const filtered = filterInboxSessions(sessions, probeGaps, "gaps");
+    expect(filtered.map((s) => s.session_key)).toEqual([
+      "codex:repo-b:2",
+      "claude:repo-c:3",
+    ]);
+
+    // When there are no probe gaps and all subagents are observed, gaps filter returns empty
+    expect(filterInboxSessions([cleanSession], [], "gaps")).toEqual([]);
+  });
+
+  it("derives dirty file count from dirty_files or workspace_summary without fabricating zero", () => {
+    expect(getSessionDirtyFileCount(makeSession({}))).toBeUndefined();
+    expect(getSessionDirtyFileCount(makeSession({ dirty_files: 0 }))).toBe(0);
+    expect(getSessionDirtyFileCount(makeSession({ dirty_files: 5 }))).toBe(5);
+    expect(
+      getSessionDirtyFileCount(
+        makeSession({
+          workspace_summary: {
+            total_dirty_files: 3,
+            staged_files: 1,
+            unstaged_files: 2,
+            untracked_files: 0,
+            top_files: [],
+            truncated: false,
+          },
+        }),
+      ),
+    ).toBe(3);
   });
 });

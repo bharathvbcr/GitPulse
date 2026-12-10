@@ -22,6 +22,9 @@ export const ALLOWED_APPROVAL_DECISIONS = [
 export type ApprovalDecisionKind = (typeof ALLOWED_APPROVAL_DECISIONS)[number];
 export type DenyOnlyDecisionKind = "deny" | "deny_and_interrupt";
 
+export const ALLOWED_AGENT_LIFECYCLE_ACTIONS = ["interrupt", "stop", "resume"] as const;
+export type AgentLifecycleAction = (typeof ALLOWED_AGENT_LIFECYCLE_ACTIONS)[number];
+
 /**
  * Public-only device key material returned by native Keychain/Keystore + Secure Enclave/StrongBox.
  * Notice: ZERO private key or seed properties exist on this interface.
@@ -150,6 +153,40 @@ export interface NativeSteeringSheetOutcome {
   readonly key_regenerated?: boolean;
 }
 
+/**
+ * Hardware P-256 signed standalone agent lifecycle command (`interrupt` | `stop` | `resume`).
+ * Domain: `gitpulse-lifecycle/v1\n` + canonical sorted JSON.
+ */
+export interface SignedAgentLifecycle {
+  readonly host_id: string;
+  readonly session_key: string;
+  readonly request_id: string;
+  readonly action: AgentLifecycleAction;
+  readonly nonce: string;
+  readonly issued_at: number;
+  readonly expires_at: number;
+  readonly device_id: string;
+  readonly sig_p256_der_b64: string;
+}
+
+export interface NativeLifecycleSheetRequest {
+  readonly host_id: string;
+  readonly session_key: string;
+  readonly request_id: string;
+  readonly action: AgentLifecycleAction;
+  readonly repo_label: string;
+  readonly harness_label: string;
+  readonly session_title: string;
+  /** Validity window in seconds for the signed lifecycle envelope (default 120s). */
+  readonly ttl_sec?: number;
+}
+
+export interface NativeLifecycleSheetOutcome {
+  readonly status: "signed" | "cancelled" | "biometric_failed" | "error";
+  readonly signed_lifecycle?: SignedAgentLifecycle;
+  readonly error_message?: string;
+}
+
 export interface VerifyApprovalDecisionParams {
   readonly decision_json: string;
   readonly cert_json: string;
@@ -210,6 +247,9 @@ export interface NativeWaylodeCryptoBinding {
   presentSteeringConfirmSheet(
     request: NativeSteeringSheetRequest,
   ): Promise<NativeSteeringSheetOutcome>;
+  presentLifecycleConfirmSheet?(
+    request: NativeLifecycleSheetRequest,
+  ): Promise<NativeLifecycleSheetOutcome>;
   signDenyDecision(request: DenyOnlySignRequest): Promise<SignedApprovalDecision>;
   verifyApprovalDecision(params: VerifyApprovalDecisionParams): Promise<ApprovalDecisionKind>;
   authenticateBiometricStepUp(reason: string): Promise<BiometricStepUpResult>;
@@ -399,4 +439,65 @@ export function assertValidSignedSteeringConfirm(
   }
 
   assertNoRawKeyMaterial(record, "SignedSteeringConfirm");
+}
+
+const ALLOWED_SIGNED_LIFECYCLE_KEYS = new Set([
+  "host_id",
+  "session_key",
+  "request_id",
+  "action",
+  "nonce",
+  "issued_at",
+  "expires_at",
+  "device_id",
+  "sig_p256_der_b64",
+]);
+
+/**
+ * Strictly validates a hardware-signed `SignedAgentLifecycle` (`#[serde(deny_unknown_fields)]` parity)
+ * before transmitting an `agent_lifecycle_req` over the encrypted tunnel.
+ */
+export function assertValidSignedAgentLifecycle(
+  candidate: unknown,
+): asserts candidate is SignedAgentLifecycle {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    throw new Error("SECURITY VIOLATION: SignedAgentLifecycle must be a JSON object.");
+  }
+  const record = candidate as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!ALLOWED_SIGNED_LIFECYCLE_KEYS.has(key)) {
+      throw new Error(
+        `SECURITY VIOLATION: Unknown field "${key}" rejected in SignedAgentLifecycle.`,
+      );
+    }
+  }
+  if (
+    typeof record.action !== "string" ||
+    !(ALLOWED_AGENT_LIFECYCLE_ACTIONS as readonly string[]).includes(record.action)
+  ) {
+    throw new Error(
+      `SECURITY VIOLATION: Invalid AgentLifecycleAction "${String(record.action)}". Allowed: interrupt | stop | resume.`,
+    );
+  }
+  const requiredStringFields = [
+    "host_id",
+    "session_key",
+    "request_id",
+    "nonce",
+    "device_id",
+    "sig_p256_der_b64",
+  ] as const;
+  for (const field of requiredStringFields) {
+    if (typeof record[field] !== "string" || (record[field] as string).length === 0) {
+      throw new Error(`Invalid SignedAgentLifecycle: missing non-empty "${field}".`);
+    }
+  }
+  if (typeof record.issued_at !== "number" || typeof record.expires_at !== "number") {
+    throw new Error("Invalid SignedAgentLifecycle: issued_at and expires_at must be numbers.");
+  }
+  if (record.expires_at <= record.issued_at) {
+    throw new Error("Invalid SignedAgentLifecycle: expires_at must be after issued_at.");
+  }
+
+  assertNoRawKeyMaterial(record, "SignedAgentLifecycle");
 }

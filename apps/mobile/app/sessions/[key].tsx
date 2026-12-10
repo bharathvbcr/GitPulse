@@ -1,5 +1,6 @@
-import { StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
+import { AgentLifecycleBar } from "@/components/AgentLifecycleBar";
 import { BlastRadiusCard } from "@/components/BlastRadiusCard";
 import { CapabilityBadge } from "@/components/CapabilityBadge";
 import { DiffSummaryCard } from "@/components/DiffSummaryCard";
@@ -10,7 +11,7 @@ import {
 } from "@/components/FreshnessBanner";
 import { SteeringBar } from "@/components/SteeringBar";
 import { SubagentTree } from "@/components/SubagentTree";
-import { deriveCapabilityBadges } from "@/protocol/types";
+import { deriveCapabilityBadges, getSessionDirtyFileCount } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 import { Button, MonoText, ScreenLayout } from "@/ui";
@@ -47,6 +48,24 @@ export default function SessionDetailScreen() {
   const sessionTickets = state.openTickets.filter((t) =>
     session.pending_approval_ids.includes(t.ticket_id),
   );
+  const workspaceSummary = session.workspace_summary;
+  const dirtyCount = getSessionDirtyFileCount(session);
+  const branchLabel = session.branch ?? "detached";
+  const blastRadius = workspaceSummary?.blast_radius ?? session.blast_radius;
+
+  const openDiffViewer = (filePath?: string) => {
+    router.push({
+      pathname: "/diff/[sessionKey]",
+      params: filePath
+        ? {
+            sessionKey: encodeURIComponent(session.session_key),
+            filePath: encodeURIComponent(filePath),
+          }
+        : {
+            sessionKey: encodeURIComponent(session.session_key),
+          },
+    });
+  };
 
   return (
     <ScreenLayout>
@@ -64,7 +83,7 @@ export default function SessionDetailScreen() {
         <Text style={styles.title}>{session.title}</Text>
         <View style={styles.metaBox}>
           <MonoText style={styles.meta}>
-            {session.branch ?? "detached"} • {session.worktree_path}
+            {branchLabel} • {session.worktree_path}
           </MonoText>
         </View>
 
@@ -77,6 +96,8 @@ export default function SessionDetailScreen() {
         <SubagentTree subagents={session.active_subagents} />
 
         <RelativeUpdateStamp timestampMs={session.updated_at_ms} cached={isReadOnly} />
+
+        <AgentLifecycleBar session={session} />
 
         <Button
           variant="secondary"
@@ -131,11 +152,61 @@ export default function SessionDetailScreen() {
         </View>
       )}
 
-      {session.blast_radius && (
-        <View style={isReadOnly ? styles.cachedCard : undefined}>
-          <BlastRadiusCard summary={session.blast_radius} />
+      {/* Read-only Git Status Summary Card */}
+      <View style={[styles.gitCard, isReadOnly && styles.cachedCard]}>
+        <View style={styles.rowBetween}>
+          <Text style={styles.gitCardTitle}>Git Status (Read-Only)</Text>
+          <Text style={styles.gitBranch}>{branchLabel}</Text>
         </View>
-      )}
+
+        <View style={styles.gitStatsRow}>
+          <Text style={styles.gitStat}>
+            Dirty:{" "}
+            <Text style={styles.gitStatVal}>
+              {dirtyCount !== undefined ? dirtyCount : "—"}
+            </Text>
+          </Text>
+          {workspaceSummary && (
+            <>
+              <Text style={styles.gitStat}>
+                Staged: <Text style={styles.gitStatVal}>{workspaceSummary.staged_files}</Text>
+              </Text>
+              <Text style={styles.gitStat}>
+                Unstaged: <Text style={styles.gitStatVal}>{workspaceSummary.unstaged_files}</Text>
+              </Text>
+              <Text style={styles.gitStat}>
+                Untracked: <Text style={styles.gitStatVal}>{workspaceSummary.untracked_files}</Text>
+              </Text>
+            </>
+          )}
+        </View>
+
+        {workspaceSummary && workspaceSummary.top_files.length > 0 && (
+          <View style={styles.topFilesList}>
+            {workspaceSummary.top_files.map((file) => (
+              <Pressable
+                key={file.path}
+                style={styles.topFileRow}
+                onPress={() => openDiffViewer(file.path)}
+              >
+                <Text style={styles.topFileStatus}>{file.status_code}</Text>
+                <Text style={styles.topFilePath} numberOfLines={1}>
+                  {file.path}
+                </Text>
+              </Pressable>
+            ))}
+            {workspaceSummary.truncated && (
+              <Text style={styles.truncatedNote}>
+                Showing top {workspaceSummary.top_files.length} modified files (bounded snapshot)
+              </Text>
+            )}
+          </View>
+        )}
+
+        <Pressable style={styles.diffBtn} onPress={() => openDiffViewer()}>
+          <Text style={styles.diffBtnText}>Inspect Diff Hunks (Full-Screen)</Text>
+        </Pressable>
+      </View>
 
       <View style={isReadOnly ? styles.cachedCard : undefined}>
         <DiffSummaryCard
@@ -148,6 +219,12 @@ export default function SessionDetailScreen() {
           }
         />
       </View>
+
+      {blastRadius && (
+        <View style={isReadOnly ? styles.cachedCard : undefined}>
+          <BlastRadiusCard summary={blastRadius} />
+        </View>
+      )}
 
       <SteeringBar session={session} />
     </ScreenLayout>
@@ -217,4 +294,84 @@ const styles = StyleSheet.create({
   approvalTitle: { color: colors.warning, fontWeight: "800", fontSize: 14, flexShrink: 1 },
   approvalSub: { color: colors.text, fontSize: 12, marginTop: 2 },
   approvalAction: { marginTop: spacing.sm },
+  gitCard: {
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.md,
+    padding: spacing.md,
+    marginBottom: spacing.md,
+  },
+  gitCardTitle: {
+    fontSize: 12,
+    fontWeight: "800",
+    color: colors.textMuted,
+    textTransform: "uppercase",
+    letterSpacing: 0.4,
+  },
+  gitBranch: {
+    fontFamily: "Courier",
+    fontSize: 12,
+    fontWeight: "700",
+    color: colors.accent,
+  },
+  gitStatsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: spacing.md,
+    marginTop: spacing.sm,
+  },
+  gitStat: {
+    fontSize: 12,
+    color: colors.textMuted,
+  },
+  gitStatVal: {
+    color: colors.text,
+    fontWeight: "700",
+  },
+  topFilesList: {
+    marginTop: spacing.sm,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    paddingTop: spacing.xs,
+    gap: 4,
+  },
+  topFileRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.xs,
+    paddingVertical: 3,
+  },
+  topFileStatus: {
+    fontFamily: "Courier",
+    fontSize: 11,
+    fontWeight: "800",
+    color: colors.warning,
+    width: 18,
+  },
+  topFilePath: {
+    flex: 1,
+    fontFamily: "Courier",
+    fontSize: 12,
+    color: colors.text,
+  },
+  truncatedNote: {
+    marginTop: 4,
+    fontSize: 11,
+    color: colors.textDim,
+  },
+  diffBtn: {
+    marginTop: spacing.md,
+    backgroundColor: colors.infoBg,
+    borderWidth: 1,
+    borderColor: colors.accent,
+    borderRadius: radii.sm,
+    paddingVertical: spacing.sm + 2,
+    alignItems: "center",
+  },
+  diffBtnText: {
+    color: colors.accent,
+    fontSize: 13,
+    fontWeight: "700",
+  },
 });
