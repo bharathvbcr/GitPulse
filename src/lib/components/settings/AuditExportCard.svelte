@@ -83,7 +83,7 @@
     <label class="flex flex-col gap-1 text-micro text-textMuted">
       <span>Format</span>
       <select
-        class="gp-input text-micro"
+        class="gp-select"
         aria-label="Audit export format"
         data-testid="primary-audit-export-format"
         bind:value={format}
@@ -96,7 +96,7 @@
       <span>Since timestamp (UTC ISO)</span>
       <input
         type="text"
-        class="gp-input text-micro font-mono"
+        class="gp-field font-mono"
         placeholder="2026-01-01T00:00:00Z"
         aria-label="Audit export start timestamp"
         data-testid="primary-audit-export-since"
@@ -109,7 +109,7 @@
         type="number"
         min="1"
         max="5000"
-        class="gp-input text-micro font-mono"
+        class="gp-field font-mono"
         aria-label="Audit export event limit"
         data-testid="primary-audit-export-limit"
         bind:value={limit}
