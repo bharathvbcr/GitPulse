@@ -22,7 +22,7 @@
 
 use crate::isolation::policy::{EgressMode, EgressPolicy};
 use base64::Engine as _;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -625,13 +625,25 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Validates HTTP/1.1 request header lines per RFC 9112 section 5.1:
+/// every field line must contain a `:` separator and a non-empty field name
+/// with no leading, trailing, or embedded whitespace.
+fn has_valid_header_lines(head_lines: &[String]) -> bool {
+    head_lines.iter().skip(1).all(|line| {
+        let Some((name, _)) = line.split_once(':') else {
+            return false;
+        };
+        !name.is_empty() && !name.chars().any(char::is_whitespace)
+    })
+}
+
 fn check_proxy_authorization(head_lines: &[String], expected_token: Option<&str>) -> bool {
     let Some(expected) = expected_token else {
         return true;
     };
     for line in head_lines.iter().skip(1) {
         if let Some((name, val)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("proxy-authorization") {
+            if name.eq_ignore_ascii_case("proxy-authorization") {
                 let v = val.trim();
                 if let Some(bearer) = v
                     .strip_prefix("Bearer ")
@@ -721,6 +733,11 @@ async fn handle_client(
     let version = parts.next().unwrap_or("HTTP/1.1").to_owned();
 
     let mut client = reader.into_inner();
+
+    if !has_valid_header_lines(&head_lines) {
+        let _ = write_error_response(&mut client, 400, "Bad Request", "Invalid HTTP header").await;
+        return Ok(());
+    }
 
     if !check_proxy_authorization(&head_lines, auth_token.as_deref().map(String::as_str)) {
         audit.record(EgressAuditEntry {
@@ -903,30 +920,40 @@ async fn handle_client(
     };
     let mut outbound_req = format!("{method} {path_and_query} {version}\r\n");
 
-    let injected_names: Vec<String> = injected_headers
+    let injected_names: HashSet<String> = injected_headers
         .iter()
         .map(|(k, _)| k.to_ascii_lowercase())
         .collect();
-    let mut saw_connection = false;
+    let mut connection_tokens: HashSet<String> = HashSet::new();
     for header in head_lines.iter().skip(1) {
-        let lower = header.to_ascii_lowercase();
-        if lower.starts_with("proxy-connection:") || lower.starts_with("proxy-authorization:") {
-            continue;
-        }
-        if let Some((name, _)) = header.split_once(':') {
-            if injected_names.contains(&name.trim().to_ascii_lowercase()) {
-                continue;
-            }
+        if let Some((name, val)) = header.split_once(':') {
             if name.trim().eq_ignore_ascii_case("connection") {
-                saw_connection = true;
+                for token in val.split(',') {
+                    let token = token.trim();
+                    if !token.is_empty() {
+                        connection_tokens.insert(token.to_ascii_lowercase());
+                    }
+                }
             }
+        }
+    }
+    for header in head_lines.iter().skip(1) {
+        let Some((name, _)) = header.split_once(':') else {
+            continue;
+        };
+        let name_lower = name.trim().to_ascii_lowercase();
+        if matches!(
+            name_lower.as_str(),
+            "proxy-authorization" | "proxy-connection" | "connection" | "keep-alive"
+        ) || connection_tokens.contains(&name_lower)
+            || injected_names.contains(&name_lower)
+        {
+            continue;
         }
         outbound_req.push_str(header);
         outbound_req.push_str("\r\n");
     }
-    if !saw_connection {
-        outbound_req.push_str("Connection: close\r\n");
-    }
+    outbound_req.push_str("Connection: close\r\n");
     for (name, val) in &injected_headers {
         outbound_req.push_str(&format!("{name}: {val}\r\n"));
     }
@@ -1234,6 +1261,256 @@ mod tests {
             .any(|e| e.decision == EgressDecision::BlockedUnauthorized));
 
         let _ = tokio::join!(t1, t2);
+        proxy.shutdown();
+    }
+
+    #[test]
+    fn proxy_authorization_requires_exact_untrimmed_header_name() {
+        let valid = vec![
+            "GET http://example.test/ HTTP/1.1".to_owned(),
+            "Host: example.test".to_owned(),
+            "Proxy-Authorization: Bearer ses-tok".to_owned(),
+        ];
+        assert!(check_proxy_authorization(&valid, Some("ses-tok")));
+
+        let trailing_space = vec![
+            "GET http://example.test/ HTTP/1.1".to_owned(),
+            "Host: example.test".to_owned(),
+            "Proxy-Authorization : Bearer ses-tok".to_owned(),
+        ];
+        assert!(!check_proxy_authorization(&trailing_space, Some("ses-tok")));
+
+        let leading_space = vec![
+            "GET http://example.test/ HTTP/1.1".to_owned(),
+            "Host: example.test".to_owned(),
+            " Proxy-Authorization: Bearer ses-tok".to_owned(),
+        ];
+        assert!(!check_proxy_authorization(&leading_space, Some("ses-tok")));
+    }
+
+    #[tokio::test]
+    async fn rejects_whitespace_before_header_colon_and_never_forwards_proxy_auth() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let upstream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let upstream_hits_bg = Arc::clone(&upstream_hits);
+
+        let upstream_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = upstream_listener.accept().await {
+                upstream_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        let policy = EgressPolicy {
+            mode: EgressMode::Allowlist,
+            allowed_domains: vec!["127.0.0.1".into()],
+            deny_raw_ips: true,
+            ..Default::default()
+        };
+        let canary_token = "canary-proxy-secret-token";
+        let proxy = start_egress_proxy_for_test(
+            policy,
+            ProxySecretStore::default(),
+            Some(canary_token.into()),
+        )
+        .await
+        .unwrap();
+
+        let malformed_requests = [
+            format!(
+                "GET http://127.0.0.1:{upstream_port}/first HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{upstream_port}\r\n\
+                 Proxy-Authorization : Bearer {canary_token}\r\n\
+                 Connection: close\r\n\r\n"
+            ),
+            format!(
+                "GET http://127.0.0.1:{upstream_port}/leading HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{upstream_port}\r\n\
+                 \x20Proxy-Authorization: Bearer {canary_token}\r\n\
+                 Connection: close\r\n\r\n"
+            ),
+            format!(
+                "GET http://127.0.0.1:{upstream_port}/other-header HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{upstream_port}\r\n\
+                 Proxy-Authorization: Bearer {canary_token}\r\n\
+                 X-Bad : value\r\n\
+                 Connection: close\r\n\r\n"
+            ),
+            format!(
+                "CONNECT 127.0.0.1:{upstream_port} HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{upstream_port}\r\n\
+                 Proxy-Authorization : Bearer {canary_token}\r\n\r\n"
+            ),
+        ];
+
+        for req in malformed_requests {
+            let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+            client.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).await.unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "expected 400 Bad Request for malformed header, got: {resp}"
+            );
+            assert!(
+                !resp.contains(canary_token),
+                "canary token leaked in response: {resp}"
+            );
+        }
+
+        assert_eq!(
+            upstream_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "malformed requests must never reach upstream"
+        );
+
+        upstream_task.abort();
+        proxy.shutdown();
+    }
+
+    #[tokio::test]
+    async fn strips_hop_by_hop_headers_and_blocks_unaudited_keep_alive_followup() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let received_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_bg = Arc::clone(&received_requests);
+
+        // Keep-alive-capable HTTP/1.1 upstream: only keeps the TCP connection open
+        // if the incoming request asks for keep-alive (not Connection: close).
+        let upstream_task = tokio::spawn(async move {
+            let (sock, _) = upstream_listener.accept().await.unwrap();
+            let mut reader = BufReader::new(sock);
+            loop {
+                let mut req_head = String::new();
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    req_head.push_str(&line);
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                let wants_close = req_head
+                    .lines()
+                    .skip(1)
+                    .any(|l| l.trim().eq_ignore_ascii_case("connection: close"));
+                received_bg.lock().unwrap().push(req_head);
+
+                let conn_hdr = if wants_close { "close" } else { "keep-alive" };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: {conn_hdr}\r\n\r\nok"
+                );
+                let sock = reader.get_mut();
+                if sock.write_all(resp.as_bytes()).await.is_err() {
+                    return;
+                }
+                if wants_close {
+                    let _ = sock.shutdown().await;
+                    return;
+                }
+            }
+        });
+
+        let policy = EgressPolicy {
+            mode: EgressMode::Allowlist,
+            allowed_domains: vec!["127.0.0.1".into()],
+            deny_raw_ips: true,
+            ..Default::default()
+        };
+        let proxy_token = "keepalive-proxy-secret";
+        let proxy = start_egress_proxy_for_test(
+            policy,
+            ProxySecretStore::default(),
+            Some(proxy_token.into()),
+        )
+        .await
+        .unwrap();
+
+        let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+        let req1 = format!(
+            "GET http://127.0.0.1:{upstream_port}/first HTTP/1.1\r\n\
+             Host: 127.0.0.1:{upstream_port}\r\n\
+             Proxy-Authorization: Bearer {proxy_token}\r\n\
+             Proxy-Connection: keep-alive\r\n\
+             Keep-Alive: timeout=5, max=100\r\n\
+             Connection: keep-alive, X-Custom-Hop\r\n\
+             X-Custom-Hop: should-be-stripped\r\n\
+             X-End-To-End: preserved\r\n\r\n"
+        );
+        client.write_all(req1.as_bytes()).await.unwrap();
+
+        let mut resp1 = Vec::new();
+        client.read_to_end(&mut resp1).await.unwrap();
+        let resp1_str = String::from_utf8_lossy(&resp1);
+        assert!(resp1_str.starts_with("HTTP/1.1 200"), "resp1={resp1_str}");
+
+        // Attempt a second request over the same socket; because the proxy forced
+        // Connection: close, this must never reach upstream unaudited.
+        let req2 = format!(
+            "GET /second HTTP/1.1\r\n\
+             Host: 127.0.0.1:{upstream_port}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let _ = client.write_all(req2.as_bytes()).await;
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), upstream_task).await;
+
+        let seen = received_requests.lock().unwrap().clone();
+        assert_eq!(
+            seen.len(),
+            1,
+            "follow-up request must not reach upstream: {seen:?}"
+        );
+        let first = &seen[0];
+        let first_lower = first.to_ascii_lowercase();
+        assert!(
+            first.starts_with("GET /first HTTP/1.1\r\n"),
+            "first={first}"
+        );
+        assert!(
+            first_lower.contains("connection: close\r\n"),
+            "proxy must force Connection: close: {first}"
+        );
+        assert!(
+            first.contains("X-End-To-End: preserved\r\n"),
+            "end-to-end header should be preserved: {first}"
+        );
+        for stripped in [
+            "proxy-authorization",
+            proxy_token,
+            "proxy-connection",
+            "keep-alive",
+            "x-custom-hop",
+            "should-be-stripped",
+        ] {
+            assert!(
+                !first_lower.contains(stripped),
+                "hop-by-hop header/token `{stripped}` leaked upstream: {first}"
+            );
+        }
+
+        let allowed_audit_count = proxy
+            .audit
+            .snapshot(10)
+            .into_iter()
+            .filter(|e| e.decision == EgressDecision::Allowed)
+            .count();
+        assert_eq!(
+            allowed_audit_count,
+            seen.len(),
+            "every upstream request must have a matching Allowed audit record"
+        );
+
         proxy.shutdown();
     }
 }
