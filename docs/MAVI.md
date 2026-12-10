@@ -290,7 +290,7 @@ CI runs no sshd.
 
 ## Not yet
 
-File/image attachments for Codex and ACP backends, restoring files to a turn,
+File/image attachments for Codex and ACP backends, remote SSH turn checkpoints,
 and a remote daemon that keeps the agent alive across disconnects (SSH sessions
 currently perform bounded auto-reconnect and resume on transient drops).
 

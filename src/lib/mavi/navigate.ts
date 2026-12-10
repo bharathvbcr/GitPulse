@@ -6,12 +6,37 @@
  */
 import { interfaceStore } from "../stores/interfaceStore";
 import { repoStore } from "../stores/repoStore";
-import { maviStore } from "./store.svelte";
+import { maviStore, type SendToMaviThreadResult } from "./store.svelte";
 
 export function showMaviThread(key: string): Promise<void> {
   interfaceStore.setGlobalSurface("repository");
   repoStore.setActiveTab("mavi");
   return maviStore.open(key);
+}
+
+/** Records the originating Mavi thread when handing off to the Diff tab. */
+export function setDiffMaviOrigin(threadKey: string, repoPath: string): void {
+  maviStore.setDiffOrigin(threadKey, repoPath);
+}
+
+export function clearDiffMaviOrigin(): void {
+  maviStore.clearDiffOrigin();
+}
+
+/**
+ * Switches to `threadKey` and delivers `text` into that thread (or prefills its
+ * composer if the agent has ended or sending fails). Returns `{ ok: false, mode: "missing" }`
+ * without navigating if the thread no longer exists.
+ */
+export async function sendToMaviThread(
+  threadKey: string,
+  text: string,
+): Promise<SendToMaviThreadResult> {
+  if (!maviStore.record(threadKey)) {
+    return { ok: false, mode: "missing" };
+  }
+  await showMaviThread(threadKey);
+  return maviStore.sendToMaviThread(threadKey, text);
 }
 
 /**

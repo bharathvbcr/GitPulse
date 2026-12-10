@@ -161,7 +161,7 @@ export function formatReviewCommentsForAgent(
 
 export interface ReviewCommentDispatchDeps {
   sendToTerminal: (text: string, checkout?: string) => Promise<boolean>;
-  sendToMavi: (text: string) => void;
+  sendToMavi: (text: string) => void | boolean | Promise<boolean | void>;
 }
 
 export async function dispatchReviewCommentsToAgent(
@@ -180,8 +180,8 @@ export async function dispatchReviewCommentsToAgent(
   });
   if (!text) return { sent: false, text: "" };
   if (options.target === "mavi") {
-    deps.sendToMavi(text);
-    return { sent: true, text };
+    const result = await deps.sendToMavi(text);
+    return { sent: result !== false, text };
   }
   const ok = await deps.sendToTerminal(text, options.checkout);
   return { sent: ok, text };

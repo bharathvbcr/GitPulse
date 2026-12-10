@@ -85,6 +85,7 @@
   import { invoke } from "../ipc/invoke";
   import {
     ArrowDownWideNarrow,
+    ArrowLeft,
     ArrowUpWideNarrow,
     Check,
     ChevronDown,
@@ -105,6 +106,7 @@
     Send,
     Trash2,
     WrapText,
+    X,
   } from "@lucide/svelte";
   import { openPopoutWindow } from "../windowing/popout";
   import LazyMount from "./LazyMount.svelte";
@@ -207,7 +209,13 @@
   import { copyText } from "../desktop/clipboard";
   import { openInPreferredEditor, reportEditorFailure } from "../desktop/openInEditor";
   import { sendToAgentFromPage } from "../terminal/sendFromPage";
-  import { composeMaviThread } from "../mavi/navigate";
+  import {
+    clearDiffMaviOrigin,
+    composeMaviThread,
+    sendToMaviThread,
+    showMaviThread,
+  } from "../mavi/navigate";
+  import { maviStore } from "../mavi/store.svelte";
   import { stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
   import {
     dispatchReviewCommentsToAgent,
@@ -1033,9 +1041,34 @@
     ).length;
   }
 
+  function normalizeRepoPath(path: string | null | undefined): string {
+    return (path ?? "").replace(/[\\/]+$/, "");
+  }
+
+  let originMaviThread = $derived.by(() => {
+    const origin = maviStore.diffOrigin;
+    const repo = normalizeRepoPath($currentRepoPath);
+    if (!origin || !repo) return null;
+    if (normalizeRepoPath(origin.repoPath) !== repo) return null;
+    return maviStore.record(origin.threadKey) ?? null;
+  });
+
+  let targetMaviThread = $derived.by(() => {
+    if (originMaviThread) return originMaviThread;
+    const repo = $currentRepoPath;
+    if (!repo) return null;
+    return maviStore.findActiveThreadForRepo(repo);
+  });
+
   async function sendReviewComments(target: "terminal" | "mavi"): Promise<void> {
     if (reviewComments.length === 0 || sendingReviewComments) return;
     sendingReviewComments = true;
+    const count = reviewComments.length;
+    const pluralSuffix = count === 1 ? "" : "s";
+    const activeThread = targetMaviThread;
+    let maviDelivery: { mode: "sent" | "draft" | "compose"; queued?: boolean; title?: string } = {
+      mode: "compose",
+    };
     try {
       const res = await dispatchReviewCommentsToAgent(
         reviewComments,
@@ -1046,15 +1079,45 @@
         },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
-          sendToMavi: (text) => composeMaviThread(text),
+          sendToMavi: async (text) => {
+            if (activeThread) {
+              const delivered = await sendToMaviThread(activeThread.key, text);
+              if (delivered.ok) {
+                maviDelivery = {
+                  mode: delivered.mode,
+                  queued: delivered.mode === "sent" ? delivered.queued : undefined,
+                  title: activeThread.title,
+                };
+                return true;
+              }
+            }
+            composeMaviThread(text);
+            maviDelivery = { mode: "compose" };
+            return true;
+          },
         },
       );
       if (res.sent) {
-        toastStore.success(
-          target === "mavi"
-            ? `Opened Mavi composer with ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"}.`
-            : `Sent ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"} to agent.`,
-        );
+        if (target === "mavi") {
+          if (maviDelivery.mode === "sent") {
+            const verb = maviDelivery.queued ? "Queued" : "Sent";
+            toastStore.success(
+              `${verb} ${count} review comment${pluralSuffix} to "${maviDelivery.title}".`,
+            );
+          } else if (maviDelivery.mode === "draft") {
+            toastStore.success(
+              `Prefilled "${maviDelivery.title}" composer with ${count} review comment${pluralSuffix}.`,
+            );
+          } else {
+            toastStore.success(
+              `Opened Mavi composer with ${count} review comment${pluralSuffix}.`,
+            );
+          }
+        } else {
+          toastStore.success(
+            `Sent ${count} review comment${pluralSuffix} to agent.`,
+          );
+        }
       }
     } finally {
       sendingReviewComments = false;
@@ -2202,6 +2265,39 @@
 <svelte:window onkeydown={onWindowKeydown} />
 
 <div bind:this={rootEl} class="flex h-full flex-1 flex-col overflow-hidden bg-background text-xs">
+  {#if originMaviThread}
+    <div
+      class="flex shrink-0 items-center gap-2 bg-surface/85 px-3 py-1.5 font-sans text-xs"
+      data-testid="diff-mavi-origin-banner"
+    >
+      <MessageSquare size={13} class="shrink-0 text-accent" aria-hidden="true" />
+      <span class="min-w-0 flex-1 truncate text-textMuted">
+        Reviewing changes from Mavi thread
+        <span class="font-medium text-textPrimary">{originMaviThread.title}</span>
+      </span>
+      <button
+        type="button"
+        class="gp-btn shrink-0"
+        data-variant="primary"
+        data-size="sm"
+        data-testid="diff-return-to-mavi-thread"
+        onclick={() => void showMaviThread(originMaviThread.key)}
+      >
+        <ArrowLeft size={12} aria-hidden="true" />
+        <span>Return to thread</span>
+      </button>
+      <button
+        type="button"
+        class="gp-icon-btn shrink-0"
+        data-size="sm"
+        aria-label="Dismiss Mavi thread banner"
+        title="Dismiss"
+        onclick={() => clearDiffMaviOrigin()}
+      >
+        <X size={12} aria-hidden="true" />
+      </button>
+    </div>
+  {/if}
   <!-- Identity: what is on screen, taken from the diff itself.
 
        `flex-wrap` is the narrow-pane behaviour, not the normal one. Every
@@ -2985,9 +3081,12 @@
             data-size="sm"
             disabled={sendingReviewComments}
             data-testid="diff-send-review-comments-mavi"
+            title={targetMaviThread
+              ? `Send review comments to "${targetMaviThread.title}"`
+              : "Open Mavi composer with review comments"}
             onclick={() => void sendReviewComments("mavi")}
           >
-            Send to Mavi
+            {targetMaviThread ? "Send to active thread" : "Send to Mavi"}
           </button>
           <button
             type="button"
