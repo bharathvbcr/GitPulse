@@ -27,6 +27,7 @@ pub mod process;
 pub mod provenance;
 pub mod ref_cache;
 pub mod remotes;
+pub mod repo_index;
 pub mod repo_op;
 pub mod sqlite_wal;
 pub mod stash;

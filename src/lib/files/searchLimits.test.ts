@@ -56,12 +56,12 @@ describe("in-file search is bounded and debounced", () => {
 });
 
 describe("the open file is split once per change", () => {
-  it("derives the truncation flag from the same split as the lines", () => {
-    // Two `content.split("\\n")` calls meant a second full pass and a second
-    // full allocation over a string that can be 80,000 lines long.
-    const splits = viewer.match(/text\.split\("\\n"\)/g) ?? [];
+  it("splits content once for read-only viewing without an artificial line-count truncation cap", () => {
+    // One `content.split("\\n")` per content change avoids redundant full-file
+    // allocations while keeping all lines accessible via scaled virtual scrolling.
+    const splits = viewer.match(/content\.split\("\\n"\)/g) ?? [];
     expect(splits).toHaveLength(1);
-    expect(viewer).toContain("let rawLines = $derived(splitFile.lines)");
-    expect(viewer).toContain("let linesTruncated = $derived(splitFile.truncated)");
+    expect(viewer).toContain("let rawLines = $derived(splitFile)");
+    expect(viewer).not.toContain("linesTruncated");
   });
 });

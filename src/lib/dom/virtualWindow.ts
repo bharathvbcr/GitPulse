@@ -95,6 +95,121 @@ export function computeWindow(
  * totals beyond array scale where "row N" has no identity — passes through
  * untouched.
  */
+/**
+ * Safe CSS spacer height ceiling across Chromium, WebKit, and Gecko.
+ *
+ * Browsers clamp or lose layout precision on elements taller than ~16.7M px
+ * (and WebKit degrades earlier). Capping the DOM spacer at 1.5M px keeps
+ * ordinary files (<75k lines at 20px) 1:1 unscaled while scaling larger files
+ * (100k–500k+ lines) smoothly across the full range through the final line.
+ */
+export const MAX_SPACER_HEIGHT = 1_500_000;
+
+export interface VirtualScrollMetrics {
+  /** True logical content height (`totalRows * rowHeight`). */
+  totalHeight: number;
+  /** Clamped CSS spacer height (`min(totalHeight, maxSpacerHeight)`). */
+  spacerHeight: number;
+  /** Maximum logical scroll offset (`max(0, totalHeight - viewportHeight)`). */
+  maxVirtualScroll: number;
+  /** Maximum DOM scroller offset (`max(0, spacerHeight - viewportHeight)`). */
+  maxSpacerScroll: number;
+  /** True when `totalHeight > maxSpacerHeight` and scroll ratio scaling is active. */
+  scaled: boolean;
+}
+
+/**
+ * Computes logical and DOM spacer scroll metrics for a virtualized list.
+ */
+export function computeVirtualScrollMetrics(
+  totalRows: number,
+  rowHeight: number,
+  viewportHeight: number,
+  maxSpacerHeight: number = MAX_SPACER_HEIGHT,
+): VirtualScrollMetrics {
+  if (
+    !Number.isFinite(totalRows) ||
+    totalRows <= 0 ||
+    !Number.isFinite(rowHeight) ||
+    rowHeight <= 0
+  ) {
+    return {
+      totalHeight: 0,
+      spacerHeight: 0,
+      maxVirtualScroll: 0,
+      maxSpacerScroll: 0,
+      scaled: false,
+    };
+  }
+  const safeViewport =
+    Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 0;
+  const safeCap =
+    Number.isFinite(maxSpacerHeight) && maxSpacerHeight > 0
+      ? Math.max(maxSpacerHeight, safeViewport + rowHeight)
+      : MAX_SPACER_HEIGHT;
+  const totalHeight = totalRows * rowHeight;
+  const scaled = totalHeight > safeCap;
+  const spacerHeight = scaled ? safeCap : totalHeight;
+  const maxVirtualScroll = Math.max(0, totalHeight - safeViewport);
+  const maxSpacerScroll = Math.max(0, spacerHeight - safeViewport);
+  return {
+    totalHeight,
+    spacerHeight,
+    maxVirtualScroll,
+    maxSpacerScroll,
+    scaled,
+  };
+}
+
+/** Maps a DOM `el.scrollTop` offset into logical virtual scroll pixels. */
+export function spacerScrollToVirtualScroll(
+  spacerScrollTop: number,
+  metrics: VirtualScrollMetrics,
+): number {
+  if (!Number.isFinite(spacerScrollTop) || spacerScrollTop <= 0) return 0;
+  if (!metrics.scaled) {
+    return Math.min(spacerScrollTop, metrics.maxVirtualScroll);
+  }
+  if (metrics.maxSpacerScroll <= 0) return 0;
+  const clamped = Math.min(spacerScrollTop, metrics.maxSpacerScroll);
+  const ratio = clamped / metrics.maxSpacerScroll;
+  return ratio * metrics.maxVirtualScroll;
+}
+
+/** Maps a logical virtual scroll offset into DOM `el.scrollTop` pixels. */
+export function virtualScrollToSpacerScroll(
+  virtualScrollTop: number,
+  metrics: VirtualScrollMetrics,
+): number {
+  if (!Number.isFinite(virtualScrollTop) || virtualScrollTop <= 0) return 0;
+  if (!metrics.scaled) {
+    return Math.min(virtualScrollTop, metrics.maxSpacerScroll);
+  }
+  if (metrics.maxVirtualScroll <= 0) return 0;
+  const clamped = Math.min(virtualScrollTop, metrics.maxVirtualScroll);
+  const ratio = clamped / metrics.maxVirtualScroll;
+  return ratio * metrics.maxSpacerScroll;
+}
+
+/**
+ * Computes the CSS `translate3d(0, y, 0)` offset for the rendered window inside
+ * the spacer so the first visible row aligns with the current viewport even
+ * when `spacerHeight < totalHeight`.
+ */
+export function rowTranslateY(
+  startRow: number,
+  rowHeight: number,
+  virtualScrollTop: number,
+  spacerScrollTop: number,
+  metrics: VirtualScrollMetrics,
+): number {
+  if (!metrics.scaled) {
+    return startRow * rowHeight;
+  }
+  const offset = spacerScrollTop - (virtualScrollTop - startRow * rowHeight);
+  return Number.isFinite(offset) ? Math.max(0, offset) : 0;
+}
+
 export function ensureNonEmptyWindow(
   win: VirtualWindow,
   totalRows: number,

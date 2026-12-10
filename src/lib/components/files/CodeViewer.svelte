@@ -124,7 +124,6 @@
   let actionBar: HTMLDivElement | undefined = $state();
   let statusBar: HTMLDivElement | undefined = $state();
   const OVERSCAN = 20;
-  const MAX_RENDER_LINES = 80_000;
 
   let isEditing = $state(false);
   let editDraft = $state("");
@@ -252,29 +251,24 @@
   let eolLabel = $derived(eol === "mixed" ? "Mixed EOL" : eol ? eol.toUpperCase() : null);
   let hasUnsavedChanges = $derived(dirty || (isEditing && editDraft !== editBaseline));
 
-  // One split, not two. `linesTruncated` used to re-split the whole file just
-  // to compare a length and then throw the array away — a second full pass and
-  // a second full allocation, on a string that can be 80,000 lines long, every
-  // time either input changed.
-  let splitFile = $derived.by(() => {
-    const text = isEditing ? editDraft : content;
-    const lines = text.split("\n");
-    const truncated = lines.length > MAX_RENDER_LINES;
-    return { lines: truncated ? lines.slice(0, MAX_RENDER_LINES) : lines, truncated };
-  });
-  let rawLines = $derived(splitFile.lines);
-  let linesTruncated = $derived(splitFile.truncated);
+  // Split only the committed file `content` — never `editDraft` on every
+  // `onEditInput` keystroke. VirtualList scales spacer height above safe CSS
+  // ceilings, so files past 80,000 lines render and search through the final
+  // line without truncating.
+  let splitFile = $derived.by(() => content.split("\n"));
+  let rawLines = $derived(splitFile);
 
   /**
    * Where each line starts: inside a block comment, a template literal, or
    * ordinary code.
    *
-   * Rebuilt whenever the text or the language changes, and extended lazily as
+   * Rebuilt whenever `content` or the language changes, and extended lazily as
    * the window moves — a virtualized row cannot be coloured correctly from its
    * own text alone, because the construct that governs it may have opened
-   * thousands of lines earlier.
+   * thousands of lines earlier. Decoupled from `editDraft` so typing in edit
+   * mode never re-creates the carry index on each keystroke.
    */
-  let carryAt = $derived.by(() => createCarryIndex(splitFile.lines, language));
+  let carryAt = $derived.by(() => createCarryIndex(rawLines, language));
   let byteSize = $derived(content.length);
 
   /**
@@ -290,13 +284,11 @@
 
   $effect(() => {
     const lang = language;
-    const text = isEditing ? editDraft : content;
     treeSitterGuard?.cancel();
     treeSitterLines = null;
-    // A file past the render cap is drawn only up to the cap, so a
-    // whole-document pass would tokenize lines nobody can scroll to.
     // `highlightDocument` itself refuses anything over the backend's 1 MiB.
-    if (!usesTreeSitter(lang) || isEditing || linesTruncated) return;
+    if (!usesTreeSitter(lang) || isEditing) return;
+    const text = content;
     const guard = createAsyncGuard();
     treeSitterGuard = guard;
     void highlightDocument(lang, text).then((lines) => {
@@ -335,9 +327,15 @@
   // the diff viewer's find bar runs the same code: it also refuses a pattern
   // whose nesting can backtrack catastrophically, bounds the scan with a
   // deadline, and caps the match list while reporting the cap honestly.
-  let searchResult = $derived(
-    findMatches(rawLines, debouncedQuery, { caseSensitive: isCaseSensitive, regex: isRegex }),
-  );
+  // In edit mode, do not touch `editDraft` unless in-file search is actively
+  // running with a non-empty query, so typing never re-splits the draft.
+  let searchResult = $derived.by(() => {
+    if (!isSearchOpen || !debouncedQuery) {
+      return { matches: [], truncated: false, invalid: false };
+    }
+    const lines = isEditing ? editDraft.split("\n") : rawLines;
+    return findMatches(lines, debouncedQuery, { caseSensitive: isCaseSensitive, regex: isRegex });
+  });
   let searchMatches = $derived(searchResult.matches);
 
   let matchCount = $derived(searchMatches.length);
@@ -413,12 +411,20 @@
 
   function focusEditorAt(lineNum: number, column: number, length = 0, shouldFocus = false) {
     if (!isEditing || !editorTextareaEl) return;
-    let offset = Math.max(0, column - 1);
-    for (let i = 0; i < lineNum - 1; i += 1) {
-      offset += (rawLines[i]?.length ?? 0) + 1;
+    let offset = 0;
+    let currentLine = 1;
+    while (currentLine < lineNum && offset < editDraft.length) {
+      const nl = editDraft.indexOf("\n", offset);
+      if (nl === -1) {
+        offset = editDraft.length;
+        break;
+      }
+      offset = nl + 1;
+      currentLine += 1;
     }
+    offset = Math.min(editDraft.length, offset + Math.max(0, column - 1));
     if (shouldFocus) editorTextareaEl.focus();
-    editorTextareaEl.setSelectionRange(offset, offset + Math.max(0, length));
+    editorTextareaEl.setSelectionRange(offset, Math.min(editDraft.length, offset + Math.max(0, length)));
     editorTextareaEl.scrollTop = Math.max(0, (lineNum - 1) * Math.max(1, rowPx) - 80);
   }
 
@@ -964,7 +970,7 @@
     <div bind:this={actionBar} class="gp-header-scroll">
       <div class="flex items-center justify-between gap-2 px-3 py-1.5 min-w-max w-full">
     <div class="flex items-center gap-2 shrink-0">
-      <span class="text-meta font-mono text-textMuted">{rawLines.length}{linesTruncated ? "+" : ""} lines</span>
+      <span class="text-meta font-mono text-textMuted">{rawLines.length} lines</span>
       <span class="text-faint">•</span>
       <span class="text-meta font-mono text-textMuted">{(byteSize / 1024).toFixed(1)} KB</span>
       <span class="text-faint">•</span>
@@ -1004,7 +1010,7 @@
           shortcut={shortcutTextLabel("⌘F", $hostPlatform.os)}
           goToShortcut={shortcutTextLabel("⌘G", $hostPlatform.os)}
           lineCount={rawLines.length}
-          status={matchLabel(linesTruncated ? { ...searchResult, truncated: true } : searchResult, currentMatchIdx)}
+          status={matchLabel(searchResult, currentMatchIdx)}
           invalid={searchResult.invalid}
           hasMatches={matchCount > 0}
           onstep={(delta) => (delta === 1 ? nextMatch() : prevMatch())}
@@ -1197,11 +1203,6 @@
 
   <!-- Main Code Surface -->
   <div class="flex-1 min-h-0 relative overflow-hidden bg-background flex flex-col">
-    {#if linesTruncated && !isEditing}
-      <div class="shrink-0 px-3 py-1.5 text-meta text-warn bg-warn/10">
-        Showing the first {MAX_RENDER_LINES.toLocaleString()} lines. Open the file externally to view the rest.
-      </div>
-    {/if}
     {#if isEditing}
       <!-- Inline Code Editor Mode -->
       <textarea

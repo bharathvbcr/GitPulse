@@ -15,6 +15,10 @@
  *   rows, and every re-run (the flatten pipeline is deterministic).
  */
 
+export type FileTreeChild =
+  | { kind: "dir"; name: string; dir: FileTreeDir }
+  | { kind: "file"; name: string; path: string };
+
 export interface FileTreeDir {
   /** Final path segment; never empty. */
   name: string;
@@ -23,11 +27,15 @@ export interface FileTreeDir {
   dirs: FileTreeDir[];
   /** Full repo-relative paths of the files directly inside this dir. */
   files: string[];
+  /** Pre-sorted interleaved dirs + files so flattenFileTree never re-sorts. */
+  children?: readonly FileTreeChild[];
 }
 
 export interface FileTree {
   dirs: FileTreeDir[];
   files: string[];
+  /** Pre-sorted interleaved root dirs + files so flattenFileTree never re-sorts. */
+  children?: readonly FileTreeChild[];
 }
 
 export interface FileRow {
@@ -70,6 +78,30 @@ export function fileTreeBuildCount(): number {
   return buildCount;
 }
 
+function mergeSortedChildren(
+  dirs: readonly FileTreeDir[],
+  files: readonly string[],
+): FileTreeChild[] {
+  const merged: FileTreeChild[] = new Array(dirs.length + files.length);
+  let idx = 0;
+  for (const dir of dirs) {
+    merged[idx++] = { kind: "dir", name: dir.name, dir };
+  }
+  for (const file of files) {
+    merged[idx++] = {
+      kind: "file",
+      name: file.slice(file.lastIndexOf("/") + 1),
+      path: file,
+    };
+  }
+  merged.sort((a, b) => {
+    const byName = collator.compare(a.name, b.name);
+    if (byName !== 0) return byName;
+    return a.kind === b.kind ? 0 : a.kind === "dir" ? -1 : 1;
+  });
+  return merged;
+}
+
 /**
  * Builds the tree in O(total segments). Nested maps keyed by segment; null
  * marks "this is a file". Duplicate-heavy storms reuse existing nodes, so
@@ -106,6 +138,19 @@ export function buildFileTree(paths: readonly string[]): FileTree {
     if (!cursor.has(fileName)) cursor.set(fileName, null);
   }
 
+function attachChildren<T extends { children?: readonly FileTreeChild[] }>(
+  target: T,
+  children: readonly FileTreeChild[],
+): T {
+  Object.defineProperty(target, "children", {
+    value: children,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  return target;
+}
+
   const rootDirs: FileTreeDir[] = [];
   const rootFiles: string[] = [];
   const pending: Array<{ map: Node; dir: FileTreeDir }> = [];
@@ -126,7 +171,12 @@ export function buildFileTree(paths: readonly string[]): FileTree {
     const childFiles: string[] = [];
     for (const [name, child] of map) {
       if (child instanceof Map) {
-        const nested: FileTreeDir = { name, path: `${dir.path}/${name}`, dirs: [], files: [] };
+        const nested: FileTreeDir = {
+          name,
+          path: `${dir.path}/${name}`,
+          dirs: [],
+          files: [],
+        };
         childDirs.push(nested);
         pending.push({ map: child, dir: nested });
       } else {
@@ -137,17 +187,24 @@ export function buildFileTree(paths: readonly string[]): FileTree {
     childFiles.sort(collator.compare);
     dir.dirs = childDirs;
     dir.files = childFiles;
+    attachChildren(dir, mergeSortedChildren(childDirs, childFiles));
   }
   rootDirs.sort((a, b) => collator.compare(a.name, b.name));
   rootFiles.sort(collator.compare);
 
-  return { dirs: rootDirs, files: rootFiles };
+  return attachChildren(
+    {
+      dirs: rootDirs,
+      files: rootFiles,
+    },
+    mergeSortedChildren(rootDirs, rootFiles),
+  );
 }
 
 /**
- * Depth-first rows honoring collapsed dirs. Children interleave alphabetically
- * (one shared ordering per level, matching the tree sorts); collapsing a dir
- * hides its entire subtree.
+ * Depth-first rows honoring collapsed dirs. Walks the pre-sorted `children`
+ * array produced by `buildFileTree` in linear time without allocating merged
+ * arrays or calling `Intl.Collator.compare` on folder toggles.
  */
 export function flattenFileTree(
   tree: FileTree,
@@ -155,39 +212,24 @@ export function flattenFileTree(
 ): FileRow[] {
   const rows: FileRow[] = [];
 
-  const emitChildren = (
-    dirs: readonly FileTreeDir[],
-    files: readonly string[],
-    depth: number,
-  ): void => {
-    type Child =
-      | { order: 0; name: string; dir: FileTreeDir }
-      | { order: 1; name: string; file: string };
-    const merged: Child[] = [
-      ...dirs.map((dir): Child => ({ order: 0, name: dir.name, dir })),
-      ...files.map((file): Child => ({
-        order: 1,
-        name: file.slice(file.lastIndexOf("/") + 1),
-        file,
-      })),
-    ];
-    merged.sort((a, b) => {
-      const byName = collator.compare(a.name, b.name);
-      return byName !== 0 ? byName : a.order - b.order;
-    });
-
-    for (const child of merged) {
-      if (child.order === 0) {
+  const emitPreSorted = (children: readonly FileTreeChild[], depth: number): void => {
+    for (let i = 0; i < children.length; i += 1) {
+      const child = children[i];
+      if (child.kind === "dir") {
         const dir = child.dir;
         rows.push({ kind: "dir", key: `d:${dir.path}`, path: dir.path, name: dir.name, depth });
         if (!isCollapsed(dir.path)) {
-          emitChildren(dir.dirs, dir.files, depth + 1);
+          if (dir.children) {
+            emitPreSorted(dir.children, depth + 1);
+          } else {
+            emitFallback(dir.dirs, dir.files, depth + 1);
+          }
         }
       } else {
         rows.push({
           kind: "file",
-          key: `f:${child.file}`,
-          path: child.file,
+          key: `f:${child.path}`,
+          path: child.path,
           name: child.name,
           depth,
         });
@@ -195,7 +237,111 @@ export function flattenFileTree(
     }
   };
 
-  emitChildren(tree.dirs, tree.files, 0);
+  const emitFallback = (
+    dirs: readonly FileTreeDir[],
+    files: readonly string[],
+    depth: number,
+  ): void => {
+    emitPreSorted(mergeSortedChildren(dirs, files), depth);
+  };
+
+  if (tree.children) {
+    emitPreSorted(tree.children, 0);
+  } else {
+    emitFallback(tree.dirs, tree.files, 0);
+  }
+  return rows;
+}
+
+export interface LazyDirEntry {
+  readonly name: string;
+  readonly path: string;
+}
+
+export interface LazyDirNode {
+  readonly dirs: readonly LazyDirEntry[];
+  readonly files: readonly string[];
+  /** Pre-sorted interleaved children cached when the directory is loaded. */
+  readonly children?: readonly (
+    | { kind: "dir"; name: string; path: string }
+    | { kind: "file"; name: string; path: string }
+  )[];
+}
+
+/**
+ * Pre-sorts one lazy directory's direct children once on arrival so expanding
+ * or collapsing sibling folders never re-sorts or calls `Intl.Collator`.
+ */
+export function buildLazyDirNode(
+  dirs: readonly LazyDirEntry[],
+  files: readonly string[],
+): LazyDirNode {
+  const children: Array<
+    { kind: "dir"; name: string; path: string } | { kind: "file"; name: string; path: string }
+  > = [];
+  for (const dir of dirs) {
+    if (!isValidRelativePath(dir.path)) continue;
+    children.push({ kind: "dir", name: dir.name, path: dir.path });
+  }
+  for (const file of files) {
+    if (!isValidRelativePath(file)) continue;
+    children.push({
+      kind: "file",
+      name: file.slice(file.lastIndexOf("/") + 1),
+      path: file,
+    });
+  }
+  children.sort((a, b) => {
+    const byName = collator.compare(a.name, b.name);
+    if (byName !== 0) return byName;
+    return a.kind === b.kind ? 0 : a.kind === "dir" ? -1 : 1;
+  });
+  return { dirs, files, children };
+}
+
+/**
+ * Flattens a map of lazily loaded directories (keyed by directory path, `""`
+ * for root) into visible `FileRow`s in linear time with zero sorting.
+ */
+export function flattenLazyFileTree(
+  dirMap: ReadonlyMap<string, LazyDirNode>,
+  isExpanded: (dirPath: string) => boolean,
+): FileRow[] {
+  const rows: FileRow[] = [];
+  const root = dirMap.get("");
+  if (!root) return rows;
+
+  const walk = (node: LazyDirNode, depth: number): void => {
+    const children = node.children ?? buildLazyDirNode(node.dirs, node.files).children!;
+    for (let i = 0; i < children.length; i += 1) {
+      const child = children[i];
+      if (child.kind === "dir") {
+        rows.push({
+          kind: "dir",
+          key: `d:${child.path}`,
+          path: child.path,
+          name: child.name,
+          depth,
+        });
+        if (isExpanded(child.path)) {
+          const loaded = dirMap.get(child.path);
+          if (loaded) {
+            walk(loaded, depth + 1);
+          }
+        }
+      } else {
+        rows.push({
+          kind: "file",
+          key: `f:${child.path}`,
+          path: child.path,
+          name: child.name,
+          depth,
+        });
+      }
+    }
+  };
+
+  walk(root, 0);
   return rows;
 }
 

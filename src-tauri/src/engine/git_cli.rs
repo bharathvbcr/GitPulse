@@ -1114,6 +1114,93 @@ pub(crate) fn git_captured_with_stdin_timeout(
     )
 }
 
+/// Streams NUL-delimited records from `git` in `repo` directly to `on_entry`
+/// without buffering the entire stdout payload in memory or enforcing the
+/// 64 MiB single-buffer cap.
+///
+/// Built for `git ls-files -z --cached --others --exclude-standard` on
+/// monorepos with hundreds of thousands of paths, where buffering the full
+/// output string would hit `MAX_OUTPUT_BYTES` or double peak memory.
+pub(crate) fn stream_git_nul_entries<F>(
+    repo: &Path,
+    args: &[&str],
+    mut on_entry: F,
+) -> Result<(), CommandError>
+where
+    F: FnMut(&str),
+{
+    use std::io::{BufRead, BufReader, Read};
+
+    crate::repository_trust::require_git_safe(repo)?;
+    let label = format!("git {}", subcommand(args));
+    let mut child = git_command(Some(repo), args)
+        .spawn()
+        .map_err(|err| CommandError::from(format!("Failed to spawn {label}: {err}")))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| CommandError::from(format!("{label}: stdout pipe unavailable")))?;
+    let stderr = child.stderr.take();
+
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut err_pipe) = stderr {
+            let _ = err_pipe.by_ref().take(64 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+    let mut record = Vec::with_capacity(256);
+    loop {
+        record.clear();
+        match reader.read_until(0, &mut record) {
+            Ok(0) => break,
+            Ok(_) => {
+                if record.last() == Some(&0) {
+                    record.pop();
+                }
+                if record.is_empty() {
+                    continue;
+                }
+                match std::str::from_utf8(&record) {
+                    Ok(valid) => on_entry(valid),
+                    Err(_) => {
+                        let lossy = String::from_utf8_lossy(&record);
+                        on_entry(&lossy);
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_handle.join();
+                return Err(CommandError::from(format!(
+                    "{label}: failed reading stdout: {err}"
+                )));
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|err| CommandError::from(format!("{label}: wait failed: {err}")))?;
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        let detail = if stderr_text.is_empty() {
+            format!("exited with status {status}")
+        } else {
+            stderr_text
+        };
+        return Err(CommandError::from(format!("{label} failed: {detail}")));
+    }
+
+    Ok(())
+}
+
 /// What a [`read_objects_batch`] caller expects to find at each id: the object
 /// type git must report, and the noun its error messages use for it.
 #[derive(Debug, Clone, Copy)]

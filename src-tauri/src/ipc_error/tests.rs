@@ -415,11 +415,13 @@ fn replay_safe_reads_are_exactly_the_reviewed_list() {
             "cmd_last_fetch_at",
             "cmd_list_branches",
             "cmd_list_remotes",
+            "cmd_list_repo_dir",
             "cmd_list_repo_files",
             "cmd_list_submodules",
             "cmd_list_tags",
             "cmd_repo_operation",
             "cmd_reset_preview",
+            "cmd_search_repo_files",
             "cmd_stash_list",
             "cmd_stash_show",
         ]

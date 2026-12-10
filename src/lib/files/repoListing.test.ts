@@ -9,10 +9,18 @@ vi.mock("../ipc/invoke", () => ({ invoke: vi.fn() }));
 import { invoke } from "../ipc/invoke";
 import { filesUnder } from "../stores/sourceScan";
 import {
+  cancelRepoFileSearch,
+  clearLazyRepo,
   createRepoListing,
+  isLazyRepo,
+  isOverRepoFileLimitError,
   listFolderFiles,
+  listRepoDir,
+  markLazyRepo,
   MAX_CACHED_LISTINGS,
+  nextRepoFileSearchToken,
   releaseListingsOfClosedTabs,
+  searchRepoFiles,
 } from "./repoListing";
 
 const invokeMock = vi.mocked(invoke);
@@ -155,5 +163,65 @@ describe("listFolderFiles", () => {
     expect(invokeMock).toHaveBeenCalledWith("cmd_list_folder_files", {
       folderPath: listing.folderPath,
     });
+  });
+});
+
+describe("lazy repository helpers and backend search", () => {
+  it("recognizes over-limit errors and tracks lazy repositories", () => {
+    clearLazyRepo();
+    expect(isOverRepoFileLimitError("Repository has more than 200000 files; file explorer unavailable")).toBe(true);
+    expect(isOverRepoFileLimitError(new Error("More than 200000 files"))).toBe(true);
+    expect(isOverRepoFileLimitError("Permission denied")).toBe(false);
+
+    expect(isLazyRepo("/mono")).toBe(false);
+    markLazyRepo("/mono");
+    expect(isLazyRepo("/mono")).toBe(true);
+    clearLazyRepo("/mono");
+    expect(isLazyRepo("/mono")).toBe(false);
+  });
+
+  it("invokes cmd_list_repo_dir with directory path and force flag", async () => {
+    const payload = {
+      dir_path: "src",
+      dirs: [{ name: "lib", path: "src/lib" }],
+      files: ["src/main.ts"],
+      total_files: 250_000,
+      top_extensions: [{ ext: ".ts", count: 150_000 }],
+    };
+    invokeMock.mockResolvedValueOnce(payload);
+
+    const res = await listRepoDir("/mono", "src", { force: true });
+    expect(res).toEqual(payload);
+    expect(invokeMock).toHaveBeenCalledWith("cmd_list_repo_dir", {
+      repoPath: "/mono",
+      dirPath: "src",
+      cacheKey: null,
+      force: true,
+    });
+  });
+
+  it("invokes cmd_search_repo_files and cancels via cmd_codeintel_cancel", async () => {
+    const result = {
+      paths: ["src/app.ts"],
+      total_files: 250_000,
+      matched_count: 1,
+      truncated: false,
+      cancelled: false,
+      top_extensions: [{ ext: ".ts", count: 100_000 }],
+    };
+    invokeMock.mockResolvedValueOnce(result);
+    invokeMock.mockResolvedValueOnce(undefined);
+
+    const token = nextRepoFileSearchToken("test");
+    const res = await searchRepoFiles("/mono", { query: "app", mode: "substring", limit: 100 }, token);
+    expect(res).toEqual(result);
+    expect(invokeMock).toHaveBeenCalledWith("cmd_search_repo_files", {
+      repoPath: "/mono",
+      query: { query: "app", mode: "substring", limit: 100, cache_key: null },
+      cancelToken: token,
+    });
+
+    cancelRepoFileSearch(token);
+    expect(invokeMock).toHaveBeenCalledWith("cmd_codeintel_cancel", { token });
   });
 });

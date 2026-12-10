@@ -4,7 +4,20 @@
   import { rowHeight } from "../../ui/density";
   import { currentRepoPath, repoStore, type FileStatus } from "../../stores/repoStore";
   import { currentHeadTip } from "../../stores/headTip";
-  import { listFolderFiles, listRepoFiles, peekRepoListing } from "../../files/repoListing";
+  import {
+    cancelRepoFileSearch,
+    isLazyRepo,
+    isOverRepoFileLimitError,
+    listFolderFiles,
+    listRepoDir,
+    listRepoFiles,
+    markLazyRepo,
+    nextRepoFileSearchToken,
+    peekRepoListing,
+    searchRepoFiles,
+    type ExtensionCount,
+    type RepoFileSearchMode,
+  } from "../../files/repoListing";
   import {
     AlertCircle,
     ArrowLeft,
@@ -14,6 +27,7 @@
     Folder,
     FolderGit2,
     FolderOpen,
+    Loader2,
     Search,
     FilePlus,
     FolderPlus,
@@ -44,9 +58,12 @@
   import {
     ancestorsOf,
     buildFileTree,
+    buildLazyDirNode,
     flattenFileTree,
+    flattenLazyFileTree,
     parentDirectoryRowIndex,
     type FileRow,
+    type LazyDirNode,
   } from "../../files/fileTree";
   import {
     classifyExplorerPathInput,
@@ -184,6 +201,40 @@
   /** The repository `files` was listed for, so a switch never shows its rows. */
   let listedRepo: string | null = null;
   let inflight: AsyncGuard | null = null;
+
+  // Lazy directory mode for repositories above MAX_REPO_FILES: root and expanded
+  // folders are fetched on demand via `cmd_list_repo_dir`, and filter queries
+  // run off-thread in Rust via `cmd_search_repo_files`.
+  let lazyMode = $state(false);
+  let lazyDirs = $state.raw<Map<string, LazyDirNode>>(new Map());
+  let lazyExpanded = $state<Record<string, boolean>>({});
+  let lazyLoadingDirs = $state<Record<string, boolean>>({});
+  let lazyTotalFiles = $state(0);
+  let lazyTopExtensions = $state.raw<readonly ExtensionCount[]>([]);
+  let lazySearchPaths = $state.raw<readonly string[]>([]);
+  let lazySearchTruncated = $state(false);
+  let lazySearchTruncationReason = $state<string | null>(null);
+  let lazySearchError = $state<string | null>(null);
+  let lazySearchLoading = $state(false);
+  let lazySearchToken: string | null = null;
+
+  function resetLazyState() {
+    if (lazySearchToken) {
+      cancelRepoFileSearch(lazySearchToken);
+      lazySearchToken = null;
+    }
+    lazyMode = false;
+    lazyDirs = new Map();
+    lazyExpanded = {};
+    lazyLoadingDirs = {};
+    lazyTotalFiles = 0;
+    lazyTopExtensions = [];
+    lazySearchPaths = [];
+    lazySearchTruncated = false;
+    lazySearchTruncationReason = null;
+    lazySearchError = null;
+    lazySearchLoading = false;
+  }
 
   let query = $state("");
   let debouncedQuery = $state("");
@@ -398,6 +449,11 @@
   function openDirectoryInTree(dirPath: string) {
     const clean = dirPath.replace(/^\/+|\/+$/g, "");
     if (!clean) return;
+    if (lazyMode && effectiveRepoPath) {
+      ensureLazyDirsLoaded(effectiveRepoPath, [...ancestorsOf(clean), clean]);
+      locatePath = clean;
+      return;
+    }
     const next = { ...collapsed };
     for (const dir of [...ancestorsOf(clean), clean]) next[dir] = false;
     collapsed = next;
@@ -637,6 +693,9 @@
 
   // Available extensions in current repo for quick filter chips
   let availableExts = $derived.by(() => {
+    if (lazyMode) {
+      return lazyTopExtensions.map((entry) => entry.ext);
+    }
     const counts = new Map<string, number>();
     for (const file of files) {
       const dot = file.lastIndexOf(".");
@@ -652,6 +711,72 @@
       .map(([ext]) => ext);
   });
 
+  async function loadLazyDir(repo: string, dirPath: string, force = false) {
+    if (!force && (lazyDirs.has(dirPath) || lazyLoadingDirs[dirPath])) return;
+    lazyLoadingDirs = { ...lazyLoadingDirs, [dirPath]: true };
+    try {
+      const listing = await listRepoDir(repo, dirPath, { force });
+      if (effectiveRepoPath !== repo || !lazyMode) return;
+      const next = new Map(lazyDirs);
+      next.set(dirPath, buildLazyDirNode(listing.dirs, listing.files));
+      lazyDirs = next;
+      lazyTotalFiles = listing.total_files;
+      lazyTopExtensions = listing.top_extensions;
+    } catch (err: unknown) {
+      if (effectiveRepoPath === repo && lazyMode) {
+        errorMsg = formatError(err);
+      }
+    } finally {
+      if (lazyLoadingDirs[dirPath]) {
+        const nextLoading = { ...lazyLoadingDirs };
+        delete nextLoading[dirPath];
+        lazyLoadingDirs = nextLoading;
+      }
+    }
+  }
+
+  function ensureLazyDirsLoaded(repo: string, dirPaths: readonly string[]) {
+    if (dirPaths.length === 0) return;
+    const nextExpanded = { ...lazyExpanded };
+    let changed = false;
+    for (const dir of dirPaths) {
+      if (nextExpanded[dir] !== true) {
+        nextExpanded[dir] = true;
+        changed = true;
+      }
+      if (!lazyDirs.has(dir)) {
+        void loadLazyDir(repo, dir);
+      }
+    }
+    if (changed) lazyExpanded = nextExpanded;
+  }
+
+  async function loadLazyRoot(repo: string, force: boolean, guard: AsyncGuard) {
+    const prevRepo = listedRepo;
+    const prevExpanded =
+      prevRepo === repo && lazyMode
+        ? Object.keys(lazyExpanded).filter((dir) => lazyExpanded[dir] === true)
+        : [];
+    const listing = await listRepoDir(repo, "", { force });
+    if (!guard.isLive()) return;
+    files = [];
+    lazyMode = true;
+    listedRepo = repo;
+    hasLoaded = true;
+    errorMsg = null;
+    lazyTotalFiles = listing.total_files;
+    lazyTopExtensions = listing.top_extensions;
+    lazyDirs = new Map([["", buildLazyDirNode(listing.dirs, listing.files)]]);
+    lazyLoadingDirs = {};
+    if (prevRepo !== repo) {
+      lazyExpanded = {};
+    } else if (prevExpanded.length > 0) {
+      for (const dir of prevExpanded) {
+        void loadLazyDir(repo, dir, force);
+      }
+    }
+  }
+
   /**
    * `force` is for a caller that knows the tree changed behind the store's
    * back (this panel's own create, move and delete) or is retrying a failure.
@@ -661,9 +786,13 @@
     inflight?.cancel();
     const guard = createAsyncGuard();
     inflight = guard;
-    const held = force || folderMode ? null : peekRepoListing(repo);
+    if (folderMode) {
+      resetLazyState();
+    }
+    const held = force || folderMode || isLazyRepo(repo) ? null : peekRepoListing(repo);
     if (held) {
       // Re-entering the view with nothing changed: no call, and no blank frame.
+      resetLazyState();
       files = held;
       listedRepo = repo;
       hasLoaded = true;
@@ -673,6 +802,7 @@
     }
     if (repo !== listedRepo) {
       files = [];
+      resetLazyState();
       hasLoaded = false;
     }
     isLoading = true;
@@ -695,12 +825,25 @@
             truncated: listing.truncated,
           });
         }
+      } else if (isLazyRepo(repo)) {
+        await loadLazyRoot(repo, force, guard);
       } else {
-        const list = await listRepoFiles(repo, { force });
-        if (!guard.isLive()) return;
-        files = list;
-        listedRepo = repo;
-        hasLoaded = true;
+        try {
+          const list = await listRepoFiles(repo, { force });
+          if (!guard.isLive()) return;
+          resetLazyState();
+          files = list;
+          listedRepo = repo;
+          hasLoaded = true;
+        } catch (err: unknown) {
+          if (!guard.isLive()) return;
+          if (isOverRepoFileLimitError(err)) {
+            markLazyRepo(repo);
+            await loadLazyRoot(repo, force, guard);
+          } else {
+            throw err;
+          }
+        }
       }
     } catch (err: unknown) {
       if (!guard.isLive()) return;
@@ -717,6 +860,10 @@
     return () => {
       inflight?.cancel();
       pathOpenGuard?.cancel();
+      if (lazySearchToken) {
+        cancelRepoFileSearch(lazySearchToken);
+        lazySearchToken = null;
+      }
     };
   });
 
@@ -744,6 +891,7 @@
     untrack(() => {
       if (!repo) {
         inflight?.cancel();
+        resetLazyState();
         files = [];
         listedRepo = null;
         hasLoaded = false;
@@ -775,6 +923,9 @@
    * repository, so the count and the caption both say when it happened.
    */
   let filterResult = $derived.by(() => {
+    if (lazyMode) {
+      return { paths: lazySearchPaths, truncated: lazySearchTruncated };
+    }
     const scanned = filterPathsByFileQuery(listedPaths, parsedQuery);
     let result = scanned.paths;
 
@@ -798,12 +949,118 @@
   });
 
   let filteredPaths = $derived(filterResult.paths);
-  /** The scan hit its time budget; the listing below is a prefix. */
+  /** The scan hit its time budget or backend result cap; the listing below is a prefix. */
   let filterTruncated = $derived(filterResult.truncated);
 
   let isFiltering = $derived(
     debouncedQuery.trim().length > 0 || statusFilter !== "all" || selectedExt !== null
   );
+
+  let totalFileCount = $derived(lazyMode ? lazyTotalFiles : listedPaths.length);
+  let shownFileCount = $derived(lazyMode && !isFiltering ? lazyTotalFiles : filteredPaths.length);
+
+  $effect(() => {
+    const isLazy = lazyMode;
+    const filtering = isFiltering;
+    const repo = effectiveRepoPath;
+    const folderMode = isBrowseFolder;
+    const parsed = parsedQuery;
+    const pill = statusFilter;
+    const extChip = selectedExt;
+    const currentStatuses = effectiveStatuses;
+    void $currentHeadTip;
+
+    if (!isLazy || !filtering || !repo || folderMode) {
+      untrack(() => {
+        if (lazySearchToken) {
+          cancelRepoFileSearch(lazySearchToken);
+          lazySearchToken = null;
+        }
+        lazySearchPaths = [];
+        lazySearchTruncated = false;
+        lazySearchTruncationReason = null;
+        lazySearchError = null;
+        lazySearchLoading = false;
+      });
+      return;
+    }
+
+    if (parsed.error) {
+      untrack(() => {
+        if (lazySearchToken) {
+          cancelRepoFileSearch(lazySearchToken);
+          lazySearchToken = null;
+        }
+        lazySearchPaths = [];
+        lazySearchTruncated = false;
+        lazySearchTruncationReason = null;
+        lazySearchError = parsed.error;
+        lazySearchLoading = false;
+      });
+      return;
+    }
+
+    const pillScope =
+      pill === "conflicted" ? "conflict" : pill === "modified" ? "modified" : pill;
+    const scope = parsed.status !== "all" ? parsed.status : pillScope;
+    const statusPaths =
+      scope === "all"
+        ? null
+        : currentStatuses
+            .filter((entry) => statusMatchesScope(entry, scope))
+            .map((entry) => entry.path);
+    const ext = extChip ?? parsed.ext;
+    const searchMode: RepoFileSearchMode =
+      parsed.mode === "glob" ||
+      parsed.mode === "regex" ||
+      parsed.mode === "fuzzy" ||
+      parsed.mode === "substring"
+        ? parsed.mode
+        : "all";
+
+    const token = nextRepoFileSearchToken("explorer");
+    untrack(() => {
+      if (lazySearchToken) cancelRepoFileSearch(lazySearchToken);
+      lazySearchToken = token;
+      lazySearchLoading = true;
+      lazySearchError = null;
+    });
+
+    void searchRepoFiles(
+      repo,
+      {
+        query: parsed.pattern,
+        mode: searchMode,
+        regex_flags: parsed.regexFlags ?? null,
+        status: scope === "all" ? null : scope,
+        status_paths: statusPaths,
+        ext,
+        limit: 2000,
+      },
+      token,
+    ).then(
+      (res) => {
+        if (lazySearchToken !== token || res.cancelled) return;
+        lazySearchPaths = res.paths;
+        lazySearchTruncated = res.truncated;
+        lazySearchTruncationReason = res.truncation_reason ?? null;
+        lazySearchError = res.error ?? null;
+        lazyTotalFiles = res.total_files;
+        lazyTopExtensions = res.top_extensions;
+        lazySearchLoading = false;
+      },
+      (err: unknown) => {
+        if (lazySearchToken !== token) return;
+        lazySearchError = formatError(err);
+        lazySearchLoading = false;
+      },
+    );
+
+    return () => {
+      cancelRepoFileSearch(token);
+      if (lazySearchToken === token) lazySearchToken = null;
+    };
+  });
 
   /**
    * The query grammar, stated once. It used to live in the input's
@@ -845,11 +1102,14 @@
   // Flattened rows
   // The tree depends only on the listing; a folder toggle re-flattens it
   // without rebuilding it. `flattenFileTree` reads the tree, never mutates it.
-  let tree = $derived(buildFileTree(filteredPaths));
+  let tree = $derived(lazyMode && !isFiltering ? { dirs: [], files: [], children: [] } : buildFileTree(filteredPaths));
   let rows = $derived.by<FileRow[]>(() => {
-    const flattened = flattenFileTree(tree, (dirPath) =>
-      isFiltering ? false : collapsed[dirPath] === true,
-    );
+    const flattened =
+      lazyMode && !isFiltering
+        ? flattenLazyFileTree(lazyDirs, (dirPath) => lazyExpanded[dirPath] === true)
+        : flattenFileTree(tree, (dirPath) =>
+            isFiltering ? false : collapsed[dirPath] === true,
+          );
     if (sortOrder === "name-asc") return flattened;
     // Non-name sorts are flat file lists. Reset hierarchy metadata along with
     // removing directory rows so ARIA level and ArrowLeft remain truthful.
@@ -879,22 +1139,44 @@
   /** Drives the header's one fold control, which flips to Expand when true. */
   let allCollapsed = $derived.by(() => {
     const dirs = rows.filter((row) => row.kind === "dir");
-    return dirs.length > 0 && dirs.every((row) => collapsed[row.path] === true);
+    return dirs.length > 0 && dirs.every((row) => isCollapsed(row.path));
   });
 
   function isCollapsed(dirPath: string): boolean {
+    if (lazyMode && !isFiltering) {
+      return lazyExpanded[dirPath] !== true;
+    }
     return collapsed[dirPath] === true;
   }
 
   function toggle(dirPath: string) {
+    if (lazyMode && !isFiltering) {
+      const nextExpanded = lazyExpanded[dirPath] !== true;
+      lazyExpanded = { ...lazyExpanded, [dirPath]: nextExpanded };
+      if (nextExpanded && effectiveRepoPath && !lazyDirs.has(dirPath)) {
+        void loadLazyDir(effectiveRepoPath, dirPath);
+      }
+      return;
+    }
     collapsed = { ...collapsed, [dirPath]: !isCollapsed(dirPath) };
   }
 
   function expandAll() {
+    if (lazyMode && !isFiltering) {
+      if (effectiveRepoPath) {
+        const visibleDirs = rows.filter((row) => row.kind === "dir").map((row) => row.path);
+        ensureLazyDirsLoaded(effectiveRepoPath, visibleDirs);
+      }
+      return;
+    }
     collapsed = {};
   }
 
   function collapseAll() {
+    if (lazyMode && !isFiltering) {
+      lazyExpanded = {};
+      return;
+    }
     const next: Record<string, boolean> = {};
     for (const row of rows) {
       if (row.kind === "dir") next[row.path] = true;
@@ -1403,6 +1685,10 @@
     if (!selected) return;
     untrack(() => {
       locatePath = selected;
+      if (lazyMode && effectiveRepoPath) {
+        ensureLazyDirsLoaded(effectiveRepoPath, ancestorsOf(selected));
+        return;
+      }
       let changed = false;
       const next = { ...collapsed };
       for (const dir of ancestorsOf(selected)) {
@@ -1443,6 +1729,11 @@
     // A request made long before this tree mounted is not one anybody is waiting on.
     if (request.at !== undefined && Date.now() - request.at > REVEAL_TTL_MS) return;
     untrack(() => {
+      if (lazyMode && effectiveRepoPath) {
+        ensureLazyDirsLoaded(effectiveRepoPath, [...ancestorsOf(request.path), request.path]);
+        locatePath = request.path;
+        return;
+      }
       const next = { ...collapsed };
       for (const dir of [...ancestorsOf(request.path), request.path]) next[dir] = false;
       collapsed = next;
@@ -1489,11 +1780,11 @@
       <span
         class="text-micro tabular-nums font-mono {filterTruncated ? 'text-warn' : 'text-textMuted'}"
         title={filterTruncated
-          ? `At least ${filteredPaths.length} of ${listedPaths.length} files match — the filter stopped at its time budget, so this is a partial count`
-          : `${filteredPaths.length} of ${listedPaths.length} files shown`}
+          ? `At least ${shownFileCount} of ${totalFileCount} files match — showing partial results`
+          : `${shownFileCount} of ${totalFileCount} files shown`}
       >
-        {#if filterTruncated}≥{/if}{filteredPaths.length}{#if isFiltering}<span
-            class="text-faint">/{listedPaths.length}</span
+        {#if filterTruncated}≥{/if}{shownFileCount}{#if isFiltering}<span
+            class="text-faint">/{totalFileCount}</span
           >{/if}
       </span>
     </div>
@@ -1737,11 +2028,13 @@
           </p>
         {/if}
       </div>
-    {:else if parsedQuery.error}
-      <p class="text-meta text-danger px-1">{parsedQuery.error}</p>
+    {:else if parsedQuery.error || lazySearchError}
+      <p class="text-meta text-danger px-1">{parsedQuery.error ?? lazySearchError}</p>
     {:else if filterTruncated}
       <p class="text-meta text-warn px-1">
-        Filter stopped at its time budget — showing partial results. Narrow the pattern.
+        {lazyMode && lazySearchTruncationReason
+          ? lazySearchTruncationReason
+          : "Filter stopped at its time budget — showing partial results. Narrow the pattern."}
       </p>
     {:else if queryFocused}
       <p class="text-meta text-faint px-1.5 leading-snug">{QUERY_SYNTAX}</p>
@@ -1853,7 +2146,7 @@
     }}
     onkeydown={handleKeydown}
   >
-    {#if isLoading && !hasLoaded}
+    {#if (isLoading && !hasLoaded) || (lazyMode && isFiltering && lazySearchLoading && rows.length === 0)}
       <div class="p-3 space-y-1 overflow-hidden h-full">
         <Skeleton variant="tree-row" count={14} />
       </div>
@@ -1968,7 +2261,10 @@
                   style="padding-left: {INDENT_BASE + r.depth * INDENT_STEP}px;"
                 >
                   {#if r.kind === "dir"}
-                    {#if isCollapsed(r.path)}
+                    {#if lazyLoadingDirs[r.path]}
+                      <Loader2 size={12} class="shrink-0 text-textMuted animate-spin" data-testid="file-tree-dir-loading" />
+                      <FolderOpen size={13} class="shrink-0 text-warn" />
+                    {:else if isCollapsed(r.path)}
                       <ChevronRight size={12} class="shrink-0 text-textMuted" />
                       <Folder size={13} class="shrink-0 text-warn/80" />
                     {:else}

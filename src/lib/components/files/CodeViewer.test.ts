@@ -146,16 +146,39 @@ describe("CodeViewer", () => {
     expect(source).toContain(`repoStore.setError("Couldn't copy file content to clipboard")`);
   });
 
-  it("windows the read-only view and caps oversized files", () => {
+  it("windows the read-only view without an 80k-line render cap", () => {
     expect(source).toContain("bind:scrollTop");
-    expect(source).toContain("MAX_RENDER_LINES");
-    expect(source).toContain("linesTruncated");
+    expect(source).not.toContain("MAX_RENDER_LINES");
+    expect(source).not.toContain("linesTruncated");
   });
 
-  it("does not request a whole-document highlight for a file past the render cap", () => {
-    // ft-0ff882a6: the byte limit lives in highlightDocument (diff/highlight
-    // tests); the render cap is this viewer's, so the skip is here.
-    expect(source).toContain("if (!usesTreeSitter(lang) || isEditing || linesTruncated) return;");
+  it("renders a 120,000-line file without truncating lines or showing a truncation banner", () => {
+    const content = Array.from({ length: 120_000 }, (_, i) => `const line${i + 1} = ${i + 1};`).join("\n");
+    const { body } = render(CodeViewer, {
+      props: { filePath: "big.ts", content, readOnly: true },
+    });
+    expect(body).toContain("120000 lines");
+    expect(body).not.toContain("Showing first");
+  });
+
+  it("decouples read-only splitFile/carryAt/indentInfo/searchResult from editDraft on keystrokes", () => {
+    expect(source).toContain('let splitFile = $derived.by(() => content.split("\\n"));');
+    const onEditInput = source.slice(
+      source.indexOf("function onEditInput"),
+      source.indexOf("function onEditScroll"),
+    );
+    expect(onEditInput).toContain("editDraft = value;");
+    expect(onEditInput).not.toContain("splitFile(");
+    const searchDerived = source.slice(
+      source.indexOf("let searchResult = $derived.by"),
+      source.indexOf("let matches = $derived"),
+    );
+    expect(searchDerived).toContain("if (!isSearchOpen || !debouncedQuery)");
+    expect(searchDerived).toContain('const lines = isEditing ? editDraft.split("\\n") : rawLines;');
+  });
+
+  it("skips whole-document tree-sitter highlight while editing", () => {
+    expect(source).toContain("if (!usesTreeSitter(lang) || isEditing) return;");
   });
 
   it("renders non-tree-sitter syntect languages cleanly without forcing plaintext", () => {

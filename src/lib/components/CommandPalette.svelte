@@ -25,6 +25,7 @@
   import { activeModPaletteCommands, modStore } from "../mods/modStore";
   import { PALETTE_MODES, PAGE_SIZE, MAX_QUERY_LENGTH, modeLandsOnRepositoryPage, parsePaletteQuery, rankItems, readFrecency, recordFrecency, actionFailure, type PaletteItem, type PaletteMode, type Frecency, type PaletteStorage } from "../palette/model";
   import { emptySearch, scheduleSearch, workspaceRoot } from "../palette/search";
+  import { isLazyRepo } from "../files/repoListing";
 
   /**
    * The view bar's search field shows this same palette inline, as a results
@@ -97,7 +98,10 @@
     const searchMode = mode;
     const path = repoPath;
     const generation = repoGeneration;
-    const searchText = searchMode === "files" ? "" : effectiveSearchText;
+    const searchText =
+      searchMode === "files"
+        ? (path && isLazyRepo(path) ? effectiveSearchText : "")
+        : effectiveSearchText;
     const semantic = searchMode === "workspace" ? parsed.semantic : false;
     void generation; void retrySignal;
     if (!open || !path || !(searchMode === "files" || searchMode === "symbols" || searchMode === "workspace") || (searchMode !== "files" && !searchText)) {
