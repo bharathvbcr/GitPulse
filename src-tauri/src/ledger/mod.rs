@@ -30,6 +30,7 @@
 
 mod anchor;
 pub mod attribution;
+pub mod audit_export;
 pub mod bindings;
 mod blob_id;
 mod cap;

@@ -351,6 +351,7 @@
     "allow-cmd-adopt-ledger",
     "allow-cmd-save-conflict",
     "allow-cmd-save-export",
+    "allow-cmd-audit-export-generate",
     "allow-cmd-scan-coverage",
     "allow-cmd-scan-deps-health",
     "allow-cmd-scan-secrets",

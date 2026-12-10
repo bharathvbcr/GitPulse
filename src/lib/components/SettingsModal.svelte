@@ -156,6 +156,7 @@
   import KeybindingsSettings from "./KeybindingsSettings.svelte";
   import CustomLaunchersEditor from "./settings/CustomLaunchersEditor.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
+  import AuditExportCard from "./settings/AuditExportCard.svelte";
 
   const loadWorkspaceImporter = () => import("./settings/WorkspaceImportModal.svelte");
   let workspaceImporterOpen = $state(false);
@@ -1811,7 +1812,7 @@
                     <CustomLaunchersEditor active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "crash-reports"])}>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "audit-export", "crash-reports"])}>
                   <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
                     <div>
                       <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
@@ -1831,6 +1832,9 @@
                   </div>
                   <div data-setting="diagnostics-bundle" hidden={!shown("diagnostics-bundle")}>
                     <DiagnosticsBundleCard />
+                  </div>
+                  <div data-setting="audit-export" hidden={!shown("audit-export")}>
+                    <AuditExportCard />
                   </div>
                   <div data-setting="crash-reports" hidden={!shown("crash-reports")}>
                     <SettingToggle

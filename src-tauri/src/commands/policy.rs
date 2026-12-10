@@ -395,3 +395,12 @@ mod policy_command_tests {
         assert!(crate::grants::list_active_grants(repo).unwrap().is_empty());
     }
 }
+
+/// Generates a redacted local ledger audit export payload with SHA-256 digest (`audit_export`).
+/// Usable in Waylode Primary without sign-in and with zero network calls.
+#[tauri::command(async)]
+pub async fn cmd_audit_export_generate(
+    req: crate::ledger::audit_export::AuditExportRequest,
+) -> Result<crate::ledger::audit_export::AuditExportReport, IpcError> {
+    off_thread(move || crate::ledger::audit_export::build_audit_export(&req)).await
+}
