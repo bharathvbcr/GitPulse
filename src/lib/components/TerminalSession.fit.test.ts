@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { buildTermTheme, sameTheme, shouldRefit } from "./TerminalSession.svelte";
+import { buildTermTheme, isTranslucentHexColor, sameTheme, shouldRefit } from "./TerminalSession.svelte";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "TerminalSession.svelte"),
@@ -136,6 +136,33 @@ describe("TerminalSession theme", () => {
     const body = source.slice(source.indexOf("function applyTheme"), source.indexOf("function applyTheme") + 400);
     expect(body).toContain("sameTheme(");
     expect(source).not.toMatch(/term\.options\.theme = termTheme\(\)/);
+  });
+
+  it("refits the terminal and clears the glyph atlas when the font family changes", () => {
+    const body = source.slice(source.indexOf("function applyTheme"), source.indexOf("function linkBuffer"));
+    expect(body).toContain("if (fontChanged)");
+    expect(body).toContain('refitAfterMetricsChange("font")');
+    expect(body).toContain("gpu?.clearAtlas()");
+    // Font refit must not be gated on `sameTheme` returning true/false alone:
+    // both font-only changes and preset switches (font + palette) must refit.
+    expect(body.indexOf('refitAfterMetricsChange("font")')).toBeGreaterThan(body.indexOf("term.options.theme = next"));
+  });
+
+  it("keeps allowTransparency synchronized with background translucency on live theme updates", () => {
+    expect(isTranslucentHexColor("#141a29")).toBe(false);
+    expect(isTranslucentHexColor("#141a29ff")).toBe(false);
+    expect(isTranslucentHexColor("#fff")).toBe(false);
+    expect(isTranslucentHexColor("#ffff")).toBe(false);
+    expect(isTranslucentHexColor("#00000000")).toBe(true);
+    expect(isTranslucentHexColor("#141a2980")).toBe(true);
+    expect(isTranslucentHexColor("#fff8")).toBe(true);
+    expect(isTranslucentHexColor(undefined)).toBe(false);
+
+    const body = source.slice(source.indexOf("function applyTheme"), source.indexOf("function linkBuffer"));
+    expect(body).toContain("isTranslucentHexColor(next.background)");
+    expect(body).toMatch(/term\.options\.allowTransparency !== allowTransparency/);
+    expect(body).toMatch(/term\.options\.allowTransparency = allowTransparency/);
+    expect(body.indexOf("term.options.allowTransparency = allowTransparency")).toBeLessThan(body.indexOf("term.options.theme = next"));
   });
 });
 
