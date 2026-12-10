@@ -176,6 +176,7 @@
   import RepoTabBar from "./lib/components/RepoTabBar.svelte";
   import ViewBar from "./lib/components/ViewBar.svelte";
   import PromptModal from "./lib/components/PromptModal.svelte";
+  import { panelId, tabId } from "./lib/dom/tablist";
   import {
     FolderOpen,
     Download,
@@ -1874,7 +1875,13 @@
   <MaviBridge />
 
   <!-- The repository surface. Hidden, not unmounted, while Fleet is open. -->
-  <div class="flex-1 flex flex-col min-h-0" class:hidden={$interfaceStore.globalSurface !== "repository"}>
+  <div
+    role="tabpanel"
+    id={panelId("workspace", "repository")}
+    aria-labelledby={$repoStore.activeTabId ? tabId("workspace", $repoStore.activeTabId) : undefined}
+    class="flex-1 flex flex-col min-h-0"
+    class:hidden={$interfaceStore.globalSurface !== "repository"}
+  >
   {#if !$repoStore.currentPath}
     <!-- Welcome & Open Repository Screen -->
     <div class="gp-welcome flex-1 flex flex-col items-center justify-center p-8 bg-background select-none relative overflow-hidden">
@@ -2084,7 +2091,7 @@
 
   {#if tasksMounted && !surfaceDisabled("tasks", $featureStore.disabled)}
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("tasks", error)}>
-      <div class="gp-workspace flex-1 flex flex-col min-h-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "tasks"} data-waylode-moddable="true" data-waylode-region="surface-tasks">
+      <div role="tabpanel" id={panelId("workspace", "tasks")} aria-labelledby={tabId("workspace", "tasks")} class="gp-workspace flex-1 flex flex-col min-h-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "tasks"} data-waylode-moddable="true" data-waylode-region="surface-tasks">
         {#if tasksShed}
           <Skeleton variant="pane-shell" />
         {:else}
@@ -2098,7 +2105,7 @@
     <!-- Workspace-scoped, so it survives repository switches; hidden rather
          than unmounted for the same reason the terminal is. -->
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("fleet", error)}>
-      <div class="flex-1 flex flex-col min-h-0" class:hidden={!fleetOpen} data-waylode-moddable="true" data-waylode-region="surface-fleet">
+      <div role="tabpanel" id={panelId("workspace", "fleet")} aria-labelledby={tabId("workspace", "fleet")} class="flex-1 flex flex-col min-h-0" class:hidden={!fleetOpen} data-waylode-moddable="true" data-waylode-region="surface-fleet">
         {#if fleetShed}
           <Skeleton variant="pane-shell" />
         {:else}
@@ -2110,7 +2117,7 @@
 
   {#if agentsMounted && !surfaceDisabled("agents", $featureStore.disabled)}
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("agents", error)}>
-      <div class="gp-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "agents"} data-waylode-moddable="true" data-waylode-region="surface-agents">
+      <div role="tabpanel" id={panelId("workspace", "agents")} aria-labelledby={tabId("workspace", "agents")} class="gp-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "agents"} data-waylode-moddable="true" data-waylode-region="surface-agents">
         {#if agentsShed}
           <Skeleton variant="pane-shell" />
         {:else}

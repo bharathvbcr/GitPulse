@@ -172,13 +172,19 @@
       // `scroller` is the part of it that scrolls, which is where overflow,
       // the fade and the cue live.
       const strip = () => $('[role="tablist"][aria-label="Workspace"]');
+      const bar = () => $("[data-repo-strip]");
+      const toolbar = () => $("[data-workspace-tab-actions]");
       const scroller = () => $("[data-repo-strip-scroller]");
       const announcement = () => $("[data-move-announcement]");
       const shells = () => $$("[data-stack-shell]", strip());
       const pills = () => $$("[data-tab-shell-index]", strip());
-      const stackShell = (label) => shells().find((el) => el.textContent.includes(label));
+      const stackShell = (label) =>
+        $$("[data-stack-shell]", bar()).find((el) => el.textContent.includes(label));
       const head = (label) => $("[data-stack-head]", stackShell(label));
-      const switcher = (label) => $("[data-stack-switch]", stackShell(label));
+      const switcher = (label) => {
+        const key = stackShell(label)?.dataset.stackShell;
+        return key ? $(`[data-stack-switch="${CSS.escape(key)}"]`, toolbar()) : null;
+      };
       const menu = () => $("[data-stack-menu]");
       const activePath = () => get(repoStore).openTabs.find((t) => t.isActive)?.path;
       const order = () => get(repoStore).openTabs.map((t) => t.path);
@@ -204,6 +210,8 @@
           // A workspace pane drawn beneath the bar, later in source order and
           // lower in z-order, to prove the bar's dropdowns are not clipped by it.
           const pane = document.createElement("div");
+          pane.setAttribute("role", "tabpanel");
+          pane.id = "workspace-panel-repository";
           pane.style.cssText = "position:relative;z-index:10;height:700px;background:rgb(30 41 59)";
           $("#stage").append(pane);
           // Opened in the order agents and people actually do it: the
@@ -446,6 +454,8 @@
           check("turning stacking back on restores both stacks", () => shells().length === 2);
 
           // ---- a stack of one dissolves ------------------------------------
+          head("Api").click();
+          await settle();
           switcher("Api").click();
           await settle();
           const apiRows = $$("[data-stack-member-row]", menu());
@@ -579,9 +589,10 @@
           // ---- tabs: roving stop, close outside the tab, keyboard ----------
           check("every tab is a button and the tablist itself is not a tab stop", () =>
             $$('[role="tab"]', strip()).every((el) => el.tagName === "BUTTON") && strip().tabIndex === -1);
-          check("close controls sit beside their tab, never inside it, and are not tab stops", () => {
-            const closes = $$("[data-tab-close]", strip());
-            return closes.length === pills().length && closes.every((el) => !el.closest('[role="tab"]') && el.tabIndex === -1);
+          check("close controls live in the sibling toolbar outside role='tablist', never inside a tab", () => {
+            const closesInTablist = $$("[data-tab-close]", strip());
+            const closesInToolbar = $$("[data-tab-close]", toolbar());
+            return closesInTablist.length === 0 && closesInToolbar.length >= 1 && closesInToolbar.every((el) => !el.closest('[role="tablist"]') && !el.closest('[role="tab"]'));
           });
           check("exactly one tab is the roving stop, and it is the active one", () => {
             const stops = $$('[role="tab"]', strip()).filter((el) => el.tabIndex === 0);
@@ -847,8 +858,8 @@
           repoStore.setTabGroup(rec(SITE).id, "ops");
           repoStore.setTabGroup(rec(SITE_WT).id, "ops");
           await settle();
-          const groupHead = (name) => $(`[data-group-head="${name}"]`, strip());
-          const groupHeader = (name) => $(`[data-group-header="${name}"]`, strip());
+          const groupHead = (name) => $(`[data-group-head="${name}"]`, toolbar());
+          const groupHeader = (name) => $(`[data-group-header="${name}"]`, toolbar());
           const groupMenuEl = () => $("[data-group-menu]");
           check("a group head names the group, counts its repositories and reports it expanded", () =>
             !!groupHead("ops") && words(groupHead("ops")).includes("ops") && words(groupHead("ops")).includes("(2)") &&

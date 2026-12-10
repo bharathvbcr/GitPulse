@@ -198,18 +198,21 @@ describe("RepoTabBar", () => {
     }
 
     // One snippet draws all three surfaces, so Fleet's wiring is read at its
-    // call site and the close control's behaviour at the snippet.
+    // call site and the close control lives in the sibling toolbar outside
+    // role="tablist" so the tablist owns only role="tab" controls.
     const fleet = source.slice(
       source.indexOf('id: "fleet"'),
       source.indexOf('id: "agents"'),
     );
     expect(fleet).toContain("onselect: () => interfaceStore.toggleFleet()");
     expect(fleet).toContain("onclose: () => interfaceStore.setFleetOpen(false)");
-    const snippet = source.slice(source.indexOf("{#snippet surfaceTab"), source.indexOf("{#snippet groupHead"));
-    expect(snippet.indexOf("onclick={spec.onselect}")).toBeLessThan(snippet.indexOf('data-testid="{spec.id}-tab-close"'));
-    expect(snippet).toContain("{#if spec.open}");
-    expect(snippet).toContain("event.stopPropagation()");
-    expect(snippet).toContain("spec.onclose()");
+    const toolbarStart = source.indexOf("data-workspace-tab-actions");
+    const toolbar = source.slice(
+      toolbarStart,
+      source.indexOf("data-overflow-menu", toolbarStart),
+    );
+    expect(toolbar).toContain('data-testid="{activeSurfaceClose.surfaceId}-tab-close"');
+    expect(toolbar).toContain("activeSurfaceClose.onclose()");
   });
 
   it("renders tab bar when tabs are open", async () => {

@@ -363,7 +363,15 @@ async function run(){
   await clickPreview("Sidebar",'button[title="3 changed files"]');
   layoutStore.toggleCollapsed();
   await clickPreview("ViewBar",'button[aria-label="Preview 3 uncommitted changes"]');
-  await clickPreview("RepoTabBar",'button[aria-label="Preview uncommitted changes in beta"]',other);
+  await oldCommit();await show("RepoTabBar");
+  await until(()=>[...surface.querySelectorAll('[role="tab"]')].find(el=>el.textContent.includes("beta")),"RepoTabBar beta tab");
+  [...surface.querySelectorAll('[role="tab"]')].find(el=>el.textContent.includes("beta")).click();
+  await until(()=>surface.querySelector('button[aria-label="Preview uncommitted changes in beta"]'),"RepoTabBar trigger");
+  surface.querySelector('button[aria-label="Preview uncommitted changes in beta"]').click();
+  await until(()=>get(repoStore).selectedCommitId===null&&!get(repoStore).selectedDiffPending,"RepoTabBar diff");
+  check("RepoTabBar: correct repository and index side",get(repoStore).currentPath===other&&get(repoStore).selectedIsStaged===true);
+  check("RepoTabBar: shared file rail",!!preview.querySelector('[aria-label="Files in this diff"]')&&preview.textContent.includes("shared.ts")&&preview.textContent.includes("notes.md"));
+  check("RepoTabBar: actual modifications",preview.textContent.includes(`${other} staged modification`)&&!preview.textContent.includes("old commit content"));
   await clickPreview("WorktreesPanel",'button[title$="in /workspace/beta"]',other);
   await clickPreview("WorkView",'button[title="Preview staged files and modifications"]');
   await clickPreview("WorkView",'button[title="Preview unstaged files and modifications"]',root,false);
