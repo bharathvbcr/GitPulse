@@ -274,10 +274,18 @@ mod imp {
         };
         let sampler_dir = temp.path().join("sampler");
         std::fs::create_dir_all(&sampler_dir).expect("sampler dir");
-        let idle_host_load = || -> Sample {
-            let handle = waylode_lib::sysload::start(waylode_lib::sysload::SamplerOptions::new(
-                sampler_dir.clone(),
-            ))
+        let idle_host_load = |hibernated: bool| -> Sample {
+            struct ResetHibernate;
+            impl Drop for ResetHibernate {
+                fn drop(&mut self) {
+                    waylode_lib::sysload::set_app_hibernated(false);
+                }
+            }
+            let _reset = ResetHibernate;
+            waylode_lib::sysload::set_app_hibernated(hibernated);
+            let handle = waylode_lib::sysload::start_app(
+                waylode_lib::sysload::SamplerOptions::new(sampler_dir.clone()),
+            )
             .unwrap_or_else(|error| panic!("host-load sampler: {error}"));
             // The first tick (full process scan, writer election) settles first.
             std::thread::sleep(Duration::from_millis(3000));
@@ -290,6 +298,30 @@ mod imp {
             let secs = elapsed.as_secs_f64();
             Sample::default()
                 .counter("sampler", 1)
+                .metric(NAMES.0, after.0.saturating_sub(before.0) as f64 / secs)
+                .metric(NAMES.1, after.1.saturating_sub(before.1) as f64 / secs)
+                .elapsed(elapsed)
+        };
+        let idle_pressure_hibernated = || -> Sample {
+            struct ResetHibernate;
+            impl Drop for ResetHibernate {
+                fn drop(&mut self) {
+                    waylode_lib::sysload::set_app_hibernated(false);
+                }
+            }
+            let _reset = ResetHibernate;
+            waylode_lib::sysload::set_app_hibernated(true);
+            let handle = waylode_lib::desktop::pressure::bench_seam::BenchHandle::start()
+                .unwrap_or_else(|error| panic!("desktop pressure loop: {error}"));
+            std::thread::sleep(Duration::from_millis(300));
+            let (before, started) = (counters(), Instant::now());
+            std::thread::sleep(window);
+            let (elapsed, after) = (started.elapsed(), counters());
+            handle.stop();
+            std::thread::sleep(Duration::from_millis(200));
+            let secs = elapsed.as_secs_f64();
+            Sample::default()
+                .counter("pressure", 1)
                 .metric(NAMES.0, after.0.saturating_sub(before.0) as f64 / secs)
                 .metric(NAMES.1, after.1.saturating_sub(before.1) as f64 / secs)
                 .elapsed(elapsed)
@@ -371,7 +403,20 @@ mod imp {
         #[cfg(target_os = "macos")]
         cases.push(Case::new("idle mailbox", idle_mailbox).ungated());
         cases.push(Case::new("idle alerts bridge", idle_alerts_bridge).ungated());
-        cases.push(Case::new("idle host-load sampler", idle_host_load).ungated());
+        cases.push(Case::new("idle host-load sampler", move || idle_host_load(false)).ungated());
+        cases.push(
+            Case::new("idle host-load sampler (hibernated)", move || {
+                idle_host_load(true)
+            })
+            .ungated(),
+        );
+        cases.push(
+            Case::new(
+                "idle desktop pressure (hibernated)",
+                idle_pressure_hibernated,
+            )
+            .ungated(),
+        );
         for n in [8usize, 24] {
             cases.push(Case::new(format!("idle {n} watches"), move || idle_watches(n)).ungated());
         }

@@ -51,9 +51,13 @@ struct GatedSink {
 }
 
 impl TraceSink for GatedSink {
-    fn append(&mut self, record: &TraceRecord) -> Result<(), String> {
+    fn append(&mut self, record: &TraceRecord, sync: bool) -> Result<(), String> {
         self.gate.pass();
-        self.ring.append(record)
+        self.ring.append(record, sync)
+    }
+
+    fn sync(&mut self) -> Result<(), String> {
+        self.ring.sync()
     }
 }
 
@@ -76,13 +80,17 @@ struct FlakySink {
 }
 
 impl TraceSink for FlakySink {
-    fn append(&mut self, record: &TraceRecord) -> Result<(), String> {
+    fn append(&mut self, record: &TraceRecord, sync: bool) -> Result<(), String> {
         self.gate.pass();
         if self.failures > 0 {
             self.failures -= 1;
             return Err("disk said no".into());
         }
-        self.ring.append(record)
+        self.ring.append(record, sync)
+    }
+
+    fn sync(&mut self) -> Result<(), String> {
+        self.ring.sync()
     }
 }
 

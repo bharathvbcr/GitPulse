@@ -214,3 +214,64 @@ fn the_latency_serializes_with_its_median_count_and_flag() {
         serde_json::json!({ "median_ms": 1360, "n": 12, "slow": true })
     );
 }
+
+#[test]
+fn exec_probe_parks_while_hibernated_or_disabled_and_wakes_on_signal() {
+    use std::sync::atomic::AtomicUsize;
+
+    let hibernated = Arc::new(AtomicBool::new(true));
+    let enabled = Arc::new(AtomicBool::new(true));
+    let runs = Arc::new(AtomicUsize::new(0));
+
+    let hib_read = hibernated.clone();
+    let en_read = enabled.clone();
+    let runs_inc = runs.clone();
+    let probe = start_with(
+        Duration::from_millis(50),
+        move || hib_read.load(Ordering::Acquire),
+        move || en_read.load(Ordering::Acquire),
+        move || {
+            runs_inc.fetch_add(1, Ordering::SeqCst);
+            ms(10)
+        },
+    )
+    .expect("probe starts");
+
+    // While hibernated: zero probes should run.
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "hibernated exec-probe must spawn zero probes"
+    );
+
+    // Un-hibernate and wake: probes resume promptly.
+    hibernated.store(false, Ordering::Release);
+    super::super::sampler::notify_wake();
+    assert!(
+        crate::test_support::wait_until(Duration::from_secs(5), || runs.load(Ordering::SeqCst)
+            >= 2),
+        "exec-probe did not wake when un-hibernated"
+    );
+
+    // Disable and wake: probes park with zero further runs.
+    enabled.store(false, Ordering::Release);
+    super::super::sampler::notify_wake();
+    std::thread::sleep(Duration::from_millis(80));
+    let count_after_disable = runs.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        count_after_disable,
+        "disabled exec-probe must park without spawning probes"
+    );
+
+    // Stopping while parked must exit promptly.
+    let stop_start = Instant::now();
+    probe.stop();
+    assert!(
+        stop_start.elapsed() < Duration::from_secs(1),
+        "stopping parked exec-probe took {:?}",
+        stop_start.elapsed()
+    );
+}

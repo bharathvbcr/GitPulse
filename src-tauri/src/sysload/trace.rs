@@ -684,31 +684,48 @@ impl TraceWriter {
         self.next_seq
     }
 
-    /// Writes `record` into its slot and `fsync`s. The record is whole or its
-    /// checksum fails; there is no second write to keep in step with it.
-    pub fn append(&mut self, record: &TraceRecord) -> Result<(), String> {
+    /// Writes `record` into its slot and `fsync`s when `sync` is `true`. Calm
+    /// `Clear` ticks pass `sync = false` so they stay in the OS page cache
+    /// without waking the disk every 10 s, while elevated/severe ticks and
+    /// shutdown still call `sync_all()`. The record is whole or its checksum
+    /// fails; there is no second write to keep in step with it.
+    pub fn append(&mut self, record: &TraceRecord, sync: bool) -> Result<(), String> {
         let seq = self.next_seq;
         let slot = (seq - 1) % u64::from(self.capacity);
         let at = HEADER_LEN as u64 + slot * RECORD_LEN as u64;
         write_at(&self.file, &encode_record(seq, record), at)
             .map_err(|e| format!("could not write {}: {e}", self.path.display()))?;
-        self.file
-            .sync_all()
-            .map_err(|e| format!("could not sync {}: {e}", self.path.display()))?;
+        if sync {
+            self.sync()?;
+        }
         self.next_seq = seq + 1;
         Ok(())
+    }
+
+    /// Flushes any previously buffered page-cache writes to disk.
+    pub fn sync(&mut self) -> Result<(), String> {
+        self.file
+            .sync_all()
+            .map_err(|e| format!("could not sync {}: {e}", self.path.display()))
     }
 }
 
 /// Where a record goes once the feed's thread has it: the ring file, or in a
 /// test something that blocks.
 pub trait TraceSink: Send {
-    fn append(&mut self, record: &TraceRecord) -> Result<(), String>;
+    fn append(&mut self, record: &TraceRecord, sync: bool) -> Result<(), String>;
+    fn sync(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 impl TraceSink for TraceWriter {
-    fn append(&mut self, record: &TraceRecord) -> Result<(), String> {
-        TraceWriter::append(self, record)
+    fn append(&mut self, record: &TraceRecord, sync: bool) -> Result<(), String> {
+        TraceWriter::append(self, record, sync)
+    }
+
+    fn sync(&mut self) -> Result<(), String> {
+        TraceWriter::sync(self)
     }
 }
 
@@ -920,6 +937,7 @@ fn feed_loop(shared: &Arc<FeedShared>, opener: &TraceOpener, dir: &Path, boot_id
             }
         }
     };
+    let mut dirty = false;
     loop {
         let mut state = shared.lock();
         while state.slot.is_none() && !state.closed {
@@ -928,18 +946,31 @@ fn feed_loop(shared: &Arc<FeedShared>, opener: &TraceOpener, dir: &Path, boot_id
                 .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        let closing = state.closed;
         let Some(mut record) = state.slot.take() else {
+            drop(state);
+            if dirty {
+                if let Err(why) = sink.sync() {
+                    shared.lock().problem = Some(format!("trace: {why}"));
+                }
+            }
             return;
         };
         let carried = std::mem::take(&mut state.dropped_unwritten);
         record.dropped_before = carried;
         record.dropped_total = state.dropped_total;
         drop(state);
+        // Calm Clear ticks write to the OS page cache without forcing a disk
+        // flush every 10 s; elevated/severe ticks and shutdown still sync.
+        let sync = closing || record.tier != Some(Tier::Clear);
         // The only place that waits on the file, with no lock held.
-        let outcome = sink.append(&record);
+        let outcome = sink.append(&record, sync);
         let mut state = shared.lock();
         match outcome {
-            Ok(()) => state.problem = None,
+            Ok(()) => {
+                dirty = !sync;
+                state.problem = None;
+            }
             Err(why) => {
                 // The record is lost as surely as one the slot refused: it
                 // is counted the same way, with what it was carrying, so the

@@ -426,7 +426,55 @@ pub struct PressureHandle(Arc<AtomicBool>);
 impl PressureHandle {
     pub fn stop(&self) {
         self.0.store(true, Ordering::Release);
+        crate::sysload::sampler::notify_wake();
     }
+}
+
+fn start_loop(
+    poll_interval: Duration,
+    is_hibernated: impl Fn() -> bool + Send + 'static,
+    mut on_poll: impl FnMut() + Send + 'static,
+) -> Result<(PressureHandle, std::thread::JoinHandle<()>), String> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = PressureHandle(stop.clone());
+    let thread = crate::supervisor::spawn_service("relief-surfaces", move || {
+        while !stop.load(Ordering::Acquire) {
+            if is_hibernated() {
+                let (lock, cvar) = crate::sysload::sampler::wake_signal();
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !stop.load(Ordering::Acquire) && is_hibernated() {
+                    guard = cvar
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                continue;
+            }
+            let deadline = std::time::Instant::now() + poll_interval;
+            let (lock, cvar) = crate::sysload::sampler::wake_signal();
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !stop.load(Ordering::Acquire) && !is_hibernated() {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (next_guard, _) = cvar
+                    .wait_timeout(guard, deadline - now)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
+            }
+            drop(guard);
+            if stop.load(Ordering::Acquire) || is_hibernated() {
+                continue;
+            }
+            on_poll();
+        }
+    })
+    .map_err(|error| error.to_string())?;
+    Ok((handle, thread))
 }
 
 /// Draws `pressure` on the status item on the main thread and waits, bounded,
@@ -448,21 +496,12 @@ fn apply_on_main(app: &AppHandle, pressure: HostPressure) -> Result<(), String> 
 /// last state), carries its memory across the restart, and ends when the
 /// returned handle is stopped. It only reads.
 pub fn start(app: &AppHandle) -> Option<PressureHandle> {
-    let stop = Arc::new(AtomicBool::new(false));
-    let handle = PressureHandle(stop.clone());
     let app = app.clone();
     let mut poller = Poller::default();
-    let spawned = crate::supervisor::spawn_service("relief-surfaces", move || {
-        while !stop.load(Ordering::Acquire) {
-            // Slept in slices so a stop is heard within a second.
-            let mut waited = Duration::ZERO;
-            while waited < POLL && !stop.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_secs(1));
-                waited += Duration::from_secs(1);
-            }
-            if stop.load(Ordering::Acquire) {
-                return;
-            }
+    let spawned = start_loop(
+        POLL,
+        crate::sysload::sampler::is_app_hibernated,
+        move || {
             let outcome = match relief_status::default_dir() {
                 Some(dir) => relief_status::read_status(&dir),
                 None => ReliefOutcome::Unreadable {
@@ -493,13 +532,68 @@ pub fn start(app: &AppHandle) -> Option<PressureHandle> {
                     }
                 },
             );
-        }
-    });
+        },
+    );
     match spawned {
-        Ok(_) => Some(handle),
+        Ok((handle, _)) => Some(handle),
         Err(error) => {
             log::warn!(target: "desktop", "pressure relief surfaces did not start: {error}");
             None
+        }
+    }
+}
+
+/// Benchmark seam that runs the production `relief-surfaces` condvar loop and
+/// disk reads without requiring a live Tauri `AppHandle`.
+pub mod bench_seam {
+    use super::*;
+
+    /// Running `relief-surfaces` loop for benchmarks; stops and joins on
+    /// [`BenchHandle::stop`].
+    pub struct BenchHandle {
+        handle: PressureHandle,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl BenchHandle {
+        /// Starts the `relief-surfaces` loop using the production `POLL`
+        /// cadence, `APP_HIBERNATED` gate, and `relief_status` / `severity_now`
+        /// disk reads.
+        pub fn start() -> Result<Self, String> {
+            let mut poller = Poller::default();
+            let (handle, thread) = start_loop(
+                POLL,
+                crate::sysload::sampler::is_app_hibernated,
+                move || {
+                    let outcome = match relief_status::default_dir() {
+                        Some(dir) => relief_status::read_status(&dir),
+                        None => ReliefOutcome::Unreadable {
+                            reason: "there is no per-user config directory (HOME unset)".into(),
+                        },
+                    };
+                    poller.episode.terminate_at_cap =
+                        crate::tool_config::host_load_supervisor_terminate();
+                    poller.step(
+                        &outcome,
+                        severity_now(),
+                        relief_status::now_ms(),
+                        &mut |_| Ok(()),
+                        &mut |_| {},
+                    );
+                },
+            )?;
+            Ok(Self {
+                handle,
+                thread: Some(thread),
+            })
+        }
+
+        /// Stops the loop via [`PressureHandle::stop`] and joins its thread.
+        pub fn stop(mut self) {
+            self.handle.stop();
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -896,5 +990,55 @@ mod tests {
         let b = cap_notice("");
         assert_ne!(a.native_id(), b.native_id());
         assert!(a.native_id().starts_with("gitpulse.relief."));
+    }
+
+    #[test]
+    fn pressure_loop_parks_while_hibernated_and_stops_promptly() {
+        use std::sync::atomic::AtomicUsize;
+
+        let hibernated = Arc::new(AtomicBool::new(true));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let hib_read = hibernated.clone();
+        let polls_inc = polls.clone();
+
+        let (handle, thread) = start_loop(
+            Duration::from_millis(60),
+            move || hib_read.load(Ordering::Acquire),
+            move || {
+                polls_inc.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .expect("pressure loop starts");
+
+        // While hibernated: zero disk polls.
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            0,
+            "hibernated relief-surfaces loop must not poll"
+        );
+
+        // Un-hibernate: polling resumes.
+        hibernated.store(false, Ordering::Release);
+        crate::sysload::sampler::notify_wake();
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(5), || {
+                polls.load(Ordering::SeqCst) >= 2
+            }),
+            "relief-surfaces loop did not resume after un-hibernating"
+        );
+
+        // Re-hibernate and verify stop() wakes and exits promptly (well under 1 s).
+        hibernated.store(true, Ordering::Release);
+        crate::sysload::sampler::notify_wake();
+        std::thread::sleep(Duration::from_millis(80));
+        let stop_began = std::time::Instant::now();
+        handle.stop();
+        thread.join().expect("pressure thread joins");
+        assert!(
+            stop_began.elapsed() < Duration::from_millis(500),
+            "PressureHandle::stop() took {:?}",
+            stop_began.elapsed()
+        );
     }
 }

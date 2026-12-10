@@ -38,16 +38,21 @@ pub const HIBERNATED_CADENCE_MS: u64 = 20_000;
 
 static APP_HIBERNATED: AtomicBool = AtomicBool::new(false);
 
-fn wake_signal() -> &'static (Mutex<u64>, Condvar) {
+pub(crate) fn wake_signal() -> &'static (Mutex<u64>, Condvar) {
     static SIGNAL: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
     SIGNAL.get_or_init(|| (Mutex::new(0), Condvar::new()))
 }
 
-fn notify_wake() {
+pub(crate) fn notify_wake() {
     let (lock, cvar) = wake_signal();
     let mut gen = lock.lock().unwrap_or_else(PoisonError::into_inner);
     *gen = gen.wrapping_add(1);
     cvar.notify_all();
+}
+
+/// Whether the main WebView is currently hibernated.
+pub(crate) fn is_app_hibernated() -> bool {
+    APP_HIBERNATED.load(Ordering::Acquire)
 }
 
 /// Updates whether the main WebView is hibernated. When hibernated and idle,
@@ -62,7 +67,7 @@ pub fn set_app_hibernated(hibernated: bool) {
 }
 
 pub fn active_agent_work_present(dir: &Path) -> bool {
-    if let Some(shared) = APP_SAMPLER.get() {
+    if let Some(shared) = app_sampler() {
         let procs = shared
             .status
             .lock()
@@ -519,6 +524,8 @@ pub struct StopHandle {
     thread: Option<std::thread::JoinHandle<()>>,
     /// The exec probe `start_app` started, stopped with the sampler.
     probe: Option<super::exec_probe::ExecProbe>,
+    /// Whether this handle registered `APP_SAMPLER` and `APP_GOVERNOR`.
+    is_app: bool,
 }
 
 impl StopHandle {
@@ -531,6 +538,18 @@ impl StopHandle {
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
             let _ = thread.join();
+        }
+        if self.is_app {
+            let mut slot = APP_SAMPLER
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &self.shared))
+            {
+                *slot = None;
+            }
+            governor::unregister_app(&self.shared.governor);
         }
     }
 
@@ -545,11 +564,18 @@ impl StopHandle {
 }
 
 /// The app's own sampler, whose status [`status`] serves.
-static APP_SAMPLER: OnceLock<Arc<Shared>> = OnceLock::new();
+static APP_SAMPLER: std::sync::RwLock<Option<Arc<Shared>>> = std::sync::RwLock::new(None);
+
+fn app_sampler() -> Option<Arc<Shared>> {
+    APP_SAMPLER
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
 
 /// Starts the app's sampler: the one [`status`] reports. Called once, from
-/// `lib.rs::run`; a second call is refused rather than starting a second
-/// writer candidate in the same process.
+/// `lib.rs::run`; a second call while one is running is refused rather than
+/// starting a second writer candidate in the same process.
 pub fn start_app(mut options: SamplerOptions) -> Result<StopHandle, String> {
     // The probe belongs to the app's sampler only: it spawns a child every
     // 15 s, which a sampler started by a test or a second process must not.
@@ -572,12 +598,24 @@ pub fn start_app(mut options: SamplerOptions) -> Result<StopHandle, String> {
         }
     };
     handle.probe = probe;
-    if APP_SAMPLER.set(handle.shared.clone()).is_err()
-        || !governor::register_app(handle.shared.governor.clone())
-    {
+    let registered = {
+        let mut slot = APP_SAMPLER
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_some() {
+            false
+        } else if governor::register_app(handle.shared.governor.clone()) {
+            *slot = Some(handle.shared.clone());
+            true
+        } else {
+            false
+        }
+    };
+    if !registered {
         handle.stop();
         return Err("the app's host-load sampler is already running".into());
     }
+    handle.is_app = true;
     Ok(handle)
 }
 
@@ -608,13 +646,14 @@ pub fn start(options: SamplerOptions) -> Result<StopHandle, String> {
         shared,
         thread: Some(thread),
         probe: None,
+        is_app: false,
     })
 }
 
 /// Host load as this process can see it: the app's sampler's latest status,
 /// or — in a process that does not sample — what the snapshot says.
 pub fn status() -> HostLoadStatus {
-    if let Some(shared) = APP_SAMPLER.get() {
+    if let Some(shared) = app_sampler() {
         if let Some(status) = shared
             .status
             .lock()
@@ -846,6 +885,18 @@ fn new_sample(last: &mut Option<SampleKey>, snapshot: Option<&Snapshot>) -> bool
     true
 }
 
+fn should_sample_webcontent(
+    enabled: bool,
+    hibernated_idle: bool,
+    watch_webcontent: bool,
+    last_webcontent: Option<Instant>,
+) -> bool {
+    enabled
+        && !hibernated_idle
+        && watch_webcontent
+        && last_webcontent.is_none_or(|at| at.elapsed() >= super::webcontent::SAMPLE_EVERY)
+}
+
 /// The supervised thread's name and its Diagnostics subsystem.
 const SUBSYSTEM: &str = "host-load-sampler";
 
@@ -948,15 +999,6 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             }
         }
         tick_problems.extend(trace_problem.clone());
-        // The content processes' footprints, for the next one that is killed.
-        // Off with host-load sampling, and only in the app's own sampler.
-        if enabled
-            && options.watch_webcontent
-            && last_webcontent.is_none_or(|at| at.elapsed() >= super::webcontent::SAMPLE_EVERY)
-        {
-            last_webcontent = Some(Instant::now());
-            super::webcontent::sample_now();
-        }
         if let Some(at) = last_drop.filter(|at| at.elapsed() < DROP_NOTICE) {
             tick_problems.push(format!(
                 "trace: {drops_seen} reading(s) dropped while the trace write was blocked or failing (last {} s ago); the ring has a gap",
@@ -1060,6 +1102,19 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                 )
             }
         };
+
+        // The content processes' footprints, for the next one that is killed.
+        // Off with host-load sampling, while hibernated and idle, and only in
+        // the app's own sampler.
+        if should_sample_webcontent(
+            enabled,
+            hibernated_idle,
+            options.watch_webcontent,
+            last_webcontent,
+        ) {
+            last_webcontent = Some(Instant::now());
+            super::webcontent::sample_now();
+        }
 
         let govern_launches = (options.govern_launches)();
         let thresholds = (options.thresholds)();
@@ -1168,12 +1223,27 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             let _ = activity.follow(true, options.begin_activity.as_ref());
         }
 
-        if nap_sleep {
+        if !enabled {
+            // Disabled: one transition snapshot was just published above. Park
+            // on the wake signal until host_load.enabled is turned back on or
+            // the sampler stops, avoiding 2 s host-load.v1 rewrites.
+            was_hibernated_idle = true;
+            let (lock, cvar) = wake_signal();
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !shared.stop.load(Ordering::Acquire) && !(options.enabled)() {
+                guard = cvar.wait(guard).unwrap_or_else(PoisonError::into_inner);
+            }
+            origin = Instant::now();
+            slot = 0;
+        } else if nap_sleep {
             was_hibernated_idle = true;
             let deadline = Instant::now() + hibernated_cadence;
             let (lock, cvar) = wake_signal();
             let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            while !shared.stop.load(Ordering::Acquire) && (options.hibernated)() {
+            while !shared.stop.load(Ordering::Acquire)
+                && (options.hibernated)()
+                && (options.enabled)()
+            {
                 let now = Instant::now();
                 if now >= deadline {
                     break;
@@ -1210,7 +1280,7 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                 if now >= next {
                     break;
                 }
-                if (options.hibernated)() && !hibernated_idle {
+                if ((options.hibernated)() && !hibernated_idle) || !(options.enabled)() {
                     break;
                 }
                 let (next_guard, _) = cvar
@@ -1774,12 +1844,10 @@ mod tests {
             // A ring a previous boot left behind.
             let mut old = super::trace::TraceWriter::open(dir.path(), foreign_boot).unwrap();
             let snap = Snapshot::empty(Clock::now(), own_identity(), true);
-            old.append(&TraceRecord::of(
-                &snap,
-                super::governor::Tier::Severe,
-                None,
-                false,
-            ))
+            old.append(
+                &TraceRecord::of(&snap, super::governor::Tier::Severe, None, false),
+                true,
+            )
             .unwrap();
         }
         let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2182,6 +2250,7 @@ mod tests {
 
         // Switch off and wait for at least one disabled heartbeat tick.
         enabled.store(false, Ordering::SeqCst);
+        notify_wake();
         while Instant::now() < deadline {
             if seen.lock().unwrap().iter().any(|(p, _)| !p.enabled) {
                 break;
@@ -2197,6 +2266,7 @@ mod tests {
 
         // Re-enable and wait for at least two enabled ticks after turning back on.
         enabled.store(true, Ordering::SeqCst);
+        notify_wake();
         while Instant::now() < deadline {
             let guard = seen.lock().unwrap();
             if guard[disabled_idx..]
@@ -2340,17 +2410,20 @@ mod tests {
         wait_for("the first published tick", &|| {
             sampler
                 .status()
-                .is_some_and(|status| status.tick.ticks >= 3)
+                .is_some_and(|status| status.tick.ticks >= 1)
         });
         assert_eq!(begun.load(Ordering::SeqCst), 0, "begun while disabled");
 
         enabled.store(true, Ordering::SeqCst);
+        notify_wake();
         wait_for("the activity to begin", &|| {
             live.load(Ordering::SeqCst) == 1
         });
         enabled.store(false, Ordering::SeqCst);
+        notify_wake();
         wait_for("the activity to end", &|| live.load(Ordering::SeqCst) == 0);
         enabled.store(true, Ordering::SeqCst);
+        notify_wake();
         wait_for("the activity to begin again", &|| {
             begun.load(Ordering::SeqCst) == 2 && live.load(Ordering::SeqCst) == 1
         });
@@ -2698,5 +2771,77 @@ mod tests {
         );
         sampler.stop();
         assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn disabled_sampler_writes_snapshot_once_and_parks_until_reenabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_path = dir.path().join(snapshot::SNAPSHOT_FILE_NAME);
+        let enabled = Arc::new(AtomicBool::new(false));
+        let switch = enabled.clone();
+        let mut options = SamplerOptions::new(dir.path().to_path_buf());
+        options.cadence = Duration::from_millis(50);
+        options.hibernated = Box::new(|| false);
+        options.enabled = Box::new(move || switch.load(Ordering::SeqCst));
+        options.sensor_factory = Some(Box::new(|_| {
+            Box::new(super::super::sensor::ReplaySensor::new(vec![HostSample {
+                pressure: Reading::Value(Level::Normal),
+                ..HostSample::default()
+            }]))
+        }));
+
+        let sampler = start(options).unwrap();
+        let reached = crate::test_support::wait_until(Duration::from_secs(10), || {
+            sampler.status().is_some_and(|s| s.tick.ticks == 1)
+        });
+        assert!(reached, "expected one initial disabled transition tick");
+        let first_seq = snapshot::read(&snap_path).unwrap().seq;
+
+        // Wait several cadences: zero further ticks or snapshot writes may occur.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            sampler.status().unwrap().tick.ticks,
+            1,
+            "disabled sampler must park after publishing one disabled snapshot"
+        );
+        assert_eq!(
+            snapshot::read(&snap_path).unwrap().seq,
+            first_seq,
+            "disabled sampler must not rewrite host-load.v1 while parked"
+        );
+
+        // Re-enabling + notify_wake resumes sampling promptly without counting missed ticks.
+        enabled.store(true, Ordering::SeqCst);
+        notify_wake();
+        let resumed = crate::test_support::wait_until(Duration::from_secs(10), || {
+            sampler
+                .status()
+                .is_some_and(|s| s.tick.ticks >= 3 && s.sensor.enabled == Some(true))
+        });
+        assert!(resumed, "re-enabled sampler did not wake promptly");
+        assert_eq!(
+            sampler.status().unwrap().tick.missed,
+            0,
+            "parked disabled time must not count as missed ticks"
+        );
+        sampler.stop();
+    }
+
+    #[test]
+    fn webcontent_sampling_is_gated_on_hibernated_idle() {
+        assert!(should_sample_webcontent(true, false, true, None));
+        assert!(
+            !should_sample_webcontent(true, true, true, None),
+            "hibernated_idle must suppress webcontent PID sweeps"
+        );
+        assert!(!should_sample_webcontent(false, false, true, None));
+        assert!(!should_sample_webcontent(true, false, false, None));
+        assert!(!should_sample_webcontent(
+            true,
+            false,
+            true,
+            Some(Instant::now())
+        ));
     }
 }
