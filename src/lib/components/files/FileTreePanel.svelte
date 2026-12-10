@@ -328,7 +328,7 @@
     };
   });
 
-  let dirtyDirs = $derived.by(() => dirtyAncestorCounts(effectiveStatuses.map((s) => s.path)));
+  let dirtyDirs = $derived.by(() => dirtyAncestorCounts(effectiveStatuses));
 
   const pathIntent = $derived(contentMode ? null : classifyExplorerPathInput(query, effectiveRepoPath));
   const externalPathIntent = $derived(pathIntent?.kind === "external" ? pathIntent : null);
@@ -1894,7 +1894,7 @@
               {@const isCursor = rows[selectedIndex]?.key === r.key}
               {@const status = r.kind === "file" ? statusMap.get(r.path) : null}
               {@const changeKind = classifyFileChange(status)}
-              {@const dirtyCount = r.kind === "dir" ? (dirtyDirs.get(r.path) ?? 0) : 0}
+              {@const dirtyInfo = r.kind === "dir" ? dirtyDirs.get(r.path) : undefined}
               <div
                 id={treeItemId(r)}
                 role="treeitem"
@@ -1976,15 +1976,15 @@
                       <FolderOpen size={13} class="shrink-0 text-warn" />
                     {/if}
                     <span class="whitespace-nowrap text-textPrimary font-medium">{r.name}</span>
-                    {#if dirtyCount > 0}
-                      <!-- A collapsed folder says how much it is hiding, not
-                           merely that it hides something. -->
+                    {#if dirtyInfo && dirtyInfo.count > 0}
+                      <!-- A collapsed folder says how much it is hiding and its
+                           highest descendant severity, not a fixed amber tone. -->
                       <span
                         class="gp-chip shrink-0 font-mono"
-                        data-tone="warn"
+                        data-tone={dirtyInfo.tone}
                         data-kind="count"
-                        title="{dirtyCount} changed {dirtyCount === 1 ? 'file' : 'files'} inside"
-                      >{dirtyCount}</span>
+                        title="{dirtyInfo.count} changed {dirtyInfo.count === 1 ? 'file' : 'files'} inside"
+                      >{dirtyInfo.count}</span>
                     {/if}
                   {:else}
                     <span class="w-3 shrink-0" aria-hidden="true"></span>
@@ -1998,7 +1998,15 @@
                 <!-- Right: Git Status Badge & Churn -->
                 <div class="ml-auto flex items-center gap-1 shrink-0 pl-2">
                   {#if status && changeKind !== "clean"}
-                    <span class="px-1 py-0.5 text-micro font-semibold rounded {statusBadgeClass(changeKind)}">{statusBadgeLabel(changeKind)}</span>
+                    {#if changeKind === "partial"}
+                      <span
+                        class="inline-flex items-center text-micro font-semibold rounded overflow-hidden"
+                        title="Staged and modified (partially staged)"
+                        data-status-badge="partial"
+                      ><span class="px-1 py-0.5 bg-ok/15 text-ok">S</span><span class="px-0.5 py-0.5 bg-surface text-textMuted">·</span><span class="px-1 py-0.5 bg-warn/15 text-warn">M</span></span>
+                    {:else}
+                      <span class="px-1 py-0.5 text-micro font-semibold rounded {statusBadgeClass(changeKind)}">{statusBadgeLabel(changeKind)}</span>
+                    {/if}
                     {#if status.additions > 0 || status.deletions > 0}
                       {@const churnWarnings = status.warnings ?? []}
                       <!-- A count the backend flagged as possibly understated
