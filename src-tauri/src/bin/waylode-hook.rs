@@ -127,15 +127,11 @@ fn strip_host_agy_flag(raw_args: &[String]) -> (bool, Vec<String>) {
 /// Runs one hook invocation and returns its exit code, which
 /// [`hooks::diagnostic`] fixes at 0 for every outcome it reports.
 fn decide() -> i32 {
-    waylode_lib::logging::init();
+    // Defer opening the on-disk log and writing the session marker until a line
+    // is actually logged, so silent/fast hook invocations avoid acquiring
+    // `waylode-hook.log.lock`.
+    waylode_lib::logging::init_for_headless_tick();
     waylode_lib::logging::install_panic_hook();
-    // A host that decides a hook has taken too long kills it, and the git or
-    // harness subprocess a check was in the middle of would otherwise carry
-    // on unattached. The cost is one pipe and one thread, well under the
-    // startup this file is written to protect. Not logged at startup like the
-    // servers do: stderr is the host's debug channel and a line on every
-    // matching tool call would drown the ones that matter.
-    let _ = waylode_lib::procguard::install_signal_handlers();
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let (flag_is_agy, args) = strip_host_agy_flag(&raw_args);
@@ -176,6 +172,7 @@ fn decide() -> i32 {
     }
 
     if subcommand == "term" {
+        let _ = waylode_lib::procguard::install_signal_handlers();
         return run_term_cli(&args[1..]);
     }
 
@@ -197,6 +194,13 @@ fn decide() -> i32 {
     // `Notification` payload does not say which matcher routed it. It is taken
     // first because it also decides whether stdin is read at all.
     let argument = args.get(1).cloned();
+    // A host that decides a hook has taken too long kills it, and the git or
+    // harness subprocess a check was in the middle of would otherwise carry
+    // on unattached. Skip installing the signal watcher on silent/no-input
+    // `notify` short-circuits, which never read stdin or spawn children.
+    if subcommand != "notify" || hooks::notify_wants_input(argument.as_deref()) {
+        let _ = waylode_lib::procguard::install_signal_handlers();
+    }
     let worktree_hook =
         [hooks::worktree::CREATE, hooks::worktree::REMOVE].contains(&subcommand.as_str());
     if worktree_hook {
@@ -289,13 +293,34 @@ fn decide() -> i32 {
 /// deliver it on, and exiting non-zero would block the user's tool call over a
 /// message we could not send.
 fn emit(payload: String) {
-    let result = waylode_lib::output::BoundedOutput::new(
-        io::stdout(),
-        "waylode-hook-stdout",
-        hooks::MAX_INPUT_BYTES,
-        std::time::Duration::from_secs(1),
-    )
-    .and_then(|output| output.write(payload.as_bytes()));
+    #[cfg(unix)]
+    let result = {
+        use std::os::fd::AsFd;
+        let stdout = io::stdout();
+        waylode_lib::output::write_fd_bounded(
+            stdout.as_fd(),
+            payload.as_bytes(),
+            hooks::MAX_INPUT_BYTES,
+            std::time::Duration::from_secs(1),
+        )
+    };
+    #[cfg(not(unix))]
+    let result = {
+        static STDOUT: std::sync::OnceLock<
+            Result<waylode_lib::output::BoundedOutput, std::io::Error>,
+        > = std::sync::OnceLock::new();
+        match STDOUT.get_or_init(|| {
+            waylode_lib::output::BoundedOutput::new(
+                io::stdout(),
+                "waylode-hook-stdout",
+                hooks::MAX_INPUT_BYTES,
+                std::time::Duration::from_secs(1),
+            )
+        }) {
+            Ok(output) => output.write(payload.as_bytes()),
+            Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+        }
+    };
     if let Err(error) = result {
         log::warn!(target: "hook", "could not deliver hook stdout: {error}; no retry");
     }
@@ -308,13 +333,34 @@ fn emit(payload: String) {
 /// has already happened and it is the host that decides what an unread
 /// reminder is worth.
 fn emit_stderr(payload: String) {
-    let result = waylode_lib::output::BoundedOutput::new(
-        io::stderr(),
-        "waylode-hook-stderr",
-        hooks::MAX_INPUT_BYTES,
-        std::time::Duration::from_secs(1),
-    )
-    .and_then(|output| output.write(payload.as_bytes()));
+    #[cfg(unix)]
+    let result = {
+        use std::os::fd::AsFd;
+        let stderr = io::stderr();
+        waylode_lib::output::write_fd_bounded(
+            stderr.as_fd(),
+            payload.as_bytes(),
+            hooks::MAX_INPUT_BYTES,
+            std::time::Duration::from_secs(1),
+        )
+    };
+    #[cfg(not(unix))]
+    let result = {
+        static STDERR: std::sync::OnceLock<
+            Result<waylode_lib::output::BoundedOutput, std::io::Error>,
+        > = std::sync::OnceLock::new();
+        match STDERR.get_or_init(|| {
+            waylode_lib::output::BoundedOutput::new(
+                io::stderr(),
+                "waylode-hook-stderr",
+                hooks::MAX_INPUT_BYTES,
+                std::time::Duration::from_secs(1),
+            )
+        }) {
+            Ok(output) => output.write(payload.as_bytes()),
+            Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+        }
+    };
     if let Err(error) = result {
         log::warn!(target: "hook", "could not deliver the wake message: {error}; no retry");
     }

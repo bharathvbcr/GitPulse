@@ -239,7 +239,7 @@ pub fn read_for(
 
 /// Whether a `notify` for `argument` has anything to read stdin for. See
 /// [`read_for`].
-fn notify_wants_input(argument: Option<&str>) -> bool {
+pub fn notify_wants_input(argument: Option<&str>) -> bool {
     match argument.and_then(crate::alerts::bridge::event) {
         None => false,
         Some(event) => event.role == crate::alerts::bridge::Role::Banner || session_env().is_some(),
@@ -2826,20 +2826,16 @@ fn judged_by_app_in(dir: PathBuf, cwd: &str, command: &str) -> Option<ScopedVerd
         cwd: cwd.to_string(),
         command: command.to_string(),
     };
-    // Detached at the deadline, like every other wait on another process here.
-    let answer = within_budget(GATE_APP_DEADLINE + Duration::from_millis(100), move || {
-        reach_owner(&dir, GATE_APP_DEADLINE)
-            .ok_or_else(|| "no GitPulse is answering".to_string())?
-            .gate(&request, GATE_APP_DEADLINE)
-    });
+    // Runs directly on the caller's budgeted worker (which already enforces
+    // `BUDGET` under `TOTAL_BUDGET`); `reach_owner` and `gate` bound the
+    // mailbox socket operations themselves to `GATE_APP_DEADLINE`.
+    let answer = reach_owner(&dir, GATE_APP_DEADLINE)
+        .ok_or_else(|| "no GitPulse is answering".to_string())
+        .and_then(|owner| owner.gate(&request, GATE_APP_DEADLINE));
     let reply = match answer {
-        Some(Ok(reply)) => reply,
-        Some(Err(why)) => {
+        Ok(reply) => reply,
+        Err(why) => {
             log::debug!(target: "hooks", "command gate: judging it here, the app did not: {why}");
-            return None;
-        }
-        None => {
-            log::debug!(target: "hooks", "command gate: judging it here, the app missed its deadline");
             return None;
         }
     };
@@ -7274,39 +7270,105 @@ enum BudgetMiss {
     SpawnFailed(String),
 }
 
+type BudgetJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// One lazily-created worker thread per calling thread so a hook process runs
+/// stdin reading and its subsequent check sequentially on a single OS thread,
+/// while parallel unit tests in `cargo test` stay isolated and never serialize
+/// on one global worker.
+struct BudgetWorker {
+    sender: mpsc::Sender<BudgetJob>,
+}
+
+impl BudgetWorker {
+    fn spawn() -> Result<Self, BudgetMiss> {
+        let (sender, receiver) = mpsc::channel::<BudgetJob>();
+        thread::Builder::new()
+            .name("gitpulse-hook-check".into())
+            .spawn(move || {
+                while let Ok(job) = receiver.recv() {
+                    job();
+                }
+            })
+            .map_err(|error| BudgetMiss::SpawnFailed(error.to_string()))?;
+        Ok(Self { sender })
+    }
+}
+
+thread_local! {
+    static BUDGET_WORKER: std::cell::RefCell<Option<BudgetWorker>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn send_to_budget_worker(mut job: BudgetJob) -> Result<(), BudgetMiss> {
+    BUDGET_WORKER.with(|slot| {
+        if let Some(worker) = slot.borrow().as_ref() {
+            match worker.sender.send(job) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::SendError(unsent)) => {
+                    job = unsent;
+                }
+            }
+        }
+        // Lazily spawn (or replace a worker that exited unexpectedly).
+        let worker = BudgetWorker::spawn()?;
+        let sent = worker.sender.send(job);
+        if sent.is_ok() {
+            *slot.borrow_mut() = Some(worker);
+            Ok(())
+        } else {
+            *slot.borrow_mut() = None;
+            Err(BudgetMiss::WorkerPanicked)
+        }
+    })
+}
+
+fn detach_budget_worker() {
+    BUDGET_WORKER.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
 /// [`within_budget`] saying which way it gave up.
 fn within_budget_typed<T: Send + 'static>(
     budget: Duration,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, BudgetMiss> {
     let budget = clamp_to_total(budget, STARTED.get().copied());
-    let (tx, rx) = mpsc::channel();
-    // A send onto a dropped receiver is an error, not a panic, so the worker
+    let (tx, rx) = mpsc::sync_channel(1);
+    // A send onto a dropped receiver is an error, not a panic, so a worker
     // outliving our patience cannot take the process down with it.
-    thread::Builder::new()
-        .name("gitpulse-hook-check".into())
-        .spawn(move || {
-            #[cfg(test)]
-            let started = crate::sysload::try_thread_cpu();
-            let answer = work();
-            // The CPU the worker spent, handed back beside its answer; `None`
-            // where the platform has no thread CPU clock, and then the
-            // worker runs exactly as it does in a release build.
-            #[cfg(test)]
-            let answer = (
-                answer,
-                started
-                    .zip(crate::sysload::try_thread_cpu())
-                    .map(|(started, ended)| ended - started),
-            );
-            let _ = tx.send(answer);
-        })
-        .map_err(|error| BudgetMiss::SpawnFailed(error.to_string()))?;
-    let answer = rx.recv_timeout(budget).map_err(|error| match error {
-        mpsc::RecvTimeoutError::Timeout => BudgetMiss::TimedOut,
+    let job: BudgetJob = Box::new(move || {
+        #[cfg(test)]
+        let started = crate::sysload::try_thread_cpu();
+        let answer = work();
+        // The CPU the worker spent, handed back beside its answer; `None`
+        // where the platform has no thread CPU clock, and then the
+        // worker runs exactly as it does in a release build.
+        #[cfg(test)]
+        let answer = (
+            answer,
+            started
+                .zip(crate::sysload::try_thread_cpu())
+                .map(|(started, ended)| ended - started),
+        );
+        let _ = tx.send(answer);
+    });
+    send_to_budget_worker(job)?;
+    let answer = match rx.recv_timeout(budget) {
+        Ok(answer) => answer,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // Detach the stuck worker; a fresh worker is spawned only if
+            // another budgeted step runs.
+            detach_budget_worker();
+            return Err(BudgetMiss::TimedOut);
+        }
         // The sender is dropped without a value only when the worker unwound.
-        mpsc::RecvTimeoutError::Disconnected => BudgetMiss::WorkerPanicked,
-    })?;
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            detach_budget_worker();
+            return Err(BudgetMiss::WorkerPanicked);
+        }
+    };
     #[cfg(test)]
     let answer = {
         LAST_WORKER_CPU.set(answer.1);
@@ -13323,15 +13385,71 @@ done
 
     #[test]
     fn the_budget_gives_up_rather_than_waiting_on_work_that_will_not_finish() {
-        let slow = within_budget(Duration::from_millis(20), || {
-            thread::sleep(Duration::from_secs(30));
+        let first_id = within_budget(Duration::from_secs(5), || thread::current().id())
+            .expect("first worker id");
+        let second_id = within_budget(Duration::from_secs(5), || thread::current().id())
+            .expect("second worker id");
+        assert_eq!(
+            first_id, second_id,
+            "sequential budgeted steps on the same thread must reuse one worker"
+        );
+
+        let (release, held) = mpsc::channel::<()>();
+        let slow = within_budget(Duration::from_millis(20), move || {
+            let _ = held.recv();
             "never"
         });
         assert_eq!(
             slow, None,
             "the hook must stop waiting, not hang the editor"
         );
+        let replacement_id = within_budget(Duration::from_secs(5), || thread::current().id())
+            .expect("replacement worker id");
+        assert_ne!(
+            first_id, replacement_id,
+            "a timed-out worker must be detached and replaced on the next budgeted step"
+        );
+        drop(release);
         assert_eq!(within_budget(Duration::from_secs(5), || 7), Some(7));
+    }
+
+    #[test]
+    fn budget_worker_replaces_after_panic_and_isolates_parallel_callers() {
+        let initial_id = within_budget(Duration::from_secs(5), || thread::current().id())
+            .expect("initial worker id");
+        assert_eq!(
+            within_budget_typed(Duration::from_secs(5), || -> u8 { panic!("fault") }),
+            Err(BudgetMiss::WorkerPanicked)
+        );
+        let after_panic_id = within_budget(Duration::from_secs(5), || thread::current().id())
+            .expect("post-panic worker id");
+        assert_ne!(
+            initial_id, after_panic_id,
+            "a panicked worker must be replaced on the next budgeted step"
+        );
+
+        // Two caller threads must each get their own isolated worker so
+        // parallel unit tests do not serialize on a single global worker.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let other = thread::spawn(move || {
+            within_budget(Duration::from_secs(5), move || {
+                let _ = entered_tx.send(thread::current().id());
+                let _ = release_rx.recv();
+                1u8
+            })
+        });
+        let other_worker_id = entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("other caller worker started");
+        assert_ne!(
+            after_panic_id, other_worker_id,
+            "parallel callers must not share a single global worker"
+        );
+        // This thread's worker stays responsive while the other thread's worker is blocked.
+        assert_eq!(within_budget(Duration::from_secs(5), || 42u8), Some(42));
+        let _ = release_tx.send(());
+        assert_eq!(other.join().unwrap(), Some(1));
     }
 
     /// The command gate asked of the running app over its mailbox. The app's
