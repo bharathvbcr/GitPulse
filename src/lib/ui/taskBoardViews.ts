@@ -14,7 +14,7 @@
  */
 
 import { STATUSES, asTaskStatus, isLegacyStatus, type TaskStatus } from "../workbench/vocabulary";
-import { emptyFacet, normalizePriority, type DueFilter, type TaskFacet } from "../workbench/taskOrganize";
+import { emptyFacet, normalizePriority, type DueFilter, type TaskFacet } from "../workbench/taskFacet";
 import {
   isBoardLayout,
   isTaskDensity,

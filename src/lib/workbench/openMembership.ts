@@ -4,7 +4,7 @@ import {
   sameRepo,
   type PathIdentityOptions,
 } from "../repos/paths";
-import { getWorkspace, newID, putWorkspace, workspaceDraft, type Workspace } from "./client";
+import type { Workspace } from "./client";
 
 const LOCAL_PREFIX = "local:";
 
@@ -72,6 +72,7 @@ export async function attachRepositories(
   workspaceId: string,
   repositoryIds: readonly string[],
 ): Promise<Workspace> {
+  const { getWorkspace, newID, putWorkspace, workspaceDraft } = await import("./client");
   const full = await getWorkspace(workspaceId);
   const next = membershipAfterAttach(full.repository_ids, repositoryIds);
   if (next.length === full.repository_ids.length) return full;

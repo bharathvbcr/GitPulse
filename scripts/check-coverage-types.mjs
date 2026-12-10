@@ -113,7 +113,7 @@ export const CONTRACTS = Object.freeze([
   { label: "agent-scratch", rustPath: rust("storage", "hygiene", "agent.rs"), tsPath: ts("storage", "hygiene", "globalTypes.ts"), structs: ["KeptItem", "LeakedTemp"] },
   { label: "stale-worktrees", rustPath: rust("storage", "stale_worktrees.rs"), tsPath: ts("storage", "staleWorktreeTypes.ts"), structs: ["StaleWorktree", "StaleWorktreeReport"] },
   { label: "hygiene", rustPath: rust("storage", "hygiene", "mod.rs"), tsPath: ts("storage", "hygiene", "types.ts"), structs: ["CacheEntry", "CacheInventory", "HygienePlan", "HygieneOutcome"] },
-  { label: "workbench", rustPath: rust("workbench.rs"), tsPath: ts("workbench", "client.ts"), structs: ["WorkbenchError"] },
+  { label: "workbench", rustPath: rust("workbench.rs"), tsPath: ts("workbench", "workbenchError.ts"), structs: ["WorkbenchError"] },
   // Installed mods (`cmd_mods_*`): the Mods pane and the consent card read the
   // content hash, size and preview, and a renamed field would make a mod look
   // approved when it is not.

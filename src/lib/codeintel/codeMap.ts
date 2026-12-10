@@ -53,7 +53,7 @@ export {
   type LaidOutNode,
   type TruncationLegend,
 } from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/graphPayload";
-export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/labelDisambiguation";
+export * from "./labelDisambiguation";
 export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/nodeLabel";
 export {
   DEFAULT_CODE_GRAPH_THEME,

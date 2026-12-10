@@ -24,7 +24,6 @@
   import { repoScope } from "../repos/repoScope.svelte";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { previewStore, previewSummary } from "../codeintel/previewStore";
-  import { getImpactLayeredMany, cancelCodeintelQuery, newCodeintelCancelToken } from "../codeintel/client";
   import {
     composeLayeredImpacts,
     emptyComposedBlast,
@@ -127,19 +126,27 @@
         return;
       }
       const guard = createAsyncGuard();
-      const cancelToken = newCodeintelCancelToken();
+      let activeCancel: (() => void) | null = null;
       blastGuard = {
         isLive: () => guard.isLive(),
         cancel: () => {
           guard.cancel();
-          void cancelCodeintelQuery(cancelToken);
+          activeCancel?.();
         },
       };
       blastLoading = true;
       const { kept, omitted } = capFanout(paths);
-      void getImpactLayeredMany(repo, kept, 800, cancelToken)
+      void import("../codeintel/client")
+        .then(({ getImpactLayeredMany, cancelCodeintelQuery, newCodeintelCancelToken }) => {
+          if (!guard.isLive()) return null;
+          const cancelToken = newCodeintelCancelToken();
+          activeCancel = () => {
+            void cancelCodeintelQuery(cancelToken);
+          };
+          return getImpactLayeredMany(repo, kept, 800, cancelToken);
+        })
         .then((results) => {
-          if (!guard.isLive()) return;
+          if (!results || !guard.isLive()) return;
           blast = composeLayeredImpacts(
             [...results, ...omitted.map(omittedLayeredImpact)],
             paths,

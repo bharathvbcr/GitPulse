@@ -14,7 +14,7 @@
  */
 
 import { writable, type Readable } from "svelte/store";
-import { explainError, listAllLiveRuns, listPendingDecisions, type TaskRun } from "./client";
+import type { TaskRun } from "./client";
 import { createBusyGrace } from "./busyGrace";
 import { readPendingRequests, type PendingRequests } from "./taskSessions";
 import { runHoldsCheckout } from "./taskHandoff";
@@ -51,8 +51,8 @@ export interface BoardAgentsDeps {
 }
 
 const DEFAULTS: BoardAgentsDeps = {
-  listRuns: listAllLiveRuns,
-  listPending: listPendingDecisions,
+  listRuns: async () => (await import("./client")).listAllLiveRuns(),
+  listPending: async (runId) => (await import("./client")).listPendingDecisions(runId),
   clock: () => Date.now(),
   background: readBackgroundDocument,
   lag: readEventLoopDelay,
@@ -116,7 +116,14 @@ export function createBoardAgents(overrides: Partial<BoardAgentsDeps> = {}): Boa
     } catch (cause) {
       if (ticket !== epoch) return;
       if (grace.failed(cause)) return;
-      state = { ...EMPTY, error: explainError(cause) };
+      let message: string;
+      try {
+        message = (await import("./client")).explainError(cause);
+      } catch {
+        message = cause instanceof Error ? cause.message : String(cause);
+      }
+      if (ticket !== epoch) return;
+      state = { ...EMPTY, error: message };
     }
     store.set(state);
   }

@@ -19,7 +19,7 @@
  * refusal of every burst. Any other failure ends it at once, and a surface
  * with no good answer has nothing to hold.
  */
-import { WorkbenchError } from "./client";
+import { WorkbenchError } from "./workbenchError";
 
 /** Consecutive busy refusals after which the last good answer may stop being shown. */
 export const BUSY_GRACE_FAILURES = 2;

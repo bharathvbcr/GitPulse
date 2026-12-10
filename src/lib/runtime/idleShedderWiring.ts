@@ -16,7 +16,7 @@ import { layoutStore } from "../sidebar/layoutStore";
 import { filterStore } from "../stores/filterStore";
 import { graphStore } from "../stores/graphStore";
 import { harnessStore } from "../stores/harnessStore";
-import { hostPressure, resourceProfile, type PressureInput } from "../stores/hostLoadStore";
+import type { PressureInput, ResourceProfile } from "../stores/hostLoadStore";
 import { interfaceStore } from "../stores/interfaceStore";
 import { isPromptOpen } from "../stores/modalStore";
 import { repoStore } from "../stores/repoStore";
@@ -233,8 +233,23 @@ export function startIdleShedder(deps: IdleShedderWiringDeps = {}): IdleShedder 
 
   const tauri = deps.isTauri ?? isTauri;
   const invokeFn = deps.invoke ?? (invoke as InvokeLike);
-  const pressureSource = deps.pressureSource ?? hostPressure;
-  const profileSource = deps.profileSource ?? resourceProfile;
+  const lazyPressure = deps.pressureSource ? null : writable<PressureInput>("unavailable");
+  const lazyProfile = deps.profileSource ? null : writable<ResourceProfile | null>(null);
+  const pressureSource = deps.pressureSource ?? lazyPressure!;
+  const profileSource = deps.profileSource ?? lazyProfile!;
+  let lazyHostLoadCancelled = false;
+  let stopLazyHostLoad: (() => void) | null = null;
+  if (lazyPressure || lazyProfile) {
+    void import("../stores/hostLoadStore").then(({ hostPressure, resourceProfile }) => {
+      if (lazyHostLoadCancelled) return;
+      const unsubs: (() => void)[] = [];
+      if (lazyPressure) unsubs.push(hostPressure.subscribe((value) => lazyPressure.set(value)));
+      if (lazyProfile) unsubs.push(resourceProfile.subscribe((value) => lazyProfile.set(value)));
+      stopLazyHostLoad = () => {
+        for (const unsub of unsubs) unsub();
+      };
+    });
+  }
   const gpu = deps.gpu ?? { policy: gpuPolicy, slots: gpuSlots };
   const graph = deps.graph ?? graphStore;
   const invalidateListing = deps.invalidateListing ?? invalidateRepoListing;
@@ -398,6 +413,8 @@ export function startIdleShedder(deps: IdleShedderWiringDeps = {}): IdleShedder 
     shedder.setMode(mode);
   });
   stopSubscriptions = () => {
+    lazyHostLoadCancelled = true;
+    stopLazyHostLoad?.();
     stopPressure();
     stopMode();
   };

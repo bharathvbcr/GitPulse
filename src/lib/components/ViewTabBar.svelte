@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { maviStore } from "../mavi/store.svelte";
+  import { maviAttention } from "../mavi/presence";
   import { repoStore } from "../stores/repoStore";
   import { harnessStore } from "../stores/harnessStore";
   import { handleTablistKeydown } from "../dom/tablist";
@@ -87,7 +87,7 @@
       $featureStore.disabled,
     ),
   );
-  let maviCounts = $derived(maviStore.attention());
+  let maviCounts = $derived($maviAttention);
   let attention: AttentionContext = $derived({
     conflictedCount,
     verdictStatus: $harnessStore.lastVerdict?.status ?? null,

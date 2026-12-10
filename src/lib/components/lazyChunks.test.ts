@@ -1,5 +1,5 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { LAZY_MENU_COMMAND_NAMES } from "../desktop/menuCommandsLazy";
@@ -213,4 +213,50 @@ describe("entry-chunk budget: the mods store stays off the startup path", () => 
     const staticImport = /^\s*import\s+(?!type\b)[^;]*?from\s+["'][^"']*\/mods\/boot["']/m;
     expect(files.filter((file) => staticImport.test(file.text)).map((file) => file.path)).toEqual([]);
   });
+});
+
+function resolveRelativeImport(fromFile: string, spec: string): string | null {
+  if (!spec.startsWith(".")) return null;
+  const base = resolve(dirname(fromFile), spec);
+  for (const candidate of [base, `${base}.ts`, `${base}.svelte`, `${base}.js`, join(base, "index.ts")]) {
+    if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
+  }
+  return null;
+}
+
+function collectEagerStartupGraph(entryFile: string): Set<string> {
+  const visited = new Set<string>([entryFile]);
+  const queue = [entryFile];
+  const staticImportRe = /^\s*(?:import|export)\s+(?!type\b)(?:[^;"']*?\s+from\s+)?["']([^"']+)["']/gm;
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const text = readFileSync(current, "utf8");
+    let match: RegExpExecArray | null;
+    staticImportRe.lastIndex = 0;
+    while ((match = staticImportRe.exec(text)) !== null) {
+      const next = resolveRelativeImport(current, match[1]);
+      if (next && !visited.has(next)) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return visited;
+}
+
+describe("entry-chunk budget: lazy subsystems stay off the eager startup graph", () => {
+  const eagerFiles = collectEagerStartupGraph(resolve(src, "main.ts"));
+
+  for (const relPath of [
+    "lib/codeintel/codeMap.ts",
+    "lib/workbench/client.ts",
+    "lib/mavi/store.svelte.ts",
+    "lib/codeintel/client.ts",
+    "lib/ui/appearance/presets.ts",
+    "lib/stores/hostLoadStore.ts",
+  ]) {
+    it(`${relPath} is not statically reachable from src/main.ts`, () => {
+      expect(eagerFiles.has(resolve(src, relPath))).toBe(false);
+    });
+  }
 });

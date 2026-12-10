@@ -2,20 +2,9 @@ import type { EnhancementField, Task, TaskCard, TaskStatus } from "./client";
 import { DEFAULT_PRIORITY, numericPriority } from "./taskPriority";
 export type { BoardLayout } from "../ui/taskView";
 
-export type DueFilter = "all" | "overdue" | "soon" | "none";
+import { emptyFacet, normalizePriority, type DueFilter, type TaskFacet } from "./taskFacet";
+export { emptyFacet, normalizePriority, type DueFilter, type TaskFacet };
 export type DueState = "none" | "overdue" | "soon" | "later";
-
-export interface TaskFacet {
-  priority: number | "all";
-  kind: string | "all";
-  owner: string | "all";
-  label: string | "all";
-  /** A severity as the cards spell it, compared case-insensitively; "" is "no severity". */
-  severity: string | "all";
-  due: DueFilter;
-  /** A repository id the card links to, primary or not. */
-  repository: string | "all";
-}
 
 export interface FacetOptions {
   kinds: string[];
@@ -35,10 +24,6 @@ export interface CardChrome {
 }
 
 const SOON_SECONDS = 7 * 24 * 60 * 60;
-
-export function emptyFacet(): TaskFacet {
-  return { priority: "all", kind: "all", owner: "all", label: "all", severity: "all", due: "all", repository: "all" };
-}
 
 export function facetActive(facet: TaskFacet): boolean {
   return normalizePriority(facet.priority) !== "all" || facet.kind !== "all" || facet.owner !== "all" || facet.label !== "all" || facet.severity !== "all" || facet.due !== "all" || facet.repository !== "all";
@@ -90,11 +75,6 @@ export function dueInRange(dueAt: number | null | undefined, from: string, to: s
     if (dueAt >= Math.floor(next.getTime() / 1000)) return false;
   }
   return true;
-}
-
-export function normalizePriority(value: unknown): number | "all" {
-  if (value === "all" || value === "" || value == null) return "all";
-  return numericPriority(value) ?? "all";
 }
 
 export function cardMatchesFacet(card: TaskCard, facet: TaskFacet, nowSec: number): boolean {

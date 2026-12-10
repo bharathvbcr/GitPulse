@@ -64,3 +64,10 @@ export function withoutSavedTheme(
   const key = savedThemeKey(theme);
   return list.filter((entry) => savedThemeKey(entry) !== key);
 }
+
+import { registerSavedThemeMutators } from "./themeMutators";
+
+registerSavedThemeMutators({
+  withSavedTheme,
+  withoutSavedTheme,
+});
