@@ -21,7 +21,7 @@
     adoptionOffered,
     createRepositoryRefreshTimer,
   } from "../harness/policyPresentation";
-  import { ChevronRight, Clipboard, History, Play, Plus, Shield, ShieldAlert, ShieldCheck, Trash2, X } from "@lucide/svelte";
+  import { ChevronRight, Clipboard, History, Play, Plus, RefreshCw, Shield, ShieldAlert, ShieldCheck, Trash2, X } from "@lucide/svelte";
   import {
     createCapabilityGrant,
     listCapabilityGrants,
@@ -51,6 +51,18 @@
   let logCopied = $state(false);
   let adopting = $state(false);
   let adoptError = $state<string | null>(null);
+  let refreshingActivity = $state(false);
+
+  async function refreshActivity() {
+    const repo = $currentRepoPath;
+    if (!repo || refreshingActivity) return;
+    refreshingActivity = true;
+    try {
+      await harnessStore.catchUp(repo, { force: true });
+    } finally {
+      refreshingActivity = false;
+    }
+  }
 
   let harnessError = $derived($harnessStore.error);
   // Newest first: the question the journal answers is "what just happened".
@@ -558,6 +570,19 @@
             <span>Agent activity ({recentActions.length})</span>
           </h3>
           <div class="flex items-center gap-1">
+            <button
+              type="button"
+              onclick={() => void refreshActivity()}
+              disabled={!$currentRepoPath || refreshingActivity}
+              class="gp-btn"
+              data-variant="ghost"
+              data-size="sm"
+              title="Run transcript catch-up and refresh the activity journal"
+              data-testid="policy-activity-refresh"
+            >
+              <RefreshCw size={11} class={refreshingActivity ? "animate-spin" : ""} />
+              <span>{refreshingActivity ? "Refreshing…" : "Refresh"}</span>
+            </button>
             {#if recentActions.length > 0}
               <button
                 onclick={() => void copyLog()}

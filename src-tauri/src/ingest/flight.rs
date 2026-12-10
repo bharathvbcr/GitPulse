@@ -245,6 +245,19 @@ impl Gate {
         }
     }
 
+    /// Clears the cached finished result for `key` so the next [`Self::run`]
+    /// starts a fresh pass (or joins one already in flight) instead of
+    /// returning a stale cached summary inside the idle interval.
+    pub fn invalidate(&self, key: &str) {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = slots.get_mut(key) {
+            slot.last = None;
+        }
+    }
+
     /// The pass for `key`: answered from the last one inside its interval,
     /// joined if one is already running, started on a worker otherwise. The
     /// caller waits at most `wait`, and the worker's own budget is the same.

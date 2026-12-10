@@ -352,7 +352,7 @@ fn ingest_family(
     let mut any_root = false;
     // Every place every source looks: Claude has one per config directory.
     let mut located: Vec<(&'static dyn TranscriptSource, source::SourceRoot)> = Vec::new();
-    for source in source::sources() {
+    for &source in source::sources() {
         let found = source.roots();
         if let Some(gap) = found.gap {
             // Part of the corpus could not be located: what is read is not all

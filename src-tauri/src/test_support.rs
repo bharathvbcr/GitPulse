@@ -1526,11 +1526,17 @@ mod hermetic_canary {
     fn no_variable_names_the_developers_agent_history() {
         let _serial = env_serial();
         for key in [
+            "WAYLODE_TRANSCRIPT_ROOT",
             "GITPULSE_TRANSCRIPT_ROOT",
             "GITPULSE_CLAUDE_CONFIG_DIRS",
             "GITPULSE_CODEX_TRANSCRIPT_ROOT",
             "CODEX_HOME",
+            "WAYLODE_ANTIGRAVITY_TRANSCRIPT_ROOT",
+            "GITPULSE_ANTIGRAVITY_TRANSCRIPT_ROOT",
             "ANTIGRAVITY_HOME",
+            "WAYLODE_CURSOR_TRANSCRIPT_ROOT",
+            "GITPULSE_CURSOR_TRANSCRIPT_ROOT",
+            "CURSOR_HOME",
         ] {
             assert!(
                 std::env::var_os(key).is_none(),

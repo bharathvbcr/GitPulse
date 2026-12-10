@@ -401,6 +401,7 @@ pub fn search_repo_provenance(
     query: &str,
     limit: usize,
 ) -> Result<Vec<TranscriptFtsHit>, String> {
+    let _ = crate::ingest::catch_up_coalesced_fresh(repo_path);
     let db = fts_db_path(repo_path);
     let mut store = TranscriptFtsStore::open(&db)?;
     let _ = store.sync_repo_sources(repo_path);
@@ -571,5 +572,123 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, "sess-ledger-1");
         assert_eq!(hits[0].file_path.as_deref(), Some("src/auth.rs"));
+    }
+
+    #[test]
+    fn search_repo_provenance_ingests_all_four_transcript_sources_before_searching() {
+        let serial = crate::test_support::env::env_serial();
+        let claude_root = tempfile::tempdir().unwrap();
+        let codex_root = tempfile::tempdir().unwrap();
+        let agy_root = tempfile::tempdir().unwrap();
+        let cursor_root = tempfile::tempdir().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = crate::test_support::canonical_slash_path(dir.path()).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::trust_repo(&repo);
+
+        std::fs::write(
+            claude_root.path().join("c1.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "assistant",
+                    "sessionId": "fts-claude-1",
+                    "timestamp": "2026-10-05T10:00:01Z",
+                    "version": "2.1.0",
+                    "cwd": &repo_str,
+                    "message": { "content": [
+                        { "type": "tool_use", "name": "Write", "input": { "file_path": format!("{repo_str}/src/claude_hit.rs") } }
+                    ]}
+                })
+            ),
+        )
+        .unwrap();
+
+        std::fs::write(
+            codex_root.path().join("rollout-fts.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "timestamp": "2026-10-05T10:00:02Z",
+                    "type": "session_meta",
+                    "payload": { "id": "fts-codex-1", "cwd": &repo_str, "cli_version": "0.149.1" }
+                }),
+                serde_json::json!({
+                    "timestamp": "2026-10-05T10:00:03Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": "exec_command",
+                        "arguments": serde_json::json!({ "cmd": "cargo check --bin codex_hit" }).to_string()
+                    }
+                })
+            ),
+        )
+        .unwrap();
+
+        std::fs::write(
+            agy_root.path().join("agy-fts.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "toolCall",
+                    "schemaVersion": "1.0",
+                    "conversationId": "fts-agy-1",
+                    "cwd": &repo_str,
+                    "timestamp": "2026-10-05T10:00:04Z",
+                    "toolCall": { "name": "write_file", "args": { "Path": format!("{repo_str}/src/agy_hit.rs") } }
+                })
+            ),
+        )
+        .unwrap();
+
+        std::fs::write(
+            cursor_root.path().join("cursor-fts.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "tool_call",
+                    "schema_version": 1,
+                    "conversation_id": "fts-cursor-1",
+                    "cwd": &repo_str,
+                    "timestamp": "2026-10-05T10:00:05Z",
+                    "tool_name": "Write",
+                    "tool_input": { "file_path": format!("{repo_str}/src/cursor_hit.ts") }
+                })
+            ),
+        )
+        .unwrap();
+
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("GITPULSE_TRANSCRIPT_ROOT", claude_root.path())
+            .set("GITPULSE_CODEX_TRANSCRIPT_ROOT", codex_root.path())
+            .set("WAYLODE_ANTIGRAVITY_TRANSCRIPT_ROOT", agy_root.path())
+            .set("WAYLODE_CURSOR_TRANSCRIPT_ROOT", cursor_root.path());
+
+        let claude_hits = search_repo_provenance(&repo_str, "claude_hit.rs", 10).unwrap();
+        assert!(
+            claude_hits.iter().any(|h| h.session_id == "fts-claude-1"),
+            "expected Claude hit in {claude_hits:?}"
+        );
+
+        let codex_hits = search_repo_provenance(&repo_str, "codex_hit", 10).unwrap();
+        assert!(
+            codex_hits.iter().any(|h| h.session_id == "fts-codex-1"),
+            "expected Codex hit in {codex_hits:?}"
+        );
+
+        let agy_hits = search_repo_provenance(&repo_str, "agy_hit.rs", 10).unwrap();
+        assert!(
+            agy_hits.iter().any(|h| h.session_id == "fts-agy-1"),
+            "expected Antigravity hit in {agy_hits:?}"
+        );
+
+        let cursor_hits = search_repo_provenance(&repo_str, "cursor_hit.ts", 10).unwrap();
+        assert!(
+            cursor_hits.iter().any(|h| h.session_id == "fts-cursor-1"),
+            "expected Cursor hit in {cursor_hits:?}"
+        );
     }
 }

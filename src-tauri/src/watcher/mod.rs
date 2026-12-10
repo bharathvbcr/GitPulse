@@ -12,6 +12,7 @@ pub(crate) mod scope;
 pub(crate) mod skip;
 #[cfg(all(test, unix))]
 mod storm;
+pub(crate) mod transcript_watch;
 #[cfg(test)]
 mod turn_ref_tests;
 pub(crate) mod vouch;
@@ -124,6 +125,8 @@ pub struct WatcherState {
     /// repository vanishes under it (audit D1). An Arc keeps that handoff
     /// cheap while every other caller keeps using `&WatcherState`.
     sessions: std::sync::Arc<Mutex<HashMap<String, WatchSession>>>,
+    /// Embedded transcript root watcher for the active trusted repository.
+    transcript_watcher: std::sync::Arc<transcript_watch::TranscriptWatcher>,
 }
 
 /// Diagnostic snapshot for one active repository watch session.
@@ -1591,7 +1594,8 @@ pub fn start_watch(
     scope: Option<WatchScope>,
 ) -> Result<String, CommandError> {
     let gone_app = app.clone();
-    start_watch_scoped(
+    let gone_transcript = Arc::clone(&state.transcript_watcher);
+    let key = start_watch_scoped(
         state,
         repo_path,
         scope,
@@ -1601,11 +1605,18 @@ pub fn start_watch(
             }
         },
         move |payload| {
+            gone_transcript.unregister_repo(&payload.path);
             if let Err(e) = gone_app.emit("repo-gone", &payload) {
                 log::warn!(target: "watcher", "repo-gone emit failed for {}: {e}", payload.path);
             }
         },
-    )
+    )?;
+    // Watch transcript roots only when the active repository is trusted so
+    // untrusted checkouts never trigger background ingest passes.
+    if crate::engine::git_cli::validate_repo(&key).is_ok() {
+        state.transcript_watcher.set_active_repo(Some(key.clone()));
+    }
+    Ok(key)
 }
 
 /// [`start_watch_observed`] for a caller that does not need `repo-gone`.
@@ -1863,8 +1874,9 @@ pub fn unwatch(state: &WatcherState, repo_path: String) -> Result<(), String> {
     let mut retired = Vec::new();
     // Pass 1: exact matches against map keys. Covers the healthy case where
     // canonicalization still works.
-    for key in keys {
-        if let Some(session) = guard.remove(&key) {
+    for key in &keys {
+        state.transcript_watcher.unregister_repo(key);
+        if let Some(session) = guard.remove(key) {
             retired.push(session);
         }
     }
@@ -1882,11 +1894,13 @@ pub fn unwatch(state: &WatcherState, repo_path: String) -> Result<(), String> {
         })
         .map(|(key, _)| key.clone())
         .collect();
-    for key in stale {
-        if let Some(session) = guard.remove(&key) {
+    for key in &stale {
+        state.transcript_watcher.unregister_repo(key);
+        if let Some(session) = guard.remove(key) {
             retired.push(session);
         }
     }
+    state.transcript_watcher.unregister_repo(&repo_path);
     drop(guard);
     retire_sessions(retired)
 }
@@ -1939,6 +1953,7 @@ where
 }
 
 pub fn unwatch_all(state: &WatcherState) -> Result<(), String> {
+    state.transcript_watcher.stop_all();
     let retired = state
         .lock_sessions()?
         .drain()

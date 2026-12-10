@@ -35,6 +35,8 @@ describe("PolicyActivity rendering", () => {
     expect(body).toContain("Agent activity (0)");
     expect(body).toContain("Activity history status");
     expect(body).toContain("No activity rows are currently available.");
+    expect(body).toContain('data-testid="policy-activity-refresh"');
+    expect(source).toContain("harnessStore.catchUp(repo, { force: true })");
   });
 
   it("anchors the card for deep links and takes focus with the scroll", () => {
