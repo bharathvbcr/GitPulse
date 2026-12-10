@@ -2747,87 +2747,122 @@ impl GitReader {
         let mut deadline_hit = false;
         let mut blame_failed = false;
 
-        for file_path in selected_files {
-            if Instant::now() > deadline {
-                deadline_hit = true;
-                break;
-            }
-
-            let mut args = vec!["blame", "--porcelain", "-w"];
-            args.extend(mailmap_flag("blame"));
-            args.extend([head, "--", file_path.as_str()]);
-
-            let (stdout, cut) = match git_text_capped(repo, &args, blame_cap) {
-                Ok((out, incomplete)) => {
-                    blame_cut_short |= incomplete.is_some();
-                    (out, incomplete.is_some())
+        let mut fold_file =
+            |file_path: String, lines: Vec<crate::engine::gix_blame::OwnershipLine>| {
+                if lines.is_empty() {
+                    return;
                 }
-                Err(_) => {
-                    blame_failed = true;
-                    continue;
+
+                scanned_files += 1;
+                scanned_lines += lines.len();
+
+                let mut file_author_lines: HashMap<(String, String), usize> = HashMap::new();
+                let mut file_latest_ts = 0i64;
+
+                for line in lines {
+                    let author_key = (line.author_name.clone(), line.author_email.clone());
+                    *author_lines.entry(author_key.clone()).or_insert(0) += 1;
+                    *file_author_lines.entry(author_key).or_insert(0) += 1;
+
+                    let last = author_last_seen
+                        .entry(line.author_email.clone())
+                        .or_insert(0);
+                    if line.timestamp > *last {
+                        *last = line.timestamp;
+                    }
+                    if line.timestamp > file_latest_ts {
+                        file_latest_ts = line.timestamp;
+                    }
+
+                    let age_days =
+                        ((now_secs.saturating_sub(line.timestamp)).max(0) / 86400) as u32;
+                    line_ages_days.push(age_days);
+
+                    age_dist.total_lines += 1;
+                    if age_days < 30 {
+                        age_dist.fresh_lines += 1;
+                    } else if age_days < 90 {
+                        age_dist.recent_lines += 1;
+                    } else if age_days < 365 {
+                        age_dist.maturing_lines += 1;
+                    } else if age_days < 730 {
+                        age_dist.legacy_lines += 1;
+                    } else {
+                        age_dist.ancient_lines += 1;
+                    }
+                }
+
+                if let Some(((p_name, p_email), count)) =
+                    file_author_lines.into_iter().max_by_key(|(_, c)| *c)
+                {
+                    let days_since_commit = (now_secs.saturating_sub(file_latest_ts)) / 86400;
+                    if days_since_commit >= 180 {
+                        orphaned_files.push(OrphanedFile {
+                            path: file_path,
+                            primary_author: p_name,
+                            author_email: p_email,
+                            lines_count: count,
+                            last_commit_timestamp: file_latest_ts,
+                        });
+                    }
                 }
             };
 
-            // A prefix is kept as a lower bound (flagged above); anything else
-            // the parser refuses is a failed blame, never a partial one.
-            let Ok(lines) = parse_blame_porcelain(&stdout, cut) else {
-                blame_failed = true;
-                continue;
-            };
-            if lines.is_empty() {
-                continue;
-            }
-
-            scanned_files += 1;
-            scanned_lines += lines.len();
-
-            let mut file_author_lines: HashMap<(String, String), usize> = HashMap::new();
-            let mut file_latest_ts = 0i64;
-
-            for line in lines {
-                let author_key = (line.author_name.clone(), line.author_email.clone());
-                *author_lines.entry(author_key.clone()).or_insert(0) += 1;
-                *file_author_lines.entry(author_key).or_insert(0) += 1;
-
-                let last = author_last_seen
-                    .entry(line.author_email.clone())
-                    .or_insert(0);
-                if line.timestamp > *last {
-                    *last = line.timestamp;
-                }
-                if line.timestamp > file_latest_ts {
-                    file_latest_ts = line.timestamp;
-                }
-
-                let age_days = ((now_secs.saturating_sub(line.timestamp)).max(0) / 86400) as u32;
-                line_ages_days.push(age_days);
-
-                age_dist.total_lines += 1;
-                if age_days < 30 {
-                    age_dist.fresh_lines += 1;
-                } else if age_days < 90 {
-                    age_dist.recent_lines += 1;
-                } else if age_days < 365 {
-                    age_dist.maturing_lines += 1;
-                } else if age_days < 730 {
-                    age_dist.legacy_lines += 1;
-                } else {
-                    age_dist.ancient_lines += 1;
+        match crate::engine::gix_blame::blame_files(
+            repo,
+            head,
+            &selected_files,
+            blame_cap,
+            deadline,
+        )? {
+            crate::engine::gix_blame::GixBlameOutcome::Completed(batch) => {
+                deadline_hit = batch.deadline_hit;
+                for blamed in batch.files {
+                    blame_cut_short |= blamed.cut_short;
+                    if blamed.failed {
+                        blame_failed = true;
+                        continue;
+                    }
+                    fold_file(blamed.path, blamed.lines);
                 }
             }
+            crate::engine::gix_blame::GixBlameOutcome::Fallback(_) => {
+                for file_path in selected_files {
+                    if Instant::now() > deadline {
+                        deadline_hit = true;
+                        break;
+                    }
 
-            if let Some(((p_name, p_email), count)) =
-                file_author_lines.into_iter().max_by_key(|(_, c)| *c)
-            {
-                let days_since_commit = (now_secs.saturating_sub(file_latest_ts)) / 86400;
-                if days_since_commit >= 180 {
-                    orphaned_files.push(OrphanedFile {
-                        path: file_path,
-                        primary_author: p_name,
-                        author_email: p_email,
-                        lines_count: count,
-                        last_commit_timestamp: file_latest_ts,
-                    });
+                    let mut args = vec!["blame", "--porcelain", "-w"];
+                    args.extend(mailmap_flag("blame"));
+                    args.extend([head, "--", file_path.as_str()]);
+
+                    let (stdout, cut) = match git_text_capped(repo, &args, blame_cap) {
+                        Ok((out, incomplete)) => {
+                            blame_cut_short |= incomplete.is_some();
+                            (out, incomplete.is_some())
+                        }
+                        Err(_) => {
+                            blame_failed = true;
+                            continue;
+                        }
+                    };
+
+                    // A prefix is kept as a lower bound (flagged above); anything else
+                    // the parser refuses is a failed blame, never a partial one.
+                    let Ok(lines) = parse_blame_porcelain(&stdout, cut) else {
+                        blame_failed = true;
+                        continue;
+                    };
+                    let ownership_lines = lines
+                        .into_iter()
+                        .map(|l| crate::engine::gix_blame::OwnershipLine {
+                            author_name: l.author_name,
+                            author_email: l.author_email,
+                            timestamp: l.timestamp,
+                        })
+                        .collect();
+                    fold_file(file_path, ownership_lines);
                 }
             }
         }
@@ -14252,11 +14287,17 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
         dir
     }
 
-    fn blame_spawns(root: &Path) -> usize {
+    fn git_blame_spawns(root: &Path) -> usize {
         process::spawn_log::spawns_in(root)
             .iter()
             .filter(|argv| argv.iter().any(|a| a == "blame"))
             .count()
+    }
+
+    /// Total file blames executed for `root` by either backend (`git blame`
+    /// subprocess or in-process `gix_blame`), mirroring `worktree::status_reads_with`.
+    fn blame_spawns(root: &Path) -> usize {
+        git_blame_spawns(root) + crate::engine::gix_blame::blame_reads::count_in(root)
     }
 
     /// S4-09: the sample was the first 128 paths in path order, so the files

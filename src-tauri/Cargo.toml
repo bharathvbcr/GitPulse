@@ -218,10 +218,11 @@ syntect = { version = "5.2", default-features = false, features = ["default-synt
 tree-sitter = "0.26"
 tree-sitter-javascript = "0.25"
 tauri-plugin-autostart = { version = "2.7.0", optional = true }
-# In-process working-tree status (`engine::gix_status`): eliminates per-scan
-# `git status` spawns and `fsmonitor--daemon.ipc` hangs while falling back cleanly
-# to `git` on unsupported edge cases. Keep `default-features = false` (no `fsmonitor`).
-gix = { version = "0.91.0", default-features = false, features = ["status", "sha1", "sha256", "parallel", "pack-cache-lru-static", "pack-cache-lru-dynamic"] }
+# In-process working-tree status (`engine::gix_status`) and blame (`engine::gix_blame`):
+# eliminates per-scan `git status` / per-file `git blame` spawns and `fsmonitor--daemon.ipc`
+# hangs while falling back cleanly to `git` on unsupported edge cases. Keep
+# `default-features = false` (no `fsmonitor`).
+gix = { version = "0.91.0", default-features = false, features = ["status", "blame", "mailmap", "revision", "sha1", "sha256", "parallel", "pack-cache-lru-static", "pack-cache-lru-dynamic"] }
 
 # Process-group control for children we spawn (`src/procguard`).
 #
