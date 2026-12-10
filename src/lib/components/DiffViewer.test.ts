@@ -188,4 +188,15 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain('event.key === "F12"');
     expect(source).toContain("pendingDiffGdPrefix");
   });
+
+  it("renders review comment drawer notes via MarkdownBody and strips compact last-child margin", () => {
+    expect(source).toContain('import MarkdownBody from "./MarkdownBody.svelte";');
+    expect(source).toContain(
+      '<MarkdownBody source={comment.note} class="mt-0.5 text-meta text-textPrimary break-words select-text" />',
+    );
+    expect(source).not.toContain("{comment.note}</p>");
+
+    const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../app.css"), "utf8");
+    expect(css).toMatch(/\.gp-markdown\.gp-markdown-compact\s*>\s*:last-child\s*\{\s*margin-bottom:\s*0;\s*\}/);
+  });
 });

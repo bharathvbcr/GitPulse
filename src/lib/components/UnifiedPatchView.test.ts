@@ -24,4 +24,36 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain("Show 400 more");
     expect(body).not.toContain("const line401");
   });
+
+  it("renders anchored review comments via MarkdownBody with escaped plain-text SSR fallback", () => {
+    expect(source).toContain('import MarkdownBody from "./MarkdownBody.svelte";');
+    expect(source).toContain(
+      '<MarkdownBody source={c.note} class="mt-0.5 text-micro text-textPrimary break-words select-text" />',
+    );
+    expect(source).not.toContain("{c.note}</p>");
+
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        patch: buildLargePatch(5),
+        comments: [
+          {
+            id: "c1",
+            scopeKey: "pr:/repo#1",
+            filePath: "big.ts",
+            startLine: 2,
+            endLine: 2,
+            side: "new",
+            snippet: "+const line2 = 2;",
+            note: "Use `DomainError` & <b>validate</b> input",
+            createdAt: 1,
+          },
+        ],
+      },
+    });
+
+    expect(body).toContain('data-testid="unified-inline-comment"');
+    expect(body).toContain("whitespace-pre-wrap");
+    expect(body).toContain("Use `DomainError` &amp; &lt;b>validate&lt;/b> input");
+    expect(body).not.toContain("<b>validate</b>");
+  });
 });
