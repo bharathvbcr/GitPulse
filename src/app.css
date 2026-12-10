@@ -2665,6 +2665,10 @@ html[data-fullscreen] .gp-traffic-inset {
   html.macos :is(.gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn):active {
     transform: none;
   }
+
+  html .gp-markdown details.callout > summary::after {
+    transition: none !important;
+  }
 }
 
 html[data-motion="reduced"] :is(.gp-view, .gp-overlay, .gp-pop, .gp-dock-motion, .gp-indeterminate, .animate-pulse, .animate-spin) {
@@ -2677,6 +2681,10 @@ html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition
 
 html.macos[data-motion="reduced"] :is(.gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn):active {
   transform: none;
+}
+
+html[data-motion="reduced"] .gp-markdown details.callout > summary::after {
+  transition: none !important;
 }
 
 @keyframes gp-view-in {
@@ -2826,7 +2834,7 @@ html.light .gp-markdown {
 .gp-markdown > :last-child {
   margin-bottom: 0;
 }
-.gp-markdown :is(p, ul, ol, dl, blockquote, table, pre, .gp-md-code, .callout, .footnote-definition, hr) {
+.gp-markdown :is(p, ul, ol, dl, blockquote, table, pre, .gp-md-code, .callout, .markdown-embed, .footnote-definition, hr) {
   margin: 0 0 0.85em;
 }
 .gp-markdown :is(h1, h2, h3, h4, h5, h6) {
@@ -2924,6 +2932,19 @@ html.light .gp-markdown {
   margin: 0 0.45em 0 0;
   vertical-align: -0.1em;
   accent-color: rgb(var(--c-accent));
+}
+.gp-markdown :where(li:has(> input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked)) > :is(ul, ol) {
+  display: inline-block;
+  width: 100%;
+  vertical-align: top;
+}
+.gp-markdown :where(li:has(> input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked)) li {
+  color: rgb(var(--c-text));
+  text-decoration: none;
+}
+.gp-markdown li:has(> input[type="checkbox"]:checked, > p > input[type="checkbox"]:checked) {
+  color: rgb(var(--c-text-muted));
+  text-decoration: line-through;
 }
 .gp-markdown dt {
   font-weight: 650;
@@ -3113,6 +3134,34 @@ html.light .gp-markdown {
   font-weight: 650;
   color: rgb(var(--md-callout));
 }
+.gp-markdown .callout-title-inner {
+  flex: 1;
+  min-width: 0;
+}
+.gp-markdown details.callout > summary {
+  cursor: pointer;
+  list-style: none;
+}
+.gp-markdown details.callout > summary::-webkit-details-marker {
+  display: none;
+}
+.gp-markdown details.callout > summary::after {
+  content: "";
+  flex: none;
+  width: 0.45em;
+  height: 0.45em;
+  margin-inline: 0.2em;
+  border: solid currentcolor;
+  border-width: 0 1.75px 1.75px 0;
+  transform: rotate(-45deg);
+  transition: transform var(--gp-dur-fast) var(--gp-ease-effect);
+}
+.gp-markdown details.callout[open] > summary::after {
+  transform: rotate(45deg);
+}
+.gp-markdown details.callout:not([open]) > summary {
+  margin-bottom: 0;
+}
 .gp-markdown .callout-icon {
   width: 1em;
   height: 1em;
@@ -3126,6 +3175,39 @@ html.light .gp-markdown {
 .gp-markdown .callout-content > :last-child {
   margin-bottom: 0;
 }
+.gp-markdown .markdown-embed {
+  padding: 0.1em 0 0.1em 1em;
+  border-left: 3px solid rgb(var(--c-border));
+}
+.gp-markdown .markdown-embed-title {
+  margin: 0.2em 0 0.5em;
+  font-size: var(--text-meta);
+  font-weight: 650;
+}
+.gp-markdown .markdown-embed-title a {
+  color: rgb(var(--c-text-muted));
+}
+.gp-markdown .markdown-embed-content > :first-child {
+  margin-top: 0;
+}
+.gp-markdown .markdown-embed-content > :last-child {
+  margin-bottom: 0;
+}
+.gp-markdown .embed-link::before {
+  content: "↪ ";
+  color: rgb(var(--c-text-muted));
+}
+.gp-markdown .pdf-embed::before {
+  content: "PDF · ";
+  color: rgb(var(--c-text-muted));
+  font-size: var(--text-micro);
+  font-weight: 650;
+}
+.gp-markdown .media-embed {
+  display: block;
+  max-width: 100%;
+  margin: 0.5em 0;
+}
 /* Commit messages and verdicts: the same structure at the panel's size. */
 .gp-markdown.gp-markdown-compact {
   font-size: inherit;
@@ -3138,7 +3220,7 @@ html.light .gp-markdown {
   border: 0;
   padding: 0;
 }
-.gp-markdown.gp-markdown-compact :is(p, ul, ol, dl, blockquote, table, pre, .gp-md-code, .callout, hr) {
+.gp-markdown.gp-markdown-compact :is(p, ul, ol, dl, blockquote, table, pre, .gp-md-code, .callout, .markdown-embed, hr) {
   margin-bottom: 0.5em;
 }
 .gp-md-notice {
