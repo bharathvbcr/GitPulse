@@ -404,6 +404,7 @@ pub fn search_repo_provenance(
     let db = fts_db_path(repo_path);
     let mut store = TranscriptFtsStore::open(&db)?;
     let _ = store.sync_repo_sources(repo_path);
+    crate::ledger::session_correlation::schedule_background_sync(repo_path);
     store.search(query, limit)
 }
 

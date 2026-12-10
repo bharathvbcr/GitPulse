@@ -494,7 +494,9 @@
     "allow-cmd-campaign-create",
     "allow-cmd-campaign-export-replay",
     "allow-cmd-transcript-fts-search",
+    "allow-cmd-session-replay-timeline",
     "allow-cmd-mcp-inspector-recent",
+    "allow-cmd-mcp-inspector-stats",
     "allow-cmd-workspace-import-preview",
     "allow-cmd-export-diagnostics-bundle"
   ]

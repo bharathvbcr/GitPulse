@@ -39,6 +39,7 @@ pub mod ids;
 pub mod land_identity;
 pub mod lifecycle;
 pub mod redact;
+pub mod session_correlation;
 pub mod transcript_fts;
 
 #[cfg(test)]

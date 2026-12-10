@@ -357,9 +357,9 @@ pub fn record_completed_call(
                 sc.get("result_truncation").is_some() || has_truthy_flag(sc, "truncated")
             });
 
-    McpCallInspector::global().record(
+    let rec = McpCallInspector::global().record(
         tool_name,
-        repo_path,
+        repo_path.clone(),
         latency,
         text_bytes,
         flags.payload_ok && !is_error,
@@ -368,6 +368,7 @@ pub fn record_completed_call(
         flags.walk_incomplete,
         truncated,
     );
+    maybe_persist_periodic_rollup(rec.seq, repo_path.as_deref());
 }
 
 /// Minimal hook called from `mcp::process_request` when `handle_tool_call` fails.
@@ -377,9 +378,9 @@ pub fn record_failed_call(
     latency: Duration,
     error_message: &str,
 ) {
-    McpCallInspector::global().record(
+    let rec = McpCallInspector::global().record(
         tool_name,
-        repo_path,
+        repo_path.clone(),
         latency,
         error_message.len(),
         false,
@@ -388,6 +389,31 @@ pub fn record_failed_call(
         false,
         false,
     );
+    maybe_persist_periodic_rollup(rec.seq, repo_path.as_deref());
+}
+
+/// Persists a `McpInspectorStats` rollup every 16 calls (and on the first call)
+/// when `repo_path` points to a real repository directory.
+fn maybe_persist_periodic_rollup(seq: u64, repo_path: Option<&str>) {
+    if seq != 1 && !seq.is_multiple_of(16) {
+        return;
+    }
+    let Some(repo) = repo_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if !std::path::Path::new(repo).is_dir() {
+        return;
+    }
+    let stats = McpCallInspector::global().stats();
+    crate::ledger::session_correlation::persist_mcp_stats_rollup(repo, &stats, None, None);
+}
+
+/// Wire response for `cmd_mcp_inspector_stats`: live ring-buffer statistics
+/// paired with historical persisted rollups from `session_correlation.sqlite`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpInspectorStatsResponse {
+    pub live: McpInspectorStats,
+    pub historical: Vec<crate::ledger::session_correlation::McpStatsRollup>,
 }
 
 /// Returns recent `waylode-mcp` tool invocations from the live ring buffer.
@@ -398,6 +424,45 @@ pub async fn cmd_mcp_inspector_recent(
     limit: Option<usize>,
 ) -> Result<McpInspectorSnapshot, IpcError> {
     off_thread(move || Ok(McpCallInspector::global().snapshot(tool_filter.as_deref(), limit))).await
+}
+
+/// Returns live `McpInspectorStats` and historical persisted per-tool rollups
+/// from `.devcouncil/session_correlation.sqlite`.
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_mcp_inspector_stats(
+    repo_path: Option<String>,
+    session_id: Option<String>,
+    limit: Option<usize>,
+) -> Result<McpInspectorStatsResponse, IpcError> {
+    off_thread(move || {
+        let live = McpCallInspector::global().stats();
+        let cap = limit.unwrap_or(20).clamp(1, 200);
+        let historical = if let Some(ref raw_repo) = repo_path {
+            if let Ok(validated) = crate::engine::git_cli::validate_repo(raw_repo) {
+                let repo_str = validated.to_string_lossy().into_owned();
+                if live.total_recorded > 0 {
+                    crate::ledger::session_correlation::persist_mcp_stats_rollup(
+                        &repo_str,
+                        &live,
+                        session_id.as_deref(),
+                        None,
+                    );
+                }
+                crate::ledger::session_correlation::load_mcp_stats_rollups(
+                    &repo_str,
+                    session_id.as_deref(),
+                    cap,
+                )
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(McpInspectorStatsResponse { live, historical })
+    })
+    .await
 }
 
 #[cfg(test)]
