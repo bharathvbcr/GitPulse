@@ -12,7 +12,8 @@
 //! stopped reading for [`WRITE_DEADLINE`] — the next is welcome.
 
 use super::proto::{
-    self, Envelope, Hello, HostFrame, Request, Retired, WireEnded, WireNotice, PROTOCOL,
+    self, CapabilityFlags, ClientRole, Envelope, Hello, HostFrame, Request, Retired, WireEnded,
+    WireNotice, MIN_SUPPORTED_PROTOCOL, PROTOCOL,
 };
 use super::receipts::Receipts;
 use super::transcripts::{ArmError, Limits, Transcripts};
@@ -26,7 +27,7 @@ use std::io::BufReader;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -114,13 +115,16 @@ pub mod exit_code {
     pub const OCCUPIED: i32 = 3;
 }
 
-/// The one app connection.
+/// One connected peer (primary desktop window or `HelloPeer` client).
 struct Conn {
     writer: Mutex<UnixStream>,
     /// Kept to shut the connection down from any thread, which ends its read
     /// loop as well.
     control: UnixStream,
     closed: AtomicBool,
+    role: Mutex<ClientRole>,
+    capabilities: Mutex<CapabilityFlags>,
+    negotiated_protocol: AtomicU32,
 }
 
 impl Conn {
@@ -129,7 +133,36 @@ impl Conn {
             writer: Mutex::new(stream.try_clone()?),
             control: stream.try_clone()?,
             closed: AtomicBool::new(false),
+            role: Mutex::new(ClientRole::Controller),
+            capabilities: Mutex::new(CapabilityFlags::CONTROLLER_ALL),
+            negotiated_protocol: AtomicU32::new(PROTOCOL),
         })
+    }
+
+    fn role(&self) -> ClientRole {
+        *self.role.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_role(&self, role: ClientRole) {
+        *self.role.lock().unwrap_or_else(PoisonError::into_inner) = role;
+    }
+
+    fn capabilities(&self) -> CapabilityFlags {
+        *self
+            .capabilities
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_capabilities(&self, caps: CapabilityFlags) {
+        *self
+            .capabilities
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = caps;
+    }
+
+    fn set_negotiated_protocol(&self, protocol: u32) {
+        self.negotiated_protocol.store(protocol, Ordering::Release);
     }
 
     fn send(&self, header: &HostFrame, payload: &[u8]) -> Result<(), String> {
@@ -176,6 +209,8 @@ impl Conn {
 #[derive(Default)]
 struct LinkState {
     current: Option<Arc<Conn>>,
+    /// Additional `HelloPeer` connections (CLI attach, TUI, SSH/mobile peers).
+    peers: Vec<Arc<Conn>>,
     /// True while a departing connection is running `detach_all` and releasing
     /// holds, so a successor never attaches views before the departing cleanup
     /// finishes.
@@ -241,13 +276,38 @@ impl Link {
 
     fn is_idle(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.current.is_none() && !state.disconnecting && state.introducing == 0
+        state.current.is_none()
+            && state.peers.is_empty()
+            && !state.disconnecting
+            && state.introducing == 0
     }
 
     fn send(&self, header: &HostFrame, payload: &[u8]) -> Result<(), String> {
-        self.current()
-            .ok_or_else(|| "no Waylode app is connected".to_string())?
-            .send(header, payload)
+        let (primary, peers) = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            (state.current.clone(), state.peers.clone())
+        };
+        if primary.is_none() && peers.is_empty() {
+            return Err("no Waylode app is connected".to_string());
+        }
+        let mut last_err = None;
+        let mut delivered = false;
+        if let Some(conn) = primary {
+            match conn.send(header, payload) {
+                Ok(()) => delivered = true,
+                Err(err) => last_err = Some(err),
+            }
+        }
+        for peer in peers {
+            if peer.send(header, payload).is_ok() {
+                delivered = true;
+            }
+        }
+        if delivered {
+            Ok(())
+        } else {
+            Err(last_err.unwrap_or_else(|| "no Waylode app is connected".to_string()))
+        }
     }
 
     /// Waits out a connection that is already disconnecting or whose peer has
@@ -403,9 +463,14 @@ impl Host {
         link_sink(self.link.clone())
     }
 
-    fn control(&self, request: Request) -> Result<serde_json::Value, String> {
+    fn control(&self, conn: &Arc<Conn>, request: Request) -> Result<serde_json::Value, String> {
+        let role = conn.role();
+        let caps = conn.capabilities();
         match request {
             Request::Spawn { request } => {
+                if !caps.has_full_control() {
+                    return Err("observer connections may not spawn terminal sessions".into());
+                }
                 let session = request.session_id.clone();
                 // Refused before a receipt is written: a duplicate must not
                 // touch the live session's file.
@@ -470,28 +535,71 @@ impl Host {
                     }
                 }
             }
-            Request::Detach { session } => json(engine::detach_session(&self.engine, &session)?),
-            Request::DetachAll => json(engine::detach_all(&self.engine)),
+            Request::Detach { session } => {
+                if !caps.has_full_control() {
+                    return json(false);
+                }
+                json(engine::detach_session(&self.engine, &session)?)
+            }
+            Request::DetachAll => {
+                if !caps.has_full_control() {
+                    return json(0usize);
+                }
+                json(engine::detach_all(&self.engine))
+            }
             Request::Attach {
                 session,
                 rows,
                 cols,
-            } => json(engine::attach_session(
-                &self.engine,
-                &session,
-                rows,
-                cols,
-                self.sink(),
-            )?),
-            Request::AttachTracked { run_id, rows, cols } => json(engine::attach_tracked_session(
-                &self.engine,
-                &run_id,
-                rows,
-                cols,
-                self.sink(),
-            )),
-            Request::Kill { session } => json(engine::kill_session(&self.engine, &session)?),
-            Request::StopAll => json(engine::shutdown_sessions(&self.engine)?),
+            } => {
+                if role == ClientRole::Observer
+                    || (!caps.has_full_control() && !caps.can_fit_to_phone_resize())
+                {
+                    let listed = engine::list_sessions(&self.engine)?;
+                    let found = listed
+                        .into_iter()
+                        .find(|s| s.id == session)
+                        .ok_or_else(|| format!("Terminal session '{session}' not found"))?;
+                    return json(found);
+                }
+                json(engine::attach_session(
+                    &self.engine,
+                    &session,
+                    rows,
+                    cols,
+                    self.sink(),
+                )?)
+            }
+            Request::AttachTracked { run_id, rows, cols } => {
+                if role == ClientRole::Observer
+                    || (!caps.has_full_control() && !caps.can_fit_to_phone_resize())
+                {
+                    let listed = engine::list_sessions(&self.engine)?;
+                    let found = listed
+                        .into_iter()
+                        .find(|s| s.run_id.as_deref() == Some(run_id.as_str()));
+                    return json(found);
+                }
+                json(engine::attach_tracked_session(
+                    &self.engine,
+                    &run_id,
+                    rows,
+                    cols,
+                    self.sink(),
+                ))
+            }
+            Request::Kill { session } => {
+                if !caps.has_full_control() {
+                    return Err("observer connections may not kill terminal sessions".into());
+                }
+                json(engine::kill_session(&self.engine, &session)?)
+            }
+            Request::StopAll => {
+                if !caps.has_full_control() {
+                    return Err("observer connections may not stop terminal sessions".into());
+                }
+                json(engine::shutdown_sessions(&self.engine)?)
+            }
             Request::List => json(engine::list_sessions(&self.engine)?),
             Request::Context { session } => json(engine::session_context(&self.engine, &session)?),
             Request::Foreground { session } => json(crate::terminal::engine_foreground_fast(
@@ -502,7 +610,12 @@ impl Host {
                 json(engine::session_listening_ports(&self.engine, &session)?)
             }
             Request::Receipts => json(self.receipts.pending()),
-            Request::Forget { session } => json(self.receipts.forget(&session)?),
+            Request::Forget { session } => {
+                if !caps.has_full_control() {
+                    return json(());
+                }
+                json(self.receipts.forget(&session)?)
+            }
             Request::Transcript {
                 session,
                 max_bytes,
@@ -518,6 +631,9 @@ impl Host {
                 json(engine::session_telemetry(&self.engine, &session))
             }
             Request::SetAgentMeta { session, meta } => {
+                if !caps.has_full_control() {
+                    return Err("observer connections may not mutate agent metadata".into());
+                }
                 self.engine.record_agent_meta_local(&session, meta);
                 json(())
             }
@@ -525,6 +641,9 @@ impl Host {
             Request::Wakeups { session } => json(engine::reader_wakeups(&self.engine, &session)),
             Request::Size { session } => json(engine::pty_size(&self.engine, &session)?),
             Request::Hold { session } => {
+                if !caps.has_full_control() {
+                    return Err("observer connections may not hold terminal masters".into());
+                }
                 let hold = engine::hold_master(&self.engine, &session)?;
                 if let Some(earlier) = self
                     .holds
@@ -537,6 +656,9 @@ impl Host {
                 json(())
             }
             Request::Release { session } => {
+                if !caps.has_full_control() {
+                    return json(());
+                }
                 let hold = self
                     .holds
                     .lock()
@@ -548,6 +670,8 @@ impl Host {
                 json(())
             }
             Request::Hello { .. }
+            | Request::HelloPeer { .. }
+            | Request::SetRole { .. }
             | Request::Retire
             | Request::Write { .. }
             | Request::Resize { .. }
@@ -563,14 +687,36 @@ impl Host {
     /// close waiting out its hangup grace never holds up typing.
     fn dispatch(self: &Arc<Self>, conn: &Arc<Conn>, id: u64, request: Request, payload: Vec<u8>) {
         match request {
-            Request::Hello { .. } | Request::Retire => conn.reply(
+            Request::Hello { .. } | Request::HelloPeer { .. } | Request::Retire => conn.reply(
                 id,
                 Err("this connection has already introduced itself".into()),
             ),
+            Request::SetRole { role } => {
+                let caps = conn.capabilities();
+                if role == ClientRole::Controller
+                    && !caps.has_full_control()
+                    && !caps.can_fit_to_phone_resize()
+                {
+                    conn.reply(
+                        id,
+                        Err(
+                            "connection capabilities do not permit elevating role to controller"
+                                .into(),
+                        ),
+                    );
+                    return;
+                }
+                conn.set_role(role);
+                conn.reply(id, json(serde_json::json!({ "role": role })));
+            }
             // Inline: a counter update under a short lock. Answered, so an
             // acknowledgement the window refuses is refused to the view, as
             // in-process.
             Request::Ack { session, bytes } => {
+                if conn.role() == ClientRole::Observer && !conn.capabilities().has_full_control() {
+                    conn.reply(id, Ok(serde_json::Value::Null));
+                    return;
+                }
                 conn.reply(
                     id,
                     engine::acknowledge_output(&self.engine, &session, bytes)
@@ -578,19 +724,44 @@ impl Host {
                 );
             }
             Request::Background { sessions } => {
+                if !conn.capabilities().has_full_control() {
+                    conn.reply(id, json(()));
+                    return;
+                }
                 engine::set_background_sessions(&self.engine, &sessions);
                 conn.reply(id, json(()));
             }
             Request::Limit { limit } => {
+                if !conn.capabilities().has_full_control() {
+                    conn.reply(
+                        id,
+                        Err("observer connections may not change session limits".into()),
+                    );
+                    return;
+                }
                 self.engine.set_session_limit(limit);
                 conn.reply(id, json(self.engine.session_limit()));
             }
             Request::Stall { ms } => {
+                if !conn.capabilities().has_full_control() {
+                    conn.reply(
+                        id,
+                        Err("observer connections may not change stall timeout".into()),
+                    );
+                    return;
+                }
                 self.engine
                     .set_output_stall_timeout(Duration::from_millis(ms));
                 conn.reply(id, json(()));
             }
-            Request::Write { session } => {
+            Request::Write { session, flags: _ } => {
+                if !conn.capabilities().can_write_input() {
+                    conn.reply(
+                        id,
+                        Err("connection capabilities do not permit writing terminal input".into()),
+                    );
+                    return;
+                }
                 let lane = match self.engine.input_lane(&session) {
                     Ok(lane) => lane,
                     Err(error) => return conn.reply(id, Err(error)),
@@ -610,6 +781,19 @@ impl Host {
                 rows,
                 cols,
             } => {
+                let caps = conn.capabilities();
+                let permitted = caps.has_full_control()
+                    || (conn.role() == ClientRole::Controller && caps.can_fit_to_phone_resize());
+                if !permitted {
+                    conn.reply(
+                        id,
+                        Err(
+                            "observer connections may not resize terminals without fit_to_phone_resize capability"
+                                .into(),
+                        ),
+                    );
+                    return;
+                }
                 let lane = match self.engine.geometry_lane(&session) {
                     Ok(lane) => lane,
                     Err(error) => return conn.reply(id, Err(error)),
@@ -628,7 +812,7 @@ impl Host {
                 let operation = operation_label(&request);
                 let (host, reply_to) = (self.clone(), conn.clone());
                 let queued = self.engine.control.spawn(operation, move || {
-                    let result = host.control(request);
+                    let result = host.control(&reply_to, request);
                     let outcome = result.as_ref().map(|_| ()).map_err(Clone::clone);
                     reply_to.reply(id, result);
                     outcome
@@ -650,7 +834,15 @@ impl Host {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let before = state.peers.len();
+            state.peers.retain(|p| !Arc::ptr_eq(p, conn));
+            let was_peer = state.peers.len() != before;
             if !state.current.as_ref().is_some_and(|c| Arc::ptr_eq(c, conn)) {
+                if was_peer {
+                    self.link.changed.notify_all();
+                    drop(state);
+                    self.wake.notify();
+                }
                 return;
             }
             state.current = None;
@@ -792,6 +984,8 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
                     build: crate::updates::CURRENT_VERSION.to_owned(),
                     pid: std::process::id(),
                     sessions: host.session_count(),
+                    negotiated_protocol: None,
+                    granted_capabilities: None,
                 }),
             );
             if protocol != PROTOCOL {
@@ -801,7 +995,72 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
             if build != crate::updates::CURRENT_VERSION {
                 log::info!(target: "terminal_host", "app build {build} connected to host build {}", crate::updates::CURRENT_VERSION);
             }
+            conn.set_role(ClientRole::Controller);
+            conn.set_capabilities(CapabilityFlags::CONTROLLER_ALL);
+            conn.set_negotiated_protocol(PROTOCOL);
             state.current = Some(conn.clone());
+            host.link.visits.fetch_add(1, Ordering::Release);
+            host.link.changed.notify_all();
+            drop(state);
+            true
+        }
+        Request::HelloPeer {
+            protocol,
+            min_protocol,
+            max_protocol,
+            build,
+            role,
+            capabilities,
+        } => {
+            let mut state = host.link.wait_for_departing();
+            if host.retire.load(Ordering::Acquire) {
+                drop(state);
+                conn.reply(id, Err(RETIRING.into()));
+                return false;
+            }
+            let Some(negotiated) = proto::negotiate_protocol(
+                protocol,
+                min_protocol,
+                max_protocol,
+                MIN_SUPPORTED_PROTOCOL,
+                PROTOCOL,
+            ) else {
+                drop(state);
+                conn.reply(
+                    id,
+                    json(Hello {
+                        protocol: PROTOCOL,
+                        build: crate::updates::CURRENT_VERSION.to_owned(),
+                        pid: std::process::id(),
+                        sessions: host.session_count(),
+                        negotiated_protocol: None,
+                        granted_capabilities: None,
+                    }),
+                );
+                log::warn!(
+                    target: "terminal_host",
+                    "peer build {build} (protocol {protocol}, range {min_protocol:?}..={max_protocol:?}) has no overlap with host range {MIN_SUPPORTED_PROTOCOL}..={PROTOCOL}"
+                );
+                return false;
+            };
+            let granted = capabilities
+                .unwrap_or_else(|| CapabilityFlags::for_role(role))
+                .clamp_for_role(role);
+            conn.set_role(role);
+            conn.set_capabilities(granted);
+            conn.set_negotiated_protocol(negotiated);
+            conn.reply(
+                id,
+                json(Hello {
+                    protocol: PROTOCOL,
+                    build: crate::updates::CURRENT_VERSION.to_owned(),
+                    pid: std::process::id(),
+                    sessions: host.session_count(),
+                    negotiated_protocol: Some(negotiated),
+                    granted_capabilities: Some(granted),
+                }),
+            );
+            state.peers.push(conn.clone());
             host.link.visits.fetch_add(1, Ordering::Release);
             host.link.changed.notify_all();
             drop(state);
@@ -813,7 +1072,8 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
             // refused, or the retire is set and the hello is.
             let state = host.link.wait_for_departing();
             let sessions = host.session_count();
-            let connected = state.disconnecting || state.current.is_some();
+            let connected =
+                state.disconnecting || state.current.is_some() || !state.peers.is_empty();
             let retired = sessions == 0 && !connected;
             if retired {
                 host.retire.store(true, Ordering::Release);

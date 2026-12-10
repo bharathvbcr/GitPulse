@@ -8,6 +8,12 @@
 //! It is not meant to be run by hand, but it can be: `--dir` names the host
 //! directory (socket, lock, receipts, transcripts), and a host with no app and no sessions
 //! for `--idle-exit-ms` exits on its own.
+//!
+//! It also exposes `waylode-ptyd connect [--role observer|controller]`, a clean
+//! stdio <-> local `waylode-ptyd` socket bridge supporting both length-prefixed
+//! binary frames and NDJSON handshakes (with MOTD banner skipping) so remote
+//! `ssh box waylode-ptyd connect` and `--via` transports speak the native
+//! multi-client protocol without requiring `tmux`.
 
 use std::time::Duration;
 
@@ -16,23 +22,41 @@ waylode-ptyd — Waylode terminal host
 
 USAGE:
     waylode-ptyd [--dir <PATH>] [--idle-exit-ms <MS>]
+    waylode-ptyd connect [--role observer|controller] [--capabilities <CSV>] [--dir <PATH>] [--format auto|framed|ndjson]
 
 OPTIONS:
     --dir <PATH>          The host directory (default: Waylode's config directory, pty-host)
     --idle-exit-ms <MS>   Exit after this long with no app and no sessions
                           (default 30000, min 1000, max 3600000)
+    --role <ROLE>         (connect) Connection role: controller (default) or observer
+    --capabilities <CSV>  (connect) Comma-separated capability mask:
+                          read_only, write_input, fit_to_phone_resize, full_control
+    --format <FMT>        (connect) Stdio wire format: auto (default), framed, or ndjson
     --version             Print the build and protocol, and exit
     --help                Print this message
 
 EXIT:
-    0  idle, or retired by a newer app
-    1  could not start (directory, socket, receipts)
+    0  idle, retired by a newer app, or clean connect EOF
+    1  could not start or connect (directory, socket, receipts, UID mismatch)
     2  the arguments could not be understood, or this platform has no host
     3  another host already serves this protocol in that directory
 ";
 
 const MIN_IDLE_EXIT: Duration = Duration::from_secs(1);
 const MAX_IDLE_EXIT: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectRole {
+    Controller,
+    Observer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectFormat {
+    Auto,
+    Framed,
+    Ndjson,
+}
 
 #[derive(Debug, PartialEq)]
 enum Parsed {
@@ -42,10 +66,86 @@ enum Parsed {
         dir: Option<std::path::PathBuf>,
         idle_exit: Option<Duration>,
     },
+    Connect {
+        dir: Option<std::path::PathBuf>,
+        role: ConnectRole,
+        capabilities: Option<waylode_ptyd_proto::CapabilityFlags>,
+        format: ConnectFormat,
+    },
     Error(String),
 }
 
+fn parse_connect(argv: &[String]) -> Parsed {
+    let mut dir = None;
+    let mut role = ConnectRole::Controller;
+    let mut capabilities = None;
+    let mut format = ConnectFormat::Auto;
+    let mut args = argv.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Parsed::Help,
+            "--version" => return Parsed::Version,
+            "--dir" => match args.next() {
+                Some(path) if std::path::Path::new(path).is_absolute() => {
+                    dir = Some(std::path::PathBuf::from(path))
+                }
+                Some(path) => {
+                    return Parsed::Error(format!("--dir must be an absolute path, not {path:?}"))
+                }
+                None => return Parsed::Error("--dir needs a path".into()),
+            },
+            "--role" => match args.next().map(|s| s.to_ascii_lowercase()).as_deref() {
+                Some("controller") => role = ConnectRole::Controller,
+                Some("observer") => role = ConnectRole::Observer,
+                Some(other) => {
+                    return Parsed::Error(format!(
+                        "--role must be 'controller' or 'observer', not {other:?}"
+                    ))
+                }
+                None => return Parsed::Error("--role needs 'controller' or 'observer'".into()),
+            },
+            "--capabilities" => match args.next() {
+                Some(raw) => match waylode_ptyd_proto::CapabilityFlags::parse_csv(raw) {
+                    Ok(caps) => capabilities = Some(caps),
+                    Err(err) => return Parsed::Error(format!("--capabilities: {err}")),
+                },
+                None => {
+                    return Parsed::Error(
+                        "--capabilities needs a comma-separated list (e.g. read_only,write_input)"
+                            .into(),
+                    )
+                }
+            },
+            "--format" => match args.next().map(|s| s.to_ascii_lowercase()).as_deref() {
+                Some("auto") => format = ConnectFormat::Auto,
+                Some("framed") => format = ConnectFormat::Framed,
+                Some("ndjson") => format = ConnectFormat::Ndjson,
+                Some(other) => {
+                    return Parsed::Error(format!(
+                        "--format must be 'auto', 'framed', or 'ndjson', not {other:?}"
+                    ))
+                }
+                None => {
+                    return Parsed::Error("--format needs 'auto', 'framed', or 'ndjson'".into())
+                }
+            },
+            other => return Parsed::Error(format!("unexpected connect argument {other:?}")),
+        }
+    }
+    Parsed::Connect {
+        dir,
+        role,
+        capabilities,
+        format,
+    }
+}
+
 fn parse(argv: &[String]) -> Parsed {
+    if let Some((first, tail)) = argv.split_first() {
+        if first == "connect" || first == "--stdio" {
+            return parse_connect(tail);
+        }
+    }
     let mut dir = None;
     let mut idle_exit = None;
     let mut args = argv.iter();
@@ -118,6 +218,12 @@ fn main() {
             2
         }
         Parsed::Run { dir, idle_exit } => run(dir, idle_exit),
+        Parsed::Connect {
+            dir,
+            role,
+            capabilities,
+            format,
+        } => run_connect(dir, role, capabilities, format),
     };
     waylode_lib::procguard::exit(code);
 }
@@ -139,6 +245,51 @@ fn run(dir: Option<std::path::PathBuf>, idle_exit: Option<Duration>) -> i32 {
 #[cfg(not(unix))]
 fn run(_dir: Option<std::path::PathBuf>, _idle_exit: Option<Duration>) -> i32 {
     eprintln!("waylode-ptyd: this platform has no terminal host; terminals stay in the app");
+    2
+}
+
+#[cfg(unix)]
+fn run_connect(
+    dir: Option<std::path::PathBuf>,
+    role: ConnectRole,
+    capabilities: Option<waylode_ptyd_proto::CapabilityFlags>,
+    format: ConnectFormat,
+) -> i32 {
+    use waylode_lib::terminal::host;
+    let Some(dir) = dir.or_else(host::default_dir) else {
+        eprintln!(
+            "waylode-ptyd connect: the application config directory is unavailable; pass --dir"
+        );
+        return host::server::exit_code::FAILED;
+    };
+    let proto_role = match role {
+        ConnectRole::Controller => host::proto::ClientRole::Controller,
+        ConnectRole::Observer => host::proto::ClientRole::Observer,
+    };
+    let effective_caps = capabilities
+        .unwrap_or_else(|| host::proto::CapabilityFlags::for_role(proto_role))
+        .clamp_for_role(proto_role);
+    let wire_format = match format {
+        ConnectFormat::Auto => host::connect::WireFormat::Auto,
+        ConnectFormat::Framed => host::connect::WireFormat::Framed,
+        ConnectFormat::Ndjson => host::connect::WireFormat::Ndjson,
+    };
+    host::connect::run_connect(&host::connect::ConnectConfig {
+        dir,
+        role: proto_role,
+        capabilities: effective_caps,
+        format: wire_format,
+    })
+}
+
+#[cfg(not(unix))]
+fn run_connect(
+    _dir: Option<std::path::PathBuf>,
+    _role: ConnectRole,
+    _capabilities: Option<waylode_ptyd_proto::CapabilityFlags>,
+    _format: ConnectFormat,
+) -> i32 {
+    eprintln!("waylode-ptyd connect: stdio bridge requires a terminal host");
     2
 }
 
@@ -177,6 +328,70 @@ mod tests {
             &["--idle-exit-ms", "999999999"],
             &["--idle-exit-ms", "soon"],
             &["--repo", "/x"],
+        ] {
+            assert!(matches!(parse(&args(bad)), Parsed::Error(_)), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn connect_subcommand_parses_roles_formats_and_stdio_alias() {
+        let absolute = if cfg!(windows) { r"C:\x\y" } else { "/x/y" };
+        assert_eq!(
+            parse(&args(&["connect"])),
+            Parsed::Connect {
+                dir: None,
+                role: ConnectRole::Controller,
+                capabilities: None,
+                format: ConnectFormat::Auto,
+            }
+        );
+        assert_eq!(
+            parse(&args(&[
+                "connect", "--role", "observer", "--dir", absolute, "--format", "ndjson",
+            ])),
+            Parsed::Connect {
+                dir: Some(absolute.into()),
+                role: ConnectRole::Observer,
+                capabilities: None,
+                format: ConnectFormat::Ndjson,
+            }
+        );
+        assert_eq!(
+            parse(&args(&[
+                "connect",
+                "--role",
+                "observer",
+                "--capabilities",
+                "read_only,write_input,fit_to_phone_resize",
+            ])),
+            Parsed::Connect {
+                dir: None,
+                role: ConnectRole::Observer,
+                capabilities: Some(waylode_ptyd_proto::CapabilityFlags::MOBILE_INTERACTIVE),
+                format: ConnectFormat::Auto,
+            }
+        );
+        assert_eq!(
+            parse(&args(&[
+                "--stdio",
+                "--role",
+                "controller",
+                "--format",
+                "framed"
+            ])),
+            Parsed::Connect {
+                dir: None,
+                role: ConnectRole::Controller,
+                capabilities: None,
+                format: ConnectFormat::Framed,
+            }
+        );
+        for bad in [
+            &["connect", "--role", "admin"][..],
+            &["connect", "--role"],
+            &["connect", "--format", "xml"],
+            &["connect", "--dir", "relative"],
+            &["connect", "--unknown"],
         ] {
             assert!(matches!(parse(&args(bad)), Parsed::Error(_)), "{bad:?}");
         }

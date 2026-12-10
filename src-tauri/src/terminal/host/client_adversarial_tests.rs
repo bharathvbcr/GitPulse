@@ -231,6 +231,8 @@ fn serve(stream: UnixStream, writer: Writer, shared: &Shared) {
                     build: crate::updates::CURRENT_VERSION.to_owned(),
                     pid: std::process::id(),
                     sessions: shared.sessions.lock().unwrap().len(),
+                    negotiated_protocol: None,
+                    granted_capabilities: None,
                 })
                 .unwrap())
             }

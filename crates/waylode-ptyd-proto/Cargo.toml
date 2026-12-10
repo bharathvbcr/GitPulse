@@ -1,0 +1,16 @@
+[package]
+name = "waylode-ptyd-proto"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Shared wire protocol, version/capability negotiation, and binary/NDJSON codecs for waylode-ptyd"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "waylode_ptyd_proto"
+path = "src/lib.rs"
+
+[dependencies]
+base64 = "0.22"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
