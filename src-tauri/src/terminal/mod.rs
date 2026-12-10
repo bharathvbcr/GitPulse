@@ -2418,7 +2418,7 @@ fn build_pty_command(
     // `env` overrides are applied, so a Waylode or waylode-ptyd started
     // inside an existing agent shell never leaks a parent token or triggers a
     // nested-session error.
-    const SCRUB_ENV_KEYS: [&str; 20] = [
+    const SCRUB_ENV_KEYS: [&str; 22] = [
         crate::agent_env::CLAUDE_CODE,
         crate::agent_env::CLAUDE_CODE_ENTRYPOINT,
         orchestrate::SESSION_TOKEN_ENV,
@@ -2435,6 +2435,8 @@ fn build_pty_command(
         crate::hooks::lease_env::LEGACY_BIN_ENV,
         crate::hooks::lease_env::HELD_ENV,
         crate::hooks::lease_env::LEGACY_HELD_ENV,
+        crate::hooks::guard_env::BIN_ENV,
+        crate::hooks::guard_env::HELD_ENV,
         crate::sysload::RUN_ID_ENV,
         crate::sysload::LEGACY_RUN_ID_ENV,
         crate::hooks::AGENT_KIND_ENV,
@@ -5489,6 +5491,39 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 Some(value) => cmd.env(name, value),
                 None => cmd.env_remove(name),
             }
+        }
+    }
+    // Non-Claude agent PTYs (`codex`, `agy`, `grok`) do not receive native
+    // `PreToolUse` hook injection, so prepend Waylode's managed `guard-bin`
+    // PATH shim to protect them with Signal Guard and Manvi's command gate.
+    // Claude Code keeps native hooks; plain user shells are never shimmed.
+    {
+        let guard_enabled =
+            crate::hooks::guard_env::should_inject_guard_bin(launcher_kind(&resolved));
+        #[cfg(unix)]
+        {
+            let existing = cmd.get_env("PATH").map(std::ffi::OsStr::to_os_string);
+            let config = crate::tool_config::default_config_dir();
+            if guard_enabled {
+                if let Some(config_dir) = config.as_deref() {
+                    crate::hooks::guard_shim::ensure_links_best_effort(config_dir);
+                }
+            }
+            for (name, value) in crate::hooks::guard_shim::launch_env(
+                config.as_deref(),
+                existing.as_deref(),
+                guard_enabled,
+            ) {
+                match value {
+                    Some(value) => cmd.env(name, value),
+                    None => cmd.env_remove(name),
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = guard_enabled;
+            cmd.env_remove(crate::hooks::guard_env::BIN_ENV);
         }
     }
     if let Some(observer) = &observer {
