@@ -24,8 +24,10 @@ describe("the unknown pill says why", () => {
     expect(known.why).toBe("");
   });
 
-  it("shows the cause in the pill's own tooltip", () => {
-    expect(source("../components/ViewBar.svelte")).toContain("${agents.why}");
+  it("surfaces attention on RepoTabBar and ViewTabBar instead of a duplicate ViewBar Agents pill", () => {
+    expect(source("../components/ViewBar.svelte")).not.toContain('data-testid="viewbar-agents"');
+    expect(source("../components/RepoTabBar.svelte")).toContain("totalAttentionCount");
+    expect(source("../components/ViewTabBar.svelte")).toContain("repoAttentionCount");
   });
 });
 

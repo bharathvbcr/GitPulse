@@ -89,4 +89,14 @@ describe("Mavi attention", () => {
   it("never puts Mavi's attention on another view", () => {
     expect(viewAttention("code", ["explorer"], { ...base, maviNeedsYou: 3 })).toBeNull();
   });
+  it("surfaces repository agent attention on the Mavi tab and combines with Mavi needs-you counts", () => {
+    expect(viewAttention("mavi", [], { ...base, repoAgentAttention: 2 })).toMatchObject({
+      tone: "amber",
+      count: 2,
+    });
+    expect(viewAttention("mavi", [], { ...base, maviNeedsYou: 1, repoAgentAttention: 2 })).toMatchObject({
+      tone: "amber",
+      count: 3,
+    });
+  });
 });
