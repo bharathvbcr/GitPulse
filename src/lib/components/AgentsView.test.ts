@@ -606,6 +606,7 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
         attention: "",
         needsAction: false,
         edited: 1,
+        costUsd: null,
         lastActivityAt: 1000,
       },
       {
@@ -620,6 +621,7 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
         attention: "",
         needsAction: false,
         edited: null,
+        costUsd: null,
         lastActivityAt: 500,
       },
     ];

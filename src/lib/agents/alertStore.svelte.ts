@@ -25,7 +25,9 @@ import {
   type RepoAlertSummary,
 } from "./alerts";
 
-const structuralSessionActivity: Readable<ReadonlyMap<string, SessionActivity>> = readable(
+const structuralSessionActivity: Readable<ReadonlyMap<string, SessionActivity>> = readable<
+  ReadonlyMap<string, SessionActivity>
+>(
   new Map<string, SessionActivity>(),
   (set) => sessionActivity.subscribeStructural((value) => set(value)),
 );

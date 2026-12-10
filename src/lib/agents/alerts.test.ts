@@ -1,3 +1,4 @@
+import { defaultCapabilitiesForHarness } from "@waylode/core/capabilities";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import {
@@ -14,12 +15,13 @@ import DockHeader from "../components/DockHeader.svelte";
 import type { OpenRepoTab } from "../stores/repoStore";
 
 const paths = { caseInsensitive: false };
+const capabilities = defaultCapabilitiesForHarness("claude");
 
 function makePlaneRow(overrides: Partial<AgentRow> & { id: string; repoPath: string }): AgentRow {
   return {
     parentId: null,
     children: [],
-    rollup: { descendants: 0, live: 0, attention: [], unobserved: 0, subagents: 0 },
+    rollup: { descendants: 0, live: 0, attention: [], unobserved: 0, subagents: 0, liveSubagents: 0 },
     attentionObserved: true,
     repoLabel: "app",
     kind: "claude",
@@ -49,6 +51,11 @@ function makePlaneRow(overrides: Partial<AgentRow> & { id: string; repoPath: str
     taskRunId: null,
     activeSubagents: [],
     outsideSessions: 0,
+    approvalChannel: capabilities.approval_channel,
+    capabilities,
+    capabilityBadges: [],
+    ungated: capabilities.ungated,
+    queuedSteeringCount: 0,
     ...overrides,
   };
 }
