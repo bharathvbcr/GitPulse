@@ -103,3 +103,34 @@ describe("gusset:check checkout resolution", () => {
     expect(() => goVersionOf("module m\n")).toThrow(/no go version/);
   });
 });
+
+describe("gusset:check --vet-and-test modes", () => {
+  const scriptPath = fileURLToPath(new URL("./gusset-check.mjs", import.meta.url));
+  const missing = join(tmpdir(), "gitpulse-no-such-checkout");
+
+  it.each([
+    [["--vet-and-test"]],
+    [["--vet-and-test", "--gusset"]],
+  ])("exits 2 when sibling checkouts are absent for %j", (args) => {
+    const result = spawnSync(process.execPath, [scriptPath, ...args], {
+      encoding: "utf8",
+      timeout: wallClockBudget(30_000),
+      env: {
+        ...process.env,
+        GITPULSE_DEVCOUNCIL_ROOT: missing,
+        GITPULSE_GUSSET_ROOT: missing,
+      },
+    });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("is missing");
+  });
+
+  it("exits 2 on an unknown option", () => {
+    const result = spawnSync(process.execPath, [scriptPath, "--bogus"], {
+      encoding: "utf8",
+      timeout: wallClockBudget(30_000),
+    });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("unknown option");
+  });
+});

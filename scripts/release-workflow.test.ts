@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expectedAssetNames, supplementNames } from "./check-release-assets.mjs";
+import { parseWorkflowYaml } from "./check-workflows.mjs";
 import { BUNDLE_CHECK_BUDGET_MS, COMMAND_TIMEOUT_MS, DOWNLOAD_TIMEOUT_MS, formatChecksumsManifest, runReleaseStage, type Runner } from "./release-state.mjs";
 
 const stateScript = readFileSync(new URL("./release-state.mjs", import.meta.url), "utf8");
@@ -154,16 +155,34 @@ describe("release workflow contracts", () => {
   });
 
   it("runs every repository contract gate before any job that can write to the release", () => {
-    const tests = job("tests");
-    expect(tests).toContain("run: bun run check:ipc");
-    expect(tests).toContain("run: bun run check:types");
-    expect(tests).toContain("run: bun run check:brand-assets");
-    expect(tests).toContain("cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check");
-    expect(tests).toContain("cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings");
-    expect(tests).toContain("cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1");
-    expect(tests).toContain("cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --nocapture --test-threads=1");
+    const frontendTests = job("tests-frontend");
+    expect(frontendTests).toContain("run: bun run check:ipc");
+    expect(frontendTests).toContain("run: bun run check:types");
+    expect(frontendTests).toContain("run: bun run check:brand-assets");
+    const parsed = parseWorkflowYaml(workflow);
+    const parsedJobs = parsed instanceof Map ? parsed.get("jobs") : undefined;
+    const parsedTests = parsedJobs instanceof Map ? parsedJobs.get("tests-frontend") : undefined;
+    const parsedTestSteps = parsedTests instanceof Map ? parsedTests.get("steps") : undefined;
+    const activeTestRuns = Array.isArray(parsedTestSteps)
+      ? parsedTestSteps.flatMap((step) => {
+          if (!(step instanceof Map)) return [];
+          const run = step.get("run");
+          return run && !Array.isArray(run) && !(run instanceof Map) && run.kind === "scalar" ? [run.value.trim()] : [];
+        })
+      : [];
+    expect(activeTestRuns).toContain("bun run design:gate");
+    expect(activeTestRuns.indexOf("bun run design:gate")).toBeLessThan(activeTestRuns.indexOf("bun run check"));
+    const rustExtras = job("tests-rust-extras");
+    expect(rustExtras).toContain("cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check");
+    expect(rustExtras).toContain("cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings");
+    expect(rustExtras).toContain("cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1");
+    const rustShards = job("tests-rust");
+    expect(rustShards).toContain("cargo nextest run --manifest-path src-tauri/Cargo.toml --locked --profile ci --no-fail-fast --partition hash:${{ matrix.shard }}/3");
+    const complete = job("tests-complete");
+    expect(complete).toContain("node scripts/check-shard-coverage.mjs --list shards/list-linux/nextest-list.json --shards 3");
+    expect(complete).not.toMatch(/^ {4}if:/m);
     // The version and changelog gates are all of preflight, the job every other
-    // job needs: a wrong version stops the run before a build or a test starts.
+    // job needs: a wrong version stops the run before ci-provenance, builds, or tests start.
     const preflight = job("preflight");
     expect(preflight).toContain("run: bun run check:release");
     expect(preflight).toContain("run: bun run release:notes");
@@ -172,37 +191,92 @@ describe("release workflow contracts", () => {
     expect(preflight).not.toContain("bun install");
   });
 
-  it("runs the tests beside the builds and lets no job write to the release before they pass", () => {
-    // Release run 47635513607: 86 minutes of pre-flight, then a 189-minute macOS
-    // build that had waited for it. Nothing the tests check is an input to a build.
-    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "macos-frontend", "macos-arch", "macos-bundle", "cli-linux", "publish", "attest", "verify"]);
+  it("gates builds and sharded tests on read-only ci-provenance and lets no job write before tests-complete passes", () => {
+    expect(jobNames).toEqual([
+      "preflight",
+      "ci-provenance",
+      "tests-frontend",
+      "tests-rust",
+      "tests-rust-extras",
+      "tests-complete",
+      "prepare",
+      "release",
+      "windows-release",
+      "macos-frontend",
+      "macos-arch",
+      "macos-bundle",
+      "cli-linux",
+      "sbom",
+      "publish",
+      "attest",
+      "provenance",
+      "sign",
+      "verify-macos",
+      "verify",
+    ]);
     expect(needs("preflight")).toEqual([]);
-    expect(needs("tests")).toEqual(["preflight"]);
-    expect(needs("release")).toEqual(["preflight"]);
-    expect(needs("macos-frontend")).toEqual(["preflight"]);
+    expect(needs("ci-provenance")).toEqual(["preflight"]);
+    expect(needs("tests-frontend")).toEqual(["preflight", "ci-provenance"]);
+    expect(needs("tests-rust")).toEqual(["preflight", "ci-provenance"]);
+    expect(needs("tests-rust-extras")).toEqual(["preflight", "ci-provenance"]);
+    expect(needs("tests-complete")).toEqual(["preflight", "ci-provenance", "tests-frontend", "tests-rust", "tests-rust-extras"]);
+    expect(needs("release")).toEqual(["preflight", "ci-provenance"]);
+    expect(needs("windows-release")).toEqual(["preflight", "ci-provenance", "tests-complete"]);
+    expect(needs("macos-frontend")).toEqual(["preflight", "ci-provenance"]);
     expect(needs("macos-arch")).toEqual(["preflight", "macos-frontend"]);
-    expect(needs("macos-bundle")).toEqual(["preflight", "macos-arch"]);
-    expect(needs("cli-linux")).toEqual(["preflight"]);
-    expect(needs("prepare")).toEqual(["preflight", "tests"]);
+    expect(needs("macos-bundle")).toEqual(["preflight", "ci-provenance", "tests-complete", "macos-arch"]);
+    expect(needs("cli-linux")).toEqual(["preflight", "ci-provenance"]);
+    expect(needs("sbom")).toEqual(["preflight"]);
+    expect(needs("prepare")).toEqual(["preflight", "ci-provenance", "tests-complete"]);
+
+    // ci-provenance is strictly read-only (contents: read, actions: read) and runs release-state.mjs ready.
+    const ciProvenance = job("ci-provenance");
+    expect(writeGrants(ciProvenance)).toEqual([]);
+    expect(ciProvenance).toContain("contents: read");
+    expect(ciProvenance).toContain("actions: read");
+    expect(ciProvenance).toContain("run: node scripts/release-state.mjs ready");
+
     // The workflow default is read-only, so a job with no permissions block cannot write.
     expect(workflowWriteGrants(workflow)).toEqual([]);
     for (const name of jobNames) {
-      if (needs(name).includes("tests")) continue;
-      // preflight, the tests themselves and the builds: read-only, and no token.
+      if (needs(name).includes("tests-complete")) continue;
+      // preflight, ci-provenance, sbom, the sharded tests, and the unsigned compile jobs: strictly read-only.
       const block = job(name);
-      expect(writeGrants(block), `${name} can write but does not wait for the tests`).toEqual([]);
-      expect(holdsToken(block), `${name} holds a token but does not wait for the tests`).toBe(false);
+      expect(writeGrants(block), `${name} can write but does not wait for tests-complete`).toEqual([]);
+      if (name !== "ci-provenance") {
+        expect(holdsToken(block), `${name} holds a token but does not wait for tests-complete`).toBe(false);
+      }
     }
+    // Only the Windows signing legs receive `id-token: write`; macos-bundle stays `contents: read`.
+    expect(writeGrants(job("windows-release"))).toEqual(["id-token: write"]);
+    expect(writeGrants(job("macos-bundle"))).toEqual([]);
     for (const name of ["prepare", "publish", "attest", "verify"]) {
       expect(writeGrants(job(name)), name).toEqual(["contents: write"]);
       expect(needs(name), name).toContain("preflight");
-      expect(needs(name), name).toContain("tests");
+      expect(needs(name), name).toContain("ci-provenance");
+      expect(needs(name), name).toContain("tests-complete");
     }
-    // The tests run on the commit preflight identified (checked out by tag, then
-    // compared), and a failure is named in the verdict, which is written whatever
-    // happened.
-    // The macOS jobs run beside the tests too, and take the commit the same way.
-    for (const name of ["tests", "macos-frontend", "macos-arch", "macos-bundle", "cli-linux"]) {
+    // `provenance` is isolated: it holds OIDC + attestations write grants and
+    // never holds `contents: write`, `bun install`, or third-party SBOM tools.
+    const provenance = job("provenance");
+    expect(needs("provenance")).toEqual(["preflight", "ci-provenance", "tests-complete", "prepare", "release", "windows-release", "macos-bundle", "publish", "attest"]);
+    expect(writeGrants(provenance)).toEqual(["id-token: write", "attestations: write"]);
+    expect(provenance).toContain("contents: read");
+    expect(provenance).not.toContain("contents: write");
+    expect(provenance).not.toContain("bun install");
+    expect(provenance).not.toContain("anchore/sbom-action");
+    expect(provenance).not.toContain("cargo cyclonedx");
+    // `attest` never holds OIDC or attestations write grants.
+    const attestJob = job("attest");
+    expect(attestJob).not.toContain("id-token: write");
+    expect(attestJob).not.toContain("attestations: write");
+    expect(writeGrants(job("sign")), "sign").toEqual(["contents: write", "id-token: write"]);
+    expect(needs("sign"), "sign").toEqual(["preflight", "ci-provenance", "tests-complete", "prepare", "release", "windows-release", "publish", "attest"]);
+    expect(job("sign")).not.toContain("bun install");
+    expect(job("sign")).not.toContain("anchore/sbom-action");
+    expect(job("sign")).not.toContain("cargo cyclonedx");
+    // Tag-time test jobs and macOS jobs check out by tag and compare against preflight's commit first.
+    for (const name of ["tests-frontend", "tests-rust", "tests-rust-extras", "tests-complete", "macos-frontend", "macos-arch", "macos-bundle", "cli-linux"]) {
       const block = job(name);
       expect(block, name).not.toContain("ref: ${{ needs.preflight.outputs.commit }}");
       // The comparison is the step right after the checkout: nothing from the checkout runs before it.
@@ -210,18 +284,24 @@ describe("release workflow contracts", () => {
     }
     const verify = job("verify");
     expect(verify).toContain("if: always()");
-    expect(verify).toContain('if [ "${{ needs.tests.result }}" != "success" ]; then');
-    // After a failed tests job, "Re-run failed jobs" publishes the installers the
+    expect(verify).toContain('if [ "${{ needs.ci-provenance.result }}" != "success" ]; then');
+    expect(verify).toContain('needs.tests-complete.result }}" != "success"');
+    // After a failed test shard, "Re-run failed jobs" publishes the installers the
     // first attempt built. They have to outlive more than a day for that.
     expect(job("release")).toContain("retention-days: 7");
+    expect(job("windows-release")).toContain("retention-days: 7");
     expect(job("macos-bundle")).toContain("retention-days: 7");
     expect(job("cli-linux")).toContain("retention-days: 7");
-    // publish and verify wait for the macOS installer and Linux CLI tarballs as they wait for the matrix.
-    expect(needs("publish")).toEqual(["preflight", "tests", "prepare", "release", "macos-bundle", "cli-linux"]);
-    for (const name of ["release", "macos-frontend", "macos-arch", "macos-bundle", "cli-linux", "publish", "attest"]) {
+    expect(job("sbom")).toContain("retention-days: 7");
+    // publish and verify wait for the Linux, Windows, and macOS jobs and the Linux CLI tarballs.
+    expect(needs("publish")).toEqual(["preflight", "ci-provenance", "tests-complete", "prepare", "release", "windows-release", "macos-bundle", "cli-linux"]);
+    for (const name of ["ci-provenance", "tests-frontend", "tests-rust", "tests-rust-extras", "tests-complete", "release", "windows-release", "macos-frontend", "macos-arch", "macos-bundle", "cli-linux", "sbom", "publish", "attest", "provenance", "sign", "verify-macos"]) {
       expect(needs("verify"), name).toContain(name);
       expect(verify, name).toContain(`needs.${name}.result }}" != "success"`);
     }
+    expect(writeGrants(job("verify-macos"))).toEqual([]);
+    expect(needs("verify-macos")).toContain("attest");
+    expect(needs("verify-macos")).toContain("tests-complete");
   });
 
   it("uses exact asset-manifest verification after the matrix completes", () => {
@@ -281,10 +361,12 @@ it("keeps compile jobs contents:read without tauri-action upload tokens and uplo
   expect(release).toContain("uploadUpdaterJson: false");
 
   const publish = workflow.slice(workflow.indexOf("\n  publish:"), workflow.indexOf("\n  attest:"));
-  expect(publish).toContain("needs: [preflight, tests, prepare, release, macos-bundle, cli-linux]");
+  expect(publish).toContain("needs: [preflight, ci-provenance, tests-complete, prepare, release, windows-release, macos-bundle, cli-linux]");
   expect(publish).toContain("contents: write");
   expect(publish).toContain("RELEASE_ID: ${{ needs.prepare.outputs.release_id }}");
   expect(publish).toContain("node scripts/release-state.mjs check");
+  expect(publish).toContain("run: node scripts/release-state.mjs publish");
+  expect(publish).not.toContain("node --input-type=module");
   expect(publish).not.toMatch(/^\s+tagName:/m);
   expect(publish).not.toMatch(/^\s+releaseCommitish:/m);
 });
@@ -324,8 +406,11 @@ it("pins third-party actions to the commit their tag resolved to", () => {
     "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2",
     "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2",
     "tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1",
+    "azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0",
     "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2",
     "anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
+    "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2",
+    "sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4",
   ]) {
     expect(workflow).toContain(`uses: ${pin}`);
   }
@@ -334,7 +419,9 @@ it("pins third-party actions to the commit their tag resolved to", () => {
 it("does not persist credentials from any checkout", () => {
   const steps = workflow.split(/\n(?= {6}- )/);
   const checkouts = steps.filter((step) => step.includes("uses: actions/checkout@"));
-  expect(checkouts).toHaveLength(11);
+  // Every job checks out the repository except the SLSA `provenance` job, which
+  // only downloads the verified checksums manifest.
+  expect(checkouts).toHaveLength(jobNames.filter((name) => name !== "provenance").length);
   for (const step of checkouts) {
     expect(step).toContain("persist-credentials: false");
   }
@@ -362,8 +449,12 @@ it("fails the release when any platform leg fails rather than publishing a parti
 
 it("builds Linux aarch64 and Windows arm64 on native runners with the Linux dependencies installed", () => {
   const release = job("release");
-  for (const platform of ["ubuntu-22.04", "ubuntu-22.04-arm", "windows-latest", "windows-11-arm"]) {
+  for (const platform of ["ubuntu-22.04", "ubuntu-22.04-arm"]) {
     expect(release).toContain(`- platform: '${platform}'`);
+  }
+  const winRelease = job("windows-release");
+  for (const platform of ["windows-latest", "windows-11-arm"]) {
+    expect(winRelease).toContain(`- platform: '${platform}'`);
   }
   // macOS is the macos-* jobs, and its installers still arrive under the leg's artifact name.
   expect(release).not.toContain("- platform: 'macos-latest'");
@@ -376,26 +467,51 @@ it("opens the bundled installers in verify, with the tools the runner image alre
   const finalize = verify.indexOf("node scripts/release-state.mjs finalize");
   expect(finalize).toBeGreaterThan(0);
   // finalize refuses to run without a download directory, so it must be set
-  // in the same step; and ten minutes was sized before seven downloads.
+  // in the same step; and ten minutes was sized before eleven downloads.
   const step = verify.slice(verify.lastIndexOf("      - name:", finalize), finalize);
   expect(step).toContain("RELEASE_DOWNLOAD_DIR: ${{ runner.temp }}/bundles");
-  expect(verify).toContain("timeout-minutes: 25");
+  expect(verify).toContain("timeout-minutes: 44");
   expect(verify).not.toContain("timeout-minutes: 10");
-  // 7-Zip opens MSI and NSIS; it ships on the image (p7zip-full pulls in
-  // 7zip), so nothing is installed and a missing tool fails by name.
+  // 7-Zip, rpm2cpio/cpio, and unsquashfs open MSI/NSIS, RPM, and AppImage;
+  // nothing is installed and a missing tool fails by name.
   expect(verify).not.toMatch(/apt-get|apt install|msitools/);
   // One `command -v` per tool: `command -v a b` exits 0 when only one is found.
-  expect(verify.slice(0, finalize)).toMatch(/command -v 7z\n\s+command -v gh\n/);
-  expect(verify).toContain("The dmg, both rpms and both AppImages are not opened.");
+  expect(verify.slice(0, finalize)).toMatch(/command -v 7z\n\s+command -v gh\n\s+command -v cosign\n\s+command -v rpm2cpio\n\s+command -v cpio\n\s+command -v unsquashfs\n/);
+  expect(verify).not.toContain("are not opened.");
   // A beta ships no rpm (scripts/check-release-assets.mjs bundleArgs), and the
   // summary says so rather than claiming fourteen installers and two rpms.
   expect(verify).toContain('if [[ "$RELEASE_TAG" == *-beta.* ]]; then');
   expect(verify).toContain("All twelve installers (a beta ships no .rpm)");
-  expect(verify).toContain("The dmg and both AppImages are not opened.");
+  expect(verify).toContain("All fourteen installers");
+  expect(verify).toContain("All fourteen uploaded installers were downloaded from the draft");
+  expect(verify).toContain("All twelve uploaded installers were downloaded from the draft");
+  expect(verify).toContain("both Linux CLI tarballs");
+  expect(verify).toContain("codesign --verify --deep --strict");
   // The names it requires come from Cargo.toml, not from this workflow.
   expect(verify).not.toContain("waylode-hook");
   expect(stateScript).toContain('declaredBinaryNames(readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml")');
   expect(stateScript).toContain("downloadDir: process.env.RELEASE_DOWNLOAD_DIR");
+});
+
+it("verifies uploaded draft macOS DMG and app archive on macOS with read-only permissions and DMG detach cleanup", () => {
+  const verifyMacos = job("verify-macos");
+  expect(verifyMacos).toContain("runs-on: macos-latest");
+  expect(writeGrants(verifyMacos)).toEqual([]);
+  expect(verifyMacos).toContain("contents: read");
+  const limit = Number(/^ {4}timeout-minutes:\s*(\d+)/m.exec(verifyMacos)?.[1]);
+  expect(limit).toBeGreaterThanOrEqual(20);
+  expect(limit).toBeLessThanOrEqual(60);
+  expect(verifyMacos).toContain("command -v gh");
+  expect(verifyMacos).toContain("command -v hdiutil");
+  expect(verifyMacos).toContain("command -v codesign");
+  expect(verifyMacos).toContain("command -v tar");
+  expect(verifyMacos).toContain("fetchReleaseAsset");
+  expect(verifyMacos).toContain("verifyChecksumsManifest");
+  expect(verifyMacos).toContain('"attach", "-nobrowse", "-readonly"');
+  expect(verifyMacos).toContain('"detach"');
+  expect(verifyMacos).toContain("finally {");
+  expect(verifyMacos).toContain("inspectAppBundle");
+  expect(verifyMacos).toContain("verifySignature: true");
 });
 
 /**
@@ -406,13 +522,17 @@ it("opens the bundled installers in verify, with the tools the runner image alre
  */
 function boundedCallsInFinalize(): number {
   const commit = "a".repeat(40);
-  const checksumsName = supplementNames("1.2.3").checksums;
-  const rawBytes = (name: string) => Buffer.from(`bytes:${name}`);
+  const supplements = supplementNames("1.2.3");
+  const checksumsName = supplements.checksums;
+  const checksumsBundleName = supplements.checksumsBundle;
+  const rawBytes = (name: string) => Buffer.from(
+    name === checksumsBundleName ? '{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}' : `bytes:${name}`,
+  );
   const rawDigest = (name: string) => `sha256:${createHash("sha256").update(rawBytes(name)).digest("hex")}`;
   const sumsBytes = Buffer.from(
     formatChecksumsManifest(
       expectedAssetNames("1.2.3")
-        .filter((name) => name !== checksumsName)
+        .filter((name) => name !== checksumsName && name !== checksumsBundleName)
         .map((name) => ({ name, digest: rawDigest(name) })),
     ),
     "utf8",
@@ -437,6 +557,7 @@ function boundedCallsInFinalize(): number {
       stage: "finalize", repo: "owner/repo", tag: "v1.2.3", commit, releaseId: "42", notes: "notes", downloadDir,
       binaries: ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"],
       fetchAsset: ({asset, dest}) => writeFileSync(dest, stubBytes(asset.name)),
+      verifySignature: () => {},
       inspect: ({files}) => ({ok: true, invalid: false, violations: [], opened: Object.keys(files), coverage: "opened 7 of 12 installers"}),
     }, run);
     expect(result.stage).toBe("finalize");
@@ -484,19 +605,63 @@ it("tells whoever rolls a release back how to delete its tag, and what the pre-p
   expect(hook).not.toMatch(/ls-remote|fetch|refs\/tags\/[^\n]*\$remote_sha/);
 });
 
-it("attaches checksums and SBOMs after every installer is published and before finalize", () => {
-  const attest = workflow.slice(workflow.indexOf("\n  attest:"), workflow.indexOf("\n  verify:"));
-  expect(attest).toContain("needs: [preflight, tests, prepare, release, cli-linux, publish]");
-  expect(attest).toContain("ref: ${{ needs.preflight.outputs.commit }}");
-  expect(attest).toContain(
+it("generates SBOMs in a read-only no-token job, attaches checksums and SBOMs in attest, mints SLSA provenance in an isolated job, signs SHA256SUMS.txt with keyless Cosign, and verifies both in finalize", () => {
+  const sbom = job("sbom");
+  expect(needs("sbom")).toEqual(["preflight"]);
+  expect(writeGrants(sbom)).toEqual([]);
+  expect(holdsToken(sbom)).toBe(false);
+  expect(sbom).toContain("contents: read");
+  expect(sbom).toContain("ref: ${{ needs.preflight.outputs.commit }}");
+  expect(sbom).toContain("run: bun install --frozen-lockfile --ignore-scripts");
+  expect(sbom).toContain("uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2");
+  expect(sbom).toContain(
     "uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
   );
-  expect(attest).toContain("upload-release-assets: false");
-  expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
+  expect(sbom).toContain("upload-release-assets: false");
+  expect(sbom).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
+  expect(sbom).toContain("name: release-sboms");
+  expect(sbom).toContain("retention-days: 7");
+
+  const attest = job("attest");
+  expect(attest).toContain("needs: [preflight, ci-provenance, tests-complete, prepare, release, windows-release, macos-bundle, cli-linux, publish, sbom]");
+  expect(attest).toContain("ref: ${{ needs.preflight.outputs.commit }}");
+  expect(attest).toContain("name: release-sboms");
+  expect(attest).toContain("RELEASE_CHECKSUMS_OUT:");
   expect(attest).toContain("run: node scripts/release-state.mjs attest");
+  expect(attest).toContain("name: release-checksums-manifest");
+  expect(attest).toContain("retention-days: 1");
+
+  const provenance = job("provenance");
+  expect(provenance).toContain("needs: [preflight, ci-provenance, tests-complete, prepare, release, windows-release, macos-bundle, publish, attest]");
+  expect(provenance).toContain("name: release-checksums-manifest");
+  expect(provenance).toContain("uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2");
+  expect(provenance).toContain("subject-checksums: ${{ steps.manifest.outputs.path }}");
+  expect(provenance).toContain("subject-path: ${{ steps.manifest.outputs.path }}");
+
+  expect(attest).toContain("name: release-checksums");
+
+  const sign = job("sign");
+  expect(sign).toContain("needs: [preflight, ci-provenance, tests-complete, prepare, release, windows-release, publish, attest]");
+  expect(sign).toContain("ref: ${{ needs.preflight.outputs.commit }}");
+  expect(sign).toContain("uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4");
+  expect(sign).toContain("name: release-checksums");
+  expect(sign).toContain('cosign sign-blob --yes --bundle "$RUNNER_TEMP/checksums/$CHECKSUMS_NAME.sigstore.json" "$file"');
+  expect(sign).toContain("run: node scripts/release-state.mjs sign");
+  expect(attest).not.toContain("bun install");
+  expect(attest).not.toContain("anchore/sbom-action");
+  expect(attest).not.toContain("taiki-e/install-action");
+  expect(attest).not.toContain("cargo cyclonedx");
+
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
-  expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, cli-linux, publish, attest]");
+  expect(verify).toContain("needs: [preflight, ci-provenance, tests-frontend, tests-rust, tests-rust-extras, tests-complete, prepare, release, windows-release, macos-frontend, macos-arch, macos-bundle, cli-linux, sbom, publish, attest, provenance, sign, verify-macos]");
+  expect(verify).toContain('if [ "${{ needs.sbom.result }}" != "success" ]; then');
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
+  expect(verify).toContain('if [ "${{ needs.provenance.result }}" != "success" ]; then');
+  expect(verify).toContain("gh attestation verify");
+  expect(verify).toContain('if [ "${{ needs.sign.result }}" != "success" ]; then');
+  expect(verify).toContain("uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4");
+  expect(verify).toContain("RELEASE_WORKFLOW_REF: ${{ github.workflow_ref }}");
+  expect(verify).toContain('if [ "${{ needs.verify-macos.result }}" != "success" ]; then');
 });
 
 it("builds headless Linux CLI tarballs without GTK/WebKit and verifies ELF dependencies with readelf", () => {
@@ -514,22 +679,30 @@ it("builds headless Linux CLI tarballs without GTK/WebKit and verifies ELF depen
   expect(writeGrants(cli)).toEqual([]);
 });
 
-it("gives the tests job headroom for the serial Rust suite and installs pinned devmap and manvi", () => {
-  const preflight = job("tests");
-  const timeout = Number(/timeout-minutes:\s*(\d+)/.exec(preflight)?.[1]);
-  expect(timeout).toBeGreaterThanOrEqual(90);
-  expect(preflight).toContain("cache-on-failure: true");
-  expect(preflight).toContain("run: bun run check:vendor-edits");
-  expect(preflight).toContain("run: bun run test:tz");
-  const installDevmap = preflight.indexOf("- name: Install devmap");
-  const strictSchema = preflight.indexOf("run: bun run check:vendor-schema\n");
-  const installManvi = preflight.indexOf("- name: Install manvi");
-  const rustTests = preflight.indexOf("- name: Rust Unit & Integration Tests");
+it("gives the sharded Rust test jobs headroom and installs pinned devmap and manvi", () => {
+  const frontend = job("tests-frontend");
+  expect(frontend).toContain("run: bun run check:vendor-edits");
+  expect(frontend).toContain("run: bun run test:tz");
+
+  const rustShards = job("tests-rust");
+  const shardTimeout = Number(/timeout-minutes:\s*(\d+)/.exec(rustShards)?.[1]);
+  expect(shardTimeout).toBeGreaterThanOrEqual(60);
+  expect(shardTimeout).toBeLessThanOrEqual(180);
+  expect(rustShards).toContain("cache-on-failure: true");
+  const installDevmap = rustShards.indexOf("- name: Install devmap");
+  const strictSchema = rustShards.indexOf("run: bun run check:vendor-schema\n");
+  const installManvi = rustShards.indexOf("- name: Install manvi");
+  const rustTests = rustShards.indexOf("- name: Rust Unit & Integration Tests (nextest shard)");
   expect(installDevmap).toBeGreaterThan(-1);
   expect(strictSchema).toBeGreaterThan(installDevmap);
   expect(installManvi).toBeGreaterThan(-1);
   expect(rustTests).toBeGreaterThan(installDevmap);
   expect(rustTests).toBeGreaterThan(installManvi);
+
+  const rustExtras = job("tests-rust-extras");
+  const extrasTimeout = Number(/timeout-minutes:\s*(\d+)/.exec(rustExtras)?.[1]);
+  expect(extrasTimeout).toBeGreaterThanOrEqual(60);
+  expect(rustExtras).toContain("cache-on-failure: true");
 });
 
 it("gives every build matrix leg its own limit, and each macOS compile one that fits a cold single-codegen-unit build", () => {
@@ -537,7 +710,12 @@ it("gives every build matrix leg its own limit, and each macOS compile one that 
   // architecture pass finished; run 47635513607 then took 189m05s for the two passes in one job.
   const release = job("release");
   expect(release).toMatch(/^ {4}timeout-minutes: \$\{\{ matrix\.limit \}\}$/m);
-  const entries = release.split(/^ {10}- platform: /m).slice(1);
+  const winRelease = job("windows-release");
+  expect(winRelease).toMatch(/^ {4}timeout-minutes: \$\{\{ matrix\.limit \}\}$/m);
+  const entries = [
+    ...release.split(/^ {10}- platform: /m).slice(1),
+    ...winRelease.split(/^ {10}- platform: /m).slice(1),
+  ];
   expect(entries.length).toBeGreaterThanOrEqual(4);
   const limits = new Map<string, number>();
   for (const entry of entries) {
@@ -555,9 +733,9 @@ it("gives every build matrix leg its own limit, and each macOS compile one that 
   }
   // One architecture per job. Two probe runs (2026-12-06, macos-latest, Apple M1 (Virtual),
   // cold): the compile jobs took 116.6 and 98.2 minutes in 47675613703, and 88.9 and 94.8
-  // in 47702893706.
+  // in 47702893706. Timeout is raised to 210 minutes for generous cold-build headroom.
   const archLimit = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(job("macos-arch"))?.[1]);
-  expect(archLimit).toBeGreaterThanOrEqual(Math.ceil(116.6 * 1.25));
+  expect(archLimit).toBe(210);
   expect(archLimit).toBeLessThanOrEqual(360);
   for (const name of ["macos-frontend", "macos-bundle"]) {
     const limit = Number(/^ {4}timeout-minutes: (\d+)$/m.exec(job(name))?.[1]);
@@ -577,7 +755,7 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   expect(conf.build.beforeBuildCommand).toBe("bun run build");
 
   const frontend = job("macos-frontend");
-  expect(frontend).toContain("runs-on: macos-latest");
+  expect(frontend).toContain("runs-on: ubuntu-latest");
   expect(frontend.match(/^ {8}run: bun run build$/gm)).toHaveLength(1);
   expect(frontend).toContain("dist_sha256: ${{ steps.stage.outputs.sha256 }}");
   expect(frontend).toContain("name: macos-frontend-dist");
@@ -608,7 +786,7 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   expect(bundle).toContain('*) echo "::error::$file is not universal ($archs)."; exit 1 ;;');
   expect(bundle).toContain("bun tauri bundle --target universal-apple-darwin");
   expect(bundle).not.toContain("tauri build");
-  expect(bundle).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");
+  expect(bundle).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal --verify-signature");
   expect(bundle).toContain("node scripts/check-ptyd-release.mjs --binary src-tauri/target/universal-apple-darwin/release/waylode-ptyd");
   // The names are read from the upload steps, and each download asks for what
   // the job before it uploaded. Only the bundle job's artifact matches what
@@ -618,23 +796,26 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   expect(uploaded("macos-frontend")).toEqual(["macos-frontend-dist"]);
   expect(uploaded("macos-arch")).toEqual(["macos-bins-${{ matrix.triple }}"]);
   expect(uploaded("macos-bundle")).toEqual(["release-assets-macos-latest"]);
+  expect(uploaded("sbom")).toEqual(["release-sboms"]);
   expect(arch).toContain(`          name: ${uploaded("macos-frontend")[0]}\n          path: \${{ runner.temp }}/frontend\n`);
   expect(uploaded("macos-arch")[0].startsWith("macos-bins-")).toBe(true);
   expect(job("publish")).toContain("pattern: release-assets-*");
-  for (const name of [...uploaded("macos-frontend"), ...uploaded("macos-arch")]) expect(name.startsWith("release-assets-")).toBe(false);
+  for (const name of [...uploaded("macos-frontend"), ...uploaded("macos-arch"), ...uploaded("sbom")]) expect(name.startsWith("release-assets-")).toBe(false);
 });
 
-it("gives the tests job at least 150 minutes, more than 25% over the longest run measured", () => {
-  // Release run 47562712800 (tag v0.2.0-beta.2): Pre-flight Checks took 99m57s against a
-  // 120-minute limit, 17% headroom. Its Rust Unit & Integration Tests step alone took 68m38s.
-  // Run 47635513607 took 85m48s. Those steps are the tests job now; the 9 seconds of
-  // identity, version and changelog gates stayed in preflight.
-  const preflight = job("tests");
-  const limit = Number(/^ {4}timeout-minutes:\s*(\d+)/m.exec(preflight)?.[1]);
-  const measuredMinutes = 99 + 57 / 60;
-  expect(limit).toBeGreaterThanOrEqual(150);
-  expect(limit).toBeGreaterThanOrEqual(Math.ceil(measuredMinutes * 1.25));
+it("shards tag-time Rust tests across 3 Linux nextest jobs verified by check-shard-coverage.mjs", () => {
+  const rustShards = job("tests-rust");
+  const limit = Number(/^ {4}timeout-minutes:\s*(\d+)/m.exec(rustShards)?.[1]);
+  expect(limit).toBeGreaterThanOrEqual(60);
   expect(limit).toBeLessThanOrEqual(360);
+  expect(rustShards).toContain("shard: [1, 2, 3]");
+  expect(rustShards).toContain("--partition hash:${{ matrix.shard }}/3");
+  expect(rustShards).toContain("--profile ci");
+  expect(rustShards).toContain("--no-fail-fast");
+  const complete = job("tests-complete");
+  expect(complete).toContain("scripts/check-shard-coverage.mjs");
+  expect(complete).toContain("--shards 3");
+  expect(complete).not.toMatch(/^ {4}if:/m);
 });
 
 it("never lets a manual dispatch write the Rust cache from a tagged commit it built", () => {
@@ -692,4 +873,52 @@ it("stages schema-verified DevCouncil and Manvi sidecars via platform Tauri over
   const bundle = job("macos-bundle");
   expect(bundle).toContain("--config src-tauri/tauri.sidecars.conf.json");
   expect(bundle).toContain("bun run check:vendor-schema -- --bin");
+});
+
+it("signs, notarizes, staples, verifies, and cleans up macOS Developer ID credentials in macos-bundle", () => {
+  const bundle = job("macos-bundle");
+  expect(writeGrants(bundle)).toEqual([]);
+  const importIdx = bundle.indexOf("- name: Import Apple Developer ID Signing Credentials");
+  const bundleIdx = bundle.indexOf("- name: Bundle Without Compiling");
+  const notarizeIdx = bundle.indexOf("- name: Notarize And Staple macOS Artifacts");
+  const verifyIdx = bundle.indexOf("- name: Verify macOS Signatures, Gatekeeper, And Stapled Tickets");
+  const stageIdx = bundle.indexOf("- name: Stage Release Installers");
+  const uploadIdx = bundle.indexOf("- name: Upload Built Installers Artifact");
+  const cleanupIdx = bundle.indexOf("- name: Clean Up Signing Keychain And Temporary Credentials");
+  const order = [importIdx, bundleIdx, notarizeIdx, verifyIdx, stageIdx, uploadIdx, cleanupIdx];
+  expect(order.every((i) => i > 0)).toBe(true);
+  expect([...order].sort((a, b) => a - b)).toEqual(order);
+
+  expect(bundle).toContain("security create-keychain");
+  expect(bundle).toContain("APPLE_SIGNING_IDENTITY");
+  expect(bundle).toContain("xcrun notarytool submit");
+  expect(bundle).toContain("--wait");
+  expect(bundle).toContain("xcrun stapler staple");
+  expect(bundle).toContain("codesign --verify --deep --strict --verbose=2");
+  expect(bundle).toContain("spctl --assess --type execute --verbose");
+  expect(bundle).toContain("xcrun stapler validate");
+  expect(bundle).toContain("security delete-keychain");
+  expect(bundle.slice(cleanupIdx)).toContain("if: always()");
+});
+
+it("authenticates Windows signing legs via Azure OIDC without .pfx secrets and verifies Authenticode signatures before upload", () => {
+  const win = job("windows-release");
+  expect(writeGrants(win)).toEqual(["id-token: write"]);
+  expect(win).not.toMatch(/\.pfx|PFX|WINDOWS_CERTIFICATE/i);
+  const loginIdx = win.indexOf("- name: Azure OIDC Login");
+  const configIdx = win.indexOf("- name: Configure Azure Trusted Signing");
+  const buildIdx = win.indexOf("- name: Build Tauri Desktop Application");
+  const verifyIdx = win.indexOf("- name: Verify Windows Authenticode Signatures");
+  const uploadIdx = win.indexOf("- name: Upload Built Installers Artifact");
+  const cleanupIdx = win.indexOf("- name: Clean Up Temporary Signing Metadata");
+  const order = [loginIdx, configIdx, buildIdx, verifyIdx, uploadIdx, cleanupIdx];
+  expect(order.every((i) => i > 0)).toBe(true);
+  expect([...order].sort((a, b) => a - b)).toEqual(order);
+
+  expect(win).toContain("Microsoft.Trusted.Signing.Client");
+  expect(win).toContain("WAYLODE_REQUIRE_WINDOWS_SIGNING=1");
+  expect(win).toContain("verify /pa /v");
+  expect(win).toContain("Get-AuthenticodeSignature");
+  expect(win).toContain("TimeStamperCertificate");
+  expect(win.slice(cleanupIdx)).toContain("if: always()");
 });

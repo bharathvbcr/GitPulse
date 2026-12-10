@@ -152,14 +152,41 @@ describe("universal-build codesign shim", () => {
       expect(recorded[0]).toContain("-d");
     });
 
-    it("skips a helper that is not in the directory rather than inventing a file", () => {
+    it("forwards Developer ID identity, Hardened Runtime, and secure timestamp flags to every sibling helper", () => {
+      const identity = "Developer ID Application: Waylode (TEAM123456)";
       const recorded = withRecorder((dir, env) => {
-        writeFileSync(join(dir, MAIN_BINARY), "");
-        execFileSync(shimPath, signArgs(join(dir, MAIN_BINARY)), { env: { ...process.env, ...env } });
+        writeSiblingBins(dir, declaredBinaries);
+        execFileSync(
+          shimPath,
+          ["--force", "--options", "runtime", "--timestamp", "--sign", identity, join(dir, MAIN_BINARY)],
+          { env: { ...process.env, ...env } },
+        );
         return readFileSync(env.RECORD as string, "utf8").trim().split("\n");
       });
-      expect(recorded).toHaveLength(1);
-      expect(recorded[0].endsWith(`/${MAIN_BINARY}`) || recorded[0].endsWith(` ${MAIN_BINARY}`)).toBe(true);
+
+      expect(recorded).toHaveLength(declaredBinaries.length);
+      for (const line of recorded) {
+        expect(line).toContain("--options runtime");
+        expect(line).toContain("--timestamp");
+        expect(line).toContain(identity);
+      }
+      expect(recorded.at(-1)?.endsWith(`/${MAIN_BINARY}`)).toBe(true);
+    });
+
+    it("fails immediately without signing the main binary when any declared helper is missing", () => {
+      const outcome = withRecorder((dir, env) => {
+        writeFileSync(join(dir, MAIN_BINARY), "");
+        const result = spawnSync(shimPath, signArgs(join(dir, MAIN_BINARY)), {
+          encoding: "utf8",
+          env: { ...process.env, ...env },
+        });
+        const logExists = existsSync(env.RECORD as string);
+        return { status: result.status, stderr: result.stderr, logExists };
+      });
+      expect(outcome.status).not.toBe(0);
+      expect(outcome.stderr).toMatch(/missing declared nested helper/);
+      expect(outcome.stderr).toContain(helpers[0]);
+      expect(outcome.logExists).toBe(false);
     });
   });
 

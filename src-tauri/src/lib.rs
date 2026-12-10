@@ -77,6 +77,7 @@ pub mod mods;
 #[cfg(feature = "gui")]
 pub mod native_rendering;
 pub mod ndjson;
+pub mod offline;
 pub mod ops;
 pub mod output;
 mod pools;
@@ -86,6 +87,7 @@ mod pools;
 mod private_group_live_tests;
 pub mod procguard;
 pub mod remote;
+pub mod remote_image;
 pub mod repository_trust;
 pub(crate) mod rt;
 pub mod runner;
@@ -718,6 +720,7 @@ pub fn run() {
                 }
             }
             crate::tool_install::set_app_handle(app.handle().clone());
+            crate::browser::set_app_handle(app.handle().clone());
             crate::devmap::set_build_progress_handle(app.handle().clone());
             if let Err(error) = storage::hygiene::global::start_scheduler() {
                 log::error!("Cleaner scheduler failed to start: {error}", error = error.message());
@@ -859,6 +862,9 @@ pub fn run() {
             browser::commands::cmd_browser_snapshot,
             browser::commands::cmd_browser_snapshot_preview,
             browser::commands::cmd_browser_inspect_point,
+            browser::commands::cmd_browser_apply_edit_batch,
+            browser::commands::cmd_browser_reset_edits,
+            browser::commands::cmd_browser_save_edit_manifest,
             browser::commands::cmd_browser_discover_local_servers,
             cmd_pick_folder,
             cmd_list_branches,
@@ -923,6 +929,9 @@ pub fn run() {
             cmd_list_turn_checkpoints,
             cmd_diff_turn_checkpoint,
             cmd_restore_turn_checkpoint,
+            cmd_turn_checkpoint_settings,
+            cmd_turn_checkpoint_settings_save,
+            cmd_restore_turn_checkpoint_files,
             cmd_non_standard_ref_inventory,
             cmd_reset_preview,
             cmd_search_content,
@@ -1048,9 +1057,11 @@ pub fn run() {
             cmd_claude_key_save,
             cmd_claude_key_delete,
             cmd_policy_dry_run,
+            cmd_active_policy_bundle,
             cmd_create_capability_grant,
             cmd_revoke_capability_grant,
             cmd_list_capability_grants,
+            cmd_audit_export_generate,
             cmd_spend_summary,
             cmd_spend_breakers_save,
             cmd_ai_status,
@@ -1066,6 +1077,7 @@ pub fn run() {
             cmd_ai_suggest_branch_name,
             cmd_ai_fix_health,
             cmd_ai_coverage_report,
+            cmd_ai_pre_review,
             cmd_terminal_spawn,
             cmd_terminal_write,
             cmd_terminal_deliver_peer,
@@ -1232,6 +1244,8 @@ pub fn run() {
             cmd_attempt_review,
             cmd_attempt_review_record,
             cmd_review_gate_save,
+            cmd_turn_checkpoint_policy,
+            cmd_turn_checkpoint_policy_save,
             cmd_features,
             cmd_features_save,
             cmd_verify_status_enabled,
@@ -1243,6 +1257,9 @@ pub fn run() {
             cmd_onboarding_clone_source,
             cmd_tool_capability_refresh,
             cmd_check_app_update,
+            cmd_get_offline_mode,
+            cmd_set_offline_mode,
+            cmd_fetch_remote_image,
             cmd_mods_list,
             cmd_mods_install,
             cmd_mods_set_enabled,

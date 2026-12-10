@@ -1,4 +1,6 @@
 import { writable } from "svelte/store";
+import { APP_VERSION } from "../diagnostics/diagnostics";
+import { isBetaVersion } from "../updates/version";
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 import {
   clampTerminalFontSize,
@@ -223,8 +225,14 @@ export interface InterfacePrefs extends AppearancePrefs {
   showHarnessBadges: boolean;
   /** Author-avatar column in the commit graph gutter. */
   showGraphAvatars: boolean;
-  /** GitHub profile pictures instead of initials, resolved through the GitHub CLI. */
+  /** GitHub profile pictures instead of initials, resolved through the GitHub CLI. Opt-in (off by default). */
   showGithubAvatars: boolean;
+  /**
+   * Which default `showGithubAvatars` was last reconciled against. Pre-revision-1
+   * `true` was the old default rather than an opt-in, so a read that finds it
+   * under an older revision moves it to `false` once.
+   */
+  showGithubAvatarsRev: number;
   /** Maximum share of the graph view used by the lane viewport. */
   graphWidthMode: GraphWidthMode;
   /**
@@ -506,11 +514,22 @@ export interface InterfacePrefs extends AppearancePrefs {
   autoRunCoverage: boolean;
   /**
    * Automatic GitHub Dependabot and code scanning fetch when a repository
-   * opens. On by default: the same `gh` CLI path the Health panel already
-   * uses. Critical and high findings toast; a check that did not run does
-   * not. Stored `false` stays off.
+   * opens. Off by default (opt-in): uses the `gh` CLI path the Health panel
+   * uses when enabled.
    */
   autoScanGithubAlerts: boolean;
+  /**
+   * Which default `autoScanGithubAlerts` was last reconciled against.
+   * Pre-revision-1 `true` was the old default rather than an opt-in, so a read
+   * that finds it under an older revision moves it to `false` once.
+   */
+  autoScanGithubAlertsRev: number;
+  /**
+   * Global offline mode. Off by default: when enabled (or when
+   * `WAYLODE_OFFLINE=1` is set in the environment), outbound non-loopback
+   * network requests fail fast in both frontend and Rust.
+   */
+  offlineMode: boolean;
   /**
    * Whether a terminal bell or OSC notice counts as an agent waiting on the
    * reader, on the board, the task pane, the Agents view and the menu-bar
@@ -722,6 +741,36 @@ export function migrateBellAsksForReader(stored: unknown, storedRev: unknown): b
   return typeof storedRev === "number" && storedRev >= BELL_ASKS_FOR_READER_REV;
 }
 
+/**
+ * Revision of the `showGithubAvatars` default. Bumped to 1 when the default
+ * moved from on to opt-in (`false`); see `showGithubAvatarsRev`.
+ */
+export const SHOW_GITHUB_AVATARS_REV = 1;
+
+/**
+ * Whether a stored `showGithubAvatars` opts in, reconciled once against the
+ * opt-in default.
+ */
+export function migrateShowGithubAvatars(stored: unknown, storedRev: unknown): boolean {
+  if (stored !== true) return false;
+  return typeof storedRev === "number" && storedRev >= SHOW_GITHUB_AVATARS_REV;
+}
+
+/**
+ * Revision of the `autoScanGithubAlerts` default. Bumped to 1 when the default
+ * moved from on to opt-in (`false`); see `autoScanGithubAlertsRev`.
+ */
+export const AUTO_SCAN_GITHUB_ALERTS_REV = 1;
+
+/**
+ * Whether a stored `autoScanGithubAlerts` opts in, reconciled once against the
+ * opt-in default.
+ */
+export function migrateAutoScanGithubAlerts(stored: unknown, storedRev: unknown): boolean {
+  if (stored !== true) return false;
+  return typeof storedRev === "number" && storedRev >= AUTO_SCAN_GITHUB_ALERTS_REV;
+}
+
 const DEFAULTS: InterfacePrefs = {
   ...APPEARANCE_DEFAULTS,
   accent: DEFAULT_ACCENT,
@@ -740,7 +789,8 @@ const DEFAULTS: InterfacePrefs = {
   codePercentageMode: "code-only",
   showHarnessBadges: true,
   showGraphAvatars: true,
-  showGithubAvatars: true,
+  showGithubAvatars: false,
+  showGithubAvatarsRev: SHOW_GITHUB_AVATARS_REV,
   graphWidthMode: "balanced",
   graphRefScope: "named",
   uiFontScale: 1.0,
@@ -810,9 +860,11 @@ const DEFAULTS: InterfacePrefs = {
   lastUpdateCheckAt: 0,
   offerCrashReports: true,
   dismissedUpdateVersion: "",
-  includeBetaUpdates: false,
+  includeBetaUpdates: isBetaVersion(APP_VERSION),
   autoRunCoverage: false,
-  autoScanGithubAlerts: true,
+  autoScanGithubAlerts: false,
+  autoScanGithubAlertsRev: AUTO_SCAN_GITHUB_ALERTS_REV,
+  offlineMode: false,
   bellAsksForReader: false,
   bellAsksForReaderRev: BELL_ASKS_FOR_READER_REV,
   watchScope: "narrow",
@@ -1047,7 +1099,11 @@ function readPrefs(): InterfacePrefs {
         parsed.codePercentageMode === "all" ? "all" : "code-only",
       showHarnessBadges: bool(parsed.showHarnessBadges, DEFAULTS.showHarnessBadges),
       showGraphAvatars: bool(parsed.showGraphAvatars, DEFAULTS.showGraphAvatars),
-      showGithubAvatars: bool(parsed.showGithubAvatars, DEFAULTS.showGithubAvatars),
+      showGithubAvatars: migrateShowGithubAvatars(
+        parsed.showGithubAvatars,
+        parsed.showGithubAvatarsRev,
+      ),
+      showGithubAvatarsRev: SHOW_GITHUB_AVATARS_REV,
       graphWidthMode: isGraphWidthMode(parsed.graphWidthMode)
         ? parsed.graphWidthMode
         : DEFAULTS.graphWidthMode,
@@ -1153,18 +1209,21 @@ function readPrefs(): InterfacePrefs {
       checkForUpdates: parsed.checkForUpdates === true,
       // The one opt-out here: only an explicit `false` turns the offer off.
       offerCrashReports: parsed.offerCrashReports !== false,
-      // Same rule: only an explicit `true` puts a user on the beta channel.
-      includeBetaUpdates: parsed.includeBetaUpdates === true,
+      // Default to the beta channel on `-beta.N` builds when no stored boolean
+      // exists, while preserving an explicit `false` opt-out (and `true` opt-in).
+      includeBetaUpdates: bool(parsed.includeBetaUpdates, DEFAULTS.includeBetaUpdates),
       // Same rule, and it matters more here: this one runs the repository's
       // test suites and writes files into the working tree.
       autoRunCoverage: parsed.autoRunCoverage === true,
-      // Missing key follows the default (on). Only an explicit false
-      // disables launch scans; a corrupt value does not quietly opt out
-      // of a check the Health panel still offers by hand.
-      autoScanGithubAlerts: bool(
+      // Reconciled once against the opt-in default: pre-revision `true` resets
+      // to `false` once; deliberate opt-ins written at the current revision persist.
+      autoScanGithubAlerts: migrateAutoScanGithubAlerts(
         parsed.autoScanGithubAlerts,
-        DEFAULTS.autoScanGithubAlerts,
+        parsed.autoScanGithubAlertsRev,
       ),
+      autoScanGithubAlertsRev: AUTO_SCAN_GITHUB_ALERTS_REV,
+      // Fail-closed: only an explicit `true` turns offline mode on from storage.
+      offlineMode: parsed.offlineMode === true,
       bellAsksForReader: migrateBellAsksForReader(
         parsed.bellAsksForReader,
         parsed.bellAsksForReaderRev,
@@ -1412,6 +1471,7 @@ function createInterfaceStore() {
     setAutoRunCoverage: (enabled: boolean) => patch({ autoRunCoverage: enabled }),
     setAutoScanGithubAlerts: (enabled: boolean) =>
       patch({ autoScanGithubAlerts: enabled }),
+    setOfflineMode: (enabled: boolean) => patch({ offlineMode: enabled }),
     setGlobalSurface: (globalSurface: GlobalSurface) => patch({ globalSurface }),
     setFleetOpen: (open: boolean) => patch({ globalSurface: open ? "fleet" : "repository" }),
     toggleFleet: () => patch((prefs) => ({ globalSurface: prefs.globalSurface === "fleet" ? "repository" : "fleet" })),

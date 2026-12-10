@@ -18,7 +18,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 # Fail closed: this job only checks out, builds and tests.
 permissions:
@@ -27,7 +27,7 @@ permissions:
 env:
   # The DevCouncil commit `devmap` is built from, as in ci.yml. A copy that
   # drifts from the vendored crates fails `check:vendor-schema` below.
-  DEVMAP_REV: 50c59247868fa3ffa0a9958ffefe97ce8e29e918
+  DEVMAP_REV: c2a294b07ef9269236d23ad3ab8f0d1d08c2cb90
   # The Manvi commit the MANVI gate tests run against (see the manvi steps).
   # Its own scripts/module-pins.txt pins the DevCouncil and gusset it builds with.
   MANVI_REV: 1b32e25ad3fdc3a9ceb7100a345b0fa885d6526f
@@ -78,7 +78,7 @@ jobs:
           cache-on-failure: true
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -87,8 +87,22 @@ jobs:
         with:
           bun-version-file: package.json
 
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile
+
+      - name: Save Bun cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
 
       - name: Frontend Vite Build
         run: bun run build
@@ -123,6 +137,31 @@ jobs:
           path: ~/.cache/gitpulse-ci/devmap
           key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
 
+      # The File Explorer content-search integration tests drive the real
+      # `dcgrep` CLI, built from DevCouncil at DEVMAP_REV and cached on that SHA.
+      - name: Cache dcgrep
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/dcgrep
+          key: dcgrep-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Install dcgrep
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/dcgrep"
+          if [ ! -x "$root/bin/dcgrep" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" dc-grep --locked --root "$root"
+          fi
+          echo "$root/bin" >> "$GITHUB_PATH"
+          "$root/bin/dcgrep" health
+
+      - name: Keep the verified dcgrep build
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/dcgrep
+          key: dcgrep-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
       # Two tests drive a real `manvi` under its default gate, which no runner
       # has: mcp::tests::worktree_create_default_lane_is_writable_under_default_manvi_gate
       # and hooks::tests::adv_held::a_bound_session_is_denied_an_unplanned_write_into_an_unreadable_nested_checkout
@@ -132,7 +171,15 @@ jobs:
       # as in Manvi's own Windows release, and its policy decisions use Go's
       # fnmatch either way. Go's version is the one Manvi's go.mod names. Cached
       # on the SHA and saved as soon as it runs, as devmap is.
+      - name: Cache manvi
+        id: manvi-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/manvi
+          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
+
       - name: Check out Manvi at MANVI_REV
+        if: ${{ steps.manvi-cache.outputs.cache-hit != 'true' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -141,16 +188,11 @@ jobs:
           git -C "$src" checkout --quiet "$MANVI_REV"
 
       - name: Setup Go for Manvi
+        if: ${{ steps.manvi-cache.outputs.cache-hit != 'true' }}
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
           cache: false
-
-      - name: Cache manvi
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
 
       - name: Install manvi
         shell: bash
@@ -168,6 +210,7 @@ jobs:
           "$root/bin/$exe" --version
 
       - name: Keep the manvi build
+        if: ${{ steps.manvi-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/manvi

@@ -97,8 +97,8 @@ pub struct UpdateCheck {
     /// Host CPU architecture (`std::env::consts::ARCH`).
     pub arch: String,
     /// Detected installation method (`"macos_app"`, `"macos_translocated"`,
-    /// `"linux_appimage"`, `"linux_deb"`, `"linux_rpm"`, `"windows_installer"`,
-    /// `"dev_build"`, or `"unknown"`).
+    /// `"linux_appimage"`, `"linux_deb"`, `"linux_rpm"`, `"windows_nsis"`,
+    /// `"windows_msi"`, `"windows_installer"`, `"dev_build"`, or `"unknown"`).
     pub install_method: String,
     /// Exact release asset filename recommended for this host & install method
     /// when `update_available` is true, matching `scripts/check-release-assets.mjs`.
@@ -131,8 +131,29 @@ impl UpdateCheck {
     }
 }
 
+/// Returns true when a Windows executable path lies under `Program Files`
+/// or `Program Files (x86)` (using slash-normalized ASCII-lowercase matching
+/// so Windows paths are testable on any host OS).
+fn looks_like_windows_program_files(path: &Path) -> bool {
+    let normalized = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    normalized.contains("/program files/") || normalized.contains("/program files (x86)/")
+}
+
+/// Checks whether a sibling `uninstall.exe` exists beside `exe` (the marker
+/// written by NSIS installers). Read-only and subprocess-free.
+fn has_sibling_windows_uninstaller(exe: Option<&Path>) -> bool {
+    exe.is_some_and(|path| {
+        path.parent()
+            .is_some_and(|dir| dir.join("uninstall.exe").is_file())
+    })
+}
+
 /// Pure classifier for the running installation method, separated from live
 /// process/filesystem queries so every host layout is unit-testable.
+#[allow(clippy::too_many_arguments)]
 pub fn classify_install_method(
     os: &str,
     exe: Option<&Path>,
@@ -141,6 +162,7 @@ pub fn classify_install_method(
     has_dpkg_package: bool,
     has_dpkg_db: bool,
     has_rpm_db: bool,
+    has_windows_uninstaller: bool,
 ) -> &'static str {
     let looks_like_cargo_target = exe.is_some_and(|p| {
         let s = p.to_string_lossy();
@@ -185,7 +207,7 @@ pub fn classify_install_method(
                 if has_rpm_db && !has_dpkg_db {
                     return "linux_rpm";
                 }
-                if has_dpkg_db {
+                if has_dpkg_db && !has_rpm_db {
                     return "linux_deb";
                 }
             }
@@ -194,8 +216,14 @@ pub fn classify_install_method(
         "windows" => {
             if debug_build || looks_like_cargo_target {
                 "dev_build"
-            } else if exe.is_some() {
-                "windows_installer"
+            } else if has_windows_uninstaller {
+                "windows_nsis"
+            } else if let Some(path) = exe {
+                if looks_like_windows_program_files(path) {
+                    "windows_msi"
+                } else {
+                    "windows_installer"
+                }
             } else {
                 "unknown"
             }
@@ -204,15 +232,32 @@ pub fn classify_install_method(
     }
 }
 
+/// Returns true when `dpkg_info_dir` contains a `waylode*.list` file
+/// (covering both `waylode.list` and multi-arch `waylode:amd64.list` /
+/// `waylode:arm64.list` records).
+fn has_dpkg_package_in(dpkg_info_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dpkg_info_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        name.starts_with("waylode") && name.ends_with(".list") && entry.path().is_file()
+    })
+}
+
 /// Detects how the running Waylode executable was installed on this host.
 /// Read-only and subprocess-free.
 pub fn detect_install_method() -> &'static str {
     let exe = std::env::current_exe().ok();
     let appimage_env = std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty());
-    let has_dpkg_package = Path::new("/var/lib/dpkg/info/waylode.list").exists();
+    let has_dpkg_package = has_dpkg_package_in(Path::new("/var/lib/dpkg/info"));
     let has_dpkg_db = Path::new("/var/lib/dpkg/status").exists();
     let has_rpm_db =
         Path::new("/var/lib/rpm").exists() || Path::new("/usr/lib/sysimage/rpm").exists();
+    let has_windows_uninstaller = has_sibling_windows_uninstaller(exe.as_deref());
     classify_install_method(
         std::env::consts::OS,
         exe.as_deref(),
@@ -221,13 +266,15 @@ pub fn detect_install_method() -> &'static str {
         has_dpkg_package,
         has_dpkg_db,
         has_rpm_db,
+        has_windows_uninstaller,
     )
 }
 
 /// Exact release asset filename matching `scripts/check-release-assets.mjs`
 /// for `(version, os, arch, install_method)`, or `None` when no installer
-/// asset applies (e.g. a dev build, an unsupported arch, or a beta `.rpm`
-/// which the release workflow omits because RPM forbids `-` in versions).
+/// asset applies (e.g. a dev build, an unsupported arch, an unknown Linux
+/// install, or a beta `.rpm` which the release workflow omits because RPM
+/// forbids `-` in versions).
 pub fn recommended_asset_for(
     version: Version,
     os: &str,
@@ -247,7 +294,7 @@ pub fn recommended_asset_for(
                 Some(format!("Waylode-{version}-1.x86_64.rpm"))
             }
         }
-        ("linux", "x86_64", _) => Some(format!("Waylode_{version}_amd64.deb")),
+        ("linux", "x86_64", "linux_deb") => Some(format!("Waylode_{version}_amd64.deb")),
         ("linux", "aarch64", "linux_appimage") => {
             Some(format!("Waylode_{version}_aarch64.AppImage"))
         }
@@ -258,9 +305,14 @@ pub fn recommended_asset_for(
                 Some(format!("Waylode-{version}-1.aarch64.rpm"))
             }
         }
-        ("linux", "aarch64", _) => Some(format!("Waylode_{version}_arm64.deb")),
-        ("windows", "x86_64", _) => Some(format!("Waylode_{version}_x64-setup.exe")),
-        ("windows", "aarch64", _) => Some(format!("Waylode_{version}_arm64-setup.exe")),
+        ("linux", "aarch64", "linux_deb") => Some(format!("Waylode_{version}_arm64.deb")),
+        ("windows", "x86_64", "windows_nsis") => Some(format!("Waylode_{version}_x64-setup.exe")),
+        ("windows", "aarch64", "windows_nsis") => {
+            Some(format!("Waylode_{version}_arm64-setup.exe"))
+        }
+        ("windows", "x86_64", "windows_msi") => Some(format!("Waylode_{version}_x64_en-US.msi")),
+        ("windows", "aarch64", "windows_msi") => Some(format!("Waylode_{version}_arm64_en-US.msi")),
+        ("windows", _, _) => None,
         _ => None,
     }
 }
@@ -1196,6 +1248,9 @@ pub fn check_for_update(channel: Channel) -> UpdateCheck {
 
 /// [`check_for_update`] with an explicit `manual` flag (true for "Check now").
 pub fn check_for_update_with_options(channel: Channel, manual: bool) -> UpdateCheck {
+    if let Err(err) = crate::offline::ensure_online("check for updates") {
+        return UpdateCheck::failed_on(channel, err.message().to_string());
+    }
     let deadline = Instant::now() + CHECK_TOTAL_TIMEOUT;
     run_check(&CheckEnv::production(
         channel,
@@ -2335,6 +2390,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 false
             ),
             "macos_app"
@@ -2345,6 +2401,7 @@ mod tests {
                 Some(Path::new(
                     "/private/var/folders/xx/AppTranslocation/ABC/d/Waylode.app/Contents/MacOS/waylode"
                 )),
+                false,
                 false,
                 false,
                 false,
@@ -2361,6 +2418,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 false
             ),
             "linux_appimage"
@@ -2373,6 +2431,7 @@ mod tests {
                 false,
                 true,
                 true,
+                false,
                 false
             ),
             "linux_deb"
@@ -2385,14 +2444,73 @@ mod tests {
                 false,
                 false,
                 false,
-                true
+                true,
+                false
             ),
             "linux_rpm"
         );
         assert_eq!(
             classify_install_method(
                 "windows",
+                Some(Path::new(
+                    r"C:\Users\alice\AppData\Local\Waylode\waylode.exe"
+                )),
+                false,
+                false,
+                false,
+                false,
+                false,
+                true
+            ),
+            "windows_nsis"
+        );
+        assert_eq!(
+            classify_install_method(
+                "windows",
                 Some(Path::new(r"C:\Program Files\Waylode\waylode.exe")),
+                false,
+                false,
+                false,
+                false,
+                false,
+                true
+            ),
+            "windows_nsis",
+            "per-machine NSIS with sibling uninstall.exe must not be misclassified as MSI"
+        );
+        assert_eq!(
+            classify_install_method(
+                "windows",
+                Some(Path::new(r"C:\Program Files\Waylode\waylode.exe")),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            "windows_msi"
+        );
+        assert_eq!(
+            classify_install_method(
+                "windows",
+                Some(Path::new(r"C:\Program Files (x86)\Waylode\waylode.exe")),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            "windows_msi"
+        );
+        assert_eq!(
+            classify_install_method(
+                "windows",
+                Some(Path::new(
+                    r"C:\Users\alice\AppData\Local\Waylode\waylode.exe"
+                )),
+                false,
                 false,
                 false,
                 false,
@@ -2409,10 +2527,18 @@ mod tests {
                 true,
                 false,
                 false,
+                false,
                 false
             ),
             "dev_build"
         );
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_exe = dir.path().join("waylode.exe");
+        std::fs::write(&fake_exe, b"").unwrap();
+        assert!(!has_sibling_windows_uninstaller(Some(&fake_exe)));
+        std::fs::write(dir.path().join("uninstall.exe"), b"").unwrap();
+        assert!(has_sibling_windows_uninstaller(Some(&fake_exe)));
 
         assert_eq!(
             recommended_asset_for(stable, "macos", "aarch64", "macos_app").as_deref(),
@@ -2444,17 +2570,114 @@ mod tests {
             "beta releases omit .rpm packages"
         );
         assert_eq!(
-            recommended_asset_for(stable, "windows", "x86_64", "windows_installer").as_deref(),
+            recommended_asset_for(stable, "windows", "x86_64", "windows_nsis").as_deref(),
             Some("Waylode_1.5.0_x64-setup.exe")
         );
         assert_eq!(
-            recommended_asset_for(stable, "windows", "aarch64", "windows_installer").as_deref(),
+            recommended_asset_for(stable, "windows", "aarch64", "windows_nsis").as_deref(),
             Some("Waylode_1.5.0_arm64-setup.exe")
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "windows", "x86_64", "windows_msi").as_deref(),
+            Some("Waylode_1.5.0_x64_en-US.msi")
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "windows", "aarch64", "windows_msi").as_deref(),
+            Some("Waylode_1.5.0_arm64_en-US.msi")
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "windows", "x86_64", "windows_installer"),
+            None,
+            "ambiguous windows_installer must not recommend a potentially mismatched format"
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "windows", "aarch64", "windows_installer"),
+            None,
+            "ambiguous windows_installer must not recommend a potentially mismatched format"
         );
         assert_eq!(
             recommended_asset_for(stable, "macos", "aarch64", "dev_build"),
             None
         );
+        assert_eq!(
+            recommended_asset_for(stable, "linux", "x86_64", "unknown"),
+            None,
+            "unknown Linux installs must not default to .deb"
+        );
+        assert_eq!(
+            recommended_asset_for(stable, "linux", "aarch64", "unknown"),
+            None,
+            "unknown Linux arm64 installs must not default to .deb"
+        );
+    }
+
+    #[test]
+    fn dpkg_detection_matches_multi_arch_lists_and_avoids_dual_db_rpm_misclassification() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_dpkg_package_in(dir.path()));
+        std::fs::write(dir.path().join("other.list"), "").unwrap();
+        assert!(!has_dpkg_package_in(dir.path()));
+
+        // Multi-arch dpkg info filename (e.g. Debian/Ubuntu amd64/arm64).
+        let multi_arch = dir.path().join("waylode:amd64.list");
+        std::fs::write(&multi_arch, "/usr/bin/waylode\n").unwrap();
+        assert!(has_dpkg_package_in(dir.path()));
+        std::fs::remove_file(&multi_arch).unwrap();
+
+        let arm64_arch = dir.path().join("waylode:arm64.list");
+        std::fs::write(&arm64_arch, "/usr/bin/waylode\n").unwrap();
+        assert!(has_dpkg_package_in(dir.path()));
+        std::fs::remove_file(&arm64_arch).unwrap();
+
+        let plain = dir.path().join("waylode.list");
+        std::fs::write(&plain, "/usr/bin/waylode\n").unwrap();
+        assert!(has_dpkg_package_in(dir.path()));
+
+        // Dual-database Linux host (both dpkg and rpm DBs present) without a
+        // waylode dpkg package record must not be misclassified as linux_deb.
+        assert_eq!(
+            classify_install_method(
+                "linux",
+                Some(Path::new("/usr/bin/waylode")),
+                false,
+                false,
+                false,
+                true,
+                true,
+                false
+            ),
+            "unknown"
+        );
+        // Dual-database host WITH a waylode dpkg package record is still linux_deb.
+        assert_eq!(
+            classify_install_method(
+                "linux",
+                Some(Path::new("/usr/bin/waylode")),
+                false,
+                false,
+                true,
+                true,
+                true,
+                false
+            ),
+            "linux_deb"
+        );
+    }
+
+    #[test]
+    fn release_is_published_with_timeout_does_not_require_curl_and_enforces_deadline() {
+        let err = release_is_published_with_timeout(
+            "v1.5.0",
+            parse_version("1.5.0").unwrap(),
+            Duration::ZERO,
+        )
+        .expect_err("zero timeout must fail closed");
+        assert!(
+            !err.message().contains("curl"),
+            "release probe must not depend on curl: {}",
+            err.message()
+        );
+        assert!(err.message().contains("deadline"), "{}", err.message());
     }
 
     #[test]

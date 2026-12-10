@@ -15,7 +15,9 @@ const {
   DEFAULT_ADDRESS,
   browserIpc,
   computeElementCropBox,
+  createSnapshotDriftRefresher,
   formatPickedElementReference,
+  hasPickSnapshotDrifted,
   isOccluded,
   lastAddress,
   normalizeAddress,
@@ -110,38 +112,42 @@ describe("page events from the backend", () => {
 describe("the commands", () => {
   it("names each command and its arguments as the backend registers them", async () => {
     const bounds = { x: 1, y: 2, width: 3, height: 4 };
-    await browserIpc.open("t1", "http://localhost:3000/", bounds);
+    const repoPath = "/tmp/worktree";
+    await browserIpc.open("t1", "http://localhost:3000/", bounds, repoPath);
     await browserIpc.setBounds("t1", bounds);
     await browserIpc.setVisible("t1", false);
-    await browserIpc.navigate("t1", "http://localhost:3000/b");
-    await browserIpc.go("t1", "back");
+    await browserIpc.navigate("t1", "http://localhost:3000/b", repoPath);
+    await browserIpc.go("t1", "back", repoPath);
     await browserIpc.close("t1");
-    await browserIpc.snapshot("t1");
-    await browserIpc.snapshotPreview("t1");
-    await browserIpc.inspectPoint("t1", 120, 80, 640, 480);
-    await browserIpc.inspectPoint("t1", 120, 80, 640, 480, { stackIndex: 2, ancestorDepth: 1 });
-    await browserIpc.inspectPoint("t1", 120, 80, 640, 480, { stackIndex: 0 });
-    await browserIpc.inspectPoint("t1", 0, 0, 640, 480, {
+    await browserIpc.snapshot("t1", repoPath);
+    await browserIpc.snapshotPreview("t1", repoPath);
+    await browserIpc.inspectPoint("t1", 120, 80, 640, 480, repoPath);
+    await browserIpc.inspectPoint("t1", 120, 80, 640, 480, repoPath, { stackIndex: 2, ancestorDepth: 1 });
+    await browserIpc.inspectPoint("t1", 120, 80, 640, 480, repoPath, { stackIndex: 0 });
+    await browserIpc.inspectPoint("t1", 0, 0, 640, 480, repoPath, {
       selector: "button#save",
       query: "@button Save",
       frameUrl: "http://localhost:5173/frame",
       shadowHost: "my-widget",
     });
     expect(invoke.mock.calls).toEqual([
-      ["cmd_browser_open", { id: "t1", url: "http://localhost:3000/", bounds }],
+      ["cmd_browser_open", { id: "t1", url: "http://localhost:3000/", bounds, repoPath }],
       ["cmd_browser_set_bounds", { id: "t1", bounds }],
       ["cmd_browser_set_visible", { id: "t1", visible: false }],
-      ["cmd_browser_navigate", { id: "t1", url: "http://localhost:3000/b" }],
-      ["cmd_browser_go", { id: "t1", to: "back" }],
+      ["cmd_browser_navigate", { id: "t1", url: "http://localhost:3000/b", repoPath }],
+      ["cmd_browser_go", { id: "t1", to: "back", repoPath }],
       ["cmd_browser_close", { id: "t1" }],
-      ["cmd_browser_snapshot", { id: "t1" }],
-      ["cmd_browser_snapshot_preview", { id: "t1" }],
-      ["cmd_browser_inspect_point", { id: "t1", x: 120, y: 80, viewportWidth: 640, viewportHeight: 480 }],
+      ["cmd_browser_snapshot", { id: "t1", repoPath }],
+      ["cmd_browser_snapshot_preview", { id: "t1", repoPath }],
+      ["cmd_browser_inspect_point", { id: "t1", x: 120, y: 80, viewportWidth: 640, viewportHeight: 480, repoPath }],
       [
         "cmd_browser_inspect_point",
-        { id: "t1", x: 120, y: 80, viewportWidth: 640, viewportHeight: 480, stackIndex: 2, ancestorDepth: 1 },
+        { id: "t1", x: 120, y: 80, viewportWidth: 640, viewportHeight: 480, repoPath, stackIndex: 2, ancestorDepth: 1 },
       ],
-      ["cmd_browser_inspect_point", { id: "t1", x: 120, y: 80, viewportWidth: 640, viewportHeight: 480, stackIndex: 0 }],
+      [
+        "cmd_browser_inspect_point",
+        { id: "t1", x: 120, y: 80, viewportWidth: 640, viewportHeight: 480, repoPath, stackIndex: 0 },
+      ],
       [
         "cmd_browser_inspect_point",
         {
@@ -150,6 +156,7 @@ describe("the commands", () => {
           y: 0,
           viewportWidth: 640,
           viewportHeight: 480,
+          repoPath,
           selector: "button#save",
           query: "@button Save",
           frameUrl: "http://localhost:5173/frame",
@@ -373,5 +380,162 @@ describe("termination event and local server discovery", () => {
       ["cmd_browser_discover_local_servers", { repoPath: "/tmp/repo" }],
       ["cmd_browser_discover_local_servers", { repoPath: null }],
     ]);
+  });
+
+  it("invokes staged live-preview edit commands with expected payloads", async () => {
+    invoke.mockClear();
+    const edits = [
+      {
+        id: "e1",
+        selector: "button#deploy",
+        kind: "text" as const,
+        value: "Ship now",
+        original_value: "Deploy now",
+      },
+      {
+        id: "e2",
+        selector: "button#deploy",
+        kind: "style" as const,
+        property: "padding-left",
+        value: "16px",
+        original_value: "12px",
+      },
+    ];
+    const manifest = {
+      version: 1,
+      page_url: "http://localhost:5173/dashboard",
+      targets: [
+        {
+          selector: "button#deploy",
+          short_selector: "button#deploy",
+          tag: "button",
+        },
+      ],
+      edits,
+      snapshot_path: "/tmp/repo/.gitpulse/browser-edits/snap.png",
+      note: "Tighten CTA copy",
+    };
+
+    await browserIpc.applyEditBatch("t1", edits, "/tmp/repo");
+    await browserIpc.resetEdits("t1", "/tmp/repo");
+    await browserIpc.saveEditManifest("/tmp/repo", "t1", manifest);
+
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_browser_apply_edit_batch", { id: "t1", edits, repoPath: "/tmp/repo" }],
+      ["cmd_browser_reset_edits", { id: "t1", repoPath: "/tmp/repo" }],
+      ["cmd_browser_save_edit_manifest", { repoPath: "/tmp/repo", id: "t1", manifest }],
+    ]);
+  });
+});
+
+describe("snapshot drift detection and debounced auto-refresh", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("detects drift from dom_revision, scroll offset, and viewport dimensions", () => {
+    const baseline = {
+      domRevision: 5,
+      scrollX: 0,
+      scrollY: 100,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+    };
+    const samePick = {
+      dom_revision: 5,
+      scroll_x: 0.4,
+      scroll_y: 100.3,
+      viewport_width: 1280,
+      viewport_height: 800,
+    };
+    expect(hasPickSnapshotDrifted(null, samePick)).toBe(false);
+    expect(hasPickSnapshotDrifted(baseline, samePick)).toBe(false);
+    expect(hasPickSnapshotDrifted(baseline, { ...samePick, dom_revision: 6 })).toBe(true);
+    expect(hasPickSnapshotDrifted(baseline, { ...samePick, scroll_x: 12 })).toBe(true);
+    expect(hasPickSnapshotDrifted(baseline, { ...samePick, scroll_y: 145 })).toBe(true);
+    expect(hasPickSnapshotDrifted(baseline, { ...samePick, viewport_width: 1024 })).toBe(true);
+    expect(hasPickSnapshotDrifted(baseline, { ...samePick, viewport_height: 700 })).toBe(true);
+    // Missing or zero dom_revision does not spuriously trigger drift on its own.
+    expect(hasPickSnapshotDrifted({ domRevision: 0 }, { ...samePick, dom_revision: 4 })).toBe(false);
+    expect(hasPickSnapshotDrifted({ domRevision: 5 }, { ...samePick, dom_revision: 0 })).toBe(false);
+  });
+
+  it("debounces drift refreshes by 250ms, enforces an in-flight lock, and respects 1s cooldown", async () => {
+    vi.useFakeTimers();
+    let nowMs = 10_000;
+    const pendingChanges: boolean[] = [];
+    let resolveRefresh: (() => void) | null = null;
+    const onRefresh = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveRefresh = resolve;
+        }),
+    );
+
+    const refresher = createSnapshotDriftRefresher({
+      debounceMs: 250,
+      cooldownMs: 1000,
+      now: () => nowMs,
+      onRefresh,
+      onPendingChange: (pending) => pendingChanges.push(pending),
+    });
+
+    // Rapid drift signals coalesce into one 250ms debounced refresh.
+    refresher.notifyDrift();
+    expect(refresher.isPending()).toBe(true);
+    vi.advanceTimersByTime(150);
+    nowMs += 150;
+    refresher.notifyDrift();
+    vi.advanceTimersByTime(249);
+    nowMs += 249;
+    expect(onRefresh).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1);
+    nowMs += 1;
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(refresher.isPending()).toBe(false);
+
+    // Drift while a refresh is in flight is ignored by the in-flight lock.
+    refresher.notifyDrift();
+    expect(refresher.isPending()).toBe(false);
+    vi.advanceTimersByTime(500);
+    nowMs += 500;
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+
+    // Finish the first auto-refresh; the next auto-refresh must wait for the 1s cooldown.
+    resolveRefresh?.();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    refresher.notifyDrift();
+    expect(refresher.isPending()).toBe(true);
+    vi.advanceTimersByTime(999);
+    nowMs += 999;
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(1);
+    nowMs += 1;
+    expect(onRefresh).toHaveBeenCalledTimes(2);
+
+    resolveRefresh?.();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Manual refresh cancels pending auto-refresh and runs immediately.
+    refresher.notifyDrift();
+    expect(refresher.isPending()).toBe(true);
+    const manualPromise = refresher.runManual();
+    expect(refresher.isPending()).toBe(false);
+    expect(onRefresh).toHaveBeenCalledTimes(3);
+    resolveRefresh?.();
+    await manualPromise;
+
+    // Dispose cancels pending timers without firing refresh.
+    refresher.notifyDrift();
+    refresher.dispose();
+    expect(refresher.isPending()).toBe(false);
+    vi.advanceTimersByTime(2000);
+    expect(onRefresh).toHaveBeenCalledTimes(3);
+    expect(pendingChanges[0]).toBe(true);
   });
 });

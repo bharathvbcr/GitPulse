@@ -28,6 +28,7 @@ main() {
   # The PATH is printed on its own marked line and that line is selected, so a
   # banner or profile output before it (even one with no trailing newline), or
   # output from a logout file after it, is never taken for the PATH.
+  # shellcheck disable=SC2016 # $PATH must expand inside the login shell, not here.
   login_path=$("$login_shell" -lc 'printf "\n__WL_PATH__%s\n" "$PATH"' 2>/dev/null </dev/null | tr -d '\r' | sed -n 's/^__WL_PATH__//p' | tail -n 1)
   [ -n "$login_path" ] || login_path="$PATH"
   emit login_path "$login_path"
@@ -35,6 +36,7 @@ main() {
   # still find the helpers it runs (cat, sleep, rm).
   helpers_missing=''
   for helper in cat sleep rm; do
+    # shellcheck disable=SC2030 # Subshell intentionally isolates PATH for the login-PATH-only probe.
     (PATH="$login_path"; command -v "$helper" >/dev/null 2>&1) || helpers_missing="$helpers_missing${helpers_missing:+,}$helper"
   done
   if [ -z "$helpers_missing" ]; then
@@ -42,6 +44,7 @@ main() {
   else
     emit login_path_helpers "missing:$helpers_missing"
   fi
+  # shellcheck disable=SC2031 # Parent PATH is intentionally unaffected by the probe subshell above.
   PATH="$login_path:$PATH"
   export PATH
 

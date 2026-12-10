@@ -130,6 +130,7 @@ export type WorkbenchMethod ="decisions.get" | "decisions.list" | "decisions.dec
 export interface WorkbenchError {
   readonly code: string;
   message: string;
+  retryable?: boolean;
 }
 
 export const ATTENTION_TITLES = {

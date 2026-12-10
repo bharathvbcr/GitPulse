@@ -15,7 +15,10 @@
 use crate::ipc_error::CommandError;
 use std::path::Path;
 
-use markdev_html::{render_fragment, ExportOptions, FileAccess, Fragment, HTMLExportError};
+use markdev_html::{
+    render_fragment, DialectPolicy, ExportOptions, FileAccess, Fragment, HTMLExportError,
+    SyntaxExtensions,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::git_cli::{sandbox_join_entry, validate_repo};
@@ -132,9 +135,19 @@ fn resolve_note_root(repo_path: &str) -> Result<std::path::PathBuf, CommandError
 
 /// `files` is the repository root and the note's folder inside it.
 fn render_with(text: &str, files: Option<(&Path, &Path)>) -> Result<Fragment, HTMLExportError> {
-    let (vault_root, asset_base, file_access) = match files {
-        Some((repo, folder)) => (Some(repo), Some(folder), FileAccess::Vault),
-        None => (None, None, FileAccess::None),
+    let (vault_root, asset_base, file_access, dialect_policy) = match files {
+        Some((repo, folder)) => (
+            Some(repo),
+            Some(folder),
+            FileAccess::Vault,
+            DialectPolicy::AutoDetectVault,
+        ),
+        None => (
+            None,
+            None,
+            FileAccess::None,
+            DialectPolicy::Explicit(SyntaxExtensions::strict_gfm()),
+        ),
     };
     render_fragment(
         text,
@@ -142,6 +155,7 @@ fn render_with(text: &str, files: Option<(&Path, &Path)>) -> Result<Fragment, HT
             asset_base,
             vault_root,
             file_access,
+            dialect_policy,
             // Repository Markdown is untrusted and the app's CSP admits https
             // images, so a loaded remote picture is a beacon the reader never
             // asked for. They render as `src="#"` with the address in
@@ -259,6 +273,49 @@ mod tests {
         assert!(
             html("a &amp; b").contains("a &amp; b") && !html("a &amp; b").contains("&amp;amp;")
         );
+    }
+
+    #[test]
+    fn math_renders_as_mathml_with_source_fallback_on_invalid_latex() {
+        let inline = html("Euler: $e^{i\\pi} + 1 = 0$");
+        assert!(inline.contains("<math"), "{inline}");
+        assert!(inline.contains("</math>"), "{inline}");
+
+        let display = html("$$\n\\frac{1}{3}\n$$");
+        assert!(display.contains("<math"), "{display}");
+        assert!(display.contains("<mfrac>"), "{display}");
+
+        let fence = html("```math\nx^2 + y^2 = z^2\n```");
+        assert!(fence.contains("<math"), "{fence}");
+
+        let invalid = html("$\\definitelyNotARealMacro{x}$");
+        assert!(invalid.contains("math-source"), "{invalid}");
+        assert!(!invalid.contains("<math"), "{invalid}");
+    }
+
+    #[test]
+    fn fenced_code_blocks_emit_syntax_highlight_spans() {
+        let rust = html("```rust\nfn main() {\n    let x = \"hi\";\n}\n```");
+        assert!(
+            rust.contains("<pre><code class=\"language-rust\">"),
+            "{rust}"
+        );
+        assert!(
+            rust.contains("<span class=\"hl-keyword\">fn</span>"),
+            "{rust}"
+        );
+        assert!(
+            rust.contains("<span class=\"hl-string\">&quot;hi&quot;</span>"),
+            "{rust}"
+        );
+
+        let ts = html("```ts\ninterface Item { id: number }\n```");
+        assert!(ts.contains("<pre><code class=\"language-ts\">"), "{ts}");
+        assert!(
+            ts.contains("<span class=\"hl-keyword\">interface</span>"),
+            "{ts}"
+        );
+        assert!(ts.contains("<span class=\"hl-type\">Item</span>"), "{ts}");
     }
 
     #[test]
@@ -500,6 +557,96 @@ mod tests {
         assert!(render("x", Some((folder_str, "../outside.md"))).is_err());
     }
 
+    #[test]
+    fn commit_messages_and_plain_repos_render_as_strict_gfm() {
+        let source = "\
+Keep %%text%% and ^block-id and ^[inline] and #tag and ==hi== and [[Wiki]].
+
+- [x] done
+- [/] custom
+
+![caption|300](img.png)
+
+> [!NOTE]
+> GFM alert.
+
+> [!FAQ]- Question
+> Not an Obsidian vault.
+";
+        // Non-file render (e.g. commit message / PR description) uses strict GFM.
+        let commit_html = html(source);
+        assert!(commit_html.contains("%%text%%"), "{commit_html}");
+        assert!(commit_html.contains("^block-id"), "{commit_html}");
+        assert!(commit_html.contains("^[inline]"), "{commit_html}");
+        assert!(commit_html.contains("#tag"), "{commit_html}");
+        assert!(!commit_html.contains("class=\"tag\""), "{commit_html}");
+        assert!(commit_html.contains("==hi=="), "{commit_html}");
+        assert!(!commit_html.contains("<mark>"), "{commit_html}");
+        assert!(commit_html.contains("[[Wiki]]"), "{commit_html}");
+        assert!(commit_html.contains("[/] custom"), "{commit_html}");
+        assert!(!commit_html.contains("data-task=\"/\""), "{commit_html}");
+        assert!(commit_html.contains("alt=\"caption|300\""), "{commit_html}");
+        assert!(!commit_html.contains("width=\"300\""), "{commit_html}");
+        assert!(
+            commit_html.contains("data-callout=\"note\""),
+            "{commit_html}"
+        );
+        assert!(!commit_html.contains("<details"), "{commit_html}");
+
+        // Plain Git repository (even when nested inside a parent containing `.obsidian`)
+        // does not climb above its root and stays strict GFM.
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".obsidian")).unwrap();
+        let repo = root.path().join("plain-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), source).unwrap();
+
+        let repo_html = render(source, Some((repo.to_str().unwrap(), "README.md")))
+            .unwrap()
+            .html;
+        assert!(repo_html.contains("%%text%%"), "{repo_html}");
+        assert!(repo_html.contains("^block-id"), "{repo_html}");
+        assert!(repo_html.contains("^[inline]"), "{repo_html}");
+        assert!(!repo_html.contains("<mark>"), "{repo_html}");
+        assert!(!repo_html.contains("class=\"tag\""), "{repo_html}");
+        assert!(repo_html.contains("[[Wiki]]"), "{repo_html}");
+        assert!(!repo_html.contains("<details"), "{repo_html}");
+    }
+
+    #[test]
+    fn registered_folder_with_obsidian_dir_enables_obsidian_extensions() {
+        let root = tempfile::tempdir().unwrap();
+        let vault = root.path().join("my-vault");
+        std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+        std::fs::write(vault.join("Note.md"), "# Note\n").unwrap();
+        let vault_str = vault.to_str().unwrap();
+
+        let _ = crate::engine::folder_browse::list_folder_files(vault_str).unwrap();
+        let source = "\
+Visible %%hidden%% ==hi== #topic [[Other]] ^blk
+
+- [/] wip
+
+> [!FAQ]- Why?
+> Because `.obsidian` is present.
+";
+        let rendered = render(source, Some((vault_str, "Note.md"))).unwrap().html;
+        assert!(!rendered.contains("%%hidden%%"), "{rendered}");
+        assert!(rendered.contains("<mark>hi</mark>"), "{rendered}");
+        assert!(
+            rendered.contains("<span class=\"tag\">#topic</span>"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("href=\"Other.md\""), "{rendered}");
+        assert!(rendered.contains("id=\"^blk\""), "{rendered}");
+        assert!(rendered.contains("data-task=\"/\""), "{rendered}");
+        assert!(
+            rendered.contains("<details class=\"callout\" data-callout=\"question\""),
+            "{rendered}"
+        );
+    }
+
     /// `harness/markdown.html` drives the viewer with this command's answer
     /// for a kitchen-sink note. A hand-written copy of that answer would drift
     /// from the renderer silently, and the harness would then pass against
@@ -522,5 +669,57 @@ mod tests {
             "harness/markdownRender.fixture.json is not what render() returns for \
              harness/markdown-kitchen-sink.md; rerun this test with GITPULSE_BLESS_FIXTURES=1"
         );
+    }
+
+    #[test]
+    fn mermaid_diagrams_render_as_sanitized_inline_svg_with_fallback() {
+        let md = r#"```mermaid
+sequenceDiagram
+  participant Author
+  participant Waylode
+  Author->>Waylode: Open README
+  Waylode-->>Author: Inline SVG
+```
+
+```mermaid
+erDiagram
+  Document ||--o{ Diagram : contains
+  Document {
+    string id PK
+  }
+```
+
+```mermaid
+gantt
+  section Broken
+  MissingColonTask
+```
+"#;
+        let rendered = render(md, None).unwrap();
+        assert!(rendered
+            .html
+            .contains("<figure class=\"mermaid-diagram\" data-mermaid-kind=\"sequence\">"));
+        assert!(rendered
+            .html
+            .contains("<figure class=\"mermaid-diagram\" data-mermaid-kind=\"er\">"));
+        assert_eq!(
+            rendered
+                .html
+                .matches("<svg xmlns=\"http://www.w3.org/2000/svg\"")
+                .count(),
+            2
+        );
+        assert_eq!(
+            rendered
+                .html
+                .matches("<details class=\"mermaid-source\">")
+                .count(),
+            2
+        );
+        assert_eq!(
+            rendered.html.matches("class=\"mermaid-fallback\"").count(),
+            1
+        );
+        assert!(!rendered.html.to_ascii_lowercase().contains("<script"));
     }
 }

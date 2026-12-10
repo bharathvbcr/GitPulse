@@ -29,6 +29,7 @@ import {
   mergeActionEntries,
   type AgentActionEntry,
 } from "../agents/activity";
+import type { PreReviewResult, PreReviewTarget } from "../diff/preReview";
 
 /**
  * A policy decision from the MANVI harness.
@@ -1326,6 +1327,21 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
         invokeFn<AiGeneration>("cmd_ai_coverage_report", {
           repoPath,
           report,
+          baseUrl: preferred?.base_url ?? null,
+          model: preferred?.model ?? null,
+        }),
+      );
+    },
+
+    /** Runs an on-demand structured AI pre-review over a diff target. */
+    preReview: async (
+      repoPath: string,
+      target: PreReviewTarget,
+    ): Promise<PreReviewResult> => {
+      return withEndpointConsent((preferred) =>
+        invokeFn<PreReviewResult>("cmd_ai_pre_review", {
+          repoPath,
+          target,
           baseUrl: preferred?.base_url ?? null,
           model: preferred?.model ?? null,
         }),

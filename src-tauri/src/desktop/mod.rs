@@ -555,9 +555,21 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
         | instance::Request::AwakeStatus { .. }
         | instance::Request::AwakeSession { .. } => {}
         // An agent's `gitpulse_browser_open`. The window opens the repository
-        // and its dock's browser tab (`browseRequests.ts`); the request was
-        // validated (absolute repository, loopback URL) before it got here.
+        // and its dock's browser tab (`browseRequests.ts`); re-validate trust
+        // and registered worktree membership here so forwarded requests always
+        // bind to a verified canonical worktree.
         instance::Request::Browse { repo, url } => {
+            let repo = match crate::repository_trust::authorize_registered_worktree(&repo) {
+                Ok(auth) => auth.worktree_root.to_string_lossy().into_owned(),
+                Err(error) => {
+                    log::warn!(
+                        target: "browser",
+                        "Refused forwarded browser request for unauthorized worktree {repo}: {}",
+                        error.message()
+                    );
+                    return;
+                }
+            };
             if should_queue_for_main(&handle) {
                 handle
                     .state::<DesktopState>()
@@ -732,6 +744,8 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
         branch,
         prompt,
         task_id,
+        caller_token,
+        external_caller_id,
         ..
     } = request
     else {
@@ -765,10 +779,25 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or("managed teardown requires run_id")?;
+        let terminals = app
+            .try_state::<crate::terminal::TerminalSessions>()
+            .ok_or("terminal sessions state is unavailable")?;
         let wb = app
             .try_state::<crate::workbench::WorkbenchState>()
             .map(|s| s.inner().clone())
             .ok_or("workbench state is unavailable")?;
+        let row = wb
+            .request("runs.get", &serde_json::json!({ "id": run_id }).to_string())
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        crate::terminal::orchestrate::authorize_managed_run_teardown(
+            terminals.inner(),
+            repo,
+            run_id,
+            &row["item"],
+            branch.as_deref(),
+            caller_token.as_deref(),
+            external_caller_id.as_deref(),
+        )?;
         wb.request(
             "runs.stop_managed",
             &serde_json::json!({ "id": run_id }).to_string(),
@@ -801,6 +830,8 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             repo,
             target_sid,
             branch.as_deref(),
+            caller_token.as_deref(),
+            external_caller_id.as_deref(),
             force_busy,
         );
     }
@@ -817,6 +848,8 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             &ui,
             repo,
             branch.as_deref(),
+            caller_token.as_deref(),
+            external_caller_id.as_deref(),
             force_busy,
             dry_run,
         );
@@ -2490,6 +2523,8 @@ mod tests {
                 branch: None,
                 prompt: None,
                 task_id: None,
+                caller_token: None,
+                external_caller_id: None,
             };
             let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
             assert_eq!(
@@ -2818,6 +2853,8 @@ mod tests {
             branch: None,
             prompt: None,
             task_id: None,
+            caller_token: None,
+            external_caller_id: None,
         };
         let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
         assert_eq!(ans["delivery_outcome"], "awaiting_banner_confirm", "{ans}");

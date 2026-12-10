@@ -37,7 +37,7 @@
         "default-src": "'self'",
         "script-src": "'self'",
         "style-src": "'self' 'unsafe-inline'",
-        "img-src": "'self' data: blob: https:",
+        "img-src": "'self' data: blob:",
         "media-src": "'self' blob:",
         "font-src": "'self' data:",
         "connect-src": "'self' ipc: http://ipc.localhost",
@@ -48,7 +48,7 @@
         "default-src": "'self' http://localhost:5173 http://127.0.0.1:5173",
         "script-src": "'self' http://localhost:5173 http://127.0.0.1:5173",
         "style-src": "'self' 'unsafe-inline'",
-        "img-src": "'self' data: blob: https:",
+        "img-src": "'self' data: blob:",
         "media-src": "'self' blob:",
         "font-src": "'self' data:",
         "connect-src": "'self' ipc: http://ipc.localhost ws://localhost:5173 ws://127.0.0.1:5173",
@@ -60,6 +60,8 @@
   "bundle": {
     "active": true,
     "macOS": {
+      "bundleVersion": "0.2.0.2",
+      "hardenedRuntime": true,
       "signingIdentity": "-"
     },
     "windows": {
@@ -76,6 +78,7 @@
       "dmg",
       "deb",
       "appimage",
+      "rpm",
       "nsis",
       "msi"
     ],

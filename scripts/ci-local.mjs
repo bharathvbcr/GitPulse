@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * Run the local gates (`--list` prints them) on this machine, without letting
- * one failure hide the rest. It is not all of CI: `bun audit`, `cargo deny`, the
- * Go jobs and the scheduled workflows run only there.
+ * one failure hide the rest. It is not all of CI: `bun audit`, `cargo deny`,
+ * desktop E2E and the scheduled workflows run only there.
  *
  * `ci:local` used to be a single `&&` chain. That is the one shape
  * `.github/workflows/ci.yml` deliberately refuses: every step there carries
@@ -80,6 +80,8 @@ const WORKTREE_MANIFEST = "crates/waylode-worktree/Cargo.toml";
 const GATE_PROXY_MANIFEST = "crates/waylode-gate-proxy/Cargo.toml";
 // A path crate under src-tauri/crates with its own Cargo.lock and target dir; not a src-tauri member.
 const VT_MANIFEST = "src-tauri/crates/waylode-vt/Cargo.toml";
+// Standalone path crate under src-tauri/crates with its own Cargo.lock and target dir (mobile FFI).
+const PROTOCOL_MANIFEST = "src-tauri/crates/waylode-protocol/Cargo.toml";
 
 /**
  * The gates, in the order CI runs them.
@@ -112,8 +114,9 @@ const VT_MANIFEST = "src-tauri/crates/waylode-vt/Cargo.toml";
  * @typedef {{ kind: "cargo-llvm-cov", manifest: string }} Scratch
  * @typedef {{
  *   id: string, name: string, program: string, args: string[],
- *   covers?: string[], onlyOn?: NodeJS.Platform, local?: boolean, why?: string,
- *   produces?: string[], reads?: string[], scratch?: Scratch[],
+ *   covers?: string[], onlyOn?: NodeJS.Platform, skipOn?: NodeJS.Platform | NodeJS.Platform[],
+ *   local?: boolean, why?: string,
+ *   produces?: string[], reads?: string[], scratch?: Scratch[], expectStdout?: string,
  * }} Gate
  * @type {Gate[]}
  */
@@ -140,6 +143,13 @@ export const GATES = [
     program: "bun",
     args: ["run", "check:workflows"],
     covers: ["./actionlint -color"],
+  },
+  {
+    id: "shell-lint",
+    name: "Shell script lint (shellcheck)",
+    program: "bun",
+    args: ["run", "check:shell"],
+    covers: ["bun run check:shell"],
   },
   {
     // ci.yml's fixture-authors job checks the pushed range; here it checks what
@@ -182,13 +192,13 @@ export const GATES = [
     // docs/design/UI_RULES.md section 1, mechanically. --strict fails on any violation
     // outside the allow-list in scripts/design-lint.config.json (brand art, each with a
     // reason) and on a count that rose over the baseline; allowed and deferred hits are
-    // still printed. CI does not run it yet, so it is exempt from the coverage contract.
+    // still printed. Enforced in ci.yml's Design Lint job and release.yml's tests-frontend job.
     id: "design-lint",
     name: "Design lint (UI_RULES section 1)",
     program: "bun",
     args: ["run", "design:gate"],
-    local: true,
-    why: "the ratchet-and-allow-list gate for the design rules; ci.yml does not run it",
+    covers: ["bun run design:gate"],
+    why: "the ratchet-and-allow-list gate for the design rules; enforced in ci.yml and release.yml",
   },
   {
     id: "svelte-check",
@@ -236,6 +246,53 @@ export const GATES = [
     program: "bun",
     args: ["run", "build"],
     covers: ["bun run build"],
+  },
+  {
+    id: "waylode-core-typecheck",
+    name: "Core package typecheck (waylode-core)",
+    program: "bun",
+    args: ["--cwd", "packages/waylode-core", "typecheck"],
+    covers: ["bun --cwd packages/waylode-core typecheck"],
+  },
+  {
+    id: "waylode-core-tests",
+    name: "Core package tests (waylode-core)",
+    program: "bun",
+    args: ["--cwd", "packages/waylode-core", "test"],
+    covers: ["bun --cwd packages/waylode-core test"],
+  },
+  {
+    id: "mobile-typecheck",
+    name: "Mobile app typecheck (apps/mobile)",
+    program: "bun",
+    args: ["--cwd", "apps/mobile", "typecheck"],
+    covers: ["bun --cwd apps/mobile typecheck"],
+  },
+  {
+    id: "mobile-tests",
+    name: "Mobile app tests (apps/mobile)",
+    program: "bun",
+    args: ["--cwd", "apps/mobile", "test"],
+    covers: ["bun --cwd apps/mobile test"],
+  },
+  {
+    id: "e2e-portable",
+    name: "E2E portable suites (tier2-tier5)",
+    program: "bun",
+    args: [
+      "x",
+      "vitest",
+      "run",
+      "--config",
+      "vitest.e2e.config.ts",
+      "tests/e2e/tier2-boundary-corner.test.ts",
+      "tests/e2e/tier3-cross-feature.test.ts",
+      "tests/e2e/tier4-application-scenarios.test.ts",
+      "tests/e2e/tier5-adversarial-hardening.test.ts",
+    ],
+    covers: [
+      "bun x vitest run --config vitest.e2e.config.ts tests/e2e/tier2-boundary-corner.test.ts tests/e2e/tier3-cross-feature.test.ts tests/e2e/tier4-application-scenarios.test.ts tests/e2e/tier5-adversarial-hardening.test.ts",
+    ],
   },
   {
     id: "cargo-fmt",
@@ -290,11 +347,41 @@ export const GATES = [
     covers: [
       `cargo nextest run --manifest-path ${CARGO_MANIFEST} --locked --profile ci --no-fail-fast --partition hash:\${{ matrix.shard }}/3`,
       `cargo nextest run --manifest-path ${CARGO_MANIFEST} --locked --profile ci --no-fail-fast --partition hash:\${{ matrix.shard }}/4`,
-      `cargo test --manifest-path ${CARGO_MANIFEST} --locked --no-fail-fast -- --nocapture --test-threads=1`,
     ],
     produces: ["lcov.info"],
     scratch: [{ kind: "cargo-llvm-cov", manifest: CARGO_MANIFEST }],
-    why: "ci.yml runs the suite across all three OSes as serial nextest shards (3 on Linux/macOS, 4 on Windows), while release.yml preflight, coverage.yml, and test-parallel.yml run in-process cargo test / cargo llvm-cov; here every test is its own process, four at a time. Instrumented on an 18-core Mac (2026-11-04, runs interleaved nextest, cargo test, nextest): 908 s and 813 s against 4,300 s, line coverage 90.5% both ways. What this cannot see, in-process CI suites still do: a test that fails only beside another in the same process, and the doctests",
+    why: "ci.yml (3 shards on Linux/macOS, 4 on Windows) and release.yml (3 Linux shards) run the suite as serial nextest shards, while coverage.yml and test-parallel.yml run in-process cargo test / cargo llvm-cov; here every test is its own process, four at a time. Instrumented on an 18-core Mac (2026-11-04, runs interleaved nextest, cargo test, nextest): 908 s and 813 s against 4,300 s, line coverage 90.5% both ways. What this cannot see, in-process CI suites still do: a test that fails only beside another in the same process (doctests run in the separate cargo-doctests gate)",
+  },
+  {
+    id: "cargo-doctests",
+    name: "Rust doctests",
+    program: "cargo",
+    args: ["test", "--manifest-path", CARGO_MANIFEST, "--locked", "--doc", "--", "--test-threads=1"],
+    covers: [`cargo test --manifest-path ${CARGO_MANIFEST} --locked --doc -- --test-threads=1`],
+    why: "nextest does not run doctests; CI runs them separately on all three OSes",
+  },
+  {
+    id: "cargo-descriptor-inheritance",
+    name: "Rust descriptor-inheritance test",
+    program: "cargo",
+    args: [
+      "test",
+      "--manifest-path",
+      CARGO_MANIFEST,
+      "--locked",
+      "--lib",
+      "--",
+      "--ignored",
+      "--exact",
+      "procguard::tests::concurrent_spawns_never_inherit_a_siblings_descriptors",
+      "--test-threads=1",
+    ],
+    covers: [
+      `cargo test --manifest-path ${CARGO_MANIFEST} --locked --lib -- --ignored --exact procguard::tests::concurrent_spawns_never_inherit_a_siblings_descriptors --test-threads=1`,
+    ],
+    skipOn: "win32",
+    expectStdout: "test result: ok. 1 passed",
+    why: "Unix-only #[ignore]d burst test; asserts 1 passed so a rename cannot pass with zero tests run",
   },
   {
     id: "worktree-fmt",
@@ -359,6 +446,43 @@ export const GATES = [
     args: ["test", "--manifest-path", VT_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
     covers: [`cargo test --manifest-path ${VT_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
     why: "the forwarding contract reads vte's source from the cargo registry, so it needs the crate's dependencies fetched; CI and a normal local build have them",
+  },
+  {
+    id: "go-vet-test",
+    name: "Go vet and test (without engine)",
+    program: "node",
+    args: ["scripts/gusset-check.mjs", "--vet-and-test"],
+    covers: ["go vet ./...", "go test -count=1 ./..."],
+    why: "uses gusset-check's sibling discovery and temporary go.work; exits 2 when DevCouncil or gusset checkouts are absent",
+  },
+  {
+    id: "go-gusset-vet-test",
+    name: "Go vet and race test (with engine)",
+    program: "node",
+    args: ["scripts/gusset-check.mjs", "--vet-and-test", "--gusset"],
+    covers: ["go vet -tags gusset ./...", "go test -race -tags gusset -count=1 ./..."],
+    why: "uses gusset-check's sibling discovery, temporary go.work, and cgo-env.sh; exits 2 when DevCouncil or gusset checkouts are absent",
+  },
+  {
+    id: "protocol-fmt",
+    name: "Protocol crate format check",
+    program: "cargo",
+    args: ["fmt", "--manifest-path", PROTOCOL_MANIFEST, "--", "--check"],
+    covers: [`cargo fmt --manifest-path ${PROTOCOL_MANIFEST} -- --check`],
+  },
+  {
+    id: "protocol-clippy",
+    name: "Protocol crate lint (clippy)",
+    program: "cargo",
+    args: ["clippy", "--manifest-path", PROTOCOL_MANIFEST, "--locked", "--all-targets", "--", "-D", "warnings"],
+    covers: [`cargo clippy --manifest-path ${PROTOCOL_MANIFEST} --locked --all-targets -- -D warnings`],
+  },
+  {
+    id: "protocol-tests",
+    name: "Protocol crate tests",
+    program: "cargo",
+    args: ["test", "--manifest-path", PROTOCOL_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
+    covers: [`cargo test --manifest-path ${PROTOCOL_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
   },
   {
     // ci.yml's Gusset engine job. It needs DevCouncil and gusset checked out
@@ -507,24 +631,53 @@ export function skipReason(gate, platform) {
   if (gate.onlyOn && gate.onlyOn !== platform) {
     return `needs ${gate.onlyOn}, this host is ${platform}`;
   }
+  if (gate.skipOn && (Array.isArray(gate.skipOn) ? gate.skipOn.includes(platform) : gate.skipOn === platform)) {
+    return `skipped on ${platform}`;
+  }
   return null;
+}
+
+/**
+ * Evaluate a completed process result against a gate's expectations.
+ *
+ * @param {Gate} gate
+ * @param {{ error?: Error, status: number | null, stdout?: string | null }} result
+ * @param {number} ms
+ * @returns {GateResult}
+ */
+export function evaluateGateResult(gate, result, ms) {
+  if (result.error) {
+    return { ok: false, detail: result.error.message, ms, exitCode: null };
+  }
+  if (result.status !== 0) {
+    return { ok: false, detail: `exit ${result.status}`, ms, exitCode: result.status };
+  }
+  if (gate.expectStdout && !(result.stdout ?? "").includes(gate.expectStdout)) {
+    return {
+      ok: false,
+      detail: `missing expected output: ${gate.expectStdout}`,
+      ms,
+      exitCode: result.status,
+    };
+  }
+  return { ok: true, detail: `exit ${result.status}`, ms, exitCode: result.status };
 }
 
 /** @param {Gate} gate */
 function runGate(gate) {
   const started = Date.now();
+  const captureStdout = Boolean(gate.expectStdout);
   const result = spawnSync(gate.program, gate.args, {
     cwd: REPO_ROOT,
-    stdio: "inherit",
+    stdio: captureStdout ? ["ignore", "pipe", "pipe"] : "inherit",
     encoding: "utf8",
     shell: process.platform === "win32",
   });
-  return {
-    ok: !result.error && result.status === 0,
-    detail: result.error ? result.error.message : `exit ${result.status}`,
-    ms: Date.now() - started,
-    exitCode: result.error ? null : result.status,
-  };
+  if (captureStdout) {
+    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+  }
+  return evaluateGateResult(gate, result, Date.now() - started);
 }
 
 /**

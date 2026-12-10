@@ -372,7 +372,7 @@ fn every_indexed_filter_is_served_by_its_index_and_the_rest_walk_the_key_to_thei
             limit: 5,
             ..EventQuery::default()
         }
-        .sql(6, SincePlan::Planner);
+        .sql(6, SincePlan::Planner, true);
         assert!(sql.contains("ORDER BY id DESC LIMIT ?"), "{sql}");
         Ok(())
     })
@@ -579,6 +579,103 @@ fn bench_append_cost_by_index() {
             best[index].as_secs_f64() / base
         );
     }
+}
+
+#[test]
+fn usage_events_query_uses_composite_index_and_falls_back_when_absent() {
+    let (_dir, repo) = repo_dir();
+    fill(&repo, 2_000);
+    with_conn(&repo, |conn| {
+        let plan =
+            explain_usage_events_query(conn, "2026-01-01T00:00:00", "2026-02-01T00:00:00", 500_000);
+        let text = plan.join(" | ");
+        assert!(
+            text.contains("idx_events_action_ts"),
+            "expected idx_events_action_ts in query plan: {text}"
+        );
+        assert!(
+            plan.iter()
+                .all(|step| !step.starts_with("SCAN") && !step.contains("TEMP B-TREE")),
+            "usage query must not full-scan events or build a temp B-tree: {text}"
+        );
+        // Dropping the composite index simulates a read-only open on an older
+        // ledger that has not yet run a writable open; query must still succeed.
+        conn.execute_batch("DROP INDEX idx_events_action_ts;")
+            .map_err(|e| LedgerError::new("t", e.to_string()))?;
+        let fallback_plan =
+            explain_usage_events_query(conn, "2026-01-01T00:00:00", "2026-02-01T00:00:00", 500_000);
+        assert!(
+            !fallback_plan.is_empty(),
+            "fallback query plan should succeed without idx_events_action_ts"
+        );
+        Ok(())
+    })
+    .unwrap();
+
+    // Read-only streaming call works even without idx_events_action_ts.
+    let mut visited = 0usize;
+    let res = visit_readonly_usage_events(
+        &repo,
+        "2026-01-01T00:00:00",
+        "2026-02-01T00:00:00",
+        500_000,
+        |_| visited += 1,
+    )
+    .unwrap();
+    assert_eq!(res, Some(0));
+    assert_eq!(visited, 0);
+}
+
+#[test]
+fn visit_readonly_usage_events_handles_uninitialised_empty_and_foreign_repo() {
+    // 1. Uninitialised repository returns Ok(None).
+    let (_uninit_dir, uninit_repo) = repo_dir();
+    let res = visit_readonly_usage_events(
+        &uninit_repo,
+        "2026-01-01T00:00:00",
+        "2026-02-01T00:00:00",
+        100,
+        |_| panic!("visitor must not be called for uninitialised ledger"),
+    )
+    .unwrap();
+    assert_eq!(res, None);
+
+    // 2. Existing SQLite file without an `events` table returns Ok(None).
+    let (_empty_dir, empty_repo) = repo_dir();
+    let db_path = ledger_path(&empty_repo);
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    drop(Connection::open(&db_path).unwrap());
+    let res = visit_readonly_usage_events(
+        &empty_repo,
+        "2026-01-01T00:00:00",
+        "2026-02-01T00:00:00",
+        100,
+        |_| panic!("visitor must not be called when events table is missing"),
+    )
+    .unwrap();
+    assert_eq!(res, None);
+
+    // 3. Row attributed to a foreign repository returns repository_mismatch.
+    let (_foreign_dir, foreign_repo) = repo_dir();
+    with_conn(&foreign_repo, |conn| {
+        conn.execute(
+            "INSERT INTO events (ulid, ts_utc, repo_path, actor_kind, action, outcome, detail_json)
+             VALUES ('01F00000000000000000000001', '2026-01-15T00:00:00.000Z', '/some/other/repo', 'agent', 'session.usage', 'ok', '{}')",
+            [],
+        )
+        .map_err(|e| LedgerError::new("t", e.to_string()))?;
+        Ok(())
+    })
+    .unwrap();
+    let err = visit_readonly_usage_events(
+        &foreign_repo,
+        "2026-01-01T00:00:00",
+        "2026-02-01T00:00:00",
+        100,
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "repository_mismatch");
 }
 
 #[path = "adversarial_tests.rs"]

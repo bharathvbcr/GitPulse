@@ -94,7 +94,7 @@ else
   probe_rc=$?
   if [ "$probe_rc" -eq 124 ] || [ "$probe_rc" -eq 137 ]; then
     NOTE="$mcp_label did not answer a read-only probe within ${PROBE_TIMEOUT}s: treat the waylode_* tools as UNAVAILABLE and say so."
-  elif [ "$probe_rc" -ne 0 ] && printf '%s' "$probe_out" | grep -Eq 'REPOSITORY_TRUST_REQUIRED|untrusted_repository'; then
+  elif [ "$probe_rc" -ne 0 ] && grep -Eq 'REPOSITORY_TRUST_REQUIRED|untrusted_repository' <<< "$probe_out"; then
     NOTE="$mcp_label refuses this repository (REPOSITORY_TRUST_REQUIRED), so the waylode_* tools that need trust will not answer. Trusting it is the person's step, in their own terminal on this host: \`waylode-mcp trust <path>\`. You must never run \`waylode-mcp trust\` yourself; ask the person, and do not retry."
   elif [ "$probe_rc" -eq 4 ]; then
     NOTE="$mcp_label did not answer a read-only probe within its own 15s deadline: treat the waylode_* tools as UNAVAILABLE and say so."

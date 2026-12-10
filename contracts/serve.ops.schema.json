@@ -9,6 +9,7 @@
       "chat.settle",
       "hello",
       "local.scan",
+      "policy.bundle.verify_and_apply",
       "policy.check.command",
       "policy.check.file"
     ],
@@ -97,6 +98,99 @@
       "work.workspaces.list",
       "work.workspaces.put"
     ]
+  },
+  "unknown_request_fields": {
+    "capability.probe": "ignore",
+    "chat.forget": "ignore",
+    "chat.prepare": "ignore",
+    "chat.settle": "ignore",
+    "devmap.query": "ignore",
+    "devmap.status": "reject",
+    "harness.resolve": "reject",
+    "hello": "ignore",
+    "local.scan": "ignore",
+    "policy.check.command": "ignore",
+    "policy.check.file": "ignore",
+    "serve.status": "ignore",
+    "serve.stop_all": "reject",
+    "serve.takeover": "ignore",
+    "work.assist.complete": "reject",
+    "work.attention.get": "reject",
+    "work.attention.list": "reject",
+    "work.attention.update": "reject",
+    "work.automation.get": "reject",
+    "work.automation.list": "reject",
+    "work.automation.prepare": "reject",
+    "work.automation.put": "reject",
+    "work.decisions.claim": "reject",
+    "work.decisions.create": "reject",
+    "work.decisions.decide": "reject",
+    "work.decisions.get": "reject",
+    "work.decisions.list": "reject",
+    "work.decisions.resolve": "reject",
+    "work.enhancements.accept": "reject",
+    "work.enhancements.claim": "reject",
+    "work.enhancements.complete": "reject",
+    "work.enhancements.configuration": "reject",
+    "work.enhancements.create": "reject",
+    "work.enhancements.dismiss": "reject",
+    "work.enhancements.generate": "reject",
+    "work.enhancements.get": "reject",
+    "work.enhancements.list": "reject",
+    "work.enhancements.recover": "reject",
+    "work.enhancements.refine": "reject",
+    "work.enhancements.revise": "reject",
+    "work.enhancements.undo": "reject",
+    "work.enhancements.wake": "reject",
+    "work.enhancements.worker": "reject",
+    "work.events.list": "reject",
+    "work.items.brief.get": "reject",
+    "work.items.delete": "reject",
+    "work.items.get": "reject",
+    "work.items.history": "reject",
+    "work.items.list": "reject",
+    "work.items.put": "reject",
+    "work.items.restore": "reject",
+    "work.notifications.ack": "reject",
+    "work.notifications.activate": "reject",
+    "work.notifications.activations.list": "reject",
+    "work.notifications.claim": "reject",
+    "work.notifications.delivery.get": "reject",
+    "work.notifications.finish": "reject",
+    "work.notifications.pending.list": "reject",
+    "work.notifications.settings.get": "reject",
+    "work.notifications.settings.put": "reject",
+    "work.repositories.get": "reject",
+    "work.repositories.list": "reject",
+    "work.repositories.put": "reject",
+    "work.repositories.relink": "reject",
+    "work.runs.cancel": "reject",
+    "work.runs.claim": "reject",
+    "work.runs.finish": "reject",
+    "work.runs.get": "reject",
+    "work.runs.list": "reject",
+    "work.runs.managed.activate": "reject",
+    "work.runs.managed.continue": "reject",
+    "work.runs.managed.follow": "reject",
+    "work.runs.managed.prepare": "reject",
+    "work.runs.managed.stop": "reject",
+    "work.runs.managed.wake": "ignore",
+    "work.runs.prepare": "reject",
+    "work.runs.protocol": "reject",
+    "work.runs.started": "reject",
+    "work.scan.cancel": "reject",
+    "work.scan.gaps": "reject",
+    "work.scan.get": "reject",
+    "work.store.compact": "reject",
+    "work.store.upgrade": "reject",
+    "work.tasks.organize": "reject",
+    "work.tasks.suggest": "reject",
+    "work.verify.get": "reject",
+    "work.verify.task": "reject",
+    "work.workspaces.delete": "reject",
+    "work.workspaces.get": "reject",
+    "work.workspaces.list": "reject",
+    "work.workspaces.put": "reject"
   },
   "types": {
     "AssistCompleteParams": {
@@ -193,7 +287,8 @@
         },
         "enforce_allowlist": {
           "type": "boolean",
-          "required": false
+          "required": false,
+          "nullable": true
         },
         "root": {
           "type": "string",
@@ -237,6 +332,10 @@
               "required": false
             }
           }
+        },
+        "user_initiated": {
+          "type": "boolean",
+          "required": false
         }
       }
     },
@@ -571,6 +670,14 @@
           "type": "string",
           "required": false
         },
+        "max_protocol": {
+          "type": "integer",
+          "required": false
+        },
+        "min_protocol": {
+          "type": "integer",
+          "required": false
+        },
         "protocol": {
           "type": "integer",
           "required": true
@@ -581,6 +688,26 @@
       "type": "object",
       "required": false,
       "fields": {
+        "allow_neighbors": {
+          "type": "boolean",
+          "required": true
+        },
+        "allow_same_dir": {
+          "type": "boolean",
+          "required": true
+        },
+        "canonical_errors": {
+          "type": "boolean",
+          "required": true
+        },
+        "hard_rules": {
+          "type": "boolean",
+          "required": true
+        },
+        "hard_rules_origin": {
+          "type": "string",
+          "required": false
+        },
         "managed_providers": {
           "type": "array",
           "required": false,
@@ -588,6 +715,14 @@
             "type": "string",
             "required": false
           }
+        },
+        "max_protocol": {
+          "type": "integer",
+          "required": false
+        },
+        "min_protocol": {
+          "type": "integer",
+          "required": false
         },
         "op_limits": {
           "type": "map",
@@ -1058,6 +1193,90 @@
         }
       }
     },
+    "PolicyBundleApplyResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "allowed_commands_count": {
+          "type": "integer",
+          "required": true
+        },
+        "applied": {
+          "type": "boolean",
+          "required": true
+        },
+        "bundle_id": {
+          "type": "string",
+          "required": true
+        },
+        "bundle_name": {
+          "type": "string",
+          "required": true
+        },
+        "bundle_version": {
+          "type": "string",
+          "required": true
+        },
+        "forbidden_changes_count": {
+          "type": "integer",
+          "required": true
+        },
+        "sha256": {
+          "type": "string",
+          "required": true
+        },
+        "signer_device_id": {
+          "type": "string",
+          "required": false
+        },
+        "space_id": {
+          "type": "string",
+          "required": true
+        },
+        "version": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    "PolicyBundleVerifyAndApplyParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "bundle_json": {
+          "type": "string",
+          "required": true
+        },
+        "pinned_public_key_b64": {
+          "type": "string",
+          "required": true
+        },
+        "sha256": {
+          "type": "string",
+          "required": false
+        },
+        "signature_b64": {
+          "type": "string",
+          "required": true
+        },
+        "signed_payload": {
+          "type": "string",
+          "required": false
+        },
+        "signer_device_id": {
+          "type": "string",
+          "required": false
+        },
+        "space_id": {
+          "type": "string",
+          "required": true
+        },
+        "version": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
     "PrepareParams": {
       "type": "object",
       "required": false,
@@ -1485,6 +1704,10 @@
           "type": "boolean",
           "required": true
         },
+        "hard_rules": {
+          "type": "boolean",
+          "required": true
+        },
         "idle_exit_ms": {
           "type": "integer",
           "required": true
@@ -1555,6 +1778,10 @@
           }
         },
         "owner_id": {
+          "type": "string",
+          "required": true
+        },
+        "posture": {
           "type": "string",
           "required": true
         },

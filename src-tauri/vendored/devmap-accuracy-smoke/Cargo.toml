@@ -1,0 +1,23 @@
+[package]
+name = "devmap-accuracy-smoke"
+version = "0.2.5"
+edition = "2021"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/bharathvbcr/DevCouncil"
+description = "Compact multi-language DevMap extraction, resolution, and liveness smoke suite for downstream embedders"
+publish = false
+
+[dependencies]
+devmap-analyze = { path = "../devmap-analyze" }
+devmap-extract = { path = "../devmap-extract" }
+devmap-resolve = { path = "../devmap-resolve" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+
+[package.metadata.dist]
+dist = false

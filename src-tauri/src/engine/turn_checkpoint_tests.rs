@@ -1040,7 +1040,7 @@ fn request(root: &Path, event: &str) -> crate::desktop::instance::Request {
 /// `tools.json`.
 #[cfg(target_os = "macos")]
 fn serve_on(request: &crate::desktop::instance::Request) -> Result<serde_json::Value, String> {
-    serve_turn_checkpoint_with(request, &|| true)
+    serve_turn_checkpoint_with(request, &|_| true)
 }
 
 #[cfg(target_os = "macos")]
@@ -1050,7 +1050,7 @@ fn the_app_refuses_to_capture_when_the_setting_is_off() {
     let root = std::fs::canonicalize(dir.path()).unwrap();
     std::fs::write(root.join("new.txt"), "n\n").unwrap();
     for event in ["turn_start", "turn_end"] {
-        let reply = serve_turn_checkpoint_with(&request(&root, event), &|| false).unwrap();
+        let reply = serve_turn_checkpoint_with(&request(&root, event), &|_| false).unwrap();
         assert_eq!(reply["outcome"], "skipped", "{reply}");
         assert!(
             reply["reason"]
@@ -1077,12 +1077,12 @@ fn the_app_refuses_to_capture_when_the_setting_is_off() {
     let nowhere = tempfile::TempDir::new().unwrap();
     let nowhere_root = std::fs::canonicalize(nowhere.path()).unwrap();
     let reply =
-        serve_turn_checkpoint_with(&request(&nowhere_root, "turn_start"), &|| false).unwrap();
+        serve_turn_checkpoint_with(&request(&nowhere_root, "turn_start"), &|_| false).unwrap();
     assert_eq!(reply["outcome"], "skipped");
     assert!(reply["reason"].as_str().unwrap().contains("are off"));
 
     // The same request with the setting on is served.
-    let reply = serve_turn_checkpoint_with(&request(&root, "turn_start"), &|| true).unwrap();
+    let reply = serve_turn_checkpoint_with(&request(&root, "turn_start"), &|_| true).unwrap();
     assert_eq!(reply["outcome"], "captured", "{reply}");
 }
 
@@ -1445,4 +1445,185 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
         git_ok(&wt, &["symbolic-ref", "-q", "HEAD"]),
         "refs/heads/other"
     );
+}
+
+#[test]
+fn list_since_by_key_matches_full_list_stats_respects_watermark_and_isolates_branches() {
+    let dir = init();
+    let root = dir.path();
+    let mut rig = rig(0);
+    for i in 0..3u64 {
+        std::fs::write(root.join("tracked.txt"), format!("v{i}\nline\n")).unwrap();
+        std::fs::write(root.join(format!("f{i}.txt")), format!("c{i}\n")).unwrap();
+        rig.cfg.now_ms = 20_000_000 + i * 1_000;
+        assert_eq!(take(&dir, &rig.cfg).outcome, CaptureOutcome::Captured);
+    }
+
+    let all = list_turn_checkpoints(&path_of(&dir), 10).unwrap();
+    assert_eq!(all.entries.len(), 3);
+    let main_key = all.key.clone();
+
+    // Watermark set to the oldest checkpoint: returns the 2 newest with exact
+    // numstat parity against their true predecessors in the full window.
+    let partial =
+        list_turn_checkpoints_since_by_key(&path_of(&dir), 10, |_| Some(20_000_000)).unwrap();
+    assert_eq!(partial.entries.len(), 2);
+    assert_eq!(partial.total, 3);
+    for (got, expected) in partial.entries.iter().zip(all.entries.iter().take(2)) {
+        assert_eq!(got.id, expected.id);
+        assert_eq!(got.files, expected.files);
+        assert_eq!(got.additions, expected.additions);
+        assert_eq!(got.deletions, expected.deletions);
+        assert_eq!(got.stats_complete, expected.stats_complete);
+    }
+
+    // Watermark equal to the newest checkpoint returns an empty list.
+    let empty =
+        list_turn_checkpoints_since_by_key(&path_of(&dir), 10, |_| Some(20_002_000)).unwrap();
+    assert!(empty.entries.is_empty());
+    assert_eq!(empty.total, 3);
+
+    // Switching branches changes line.key; a newer watermark on `main` must not
+    // hide an older unindexed checkpoint on `feature`.
+    git_ok(root, &["checkout", "-q", "-b", "feature"]);
+    std::fs::write(root.join("feature.txt"), "branch\n").unwrap();
+    rig.cfg.now_ms = 15_000_000;
+    assert_eq!(take(&dir, &rig.cfg).outcome, CaptureOutcome::Captured);
+
+    let mut watermarks = std::collections::HashMap::new();
+    watermarks.insert(main_key, 20_002_000u64);
+
+    let on_feature =
+        list_turn_checkpoints_since_by_key(&path_of(&dir), 10, |key| watermarks.get(key).copied())
+            .unwrap();
+    assert_ne!(on_feature.key, all.key);
+    assert_eq!(on_feature.entries.len(), 1);
+    assert_eq!(on_feature.entries[0].id.parse::<u64>().unwrap(), 15_000_000);
+
+    watermarks.insert(on_feature.key.clone(), 15_000_000);
+    let on_feature_again =
+        list_turn_checkpoints_since_by_key(&path_of(&dir), 10, |key| watermarks.get(key).copied())
+            .unwrap();
+    assert!(on_feature_again.entries.is_empty());
+}
+
+#[test]
+fn policy_precedence_prefers_repo_override_and_applies_to_linked_worktrees() {
+    let repo_a = init();
+    let repo_b = init();
+    let wt_parent = linked(&repo_a);
+    let wt_a = wt_parent.path().join("wt");
+
+    let common_a = resolve_git_common_dir(repo_a.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let common_b = resolve_git_common_dir(repo_b.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // Global off, repo_a explicitly enabled -> repo_a & its linked worktree are on; repo_b is off.
+    let mut settings = crate::tool_config::TurnCheckpointSettings::default();
+    settings.repos.insert(common_a.clone(), true);
+    assert!(turn_checkpoint_enabled_for_cwd(repo_a.path(), &settings));
+    assert!(turn_checkpoint_enabled_for_cwd(&wt_a, &settings));
+    assert!(!turn_checkpoint_enabled_for_cwd(repo_b.path(), &settings));
+
+    // Global on, repo_b explicitly disabled -> repo_b is off; repo_a is on.
+    settings.enabled = true;
+    settings.repos.insert(common_b, false);
+    assert!(turn_checkpoint_enabled_for_cwd(repo_a.path(), &settings));
+    assert!(!turn_checkpoint_enabled_for_cwd(repo_b.path(), &settings));
+
+    // Non-repo directory falls back to global default.
+    let nowhere = tempfile::TempDir::new().unwrap();
+    assert!(turn_checkpoint_enabled_for_cwd(nowhere.path(), &settings));
+    settings.enabled = false;
+    assert!(!turn_checkpoint_enabled_for_cwd(nowhere.path(), &settings));
+}
+
+#[test]
+fn restore_turn_checkpoint_files_restores_only_selected_paths_and_validates_boundaries() {
+    let dir = init();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/a.txt"), "a-v1\n").unwrap();
+    std::fs::write(root.join("src/b.txt"), "b-v1\n").unwrap();
+    git_ok(root, &["add", "src/a.txt", "src/b.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "v1"]);
+
+    std::fs::write(root.join("src/a.txt"), "a-checkpoint\n").unwrap();
+    std::fs::write(root.join("src/b.txt"), "b-checkpoint\n").unwrap();
+    let rig = rig(5_000_000);
+    let captured = capture_turn_checkpoint(
+        root.to_str().unwrap(),
+        &CaptureRequest {
+            event: TurnEvent::TurnEnd,
+            session_id: Some("sess-sel"),
+            label: Some("checkpoint"),
+        },
+        &rig.cfg,
+    );
+    assert_eq!(captured.outcome, CaptureOutcome::Captured, "{captured:?}");
+    let cp_ref = captured.ref_name.unwrap();
+
+    std::fs::write(root.join("src/a.txt"), "a-broken\n").unwrap();
+    std::fs::write(root.join("src/b.txt"), "b-good-keep\n").unwrap();
+    std::fs::write(root.join("src/added_later.txt"), "extra\n").unwrap();
+
+    // Reject path traversal, absolute paths, .git internals, backslashes, and empty lists.
+    assert!(restore_turn_checkpoint_files(root, root, &cp_ref, &[], true).is_err());
+    for bad in [
+        "../outside.txt",
+        "src/../../outside.txt",
+        "/etc/passwd",
+        ".git/config",
+        ".GIT/HEAD",
+        "src\\a.txt",
+        "./src/a.txt",
+        "",
+    ] {
+        let err = restore_turn_checkpoint_files(root, root, &cp_ref, &[bad.to_string()], true)
+            .unwrap_err();
+        assert!(!err.is_empty(), "expected rejection for {bad:?}");
+    }
+
+    // Reject symlink escaping repository root on Unix.
+    #[cfg(unix)]
+    {
+        let outside = tempfile::TempDir::new().unwrap();
+        let outside_file = outside.path().join("secret.txt");
+        std::fs::write(&outside_file, "secret\n").unwrap();
+        std::os::unix::fs::symlink(&outside_file, root.join("escape_link")).unwrap();
+        let err =
+            restore_turn_checkpoint_files(root, root, &cp_ref, &["escape_link".to_string()], true)
+                .unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        std::fs::remove_file(root.join("escape_link")).unwrap();
+    }
+
+    // Selective restore reverts only src/a.txt and removes src/added_later.txt, preserving src/b.txt.
+    let restored = restore_turn_checkpoint_files(
+        root,
+        root,
+        &cp_ref,
+        &["src/a.txt".to_string(), "src/added_later.txt".to_string()],
+        true,
+    )
+    .expect("selective restore succeeds");
+    assert_eq!(
+        restored.restored_paths,
+        vec!["src/a.txt".to_string(), "src/added_later.txt".to_string()]
+    );
+    assert!(restored.op_snapshot_ref.starts_with("refs/gitpulse/ops/"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/a.txt")).unwrap(),
+        "a-checkpoint\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/b.txt")).unwrap(),
+        "b-good-keep\n"
+    );
+    assert!(!root.join("src/added_later.txt").exists());
 }

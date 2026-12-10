@@ -110,6 +110,7 @@ fn assert_new_shape(conn: &Connection) {
     assert!(columns(conn, "events").contains(&"occurred_at".to_string()));
     assert!(columns(conn, "events").contains(&"reflog_ordinal".to_string()));
     assert!(columns(conn, "transcript_cursors").contains(&"fingerprint".to_string()));
+    assert!(columns(conn, "transcript_cursors").contains(&"parser_state".to_string()));
     for table in NEW_TABLES {
         assert!(has_object(conn, "table", table), "missing table {table}");
     }
@@ -134,7 +135,10 @@ fn a_fresh_ledger_has_every_new_column_table_and_index() {
     let conn = open(&db).expect("a fresh ledger opens");
     assert_new_shape(&conn);
     assert_eq!(version(&db), WRITER_VERSION);
-    assert_eq!(WRITER_VERSION, 2, "exactly one bump for the five changes");
+    assert_eq!(
+        WRITER_VERSION, 3,
+        "writer generation 3 adds on-disk SHA-256 hash chain columns"
+    );
 }
 
 #[test]
@@ -747,4 +751,109 @@ fn a_current_ledger_missing_any_one_schema_object_is_repaired_on_the_next_open()
         let reopened = open(&db_path).unwrap();
         assert!(has_current_schema(&reopened).unwrap(), "{dropped:?}");
     }
+}
+
+/// An existing writer-generation-2 ledger created before `parser_state` was
+/// added upgrades automatically on open without bumping `WRITER_VERSION` and
+/// fast-paths on subsequent opens.
+#[test]
+fn writer_2_ledger_missing_parser_state_upgrades_automatically_on_open() {
+    let (_dir, repo) = repo_dir();
+    let db_path = ledger_path(&repo);
+    drop(open(&db_path).unwrap());
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE transcript_cursors;
+             CREATE TABLE transcript_cursors (
+               worktree_key TEXT NOT NULL,
+               file_key     TEXT NOT NULL,
+               byte_offset  INTEGER NOT NULL,
+               fingerprint  TEXT,
+               PRIMARY KEY (worktree_key, file_key)
+             );
+             INSERT INTO transcript_cursors (worktree_key, file_key, byte_offset, fingerprint)
+             VALUES ('w1', 'f1', 42, 'fp1');",
+        )
+        .unwrap();
+        assert!(!has_current_schema(&conn).unwrap());
+    }
+    let reopened = open(&db_path).unwrap();
+    assert!(has_current_schema(&reopened).unwrap());
+    assert!(columns(&reopened, "transcript_cursors").contains(&"parser_state".to_string()));
+    assert_eq!(version(&db_path), WRITER_VERSION);
+    let row: (i64, Option<String>, Option<String>) = reopened
+        .query_row(
+            "SELECT byte_offset, fingerprint, parser_state FROM transcript_cursors
+             WHERE worktree_key = 'w1' AND file_key = 'f1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(row, (42, Some("fp1".to_string()), None));
+}
+
+#[test]
+fn migrating_to_writer_3_chains_new_rows_and_detects_tampering() {
+    let (_dir, repo) = repo_dir();
+    let db = old_ledger(&repo);
+    {
+        let old = Connection::open(&db).unwrap();
+        old_insert(&old, "LEGACY1", None, "git.commit", Some("legacy-1"), None);
+        old_insert(&old, "LEGACY2", None, "git.commit", Some("legacy-2"), None);
+    }
+
+    // Opening migrates from writer 1 -> 2 -> 3 while keeping legacy rows readable.
+    let conn = open(&db).expect("migration to writer 3 succeeds");
+    assert_eq!(version(&db), 3);
+    assert!(columns(&conn, "events").contains(&"chain_seq".to_string()));
+    assert!(columns(&conn, "events").contains(&"prev_sha256".to_string()));
+    assert!(columns(&conn, "events").contains(&"row_sha256".to_string()));
+    drop(conn);
+
+    // Append new events after migration: they receive monotonic chain_seq and linked SHA-256 hashes.
+    append(Draft {
+        repo_path: repo.clone(),
+        action: "git.commit".into(),
+        actor_kind: Some(ActorKind::Agent),
+        actor_id: Some("agent-1".into()),
+        object: Some("refs/heads/main".into()),
+        outcome: Some(Outcome::Ok),
+        ..Default::default()
+    })
+    .expect("append e1");
+
+    append(Draft {
+        repo_path: repo.clone(),
+        action: "git.push".into(),
+        actor_kind: Some(ActorKind::Agent),
+        actor_id: Some("agent-1".into()),
+        object: Some("refs/heads/main".into()),
+        outcome: Some(Outcome::Blocked),
+        ..Default::default()
+    })
+    .expect("append e2");
+
+    let verification = verify_local_chain(&repo).expect("verify_local_chain");
+    assert!(
+        verification.valid,
+        "chain must be valid: {:?}",
+        verification
+    );
+    assert_eq!(verification.legacy_unchained_count, 2);
+    assert_eq!(verification.verified_count, 2);
+    assert_eq!(verification.head_seq, Some(2));
+    assert!(verification.genesis_event_id.is_some());
+    assert!(verification.head_sha256.is_some());
+
+    // Tamper with a chained row's outcome directly in SQLite and confirm verification fails.
+    {
+        let raw = Connection::open(&db).unwrap();
+        raw.execute("UPDATE events SET outcome = 'ok' WHERE chain_seq = 2", [])
+            .unwrap();
+    }
+    let tampered = verify_local_chain(&repo).expect("verify_local_chain after tamper");
+    assert!(!tampered.valid, "tampered row must fail verification");
+    assert!(tampered.mismatch_event_id.is_some());
+    assert!(tampered.mismatch_reason.is_some());
 }

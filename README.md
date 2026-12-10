@@ -314,7 +314,7 @@ flowchart TB
     end
 
     subgraph IPC["Tauri 2 IPC Seam"]
-        Bridge["invoke('cmd_*') — 473 Handlers<br/>Zero-Drift Pre-Commit & CI Contracts"]
+        Bridge["invoke('cmd_*') — 478 Handlers<br/>Zero-Drift Pre-Commit & CI Contracts"]
     end
 
     subgraph Backend["Rust Backend (Tauri 2 / Rayon)"]
@@ -361,14 +361,14 @@ build tools. The [contributor guide](CONTRIBUTING.md) covers setup and platform 
 ```sh
 git clone https://github.com/bharathvbcr/GitPulse.git
 cd GitPulse
-bun install --frozen-lockfile
-git config core.hooksPath .githooks
+bun install --frozen-lockfile   # installs deps and configures core.hooksPath to .githooks
 bun run tauri dev
 ```
 
 | Command | Purpose |
 | --- | --- |
 | `bun run check` | Svelte and TypeScript checks |
+| `bun run design:gate` | Strict design lint checks (`UI_RULES.md` section 1) |
 | `bun run test` | Frontend and contract tests |
 | `bun run test:tz` | Local-time frontend tests across `America/New_York`, `Pacific/Auckland`, and `Asia/Kolkata` |
 | `bun run check:ipc` | Match frontend calls to the native command registry |

@@ -378,9 +378,12 @@ export function pipedDownloads(yaml) {
  * @returns {string[]}
  */
 export function workflowPolicyFindings(dir) {
+  const missingPermissions = new Set(workflowsMissingPermissions(dir));
   return workflowFiles(dir).flatMap((name) => {
     const text = readFileSync(path.join(dir, name), "utf8");
     return [
+      ...(missingPermissions.has(name) ? [`${name}: missing workflow-level permissions block`] : []),
+      ...topLevelPermissionFindings(text).map((issue) => `${name}: ${issue}`),
       ...pipedDownloads(text).map((line) => `${name}: runs a download without checking it (${line})`),
       ...unpinnedActions(text).map((ref) => `${name}: ${ref} is not pinned to a 40-character commit SHA`),
       ...checkoutsPersistingCredentials(text).map(
@@ -388,6 +391,10 @@ export function workflowPolicyFindings(dir) {
       ),
       ...installActionsWithoutTool(text).map(
         (index) => `${name}: taiki-e/install-action #${index + 1} names no tool, so it installs nothing`,
+      ),
+      ...concurrencyFindings(text).map((issue) => `${name}: ${issue}`),
+      ...actionsWritePermissions(text).map(
+        (grant) => `${name}: ${grant} grants unnecessary Actions write access`,
       ),
     ];
   });
@@ -724,6 +731,187 @@ export function parseWorkflowYaml(text) {
 }
 
 /**
+ * Validates that any top-level `permissions:` declaration in `yaml` is strictly
+ * read-only: either `{}` or a block mapping whose values are `"read"` or
+ * `"none"`. Rejects `read-all`, `write-all`, any top-level `write` scope,
+ * non-empty flow maps, sequences, and YAML parse errors. Job-level
+ * `permissions:` overrides are left alone for publishing and analysis jobs.
+ *
+ * @param {string} yaml
+ * @returns {string[]}
+ */
+export function topLevelPermissionFindings(yaml) {
+  /** @type {YamlNode} */
+  let root;
+  try {
+    root = parseWorkflowYaml(yaml);
+  } catch (error) {
+    if (!(error instanceof YamlError)) throw error;
+    return [`cannot be parsed (${error.message}); top-level permissions could not be validated`];
+  }
+  if (!(root instanceof Map)) {
+    return ["workflow root must be a YAML mapping; top-level permissions could not be validated"];
+  }
+  const permissions = root.get("permissions");
+  if (permissions === undefined) return [];
+  if (Array.isArray(permissions)) {
+    return ["top-level permissions must be '{}' or a mapping with only 'read' or 'none' values (got sequence)"];
+  }
+  if (!(permissions instanceof Map)) {
+    if (permissions.kind === "flow") {
+      if (/^\{\s*\}$/.test(permissions.text)) return [];
+      return [`top-level permissions must be '{}' or a mapping with only 'read' or 'none' values (got ${permissions.text})`];
+    }
+    const got = permissions.value === "" ? "empty value" : JSON.stringify(permissions.value);
+    return [`top-level permissions must be '{}' or a mapping with only 'read' or 'none' values (got ${got})`];
+  }
+  /** @type {string[]} */
+  const findings = [];
+  for (const [scope, level] of permissions.entries()) {
+    const isAllowed =
+      !Array.isArray(level) &&
+      !(level instanceof Map) &&
+      level.kind === "scalar" &&
+      (level.value === "read" || level.value === "none");
+    if (!isAllowed) {
+      const got = Array.isArray(level)
+        ? "sequence"
+        : level instanceof Map
+          ? "mapping"
+          : level.kind === "flow"
+            ? level.text
+            : level.value === ""
+              ? "empty value"
+              : JSON.stringify(level.value);
+      findings.push(`top-level permissions.${scope} must be "read" or "none" (got ${got})`);
+    }
+  }
+  return findings;
+}
+
+/**
+ * Entries of a flat `{ k: v, ... }` flow mapping; null when it nests or is not
+ * a `{...}` mapping.
+ *
+ * @param {string} text
+ * @returns {Map<string, string> | null}
+ */
+function flatFlowMapping(text) {
+  if (!text.startsWith("{") || !text.endsWith("}")) return null;
+  const inner = text.slice(1, -1).trim();
+  /** @type {Map<string, string>} */
+  const entries = new Map();
+  if (inner === "") return entries;
+  /** @type {string[]} */
+  const parts = [];
+  let start = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === "'" || ch === '"') {
+      const quoted = readQuoted(inner, i);
+      if (!quoted) return null;
+      i = quoted.end - 1;
+    } else if (ch === "[" || ch === "]" || ch === "{" || ch === "}") {
+      return null;
+    } else if (ch === ",") {
+      parts.push(inner.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(inner.slice(start));
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (trimmed === "") continue;
+    const entry = splitKey(trimmed);
+    if (!entry) return null;
+    let value = entry.rest;
+    if (value.startsWith("'") || value.startsWith('"')) {
+      const quoted = readQuoted(value, 0);
+      if (!quoted || value.slice(quoted.end).trim() !== "") return null;
+      value = quoted.value;
+    }
+    entries.set(entry.key, value);
+  }
+  return entries;
+}
+
+/**
+ * Inspects a single `permissions` node (workflow-level or job-level) and
+ * returns findings if it grants `actions: write` or `permissions: write-all`.
+ *
+ * @param {YamlNode | undefined} node
+ * @param {string} scope
+ * @returns {string[]}
+ */
+function actionsWriteInPermissionsNode(node, scope) {
+  if (node === undefined) return [];
+  if (node instanceof Map) {
+    for (const [key, value] of node) {
+      if (
+        key.toLowerCase() === "actions" &&
+        !Array.isArray(value) &&
+        !(value instanceof Map) &&
+        value.kind === "scalar" &&
+        value.value.trim().toLowerCase() === "write"
+      ) {
+        return [`${scope} \`actions: write\``];
+      }
+    }
+    return [];
+  }
+  if (!Array.isArray(node) && node.kind === "scalar") {
+    if (node.value.trim().toLowerCase() === "write-all") {
+      return [`${scope} \`permissions: write-all\``];
+    }
+    return [];
+  }
+  if (!Array.isArray(node) && node.kind === "flow") {
+    const entries = flatFlowMapping(node.text);
+    if (entries === null) {
+      return [`${scope} \`permissions\` could not be parsed (${node.text})`];
+    }
+    for (const [key, value] of entries) {
+      if (key.toLowerCase() === "actions" && value.trim().toLowerCase() === "write") {
+        return [`${scope} \`actions: write\``];
+      }
+    }
+    return [];
+  }
+  return [];
+}
+
+/**
+ * Workflow-level and job-level `permissions` grants that enable `actions: write`
+ * or `permissions: write-all`. `actions: read`, `permissions: read-all`, and
+ * `permissions: {}` are permitted.
+ *
+ * @param {string} yaml
+ * @returns {string[]}
+ */
+export function actionsWritePermissions(yaml) {
+  /** @type {YamlNode} */
+  let root;
+  try {
+    root = parseWorkflowYaml(yaml);
+  } catch (error) {
+    if (!(error instanceof YamlError)) throw error;
+    return [`workflow YAML could not be parsed (${error.message})`];
+  }
+  if (!(root instanceof Map)) return [];
+  /** @type {string[]} */
+  const findings = [...actionsWriteInPermissionsNode(root.get("permissions"), "workflow-level")];
+  const jobs = root.get("jobs");
+  if (jobs instanceof Map) {
+    for (const [jobId, job] of jobs) {
+      if (job instanceof Map) {
+        findings.push(...actionsWriteInPermissionsNode(job.get("permissions"), `job "${jobId}"`));
+      }
+    }
+  }
+  return findings;
+}
+
+/**
  * One entry of the release-gate allowlist. `key` is the rule being waived:
  * `if` (a job- or step-level condition), `continue-on-error`, `needs` (a job
  * that needs a job which can skip), `matrix.exclude` or `uses` (a job that
@@ -755,6 +943,88 @@ export const RELEASE_GATE_ALLOWLIST = [
     key: "if",
     reason:
       "Selects the Linux leg of the two-leg ARM matrix with startsWith(matrix.platform, 'ubuntu-'), a platform selector in a different spelling from the `==` form the rule accepts.",
+  },
+  ...["rust-test-linux", "rust-test-windows", "rust-test-macos"].flatMap((job) => [
+    {
+      workflow: "ci.yml",
+      job,
+      step: "Check out Manvi at MANVI_REV",
+      key: "if",
+      reason:
+        "Skips cloning Manvi source when the pinned MANVI_REV binary cache hits; Install manvi still runs unconditionally and verifies the binary via --version.",
+    },
+    {
+      workflow: "ci.yml",
+      job,
+      step: "Setup Go for Manvi",
+      key: "if",
+      reason:
+        "Skips installing Go when the pinned MANVI_REV binary cache hits; Install manvi still runs unconditionally and verifies the binary via --version.",
+    },
+    {
+      workflow: "ci.yml",
+      job,
+      step: "Keep the manvi build",
+      key: "if",
+      reason:
+        "Skips saving the pinned MANVI_REV binary cache when it already hit; this step only persists a cache artifact and never gates tests.",
+    },
+  ]),
+  {
+    workflow: "coverage.yml",
+    job: "coverage",
+    step: "Check out Manvi at MANVI_REV",
+    key: "if",
+    reason:
+      "Skips cloning Manvi source when the pinned MANVI_REV binary cache hits; Install manvi still runs unconditionally and verifies the binary via --version.",
+  },
+  {
+    workflow: "coverage.yml",
+    job: "coverage",
+    step: "Setup Go for Manvi",
+    key: "if",
+    reason:
+      "Skips installing Go when the pinned MANVI_REV binary cache hits; Install manvi still runs unconditionally and verifies the binary via --version.",
+  },
+  {
+    workflow: "coverage.yml",
+    job: "coverage",
+    step: "Keep the manvi build",
+    key: "if",
+    reason:
+      "Skips saving the pinned MANVI_REV binary cache when it already hit; this step only persists a cache artifact and never gates tests.",
+  },
+  {
+    workflow: "e2e-desktop.yml",
+    job: "e2e-linux",
+    step: "Publish Linux E2E Summary",
+    key: "if",
+    reason:
+      "Post-test diagnostics step that writes the step summary even when an earlier E2E step failed; it never skips a test or masks a failed job status.",
+  },
+  {
+    workflow: "e2e-desktop.yml",
+    job: "e2e-linux",
+    step: "Upload Linux E2E Screenshots And Summaries",
+    key: "if",
+    reason:
+      "Post-test artifact upload step that preserves screenshots and logs on failure; it never skips a test or masks a failed job status.",
+  },
+  {
+    workflow: "e2e-desktop.yml",
+    job: "e2e-windows",
+    step: "Publish Windows E2E Summary",
+    key: "if",
+    reason:
+      "Post-test diagnostics step that writes the step summary even when an earlier E2E step failed; it never skips a test or masks a failed job status.",
+  },
+  {
+    workflow: "e2e-desktop.yml",
+    job: "e2e-windows",
+    step: "Upload Windows E2E Screenshots And Summaries",
+    key: "if",
+    reason:
+      "Post-test artifact upload step that preserves screenshots and logs on failure; it never skips a test or masks a failed job status.",
   },
 ];
 
@@ -794,10 +1064,17 @@ export function trustedWorkflowNames(source) {
       }),
     );
   }
+  for (const match of code.matchAll(/for\s*\(\s*const\s+([A-Za-z_$][\w$]*)\s+of\s+Object\.keys\(\s*REQUIRED_WORKFLOW_JOBS\s*\)\s*\)\s*requireSuccessfulPushRun\(\s*\1\s*\)/g)) {
+    const block = /export\s+const\s+REQUIRED_WORKFLOW_JOBS\s*=\s*Object\.freeze\(\s*\{([\s\S]*?)\n\}\s*\)\s*;/.exec(code)?.[1];
+    if (!block) throw new Error("REQUIRED_WORKFLOW_JOBS definition could not be read");
+    const keys = [...block.matchAll(/^\s*(["'])([^"']+)\1\s*:/gm)].map((m) => checked(m[2]));
+    if (keys.length === 0) throw new Error("REQUIRED_WORKFLOW_JOBS defines no workflow keys");
+    sites.push(keys);
+  }
   for (const match of code.matchAll(/(?<!function\s)\brequireSuccessfulPushRun\(\s*(["'])([^"']+)\1\s*\)/g)) sites.push([checked(match[2])]);
   if (mentions - definitions === 0) throw new Error("no call site of requireSuccessfulPushRun was found");
   if (sites.length !== mentions - definitions) {
-    throw new Error("a requireSuccessfulPushRun call site could not be read: it must be a literal call or a `for (const w of [\"a.yml\", ...])` loop");
+    throw new Error("a requireSuccessfulPushRun call site could not be read: it must be a literal call, a `for (const w of [\"a.yml\", ...])` loop, or a `for (const w of Object.keys(REQUIRED_WORKFLOW_JOBS))` loop");
   }
   return { workflows: [...new Set(sites.flat())].sort(), sites };
 }
@@ -811,6 +1088,100 @@ const isMap = (node) => node instanceof Map;
 
 /** @param {YamlNode | undefined} node @returns {boolean} */
 const isLiteralFalse = (node) => node !== undefined && !Array.isArray(node) && !(node instanceof Map) && node.kind === "scalar" && !node.quoted && node.value === "false";
+
+/** @param {YamlNode | undefined} node @returns {boolean} */
+const isLiteralTrue = (node) => {
+  if (node === undefined || Array.isArray(node) || node instanceof Map || node.kind !== "scalar") return false;
+  const trimmed = node.value.trim();
+  return trimmed.toLowerCase() === "true" || /^\$\{\{\s*true\s*\}\}$/i.test(trimmed);
+};
+
+/**
+ * Trigger names declared under a workflow's `on:` key.
+ *
+ * @param {Map<string, YamlNode>} root
+ * @returns {Set<string>}
+ */
+function workflowTriggers(root) {
+  /** @type {Set<string>} */
+  const triggers = new Set();
+  const on = root.get("on");
+  if (!on) return triggers;
+  if (isMap(on)) {
+    for (const key of on.keys()) triggers.add(key);
+  } else if (Array.isArray(on)) {
+    for (const item of on) {
+      if (!Array.isArray(item) && !isMap(item) && item.kind === "scalar" && item.value.trim() !== "") {
+        triggers.add(item.value.trim());
+      }
+    }
+  } else if (on.kind === "scalar") {
+    if (on.value.trim() !== "") triggers.add(on.value.trim());
+  } else if (on.kind === "flow" && on.items) {
+    for (const item of on.items) {
+      if (item.trim() !== "") triggers.add(item.trim());
+    }
+  }
+  return triggers;
+}
+
+/**
+ * Static concurrency policy checks for a workflow YAML document:
+ * - requires a top-level `concurrency` mapping with a non-empty `group`;
+ * - rejects literal `cancel-in-progress: true` on workflows with a `push` trigger
+ *   (so branch pushes do not cancel in-flight runs required by the release gate);
+ * - requires `github.event.pull_request.number` in `concurrency.group` for
+ *   `pull_request_target` workflows (where `github.ref` is the base branch).
+ *
+ * @param {string} yaml
+ * @returns {string[]}
+ */
+export function concurrencyFindings(yaml) {
+  /** @type {YamlNode} */
+  let root;
+  try {
+    root = parseWorkflowYaml(yaml);
+  } catch (error) {
+    if (!(error instanceof YamlError)) throw error;
+    return [`cannot be parsed for concurrency policy (${error.message})`];
+  }
+  if (!isMap(root)) return ["top-level workflow document is not a mapping"];
+
+  /** @type {string[]} */
+  const findings = [];
+  const concurrency = root.get("concurrency");
+  if (concurrency === undefined) {
+    findings.push("missing top-level `concurrency` mapping with a non-empty `group`");
+    return findings;
+  }
+  if (!isMap(concurrency)) {
+    findings.push("top-level `concurrency` must be a mapping with a non-empty `group`");
+    return findings;
+  }
+
+  const groupNode = concurrency.get("group");
+  const group =
+    groupNode !== undefined && !Array.isArray(groupNode) && !isMap(groupNode) && groupNode.kind === "scalar"
+      ? groupNode.value.trim()
+      : "";
+  if (group === "") {
+    findings.push("`concurrency.group` must be a non-empty string");
+  }
+
+  const triggers = workflowTriggers(root);
+  if (triggers.has("push") && isLiteralTrue(concurrency.get("cancel-in-progress"))) {
+    findings.push(
+      "`concurrency.cancel-in-progress` must not be literal `true` on a `push` workflow; use `${{ github.event_name == 'pull_request' }}` or `false`",
+    );
+  }
+  if (triggers.has("pull_request_target") && group !== "" && !group.includes("github.event.pull_request.number")) {
+    findings.push(
+      "`concurrency.group` must include `github.event.pull_request.number` on a `pull_request_target` workflow because `github.ref` is the base branch",
+    );
+  }
+
+  return findings;
+}
 
 /** Condition text of an `if:` node, whitespace-folded, with one `${{ }}` wrapper removed. */
 function conditionText(/** @type {YamlNode} */ node) {

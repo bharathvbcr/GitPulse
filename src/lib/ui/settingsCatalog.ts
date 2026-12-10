@@ -93,11 +93,18 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   { id: "terminal-sessions", section: "agents", label: "Terminal sessions open at once", keywords: "terminal sessions shells tabs pty open at once concurrent parallel many limit capacity maximum console agent tabs task terminals" },
   { id: "keep-terminals", section: "agents", label: "Keep managed agent runs running when Waylode quits", keywords: "terminal host ptyd keep running survive quit crash restart detach reattach background sessions agents persist outlive managed manvi codex claude runs adopt" },
   { id: "agent-shell-reads", section: "agents", label: "Allow agents to read repository shell outputs", keywords: "terminal shell output read inspect mcp agent logs errors stdout scrollback user shells opt in" },
+  {
+    id: "turn-checkpoints",
+    section: "agents",
+    label: "Record agent turn checkpoints",
+    keywords: "turn checkpoints checkpoint snapshot snapshots restore rewind agent worktree diff refs gitpulse turns capture",
+  },
   { id: "agent-setting-sources", section: "agents", label: "Claude Code settings files", keywords: "claude settings sources setting-sources project local user settings.json settings.local.json hooks allow list permissions repository trust power advanced" },
   { id: "agent-models", section: "agents", label: "Agent models", keywords: "model models claude antigravity agy codex grok opus sonnet haiku fable opusplan gemini effort reasoning thinking fallback advisor routing --model --effort --fallback-model advisorModel" },
   { id: "custom-launchers", section: "agents", label: "Custom CLI launchers", keywords: "custom cli launchers tools.json byo acp opencode gemini goose cursor agent harness" },
   { id: "workspace-importer", section: "agents", label: "Import from Cursor, VS Code, or GitKraken", keywords: "import workspace cursor vscode code-workspace gitkraken mcp claude codex migrate" },
   { id: "diagnostics-bundle", section: "agents", label: "Redacted diagnostics support bundle", keywords: "diagnostics bundle support export dc-redact redacted logs troubleshooting" },
+  { id: "audit-export", section: "agents", label: "Audit log export & direct SIEM sinks", keywords: "audit export json csv ledger redacted sha256 siem soc2 webhook syslog s3 offline" },
   { id: "crash-reports", section: "agents", label: "Offer to report crashes", keywords: "crash report quit unexpectedly panic privacy diagnostics github issue send" },
   { id: "hygiene-defaults", section: "hygiene", label: "Hygiene defaults", keywords: "repository hygiene default retention days inherit override per repository shared cache review weekly all repositories scope storage preview" },
   { id: "global-cleaner", section: "hygiene", label: "Global build cleaner", keywords: "repository hygiene storage disk cache clean cleanup schedule scheduled retention exclusions roots cargo go build artifacts reclaim worktree worktrees stale prune clone clones budget target idle disk space per-project vetoes" },
@@ -598,6 +605,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "isolation sandbox posture native contained container seatbelt bwrap docker podman orbstack apple microvm devcontainer enterprise floor egress",
   },
   {
+    id: "turn-checkpoint-policy",
+    section: "agents",
+    label: "Agent turn checkpoints",
+    keywords: "turn checkpoints snapshot restore rewind timeline policy repository override agent recovery",
+  },
+  {
     id: "trusted-folders",
     section: "agents",
     label: "Trusted folders",
@@ -800,6 +813,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "saved profiles shelf save delete export import profile json tools.json backup restore portable share copy settings",
   },
   {
+    id: "offline-mode",
+    section: "updates",
+    label: "Offline mode",
+    keywords: "offline network egress airgap local privacy WAYLODE_OFFLINE block",
+  },
+  {
     id: "update-now",
     section: "updates",
     label: "Check now",
@@ -875,7 +894,7 @@ export const SECTION_RESET_FIELDS: Partial<
   graph: ["graphWidthMode", "graphRefScope", "showGraphAvatars", "showGithubAvatars"],
   diff: ["diffLayout", "diffWordWrap", "diffSyntaxHighlight", "diffIgnoreWhitespace", "tabWidth"],
   analysis: ["autoRunCoverage", "autoScanGithubAlerts"],
-  updates: ["checkForUpdates", "includeBetaUpdates"],
+  updates: ["offlineMode", "checkForUpdates", "includeBetaUpdates"],
 };
 
 export function isSectionModified(

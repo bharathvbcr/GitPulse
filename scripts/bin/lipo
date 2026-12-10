@@ -74,7 +74,7 @@ done
 [ -n "$output" ] || exit 0
 main_binary=$(basename "$output")
 [ -f "$manifest" ] || exit 0
-declared_binaries | grep -qx "$main_binary" || exit 0
+grep -qx "$main_binary" < <(declared_binaries) || exit 0
 
 parent_dir=$(dirname "$output")
 status=0
@@ -88,7 +88,7 @@ while read -r helper; do
     case "$arg" in
       "$output") helper_args+=("$helper_out") ;;
       */"$main_binary")
-        helper_input="${arg%/$main_binary}/$helper"
+        helper_input="${arg%/"$main_binary"}/$helper"
         [ -f "$helper_input" ] || missing="$helper_input"
         helper_args+=("$helper_input")
         ;;

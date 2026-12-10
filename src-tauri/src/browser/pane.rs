@@ -3,13 +3,14 @@
 //! module docs in `browser/mod.rs` for why they are raw wry.
 
 use super::{
-    cap, policy, Bounds, BrowserError, PageEvent, PaneEvent, MAX_PANES, MAX_TITLE_CHARS,
-    MAX_URL_CHARS,
+    cap, policy, Bounds, BrowserError, BrowserPaneInfo, PageEvent, PaneEvent, PaneRegistry,
+    PaneScope,
+    MAX_TITLE_CHARS, MAX_URL_CHARS,
 };
+use crate::repository_trust::DirectoryKey;
 use objc2::MainThreadMarker;
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{
     NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder, WebViewBuilderExtDarwin,
@@ -18,11 +19,28 @@ use wry::{
 /// Where a pane reports what its page did.
 pub type EventSink = Arc<dyn Fn(PaneEvent) + Send + Sync>;
 
+/// Mutable page metadata updated by native delegate callbacks without
+/// re-borrowing the thread-local `PANES` `RefCell`.
+struct PaneMeta {
+    url: String,
+    title: String,
+}
+
+/// The native handle stored in the worktree-scoped [`PaneRegistry`]: the
+/// webview plus the page metadata MCP read tools list.
+struct PaneHandle {
+    webview: WebView,
+    /// Canonical worktree root (`find_git_root` + canonicalize) that owns this
+    /// pane, when known. Panes without an owner are never exposed to MCP reads.
+    repo_path: Option<String>,
+    meta: Arc<Mutex<PaneMeta>>,
+}
+
 thread_local! {
     // AppKit views are main-thread only and `WebView` is neither `Send` nor
-    // `Sync`, so the panes live in the main thread's own map and every entry
-    // point checks it is running there.
-    static PANES: RefCell<HashMap<String, WebView>> = RefCell::new(HashMap::new());
+    // `Sync`, so the panes live in the main thread's own worktree-scoped
+    // registry and every entry point checks it is running there.
+    static PANES: RefCell<PaneRegistry<PaneHandle>> = RefCell::new(PaneRegistry::new());
 }
 
 fn main_thread() -> Result<MainThreadMarker, BrowserError> {
@@ -44,6 +62,7 @@ fn builder(
     id: &str,
     url: &str,
     bounds: Bounds,
+    meta: Arc<Mutex<PaneMeta>>,
     sink: Option<EventSink>,
 ) -> WebViewBuilder<'static> {
     let report = move |event: PageEvent, id: &str| {
@@ -59,6 +78,8 @@ fn builder(
     let (on_load, load_id) = (report.clone(), id.to_owned());
     let (on_title, title_id) = (report.clone(), id.to_owned());
     let (on_terminate, terminate_id) = (report, id.to_owned());
+    let load_meta = meta.clone();
+    let title_meta = meta;
     WebViewBuilder::new()
         .with_url(url)
         .with_bounds(rect(bounds))
@@ -82,6 +103,11 @@ fn builder(
         })
         .with_on_page_load_handler(move |event, url| {
             let url = cap(&url, MAX_URL_CHARS);
+            load_meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .url
+                .clone_from(&url);
             let event = match event {
                 PageLoadEvent::Started => PageEvent::Loading { url },
                 PageLoadEvent::Finished => PageEvent::Loaded { url },
@@ -89,12 +115,13 @@ fn builder(
             on_load(event, &load_id);
         })
         .with_document_title_changed_handler(move |title| {
-            on_title(
-                PageEvent::Title {
-                    title: cap(&title, MAX_TITLE_CHARS),
-                },
-                &title_id,
-            );
+            let title = cap(&title, MAX_TITLE_CHARS);
+            title_meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .title
+                .clone_from(&title);
+            on_title(PageEvent::Title { title }, &title_id);
         })
         .with_on_web_content_process_terminate_handler(move || {
             on_terminate(PageEvent::Terminated, &terminate_id);
@@ -104,32 +131,48 @@ fn builder(
     // when none is installed (`wkwebview/navigation.rs`).
 }
 
-/// Opens pane `id` on `window` at `bounds`, showing `url`, reporting its page
-/// to `sink`. Main thread only.
+/// Opens pane `id` on `window` at `bounds`, showing `url`, bound to verified
+/// worktree `scope` and reporting its page to `sink`. Main thread only.
 pub fn open(
     window: &tauri::WebviewWindow,
     id: &str,
     url: &str,
     bounds: Bounds,
+    scope: PaneScope,
+    sink: Option<EventSink>,
+) -> Result<(), BrowserError> {
+    open_for_repo(window, id, url, bounds, scope, None, sink)
+}
+
+/// Opens pane `id` on `window` at `bounds`, showing `url`, bound to verified
+/// worktree `scope` and recording its canonical owning worktree `repo_path` so
+/// MCP read tools can filter panes by worktree ownership. Main thread only.
+pub fn open_for_repo(
+    window: &tauri::WebviewWindow,
+    id: &str,
+    url: &str,
+    bounds: Bounds,
+    scope: PaneScope,
+    repo_path: Option<String>,
     sink: Option<EventSink>,
 ) -> Result<(), BrowserError> {
     main_thread()?;
     let url = policy::check_loopback(url).map_err(BrowserError::Refused)?;
+    let initial_url = cap(url.as_str(), MAX_URL_CHARS);
     PANES.with(|panes| {
         {
             let panes = panes.borrow();
-            if panes.contains_key(id) {
-                return Err(BrowserError::AlreadyOpen);
-            }
-            if panes.len() >= MAX_PANES {
-                return Err(BrowserError::TooMany);
-            }
+            panes.can_open(id, &scope)?;
         }
+        let meta = Arc::new(Mutex::new(PaneMeta {
+            url: initial_url,
+            title: String::new(),
+        }));
         // tao's window handle is the window's *current* content view, read on
         // every call (`tao/src/platform_impl/macos/window.rs`, `ns_view`), so
         // the pane lands beside Tauri's webview even after wry has replaced the
         // content view with its own parent view.
-        let webview = builder(id, url.as_str(), bounds, sink)
+        let webview = builder(id, url.as_str(), bounds, meta.clone(), sink)
             .build_as_child(window)
             .map_err(|e| BrowserError::Native(format!("could not build the webview: {e}")))?;
         {
@@ -138,7 +181,15 @@ pub fn open(
             // SAFETY: `webview.webview()` is a live `WKWebView` on the AppKit main thread.
             let _ = unsafe { crate::desktop::webview_perf::unlock_wkwebview_120hz(raw) };
         }
-        panes.borrow_mut().insert(id.to_owned(), webview);
+        panes.borrow_mut().insert(
+            id.to_owned(),
+            PaneHandle {
+                webview,
+                repo_path,
+                meta,
+            },
+            scope,
+        );
         Ok(())
     })
 }
@@ -146,7 +197,100 @@ pub fn open(
 /// Runs `f` with pane `id`'s webview. Main thread only.
 pub fn with_webview<T>(id: &str, f: impl FnOnce(&WebView) -> T) -> Result<T, BrowserError> {
     main_thread()?;
-    PANES.with(|panes| panes.borrow().get(id).map(f).ok_or(BrowserError::NotOpen))
+    PANES.with(|panes| {
+        panes
+            .borrow()
+            .get(id)
+            .map(|entry| f(&entry.handle.webview))
+            .ok_or(BrowserError::NotOpen)
+    })
+}
+
+/// Runs `f` with pane `id`'s webview only if the pane is bound to `worktree_key`.
+/// Main thread only.
+pub(crate) fn with_scoped_webview<T>(
+    id: &str,
+    worktree_key: &DirectoryKey,
+    f: impl FnOnce(&WebView) -> T,
+) -> Result<T, BrowserError> {
+    main_thread()?;
+    PANES.with(|panes| {
+        panes
+            .borrow()
+            .get_scoped(id, worktree_key)
+            .map(|entry| f(&entry.handle.webview))
+    })
+}
+
+/// Returns the verified worktree scope bound to pane `id`. Main thread only.
+pub fn pane_scope(id: &str) -> Result<PaneScope, BrowserError> {
+    main_thread()?;
+    PANES.with(|panes| {
+        panes
+            .borrow()
+            .get(id)
+            .map(|entry| entry.scope.clone())
+            .ok_or(BrowserError::NotOpen)
+    })
+}
+
+/// Lists all open browser panes owned by canonical worktree `repo_path`, sorted
+/// by `pane_id`. Main thread only.
+pub fn list_panes_for_repo(repo_path: &str) -> Result<Vec<BrowserPaneInfo>, BrowserError> {
+    main_thread()?;
+    let mut out = PANES.with(|panes| {
+        panes
+            .borrow()
+            .iter()
+            .filter(|(_, entry)| entry.handle.repo_path.as_deref() == Some(repo_path))
+            .map(|(pane_id, entry)| {
+                let meta = entry
+                    .handle
+                    .meta
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                BrowserPaneInfo {
+                    pane_id: pane_id.clone(),
+                    url: meta.url.clone(),
+                    title: meta.title.clone(),
+                    repo_path: repo_path.to_owned(),
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+    out.sort_by(|a, b| a.pane_id.cmp(&b.pane_id));
+    Ok(out)
+}
+
+/// Verifies that pane `id` is open and owned by canonical worktree `repo_path`.
+/// Returns a uniform [`BrowserError::NotOpen`] whether the pane is absent or
+/// belongs to a different worktree, preventing cross-worktree existence leaks.
+/// Main thread only.
+pub fn pane_owned_by(id: &str, repo_path: &str) -> Result<(), BrowserError> {
+    main_thread()?;
+    PANES.with(|panes| match panes.borrow().get(id) {
+        Some(entry) if entry.handle.repo_path.as_deref() == Some(repo_path) => Ok(()),
+        _ => Err(BrowserError::NotOpen),
+    })
+}
+
+/// Updates the cached URL for pane `id` after a programmatic navigation.
+/// Main thread only.
+pub fn update_url(id: &str, url: &str) {
+    if main_thread().is_err() {
+        return;
+    }
+    let capped = cap(url, MAX_URL_CHARS);
+    PANES.with(|panes| {
+        if let Some(entry) = panes.borrow().get(id) {
+            entry
+                .handle
+                .meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .url = capped;
+        }
+    });
 }
 
 pub fn is_open(id: &str) -> bool {
@@ -178,10 +322,10 @@ pub fn close(id: &str) -> Result<(), BrowserError> {
     main_thread()?;
     // Taken out of the map before it is dropped, so nothing the drop runs can
     // find the map borrowed.
-    let webview = PANES.with(|panes| panes.borrow_mut().remove(id));
-    match webview {
-        Some(webview) => {
-            drop(webview);
+    let entry = PANES.with(|panes| panes.borrow_mut().remove(id));
+    match entry {
+        Some(entry) => {
+            drop(entry);
             Ok(())
         }
         None => Err(BrowserError::NotOpen),
@@ -191,11 +335,40 @@ pub fn close(id: &str) -> Result<(), BrowserError> {
 /// Removes every pane; returns how many there were. Main thread only.
 pub fn close_all() -> Result<usize, BrowserError> {
     main_thread()?;
-    let panes: Vec<WebView> =
-        PANES.with(|panes| panes.borrow_mut().drain().map(|(_, w)| w).collect());
-    let count = panes.len();
-    drop(panes);
+    let entries = PANES.with(|panes| panes.borrow_mut().remove_all());
+    let count = entries.len();
+    drop(entries);
     Ok(count)
+}
+
+/// Closes every pane bound to the repository identified by `common_dir_key`,
+/// returning the closed `(id, scope)` pairs. Main thread only.
+pub(crate) fn close_for_repository(
+    common_dir_key: &DirectoryKey,
+) -> Result<Vec<(String, PaneScope)>, BrowserError> {
+    main_thread()?;
+    let removed = PANES.with(|panes| panes.borrow_mut().remove_for_repository(common_dir_key));
+    let summary: Vec<(String, PaneScope)> = removed
+        .iter()
+        .map(|(id, entry)| (id.clone(), entry.scope.clone()))
+        .collect();
+    drop(removed);
+    Ok(summary)
+}
+
+/// Closes every pane bound to the worktree identified by `worktree_key`,
+/// returning the closed `(id, scope)` pairs. Main thread only.
+pub(crate) fn close_for_worktree(
+    worktree_key: &DirectoryKey,
+) -> Result<Vec<(String, PaneScope)>, BrowserError> {
+    main_thread()?;
+    let removed = PANES.with(|panes| panes.borrow_mut().remove_for_worktree(worktree_key));
+    let summary: Vec<(String, PaneScope)> = removed
+        .iter()
+        .map(|(id, entry)| (id.clone(), entry.scope.clone()))
+        .collect();
+    drop(removed);
+    Ok(summary)
 }
 
 /// Captures a PNG screenshot of pane `id`'s current rendered viewport via
@@ -204,8 +377,9 @@ pub fn close_all() -> Result<usize, BrowserError> {
 ///
 /// Main thread only; `done` is invoked asynchronously on the AppKit run loop
 /// once WebKit finishes compositing the snapshot.
-pub fn snapshot_png(
+pub(crate) fn snapshot_png(
     id: &str,
+    worktree_key: &DirectoryKey,
     done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
 ) -> Result<(), BrowserError> {
     use block2::RcBlock;
@@ -221,7 +395,7 @@ pub fn snapshot_png(
     /// `NSBitmapImageFileTypePNG` (`AppKit/NSBitmapImageRep.h`).
     const NS_BITMAP_IMAGE_FILE_TYPE_PNG: usize = 4;
 
-    let raw_webview = with_webview(id, |webview| {
+    let raw_webview = with_scoped_webview(id, worktree_key, |webview| {
         objc2::rc::Retained::as_ptr(&webview.webview()) as *mut AnyObject
     })?;
     if raw_webview.is_null() {
@@ -299,17 +473,19 @@ pub fn snapshot_png(
     }
 }
 
-/// Evaluates [`super::inspect_point_script`] at normalized coordinates `(norm_x, norm_y)`
-/// inside `WKContentWorld.defaultClientWorld` (an isolated client JS world that neither
-/// installs a `WKUserScript` nor exposes `window.ipc` / page globals), falling back to
-/// `wry::WebView::evaluate_script_with_callback` if `WKContentWorld` is unavailable.
+/// Evaluates a bounded one-shot JavaScript IIFE inside
+/// `WKContentWorld.defaultClientWorld` (an isolated client JS world that neither
+/// installs a `WKUserScript` nor exposes `window.ipc` / page globals), falling
+/// back to `wry::WebView::evaluate_script_with_callback` if `WKContentWorld` is
+/// unavailable.
 ///
 /// Main thread only.
-pub fn inspect_point(
+fn eval_client_world(
     id: &str,
-    norm_x: f64,
-    norm_y: f64,
-    options: &super::InspectPointOptions,
+    worktree_key: &DirectoryKey,
+    script: String,
+    action: &'static str,
+    empty_err: &'static str,
     done: Box<dyn FnOnce(Result<String, String>) + Send>,
 ) -> Result<(), BrowserError> {
     use block2::RcBlock;
@@ -322,10 +498,8 @@ pub fn inspect_point(
     use std::sync::Mutex;
     use wry::WebViewExtMacOS as _;
 
-    let script = super::inspect_point_script(norm_x, norm_y, options);
-
     if let Some(world_cls) = AnyClass::get(c"WKContentWorld") {
-        let raw_webview = with_webview(id, |webview| {
+        let raw_webview = with_scoped_webview(id, worktree_key, |webview| {
             objc2::rc::Retained::as_ptr(&webview.webview()) as *mut AnyObject
         })?;
         if raw_webview.is_null() {
@@ -344,19 +518,19 @@ pub fn inspect_point(
             let parsed = catch(AssertUnwindSafe(|| -> Result<String, String> {
                 if !error.is_null() {
                     let desc = unsafe { (&*error).localizedDescription() }.to_string();
-                    return Err(format!("element inspection failed: {desc}"));
+                    return Err(format!("{action} failed: {desc}"));
                 }
                 if result.is_null() {
-                    return Err("no DOM element found at the selected point".into());
+                    return Err(empty_err.into());
                 }
                 unsafe {
                     let is_str: bool = msg_send![&*result, isKindOfClass: class!(NSString)];
                     if !is_str {
-                        return Err("no DOM element found at the selected point".into());
+                        return Err(empty_err.into());
                     }
                     let utf8: *const std::ffi::c_char = msg_send![&*result, UTF8String];
                     if utf8.is_null() {
-                        return Err("element inspection returned invalid UTF-8".into());
+                        return Err(format!("{action} returned invalid UTF-8"));
                     }
                     Ok(CStr::from_ptr(utf8).to_string_lossy().into_owned())
                 }
@@ -364,9 +538,11 @@ pub fn inspect_point(
             let outcome = match parsed {
                 Ok(res) => res,
                 Err(Some(exc)) => Err(format!(
-                    "Objective-C exception reading inspected element: {exc:?}"
+                    "Objective-C exception reading {action} result: {exc:?}"
                 )),
-                Err(None) => Err("Unknown Objective-C exception reading inspected element".into()),
+                Err(None) => Err(format!(
+                    "Unknown Objective-C exception reading {action} result"
+                )),
             };
             deliver(outcome);
         });
@@ -391,16 +567,16 @@ pub fn inspect_point(
             Ok(Ok(())) => Ok(()),
             Ok(Err(why)) => Err(BrowserError::Native(why)),
             Err(Some(exc)) => Err(BrowserError::Native(format!(
-                "Objective-C exception inspecting element: {exc:?}"
+                "Objective-C exception during {action}: {exc:?}"
             ))),
-            Err(None) => Err(BrowserError::Native(
-                "Unknown Objective-C exception inspecting element".into(),
-            )),
+            Err(None) => Err(BrowserError::Native(format!(
+                "Unknown Objective-C exception during {action}"
+            ))),
         };
     }
 
     let slot = Mutex::new(Some(done));
-    with_webview(id, |webview| {
+    with_scoped_webview(id, worktree_key, |webview| {
         webview.evaluate_script_with_callback(&script, move |raw| {
             if let Some(deliver) = slot
                 .lock()
@@ -411,5 +587,88 @@ pub fn inspect_point(
             }
         })
     })?
-    .map_err(|e| BrowserError::Native(format!("could not inspect element: {e}")))
+    .map_err(|e| BrowserError::Native(format!("could not run {action}: {e}")))
+}
+
+/// Evaluates [`super::inspect_point_script`] at normalized coordinates `(norm_x, norm_y)`
+/// inside `WKContentWorld.defaultClientWorld`.
+///
+/// Main thread only.
+pub(crate) fn inspect_point(
+    id: &str,
+    worktree_key: &DirectoryKey,
+    norm_x: f64,
+    norm_y: f64,
+    options: &super::InspectPointOptions,
+    done: Box<dyn FnOnce(Result<String, String>) + Send>,
+) -> Result<(), BrowserError> {
+    let script = super::inspect_point_script(norm_x, norm_y, options);
+    eval_client_world(
+        id,
+        worktree_key,
+        script,
+        "element inspection",
+        "no DOM element found at the selected point",
+        done,
+    )
+}
+
+/// Evaluates [`super::apply_edit_batch_script`] inside
+/// `WKContentWorld.defaultClientWorld` to apply staged DOM edits cleanly.
+///
+/// Main thread only.
+pub(crate) fn apply_edit_batch(
+    id: &str,
+    worktree_key: &DirectoryKey,
+    edits: &[super::BrowserDomEdit],
+    done: Box<dyn FnOnce(Result<String, String>) + Send>,
+) -> Result<(), BrowserError> {
+    let script = super::apply_edit_batch_script(edits);
+    eval_client_world(
+        id,
+        worktree_key,
+        script,
+        "staged DOM edit",
+        "staged DOM edit returned no result",
+        done,
+    )
+}
+
+/// Evaluates [`super::reset_edits_script`] inside
+/// `WKContentWorld.defaultClientWorld` to restore all previously staged DOM
+/// edits back to their original baselines.
+///
+/// Main thread only.
+pub(crate) fn reset_edits(
+    id: &str,
+    worktree_key: &DirectoryKey,
+    done: Box<dyn FnOnce(Result<String, String>) + Send>,
+) -> Result<(), BrowserError> {
+    let script = super::reset_edits_script();
+    eval_client_world(
+        id,
+        worktree_key,
+        script,
+        "staged DOM reset",
+        "staged DOM reset returned no result",
+        done,
+    )
+}
+
+/// Ensures the isolated DOM revision counter is installed and reads its current value.
+///
+/// Main thread only.
+pub(crate) fn read_dom_revision(
+    id: &str,
+    worktree_key: &DirectoryKey,
+    done: Box<dyn FnOnce(Result<String, String>) + Send>,
+) -> Result<(), BrowserError> {
+    eval_client_world(
+        id,
+        worktree_key,
+        super::dom_revision_script(),
+        "DOM revision read",
+        "DOM revision read returned no result",
+        done,
+    )
 }

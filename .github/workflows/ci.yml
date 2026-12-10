@@ -10,7 +10,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Fail closed: jobs below only checkout, build, and test. They must not mint
 # releases, comment on PRs, or otherwise write to the repository.
@@ -23,7 +23,7 @@ env:
   # re-vendor moves this with it: `bun run check:vendor-schema` below fails the
   # job when the schema numbers disagree, and scripts/devmap-pin-contract.test.ts
   # fails when this is not the commit VENDOR.json records for the devmap crates.
-  DEVMAP_REV: 50c59247868fa3ffa0a9958ffefe97ce8e29e918
+  DEVMAP_REV: c2a294b07ef9269236d23ad3ab8f0d1d08c2cb90
   # The Manvi commit the MANVI gate tests run against (see the manvi steps).
   # Its own scripts/module-pins.txt pins the DevCouncil and gusset it builds with.
   MANVI_REV: 1b32e25ad3fdc3a9ceb7100a345b0fa885d6526f
@@ -59,7 +59,7 @@ jobs:
       # Bun installs and runs the package scripts; Vitest, Vite and
       # svelte-check still execute on Node through their own shebangs.
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -68,8 +68,22 @@ jobs:
         with:
           bun-version-file: package.json
 
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile
+
+      - name: Save Bun cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
 
       # The contract checkers are pure Node and run in well under a second,
       # so they gate the slow steps rather than trailing them: they catch
@@ -90,6 +104,22 @@ jobs:
       - name: Workflow Lint
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
         run: ./actionlint -color
+
+      - name: Install shellcheck
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL -o "$tmp_dir/shellcheck-v0.12.0.linux.x86_64.tar.gz" https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.gz
+          echo "11b3672390576d2dc9d7172d52d51a90f917100b07e0f840a1a96bcc6bc9294e  $tmp_dir/shellcheck-v0.12.0.linux.x86_64.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp_dir/shellcheck-v0.12.0.linux.x86_64.tar.gz" -C "$tmp_dir" shellcheck-v0.12.0/shellcheck
+          sudo install -m 0755 "$tmp_dir/shellcheck-v0.12.0/shellcheck" /usr/local/bin/shellcheck
+        shell: bash
+
+      - name: Shell Script Lint
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: bun run check:shell
 
       # Every check below is independent: each needs only the checkout and the
       # toolchain, never the step before it. Without `!cancelled()` the first
@@ -267,11 +297,12 @@ jobs:
             crates/waylode-worktree
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
+            src-tauri/crates/waylode-protocol
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           cache-on-failure: true
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -280,8 +311,22 @@ jobs:
         with:
           bun-version-file: package.json
 
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile
+
+      - name: Save Bun cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
 
       # tauri.conf.json's frontendDist is ../dist, which the Rust build embeds,
       # so the bundle has to exist before cargo runs.
@@ -348,6 +393,16 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo clippy --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --all-targets -- -D warnings
 
+      # src-tauri/crates/waylode-protocol is a standalone path crate with its own
+      # Cargo.lock (isolated for mobile FFI builds); lint and test it on all OSes.
+      - name: Protocol Crate Format Check
+        if: ${{ !cancelled() }}
+        run: cargo fmt --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml -- --check
+
+      - name: Protocol Crate Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --locked --all-targets -- -D warnings
+
   # All three OSes run the Rust suite as serial `cargo nextest` shards
   # (`--partition hash:M/N`, `--profile ci` in src-tauri/.config/nextest.toml):
   # macOS timed out at 120 minutes unsharded (run 43351016929), Windows hit the
@@ -403,17 +458,18 @@ jobs:
             crates/waylode-worktree
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
+            src-tauri/crates/waylode-protocol
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: cargo-nextest@0.9.150
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -422,8 +478,22 @@ jobs:
         with:
           bun-version-file: package.json
 
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile
+
+      - name: Save Bun cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
 
       # tauri.conf.json's frontendDist is ../dist, which the Rust build embeds,
       # so the bundle has to exist before cargo runs.
@@ -461,10 +531,45 @@ jobs:
           path: ~/.cache/gitpulse-ci/devmap
           key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
 
+      # The File Explorer content-search integration tests drive the real
+      # `dcgrep` CLI, built from DevCouncil at DEVMAP_REV and cached on that SHA.
+      - name: Cache dcgrep
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/dcgrep
+          key: dcgrep-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Install dcgrep
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/dcgrep"
+          exe=dcgrep
+          if [ "$RUNNER_OS" = Windows ]; then exe=dcgrep.exe; fi
+          if [ ! -x "$root/bin/$exe" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" dc-grep --locked --root "$root"
+          fi
+          if command -v cygpath >/dev/null 2>&1; then cygpath -w "$root/bin"; else echo "$root/bin"; fi >> "$GITHUB_PATH"
+          "$root/bin/$exe" health
+
+      - name: Keep the verified dcgrep build
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/dcgrep
+          key: dcgrep-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
       # Two tests drive a real `manvi` under its default gate, built from
       # Manvi at MANVI_REV with CGO_ENABLED=0 and cached on that SHA.
-      - name: Check out Manvi at MANVI_REV
+      - name: Cache manvi
+        id: manvi-cache
         if: ${{ !cancelled() }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/manvi
+          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
+
+      - name: Check out Manvi at MANVI_REV
+        if: ${{ !cancelled() && steps.manvi-cache.outputs.cache-hit != 'true' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -484,18 +589,11 @@ jobs:
           fi
 
       - name: Setup Go for Manvi
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.manvi-cache.outputs.cache-hit != 'true' }}
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
           cache: false
-
-      - name: Cache manvi
-        if: ${{ !cancelled() }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
 
       - name: Install manvi
         if: ${{ !cancelled() }}
@@ -514,6 +612,7 @@ jobs:
           "$root/bin/$exe" --version
 
       - name: Keep the manvi build
+        if: ${{ steps.manvi-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/manvi
@@ -564,17 +663,18 @@ jobs:
             crates/waylode-worktree
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
+            src-tauri/crates/waylode-protocol
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: cargo-nextest@0.9.150
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -583,8 +683,22 @@ jobs:
         with:
           bun-version-file: package.json
 
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile
+
+      - name: Save Bun cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
 
       - name: Frontend Vite Build
         run: bun run build
@@ -629,6 +743,18 @@ jobs:
       - name: Terminal State Crate Tests
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
+      - name: Protocol Crate Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
+      - name: DevMap Accuracy Smoke Tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo test --manifest-path src-tauri/vendored/devmap-accuracy-smoke/Cargo.toml -p devmap-accuracy-smoke --target-dir "${RUNNER_TEMP:-/tmp}/devmap-accuracy-smoke-target" -- --test-threads=1
+          rm -f src-tauri/vendored/devmap-accuracy-smoke/Cargo.lock
 
       - name: Descriptor inheritance under concurrent spawns
         # The test is #[ignore]d out of the suite above: it is a 12,003-spawn,
@@ -686,12 +812,12 @@ jobs:
           cache-on-failure: true
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: cargo-nextest@0.9.150
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -700,8 +826,22 @@ jobs:
         with:
           bun-version-file: package.json
 
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile
+
+      - name: Save Bun cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
 
       - name: Frontend Vite Build
         run: bun run build
@@ -735,8 +875,42 @@ jobs:
           path: ~/.cache/gitpulse-ci/devmap
           key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
 
-      - name: Check out Manvi at MANVI_REV
+      # The File Explorer content-search integration tests drive the real
+      # `dcgrep` CLI, built from DevCouncil at DEVMAP_REV and cached on that SHA.
+      - name: Cache dcgrep
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/dcgrep
+          key: dcgrep-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Install dcgrep
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/dcgrep"
+          if [ ! -x "$root/bin/dcgrep.exe" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" dc-grep --locked --root "$root"
+          fi
+          bin_dir="$(cygpath -w "$root/bin")"
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          "$root/bin/dcgrep.exe" health
+
+      - name: Keep the verified dcgrep build
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/dcgrep
+          key: dcgrep-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Cache manvi
+        id: manvi-cache
         if: ${{ !cancelled() }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/manvi
+          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
+
+      - name: Check out Manvi at MANVI_REV
+        if: ${{ !cancelled() && steps.manvi-cache.outputs.cache-hit != 'true' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -745,18 +919,11 @@ jobs:
           git -C "$src" checkout --quiet "$MANVI_REV"
 
       - name: Setup Go for Manvi
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.manvi-cache.outputs.cache-hit != 'true' }}
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
           cache: false
-
-      - name: Cache manvi
-        if: ${{ !cancelled() }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
 
       - name: Install manvi
         if: ${{ !cancelled() }}
@@ -775,6 +942,7 @@ jobs:
           "$root/bin/$exe" --version
 
       - name: Keep the manvi build
+        if: ${{ steps.manvi-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/manvi
@@ -847,17 +1015,18 @@ jobs:
             src-tauri
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
+            src-tauri/crates/waylode-protocol
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: cargo-nextest@0.9.150
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -866,8 +1035,22 @@ jobs:
         with:
           bun-version-file: package.json
 
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile
+
+      - name: Save Bun cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
 
       - name: Frontend Vite Build
         run: bun run build
@@ -882,6 +1065,10 @@ jobs:
       - name: Terminal State Crate Tests
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
+      - name: Protocol Crate Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --locked --no-fail-fast -- --test-threads=1
 
       # shell: bash guarantees plain UTF-8 output (PowerShell redirection adds a UTF-16LE BOM).
       - name: List the whole Rust suite
@@ -937,18 +1124,19 @@ jobs:
             crates/waylode-worktree
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
+            src-tauri/crates/waylode-protocol
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
 
       # The same pin as the shards: an archive is read by the nextest that runs it.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: cargo-nextest@0.9.150
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -957,8 +1145,22 @@ jobs:
         with:
           bun-version-file: package.json
 
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile
+
+      - name: Save Bun cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
 
       # The Rust build embeds ../dist (see rust-test-linux).
       - name: Frontend Vite Build
@@ -1035,12 +1237,12 @@ jobs:
       # nextest release cannot change the partition hash or the report between
       # two pushes and move a test to a different shard.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: cargo-nextest@0.9.150
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -1049,8 +1251,22 @@ jobs:
         with:
           bun-version-file: package.json
 
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile
+
+      - name: Save Bun cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
 
       # The Rust build embeds ../dist (see rust-test-linux).
       - name: Frontend Vite Build
@@ -1083,6 +1299,31 @@ jobs:
           path: ~/.cache/gitpulse-ci/devmap
           key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
 
+      # The File Explorer content-search integration tests drive the real
+      # `dcgrep` CLI, built from DevCouncil at DEVMAP_REV and cached on that SHA.
+      - name: Cache dcgrep
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/dcgrep
+          key: dcgrep-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Install dcgrep
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/dcgrep"
+          if [ ! -x "$root/bin/dcgrep" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" dc-grep --locked --root "$root"
+          fi
+          echo "$root/bin" >> "$GITHUB_PATH"
+          "$root/bin/dcgrep" health
+
+      - name: Keep the verified dcgrep build
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/dcgrep
+          key: dcgrep-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
       # Two tests drive a real `manvi` under its default gate, which no runner
       # has: mcp::tests::worktree_create_default_lane_is_writable_under_default_manvi_gate
       # and hooks::tests::adv_held::a_bound_session_is_denied_an_unplanned_write_into_an_unreadable_nested_checkout
@@ -1092,8 +1333,16 @@ jobs:
       # as in Manvi's own Windows release, and its policy decisions use Go's
       # fnmatch either way. Go's version is the one Manvi's go.mod names. Cached
       # on the SHA and saved as soon as it runs, as devmap is.
-      - name: Check out Manvi at MANVI_REV
+      - name: Cache manvi
+        id: manvi-cache
         if: ${{ !cancelled() }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/manvi
+          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
+
+      - name: Check out Manvi at MANVI_REV
+        if: ${{ !cancelled() && steps.manvi-cache.outputs.cache-hit != 'true' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1102,18 +1351,11 @@ jobs:
           git -C "$src" checkout --quiet "$MANVI_REV"
 
       - name: Setup Go for Manvi
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.manvi-cache.outputs.cache-hit != 'true' }}
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
           cache: false
-
-      - name: Cache manvi
-        if: ${{ !cancelled() }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
 
       - name: Install manvi
         if: ${{ !cancelled() }}
@@ -1131,6 +1373,7 @@ jobs:
           "$root/bin/$exe" --version
 
       - name: Keep the manvi build
+        if: ${{ steps.manvi-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/manvi
@@ -1206,17 +1449,18 @@ jobs:
             crates/waylode-worktree
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
+            src-tauri/crates/waylode-protocol
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: cargo-nextest@0.9.150
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -1225,8 +1469,22 @@ jobs:
         with:
           bun-version-file: package.json
 
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile
+
+      - name: Save Bun cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
 
       - name: Frontend Vite Build
         run: bun run build
@@ -1275,6 +1533,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --no-fail-fast -- --test-threads=1
 
+      - name: Protocol Crate Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
       - name: Descriptor inheritance under concurrent spawns
         # As in rust-test-linux-extras: the #[ignore]d burst, run by name,
         # failing when it collects nothing.
@@ -1321,7 +1583,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -1392,7 +1654,7 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -1417,8 +1679,22 @@ jobs:
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           cache-on-failure: true
 
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile
+
+      - name: Save Bun cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
 
       # As release.yml: a beta's Linux leg bundles no .rpm, and Windows legs
       # build with `--features gui -- --locked --no-default-features` so
@@ -1524,14 +1800,45 @@ jobs:
         with:
           toolchain: '1.100.0'
 
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache (gusset-engine)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: third_party/DevCouncil/rust/gusset-engine
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          key: ${{ env.DEVCOUNCIL_PIN }}
+          cache-on-failure: true
+
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go/go.mod
           cache: false
 
+      - name: Resolve Go cache directories
+        id: go-cache-dirs
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "gomodcache=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go-cache-dirs.outputs.gocache }}
+            ${{ steps.go-cache-dirs.outputs.gomodcache }}
+          key: gusset-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go/go.mod') }}-${{ env.DEVCOUNCIL_PIN }}-${{ env.GUSSET_PIN }}
+          restore-keys: |
+            gusset-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go/go.mod') }}-
+            gusset-go-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -1557,6 +1864,14 @@ jobs:
           cd go
           go vet -tags gusset ./...
           go test -race -tags gusset -count=1 ./...
+
+      - name: Save Go cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go-cache-dirs.outputs.gocache }}
+            ${{ steps.go-cache-dirs.outputs.gomodcache }}
+          key: gusset-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go/go.mod') }}-${{ env.DEVCOUNCIL_PIN }}-${{ env.GUSSET_PIN }}
 
       - name: gusset-check
         run: bun run gusset:check
@@ -1598,3 +1913,29 @@ jobs:
           fi
           echo "Checking $(git rev-list --count "$TIP" --not "$BASE") commit(s) in $BASE..$TIP"
           bun run check:fixture-authors "$TIP" "$BASE"
+
+  # Enforce all 19 UI and accessibility design rules in strict mode.
+  # scripts/design-lint.mjs uses only Node built-in modules and local repository
+  # files, so this job reports design violations in seconds without `bun install`.
+  design-lint:
+    name: Design Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Design Lint Gate
+        run: bun run design:gate

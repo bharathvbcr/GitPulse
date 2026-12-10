@@ -1,15 +1,20 @@
 //! Wire types for the MANVI host plane (`manvi serve`).
 //!
 //! The transport is NDJSON in both directions: one request object per line on
-//! the child's stdin, exactly one response object per line on its stdout. The
-//! harness ignores unknown request fields and we ignore unknown result fields,
-//! so a newer sidecar can add result fields without breaking this build.
+//! the child's stdin, exactly one response object per line on its stdout. We
+//! always ignore unknown response fields, so a newer sidecar can add result
+//! fields without breaking this build; request strictness is per operation and
+//! recorded in `contracts/serve.ops.schema.json`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Protocol major version this client was written against.
 pub const PROTOCOL_VERSION: i64 = 1;
+/// Lowest protocol major version this client can negotiate during `hello`.
+pub const MIN_PROTOCOL_VERSION: i64 = PROTOCOL_VERSION;
+/// Highest protocol major version this client can negotiate during `hello`.
+pub const MAX_PROTOCOL_VERSION: i64 = PROTOCOL_VERSION;
 
 pub const OP_HELLO: &str = "hello";
 pub const OP_POLICY_CHECK_FILE: &str = "policy.check.file";
@@ -61,10 +66,31 @@ impl std::fmt::Display for WireError {
 pub struct HelloResult {
     #[serde(default)]
     pub protocol: i64,
+    /// Lowest protocol major version the running harness supports. `None` means
+    /// a Manvi build that predates version-range negotiation.
+    #[serde(default)]
+    pub min_protocol: Option<i64>,
+    /// Highest protocol major version the running harness supports. `None` means
+    /// a Manvi build that predates version-range negotiation.
+    #[serde(default)]
+    pub max_protocol: Option<i64>,
     #[serde(default)]
     pub ops: Vec<String>,
     #[serde(default)]
     pub posture: String,
+    /// Whether repository hard rules are active in the running harness.
+    /// `None` means a build that predates this field and did not report it.
+    #[serde(default)]
+    pub hard_rules: Option<bool>,
+    /// Where the effective `hard_rules` setting came from (e.g. "default", "env", "flag").
+    #[serde(default)]
+    pub hard_rules_origin: Option<String>,
+    /// Whether `policy.scope.allow_neighbors` is enabled in the running harness.
+    #[serde(default)]
+    pub allow_neighbors: Option<bool>,
+    /// Whether `policy.scope.allow_same_dir` is enabled in the running harness.
+    #[serde(default)]
+    pub allow_same_dir: Option<bool>,
     /// Coding agents the running harness has a *managed* adapter for.
     ///
     /// `None` means this build did not say — every Manvi that predates the
@@ -85,6 +111,11 @@ pub struct HelloResult {
     pub withholds_provider_credentials: Option<bool>,
     #[serde(default)]
     pub withheld_provider_env: Option<Vec<String>>,
+    /// Whether this Manvi build emits canonical uppercase `E_*` wire codes
+    /// with policy-defined `retryable` flags across all handlers. `None` or
+    /// `Some(false)` means a build that predates canonical error negotiation.
+    #[serde(default)]
+    pub canonical_errors: Option<bool>,
 }
 
 /// One op's lane and the deadline Manvi enforces on it.
@@ -129,6 +160,12 @@ impl HelloResult {
                 reason: "this Manvi build does not report which managed adapters it has".into(),
             },
         }
+    }
+
+    /// Whether this server advertised canonical `E_*` error codes and
+    /// authoritative wire `retryable` flags.
+    pub fn uses_canonical_errors(&self) -> bool {
+        self.canonical_errors == Some(true)
     }
 }
 
@@ -191,6 +228,45 @@ mod managed_adapter_tests {
             codex_only.managed_adapter("claude"),
             both.managed_adapter("claude")
         );
+    }
+
+    #[test]
+    fn hello_result_reads_optional_protocol_bounds() {
+        let negotiated: HelloResult = serde_json::from_str(
+            r#"{"protocol":1,"min_protocol":1,"max_protocol":2,"ops":["hello"],"posture":"host"}"#,
+        )
+        .unwrap();
+        assert_eq!(negotiated.protocol, 1);
+        assert_eq!(negotiated.min_protocol, Some(1));
+        assert_eq!(negotiated.max_protocol, Some(2));
+
+        let legacy: HelloResult =
+            serde_json::from_str(r#"{"protocol":1,"ops":["hello"],"posture":"host"}"#).unwrap();
+        assert_eq!(legacy.protocol, 1);
+        assert_eq!(legacy.min_protocol, None);
+        assert_eq!(legacy.max_protocol, None);
+    }
+
+    #[test]
+    fn canonical_errors_capability_defaults_false_when_absent_and_honors_true() {
+        let legacy: HelloResult =
+            serde_json::from_str(r#"{"protocol":1,"ops":["hello"],"posture":"host"}"#).unwrap();
+        assert_eq!(legacy.canonical_errors, None);
+        assert!(!legacy.uses_canonical_errors());
+
+        let disabled: HelloResult = serde_json::from_str(
+            r#"{"protocol":1,"ops":["hello"],"posture":"host","canonical_errors":false}"#,
+        )
+        .unwrap();
+        assert_eq!(disabled.canonical_errors, Some(false));
+        assert!(!disabled.uses_canonical_errors());
+
+        let canonical: HelloResult = serde_json::from_str(
+            r#"{"protocol":1,"ops":["hello"],"posture":"host","canonical_errors":true}"#,
+        )
+        .unwrap();
+        assert_eq!(canonical.canonical_errors, Some(true));
+        assert!(canonical.uses_canonical_errors());
     }
 
     /// Hostile and malformed handshakes, because this field decides whether a
@@ -294,6 +370,25 @@ mod managed_adapter_tests {
         )
         .unwrap();
         assert_eq!(new.managed_adapter("codex"), ManagedAdapter::Present);
+    }
+
+    #[test]
+    fn hello_decodes_policy_flags_and_preserves_absence_for_older_builds() {
+        let legacy: HelloResult =
+            serde_json::from_str(r#"{"protocol":1,"ops":["hello"],"posture":"host"}"#).unwrap();
+        assert_eq!(legacy.hard_rules, None);
+        assert_eq!(legacy.hard_rules_origin, None);
+        assert_eq!(legacy.allow_neighbors, None);
+        assert_eq!(legacy.allow_same_dir, None);
+
+        let weakened: HelloResult = serde_json::from_str(
+            r#"{"protocol":1,"ops":["hello"],"posture":"devcouncil","hard_rules":false,"hard_rules_origin":"env","allow_neighbors":true,"allow_same_dir":false}"#,
+        )
+        .unwrap();
+        assert_eq!(weakened.hard_rules, Some(false));
+        assert_eq!(weakened.hard_rules_origin.as_deref(), Some("env"));
+        assert_eq!(weakened.allow_neighbors, Some(true));
+        assert_eq!(weakened.allow_same_dir, Some(false));
     }
 }
 

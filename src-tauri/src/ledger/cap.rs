@@ -16,7 +16,7 @@
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use super::LedgerEvent;
+use super::{LedgerEvent, UsageEventRow};
 
 /// Longest `object` the ledger stores, in bytes.
 pub(super) const OBJECT_CAP_BYTES: usize = 2048;
@@ -608,6 +608,25 @@ impl LedgerEvent {
     }
 }
 
+impl UsageEventRow {
+    /// Applies the same per-field byte caps as [`LedgerEvent::bounded_recorded`]
+    /// to a projected `session.usage` row.
+    pub(super) fn bounded(mut self) -> Self {
+        self.ts_utc = bound_field(self.ts_utc, ID_FIELD_CAP_BYTES);
+        self.actor_kind = bound_field(self.actor_kind, ID_FIELD_CAP_BYTES);
+        self.actor_id = self
+            .actor_id
+            .map(|text| bound_field(text, ID_FIELD_CAP_BYTES));
+        self.session_id = self
+            .session_id
+            .map(|text| bound_field(text, ID_FIELD_CAP_BYTES));
+        self.detail_json = self
+            .detail_json
+            .map(|text| bound_json_text(&text, ROW_FIELD_CAP_BYTES));
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,6 +652,9 @@ mod tests {
             after_ref: None,
             duration_ms: None,
             detail_json: None,
+            chain_seq: None,
+            prev_sha256: None,
+            row_sha256: None,
         }
     }
 

@@ -761,13 +761,15 @@ pub async fn cmd_manvi_run_action(
     .await
 }
 
-/// Decodes a base64 PNG pasted from the user's clipboard into an owner-only
-/// (`0600`) scratch file so multimodal terminal agents (`claude`, `agy`, `codex`)
-/// can inspect it via `@path`.
+/// Decodes a base64 PNG pasted from the user's clipboard or cropped from the
+/// browser element picker into an owner-only (`0600`) file inside the
+/// authorized worktree's `<worktree_git_dir>/waylode/studio-artifacts/` so
+/// sandboxed coding agents (`claude`, `agy`, `codex`) can inspect it via `@path`.
 #[tauri::command(async)]
 pub async fn cmd_terminal_save_clipboard_image(
     tab_id: String,
     png_base64: String,
+    repo_path: String,
 ) -> Result<String, IpcError> {
     const MAX_BASE64_LEN: usize = 24 * 1024 * 1024;
     if png_base64.is_empty() {
@@ -782,8 +784,12 @@ pub async fn cmd_terminal_save_clipboard_image(
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(trimmed)
             .map_err(|e| CommandError::plain(format!("Invalid clipboard PNG base64: {e}")))?;
-        let path = crate::terminal::scratch_media::write_scratch_png("clipboard", &tab_id, &bytes)
-            .map_err(CommandError::plain)?;
+        let path = crate::terminal::scratch_media::write_worktree_artifact_png(
+            &repo_path,
+            "clipboard",
+            &tab_id,
+            &bytes,
+        )?;
         Ok(path.to_string_lossy().into_owned())
     })
     .await

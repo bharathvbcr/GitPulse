@@ -11,6 +11,8 @@ import {
   type BrowserBoxModel,
   type BrowserBoxSides,
   type BrowserComputedStyles,
+  type BrowserDomEdit,
+  type BrowserEditManifest,
   type BrowserElementPick,
   type BrowserElementRect,
 } from "./browserSession";
@@ -609,17 +611,48 @@ function isDefaultStyleValue(prop: string, val: string): boolean {
 }
 
 /**
- * Formats non-default computed styles as multi-line CSS declarations for clipboard copy.
+ * Formats non-default computed styles (plus inline style, CSS custom properties,
+ * and matched CSS rules when present) as multi-line CSS for clipboard copy.
  */
 export function formatComputedStylesCss(pick: BrowserElementPick): string {
-  if (!pick.styles) return "";
-  const lines: string[] = [];
-  for (const [key, cssProp] of STYLE_DECLARATIONS) {
-    const val = (pick.styles[key] ?? "").trim();
-    if (!val || isDefaultStyleValue(cssProp, val)) continue;
-    lines.push(`${cssProp}: ${val};`);
+  const sections: string[] = [];
+  if (pick.styles) {
+    const lines: string[] = [];
+    for (const [key, cssProp] of STYLE_DECLARATIONS) {
+      const val = (pick.styles[key] ?? "").trim();
+      if (!val || isDefaultStyleValue(cssProp, val)) continue;
+      lines.push(`${cssProp}: ${val};`);
+    }
+    if (lines.length > 0) sections.push(lines.join("\n"));
   }
-  return lines.join("\n");
+  const inlineStyle = (pick.inline_style ?? "").trim();
+  if (inlineStyle) {
+    sections.push(`/* Inline style */\n${inlineStyle}`);
+  }
+  if (pick.custom_properties && pick.custom_properties.length > 0) {
+    const varLines = pick.custom_properties
+      .filter((p) => p.name.trim() && p.value.trim())
+      .map((p) => `${p.name.trim()}: ${p.value.trim()};`);
+    if (varLines.length > 0) {
+      sections.push(`/* CSS variables */\n${varLines.join("\n")}`);
+    }
+  }
+  if (pick.matched_rules && pick.matched_rules.length > 0) {
+    const ruleBlocks = pick.matched_rules
+      .map((rule) => {
+        const decls = rule.declarations
+          .filter((d) => d.name.trim() && d.value.trim())
+          .map((d) => `  ${d.name.trim()}: ${d.value.trim()};`);
+        if (!rule.selector.trim() || decls.length === 0) return "";
+        const src = rule.source.trim() ? ` /* ${rule.source.trim()} */` : "";
+        return `${rule.selector.trim()}${src} {\n${decls.join("\n")}\n}`;
+      })
+      .filter(Boolean);
+    if (ruleBlocks.length > 0) {
+      sections.push(`/* Matched rules */\n${ruleBlocks.join("\n")}`);
+    }
+  }
+  return sections.join("\n\n");
 }
 
 /**
@@ -646,28 +679,88 @@ export function formatElementDetailsText(pick: BrowserElementPick): string {
     const attrs = pick.attributes.map((a) => `${a.name}="${a.value}"`).join(" ");
     lines.push(`Attributes: ${attrs}`);
   }
+  if (pick.inline_style?.trim()) {
+    lines.push(`Inline style: ${sanitizeInline(pick.inline_style, 320)}`);
+  }
+  if (pick.custom_properties && pick.custom_properties.length > 0) {
+    const vars = pick.custom_properties
+      .slice(0, 12)
+      .map((p) => `${p.name}=${p.value}`)
+      .join("; ");
+    if (vars) lines.push(`CSS variables: ${vars}`);
+  }
+  if (pick.matched_rules && pick.matched_rules.length > 0) {
+    const rules = pick.matched_rules
+      .slice(0, 6)
+      .map((r) => {
+        const decls = r.declarations.slice(0, 4).map((d) => `${d.name}:${d.value}`).join("; ");
+        return `${r.selector} (${r.source}) { ${decls} }`;
+      })
+      .join(" | ");
+    if (rules) lines.push(`Matched rules: ${rules}`);
+  }
   if (pick.html_snippet) lines.push(`HTML: ${pick.html_snippet}`);
   return lines.join("\n");
 }
 
-function summarizeInlineStyles(styles: BrowserComputedStyles | undefined): string {
-  if (!styles) return "";
-  const keys: readonly (readonly [keyof BrowserComputedStyles, string])[] = [
-    ["display", "display"],
-    ["position", "position"],
-    ["font_size", "font"],
-    ["color", "color"],
-    ["background_color", "bg"],
-    ["gap", "gap"],
-    ["border_radius", "radius"],
-  ];
-  const parts: string[] = [];
-  for (const [key, label] of keys) {
-    const val = sanitizeInline(styles[key] ?? "", 64);
-    if (!val || DEFAULT_STYLE_VALUES.has(val)) continue;
-    parts.push(`${label}:${val}`);
+function summarizeInlineStyles(pick: BrowserElementPick): string {
+  const segments: string[] = [];
+  const styles = pick.styles;
+  if (styles) {
+    const keys: readonly (readonly [keyof BrowserComputedStyles, string])[] = [
+      ["display", "display"],
+      ["position", "position"],
+      ["font_size", "font"],
+      ["color", "color"],
+      ["background_color", "bg"],
+      ["gap", "gap"],
+      ["border_radius", "radius"],
+    ];
+    const parts: string[] = [];
+    for (const [key, label] of keys) {
+      const val = sanitizeInline(styles[key] ?? "", 64);
+      if (!val || DEFAULT_STYLE_VALUES.has(val)) continue;
+      parts.push(`${label}:${val}`);
+    }
+    if (parts.length > 0) {
+      segments.push(`styles={${parts.join("; ").replace(/[\[\]]/g, "")}}`);
+    }
   }
-  return parts.length > 0 ? ` styles={${parts.join("; ").replace(/[\[\]]/g, "")}}` : "";
+  const inlineStyle = sanitizeInline(pick.inline_style ?? "", 180).replace(/[\[\]]/g, "");
+  if (inlineStyle) {
+    segments.push(`inline={${inlineStyle}}`);
+  }
+  if (pick.custom_properties && pick.custom_properties.length > 0) {
+    const vars = pick.custom_properties
+      .slice(0, 6)
+      .map((p) => {
+        const name = sanitizeInline(p.name, 48).replace(/[\[\]]/g, "");
+        const val = sanitizeInline(p.value, 48).replace(/[\[\]]/g, "");
+        return name && val ? `${name}:${val}` : "";
+      })
+      .filter(Boolean);
+    if (vars.length > 0) {
+      segments.push(`vars={${vars.join("; ")}}`);
+    }
+  }
+  if (pick.matched_rules && pick.matched_rules.length > 0) {
+    const rules = pick.matched_rules
+      .slice(0, 4)
+      .map((r) => {
+        const sel = sanitizeInline(r.selector, 64).replace(/[\[\]]/g, "");
+        const decls = r.declarations
+          .slice(0, 4)
+          .map((d) => `${sanitizeInline(d.name, 32)}:${sanitizeInline(d.value, 48)}`)
+          .join("; ")
+          .replace(/[\[\]]/g, "");
+        return sel && decls ? `${sel}{${decls}}` : "";
+      })
+      .filter(Boolean);
+    if (rules.length > 0) {
+      segments.push(`rules={${rules.join(" | ")}}`);
+    }
+  }
+  return segments.length > 0 ? ` ${segments.join(" ")}` : "";
 }
 
 function summarizeInlineAncestors(pick: BrowserElementPick): string {
@@ -682,19 +775,191 @@ function summarizeInlineAncestors(pick: BrowserElementPick): string {
   return trail.length > 0 ? ` path=${trail.join(" > ")}` : "";
 }
 
+export const ALLOWED_EDIT_ATTRIBUTES = [
+  "alt",
+  "title",
+  "placeholder",
+  "aria-label",
+  "aria-expanded",
+  "aria-selected",
+  "aria-checked",
+  "aria-disabled",
+  "aria-current",
+  "role",
+  "href",
+  "data-testid",
+  "data-slot",
+  "data-state",
+  "disabled",
+  "readonly",
+] as const;
+
+const ALLOWED_EDIT_ATTR_SET = new Set<string>(ALLOWED_EDIT_ATTRIBUTES);
+
+/** Returns true when `pick` is a password or sensitive input that must never be edited. */
+export function isSensitivePickInput(pick: BrowserElementPick | null): boolean {
+  if (!pick) return false;
+  const tag = pick.tag.trim().toLowerCase();
+  if (tag !== "input" && tag !== "textarea") return false;
+  for (const attr of pick.attributes ?? []) {
+    const name = attr.name.trim().toLowerCase();
+    const val = attr.value.trim().toLowerCase();
+    if (name === "type" && val === "password") return true;
+    if ((name === "name" || name === "autocomplete") && /password|secret|token|cc-|one-time-code/i.test(val)) {
+      return true;
+    }
+  }
+  const sel = pick.selector.replace(/\s+/g, "").toLowerCase();
+  return sel.includes('type="password"') || sel.includes("type='password'") || sel.includes("type=password");
+}
+
+/** Returns true when `name` is an allowlisted non-script HTML attribute for live editing. */
+export function isAllowedEditAttribute(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (!lower || lower.startsWith("on") || lower === "style" || lower === "srcdoc" || lower === "src") {
+    return false;
+  }
+  return ALLOWED_EDIT_ATTR_SET.has(lower);
+}
+
+/** Returns true when `value` contains no `javascript:`, `vbscript:`, or `data:text/html` URL schemes. */
+export function isSafeEditAttributeValue(value: string): boolean {
+  const compact = value.replace(/[\x00-\x20\x7f]+/g, "").toLowerCase();
+  return (
+    !compact.startsWith("javascript:") &&
+    !compact.startsWith("vbscript:") &&
+    !compact.startsWith("data:text/html") &&
+    !compact.includes("javascript:") &&
+    !compact.includes("vbscript:")
+  );
+}
+
+/** Returns true when an inline CSS value has no `url()`, `expression()`, `@import`, or injection delimiters. */
+export function isSafeStyleValue(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  if (/[;{}\r\n]/.test(trimmed)) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower.includes("expression(") || lower.includes("url(") || lower.includes("@import")) {
+    return false;
+  }
+  return isSafeEditAttributeValue(trimmed);
+}
+
+/** Stable deduplication key for a staged edit targeting `(selector, frame, shadow, kind, property)`. */
+export function stagedEditKey(edit: Pick<BrowserDomEdit, "selector" | "frame_url" | "shadow_host" | "kind" | "property">): string {
+  const prop = edit.kind === "style" || edit.kind === "attribute" ? (edit.property ?? "").trim().toLowerCase() : "";
+  return `${edit.selector.trim()}|${edit.frame_url ?? ""}|${edit.shadow_host ?? ""}|${edit.kind}|${prop}`;
+}
+
+/**
+ * Inserts or updates a staged edit in `edits`, preserving the earliest captured
+ * `original_value` when the same target+field is edited multiple times. If the
+ * new value matches `original_value`, the edit is removed cleanly.
+ */
+export function upsertStagedEdit(
+  edits: readonly BrowserDomEdit[],
+  incoming: Omit<BrowserDomEdit, "id"> & { id?: string },
+): BrowserDomEdit[] {
+  const key = stagedEditKey(incoming);
+  const existingIdx = edits.findIndex((e) => stagedEditKey(e) === key);
+  if (existingIdx >= 0) {
+    const existing = edits[existingIdx];
+    const orig = existing.original_value ?? incoming.original_value ?? null;
+    if (orig !== null && incoming.value === orig) {
+      return edits.filter((_, idx) => idx !== existingIdx);
+    }
+    const updated: BrowserDomEdit = {
+      ...existing,
+      ...incoming,
+      id: existing.id,
+      original_value: orig,
+    };
+    return edits.map((e, idx) => (idx === existingIdx ? updated : e));
+  }
+  if (incoming.original_value !== undefined && incoming.original_value !== null && incoming.value === incoming.original_value) {
+    return [...edits];
+  }
+  const id = incoming.id?.trim() || `edit-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  return [...edits, { ...incoming, id }];
+}
+
+/** Removes the staged edit with `id` from `edits`. */
+export function removeStagedEdit(edits: readonly BrowserDomEdit[], id: string): BrowserDomEdit[] {
+  return edits.filter((e) => e.id !== id);
+}
+
+/** Returns a compact human-readable pill label for a staged edit. */
+export function formatStagedEditLabel(edit: BrowserDomEdit): string {
+  const target = sanitizeInline(edit.selector, 28);
+  const val = sanitizeInline(edit.value, 28) || "(cleared)";
+  switch (edit.kind) {
+    case "text":
+      return `${target} text="${val}"`;
+    case "classes":
+      return `${target} class="${val}"`;
+    case "style":
+      return `${target} ${edit.property || "style"}: ${val}`;
+    case "attribute":
+      return `${target} [${edit.property || "attr"}="${val}"]`;
+  }
+}
+
+/** Builds a worktree-scoped JSON edit manifest for agent handoff. */
+export function buildEditManifest(
+  picks: readonly BrowserElementPick[],
+  edits: readonly BrowserDomEdit[],
+  options?: { note?: string; snapshotPath?: string | null },
+): BrowserEditManifest {
+  const seen = new Set<string>();
+  const targets: BrowserEditManifest["targets"] = [];
+  for (const pick of picks) {
+    const key = `${pick.selector}|${pick.frame_url ?? ""}|${pick.shadow_host ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    targets.push({
+      selector: pick.selector,
+      short_selector: pick.short_selector ?? null,
+      tag: pick.tag,
+      test_id: pick.test_id || null,
+      role: pick.role || null,
+      frame_url: pick.frame_url || null,
+      shadow_host: pick.shadow_host || null,
+    });
+  }
+  return {
+    version: 1,
+    page_url: picks[0]?.url ?? "",
+    note: options?.note?.trim() || null,
+    snapshot_path: options?.snapshotPath || null,
+    targets,
+    edits: [...edits],
+  };
+}
+
 /**
  * Formats one or more picked elements (plus optional note, styles, ancestors,
- * and screenshot path) into a strictly single-line prompt reference suitable
- * for `TerminalSession.insertChecked`.
+ * screenshot path, and staged edit manifest path) into a strictly single-line
+ * prompt reference suitable for `TerminalSession.insertChecked`.
  */
 export function formatRichElementPrompt(
   pngPath: string | null,
   picks: readonly BrowserElementPick[],
-  options?: { note?: string; includeStyles?: boolean; includeAncestors?: boolean },
+  options?: {
+    note?: string;
+    includeStyles?: boolean;
+    includeAncestors?: boolean;
+    editManifestPath?: string | null;
+    stagedEdits?: readonly BrowserDomEdit[];
+  },
 ): string {
   if (picks.length === 0) return "";
 
   const cleanPath = pngPath ? pngPath.replace(/[\r\n\x00-\x1f\x7f]+/g, "").trim() : "";
+  const cleanManifestPath = options?.editManifestPath
+    ? options.editManifestPath.replace(/[\r\n\x00-\x1f\x7f]+/g, "").trim()
+    : "";
+  const stagedEdits = options?.stagedEdits ?? [];
   const cleanNote = sanitizeInline(options?.note ?? "", 500).replace(/[\[\]]/g, "");
   const includeStyles = Boolean(options?.includeStyles);
   const includeAncestors = Boolean(options?.includeAncestors);
@@ -702,6 +967,8 @@ export function formatRichElementPrompt(
   if (
     picks.length === 1 &&
     cleanPath &&
+    !cleanManifestPath &&
+    stagedEdits.length === 0 &&
     !cleanNote &&
     !includeStyles &&
     !includeAncestors &&
@@ -714,6 +981,9 @@ export function formatRichElementPrompt(
   }
 
   const formattedPath = cleanPath ? `@${/\s/.test(cleanPath) ? `"${cleanPath}"` : cleanPath} ` : "";
+  const formattedManifest = cleanManifestPath
+    ? `@${/\s/.test(cleanManifestPath) ? `"${cleanManifestPath}"` : cleanManifestPath} `
+    : "";
   const cleanUrl = sanitizeInline(picks[0].url, 512).replace(/[\[\]]/g, "");
   const urlPart = cleanUrl ? `${cleanUrl} ` : "";
 
@@ -739,12 +1009,19 @@ export function formatRichElementPrompt(
     const iframePart = pick.in_iframe ? ` iframe=${frameUrl || "(unknown)"}` : "";
     const textPart = text ? ` "${text}"` : "";
     const ancestorsPart = includeAncestors ? summarizeInlineAncestors(pick) : "";
-    const stylesPart = includeStyles ? summarizeInlineStyles(pick.styles) : "";
+    const stylesPart = includeStyles ? summarizeInlineStyles(pick) : "";
     return `${prefix}<${cleanSelector}> ${w}x${h}${testIdPart}${rolePart}${shadowPart}${iframePart}${textPart}${ancestorsPart}${stylesPart}`;
   });
 
+  const editsPart =
+    stagedEdits.length > 0
+      ? ` Edits(${stagedEdits.length}): ${stagedEdits
+          .slice(0, 6)
+          .map((e) => formatStagedEditLabel(e).replace(/[\[\]]/g, ""))
+          .join("; ")}${stagedEdits.length > 6 ? ` (+${stagedEdits.length - 6} more)` : ""}`
+      : "";
   const notePart = cleanNote ? ` Note: ${cleanNote}` : "";
-  const raw = `${formattedPath}[${urlPart}${items.join(" | ")}]${notePart}`;
+  const raw = `${formattedManifest}${formattedPath}[${urlPart}${items.join(" | ")}]${editsPart}${notePart}`;
   const singleLine = raw.replace(/[\r\n\x00-\x1f\x7f]+/g, " ").replace(/ {2,}/g, " ").trim();
   return singleLine ? `${singleLine} ` : "";
 }

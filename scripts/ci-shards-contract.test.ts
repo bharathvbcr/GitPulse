@@ -159,6 +159,68 @@ export function shardProblems(ci: string, nextest: string): string[] {
   return problems;
 }
 
+/** What release.yml says about its sharded Linux tag-time tests, or why it is misconfigured. */
+export function releaseShardProblems(release: string, ci: string, nextest: string): string[] {
+  const problems: string[] = [];
+  if (jobText(release, "tests")) problems.push("release.yml still defines an unsharded `tests` job");
+  const shards = jobText(release, "tests-rust");
+  const extras = jobText(release, "tests-rust-extras");
+  const frontend = jobText(release, "tests-frontend");
+  const complete = jobText(release, "tests-complete");
+  if (!frontend) problems.push("release.yml has no `tests-frontend` job");
+  if (!shards) problems.push("release.yml has no `tests-rust` job");
+  if (!extras) problems.push("release.yml has no `tests-rust-extras` job");
+  if (!complete) problems.push("release.yml has no `tests-complete` job");
+
+  const runs = shards.split("\n").filter((line) => /\bcargo nextest run\b/.test(line));
+  if (runs.length !== 1) problems.push(`tests-rust: expected exactly one \`cargo nextest run\` line, found ${runs.length}`);
+  const run = runs[0] ?? "";
+  const denominator = /--partition hash:\$\{\{ matrix\.shard \}\}\/(\d+)/.exec(run)?.[1];
+  if (!denominator) problems.push("tests-rust: the nextest run is not `--partition hash:${{ matrix.shard }}/N`");
+  if (!/--profile ci\b/.test(run)) problems.push("tests-rust: the nextest run does not use `--profile ci`");
+  if (!run.includes("--no-fail-fast")) problems.push("tests-rust: the nextest run can stop at its first failure");
+
+  const axis = /\n\s+shard: \[([^\]]*)\]/.exec(shards)?.[1];
+  const listed = (axis ?? "").split(",").map((v) => Number(v.trim())).filter((n) => Number.isInteger(n)).sort((a, b) => a - b);
+  const count = Number(denominator);
+  if (axis === undefined || !denominator || listed.join(",") !== Array.from({ length: count }, (_, i) => i + 1).join(",")) {
+    problems.push(`tests-rust: the shard axis [${listed}] is not exactly 1..${denominator ?? "N"}`);
+  }
+
+  const named = /name: Pre-flight Tests \(Rust, shard \$\{\{ matrix\.shard \}\}\/(\d+)\)/.exec(shards)?.[1];
+  if (named !== denominator) problems.push(`tests-rust: the job name says /${named}, the partition /${denominator}`);
+
+  const uploadRe = /name: release-junit-linux-shard-\$\{\{ matrix\.shard \}\}/g;
+  if ((shards.match(uploadRe) ?? []).length !== 1) problems.push("tests-rust: shards do not upload `release-junit-linux-shard-<n>`");
+  if (!extras.includes("name: release-nextest-list-linux")) problems.push("tests-rust-extras: does not upload `release-nextest-list-linux`");
+  if (!/shell: bash\n\s+run: cargo nextest list /.test(extras)) problems.push("tests-rust-extras: does not write nextest-list.json through bash");
+
+  const check = complete.split("\n").find((line) => line.includes("scripts/check-shard-coverage.mjs")) ?? "";
+  if (!check) problems.push("tests-complete: no step runs scripts/check-shard-coverage.mjs");
+  const checked = /--shards (\d+)/.exec(check)?.[1];
+  if (checked !== denominator) problems.push(`tests-complete: expects ${checked} shards, partition has ${denominator}`);
+  const reports = [...check.matchAll(/release-junit-linux-shard-(\d+)\/junit\.xml/g)].map((m) => Number(m[1])).sort((a, b) => a - b);
+  if (reports.join(",") !== listed.join(",")) problems.push(`tests-complete: reads reports [${reports}], matrix runs [${listed}]`);
+  if (!complete.includes("name: release-nextest-list-linux")) problems.push("tests-complete: does not download `release-nextest-list-linux`");
+  for (const dep of ["preflight", "ci-provenance", "tests-frontend", "tests-rust", "tests-rust-extras"]) {
+    if (!new RegExp(`needs: \\[[^\\]]*\\b${dep}\\b[^\\]]*\\]`).test(complete)) {
+      problems.push(`tests-complete: does not need ${dep}`);
+    }
+  }
+  if (/^    if:/m.test(complete)) problems.push("tests-complete has a job-level `if`, which can skip it and leave the gate green");
+
+  const ciNextestPin = /tool: cargo-nextest@(\d+\.\d+\.\d+)/.exec(ci)?.[1];
+  const shardPin = /tool: cargo-nextest@(\d+\.\d+\.\d+)/.exec(shards)?.[1];
+  const extrasPin = /tool: cargo-nextest@(\d+\.\d+\.\d+)/.exec(extras)?.[1];
+  if (!ciNextestPin || shardPin !== ciNextestPin || extrasPin !== ciNextestPin) {
+    problems.push(`release.yml cargo-nextest pins (${shardPin}, ${extrasPin}) do not match ci.yml (${ciNextestPin})`);
+  }
+
+  const profile = /\n\[profile\.ci\]\n([^[]*)/.exec(nextest)?.[1] ?? "";
+  if (!/^test-threads\s*=\s*1\s*$/m.test(profile)) problems.push("[profile.ci] is not `test-threads = 1`");
+  return problems;
+}
+
 /**
  * Why a test in the macOS archive would fail, or compile, on a shard: a shard
  * is a fresh checkout with the archive's target/ and the packed source-tree
@@ -259,10 +321,16 @@ function expectedPushJobNames(yamlText: string): string[] {
 describe("ci shards contract", () => {
   const ci = read(".github/workflows/ci.yml");
   const coverage = read(".github/workflows/coverage.yml");
+  const e2eDesktop = read(".github/workflows/e2e-desktop.yml");
+  const release = read(".github/workflows/release.yml");
   const nextest = read("src-tauri/.config/nextest.toml");
 
   it("spells the shard count the same way everywhere across Linux, Windows, and macOS", () => {
     expect(shardProblems(ci, nextest)).toEqual([]);
+  });
+
+  it("shards release.yml Linux Rust tests with check-shard-coverage completeness and aligned nextest pins", () => {
+    expect(releaseShardProblems(release, ci, nextest)).toEqual([]);
   });
 
   it("runs nothing in the macOS archive that compiles or reads an unpacked build output on a shard", () => {
@@ -276,9 +344,10 @@ describe("ci shards contract", () => {
     expect(archiveRuntimeProblems(sources, new Set(tracked), packed)).toEqual([]);
   });
 
-  it("keeps release-state.mjs REQUIRED_WORKFLOW_JOBS in exact lockstep with ci.yml and coverage.yml", () => {
+  it("keeps release-state.mjs REQUIRED_WORKFLOW_JOBS in exact lockstep with ci.yml, coverage.yml, and e2e-desktop.yml", () => {
     expect([...REQUIRED_WORKFLOW_JOBS["ci.yml"]].sort()).toEqual(expectedPushJobNames(ci));
     expect([...REQUIRED_WORKFLOW_JOBS["coverage.yml"]].sort()).toEqual(expectedPushJobNames(coverage));
+    expect([...REQUIRED_WORKFLOW_JOBS["e2e-desktop.yml"]].sort()).toEqual(expectedPushJobNames(e2eDesktop));
   });
 
   describe("the rules fail on the shapes they are for", () => {
@@ -353,6 +422,17 @@ describe("ci shards contract", () => {
     });
     it("a profile that is no longer serial", () => {
       has(shardProblems(ci, nextest.replace(/(\[profile\.ci\]\ntest-threads = )1/, "$14")), "test-threads = 1");
+    });
+    it("release.yml completeness gate regressions", () => {
+      const brokenRelease = (from: string | RegExp, to: string) => {
+        const mutated = release.replace(from, to);
+        expect(mutated, `the mutation ${String(from)} matched nothing`).not.toBe(release);
+        return releaseShardProblems(mutated, ci, nextest);
+      };
+      has(brokenRelease("  tests-complete:\n    name:", "  tests-complete:\n    if: ${{ !cancelled() }}\n    name:"), "job-level `if`");
+      has(brokenRelease("--shards 3", "--shards 2"), "expects 2 shards");
+      has(brokenRelease("shard: [1, 2, 3]", "shard: [1, 2]"), "not exactly 1..3");
+      has(brokenRelease(/tool: cargo-nextest@\d+\.\d+\.\d+/, "tool: cargo-nextest@0.0.1"), "do not match ci.yml");
     });
   });
 });

@@ -252,7 +252,7 @@ describe("what GitPulse sends is declared by the contract", () => {
     // `check_command_allowing` delegates to `check_command_on`, which builds
     // the params for every lane; that is the function that sends them.
     const keys = paramKeys(block(policyRs, /pub\(crate\) fn check_command_on\(/));
-    expect(keys).toEqual(expect.arrayContaining(["command", "root", "scope"]));
+    expect(keys).toEqual(expect.arrayContaining(["command", "root", "scope", "enforce_allowlist"]));
     expect(undeclared(keys, "CommandCheckParams")).toEqual([]);
     expect(missingRequired(keys, "CommandCheckParams")).toEqual([]);
   });
@@ -275,7 +275,7 @@ describe("what GitPulse sends is declared by the contract", () => {
 
   it("HelloResult reads only fields Go sends", () => {
     const fields = structFields(protocolRs, "HelloResult");
-    expect(fields).toEqual(expect.arrayContaining(["protocol", "ops", "posture"]));
+    expect(fields).toEqual(expect.arrayContaining(["protocol", "ops", "posture", "hard_rules", "hard_rules_origin", "allow_neighbors", "allow_same_dir"]));
     expect(undeclared(fields, "HelloResult")).toEqual([]);
   });
 

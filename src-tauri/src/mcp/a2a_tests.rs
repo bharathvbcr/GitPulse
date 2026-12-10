@@ -3803,3 +3803,238 @@ fn a_forged_environment_session_id_cannot_claim_or_send_as_a_peer() {
     )
     .expect("the owner sends as itself");
 }
+
+#[test]
+fn session_teardown_enforces_credentials_and_peer_lane_ownership() {
+    use crate::engine::agent_bus;
+    use serde_json::Value;
+
+    let (_dir, repo) = trusted_git_repo();
+    let serial = crate::test_support::env::env_serial();
+    let victim_sid = "11111111-1111-4111-8111-111111111111";
+    let attacker_sid = "22222222-2222-4222-8222-222222222222";
+    let victim_proc = StandInProcess::spawn();
+    let attacker_proc = StandInProcess::spawn();
+
+    // Clean environment so no ambient session/token leaks into assertions.
+    let _env = crate::test_support::env::bind_env(&serial)
+        .remove("WAYLODE_SESSION_ID")
+        .remove("GITPULSE_SESSION_ID")
+        .remove("WAYLODE_TERMINAL_SESSION")
+        .remove("GITPULSE_TERMINAL_SESSION")
+        .remove(crate::terminal::orchestrate::SESSION_TOKEN_ENV)
+        .remove(crate::terminal::orchestrate::LEGACY_SESSION_TOKEN_ENV)
+        .remove(crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV);
+
+    handle_tool_call(
+        "waylode_agent_register",
+        &json!({
+            "repo_path": repo,
+            "peer_id": "victim-peer",
+            "provider": "claude",
+            "provider_session_id": victim_sid,
+            "pid": victim_proc.pid(),
+        }),
+    )
+    .expect("register victim peer");
+    handle_tool_call(
+        "waylode_worktree_claim",
+        &json!({
+            "repo_path": repo,
+            "agent_id": "victim-peer",
+            "branch": "main",
+            "claimed_files": ["src/victim.rs"],
+        }),
+    )
+    .expect("claim victim lane");
+
+    handle_tool_call(
+        "waylode_agent_register",
+        &json!({
+            "repo_path": repo,
+            "peer_id": "attacker-peer",
+            "provider": "claude",
+            "provider_session_id": attacker_sid,
+            "pid": attacker_proc.pid(),
+        }),
+    )
+    .expect("register attacker peer");
+
+    // 1. Invalid bogus caller_token must fail closed even in dry_run mode.
+    for dry_run in [false, true] {
+        let err = handle_tool_call(
+            "waylode_session_teardown",
+            &json!({
+                "repo_path": repo,
+                "peer_id": "victim-peer",
+                "release_lane": true,
+                "dry_run": dry_run,
+                "caller_session_id": "term-spoofed",
+                "caller_token": "invalid-bogus-token",
+            }),
+        )
+        .expect_err("bogus caller_token must be rejected");
+        assert!(
+            err.contains("invalid or expired terminal session credentials"),
+            "dry_run={dry_run}: {err}"
+        );
+    }
+
+    // 2. Partial credentials (session id without token, or token without session id) fail closed.
+    let partial_sid = handle_tool_call(
+        "waylode_session_teardown",
+        &json!({
+            "repo_path": repo,
+            "peer_id": "victim-peer",
+            "caller_session_id": "term-spoofed",
+        }),
+    )
+    .expect_err("caller_session_id without caller_token must be rejected");
+    assert!(
+        partial_sid.contains("partial terminal caller credentials"),
+        "{partial_sid}"
+    );
+
+    let partial_tok = handle_tool_call(
+        "waylode_session_teardown",
+        &json!({
+            "repo_path": repo,
+            "peer_id": "victim-peer",
+            "caller_token": crate::terminal::orchestrate::mint_session_token().unwrap(),
+        }),
+    )
+    .expect_err("caller_token without caller_session_id must be rejected");
+    assert!(
+        partial_tok.contains("partial terminal caller credentials"),
+        "{partial_tok}"
+    );
+
+    // 3. Unproven standalone caller cannot deregister a session-bound peer or release its lane.
+    let unproven = handle_tool_call(
+        "waylode_session_teardown",
+        &json!({
+            "repo_path": repo,
+            "peer_id": "victim-peer",
+            "release_lane": true,
+        }),
+    )
+    .expect("tool returns structured error outcome");
+    assert_eq!(unproven["ok"], false, "{unproven}");
+    assert_eq!(unproven["deregistered_peer"], Value::Null, "{unproven}");
+    assert_eq!(unproven["lane_released"], false, "{unproven}");
+
+    // 4. Another proven session cannot deregister victim-peer or release its lane.
+    {
+        let _attacker = TestAncestor::bind(attacker_proc.pid());
+        let cross = handle_tool_call(
+            "waylode_session_teardown",
+            &json!({
+                "repo_path": repo,
+                "peer_id": "victim-peer",
+                "release_lane": true,
+            }),
+        )
+        .expect("tool returns structured error outcome");
+        assert_eq!(cross["ok"], false, "{cross}");
+        assert_eq!(cross["deregistered_peer"], Value::Null, "{cross}");
+        assert_eq!(cross["lane_released"], false, "{cross}");
+    }
+
+    // Verify victim-peer and its lane claim are still intact.
+    let peers = agent_bus::list_reconciled_peers(&repo).expect("list peers");
+    assert!(
+        peers.iter().any(|p| p.record.peer_id == "victim-peer"),
+        "victim-peer must remain registered"
+    );
+    let claims = agent_bus::list_lanes(&repo).expect("list lanes");
+    assert!(
+        claims.iter().any(|c| c.agent_id == "victim-peer"),
+        "victim-peer lane claim must remain intact"
+    );
+
+    // 5. Attempting to teardown an unregistered peer_id must not release a lane claim of that name.
+    handle_tool_call(
+        "waylode_worktree_claim",
+        &json!({
+            "repo_path": repo,
+            "agent_id": "lane-only-agent",
+            "branch": "main",
+            "claimed_files": ["src/lane_only.rs"],
+        }),
+    )
+    .expect("claim lane-only-agent");
+    let no_peer = handle_tool_call(
+        "waylode_session_teardown",
+        &json!({
+            "repo_path": repo,
+            "peer_id": "lane-only-agent",
+            "release_lane": true,
+        }),
+    )
+    .expect("teardown missing peer");
+    assert_eq!(no_peer["deregistered_peer"], Value::Null, "{no_peer}");
+    assert_eq!(no_peer["lane_released"], false, "{no_peer}");
+    assert!(
+        agent_bus::list_lanes(&repo)
+            .expect("list lanes")
+            .iter()
+            .any(|c| c.agent_id == "lane-only-agent"),
+        "lane claim without a removed peer must not be released"
+    );
+
+    // 6. Positive control: victim's own proven ancestor process can deregister itself and release its lane.
+    {
+        let _victim = TestAncestor::bind(victim_proc.pid());
+        let self_td = handle_tool_call(
+            "waylode_session_teardown",
+            &json!({
+                "repo_path": repo,
+                "peer_id": "victim-peer",
+                "release_lane": true,
+            }),
+        )
+        .expect("owner self-teardown succeeds");
+        assert_eq!(self_td["ok"], true, "{self_td}");
+        assert_eq!(self_td["deregistered_peer"], "victim-peer", "{self_td}");
+        assert_eq!(self_td["lane_released"], true, "{self_td}");
+    }
+    assert!(
+        !agent_bus::list_reconciled_peers(&repo)
+            .expect("list peers")
+            .iter()
+            .any(|p| p.record.peer_id == "victim-peer"),
+        "victim-peer should be deregistered after self-teardown"
+    );
+    assert!(
+        !agent_bus::list_lanes(&repo)
+            .expect("list lanes")
+            .iter()
+            .any(|c| c.agent_id == "victim-peer"),
+        "victim-peer lane should be released after self-teardown"
+    );
+
+    // 7. Positive control: standalone CLI caller can still clean up an unbound peer (no provider_session_id).
+    handle_tool_call(
+        "waylode_agent_register",
+        &json!({
+            "repo_path": repo,
+            "peer_id": "unbound-cli-peer",
+            "provider": "claude",
+        }),
+    )
+    .expect("register unbound peer");
+    let unbound_td = handle_tool_call(
+        "waylode_session_teardown",
+        &json!({
+            "repo_path": repo,
+            "peer_id": "unbound-cli-peer",
+            "release_lane": true,
+        }),
+    )
+    .expect("standalone teardown of unbound peer succeeds");
+    assert_eq!(unbound_td["ok"], true, "{unbound_td}");
+    assert_eq!(
+        unbound_td["deregistered_peer"], "unbound-cli-peer",
+        "{unbound_td}"
+    );
+}

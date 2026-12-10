@@ -2703,6 +2703,8 @@ fn agent_deliver_echoes_request_id_and_caps_concurrent_handlers_at_four() {
         branch: None,
         prompt: None,
         task_id: None,
+        caller_token: None,
+        external_caller_id: None,
     };
 
     // Unattached owner refuses cleanly.
@@ -3048,4 +3050,168 @@ fn an_op_record_that_goes_unanswered_after_the_send_is_sent_unanswered() {
     assert!(sent.load(Ordering::Acquire));
     release_tx.send(()).unwrap();
     drop(owner);
+}
+
+fn browser_read_request(id: &str, action: &str, pane_id: Option<&str>) -> Request {
+    Request::BrowserRead {
+        id: id.to_string(),
+        repo: "/tmp/repo".to_string(),
+        action: action.to_string(),
+        pane_id: pane_id.map(str::to_owned),
+        selector: None,
+        query: None,
+        x: None,
+        y: None,
+        viewport_width: None,
+        viewport_height: None,
+        stack_index: None,
+        ancestor_depth: None,
+        frame_url: None,
+        shadow_host: None,
+    }
+}
+
+#[test]
+fn browser_read_validates_fields_and_round_trips_on_protocol_v1() {
+    assert_eq!(PROTOCOL, 1, "PROTOCOL must not be bumped for BrowserRead");
+    let list_req = browser_read_request("br-1", "list", None);
+    assert_eq!(list_req.answered_id(), Some("br-1"));
+    assert!(list_req.validate().is_ok());
+
+    // Inspect and snapshot require a valid pane_id.
+    assert!(browser_read_request("br-2", "inspect", None)
+        .validate()
+        .is_err());
+    assert!(browser_read_request("br-3", "snapshot", Some("../bad"))
+        .validate()
+        .is_err());
+    assert!(browser_read_request("br-4", "mutate", Some("pane-1"))
+        .validate()
+        .is_err());
+
+    // Partial coordinates are rejected.
+    let mut bad_coords = browser_read_request("br-5", "inspect", Some("pane-1"));
+    if let Request::BrowserRead { x, .. } = &mut bad_coords {
+        *x = Some(10);
+    }
+    assert!(bad_coords.validate().is_err());
+
+    let dir = profile();
+    let owner = primary(dir.path());
+    let socket = Paths::in_dir(&dir.path().canonicalize().unwrap()).socket;
+    // Unattached sink refuses cleanly.
+    let unattached = Secondary::connect(&socket)
+        .ok()
+        .expect("reach the owner")
+        .browser_read(&list_req, Duration::from_secs(5));
+    assert!(
+        unattached
+            .as_ref()
+            .is_err_and(|e| e.contains("not attached")),
+        "{unattached:?}"
+    );
+
+    owner.attach_browser_read(Arc::new(|req| match req {
+        Request::BrowserRead { repo, action, .. } => {
+            Ok(serde_json::json!({"repo": repo, "action": action}))
+        }
+        _ => Err("unexpected".into()),
+    }));
+    let reply = Secondary::connect(&socket)
+        .ok()
+        .expect("reach the owner")
+        .browser_read(&list_req, Duration::from_secs(5))
+        .expect("answered");
+    assert_eq!(
+        reply,
+        serde_json::json!({"repo": "/tmp/repo", "action": "list"})
+    );
+}
+
+#[test]
+fn browser_reads_are_bounded_and_never_starve_gate_hooks_or_relaunches() {
+    let dir = profile();
+    let owner = primary(dir.path());
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let entered = Arc::new(AtomicUsize::new(0));
+    {
+        let release = release.clone();
+        let entered = entered.clone();
+        owner.attach_browser_read(Arc::new(move |_| {
+            entered.fetch_add(1, Ordering::AcqRel);
+            let (open, wake) = &*release;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = wake.wait(open).unwrap();
+            }
+            Ok(serde_json::json!({"ok": true}))
+        }));
+    }
+    owner.attach_gate(Arc::new(|_, _| Ok(serde_json::json!({"verdict": "allow"}))));
+    let received = recorder(&owner);
+    let socket = Paths::in_dir(&dir.path().canonicalize().unwrap()).socket;
+
+    let held: Vec<_> = (0..MAX_BROWSER_READ_HANDLERS)
+        .map(|n| {
+            let socket = socket.clone();
+            std::thread::spawn(move || {
+                Secondary::connect(&socket)
+                    .ok()
+                    .expect("reach the owner")
+                    .browser_read(
+                        &browser_read_request(&format!("br-{n}"), "snapshot", Some("pane-1")),
+                        Duration::from_secs(30),
+                    )
+            })
+        })
+        .collect();
+    assert!(
+        crate::test_support::env::wait_until(Duration::from_secs(10), || {
+            entered.load(Ordering::Acquire) >= MAX_BROWSER_READ_HANDLERS
+        }),
+        "browser reads never filled"
+    );
+
+    // One past MAX_BROWSER_READ_HANDLERS is refused as busy at once.
+    let over = Secondary::connect(&socket)
+        .ok()
+        .expect("reach the owner")
+        .browser_read(
+            &browser_read_request("br-over", "snapshot", Some("pane-1")),
+            Duration::from_secs(5),
+        );
+    assert_eq!(over, Err("the browser read is busy".to_string()));
+    assert!(is_busy_refusal("the browser read is busy"));
+
+    // While all browser read slots are held, a gate hook verdict and a relaunch
+    // still succeed immediately without waiting on snapshots.
+    let gate_req = Request::GateCommand {
+        id: "g-1".to_string(),
+        cwd: "/tmp/repo".to_string(),
+        command: "git status".to_string(),
+    };
+    let verdict = Secondary::connect(&socket)
+        .ok()
+        .expect("reach the owner")
+        .gate(&gate_req, Duration::from_secs(5));
+    assert_eq!(verdict, Ok(serde_json::json!({"verdict": "allow"})));
+
+    Secondary::connect(&socket)
+        .ok()
+        .expect("reach the owner")
+        .forward(&Request::Reveal)
+        .expect("relaunch accepted while browser reads are saturated");
+    assert_eq!(
+        received.recv_timeout(Duration::from_secs(5)),
+        Ok(Request::Reveal)
+    );
+
+    {
+        let (open, wake) = &*release;
+        *open.lock().unwrap() = true;
+        wake.notify_all();
+    }
+    for worker in held {
+        assert!(worker.join().unwrap().is_ok());
+    }
 }

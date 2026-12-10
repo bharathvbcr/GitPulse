@@ -1590,6 +1590,103 @@
     "required": [],
     "type": "object"
   },
+  "waylode_browser_inspect": {
+    "additionalProperties": false,
+    "properties": {
+      "ancestor_depth": {
+        "description": "Optional ancestor steps to walk up from the matched element (0..=32)",
+        "maximum": 32,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "frame_url": {
+        "description": "Optional same-origin iframe URL filter (at most 2048 bytes, UTF-8)",
+        "maxLength": 2048,
+        "minLength": 1,
+        "type": "string"
+      },
+      "pane_id": {
+        "description": "Browser pane identifier returned by waylode_browser_list (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "query": {
+        "description": "Optional text, ARIA role (@button), or CSS search query (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "selector": {
+        "description": "Optional CSS selector to inspect inside the pane (at most 512 bytes, UTF-8)",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      },
+      "shadow_host": {
+        "description": "Optional shadow host selector filter (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "stack_index": {
+        "description": "Optional overlapping hit-test or query match index (0..=32)",
+        "maximum": 32,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "viewport_height": {
+        "description": "Viewport height in CSS pixels when x and y are provided",
+        "maximum": 100000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "viewport_width": {
+        "description": "Viewport width in CSS pixels when x and y are provided",
+        "maximum": 100000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "x": {
+        "description": "Optional viewport x coordinate in CSS pixels (requires y, viewport_width, viewport_height)",
+        "maximum": 100000,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "y": {
+        "description": "Optional viewport y coordinate in CSS pixels (requires x, viewport_width, viewport_height)",
+        "maximum": 100000,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "repo_path",
+      "pane_id"
+    ],
+    "type": "object"
+  },
+  "waylode_browser_list": {
+    "additionalProperties": false,
+    "properties": {
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "waylode_browser_open": {
     "additionalProperties": false,
     "properties": {
@@ -1609,6 +1706,28 @@
     "required": [
       "repo_path",
       "url"
+    ],
+    "type": "object"
+  },
+  "waylode_browser_snapshot": {
+    "additionalProperties": false,
+    "properties": {
+      "pane_id": {
+        "description": "Browser pane identifier returned by waylode_browser_list (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "pane_id"
     ],
     "type": "object"
   },
@@ -1787,111 +1906,6 @@
     ],
     "type": "object"
   },
-  "waylode_codeintel_dead_symbols": {
-    "additionalProperties": false,
-    "properties": {
-      "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
-        "minimum": 1,
-        "type": "integer"
-      },
-      "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
-      }
-    },
-    "required": [
-      "repo_path"
-    ],
-    "type": "object"
-  },
-  "waylode_codeintel_dependencies": {
-    "additionalProperties": false,
-    "properties": {
-      "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
-        "minimum": 1,
-        "type": "integer"
-      },
-      "file_path": {
-        "description": "Repo-relative file whose dependencies to read (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
-      },
-      "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
-      }
-    },
-    "required": [
-      "repo_path",
-      "file_path"
-    ],
-    "type": "object"
-  },
-  "waylode_codeintel_impact": {
-    "additionalProperties": false,
-    "properties": {
-      "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
-        "minimum": 1,
-        "type": "integer"
-      },
-      "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
-      },
-      "target": {
-        "description": "Symbol or file path (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
-      }
-    },
-    "required": [
-      "repo_path",
-      "target"
-    ],
-    "type": "object"
-  },
-  "waylode_codeintel_search": {
-    "additionalProperties": false,
-    "properties": {
-      "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
-        "minimum": 1,
-        "type": "integer"
-      },
-      "query": {
-        "description": "Symbol name or prefix (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
-      },
-      "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
-      }
-    },
-    "required": [
-      "repo_path",
-      "query"
-    ],
-    "type": "object"
-  },
   "waylode_codeintel_suspects": {
     "additionalProperties": false,
     "properties": {
@@ -1924,41 +1938,6 @@
       "repo_path",
       "symptom",
       "since"
-    ],
-    "type": "object"
-  },
-  "waylode_codeintel_trace": {
-    "additionalProperties": false,
-    "properties": {
-      "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
-        "minimum": 1,
-        "type": "integer"
-      },
-      "from": {
-        "description": "Symbol to trace from (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
-      },
-      "repo_path": {
-        "description": "Absolute path to a git repository (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
-      },
-      "to": {
-        "description": "Symbol to trace to (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
-        "type": "string"
-      }
-    },
-    "required": [
-      "repo_path",
-      "from",
-      "to"
     ],
     "type": "object"
   },
@@ -2878,6 +2857,10 @@
         "maxLength": 256,
         "minLength": 1,
         "type": "string"
+      },
+      "include_remotes": {
+        "description": "Include a capped preview of remote-tracking branches (default false)",
+        "type": "boolean"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",

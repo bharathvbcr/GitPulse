@@ -68,6 +68,8 @@ mod split_scope_tests;
 mod tool_alias_tests;
 // Unix-only: its fixtures are `git init`s and it runs the tools in-process.
 #[cfg(all(test, unix))]
+mod actor_sweep_tests;
+#[cfg(all(test, unix))]
 mod trust_sweep_tests;
 
 /// Write tools that act on the host and never on a repository, so there is no
@@ -129,8 +131,9 @@ pub const EXPOSE_LEGACY_ENV: &str = "WAYLODE_MCP_EXPOSE_LEGACY";
 /// Legacy spelling for [`EXPOSE_LEGACY_ENV`].
 pub const LEGACY_EXPOSE_LEGACY_ENV: &str = "GITPULSE_MCP_EXPOSE_LEGACY";
 
-/// Opt-in environment flag to suppress the 11 embedded `devmap_*` tools when
-/// standalone `devmap mcp` is loaded alongside `waylode-mcp`.
+/// Opt-in environment flag to suppress the 12 embedded `devmap_*` tools (and
+/// the 5 overlapping legacy `waylode_codeintel_*` aliases) when standalone
+/// `devmap mcp` is loaded alongside `waylode-mcp`.
 pub const NO_DEVMAP_ENV: &str = "WAYLODE_MCP_NO_DEVMAP";
 /// Legacy spelling for [`NO_DEVMAP_ENV`].
 pub const LEGACY_NO_DEVMAP_ENV: &str = "GITPULSE_MCP_NO_DEVMAP";
@@ -668,14 +671,6 @@ tool_args! {
 }
 
 tool_args! {
-    struct SearchArgs {
-        repo_path: String = repo_spec(),
-        query: String = path_spec("Symbol name or prefix"),
-        budget: Option<u32> = budget_spec(),
-    }
-}
-
-tool_args! {
     struct ActiveChangesArgs {
         repo_path: String = repo_spec(),
         worktree_path: Option<String> = path_spec("Worktree to inspect; defaults to repo_path"),
@@ -1071,6 +1066,84 @@ tool_args! {
             "A local dev server URL: http or https to localhost, 127.0.0.0/8 or [::1]",
             1,
             crate::browser::MAX_URL_CHARS,
+        ),
+    }
+}
+
+tool_args! {
+    struct BrowserListArgs {
+        repo_path: String = repo_spec(),
+    }
+}
+
+tool_args! {
+    struct BrowserInspectArgs {
+        repo_path: String = repo_spec(),
+        pane_id: String = Spec::bytes(
+            "Browser pane identifier returned by waylode_browser_list",
+            1,
+            64,
+        ),
+        selector: Option<String> = Spec::bytes(
+            "Optional CSS selector to inspect inside the pane",
+            1,
+            512,
+        ),
+        query: Option<String> = Spec::bytes(
+            "Optional text, ARIA role (@button), or CSS search query",
+            1,
+            256,
+        ),
+        x: Option<u32> = Spec::int(
+            "Optional viewport x coordinate in CSS pixels (requires y, viewport_width, viewport_height)",
+            0,
+            100_000,
+        ),
+        y: Option<u32> = Spec::int(
+            "Optional viewport y coordinate in CSS pixels (requires x, viewport_width, viewport_height)",
+            0,
+            100_000,
+        ),
+        viewport_width: Option<u32> = Spec::int(
+            "Viewport width in CSS pixels when x and y are provided",
+            1,
+            100_000,
+        ),
+        viewport_height: Option<u32> = Spec::int(
+            "Viewport height in CSS pixels when x and y are provided",
+            1,
+            100_000,
+        ),
+        stack_index: Option<u32> = Spec::int(
+            "Optional overlapping hit-test or query match index (0..=32)",
+            0,
+            32,
+        ),
+        ancestor_depth: Option<u32> = Spec::int(
+            "Optional ancestor steps to walk up from the matched element (0..=32)",
+            0,
+            32,
+        ),
+        frame_url: Option<String> = Spec::bytes(
+            "Optional same-origin iframe URL filter",
+            1,
+            crate::browser::MAX_URL_CHARS,
+        ),
+        shadow_host: Option<String> = Spec::bytes(
+            "Optional shadow host selector filter",
+            1,
+            256,
+        ),
+    }
+}
+
+tool_args! {
+    struct BrowserSnapshotArgs {
+        repo_path: String = repo_spec(),
+        pane_id: String = Spec::bytes(
+            "Browser pane identifier returned by waylode_browser_list",
+            1,
+            64,
         ),
     }
 }
@@ -2340,6 +2413,9 @@ tool_args! {
             1,
             256,
         ),
+        include_remotes: Option<bool> = Spec::flag(
+            "Include a capped preview of remote-tracking branches (default false)",
+        ),
     }
 }
 
@@ -2402,31 +2478,6 @@ tool_args! {
         allow_secrets: Option<bool> = Spec::flag(
             "Reserved flag; secret-scan overrides require explicit human confirmation in the Waylode desktop UI and are refused over MCP (default false)",
         ),
-    }
-}
-
-tool_args! {
-    struct CodeintelImpactArgs {
-        repo_path: String = repo_spec(),
-        target: String = path_spec("Symbol or file path"),
-        budget: Option<u32> = budget_spec(),
-    }
-}
-
-tool_args! {
-    struct CodeintelDependenciesArgs {
-        repo_path: String = repo_spec(),
-        file_path: String = path_spec("Repo-relative file whose dependencies to read"),
-        budget: Option<u32> = budget_spec(),
-    }
-}
-
-tool_args! {
-    struct CodeintelTraceArgs {
-        repo_path: String = repo_spec(),
-        from: String = path_spec("Symbol to trace from"),
-        to: String = path_spec("Symbol to trace to"),
-        budget: Option<u32> = budget_spec(),
     }
 }
 
@@ -2807,6 +2858,34 @@ fn agents_output() -> Value {
     agents
 }
 
+/// Output schema for one compact remote-tracking branch summary shared by
+/// `waylode_status` (`refs.remote_branches`) and `waylode_stack_info`
+/// (`remote_branches`).
+fn remote_branch_summary_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": { "type": "string" },
+            "remote_name": { "type": ["string", "null"] },
+            "tip_commit_id": { "type": "string" },
+            "last_commit_timestamp": { "type": "integer" },
+            "last_author": { "type": "string" },
+            "last_summary": { "type": "string" },
+            "commits_ahead_of_base": { "type": "integer", "minimum": 0 },
+            "commits_behind_base": { "type": "integer", "minimum": 0 }
+        },
+        "required": [
+            "name",
+            "tip_commit_id",
+            "last_commit_timestamp",
+            "last_author",
+            "last_summary",
+            "commits_ahead_of_base",
+            "commits_behind_base"
+        ]
+    })
+}
+
 /// The shape of a facet that reports its own scan failure.
 fn ok_error_output(extra: Value, required: &[&str]) -> Value {
     let mut properties = json!({
@@ -2841,7 +2920,26 @@ fn collision_risk_output() -> Value {
                 "description": "Registered, unlocked worktrees whose directory no longer exists (git lists them as prunable). They hold no files, so they cannot collide: they are neither failed nor unscanned and do not set `truncated`. `git worktree prune` clears them. A locked worktree whose directory is gone may be on a volume that is not mounted, so it counts in `failed_worktrees` instead."
             },
             "truncated": { "type": "boolean" },
-            "items": { "type": "array" },
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "entity": {
+                            "type": ["object", "null"],
+                            "properties": {
+                                "kind": { "type": "string" },
+                                "stale": {
+                                    "type": "boolean",
+                                    "description": "True when entity verification failed because the DevMap index head_sha did not match git HEAD."
+                                }
+                            },
+                            "additionalProperties": true
+                        }
+                    },
+                    "additionalProperties": true
+                }
+            },
             "shared_worktree_files": { "type": "integer" },
             "shared_worktrees": { "type": "array" },
             "sessions_ok": { "type": "boolean" },
@@ -2896,6 +2994,18 @@ pub fn tools() -> Vec<Value> {
                 alias["name"] = json!(format!("{TOOL_ALIAS_PREFIX}{rest}"));
                 let desc = alias["description"].as_str().unwrap_or("");
                 alias["description"] = json!(format!("[DEPRECATED alias for {name}] {desc}"));
+                expanded.push(alias);
+            }
+        }
+    }
+    if !hide_devmap {
+        for &(legacy_name, devmap_name) in &LEGACY_CODEINTEL_DEVMAP_ALIASES {
+            if let Some(entry) = base.iter().find(|e| e["name"] == devmap_name) {
+                let mut alias = entry.clone();
+                alias["name"] = json!(legacy_name);
+                let desc = alias["description"].as_str().unwrap_or("");
+                alias["description"] =
+                    json!(format!("[DEPRECATED alias for {devmap_name}] {desc}"));
                 expanded.push(alias);
             }
         }
@@ -3010,7 +3120,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_status",
             "Repository status",
-            "Inspect repository status, worktrees, ledger, and code graph availability",
+            "Inspect repository status, worktrees, Git ref summary, ledger, and code graph availability",
             RepoArgs::properties(),
             &RepoArgs::required(),
             json!({
@@ -3020,6 +3130,34 @@ fn build_tools() -> Vec<Value> {
                     "ledger": ledger_facet_output(),
                     "codeintel": { "type": "object" },
                     "worktrees": { "type": "object" },
+                    "refs": {
+                        "type": "object",
+                        "properties": {
+                            "ok": { "type": "boolean" },
+                            "error": { "type": "string" },
+                            "local_branch_count": { "type": "integer", "minimum": 0 },
+                            "remote_branch_count": { "type": "integer", "minimum": 0 },
+                            "tag_count": { "type": "integer", "minimum": 0 },
+                            "configured_remotes": {
+                                "type": "array",
+                                "items": { "type": "string" }
+                            },
+                            "truncated": { "type": "boolean" },
+                            "remote_branches": {
+                                "type": "array",
+                                "items": remote_branch_summary_schema()
+                            }
+                        },
+                        "required": [
+                            "ok",
+                            "local_branch_count",
+                            "remote_branch_count",
+                            "tag_count",
+                            "configured_remotes",
+                            "truncated",
+                            "remote_branches"
+                        ]
+                    },
                     "features": {
                         "type": "object",
                         "properties": {
@@ -3029,7 +3167,7 @@ fn build_tools() -> Vec<Value> {
                         "required": ["disabled", "unreadable"]
                     }
                 },
-                "required": ["repo_path", "ledger", "codeintel", "worktrees", "features"]
+                "required": ["repo_path", "ledger", "codeintel", "worktrees", "refs", "features"]
             }),
         ),
         tool(
@@ -3672,6 +3810,124 @@ fn build_tools() -> Vec<Value> {
                 "required": ["ok", "requested", "repo_path", "url"]
             }),
             true,
+        ),
+        tool(
+            "waylode_browser_list",
+            "List open browser panes for this worktree",
+            "List open loopback Browser sessions owned by this repository worktree in the running Waylode desktop app (macOS). Read-only: filters strictly by canonical worktree root and never exposes panes from other repositories. Refused when Waylode is not running or the repository is not trusted",
+            BrowserListArgs::properties(),
+            &BrowserListArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "panes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "pane_id": { "type": "string" },
+                                "url": { "type": "string" },
+                                "title": { "type": "string" },
+                                "repo_path": { "type": "string" }
+                            },
+                            "required": ["pane_id", "url", "title", "repo_path"]
+                        }
+                    }
+                },
+                "required": ["ok", "repo_path", "panes"]
+            }),
+        ),
+        tool(
+            "waylode_browser_inspect",
+            "Inspect a DOM element in a worktree browser pane",
+            "Read-only DOM inspection inside a Browser pane owned by this repository worktree (macOS). Resolves a CSS selector, text/role query, or viewport coordinates inside WKContentWorld.defaultClientWorld with existing URL/token/password redaction and returns bounded BrowserElementPick metadata (box model, computed styles, attributes, DOM hierarchy). Refused for untrusted repositories or panes owned by another worktree",
+            BrowserInspectArgs::properties(),
+            &BrowserInspectArgs::required(),
+            {
+                let mut elem_props = serde_json::Map::new();
+                if let Some(obj) = json!({
+                    "selector": { "type": "string" },
+                    "short_selector": { "type": "string" },
+                    "tag": { "type": "string" },
+                    "id": { "type": "string" },
+                    "classes": { "type": "array", "items": { "type": "string" } },
+                    "test_id": { "type": "string" },
+                    "role": { "type": "string" },
+                    "accessible_name": { "type": "string" },
+                    "text": { "type": "string" },
+                    "url": { "type": "string" },
+                    "rect": { "type": "object" },
+                    "viewport_width": { "type": "number" },
+                    "viewport_height": { "type": "number" },
+                    "attributes": { "type": "array", "items": { "type": "object" } },
+                    "box_model": { "type": "object" },
+                    "styles": { "type": "object" },
+                    "html_snippet": { "type": "string" }
+                })
+                .as_object()
+                {
+                    elem_props.extend(obj.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
+                if let Some(obj) = json!({
+                    "ancestors": { "type": "array", "items": { "type": "object" } },
+                    "stack": { "type": "array", "items": { "type": "object" } },
+                    "stack_index": { "type": "integer", "minimum": 0 },
+                    "ancestor_depth": { "type": "integer", "minimum": 0 },
+                    "in_shadow_dom": { "type": "boolean" },
+                    "shadow_host": { "type": "string" },
+                    "in_iframe": { "type": "boolean" },
+                    "frame_url": { "type": "string" },
+                    "scroll_x": { "type": "number" },
+                    "scroll_y": { "type": "number" },
+                    "device_pixel_ratio": { "type": "number" },
+                    "pointer_events_none": { "type": "boolean" },
+                    "children": { "type": "array", "items": { "type": "object" } },
+                    "prev_sibling": { "type": ["object", "null"] },
+                    "next_sibling": { "type": ["object", "null"] },
+                    "interactive_ancestor": { "type": ["object", "null"] },
+                    "matches": { "type": "array", "items": { "type": "object" } }
+                })
+                .as_object()
+                {
+                    elem_props.extend(obj.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "repo_path": { "type": "string" },
+                        "pane_id": { "type": "string" },
+                        "element": {
+                            "type": "object",
+                            "properties": Value::Object(elem_props),
+                            "required": [
+                                "selector", "tag", "id", "classes", "text", "url",
+                                "rect", "viewport_width", "viewport_height"
+                            ]
+                        }
+                    },
+                    "required": ["ok", "repo_path", "pane_id", "element"]
+                })
+            },
+        ),
+        tool(
+            "waylode_browser_snapshot",
+            "Capture a viewport PNG snapshot of a worktree browser pane",
+            "Capture a read-only PNG screenshot of a Browser pane owned by this repository worktree (macOS) via WKWebView snapshot without script injection, writing an owner-only 0600 scratch PNG file and returning its path. Refused for untrusted repositories or panes owned by another worktree",
+            BrowserSnapshotArgs::properties(),
+            &BrowserSnapshotArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "pane_id": { "type": "string" },
+                    "path": { "type": "string" }
+                },
+                "required": ["ok", "repo_path", "pane_id", "path"]
+            }),
         ),
         open_world(mutating_tool(
             "waylode_terminal_spawn",
@@ -4555,6 +4811,8 @@ fn build_tools() -> Vec<Value> {
                     "lanes_registered": { "type": "integer", "minimum": 0 },
                     "csr_graph_available": { "type": "boolean" },
                     "csr_generation": { "type": ["integer", "null"] },
+                    "csr_head_sha": { "type": ["string", "null"] },
+                    "csr_stale": { "type": "boolean" },
                     "claim_conflicts": {
                         "type": "array",
                         "items": {
@@ -4629,6 +4887,7 @@ fn build_tools() -> Vec<Value> {
                 "required": [
                     "ok", "repo_path", "worktrees_scanned", "worktrees_unscanned",
                     "lanes_registered", "csr_graph_available", "csr_generation",
+                    "csr_head_sha", "csr_stale",
                     "claim_conflicts", "semantic_conflicts", "odb_merge_conflicts", "truncated", "scan_errors"
                 ]
             }),
@@ -4909,7 +5168,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_stack_info",
             "Inspect stacked branch hierarchy and restack status",
-            "Read-only view of the repository's stacked branch hierarchy (derived from commit ancestry, git config, and stacks.json metadata), optionally filtered to one branch and its stack lineage",
+            "Read-only view of the repository's stacked branch hierarchy (derived from commit ancestry, git config, and stacks.json metadata), optionally filtered to one branch and its stack lineage, with branch counts and optional capped remote-tracking branch summaries",
             StackInfoArgs::properties(),
             &StackInfoArgs::required(),
             json!({
@@ -4919,10 +5178,25 @@ fn build_tools() -> Vec<Value> {
                     "repo_path": { "type": "string" },
                     "default_branch": { "type": "string" },
                     "total_branches": { "type": "integer", "minimum": 0 },
+                    "local_branch_count": { "type": "integer", "minimum": 0 },
+                    "remote_branch_count": { "type": "integer", "minimum": 0 },
                     "truncated": { "type": "boolean" },
-                    "nodes": { "type": "array" }
+                    "nodes": { "type": "array" },
+                    "remote_branches": {
+                        "type": "array",
+                        "items": remote_branch_summary_schema()
+                    }
                 },
-                "required": ["ok", "repo_path", "default_branch", "total_branches", "truncated", "nodes"]
+                "required": [
+                    "ok",
+                    "repo_path",
+                    "default_branch",
+                    "total_branches",
+                    "local_branch_count",
+                    "remote_branch_count",
+                    "truncated",
+                    "nodes"
+                ]
             }),
         ),
         mutating_tool(
@@ -4983,46 +5257,6 @@ fn build_tools() -> Vec<Value> {
                 "required": ["ok", "repo_path", "worktree_path", "commit_sha", "staged_paths", "output"]
             }),
             false,
-        ),
-        tool(
-            "waylode_codeintel_search",
-            "Symbol search",
-            "Search symbols across indexed code files via in-process devmap",
-            SearchArgs::properties(),
-            &SearchArgs::required(),
-            codeintel_output(),
-        ),
-        tool(
-            "waylode_codeintel_impact",
-            "Impact / blast radius",
-            "Compute downstream blast radius / affected callers for a symbol or file",
-            CodeintelImpactArgs::properties(),
-            &CodeintelImpactArgs::required(),
-            codeintel_output(),
-        ),
-        tool(
-            "waylode_codeintel_dependencies",
-            "File dependencies",
-            "What a file depends on — the mirror of impact. Answers outgoing edges from the devmap code graph",
-            CodeintelDependenciesArgs::properties(),
-            &CodeintelDependenciesArgs::required(),
-            codeintel_output(),
-        ),
-        tool(
-            "waylode_codeintel_trace",
-            "Trace between symbols",
-            "Shortest edge path between two symbols in the devmap code graph",
-            CodeintelTraceArgs::properties(),
-            &CodeintelTraceArgs::required(),
-            codeintel_output(),
-        ),
-        tool(
-            "waylode_codeintel_dead_symbols",
-            "Dead symbols",
-            "Unreferenced symbols in the indexed code graph. Unavailable is reported, never an empty list that reads as none found.",
-            BudgetArgs::properties(),
-            &BudgetArgs::required(),
-            codeintel_output(),
         ),
         tool(
             "waylode_codeintel_suspects",
@@ -5200,7 +5434,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (84 canonical tools by default: 72 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Use `devmap_*` for code-graph queries (search, impact, dependencies, trace, dead symbols, neighbors, explore, affected tests, clones, preview, status, ask_evidence) and `waylode_codeintel_suspects` / `waylode_codeintel_blast` for Git-integrated analysis. Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_browser_list, waylode_browser_inspect, waylode_browser_snapshot, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_suspects, waylode_codeintel_blast, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -5242,8 +5476,8 @@ fn list_result(
 /// pretty-printing cost a third again, and bounded in the modern era because
 /// carrying every large payload twice at full size did the rest. A payload too
 /// large to cut is a tool execution error that says so.
-fn complete_tool_result(modern: bool, payload: Value, budget: usize) -> Value {
-    match budget::fit(modern, payload, budget) {
+fn complete_tool_result(modern: bool, tool: Option<&str>, payload: Value, budget: usize) -> Value {
+    match budget::fit_for_tool(tool, modern, payload, budget) {
         Ok(fitted) => {
             let mut body = json!({
                 "content": [{ "type": "text", "text": fitted.text }],
@@ -5683,13 +5917,63 @@ pub const TOOL_WORKTREE_RELEASE: &str = "waylode_worktree_release";
 /// read/write classification and gates as the canonical `waylode_*` tool.
 pub const TOOL_ALIAS_PREFIX: &str = "gitpulse_";
 
-/// `name` as the catalog lists it: `gitpulse_<x>` reads as `waylode_<x>`.
-/// Every other name, including `devmap_*`, is returned unchanged.
+/// Overlapping `waylode_codeintel_*` tools retired to legacy aliases of their
+/// canonical `devmap_*` replacements. Hidden from default `tools/list` (shown
+/// only when `WAYLODE_MCP_EXPOSE_LEGACY=1` and `WAYLODE_MCP_NO_DEVMAP` is not
+/// set), while direct `tools/call` requests continue routing through
+/// [`devmap_parity`].
+pub(crate) const LEGACY_CODEINTEL_DEVMAP_ALIASES: [(&str, &str); 5] = [
+    ("waylode_codeintel_search", "devmap_search"),
+    ("waylode_codeintel_impact", "devmap_impact"),
+    ("waylode_codeintel_dependencies", "devmap_dependencies"),
+    ("waylode_codeintel_trace", "devmap_trace"),
+    ("waylode_codeintel_dead_symbols", "devmap_dead_symbols"),
+];
+
+/// `name` as the catalog lists it: `gitpulse_<x>` reads as `waylode_<x>`, and
+/// the five retired `waylode_codeintel_*` names map to their canonical
+/// `devmap_*` replacements. Every other name is returned unchanged.
 pub fn canonical_tool_name(name: &str) -> std::borrow::Cow<'_, str> {
-    match name.strip_prefix(TOOL_ALIAS_PREFIX) {
+    let normalized = match name.strip_prefix(TOOL_ALIAS_PREFIX) {
         Some(rest) if !rest.is_empty() => std::borrow::Cow::Owned(format!("{TOOL_PREFIX}{rest}")),
         _ => std::borrow::Cow::Borrowed(name),
+    };
+    if let Some(&(_, devmap_name)) = LEGACY_CODEINTEL_DEVMAP_ALIASES
+        .iter()
+        .find(|&&(legacy, _)| legacy == normalized.as_ref())
+    {
+        return std::borrow::Cow::Borrowed(devmap_name);
     }
+    normalized
+}
+
+/// Translate legacy parameter names on retired `waylode_codeintel_*` calls
+/// before schema validation against the canonical `devmap_*` schema.
+///
+/// Specifically, `waylode_codeintel_dependencies` (and its `gitpulse_` alias)
+/// historically accepted `file_path` where `devmap_dependencies` expects
+/// `target`. Only translated when `target` is absent so sending both is still
+/// refused as an unknown/conflicting property; direct `devmap_dependencies`
+/// calls are untouched.
+fn with_legacy_codeintel_args<'a>(
+    requested: &str,
+    arguments: &'a Value,
+) -> std::borrow::Cow<'a, Value> {
+    if matches!(
+        requested,
+        "waylode_codeintel_dependencies" | "gitpulse_codeintel_dependencies"
+    ) {
+        if let Some(obj) = arguments.as_object() {
+            if obj.contains_key("file_path") && !obj.contains_key("target") {
+                let mut mapped = obj.clone();
+                if let Some(file_path) = mapped.remove("file_path") {
+                    mapped.insert("target".to_string(), file_path);
+                }
+                return std::borrow::Cow::Owned(Value::Object(mapped));
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(arguments)
 }
 
 /// The tools whose `status` argument names a board column. An agent written
@@ -5716,6 +6000,131 @@ fn with_current_board_status<'a>(name: &str, arguments: &'a Value) -> std::borro
     std::borrow::Cow::Borrowed(arguments)
 }
 
+/// Collects the distinct worktree paths that participate in any overlapping
+/// `CollisionRisk` item whose `entity` verdict fell back due to a stale DevMap
+/// index, falling back to `fallback_repo` if a stale item lists no worktrees.
+fn stale_collision_worktrees(val: &Value, fallback_repo: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let Some(items) = val.get("items").and_then(Value::as_array) else {
+        return targets;
+    };
+    let mut saw_stale = false;
+    for item in items {
+        let is_stale = item
+            .get("entity")
+            .and_then(|e| e.get("stale"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !is_stale {
+            continue;
+        }
+        saw_stale = true;
+        if let Some(worktrees) = item.get("worktrees").and_then(Value::as_array) {
+            for wt in worktrees {
+                if let Some(path) = wt.get("path").and_then(Value::as_str) {
+                    if !path.is_empty() && !targets.iter().any(|t| t == path) {
+                        targets.push(path.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if saw_stale && targets.is_empty() {
+        targets.push(fallback_repo.to_string());
+    }
+    targets
+}
+
+/// Resolves the anchor worktree path whose CSR graph `scan_parallel_agent_radar`
+/// reads, falling back to `repo_path` when worktree discovery fails.
+fn resolve_radar_anchor_path(repo_path: &str) -> String {
+    crate::engine::worktree::list_worktrees_lite(repo_path)
+        .ok()
+        .and_then(|worktrees| {
+            worktrees
+                .into_iter()
+                .find(|w| !w.is_bare && w.is_main)
+                .map(|w| w.path)
+        })
+        .unwrap_or_else(|| repo_path.to_string())
+}
+
+#[cfg(test)]
+static TEST_SCHEDULED_DEVMAP_REFRESHES: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn scheduled_devmap_refresh_count(repo_path: &str) -> usize {
+    let lock = TEST_SCHEDULED_DEVMAP_REFRESHES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.iter().filter(|p| p.as_str() == repo_path).count()
+}
+
+static IN_FLIGHT_DEVMAP_REFRESHES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+struct InFlightRefreshGuard(String);
+
+impl Drop for InFlightRefreshGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = IN_FLIGHT_DEVMAP_REFRESHES.get() {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.0);
+        }
+    }
+}
+
+/// Schedules a non-blocking `devmap::live::start_refresh(&repo_path, true)` on a
+/// background thread when a read-only MCP tool detects a stale DevMap index.
+///
+/// Coalesces per-repository in-flight refresh threads so repeated stale calls
+/// cannot accumulate OS threads, never blocks the MCP response (even for
+/// `PROBE_GRACE`), never mutates git or task state, and logs spawn or refresh
+/// failures for operators.
+fn schedule_stale_devmap_refresh(repo_path: &str) {
+    if crate::devmap::live::process_is_short_lived() {
+        log::debug!(
+            "waylode-mcp skipping background devmap refresh for {repo_path} in short-lived one-shot process"
+        );
+        return;
+    }
+    let repo = repo_path.to_string();
+    #[cfg(test)]
+    {
+        let lock =
+            TEST_SCHEDULED_DEVMAP_REFRESHES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(repo.clone());
+    }
+    let inflight = IN_FLIGHT_DEVMAP_REFRESHES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    {
+        let mut guard = inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(repo.clone()) {
+            return;
+        }
+    }
+    let spawn_repo = repo.clone();
+    if let Err(err) = std::thread::Builder::new()
+        .name("waylode-mcp-devmap-refresh".into())
+        .spawn(move || {
+            let _guard = InFlightRefreshGuard(spawn_repo.clone());
+            let outcome = crate::devmap::live::start_refresh(&spawn_repo, true);
+            if let Some(reason) = outcome.reason.as_deref() {
+                log::warn!(
+                    "waylode-mcp devmap refresh for {spawn_repo} finished with {:?}: {reason}",
+                    outcome.decision
+                );
+            }
+        })
+    {
+        let mut guard = inflight.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&repo);
+        log::warn!("waylode-mcp failed to spawn devmap refresh thread for {repo}: {err}");
+    }
+}
+
 pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String> {
     // Read an alias as the listed name before anything keys on it: schema
     // validation is skipped for a name the catalog does not list, so mapping
@@ -5726,6 +6135,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         return Err(refusal);
     }
     let arguments = &*with_current_board_status(name, arguments);
+    let arguments = &*with_legacy_codeintel_args(requested, arguments);
     // The schema refuses what it can say (bounds, enums, unknown keys); `parse`
     // then reads the accepted call into the tool's struct, and refuses what the
     // schema cannot (a number that is not exactly an integer). Neither step
@@ -5766,7 +6176,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_collision_risk" => {
             let a: CollisionRiskArgs = parse(name, arguments)?;
-            Ok(with_production_retry(|retry| {
+            let out = with_production_retry(|retry| {
                 read_insights(
                     || match a.path.as_deref() {
                         Some(path) => json!(insights::collision_row_for_path(&a.repo_path, path)),
@@ -5774,7 +6184,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     },
                     retry,
                 )
-            }))
+            });
+            for stale_repo in stale_collision_worktrees(&out, &a.repo_path) {
+                schedule_stale_devmap_refresh(&stale_repo);
+            }
+            Ok(out)
         }
         "waylode_merge_conflicts" => {
             let a: RepoArgs = parse(name, arguments)?;
@@ -6490,17 +6904,15 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_worktree_claim" => {
             let a: WorktreeClaimArgs = parse(name, arguments)?;
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
+            let verified = a2a::require_trusted_caller(&a.repo_path, &a.agent_id)?;
             if let Some(ref wt_path) = a.worktree_path {
                 crate::engine::worktree::resolve_worktree_family(&a.repo_path, wt_path)
                     .map_err(CommandError::into_message)?;
             }
-            crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
             let (claim, claim_conflicts) =
                 crate::engine::agent_bus::register_or_update_lane_with_conflicts(
                     &a.repo_path,
-                    &a.agent_id,
+                    verified.as_str(),
                     &a.branch,
                     a.worktree_path.as_deref(),
                     a.sparse_cone.as_deref().unwrap_or(&[]),
@@ -6516,10 +6928,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_worktree_release" => {
             let a: WorktreeReleaseArgs = parse(name, arguments)?;
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
-            crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-            let released = crate::engine::agent_bus::release_lane(&a.repo_path, &a.agent_id)
+            let verified = a2a::require_trusted_caller(&a.repo_path, &a.agent_id)?;
+            let released = crate::engine::agent_bus::release_lane(&a.repo_path, verified.as_str())
                 .map_err(CommandError::into_message)?;
             Ok(json!({
                 "ok": true,
@@ -6529,14 +6939,12 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_worktree_send_message" => {
             let a: WorktreeSendMessageArgs = parse(name, arguments)?;
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
-            crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            let verified = a2a::require_trusted_caller(&a.repo_path, &a.from_agent)?;
             let kind = a.kind.as_deref().unwrap_or("note");
             let message = crate::engine::agent_bus::post_thread_message(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
-                &a.from_agent,
+                verified.as_str(),
                 a.to_agent.as_deref(),
                 a.thread_key.as_deref(),
                 kind,
@@ -6562,7 +6970,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             }
             let root = crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
                 .ok_or_else(|| format!("{} is not inside a git repository", a.repo_path))?;
-            let repo = root.to_string_lossy().into_owned();
+            let auth =
+                crate::repository_trust::authorize_registered_worktree(&root.to_string_lossy())
+                    .map_err(CommandError::into_message)?;
+            let repo = auth.worktree_root.to_string_lossy().into_owned();
             let url = crate::browser::policy::check_loopback(a.url.trim())?.to_string();
             let profile = crate::browser::profile_dir()
                 .ok_or("GitPulse's profile directory is unknown (no HOME)")?;
@@ -6572,6 +6983,94 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "requested": true,
                 "repo_path": repo,
                 "url": url
+            }))
+        }
+        "waylode_browser_list" => {
+            let a: BrowserListArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            if !crate::browser::SUPPORTED {
+                return Err(crate::browser::UNSUPPORTED.to_string());
+            }
+            let repo = crate::browser::canonical_repo_root(std::path::Path::new(&a.repo_path))
+                .ok_or_else(|| format!("{} is not inside a git repository", a.repo_path))?;
+            let profile = crate::browser::profile_dir()
+                .ok_or("GitPulse's profile directory is unknown (no HOME)")?;
+            let panes = crate::browser::ask_app_to_browser_list(&profile, &repo)?;
+            Ok(json!({
+                "ok": true,
+                "repo_path": repo,
+                "panes": panes
+            }))
+        }
+        "waylode_browser_inspect" => {
+            let a: BrowserInspectArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            if !crate::browser::SUPPORTED {
+                return Err(crate::browser::UNSUPPORTED.to_string());
+            }
+            let repo = crate::browser::canonical_repo_root(std::path::Path::new(&a.repo_path))
+                .ok_or_else(|| format!("{} is not inside a git repository", a.repo_path))?;
+            crate::browser::validate_id(&a.pane_id)?;
+            match (a.x, a.y, a.viewport_width, a.viewport_height) {
+                (None, None, None, None) => {}
+                (Some(px), Some(py), Some(vw), Some(vh)) => {
+                    crate::browser::validate_inspect_point(
+                        f64::from(px),
+                        f64::from(py),
+                        f64::from(vw),
+                        f64::from(vh),
+                    )?;
+                }
+                _ => {
+                    return Err(
+                        "inspect coordinates require x, y, viewport_width, and viewport_height together"
+                            .to_string(),
+                    );
+                }
+            }
+            let profile = crate::browser::profile_dir()
+                .ok_or("GitPulse's profile directory is unknown (no HOME)")?;
+            let params = crate::browser::BrowserInspectParams {
+                selector: a.selector,
+                query: a.query,
+                x: a.x,
+                y: a.y,
+                viewport_width: a.viewport_width,
+                viewport_height: a.viewport_height,
+                stack_index: a.stack_index,
+                ancestor_depth: a.ancestor_depth,
+                frame_url: a.frame_url,
+                shadow_host: a.shadow_host,
+            };
+            let element =
+                crate::browser::ask_app_to_browser_inspect(&profile, &repo, &a.pane_id, &params)?;
+            Ok(json!({
+                "ok": true,
+                "repo_path": repo,
+                "pane_id": a.pane_id,
+                "element": element
+            }))
+        }
+        "waylode_browser_snapshot" => {
+            let a: BrowserSnapshotArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            if !crate::browser::SUPPORTED {
+                return Err(crate::browser::UNSUPPORTED.to_string());
+            }
+            let repo = crate::browser::canonical_repo_root(std::path::Path::new(&a.repo_path))
+                .ok_or_else(|| format!("{} is not inside a git repository", a.repo_path))?;
+            crate::browser::validate_id(&a.pane_id)?;
+            let profile = crate::browser::profile_dir()
+                .ok_or("GitPulse's profile directory is unknown (no HOME)")?;
+            let path = crate::browser::ask_app_to_browser_snapshot(&profile, &repo, &a.pane_id)?;
+            Ok(json!({
+                "ok": true,
+                "repo_path": repo,
+                "pane_id": a.pane_id,
+                "path": path
             }))
         }
         "waylode_terminal_spawn" => {
@@ -6771,6 +7270,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     op,
                     Some(&a.child_session_id),
                     caller_session_id.as_deref(),
+                    caller_token.as_deref(),
+                    external_caller_id.as_deref(),
                 ) {
                     Some(Ok(reply)) => Ok(reply),
                     Some(Err(err)) => Err(err),
@@ -6820,9 +7321,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_inbox_post" => {
             let a: InboxPostArgs = parse(name, arguments)?;
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
-            crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            let verified = a2a::require_trusted_caller(&a.repo_path, &a.from_agent)?;
             let kind = a.kind.as_deref().unwrap_or("ask");
             let effective_body =
                 if let Some(title) = a.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -6848,7 +7347,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let message = crate::engine::agent_bus::post_thread_message(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
-                &a.from_agent,
+                verified.as_str(),
                 a.to_agent.as_deref(),
                 Some(&a.thread_key),
                 kind,
@@ -6910,13 +7409,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_inbox_withdraw" => {
             let a: InboxWithdrawArgs = parse(name, arguments)?;
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
-            crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            let verified = a2a::require_trusted_caller(&a.repo_path, &a.from_agent)?;
             let message = crate::engine::agent_bus::withdraw_ask(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
-                &a.from_agent,
+                verified.as_str(),
                 &a.thread_key,
                 &a.reason,
             )
@@ -6929,13 +7426,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_inbox_answer" => {
             let a: InboxAnswerArgs = parse(name, arguments)?;
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
-            crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            let verified = a2a::require_trusted_caller(&a.repo_path, &a.from_agent)?;
             let message = crate::engine::agent_bus::answer_ask(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
-                &a.from_agent,
+                verified.as_str(),
                 &a.thread_key,
                 &a.body,
             )
@@ -6971,12 +7466,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_kickoff_agent" => {
             let a: KickoffAgentArgs = parse(name, arguments)?;
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
-            crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            let verified = a2a::require_trusted_caller(&a.repo_path, &a.from_agent)?;
             // Refuse before the lane claim, worktree creation, and task update below:
             // a kickoff that is refused at the post must not leave them behind.
-            crate::engine::agent_bus::require_agent_sender(&a.from_agent)
+            crate::engine::agent_bus::require_agent_sender(verified.as_str())
                 .map_err(CommandError::into_message)?;
             let provider = a.provider.as_deref().unwrap_or("claude");
             let branch = a
@@ -7206,6 +7699,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let a: RepoArgs = parse(name, arguments)?;
             let report = crate::engine::agent_bus::scan_parallel_agent_radar(&a.repo_path)
                 .map_err(CommandError::into_message)?;
+            if report.csr_stale {
+                let anchor_repo = resolve_radar_anchor_path(&a.repo_path);
+                schedule_stale_devmap_refresh(&anchor_repo);
+            }
             Ok(worktree_radar_payload(&a.repo_path, &report))
         }
         "waylode_campaign_audit" => {
@@ -7258,46 +7755,6 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_worktree_commit" => handle_worktree_commit(parse(name, arguments)?),
         name if name.starts_with("devmap_") => {
             devmap_parity::handle(name, arguments).map_err(CommandError::into_message)
-        }
-        "waylode_codeintel_search" => {
-            let a: SearchArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::search(
-                &a.repo_path,
-                &a.query,
-                a.budget
-            )))
-        }
-        "waylode_codeintel_impact" => {
-            let a: CodeintelImpactArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::impact(
-                &a.repo_path,
-                &a.target,
-                a.budget
-            )))
-        }
-        "waylode_codeintel_dependencies" => {
-            let a: CodeintelDependenciesArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::dependencies(
-                &a.repo_path,
-                &a.file_path,
-                a.budget
-            )))
-        }
-        "waylode_codeintel_trace" => {
-            let a: CodeintelTraceArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::trace_between(
-                &a.repo_path,
-                &a.from,
-                &a.to,
-                a.budget
-            )))
-        }
-        "waylode_codeintel_dead_symbols" => {
-            let a: BudgetArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::dead_symbols(
-                &a.repo_path,
-                a.budget
-            )))
         }
         "waylode_codeintel_suspects" => {
             let a: SuspectsArgs = parse(name, arguments)?;
@@ -7412,6 +7869,8 @@ fn worktree_radar_payload(
         "lanes_registered": report.lanes_registered,
         "csr_graph_available": report.csr_graph_available,
         "csr_generation": report.csr_generation,
+        "csr_head_sha": report.csr_head_sha,
+        "csr_stale": report.csr_stale,
         "claim_conflicts": report.claim_conflicts,
         "semantic_conflicts": report.semantic_conflicts,
         "odb_merge_conflicts": report.odb_merge_conflicts,
@@ -7738,29 +8197,18 @@ fn handle_host_load(a: HostLoadArgs) -> Result<Value, String> {
 }
 
 fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
-    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-        .map_err(CommandError::into_message)?;
+    let (repo_root, caller_sid, caller_tok, external_caller_id) =
+        resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+    if let Some(ref tok) = caller_tok {
+        if !crate::terminal::orchestrate::is_well_formed_token(tok) {
+            return Err(crate::terminal::orchestrate::CREDENTIAL_REFUSAL.to_string());
+        }
+    }
     crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
 
     let mode = a.mode.as_deref().unwrap_or("single");
     let dry_run = a.dry_run.unwrap_or(false);
     let force_busy = a.force_busy.unwrap_or(false);
-    let _ = &a.caller_token;
-    let caller_sid = read_caller_env(|| {
-        a.caller_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                crate::env_compat::var_compat(
-                    crate::terminal::TERMINAL_SESSION_ENV,
-                    crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
-                )
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-            })
-    });
 
     if mode == "single"
         && a.terminal_session_id.is_none()
@@ -7773,9 +8221,16 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
         );
     }
 
-    let repo_root = crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| a.repo_path.clone());
+    if !dry_run {
+        if let Some(pid) = a
+            .peer_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _verified = a2a::require_trusted_deregister_caller(&a.repo_path, pid)?;
+        }
+    }
 
     let mut closed_terminals: Vec<String> = Vec::new();
     let mut skipped_terminals: Vec<Value> = Vec::new();
@@ -7792,7 +8247,14 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
         if dry_run {
             op.push_str(":dry");
         }
-        match a2a::reach_desktop_teardown(&repo_root, &op, None, caller_sid.as_deref()) {
+        match a2a::reach_desktop_teardown(
+            &repo_root,
+            &op,
+            None,
+            caller_sid.as_deref(),
+            caller_tok.as_deref(),
+            external_caller_id.as_deref(),
+        ) {
             Some(Ok(reply)) => {
                 if let Some(arr) = reply["closed_terminals"].as_array() {
                     closed_terminals
@@ -7823,8 +8285,14 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
                 } else {
                     "teardown:terminal"
                 };
-                match a2a::reach_desktop_teardown(&repo_root, op, Some(tid), caller_sid.as_deref())
-                {
+                match a2a::reach_desktop_teardown(
+                    &repo_root,
+                    op,
+                    Some(tid),
+                    caller_sid.as_deref(),
+                    caller_tok.as_deref(),
+                    external_caller_id.as_deref(),
+                ) {
                     Some(Ok(_)) => closed_terminals.push(tid.to_string()),
                     Some(Err(err)) => errors.push(format!("terminal teardown {tid}: {err}")),
                     None => errors.push(format!(
@@ -7840,6 +8308,8 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
                     "teardown:managed",
                     Some(rid),
                     caller_sid.as_deref(),
+                    caller_tok.as_deref(),
+                    external_caller_id.as_deref(),
                 ) {
                     Some(Ok(_)) => stopped_run_id = Some(rid.to_string()),
                     Some(Err(err)) => errors.push(format!("managed run stop {rid}: {err}")),
@@ -7858,26 +8328,26 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
         .filter(|s| !s.is_empty())
     {
         if !dry_run {
-            match crate::engine::agent_bus::deregister_peer(&a.repo_path, pid) {
+            let writer = a2a::caller_peer_writer(&a.repo_path);
+            match crate::engine::agent_bus::deregister_peer_as(&a.repo_path, pid, writer) {
                 Ok(removed_ids) => {
-                    deregistered_peer = Some(pid.to_string());
-                    if a.release_lane.unwrap_or(true) {
-                        if crate::engine::agent_bus::release_lane(&a.repo_path, pid)
-                            .unwrap_or(false)
-                        {
-                            lane_released = true;
-                        }
-                        for id in &removed_ids {
-                            if id != pid
-                                && crate::engine::agent_bus::release_lane(&a.repo_path, id)
+                    if !removed_ids.is_empty() {
+                        deregistered_peer = Some(pid.to_string());
+                        if a.release_lane.unwrap_or(true) {
+                            for id in &removed_ids {
+                                if crate::engine::agent_bus::release_lane(&a.repo_path, id)
                                     .unwrap_or(false)
-                            {
-                                lane_released = true;
+                                {
+                                    lane_released = true;
+                                }
                             }
                         }
                     }
                 }
-                Err(err) => errors.push(format!("peer deregister {pid}: {}", err.into_message())),
+                Err(err) => errors.push(format!(
+                    "peer deregister {pid}: {}",
+                    err.into_command_error().into_message()
+                )),
             }
         }
     }
@@ -8389,6 +8859,7 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
 }
 
 fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
+    const STACK_COMMIT_HISTORY_LIMIT: usize = 500;
     // Owner decision (2026-11-30): a stack read answers for an inert
     // repository. Everything below is a Git read (`list_branches`, the commit
     // history, the config list: each admits `require_git_safe`) or the bounded
@@ -8400,6 +8871,7 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
     let branches = crate::engine::GitReader::list_branches(&a.repo_path)
         .map_err(CommandError::into_message)?;
     let locals: Vec<_> = branches.iter().filter(|b| !b.is_remote).collect();
+    let mut remotes: Vec<_> = branches.iter().filter(|b| b.is_remote).collect();
     let default_branch = locals
         .iter()
         .find(|b| b.is_default)
@@ -8411,8 +8883,13 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
     for b in &locals {
         branch_tips.insert(b.name.clone(), b.tip_commit_id.clone());
     }
-    let raw_commits =
-        crate::engine::GitReader::read_commit_history(&a.repo_path, 500, None).unwrap_or_default();
+    let raw_commits = crate::engine::GitReader::read_commit_history(
+        &a.repo_path,
+        STACK_COMMIT_HISTORY_LIMIT,
+        None,
+    )
+    .unwrap_or_default();
+    let history_truncated = raw_commits.len() >= STACK_COMMIT_HISTORY_LIMIT;
     let mut commit_parents = std::collections::HashMap::new();
     for c in raw_commits {
         commit_parents.insert(c.id, c.parent_ids);
@@ -8460,15 +8937,36 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
         nodes.retain(|n| keep.contains(&n.branch_name));
     }
 
-    let total_branches = locals.len();
-    Ok(json!({
+    let local_branch_count = locals.len();
+    let remote_branch_count = remotes.len();
+    let include_remotes = a.include_remotes.unwrap_or(false);
+    let remotes_truncated = include_remotes && remote_branch_count > resources::REMOTE_BRANCH_CAP;
+    let truncated = history_truncated || remotes_truncated;
+
+    let mut payload = json!({
         "ok": true,
         "repo_path": a.repo_path,
         "default_branch": default_branch,
-        "total_branches": total_branches,
-        "truncated": false,
+        "total_branches": local_branch_count,
+        "local_branch_count": local_branch_count,
+        "remote_branch_count": remote_branch_count,
+        "truncated": truncated,
         "nodes": nodes,
-    }))
+    });
+
+    if include_remotes {
+        resources::sort_remote_branches(&mut remotes);
+        let remote_branches: Vec<Value> = remotes
+            .into_iter()
+            .take(resources::REMOTE_BRANCH_CAP)
+            .map(resources::remote_branch_summary)
+            .collect();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("remote_branches".to_string(), Value::Array(remote_branches));
+        }
+    }
+
+    Ok(payload)
 }
 
 fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
@@ -9033,7 +9531,7 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
                 Ok(payload) => {
                     let flags = inspector::extract_payload_flags(&payload);
                     let room = budget::tool_budget(&id);
-                    let completed = complete_tool_result(modern, payload, room);
+                    let completed = complete_tool_result(modern, Some(name), payload, room);
                     inspector::record_completed_call(
                         name,
                         repo_path_arg,
@@ -10510,6 +11008,10 @@ mod tests {
         ("waylode_delete_task", "one deletion receipt, no list"),
         ("waylode_browser_open", "one request receipt, no list"),
         (
+            "waylode_browser_snapshot",
+            "one scratch PNG path receipt, no list",
+        ),
+        (
             "waylode_terminal_spawn",
             "one child session spawn receipt, no list",
         ),
@@ -10579,6 +11081,14 @@ mod tests {
     /// probed like any other, and off it the test checks that they do refuse.
     const PROBED_ON_MACOS_ONLY: &[(&str, &str)] = &[
         (
+            "waylode_browser_list",
+            "browser sessions are macOS only for now, so off macOS there is no panes list",
+        ),
+        (
+            "waylode_browser_inspect",
+            "browser sessions are macOS only for now, so off macOS there is no element pick",
+        ),
+        (
             "waylode_terminal_list",
             "terminal orchestration is macOS only for now, so off macOS there is no children list",
         ),
@@ -10595,11 +11105,20 @@ mod tests {
     /// validate. On macOS they are validated like any other; off it the test
     /// calls each with arguments that parse and a trusted repository, and checks
     /// it refuses for want of the platform and for nothing else.
-    fn answered_on_macos_only(repo: &str) -> [(&'static str, Value); 11] {
+    fn answered_on_macos_only(repo: &str) -> [(&'static str, Value); 14] {
         [
             (
                 "waylode_browser_open",
                 json!({ "repo_path": repo, "url": "http://localhost:5173/" }),
+            ),
+            ("waylode_browser_list", json!({ "repo_path": repo })),
+            (
+                "waylode_browser_inspect",
+                json!({ "repo_path": repo, "pane_id": "pane-1", "selector": "body" }),
+            ),
+            (
+                "waylode_browser_snapshot",
+                json!({ "repo_path": repo, "pane_id": "pane-1" }),
             ),
             ("waylode_terminal_spawn", json!({ "repo_path": repo })),
             (
@@ -10674,22 +11193,6 @@ mod tests {
         (
             "waylode_list_tasks",
             "no list in any payload this test reaches",
-        ),
-        (
-            "waylode_codeintel_impact",
-            "the one-generation fixture has no callers",
-        ),
-        (
-            "waylode_codeintel_dependencies",
-            "the one-generation fixture has no edges",
-        ),
-        (
-            "waylode_codeintel_trace",
-            "the one-generation fixture has no path",
-        ),
-        (
-            "waylode_codeintel_dead_symbols",
-            "the one-generation fixture reports none",
         ),
         (
             "devmap_dependencies",
@@ -11169,6 +11672,125 @@ mod tests {
             assert!(
                 remote.as_ref().is_err_and(|e| e.contains("loopback")),
                 "a remote URL is refused: {remote:?}"
+            );
+
+            // Attach a mock read-only browser mailbox sink so `waylode_browser_list`,
+            // `waylode_browser_inspect`, and `waylode_browser_snapshot` are validated
+            // end-to-end against their output schemas on macOS, including cross-worktree
+            // pane isolation.
+            let expected_repo = crate::browser::canonical_repo_root(std::path::Path::new(&wt_repo))
+                .expect("canonical wt_repo");
+            let expected_repo_for_sink = expected_repo.clone();
+            owner.attach_browser_read(std::sync::Arc::new(move |request| match request {
+                Request::BrowserRead {
+                    repo,
+                    action,
+                    pane_id,
+                    ..
+                } => {
+                    if repo != &expected_repo_for_sink {
+                        return Err("no browser session with that id".into());
+                    }
+                    match action.as_str() {
+                        "list" => Ok(json!([
+                            {
+                                "pane_id": "pane-1",
+                                "url": "http://localhost:5173/app",
+                                "title": "Preview",
+                                "repo_path": expected_repo_for_sink
+                            }
+                        ])),
+                        "inspect" if pane_id.as_deref() == Some("pane-1") => Ok(json!({
+                            "selector": "div.card",
+                            "short_selector": "div.card",
+                            "tag": "div",
+                            "id": "",
+                            "classes": ["card"],
+                            "test_id": "",
+                            "role": "region",
+                            "accessible_name": "Card",
+                            "text": "Hello",
+                            "url": "http://localhost:5173/app",
+                            "rect": { "x": 10.0, "y": 20.0, "width": 300.0, "height": 120.0 },
+                            "viewport_width": 1280.0,
+                            "viewport_height": 720.0,
+                            "attributes": [],
+                            "box_model": {
+                                "margin": { "top": 0.0, "right": 0.0, "bottom": 0.0, "left": 0.0 },
+                                "border": { "top": 1.0, "right": 1.0, "bottom": 1.0, "left": 1.0 },
+                                "padding": { "top": 8.0, "right": 8.0, "bottom": 8.0, "left": 8.0 }
+                            },
+                            "styles": {
+                                "display": "flex",
+                                "position": "relative",
+                                "color": "rgb(0, 0, 0)",
+                                "background_color": "rgb(255, 255, 255)",
+                                "font_family": "sans-serif",
+                                "font_size": "14px",
+                                "font_weight": "400",
+                                "line_height": "20px",
+                                "border_radius": "8px",
+                                "border": "1px solid rgb(0, 0, 0)",
+                                "gap": "8px",
+                                "flex_direction": "column",
+                                "justify_content": "flex-start",
+                                "align_items": "stretch",
+                                "grid_template_columns": "none",
+                                "overflow": "hidden",
+                                "z_index": "auto",
+                                "opacity": "1"
+                            },
+                            "html_snippet": "<div class=\"card\">Hello</div>",
+                            "ancestors": [],
+                            "stack": [],
+                            "stack_index": 0,
+                            "ancestor_depth": 0,
+                            "in_shadow_dom": false,
+                            "shadow_host": "",
+                            "in_iframe": false,
+                            "frame_url": "",
+                            "scroll_x": 0.0,
+                            "scroll_y": 0.0,
+                            "device_pixel_ratio": 2.0,
+                            "pointer_events_none": false,
+                            "children": [],
+                            "prev_sibling": null,
+                            "next_sibling": null,
+                            "interactive_ancestor": null,
+                            "matches": []
+                        })),
+                        "snapshot" if pane_id.as_deref() == Some("pane-1") => Ok(json!({
+                            "path": "/tmp/waylode-browser-pane-1.png"
+                        })),
+                        _ => Err("no browser session with that id".into()),
+                    }
+                }
+                _ => Err("unexpected request".into()),
+            }));
+            let _ = call_writer(
+                "waylode_browser_list",
+                json!({ "repo_path": wt_repo }),
+                &mut validated,
+            );
+            let _ = call_writer(
+                "waylode_browser_inspect",
+                json!({ "repo_path": wt_repo, "pane_id": "pane-1", "selector": "div.card" }),
+                &mut validated,
+            );
+            let _ = call_writer(
+                "waylode_browser_snapshot",
+                json!({ "repo_path": wt_repo, "pane_id": "pane-1" }),
+                &mut validated,
+            );
+            let foreign = handle_tool_call(
+                "waylode_browser_snapshot",
+                &json!({ "repo_path": wt_repo, "pane_id": "pane-other" }),
+            );
+            assert!(
+                foreign
+                    .as_ref()
+                    .is_err_and(|e| e.contains("no browser session")),
+                "unknown/foreign pane must be refused uniformly: {foreign:?}"
             );
 
             // Attach an in-process terminal orchestrator to the same hermetic
@@ -14347,6 +14969,15 @@ mod tests {
                 "waylode_browser_open",
                 json!({ "repo_path": repo, "url": "http://localhost:5173/" }),
             ),
+            ("waylode_browser_list", json!({ "repo_path": repo })),
+            (
+                "waylode_browser_inspect",
+                json!({ "repo_path": repo, "pane_id": "pane-1", "selector": "body" }),
+            ),
+            (
+                "waylode_browser_snapshot",
+                json!({ "repo_path": repo, "pane_id": "pane-1" }),
+            ),
             (
                 "waylode_terminal_spawn",
                 json!({ "repo_path": repo, "caller_session_id": "term-1-1", "caller_token": "gpst_probe" }),
@@ -15657,6 +16288,9 @@ mod tests {
             ("waylode_worktree_release", WorktreeReleaseArgs),
             ("waylode_worktree_send_message", WorktreeSendMessageArgs),
             ("waylode_browser_open", BrowserOpenArgs),
+            ("waylode_browser_list", BrowserListArgs),
+            ("waylode_browser_inspect", BrowserInspectArgs),
+            ("waylode_browser_snapshot", BrowserSnapshotArgs),
             ("waylode_terminal_spawn", TerminalSpawnArgs),
             ("waylode_terminal_exec", TerminalExecArgs),
             ("waylode_terminal_open_file", TerminalOpenFileArgs),
@@ -15694,11 +16328,6 @@ mod tests {
             ("waylode_stack_restack", StackRestackArgs),
             ("waylode_checkpoint_restore", CheckpointRestoreArgs),
             ("waylode_worktree_commit", WorktreeCommitArgs),
-            ("waylode_codeintel_search", SearchArgs),
-            ("waylode_codeintel_impact", CodeintelImpactArgs),
-            ("waylode_codeintel_dependencies", CodeintelDependenciesArgs),
-            ("waylode_codeintel_trace", CodeintelTraceArgs),
-            ("waylode_codeintel_dead_symbols", BudgetArgs),
             ("waylode_codeintel_suspects", SuspectsArgs),
             ("waylode_codeintel_blast", CodeintelBlastArgs),
             ("waylode_provenance", ProvenanceArgs),
@@ -15811,6 +16440,9 @@ mod tests {
                 ("waylode_worktree_release", WorktreeReleaseArgs),
                 ("waylode_worktree_send_message", WorktreeSendMessageArgs),
                 ("waylode_browser_open", BrowserOpenArgs),
+                ("waylode_browser_list", BrowserListArgs),
+                ("waylode_browser_inspect", BrowserInspectArgs),
+                ("waylode_browser_snapshot", BrowserSnapshotArgs),
                 ("waylode_terminal_spawn", TerminalSpawnArgs),
                 ("waylode_terminal_exec", TerminalExecArgs),
                 ("waylode_terminal_open_file", TerminalOpenFileArgs),
@@ -15848,11 +16480,6 @@ mod tests {
                 ("waylode_stack_restack", StackRestackArgs),
                 ("waylode_checkpoint_restore", CheckpointRestoreArgs),
                 ("waylode_worktree_commit", WorktreeCommitArgs),
-                ("waylode_codeintel_search", SearchArgs),
-                ("waylode_codeintel_impact", CodeintelImpactArgs),
-                ("waylode_codeintel_dependencies", CodeintelDependenciesArgs),
-                ("waylode_codeintel_trace", CodeintelTraceArgs),
-                ("waylode_codeintel_dead_symbols", BudgetArgs),
                 ("waylode_codeintel_suspects", SuspectsArgs),
                 ("waylode_codeintel_blast", CodeintelBlastArgs),
                 ("waylode_provenance", ProvenanceArgs),
@@ -16877,6 +17504,8 @@ mod tests {
             lanes_registered: 1,
             csr_graph_available: false,
             csr_generation: None,
+            csr_head_sha: None,
+            csr_stale: false,
             claim_conflicts: Vec::new(),
             semantic_conflicts: Vec::new(),
             odb_merge_conflicts: Vec::new(),
@@ -18466,6 +19095,398 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn stack_info_reports_branch_counts_and_optional_capped_remote_branches() {
+        let repo = crate::test_support::git_repo();
+        let repo_p = repo.path();
+        let repo_path = repo_p.to_str().unwrap();
+
+        crate::engine::git_cli::git_text(
+            repo_p,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        )
+        .expect("initial commit");
+        let head = crate::engine::git_cli::git_text(repo_p, &["rev-parse", "HEAD"])
+            .expect("HEAD oid")
+            .trim()
+            .to_string();
+        crate::engine::git_cli::git_text(
+            repo_p,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/repo.git",
+            ],
+        )
+        .expect("add remote");
+        crate::engine::git_cli::git_text(repo_p, &["branch", "feat/stacked"])
+            .expect("create local branch");
+
+        // Create 66 remote-tracking refs (> REMOTE_BRANCH_CAP = 64).
+        let mut batch = String::new();
+        for i in 0..66 {
+            batch.push_str(&format!("update refs/remotes/origin/r-{i:02} {head}\n"));
+        }
+        let mut child = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_p)
+            .args(["update-ref", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn git update-ref");
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(batch.as_bytes())
+                .expect("write update-ref batch");
+        }
+        let out = child.wait_with_output().expect("wait git update-ref");
+        assert!(
+            out.status.success(),
+            "update-ref failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let stack_schema = catalog()
+            .into_iter()
+            .find(|t| t["name"] == "waylode_stack_info")
+            .expect("waylode_stack_info advertised")["outputSchema"]
+            .clone();
+
+        // Default call (include_remotes omitted): counts present, remote_branches omitted, not truncated.
+        let default_res =
+            handle_tool_call("waylode_stack_info", &json!({ "repo_path": repo_path }))
+                .expect("default waylode_stack_info");
+        assert_eq!(default_res["ok"], true, "{default_res}");
+        assert_eq!(default_res["total_branches"], 2, "{default_res}");
+        assert_eq!(default_res["local_branch_count"], 2, "{default_res}");
+        assert_eq!(default_res["remote_branch_count"], 66, "{default_res}");
+        assert_eq!(default_res["truncated"], false, "{default_res}");
+        assert!(
+            default_res.get("remote_branches").is_none(),
+            "remote_branches must be omitted when include_remotes is false: {default_res}"
+        );
+        assert!(
+            validate::validate(&default_res, &stack_schema).is_empty(),
+            "default payload violates outputSchema: {default_res}"
+        );
+
+        // Call with include_remotes: true returns capped preview and sets truncated: true.
+        let with_remotes = handle_tool_call(
+            "waylode_stack_info",
+            &json!({ "repo_path": repo_path, "include_remotes": true }),
+        )
+        .expect("waylode_stack_info with include_remotes");
+        assert_eq!(with_remotes["ok"], true, "{with_remotes}");
+        assert_eq!(with_remotes["local_branch_count"], 2, "{with_remotes}");
+        assert_eq!(with_remotes["remote_branch_count"], 66, "{with_remotes}");
+        assert_eq!(with_remotes["truncated"], true, "{with_remotes}");
+        let preview = with_remotes["remote_branches"]
+            .as_array()
+            .expect("remote_branches array");
+        assert_eq!(
+            preview.len(),
+            resources::REMOTE_BRANCH_CAP,
+            "{with_remotes}"
+        );
+        assert_eq!(preview[0]["remote_name"], "origin", "{preview:?}");
+        assert!(
+            validate::validate(&with_remotes, &stack_schema).is_empty(),
+            "include_remotes payload violates outputSchema: {with_remotes}"
+        );
+    }
+
+    #[test]
+    fn stack_info_marks_truncated_when_commit_history_reaches_500_commits() {
+        let repo = crate::test_support::git_repo();
+        let repo_p = repo.path();
+        let repo_path = repo_p.to_str().unwrap();
+
+        crate::engine::git_cli::git_text(
+            repo_p,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        )
+        .expect("initial commit");
+        let branch =
+            crate::engine::git_cli::git_text(repo_p, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .expect("current branch")
+                .trim()
+                .to_string();
+        let head = crate::engine::git_cli::git_text(repo_p, &["rev-parse", "HEAD"])
+            .expect("HEAD oid")
+            .trim()
+            .to_string();
+
+        // Build 505 commits on the current branch quickly via git fast-import.
+        let mut stream = String::new();
+        for i in 1..=505 {
+            let ts = 1_700_000_000 + i;
+            let msg = format!("commit {i}");
+            stream.push_str(&format!(
+                "commit refs/heads/{branch}\n\
+                 mark :{i}\n\
+                 committer Test <test@example.com> {ts} +0000\n\
+                 data {}\n\
+                 {msg}\n",
+                msg.len()
+            ));
+            if i == 1 {
+                stream.push_str(&format!("from {head}\n"));
+            }
+        }
+        stream.push_str("done\n");
+
+        let mut child = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_p)
+            .args(["fast-import", "--quiet", "--done"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn git fast-import");
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .expect("stdin")
+                .write_all(stream.as_bytes())
+                .expect("write fast-import stream");
+        }
+        let out = child.wait_with_output().expect("wait git fast-import");
+        assert!(
+            out.status.success(),
+            "fast-import failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let res = handle_tool_call("waylode_stack_info", &json!({ "repo_path": repo_path }))
+            .expect("waylode_stack_info on 500+ commit repo");
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["local_branch_count"], 1, "{res}");
+        assert_eq!(res["remote_branch_count"], 0, "{res}");
+        assert_eq!(res["truncated"], true, "{res}");
+    }
+
+    #[test]
+    fn stale_collision_risk_and_radar_report_staleness_and_schedule_refresh_without_blocking() {
+        let _missing_cli = crate::devmap::cli::bind_test_binary(
+            crate::test_support::absent_absolute_path("/nonexistent/devmap"),
+        );
+
+        // Build a repo with a valid DevMap SQLite store + CSR sidecar at the initial commit.
+        let sandbox = tempfile::tempdir().expect("sandbox");
+        let anchor_raw = sandbox.path().join("anchor");
+        std::fs::create_dir_all(anchor_raw.join("src")).unwrap();
+        std::fs::write(anchor_raw.join(".gitignore"), ".devmap/\n.devcouncil/\n").unwrap();
+        let file_body = "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { 2 }\n";
+        std::fs::write(anchor_raw.join("src/lib.rs"), file_body).unwrap();
+        crate::test_support::git_in(&anchor_raw, &["init", "-q", "-b", "main"]);
+        crate::test_support::git_in(&anchor_raw, &["add", "."]);
+        crate::test_support::git_in(&anchor_raw, &["commit", "-q", "-m", "initial"]);
+
+        let anchor = crate::engine::process::canonicalize_plain(&anchor_raw).unwrap();
+        crate::test_support::trust_repo(&anchor);
+        crate::devmap::ensure_state_dir_excluded(&anchor);
+        let anchor_str = anchor.to_string_lossy().into_owned();
+        let initial_head = crate::engine::git_reader::GitReader::head_id(&anchor_str).unwrap();
+
+        // Seed a DevMap store + CSR sidecar stamped with `initial_head`.
+        let scanned = devmap_extract::scan_tree(&anchor).unwrap();
+        let raw_hash = scanned
+            .file_hashes()
+            .into_iter()
+            .find(|(p, _)| *p == "src/lib.rs")
+            .map(|(_, h)| h)
+            .expect("scanned src/lib.rs hash");
+        let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+        let engine_json = serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+            grammar: "rust".to_string(),
+            grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+        })
+        .unwrap();
+
+        // Helper to seed a valid DevMap SQLite store + CSR sidecar stamped with `initial_head`
+        // and bound to `repo_dir`.
+        let seed_stale_store = |repo_dir: &std::path::Path, with_csr: bool| {
+            let repo_str = repo_dir.to_string_lossy().into_owned();
+            let db = devmap_query::paths::store_path(repo_dir);
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            {
+                let store = devmap_store::Store::open(&db).unwrap();
+                store.bind_repo_root(repo_dir).unwrap();
+            }
+            {
+                let conn = rusqlite::Connection::open(&db).unwrap();
+                conn.execute(
+                    "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+                     VALUES (1, 0.0, ?1, ?2, ?3)",
+                    (
+                        &initial_head,
+                        r#"{"total_files":1,"total_symbols":2,"total_edges":0,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}"#,
+                        &repo_str,
+                    ),
+                )
+                .unwrap();
+                crate::test_support::stamp_current_resolver_epoch(&conn);
+                conn.execute("INSERT INTO paths (id, path) VALUES (1, 'src/lib.rs')", [])
+                    .unwrap();
+                let extraction_json = serde_json::json!({
+                    "file_path": "src/lib.rs",
+                    "language": "rust",
+                    "content_hash": raw_hash,
+                    "parse_outcome": "Clean",
+                    "symbols": [
+                        {
+                            "name": "alpha",
+                            "qualified_name": "src/lib.rs::alpha",
+                            "kind": "Function",
+                            "span": { "start_byte": 0, "end_byte": 27, "start_line": 1, "end_line": 1 },
+                            "is_exported": true
+                        },
+                        {
+                            "name": "beta",
+                            "qualified_name": "src/lib.rs::beta",
+                            "kind": "Function",
+                            "span": { "start_byte": 28, "end_byte": file_body.len(), "start_line": 2, "end_line": 2 },
+                            "is_exported": true
+                        }
+                    ],
+                    "imports": [],
+                    "calls": []
+                })
+                .to_string();
+                conn.execute(
+                    "INSERT INTO file_payloads
+                       (payload_id, file_id, content_hash, language,
+                        parse_outcome_json, engine_json, extraction_json,
+                        entry_wiring_json, grammar_version, analyzer_version)
+                     VALUES (1, 1, ?1, 'rust', '\"Clean\"', ?2, ?3, '[]', ?4, ?5)",
+                    (
+                        raw_hash as i64,
+                        &engine_json,
+                        &extraction_json,
+                        &grammar_ver,
+                        &analyzer_ver,
+                    ),
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to) VALUES (1, 1, 1, NULL)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO payload_nodes
+                       (payload_id, ord_in_file, name, qualified_name, kind, span_start, span_end, is_exported)
+                     VALUES (1, 0, 'alpha', 'src/lib.rs::alpha', 'Function', 0, 27, 1)",
+                    [],
+                )
+                .unwrap();
+            }
+            if with_csr {
+                let store = devmap_store::Store::open(&db).unwrap();
+                let (_, edge_index) = store.generation_edges_with_id().unwrap().unwrap();
+                let csr_path = devmap_store::Store::csr_sidecar_path(&db);
+                edge_index.to_csr_writer().write_to_file(&csr_path).unwrap();
+            }
+        };
+
+        seed_stale_store(&anchor, true);
+
+        // Advance HEAD so the store and CSR become stale.
+        std::fs::write(anchor.join("src/extra.rs"), "pub fn extra() {}\n").unwrap();
+        crate::test_support::git_in(&anchor, &["add", "src/extra.rs"]);
+        crate::test_support::git_in(&anchor, &["commit", "-q", "-m", "advance head"]);
+
+        // Add a sibling worktree and create overlapping edits to src/lib.rs so
+        // waylode_collision_risk produces a stale EntityCollisionVerdict.
+        let wt_raw = sandbox.path().join("wt-stale");
+        let wt_raw_str = wt_raw.to_string_lossy().into_owned();
+        crate::test_support::git_in(
+            &anchor,
+            &["worktree", "add", "-q", "-b", "stale-wt", &wt_raw_str],
+        );
+        let wt = crate::engine::process::canonicalize_plain(&wt_raw).unwrap();
+        crate::devmap::ensure_state_dir_excluded(&wt);
+        // Give the sibling worktree its own stale store stamped with `initial_head`.
+        seed_stale_store(&wt, false);
+        std::fs::write(
+            anchor.join("src/lib.rs"),
+            "pub fn alpha() -> i32 { 10 }\npub fn beta() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wt.join("src/lib.rs"),
+            "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { 20 }\n",
+        )
+        .unwrap();
+
+        let before_radar = scheduled_devmap_refresh_count(&anchor_str);
+        let started = std::time::Instant::now();
+        let radar = handle_tool_call(
+            "waylode_worktree_radar",
+            &json!({ "repo_path": anchor_str }),
+        )
+        .expect("radar must not fail when devmap CLI is absent");
+        assert_eq!(radar["csr_stale"], json!(true), "{radar}");
+        assert_eq!(radar["csr_head_sha"], json!(initial_head), "{radar}");
+        let after_radar = scheduled_devmap_refresh_count(&anchor_str);
+        assert_eq!(
+            after_radar,
+            before_radar + 1,
+            "stale radar must schedule devmap refresh once for {anchor_str}"
+        );
+
+        let risk = handle_tool_call(
+            "waylode_collision_risk",
+            &json!({ "repo_path": anchor_str, "path": "src/lib.rs" }),
+        )
+        .expect("collision_risk must not fail when devmap CLI is absent");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "stale MCP calls must remain non-blocking"
+        );
+        let items = risk["items"].as_array().expect("items array");
+        assert!(
+            items
+                .iter()
+                .any(|item| item["entity"]["stale"] == json!(true)),
+            "expected stale: true on EntityCollisionVerdict in collision_risk: {risk}"
+        );
+        let after_risk = scheduled_devmap_refresh_count(&anchor_str);
+        assert_eq!(
+            after_risk,
+            after_radar + 1,
+            "stale collision_risk must schedule devmap refresh once for {anchor_str}"
+        );
     }
 }
 

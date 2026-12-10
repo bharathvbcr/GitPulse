@@ -14,6 +14,8 @@
  * and {@link prepareRenderedMarkdown} namespaces the ids before insertion.
  */
 
+import { isOfflineMode } from "../net/offlineMode";
+import { fetchRemoteImageBlobUrl } from "../net/remoteImage";
 import { isOpenableUrl, MAX_URL_LENGTH, resolveRepoFile } from "../terminal/links";
 import { describeError } from "../ui/copy/describeFailure";
 
@@ -135,16 +137,27 @@ const WITHHELD_IMAGE = "img[data-withheld-src]";
 /**
  * Repository Markdown is untrusted, and a remote picture is a request the
  * reader never made (a beacon with their IP). The renderer withholds them;
- * a click is the reader asking for this one. Only network addresses load.
+ * a click is the reader asking for this one. Images are fetched through Rust
+ * into a local `blob:` URL so the webview CSP never admits `https:` images.
  */
-function loadWithheldImage(image: Element): void {
+function loadWithheldImage(image: Element, report?: (message: string) => void): void {
   const address = withheldAddress(image.getAttribute("data-withheld-src") ?? "");
   if (!address) return;
-  image.setAttribute("referrerpolicy", "no-referrer");
-  image.setAttribute("src", address);
-  image.removeAttribute("data-withheld-src");
-  image.removeAttribute("role");
-  image.removeAttribute("tabindex");
+  if (isOfflineMode()) {
+    report?.("Waylode is in offline mode — turn off Offline mode in Settings to load remote images.");
+    return;
+  }
+  void fetchRemoteImageBlobUrl(address, "markdown")
+    .then((blobUrl) => {
+      image.setAttribute("referrerpolicy", "no-referrer");
+      image.setAttribute("src", blobUrl);
+      image.removeAttribute("data-withheld-src");
+      image.removeAttribute("role");
+      image.removeAttribute("tabindex");
+    })
+    .catch((error) => {
+      report?.(describeError(error, "Could not load remote image."));
+    });
 }
 
 /**
@@ -185,7 +198,7 @@ export function handleMarkdownClick(event: MouseEvent, context: MarkdownClickCon
   const withheld = closest(event.target, WITHHELD_IMAGE);
   if (withheld) {
     event.preventDefault();
-    loadWithheldImage(withheld);
+    loadWithheldImage(withheld, context.report);
     return;
   }
   const copyButton = closest(event.target, `.${COPY_CLASS}`);
@@ -297,7 +310,13 @@ export function prepareRenderedMarkdownFragment(
   }
   for (const block of root.querySelectorAll("pre")) {
     const parent = block.parentNode;
-    if (!parent || block.parentElement?.classList.contains(CODE_FRAME_CLASS)) continue;
+    if (
+      !parent ||
+      block.parentElement?.classList.contains(CODE_FRAME_CLASS) ||
+      block.closest("figure.mermaid-diagram")
+    ) {
+      continue;
+    }
     const frame = owner.createElement("div");
     frame.className = CODE_FRAME_CLASS;
     const language = /\blanguage-([\w+#.-]{1,32})\b/.exec(block.querySelector("code")?.className ?? "")?.[1];

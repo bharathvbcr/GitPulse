@@ -1955,6 +1955,267 @@ pub fn catch_up_into_bounded(
     })
 }
 
+/// Runs reflog replay and one shared transcript pass across multiple
+/// repositories, returning one [`CatchUp`] per input `(ledger_repo, worktree_path)`
+/// in the same order.
+///
+/// Global transcript roots are walked once and each appended transcript file is
+/// opened and parsed once across all participating repositories. Each
+/// repository's reflog replay, ledger commits, retention pruning, and
+/// `catch_up_state` persistence remain independent, and a failure or panic in
+/// one repository does not abort the remaining repositories.
+pub fn catch_up_many(repos: &[(&str, &str)]) -> Vec<CatchUp> {
+    catch_up_many_bounded(repos, Some(CATCH_UP_DEADLINE))
+}
+
+/// Like [`catch_up_many`] with an explicit per-phase budget; `None` means
+/// unbounded (tests).
+pub fn catch_up_many_bounded(
+    repos: &[(&str, &str)],
+    budget: Option<std::time::Duration>,
+) -> Vec<CatchUp> {
+    if repos.is_empty() {
+        return Vec::new();
+    }
+    let panic_catch_up = |repo: &str, payload: Box<dyn std::any::Any + Send>| -> CatchUp {
+        let what = payload
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a non-text panic".to_string());
+        log::error!(target: "ingest", "catch-up for {repo} panicked: {what}");
+        CatchUp {
+            error: format!("catch-up panicked: {what}"),
+            ..CatchUp::default()
+        }
+    };
+
+    let mut results: Vec<Option<CatchUp>> = (0..repos.len()).map(|_| None).collect();
+    let mut seen_ledgers: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut unique_indices: Vec<usize> = Vec::new();
+    let mut duplicate_indices: Vec<usize> = Vec::new();
+    for (idx, (ledger_repo, _)) in repos.iter().enumerate() {
+        if seen_ledgers.insert(*ledger_repo) {
+            unique_indices.push(idx);
+        } else {
+            duplicate_indices.push(idx);
+        }
+    }
+
+    // Acquire per-ledger serialization guards in sorted `ledger_repo` order so
+    // concurrent multi-repo callers cannot deadlock.
+    let mut lock_order = unique_indices.clone();
+    lock_order.sort_by_key(|&idx| repos[idx].0);
+    let mut serials: Vec<Option<Serial>> = (0..repos.len()).map(|_| None).collect();
+    for idx in lock_order {
+        let (ledger_repo, _) = repos[idx];
+        let lock_budget = budget.map_or_else(Budget::unbounded, Budget::within);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            serialize(ledger_repo, &lock_budget)
+        })) {
+            Ok(Some(serial)) => serials[idx] = Some(serial),
+            Ok(None) => {
+                results[idx] = Some(CatchUp {
+                    truncated: true,
+                    error:
+                        "catch-up truncated: deadline elapsed waiting for a pass already running"
+                            .into(),
+                    ..CatchUp::default()
+                });
+            }
+            Err(payload) => results[idx] = Some(panic_catch_up(ledger_repo, payload)),
+        }
+    }
+
+    struct PreparedRepo {
+        idx: usize,
+        family: Result<Vec<String>, String>,
+        reflogs: ReflogPass,
+        budget: Budget,
+        transcripts: Option<CatchUp>,
+        mark_unresolved: bool,
+    }
+
+    let mut prepared: Vec<PreparedRepo> = Vec::new();
+    let mut shared_entries: Vec<(usize, bool)> = Vec::new();
+
+    // Phase 1: Per-repository worktree family resolution and reflog replay.
+    for &idx in &unique_indices {
+        if serials[idx].is_none() {
+            continue;
+        }
+        let (ledger_repo, worktree_path) = repos[idx];
+        let phase1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let repo_budget = budget.map_or_else(Budget::unbounded, Budget::within);
+            let family = family_siblings(ledger_repo, worktree_path);
+            let mut reflogs = read_reflogs(
+                ledger_repo,
+                worktree_path,
+                &family,
+                MAX_REFLOG_WORKTREES,
+                &repo_budget,
+            );
+            if repo_budget.expired() {
+                settle_default_ref(ledger_repo, &family, &repo_budget, &mut reflogs);
+                let mut total = reflogs.finish(ledger_repo);
+                total.truncated = true;
+                if total.error.is_empty() {
+                    total.error = "catch-up truncated: deadline elapsed after reflog".into();
+                } else if !total.error.contains("truncated") {
+                    total.error = format!(
+                        "{}; catch-up truncated: deadline elapsed after reflog",
+                        total.error
+                    );
+                }
+                persist_pass(ledger_repo, worktree_path, &mut total);
+                return Err(Box::new(total));
+            }
+            Ok((family, reflogs, repo_budget))
+        }));
+        match phase1 {
+            Ok(Err(done)) => results[idx] = Some(*done),
+            Err(payload) => results[idx] = Some(panic_catch_up(ledger_repo, payload)),
+            Ok(Ok((family, reflogs, repo_budget))) => {
+                let streak_key = format!("{ledger_repo}\n{worktree_path}");
+                let (transcripts, shared, mark_unresolved) = match &family {
+                    Ok(_) => {
+                        unresolved_streak(&streak_key, false);
+                        (None, Some(true), false)
+                    }
+                    Err(reason)
+                        if crate::engine::process::is_deferred_under_load(reason)
+                            && is_git_checkout(worktree_path) =>
+                    {
+                        (
+                            Some(CatchUp {
+                                truncated: true,
+                                error: format!(
+                                    "catch-up truncated: the transcript pass was deferred under load: {reason}"
+                                ),
+                                ..CatchUp::default()
+                            }),
+                            None,
+                            false,
+                        )
+                    }
+                    Err(reason) if is_git_checkout(worktree_path) => (
+                        Some(CatchUp {
+                            family_unresolved: true,
+                            family_unresolved_cycles: unresolved_streak(&streak_key, true),
+                            error: format!(
+                                "the worktree family could not be resolved, so the transcript pass was \
+                                 skipped this cycle: {reason}"
+                            ),
+                            ..CatchUp::default()
+                        }),
+                        None,
+                        false,
+                    ),
+                    Err(_) => (None, Some(false), true),
+                };
+                let prepared_pos = prepared.len();
+                prepared.push(PreparedRepo {
+                    idx,
+                    family,
+                    reflogs,
+                    budget: repo_budget,
+                    transcripts,
+                    mark_unresolved,
+                });
+                if let Some(resolved) = shared {
+                    shared_entries.push((prepared_pos, resolved));
+                }
+            }
+        }
+    }
+
+    // Phase 2: One shared transcript pass across all eligible repositories.
+    if !shared_entries.is_empty() {
+        let specs: Vec<pass::RepoSpec<'_>> = shared_entries
+            .iter()
+            .map(|&(pos, resolved)| {
+                let entry = &prepared[pos];
+                let (ledger_repo, worktree_path) = repos[entry.idx];
+                let siblings: &[String] = match &entry.family {
+                    Ok(siblings) => siblings.as_slice(),
+                    Err(_) => &[],
+                };
+                pass::RepoSpec {
+                    ledger_repo,
+                    trigger: worktree_path,
+                    siblings,
+                    resolved,
+                }
+            })
+            .collect();
+        let shared_budget = budget.map_or_else(Budget::unbounded, Budget::within);
+        let shared_outs = pass::ingest_repositories(&specs, &mut |_| shared_budget.expired());
+        for ((pos, _), mut out) in shared_entries.into_iter().zip(shared_outs) {
+            if prepared[pos].mark_unresolved {
+                out.family_unresolved = true;
+            }
+            prepared[pos].transcripts = Some(out);
+        }
+    }
+
+    // Phase 3: Per-repository default-ref settlement, retention pruning, and
+    // catch-up state persistence.
+    for mut entry in prepared {
+        let (ledger_repo, worktree_path) = repos[entry.idx];
+        let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let transcripts = entry.transcripts.unwrap_or_default();
+            settle_default_ref(
+                ledger_repo,
+                &entry.family,
+                &entry.budget,
+                &mut entry.reflogs,
+            );
+            let mut total = entry
+                .reflogs
+                .finish(ledger_repo)
+                .with_transcripts(&transcripts);
+            if !total.truncated {
+                let deadline = entry
+                    .budget
+                    .remaining()
+                    .map(|left| std::time::Instant::now() + left);
+                let pruned = ledger::prune_expired(ledger_repo, deadline);
+                total.pruned = i64::try_from(pruned.deleted).unwrap_or(i64::MAX);
+                if !pruned.error.is_empty() {
+                    total.error = if total.error.is_empty() {
+                        pruned.error
+                    } else {
+                        format!("{}; {}", total.error, pruned.error)
+                    };
+                }
+            }
+            persist_pass(ledger_repo, worktree_path, &mut total);
+            total
+        }));
+        results[entry.idx] = Some(match finished {
+            Ok(total) => total,
+            Err(payload) => panic_catch_up(ledger_repo, payload),
+        });
+    }
+
+    // Release serialization guards before running any duplicate-ledger entries
+    // sequentially.
+    drop(serials);
+
+    for idx in duplicate_indices {
+        let (ledger_repo, worktree_path) = repos[idx];
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            catch_up_into_bounded(ledger_repo, worktree_path, budget)
+        }));
+        results[idx] = Some(match ran {
+            Ok(total) => total,
+            Err(payload) => panic_catch_up(ledger_repo, payload),
+        });
+    }
+
+    results.into_iter().map(Option::unwrap_or_default).collect()
+}
+
 /// The app's catch-up for `repo_path`: bounded like [`catch_up_into_bounded`],
 /// and answered from the last pass when one finished inside the last minute
 /// (ten seconds after one that was cut short), or joined when one is running.
@@ -3102,6 +3363,7 @@ mod tests {
             from: None,
             to: 10,
             fingerprint: None,
+            parser_state: None,
             drafts: vec![Draft {
                 repo_path: repo.to_string(),
                 action: "session.edit".into(),

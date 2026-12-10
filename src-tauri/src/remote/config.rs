@@ -68,6 +68,226 @@ impl Tier {
     pub fn allows_remote_control(self) -> bool {
         matches!(self, Tier::Pro | Tier::Team | Tier::Enterprise)
     }
+
+    pub fn allows_capability(self, cap: RelayCapability) -> bool {
+        match cap {
+            RelayCapability::ShareReceivingInbox => true,
+            RelayCapability::DeviceSync
+            | RelayCapability::TaskSharing
+            | RelayCapability::R2DevmapCache
+            | RelayCapability::MobileSteering
+            | RelayCapability::PrivatePrGates => {
+                matches!(self, Tier::Pro | Tier::Team | Tier::Enterprise)
+            }
+            RelayCapability::SpaceRadar
+            | RelayCapability::TeamKillswitch
+            | RelayCapability::UnlimitedPrivatePrGates
+            | RelayCapability::TeamSpendRollups => {
+                matches!(self, Tier::Team | Tier::Enterprise)
+            }
+            RelayCapability::OrgSignedPolicyBundles
+            | RelayCapability::SiemSoc2AuditExport
+            | RelayCapability::OidcScim
+            | RelayCapability::ByocRelay
+            | RelayCapability::Mdm => matches!(self, Tier::Enterprise),
+        }
+    }
+}
+
+/// Explicit capability gates matching
+/// `specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RelayCapability {
+    ShareReceivingInbox,
+    DeviceSync,
+    TaskSharing,
+    R2DevmapCache,
+    MobileSteering,
+    PrivatePrGates,
+    SpaceRadar,
+    TeamKillswitch,
+    UnlimitedPrivatePrGates,
+    TeamSpendRollups,
+    OrgSignedPolicyBundles,
+    SiemSoc2AuditExport,
+    OidcScim,
+    ByocRelay,
+    Mdm,
+}
+
+impl RelayCapability {
+    pub const ALL: &'static [Self] = &[
+        Self::ShareReceivingInbox,
+        Self::DeviceSync,
+        Self::TaskSharing,
+        Self::R2DevmapCache,
+        Self::MobileSteering,
+        Self::PrivatePrGates,
+        Self::SpaceRadar,
+        Self::TeamKillswitch,
+        Self::UnlimitedPrivatePrGates,
+        Self::TeamSpendRollups,
+        Self::OrgSignedPolicyBundles,
+        Self::SiemSoc2AuditExport,
+        Self::OidcScim,
+        Self::ByocRelay,
+        Self::Mdm,
+    ];
+
+    pub const ENTERPRISE: &'static [Self] = &[
+        Self::OrgSignedPolicyBundles,
+        Self::SiemSoc2AuditExport,
+        Self::OidcScim,
+        Self::ByocRelay,
+        Self::Mdm,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ShareReceivingInbox => "share_receiving_inbox",
+            Self::DeviceSync => "device_sync",
+            Self::TaskSharing => "task_sharing_5",
+            Self::R2DevmapCache => "r2_devmap_cache",
+            Self::MobileSteering => "mobile_steering",
+            Self::PrivatePrGates => "private_pr_gates",
+            Self::SpaceRadar => "space_radar",
+            Self::TeamKillswitch => "team_killswitch",
+            Self::UnlimitedPrivatePrGates => "unlimited_private_pr_gates",
+            Self::TeamSpendRollups => "team_spend_rollups",
+            Self::OrgSignedPolicyBundles => "org_signed_policy_bundles",
+            Self::SiemSoc2AuditExport => "siem_soc2_audit_export",
+            Self::OidcScim => "oidc_scim",
+            Self::ByocRelay => "byoc_relay",
+            Self::Mdm => "mdm",
+        }
+    }
+
+    pub fn minimum_tier(self) -> Tier {
+        match self {
+            Self::ShareReceivingInbox => Tier::Free,
+            Self::DeviceSync
+            | Self::TaskSharing
+            | Self::R2DevmapCache
+            | Self::MobileSteering
+            | Self::PrivatePrGates => Tier::Pro,
+            Self::SpaceRadar
+            | Self::TeamKillswitch
+            | Self::UnlimitedPrivatePrGates
+            | Self::TeamSpendRollups => Tier::Team,
+            Self::OrgSignedPolicyBundles
+            | Self::SiemSoc2AuditExport
+            | Self::OidcScim
+            | Self::ByocRelay
+            | Self::Mdm => Tier::Enterprise,
+        }
+    }
+}
+
+/// Supported host-direct BYOC SIEM sink connector types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiemSinkKind {
+    /// HTTPS JSON webhook (e.g., Splunk HEC, Datadog, Panther, custom collector).
+    Webhook,
+    /// RFC 5424 Syslog over TLS (`tls://host:port` or `syslog+tls://host:port`).
+    SyslogTls,
+    /// S3-compatible bucket upload over HTTPS.
+    S3,
+}
+
+impl SiemSinkKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Webhook => "webhook",
+            Self::SyslogTls => "syslog_tls",
+            Self::S3 => "s3",
+        }
+    }
+}
+
+/// An org-signed SIEM sink destination permitted by an [`OrgPolicyBundle`].
+///
+/// The host refuses any sink endpoint that is not present in the verified
+/// bundle's `allowed_siem_sinks` list, as well as any plaintext HTTP/TCP/UDP
+/// endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiemSinkDescriptor {
+    /// Stable sink identifier (alphanumeric, `-`, `_`, `.`, 1..=64 chars).
+    pub id: String,
+    pub kind: SiemSinkKind,
+    /// HTTPS URL (`https://...`) for Webhook/S3, or TLS endpoint (`tls://host:port` / `syslog+tls://host:port`) for SyslogTls.
+    pub endpoint: String,
+    /// Optional lowercase 64-hex SHA-256 leaf TLS certificate pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert_pin_sha256: Option<String>,
+}
+
+/// Validates a SIEM sink descriptor's ID, endpoint TLS scheme, and optional SHA-256 cert pin.
+pub fn validate_siem_sink_descriptor(sink: &SiemSinkDescriptor) -> Result<(), String> {
+    let id = sink.id.trim();
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!("invalid SIEM sink id {:?}", sink.id));
+    }
+    let raw_endpoint = sink.endpoint.trim();
+    if raw_endpoint.is_empty() || raw_endpoint.len() > 1024 {
+        return Err(format!(
+            "SIEM sink '{}' has empty or oversized endpoint",
+            id
+        ));
+    }
+    let parsed = url::Url::parse(raw_endpoint)
+        .map_err(|e| format!("SIEM sink '{}' has invalid endpoint URL: {e}", id))?;
+    if parsed.host_str().is_none() {
+        return Err(format!("SIEM sink '{}' endpoint must include a host", id));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "SIEM sink '{}' endpoint must not embed credentials; store secrets in OS Keychain",
+            id
+        ));
+    }
+    match sink.kind {
+        SiemSinkKind::Webhook | SiemSinkKind::S3 => {
+            if parsed.scheme() != "https" {
+                return Err(format!(
+                    "SIEM sink '{}' ({}) refuses non-HTTPS scheme '{}://'",
+                    id,
+                    sink.kind.as_str(),
+                    parsed.scheme()
+                ));
+            }
+        }
+        SiemSinkKind::SyslogTls => {
+            if !matches!(parsed.scheme(), "tls" | "syslog+tls") {
+                return Err(format!(
+                    "SIEM sink '{}' (syslog_tls) requires tls:// or syslog+tls:// (got '{}://')",
+                    id,
+                    parsed.scheme()
+                ));
+            }
+            if parsed.port().is_none() {
+                return Err(format!(
+                    "SIEM sink '{}' (syslog_tls) endpoint must specify an explicit port (e.g. :6514)",
+                    id
+                ));
+            }
+        }
+    }
+    if let Some(pin) = sink.tls_cert_pin_sha256.as_deref() {
+        let trimmed = pin.trim();
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "SIEM sink '{}' tls_cert_pin_sha256 must be 64 hex characters",
+                id
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Enterprise policy governing remote approvals (Opus R9).
@@ -102,6 +322,9 @@ pub struct OrgPolicyBundle {
     /// Unix seconds.
     pub expires_at: i64,
     pub key_id: String,
+    /// Optional org-signed allowlist of host-direct SIEM sink destinations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_siem_sinks: Vec<SiemSinkDescriptor>,
     /// Base64-encoded 64-byte Ed25519 signature over canonical bundle payload.
     pub sig_ed25519_b64: String,
 }
@@ -117,7 +340,7 @@ impl OrgPolicyBundle {
             RemoteApprovalPolicy::StepUp => "step_up",
             RemoteApprovalPolicy::Deny => "deny",
         };
-        let canonical = format!(
+        let mut canonical = format!(
             "org_id={}\ntier={}\nrelay_url={}\nremote_approval={}\nallow_pty_input={}\nissued_at={}\nexpires_at={}\nkey_id={}\n",
             self.org_id,
             self.tier.as_str(),
@@ -128,6 +351,16 @@ impl OrgPolicyBundle {
             self.expires_at,
             self.key_id,
         );
+        for (idx, sink) in self.allowed_siem_sinks.iter().enumerate() {
+            let pin = sink.tls_cert_pin_sha256.as_deref().unwrap_or("");
+            canonical.push_str(&format!(
+                "siem_sink[{idx}]={}|{}|{}|{}\n",
+                sink.id,
+                sink.kind.as_str(),
+                sink.endpoint,
+                pin,
+            ));
+        }
         hasher.update(canonical.as_bytes());
         let mut out = Vec::with_capacity(ORG_BUNDLE_DOMAIN.len() + 32);
         out.extend_from_slice(ORG_BUNDLE_DOMAIN);
@@ -148,6 +381,32 @@ impl OrgPolicyBundle {
         expires_at: i64,
         key_id: impl Into<String>,
     ) -> Self {
+        Self::sign_with_siem_sinks(
+            signing_key,
+            org_id,
+            relay_url,
+            remote_approval,
+            allow_pty_input,
+            issued_at,
+            expires_at,
+            key_id,
+            Vec::new(),
+        )
+    }
+
+    /// Creates and signs an offline Enterprise policy bundle with org-signed SIEM sinks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_siem_sinks(
+        signing_key: &SigningKey,
+        org_id: impl Into<String>,
+        relay_url: Option<String>,
+        remote_approval: RemoteApprovalPolicy,
+        allow_pty_input: bool,
+        issued_at: i64,
+        expires_at: i64,
+        key_id: impl Into<String>,
+        allowed_siem_sinks: Vec<SiemSinkDescriptor>,
+    ) -> Self {
         let mut bundle = Self {
             org_id: org_id.into(),
             tier: Tier::Enterprise,
@@ -157,11 +416,24 @@ impl OrgPolicyBundle {
             issued_at,
             expires_at,
             key_id: key_id.into(),
+            allowed_siem_sinks,
             sig_ed25519_b64: String::new(),
         };
         let sig = signing_key.sign(&bundle.signing_bytes());
         bundle.sig_ed25519_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
         bundle
+    }
+
+    /// Returns the matching signed SIEM sink descriptor if `(kind, endpoint)` is allowlisted.
+    pub fn find_allowed_siem_sink(
+        &self,
+        kind: SiemSinkKind,
+        endpoint: &str,
+    ) -> Option<&SiemSinkDescriptor> {
+        let needle = endpoint.trim().trim_end_matches('/');
+        self.allowed_siem_sinks
+            .iter()
+            .find(|s| s.kind == kind && s.endpoint.trim().trim_end_matches('/') == needle)
     }
 
     /// Verifies signature, tier, time window, and field sanity against a pinned
@@ -188,6 +460,16 @@ impl OrgPolicyBundle {
         if now_secs >= self.expires_at {
             return Err("enterprise policy bundle is expired".into());
         }
+        let mut seen_sink_ids = std::collections::HashSet::new();
+        for sink in &self.allowed_siem_sinks {
+            validate_siem_sink_descriptor(sink)?;
+            if !seen_sink_ids.insert(sink.id.trim()) {
+                return Err(format!(
+                    "enterprise policy bundle contains duplicate SIEM sink id '{}'",
+                    sink.id
+                ));
+            }
+        }
         let sig_bytes = base64::engine::general_purpose::STANDARD
             .decode(self.sig_ed25519_b64.trim())
             .map_err(|e| format!("enterprise policy bundle signature is not valid base64: {e}"))?;
@@ -200,6 +482,43 @@ impl OrgPolicyBundle {
             .map_err(|_| "enterprise policy bundle signature verification failed".to_string())?;
         Ok(())
     }
+}
+
+/// Unified Primary + Labs composite payload carried inside a decrypted
+/// `SealedE2EEEnvelope`. Primary extracts `relay_policy` for `wayloded --relay`
+/// without altering the existing offline [`OrgPolicyBundle`] struct.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompositeOrgPolicyPayload {
+    #[serde(default)]
+    pub execution_policy: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_policy: Option<OrgPolicyBundle>,
+}
+
+/// Extracts `relay_policy` from a composite policy bundle JSON payload.
+/// Returns `Ok(None)` when the composite payload carries only `execution_policy`.
+pub fn extract_relay_policy_from_composite(
+    json_bytes: &[u8],
+) -> Result<Option<OrgPolicyBundle>, String> {
+    let payload: CompositeOrgPolicyPayload = serde_json::from_slice(json_bytes)
+        .map_err(|e| format!("failed to parse composite policy bundle payload: {e}"))?;
+    Ok(payload.relay_policy)
+}
+
+/// Parses either a standalone offline [`OrgPolicyBundle`] JSON document or a
+/// unified [`CompositeOrgPolicyPayload`] carrying `relay_policy`.
+pub fn parse_org_policy_bundle_or_composite(json_bytes: &[u8]) -> Result<OrgPolicyBundle, String> {
+    let value: serde_json::Value = serde_json::from_slice(json_bytes)
+        .map_err(|e| format!("failed to parse policy bundle JSON: {e}"))?;
+    if value.get("execution_policy").is_some() || value.get("relay_policy").is_some() {
+        let composite: CompositeOrgPolicyPayload = serde_json::from_value(value)
+            .map_err(|e| format!("failed to parse composite policy bundle: {e}"))?;
+        return composite.relay_policy.ok_or_else(|| {
+            "composite policy bundle does not contain a relay_policy section".to_string()
+        });
+    }
+    serde_json::from_value(value)
+        .map_err(|e| format!("failed to parse offline OrgPolicyBundle: {e}"))
 }
 
 pub const REMOTE_CONFIG_SCHEMA_VERSION: u32 = 1;
@@ -295,8 +614,22 @@ impl RemoteControlConfig {
                 MAX_REMOTE_CONFIG_BYTES
             ));
         }
-        let value: serde_json::Value = serde_json::from_slice(&buf)
+        let mut value: serde_json::Value = serde_json::from_slice(&buf)
             .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+        if let Some(raw_bundle) = value.get("org_policy_bundle").cloned() {
+            if raw_bundle.is_object()
+                && (raw_bundle.get("execution_policy").is_some()
+                    || raw_bundle.get("relay_policy").is_some())
+            {
+                let extracted = raw_bundle
+                    .get("relay_policy")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("org_policy_bundle".to_string(), extracted);
+                }
+            }
+        }
         if let Some(raw_version) = value.get("version") {
             let Some(version) = raw_version.as_u64() else {
                 return Err(format!(
@@ -334,7 +667,14 @@ pub struct EffectiveRelayConfig {
     pub pty_input_entitled: bool,
     pub keychain_access_group: String,
     pub org_id: Option<String>,
+    pub allowed_siem_sinks: Vec<SiemSinkDescriptor>,
     pub workspace_roots: Vec<PathBuf>,
+}
+
+impl EffectiveRelayConfig {
+    pub fn allows_capability(&self, cap: RelayCapability) -> bool {
+        self.tier.allows_capability(cap)
+    }
 }
 
 /// Why `wayloded --relay` refused to start.
@@ -395,6 +735,7 @@ pub fn evaluate_relay_gate(
     let mut remote_approval_policy = RemoteApprovalPolicy::Allow;
     let mut pty_input_entitled = cfg.pty_input_entitled;
     let mut org_id = None;
+    let mut allowed_siem_sinks = Vec::new();
     let mut relay_url = cfg
         .relay_url
         .clone()
@@ -417,6 +758,7 @@ pub fn evaluate_relay_gate(
             // without explicit local entitlement too.
             pty_input_entitled = cfg.pty_input_entitled && bundle.allow_pty_input;
             org_id = Some(bundle.org_id.clone());
+            allowed_siem_sinks = bundle.allowed_siem_sinks.clone();
             if let Some(bundle_url) = &bundle.relay_url {
                 if !bundle_url.trim().is_empty() {
                     relay_url = bundle_url.clone();
@@ -453,8 +795,36 @@ pub fn evaluate_relay_gate(
         pty_input_entitled,
         keychain_access_group: cfg.keychain_access_group.clone(),
         org_id,
+        allowed_siem_sinks,
         workspace_roots: cfg.workspace_roots.clone(),
     })
+}
+
+/// Validates an edition-boundary capability gate before opening any socket or network I/O.
+///
+/// All five Enterprise capabilities (`org_signed_policy_bundles`, `siem_soc2_audit_export`,
+/// `oidc_scim`, `byoc_relay`, `mdm`) fail closed on non-Enterprise tiers before any I/O.
+pub fn evaluate_capability_gate(
+    cfg: &RemoteControlConfig,
+    capability: RelayCapability,
+    pinned_org_key: Option<&VerifyingKey>,
+    now_secs: i64,
+) -> Result<EffectiveRelayConfig, RelayGateError> {
+    if !cfg.tier.allows_capability(capability) {
+        return Err(RelayGateError::FreeOrDisabled(format!(
+            "capability '{}' requires tier '{}' or higher (current tier: '{}')",
+            capability.as_str(),
+            capability.minimum_tier().as_str(),
+            cfg.tier.as_str()
+        )));
+    }
+    if !cfg.remote_control_enabled {
+        return Err(RelayGateError::FreeOrDisabled(
+            "remote_control opt-in is disabled; refusing to open any socket or network connection"
+                .into(),
+        ));
+    }
+    evaluate_relay_gate(cfg, pinned_org_key, now_secs)
 }
 
 fn validate_relay_url(raw: &str, allow_insecure_loopback: bool) -> Result<(), RelayGateError> {
@@ -664,5 +1034,146 @@ pub fn probe_keychain_status(access_group: &str) -> KeychainStatus {
         KeychainStatus::Unavailable {
             reason: "OS Secret Service trust anchor is not provisioned on this platform".into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod edition_contract_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn enterprise_capabilities_match_edition_boundary_schema_exactly() {
+        let schema_raw = include_str!(
+            "../../../specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json"
+        );
+        let schema: serde_json::Value =
+            serde_json::from_str(schema_raw).expect("parse edition-boundary.schema.json");
+        let wire_tiers = schema["examples"][0]["wire_tiers"]
+            .as_array()
+            .expect("wire_tiers example array");
+
+        let enterprise_tier = wire_tiers
+            .iter()
+            .find(|t| t["tier_id"].as_str() == Some("enterprise"))
+            .expect("enterprise tier in schema");
+        let schema_enterprise_caps: BTreeSet<&str> = enterprise_tier["capabilities"]
+            .as_array()
+            .expect("enterprise capabilities array")
+            .iter()
+            .map(|v| v.as_str().expect("string capability"))
+            .collect();
+
+        let rust_enterprise_caps: BTreeSet<&str> = RelayCapability::ENTERPRISE
+            .iter()
+            .map(|cap| cap.as_str())
+            .collect();
+
+        assert_eq!(
+            rust_enterprise_caps, schema_enterprise_caps,
+            "RelayCapability::ENTERPRISE must match edition-boundary.schema.json enterprise capabilities"
+        );
+        assert_eq!(rust_enterprise_caps.len(), 5);
+
+        // Verify every Enterprise capability fails closed on Free/Pro/Team and passes on Enterprise.
+        let now = 1_750_000_000i64;
+        for &cap in RelayCapability::ENTERPRISE {
+            assert_eq!(cap.minimum_tier(), Tier::Enterprise);
+            for non_ent in [Tier::Free, Tier::Pro, Tier::Team] {
+                assert!(!non_ent.allows_capability(cap));
+                let cfg = RemoteControlConfig {
+                    tier: non_ent,
+                    remote_control_enabled: true,
+                    ..Default::default()
+                };
+                let err = evaluate_capability_gate(&cfg, cap, None, now)
+                    .expect_err("non-enterprise tier must fail closed");
+                assert_eq!(err.exit_code(), EXIT_CODE_FREE_OR_DISABLED);
+            }
+            assert!(Tier::Enterprise.allows_capability(cap));
+            let ent_cfg = RemoteControlConfig {
+                tier: Tier::Enterprise,
+                remote_control_enabled: true,
+                ..Default::default()
+            };
+            assert!(evaluate_capability_gate(&ent_cfg, cap, None, now).is_ok());
+        }
+    }
+
+    #[test]
+    fn org_policy_bundle_signs_and_verifies_siem_sinks_and_rejects_tampering_or_plaintext() {
+        let sk = SigningKey::from_bytes(&[0x42u8; 32]);
+        let vk = sk.verifying_key();
+        let now = 1_750_000_000i64;
+
+        let sinks = vec![
+            SiemSinkDescriptor {
+                id: "splunk-hec".into(),
+                kind: SiemSinkKind::Webhook,
+                endpoint: "https://siem.corp.example/services/collector".into(),
+                tls_cert_pin_sha256: Some("a".repeat(64)),
+            },
+            SiemSinkDescriptor {
+                id: "syslog-main".into(),
+                kind: SiemSinkKind::SyslogTls,
+                endpoint: "tls://syslog.corp.example:6514".into(),
+                tls_cert_pin_sha256: None,
+            },
+            SiemSinkDescriptor {
+                id: "soc2-s3".into(),
+                kind: SiemSinkKind::S3,
+                endpoint: "https://s3.us-east-1.amazonaws.com/corp-audit".into(),
+                tls_cert_pin_sha256: None,
+            },
+        ];
+
+        let bundle = OrgPolicyBundle::sign_with_siem_sinks(
+            &sk,
+            "acme-corp",
+            None,
+            RemoteApprovalPolicy::StepUp,
+            false,
+            now - 60,
+            now + 3600,
+            "org-key-1",
+            sinks,
+        );
+        bundle.verify(&vk, now).expect("valid signed bundle");
+        assert!(bundle
+            .find_allowed_siem_sink(
+                SiemSinkKind::Webhook,
+                "https://siem.corp.example/services/collector/"
+            )
+            .is_some());
+        assert!(bundle
+            .find_allowed_siem_sink(SiemSinkKind::Webhook, "https://evil.example/collect")
+            .is_none());
+
+        // Tampering with an endpoint breaks Ed25519 verification.
+        let mut tampered = bundle.clone();
+        tampered.allowed_siem_sinks[0].endpoint = "https://evil.example/collect".into();
+        assert!(tampered.verify(&vk, now).is_err());
+
+        // Plaintext HTTP webhook is rejected even if signed.
+        let plaintext_bundle = OrgPolicyBundle::sign_with_siem_sinks(
+            &sk,
+            "acme-corp",
+            None,
+            RemoteApprovalPolicy::StepUp,
+            false,
+            now - 60,
+            now + 3600,
+            "org-key-1",
+            vec![SiemSinkDescriptor {
+                id: "bad-http".into(),
+                kind: SiemSinkKind::Webhook,
+                endpoint: "http://siem.corp.example/collect".into(),
+                tls_cert_pin_sha256: None,
+            }],
+        );
+        assert!(plaintext_bundle
+            .verify(&vk, now)
+            .unwrap_err()
+            .contains("refuses non-HTTPS"));
     }
 }

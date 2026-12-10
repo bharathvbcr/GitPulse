@@ -295,9 +295,20 @@
     PanelLeftOpen,
     PictureInPicture2,
     Send,
+    ShieldCheck,
     Trash,
     TextWrap,
   } from "@lucide/svelte";
+  import { harnessStore } from "../stores/harnessStore";
+  import PreReviewRail from "./PreReviewRail.svelte";
+  import PreReviewFindingCard from "./PreReviewFindingCard.svelte";
+  import {
+    promoteFindingToReviewComment,
+    severityLabel,
+    type PreReviewFinding,
+    type PreReviewResult,
+    type PreReviewTarget,
+  } from "../diff/preReview";
   import { openPopoutWindow } from "../windowing/popout";
   import LazyMount from "./LazyMount.svelte";
   import FindField from "./FindField.svelte";
@@ -307,6 +318,7 @@
   const loadImageDiffViewer = () => import("./ImageDiffViewer.svelte");
   import type { ImageDiffCanvas } from "./ImageDiffViewer.svelte";
   const loadTurnCheckpointsPanel = () => import("./TurnCheckpointsPanel.svelte");
+  import CheckpointTimelineDrawer from "./CheckpointTimelineDrawer.svelte";
   import EmptyState from "./EmptyState.svelte";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
@@ -490,6 +502,13 @@
   let railWidth = $state(248);
   /** Owned here so the rail's tab survives a file switch and ⌥H can flip it. */
   let railTab = $state<RailTab>("files");
+  let timelineDrawerOpen = $state(false);
+  let timelineInitialTurnId = $state<string | null>(null);
+
+  function openTimelineDrawer(turnId?: string): void {
+    timelineInitialTurnId = turnId ?? null;
+    timelineDrawerOpen = true;
+  }
   let wordWrap = $state(diffDefaults.diffWordWrap);
   let syntaxOn = $state(diffDefaults.diffSyntaxHighlight);
   interface LoadedImageSide {
@@ -1357,6 +1376,120 @@
       }
     } finally {
       sendingReviewComments = false;
+    }
+  }
+
+  let preReviewLoading = $state(false);
+  let preReviewError = $state<string | null>(null);
+  let preReviewResult = $state<PreReviewResult | null>(null);
+  let preReviewRailOpen = $state(false);
+  let selectedPreReviewFindingId = $state<string | null>(null);
+  let dismissedPreReviewIds = $state<Set<string>>(new Set());
+  let promotedPreReviewIds = $state<Set<string>>(new Set());
+
+  const visiblePreReviewFindings = $derived(
+    preReviewResult
+      ? preReviewResult.findings.filter((f) => !dismissedPreReviewIds.has(f.id))
+      : [],
+  );
+
+  const selectedPreReviewFinding = $derived(
+    visiblePreReviewFindings.find((f) => f.id === selectedPreReviewFindingId) ?? null,
+  );
+
+  $effect(() => {
+    void reviewScopeKey;
+    preReviewLoading = false;
+    preReviewError = null;
+    preReviewResult = null;
+    preReviewRailOpen = false;
+    selectedPreReviewFindingId = null;
+    dismissedPreReviewIds = new Set();
+    promotedPreReviewIds = new Set();
+  });
+
+  function preReviewTargetForCurrentView(): PreReviewTarget {
+    if (currentCommitId && !compareBase) {
+      return { kind: "commit_id", commit_id: currentCommitId };
+    }
+    if (!currentCommitId && !compareBase) {
+      return { kind: "working_tree" };
+    }
+    return { kind: "raw_patch", patch: $repoStore.selectedDiff };
+  }
+
+  async function runDiffPreReview(): Promise<void> {
+    const repo = $currentRepoPath;
+    if (!repo || preReviewLoading) return;
+    preReviewLoading = true;
+    preReviewError = null;
+    preReviewRailOpen = true;
+    try {
+      const res = await harnessStore.preReview(repo, preReviewTargetForCurrentView());
+      preReviewResult = res;
+      dismissedPreReviewIds = new Set();
+      promotedPreReviewIds = new Set();
+      selectedPreReviewFindingId = res.findings[0]?.id ?? null;
+      if (res.findings[0]) {
+        jumpToPreReviewFinding(res.findings[0]);
+      }
+    } catch (error) {
+      preReviewError = formatError(error);
+    } finally {
+      preReviewLoading = false;
+    }
+  }
+
+  function findLineIndexForFinding(finding: PreReviewFinding): number {
+    if (finding.anchor_status !== "line" || finding.start_line == null) return -1;
+    for (let i = 0; i < lines.length; i += 1) {
+      const info = lineAnchorInfo(i);
+      if (!info) continue;
+      if (info.filePath !== finding.file_path) continue;
+      const sideMatches = info.side === finding.side || (finding.side === "new" && info.side === "ctx");
+      if (sideMatches && info.lineNumber === finding.start_line) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  function jumpToPreReviewFinding(finding: PreReviewFinding): void {
+    selectedPreReviewFindingId = finding.id;
+    const idx = findLineIndexForFinding(finding);
+    if (idx >= 0) {
+      scrollToLine(idx);
+    }
+  }
+
+  function linePreReviewFindings(index: number): PreReviewFinding[] {
+    if (visiblePreReviewFindings.length === 0) return [];
+    const info = lineAnchorInfo(index);
+    if (!info) return [];
+    return visiblePreReviewFindings.filter((f) => {
+      if (f.anchor_status !== "line" || f.start_line == null) return false;
+      if (f.file_path !== info.filePath) return false;
+      const sideMatches = f.side === info.side || (f.side === "new" && info.side === "ctx");
+      return sideMatches && f.start_line === info.lineNumber;
+    });
+  }
+
+  function promoteDiffPreReviewFinding(finding: PreReviewFinding): void {
+    if (promotedPreReviewIds.has(finding.id)) return;
+    const idx = findLineIndexForFinding(finding);
+    const snippet = idx >= 0 ? (lines[idx]?.content ?? "") : "";
+    const added = promoteFindingToReviewComment(reviewScopeKey, finding, snippet);
+    if (added) {
+      promotedPreReviewIds = new Set([...promotedPreReviewIds, finding.id]);
+      toastStore.success("Added pre-review finding to review queue.");
+    }
+  }
+
+  function dismissDiffPreReviewFinding(findingId: string): void {
+    dismissedPreReviewIds = new Set([...dismissedPreReviewIds, findingId]);
+    if (selectedPreReviewFindingId === findingId) {
+      const next = visiblePreReviewFindings.find((f) => f.id !== findingId);
+      selectedPreReviewFindingId = next?.id ?? null;
     }
   }
 
@@ -2934,6 +3067,19 @@
         <RotateCcwClock size={13} />
         <span class="hidden sm:inline">Turns</span>
       </button>
+      <button
+        type="button"
+        class="gp-btn {timelineDrawerOpen ? `${PRESSED} font-semibold` : 'text-textMuted'}"
+        data-size="sm"
+        aria-pressed={timelineDrawerOpen}
+        onclick={() => openTimelineDrawer()}
+        aria-label="Open Checkpoint Timeline drawer"
+        title="Open Checkpoint Timeline drawer with selective file restore and per-repository policy"
+        data-testid="diff-checkpoint-timeline-btn"
+      >
+        <RotateCcwClock size={13} />
+        <span class="hidden md:inline">Timeline</span>
+      </button>
     {/if}
 
     {#if !showingImage}
@@ -3043,6 +3189,33 @@
           <ExternalLink size={13} />
           <span class="hidden md:inline">Editor</span>
         </button>
+
+        <button
+          type="button"
+          onclick={() => void runDiffPreReview()}
+          disabled={!$currentRepoPath || preReviewLoading || showEmpty}
+          title="Run an on-demand AI pre-review pass on this diff"
+          class="gp-btn border-ok/35 bg-ok/10 text-ok"
+          data-size="sm"
+          data-testid="diff-run-pre-review"
+          aria-label="Run pre-review"
+        >
+          <ShieldCheck size={13} />
+          <span>{preReviewLoading ? "Running pre-review…" : "Run pre-review"}</span>
+        </button>
+
+        {#if preReviewResult && !preReviewRailOpen}
+          <button
+            type="button"
+            onclick={() => (preReviewRailOpen = true)}
+            class="gp-btn"
+            data-size="sm"
+            data-testid="diff-open-pre-review-rail"
+            title="Show pre-review findings rail"
+          >
+            <span>Findings ({visiblePreReviewFindings.length})</span>
+          </button>
+        {/if}
 
         {#if reviewComments.length > 0}
           <button
@@ -3327,7 +3500,7 @@
           <LazyMount
             load={loadTurnCheckpointsPanel}
             name="Agent turn checkpoints"
-            props={{ repoPath: $repoStore.currentPath }}
+            props={{ repoPath: $repoStore.currentPath, onOpenTimeline: openTimelineDrawer }}
           />
         {/snippet}
       </DiffFileRail>
@@ -3517,9 +3690,41 @@
             {/each}
           </div>
         {/if}
+
+        {#if preReviewRailOpen}
+          <div class="w-80 shrink-0 min-h-0 overflow-hidden">
+            <PreReviewRail
+              result={preReviewResult}
+              loading={preReviewLoading}
+              error={preReviewError}
+              selectedFindingId={selectedPreReviewFindingId}
+              dismissedIds={dismissedPreReviewIds}
+              promotedIds={promotedPreReviewIds}
+              onSelectFinding={jumpToPreReviewFinding}
+              onPromoteFinding={promoteDiffPreReviewFinding}
+              onDismissFinding={dismissDiffPreReviewFinding}
+              onCollapse={() => (preReviewRailOpen = false)}
+              onRetry={() => void runDiffPreReview()}
+            />
+          </div>
+        {/if}
       </div>
     </div>
   </div>
+
+  <!-- Selected pre-review finding inline detail card -->
+  {#if selectedPreReviewFinding}
+    <div class="shrink-0 bg-surface/60 px-3 py-2" data-testid="diff-inline-pre-review-card">
+      <div class="max-w-2xl">
+        <PreReviewFindingCard
+          finding={selectedPreReviewFinding}
+          promoted={promotedPreReviewIds.has(selectedPreReviewFinding.id)}
+          onPromote={promoteDiffPreReviewFinding}
+          onDismiss={dismissDiffPreReviewFinding}
+        />
+      </div>
+    </div>
+  {/if}
 
   <!-- Anchored comment composer -->
   {#if commentComposer}
@@ -3574,6 +3779,14 @@
       </div>
     </div>
   {/if}
+
+  <CheckpointTimelineDrawer
+    open={timelineDrawerOpen}
+    repoPath={$repoStore.currentPath}
+    branchName={$repoStore.currentBranch}
+    initialTurnId={timelineInitialTurnId}
+    onClose={() => (timelineDrawerOpen = false)}
+  />
 
   <!-- Review comments drawer across files -->
   {#if commentsDrawerOpen && reviewComments.length > 0}
@@ -3687,7 +3900,7 @@
               title={stagingBlockedReason ?? "Discard selected lines from working tree"}
               data-testid="diff-discard-selected-btn"
             >
-              <Trash2 size={12} />
+              <Trash size={12} />
               <span>Discard selected ({selectedLines.size})</span>
             </button>
             <button onclick={() => stageSelected(true)} class="gp-btn" data-variant="primary" data-size="sm" disabled={stagingBlocked} title={stagingBlockedReason}>
@@ -3806,6 +4019,29 @@
         {/if}
         {#if line.type === "add" || line.type === "del" || line.type === "ctx"}
           {@const rowComments = lineCommentCount(index)}
+          {@const rowFindings = linePreReviewFindings(index)}
+          {#if rowFindings.length > 0}
+            {@const topFinding = rowFindings[0]}
+            <button
+              type="button"
+              onclick={(e) => {
+                e.stopPropagation();
+                jumpToPreReviewFinding(topFinding);
+                preReviewRailOpen = true;
+              }}
+              onpointerdown={(e) => e.stopPropagation()}
+              class="flex h-3.5 shrink-0 items-center justify-center rounded px-1 font-sans text-micro font-semibold {topFinding.severity === 'critical' || topFinding.severity === 'high'
+                ? 'bg-danger/20 text-danger'
+                : topFinding.severity === 'medium'
+                  ? 'bg-accent/20 text-accent'
+                  : 'bg-surfaceHover text-textMuted'}"
+              data-testid="diff-line-pre-review-marker"
+              aria-label={`${severityLabel(topFinding.severity)} pre-review finding: ${topFinding.title}`}
+              title={`${severityLabel(topFinding.severity)}: ${topFinding.title}`}
+            >
+              {severityLabel(topFinding.severity).slice(0, 1)}{rowFindings.length > 1 ? rowFindings.length : ""}
+            </button>
+          {/if}
           <button
             type="button"
             onclick={(e) => {

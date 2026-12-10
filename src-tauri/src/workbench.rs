@@ -105,6 +105,12 @@ pub(crate) fn is_record_id(id: &str) -> bool {
 pub struct WorkbenchError {
     pub code: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retryable: bool,
+    /// True when this error arrived as a wire `ok: false` refusal from
+    /// `manvi serve`, rather than a local transport or validation failure.
+    #[serde(skip)]
+    pub(crate) from_wire: bool,
 }
 
 impl WorkbenchError {
@@ -112,6 +118,26 @@ impl WorkbenchError {
         Self {
             code: code.into(),
             message: message.into(),
+            retryable: false,
+            from_wire: false,
+        }
+    }
+
+    pub(crate) fn with_retryable(code: &str, message: impl Into<String>, retryable: bool) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            retryable,
+            from_wire: false,
+        }
+    }
+
+    pub(crate) fn from_wire(code: &str, message: impl Into<String>, retryable: bool) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            retryable,
+            from_wire: true,
         }
     }
 }
@@ -1029,6 +1055,7 @@ impl WorkbenchState {
                 answer.map_err(|e| crate::ai::ManviError {
                     code: e.code,
                     message: e.message,
+                    retryable: e.retryable,
                 })
             }),
         }
@@ -1169,6 +1196,16 @@ impl WorkbenchState {
             .handshake()
             .map(|(_, hello)| hello)
             .map_err(|error| worker_error(&self.profile_label(), error))
+    }
+
+    /// Whether the currently live profile worker advertised `canonical_errors`
+    /// at handshake. Never spawns a worker.
+    pub(crate) fn worker_canonical_errors(&self) -> bool {
+        let live = {
+            let guard = crate::supervisor::lock_or_recover(&self.0.worker);
+            guard.as_ref().map(|(_, worker)| Arc::clone(worker))
+        };
+        live.is_some_and(|worker| worker.canonical_errors())
     }
 
     /// Resolves (building if needed) the profile worker for a model selection.
@@ -1436,20 +1473,28 @@ const SCHEMA_UPGRADE_REQUIRED: &str = "The task profile is on an older schema an
 
 fn worker_error(profile: &Path, error: crate::harness::HarnessError) -> WorkbenchError {
     match error {
-        crate::harness::HarnessError::Refused(error) if error.code == "schema_upgrade_required" => {
+        crate::harness::HarnessError::Refused(error)
+            if matches!(
+                error.code.as_str(),
+                "schema_upgrade_required" | "E_SCHEMA_UPGRADE_REQUIRED"
+            ) =>
+        {
             crate::supervisor::note_degraded(
                 &profile_upgrade_subsystem(profile),
                 &format!("the profile worker refused: {}", error.message),
             );
-            WorkbenchError::new(
+            WorkbenchError::from_wire(
                 "schema_upgrade_required",
                 format!("{SCHEMA_UPGRADE_REQUIRED} ({})", error.message),
+                error.retryable,
             )
         }
         crate::harness::HarnessError::Refused(error) => {
-            WorkbenchError::new(&error.code, error.message)
+            WorkbenchError::from_wire(&error.code, error.message, error.retryable)
         }
-        crate::harness::HarnessError::Busy(message) => WorkbenchError::new("busy", message),
+        crate::harness::HarnessError::Busy(message) => {
+            WorkbenchError::with_retryable("busy", message, true)
+        }
         crate::harness::HarnessError::NotInstalled(message) => {
             WorkbenchError::new("not_installed", message)
         }

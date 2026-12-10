@@ -65,15 +65,21 @@ export const detachedAdoptionFailed: Readable<boolean> = {
   subscribe: adoptionFailedStore.subscribe,
 };
 
+export interface AdoptedSessionInfo {
+  readonly sessionId: string;
+  readonly repoPath: string;
+  readonly launcher: LauncherKind;
+  readonly title?: string;
+}
+
 /**
- * Claims an adopted detached session directly into a split tab (releasing the
- * `detached:` placeholder slot and its exit watcher without queueing a second
- * task-terminal launch). Returns the adopted record's metadata when claimed.
+ * Inspects an adopted detached session without releasing its `detached:` slot
+ * or exit watcher, so callers can verify ownership before claiming it.
  */
-export function reclaimAdoptedSession(
+export function peekAdoptedSession(
   sessionId: string,
   registry: ReturnType<typeof createSessionRegistry> = terminalSessions,
-): { sessionId: string; repoPath: string; launcher: LauncherKind; title?: string } | null {
+): AdoptedSessionInfo | null {
   const adopted = get(registry).find(
     (record) =>
       isAdoptedSession(record) &&
@@ -82,8 +88,6 @@ export function reclaimAdoptedSession(
       !record.taskRunId,
   );
   if (!adopted || !adopted.sessionId) return null;
-  const drop = adoptedDrops.get(adopted.sessionId);
-  drop?.();
   const launcher = LAUNCHERS.find((l) => l.kind === adopted.launcher)?.kind ?? "shell";
   return {
     sessionId: adopted.sessionId,
@@ -91,6 +95,22 @@ export function reclaimAdoptedSession(
     launcher,
     ...(adopted.title ? { title: adopted.title } : {}),
   };
+}
+
+/**
+ * Claims an adopted detached session directly into a split tab (releasing the
+ * `detached:` placeholder slot and its exit watcher without queueing a second
+ * task-terminal launch). Returns the adopted record's metadata when claimed.
+ */
+export function reclaimAdoptedSession(
+  sessionId: string,
+  registry: ReturnType<typeof createSessionRegistry> = terminalSessions,
+): AdoptedSessionInfo | null {
+  const info = peekAdoptedSession(sessionId, registry);
+  if (!info) return null;
+  const drop = adoptedDrops.get(info.sessionId);
+  drop?.();
+  return info;
 }
 
 /**

@@ -120,4 +120,84 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         )
         .expect("query turn.checkpoint.restore event");
     assert!(count >= 1, "expected turn.checkpoint.restore ledger event");
+
+    // Selective file restore restores only requested paths and leaves other edits intact.
+    std::fs::write(repo.join("keep.txt"), "keep-v1\n").unwrap();
+    std::fs::write(repo.join("revert.txt"), "revert-v1\n").unwrap();
+    crate::test_support::git_in(repo, &["add", "keep.txt", "revert.txt"]);
+    crate::test_support::git_in(repo, &["commit", "-m", "add two files"]);
+    std::fs::write(repo.join("keep.txt"), "keep-v2\n").unwrap();
+    std::fs::write(repo.join("revert.txt"), "revert-v2\n").unwrap();
+    let selective_cap = crate::engine::turn_checkpoint::capture_turn_checkpoint(
+        repo.to_str().unwrap(),
+        &crate::engine::turn_checkpoint::CaptureRequest {
+            event: crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+            session_id: Some("sess-sel"),
+            label: Some("selective turn"),
+        },
+        &crate::engine::turn_checkpoint::CaptureConfig::production(),
+    );
+    let selective_ref = selective_cap.ref_name.expect("selective checkpoint ref");
+    std::fs::write(repo.join("keep.txt"), "keep-v3-keep-this\n").unwrap();
+    std::fs::write(repo.join("revert.txt"), "revert-v3-broken\n").unwrap();
+
+    let sel_res = tauri::async_runtime::block_on(cmd_restore_turn_checkpoint_files(
+        repo.to_str().unwrap().to_string(),
+        None,
+        selective_ref.clone(),
+        vec!["revert.txt".into()],
+        Some(true),
+    ))
+    .expect("cmd_restore_turn_checkpoint_files");
+    assert_eq!(sel_res.restored_paths, vec!["revert.txt"]);
+    assert!(sel_res.op_snapshot_ref.starts_with("refs/gitpulse/ops/"));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("revert.txt")).unwrap(),
+        "revert-v2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("keep.txt")).unwrap(),
+        "keep-v3-keep-this\n"
+    );
+}
+
+#[test]
+fn turn_checkpoint_settings_commands_persist_toggle() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("tools.json");
+    let serial = crate::test_support::env::env_serial();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_path);
+
+    let initial = tauri::async_runtime::block_on(crate::commands::cmd_turn_checkpoint_settings())
+        .expect("read default turn checkpoint settings");
+    assert!(!initial.enabled);
+
+    let enabled =
+        tauri::async_runtime::block_on(crate::commands::cmd_turn_checkpoint_settings_save(
+            crate::tool_config::TurnCheckpointSettings { enabled: true },
+        ))
+        .expect("save enabled=true");
+    assert!(enabled.enabled);
+
+    let reloaded = tauri::async_runtime::block_on(crate::commands::cmd_turn_checkpoint_settings())
+        .expect("reload enabled=true");
+    assert!(reloaded.enabled);
+    assert!(
+        crate::tool_config::turn_checkpoint_settings_in(dir.path()).enabled,
+        "tools.json should persist enabled=true"
+    );
+
+    let disabled =
+        tauri::async_runtime::block_on(crate::commands::cmd_turn_checkpoint_settings_save(
+            crate::tool_config::TurnCheckpointSettings { enabled: false },
+        ))
+        .expect("save enabled=false");
+    assert!(!disabled.enabled);
+
+    let reloaded_off =
+        tauri::async_runtime::block_on(crate::commands::cmd_turn_checkpoint_settings())
+            .expect("reload enabled=false");
+    assert!(!reloaded_off.enabled);
+    assert!(!crate::tool_config::turn_checkpoint_settings_in(dir.path()).enabled);
 }

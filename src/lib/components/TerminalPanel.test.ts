@@ -851,6 +851,28 @@ describe("TerminalPanel reload restore wiring", () => {
     // The first-show path and the warm-up share one takeover.
     expect(source).toContain("untrack(() => takeOverDeferred(due));");
   });
+  it("preserves checkout in applyPersistedLeafMeta, peeks before reclaiming split leaves, and blocks launcher fallback for session leaves", () => {
+    const applyFn = source.slice(
+      source.indexOf("function applyPersistedLeafMeta("),
+      source.indexOf("let hydratedSplitForRepo"),
+    );
+    expect(applyFn).toContain("if (meta.checkout)");
+    expect(applyFn).toContain("checkout: meta.checkout");
+
+    expect(source).toContain("allowBrowser: $hostPlatform.browser_sessions,");
+
+    const hydrateEffect = source.slice(
+      source.indexOf("stripRestorePending || hydratedSplitForRepo === key"),
+      source.indexOf("let lastPersistedSplitKey"),
+    );
+    const peekIdx = hydrateEffect.indexOf("const candidate = peekAdoptedSession(meta.backendSessionId);");
+    const reclaimIdx = hydrateEffect.indexOf("const reclaimed = reclaimAdoptedSession(meta.backendSessionId);");
+    expect(peekIdx).toBeGreaterThan(-1);
+    expect(reclaimIdx).toBeGreaterThan(peekIdx);
+    expect(hydrateEffect).toContain("sameRepo(candidate!.repoPath, meta.checkout, pathOpts)");
+    expect(hydrateEffect).toContain("if (meta.backendSessionId) continue;");
+    expect(hydrateEffect).not.toContain("if (restoredIdMap && meta.backendSessionId) continue;");
+  });
 });
 
 describe("TerminalPanel names the route of every close", () => {

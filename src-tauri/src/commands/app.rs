@@ -40,6 +40,34 @@ pub async fn cmd_check_app_update(
     .unwrap_or_else(|err| crate::updates::UpdateCheck::failed_on(channel, err))
 }
 
+/// Returns the current global offline mode state, including whether
+/// `WAYLODE_OFFLINE=1` forced offline mode at process startup.
+#[tauri::command]
+pub fn cmd_get_offline_mode() -> crate::offline::OfflineModeStatus {
+    crate::offline::status()
+}
+
+/// Updates the runtime global offline mode preference synced from the frontend.
+/// `WAYLODE_OFFLINE=1` in the process environment still overrides `false`.
+#[tauri::command]
+pub fn cmd_set_offline_mode(enabled: bool) -> crate::offline::OfflineModeStatus {
+    crate::offline::set_offline_mode(enabled)
+}
+
+/// Fetches a bounded HTTPS image (opt-in GitHub avatar or clicked Markdown
+/// image) on behalf of the webview so `img-src` can stay `'self' data: blob:`.
+#[tauri::command(async)]
+pub async fn cmd_fetch_remote_image(
+    url: String,
+    kind: String,
+) -> Result<crate::remote_image::RemoteImagePayload, IpcError> {
+    off_thread(move || {
+        let parsed_kind = crate::remote_image::RemoteImageKind::parse(&kind)?;
+        crate::remote_image::fetch_remote_image(&url, parsed_kind)
+    })
+    .await
+}
+
 /// MCP 2.0 / Agent Plugins 1.0 installer facts: binary path, plugin manifests, tool catalog.
 /// Off the main thread: it stats, canonicalizes and reads files, and a plain
 /// `#[tauri::command]` runs on the GUI thread.
@@ -572,6 +600,25 @@ pub async fn cmd_host_load_settings_save(
     .await
 }
 
+/// Whether agent turn checkpoints are enabled, as stored in `tools.json`.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings(
+) -> Result<crate::tool_config::TurnCheckpointSettings, IpcError> {
+    off_thread(|| Ok(crate::tool_config::turn_checkpoint_settings())).await
+}
+
+/// Persists the agent turn checkpoint toggle to `tools.json` and returns the stored value.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings_save(
+    settings: crate::tool_config::TurnCheckpointSettings,
+) -> Result<crate::tool_config::TurnCheckpointSettings, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_turn_checkpoint_settings(settings)?;
+        Ok(crate::tool_config::turn_checkpoint_settings())
+    })
+    .await
+}
+
 /// Current idle memory efficiency settings, as stored.
 #[tauri::command(async)]
 pub async fn cmd_idle_memory_settings() -> Result<crate::tool_config::IdleMemorySettings, IpcError>
@@ -660,6 +707,59 @@ pub async fn cmd_review_gate_save(repo_path: String, enabled: bool) -> Result<()
     off_thread(move || {
         let dir = crate::harness::review::common_dir(std::path::Path::new(&repo_path))?;
         crate::tool_config::set_review_gate(Some(&dir), Some(enabled)).map_err(CommandError::from)
+    })
+    .await
+}
+
+fn resolve_optional_common_dir(
+    repo_path: Option<&str>,
+    repo_common_dir: Option<&str>,
+) -> Result<Option<String>, CommandError> {
+    if let Some(dir) = repo_common_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(dir.to_string()));
+    }
+    let Some(path) = repo_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let canon = crate::engine::git_cli::validate_repo(path)?;
+    let common = crate::engine::git_cli::resolve_git_common_dir(&canon)?;
+    let common_str = common
+        .to_str()
+        .ok_or_else(|| CommandError::from("repository common Git directory is not valid UTF-8"))?;
+    Ok(Some(common_str.to_string()))
+}
+
+/// Returns the global default and per-repository turn checkpoint capture policy.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_policy(
+    repo_path: Option<String>,
+) -> Result<crate::tool_config::TurnCheckpointPolicyView, IpcError> {
+    off_thread(move || {
+        let common_dir = resolve_optional_common_dir(repo_path.as_deref(), None)?;
+        Ok(crate::tool_config::turn_checkpoint_policy_view(common_dir))
+    })
+    .await
+}
+
+/// Saves the global default and/or a per-repository turn checkpoint capture policy.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_policy_save(
+    default_enabled: Option<bool>,
+    repo_path: Option<String>,
+    repo_common_dir: Option<String>,
+    repo_enabled: Option<bool>,
+    clear_repo_override: Option<bool>,
+) -> Result<crate::tool_config::TurnCheckpointPolicyView, IpcError> {
+    off_thread(move || {
+        let common_dir =
+            resolve_optional_common_dir(repo_path.as_deref(), repo_common_dir.as_deref())?;
+        crate::tool_config::save_turn_checkpoint_policy(
+            default_enabled,
+            common_dir.as_deref(),
+            repo_enabled,
+            clear_repo_override.unwrap_or(false),
+        )
+        .map_err(CommandError::from)
     })
     .await
 }

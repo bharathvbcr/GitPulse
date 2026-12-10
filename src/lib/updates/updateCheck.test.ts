@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
 import { APP_VERSION } from "../diagnostics/diagnostics";
 import * as invokeModule from "../ipc/invoke";
@@ -21,6 +21,10 @@ import {
   updateCheckInFlight,
   type UpdateCheck,
 } from "./updateCheck";
+
+beforeEach(() => {
+  interfaceStore.setIncludeBetaUpdates(false);
+});
 
 afterEach(() => {
   interfaceStore.setIncludeBetaUpdates(false);
@@ -170,12 +174,29 @@ describe("isBetaVersion, checksums, and install guidance", () => {
     expect(linux).toContain("sha256sum -c -");
     expect(linux).toContain("Waylode_1.2.3_amd64.deb");
 
-    const win = formatChecksumsCommand(
-      result({ recommendedAsset: "Waylode_1.2.3_x64-setup.exe" }),
+    const winNsis = formatChecksumsCommand(
+      result({ installMethod: "windows_nsis", recommendedAsset: "Waylode_1.2.3_x64-setup.exe" }),
       "windows",
     );
-    expect(win).toContain("Get-FileHash");
-    expect(win).toContain("Waylode_1.2.3_x64-setup.exe");
+    expect(winNsis).toContain("Get-FileHash");
+    expect(winNsis).toContain("Waylode_1.2.3_x64-setup.exe");
+    expect(winNsis).toContain("Waylode_1.2.3_SHA256SUMS.txt");
+    expect(winNsis).toContain("Select-String");
+    expect(winNsis).toContain("-eq");
+
+    const winMsi = formatChecksumsCommand(
+      result({ installMethod: "windows_msi", recommendedAsset: "Waylode_1.2.3_x64_en-US.msi" }),
+      "windows",
+    );
+    expect(winMsi).toContain("Get-FileHash");
+    expect(winMsi).toContain("Waylode_1.2.3_x64_en-US.msi");
+
+    expect(
+      formatChecksumsCommand(
+        result({ installMethod: "windows_installer", recommendedAsset: null }),
+        "windows",
+      ),
+    ).toBeNull();
 
     expect(formatChecksumsCommand(result({ recommendedAsset: null }), "macos")).toBeNull();
     expect(formatChecksumsCommand(result({ updateAvailable: false }), "macos")).toBeNull();
@@ -210,11 +231,28 @@ describe("isBetaVersion, checksums, and install guidance", () => {
         result({ installMethod: "linux_rpm", recommendedAsset: null }),
       )?.title,
     ).toContain("stable-only");
-    expect(
-      describeInstallGuidance(
-        result({ installMethod: "windows_installer", recommendedAsset: "Waylode_1.2.3_x64-setup.exe" }),
-      )?.steps,
-    ).toContain("upgrade in place");
+    const winNsisGuidance = describeInstallGuidance(
+      result({ installMethod: "windows_nsis", recommendedAsset: "Waylode_1.2.3_x64-setup.exe" }),
+    );
+    expect(winNsisGuidance?.title).toContain("NSIS");
+    expect(winNsisGuidance?.steps).toContain("Waylode_1.2.3_x64-setup.exe");
+    expect(winNsisGuidance?.steps).toContain("upgrade in place");
+    expect(winNsisGuidance?.warning).toBeUndefined();
+
+    const winMsiGuidance = describeInstallGuidance(
+      result({ installMethod: "windows_msi", recommendedAsset: "Waylode_1.2.3_x64_en-US.msi" }),
+    );
+    expect(winMsiGuidance?.title).toContain("MSI");
+    expect(winMsiGuidance?.steps).toContain("Waylode_1.2.3_x64_en-US.msi");
+    expect(winMsiGuidance?.steps).toContain(".msi package");
+    expect(winMsiGuidance?.steps).toContain("upgrade in place");
+    expect(winMsiGuidance?.warning).toBeUndefined();
+
+    const winFallbackGuidance = describeInstallGuidance(
+      result({ installMethod: "windows_installer", recommendedAsset: null }),
+    );
+    expect(winFallbackGuidance?.steps).toContain("upgrade in place");
+    expect(winFallbackGuidance?.warning).toContain("duplicate");
     expect(
       describeInstallGuidance(result({ installMethod: "dev_build", recommendedAsset: null }))
         ?.steps,

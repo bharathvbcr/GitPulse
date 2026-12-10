@@ -1,15 +1,22 @@
 <script lang="ts">
-  import { ArrowLeft, Funnel, RotateCcwClock, RefreshCw, ShieldAlert } from "@lucide/svelte";
+  import { ArrowLeft, Funnel, Maximize2, RotateCcwClock, RefreshCw, RotateCcw, ShieldAlert } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
+  import { askConfirm } from "../stores/modalStore";
+  import { repoStore } from "../stores/repoStore";
+  import { toastStore } from "../stores/toastStore";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
   import {
     diffTurnCheckpoint,
+    executeTurnCheckpointRestore,
     filterTurnCheckpoints,
     formatOmissionSummary,
     formatRelativeTurnTime,
+    getTurnCheckpointSettings,
     listTurnCheckpoints,
+    restoreTurnCheckpoint,
+    saveTurnCheckpointSettings,
     totalOmittedFiles,
     type TurnCheckpointDiff,
     type TurnCheckpointList,
@@ -18,20 +25,26 @@
 
   interface Props {
     repoPath: string | null;
+    onOpenTimeline?: (turnId?: string) => void;
   }
 
-  let { repoPath }: Props = $props();
+  let { repoPath, onOpenTimeline }: Props = $props();
 
   let listData = $state<TurnCheckpointList | null>(null);
   let loading = $state(false);
   let loadError = $state<string | null>(null);
   let query = $state("");
+  let checkpointsEnabled = $state<boolean | null>(null);
+  let enabling = $state(false);
+  let enableError = $state<string | null>(null);
 
   let selected = $state<TurnCheckpointSummary | null>(null);
   let againstPrevious = $state(false);
   let diffData = $state<TurnCheckpointDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
+  let restoring = $state(false);
+  let restoreError = $state<string | null>(null);
 
   let listGuard: AsyncGuard | null = null;
   let diffGuard: AsyncGuard | null = null;
@@ -58,9 +71,15 @@
     loading = true;
     loadError = null;
     try {
-      const next = await listTurnCheckpoints(repoPath, 60);
+      const [next, settings] = await Promise.all([
+        listTurnCheckpoints(repoPath, 60),
+        getTurnCheckpointSettings().catch(() => null),
+      ]);
       if (guard.isLive()) {
         listData = next;
+        if (settings !== null) {
+          checkpointsEnabled = Boolean(settings.enabled);
+        }
         if (selected && !next.entries.some((entry) => entry.id === selected?.id)) {
           selected = null;
           diffData = null;
@@ -70,6 +89,42 @@
       if (guard.isLive()) loadError = describeError(err, "history");
     } finally {
       if (guard.isLive()) loading = false;
+    }
+  }
+
+  async function enableCheckpoints() {
+    if (enabling) return;
+    enabling = true;
+    enableError = null;
+    try {
+      const saved = await saveTurnCheckpointSettings({ enabled: true });
+      checkpointsEnabled = Boolean(saved.enabled);
+      if (checkpointsEnabled) {
+        toastStore.success("Turn checkpoints enabled.");
+      }
+    } catch (err) {
+      enableError = describeError(err, "settings");
+    } finally {
+      enabling = false;
+    }
+  }
+
+  async function handleRestore() {
+    if (!repoPath || !selected || restoring) return;
+    restoring = true;
+    restoreError = null;
+    try {
+      await executeTurnCheckpointRestore(repoPath, selected, {
+        confirm: askConfirm,
+        restore: restoreTurnCheckpoint,
+        refreshRepo: (path) => repoStore.refresh(path),
+        refreshTurns: () => refresh(),
+        notifySuccess: (message) => toastStore.success(message),
+      });
+    } catch (err) {
+      restoreError = describeError(err, "restore");
+    } finally {
+      restoring = false;
     }
   }
 
@@ -104,6 +159,7 @@
     againstPrevious = hasPrev;
     diffData = null;
     diffError = null;
+    restoreError = null;
     if (!hasPrev && entry.parent === null) {
       diffLoading = false;
       return;
@@ -116,6 +172,7 @@
     selected = null;
     diffData = null;
     diffError = null;
+    restoreError = null;
   }
 
   function setCompareMode(comparePrev: boolean) {
@@ -157,13 +214,39 @@
         <ArrowLeft size={11} />
         <span>Turns</span>
       </button>
-      <span class="font-mono text-micro text-textMuted truncate">
-        {#if diffData}
-          {shortHash(diffData.base_commit)} → {shortHash(diffData.commit)}
-        {:else}
-          {shortHash(selected.commit)}
+      <div class="flex items-center gap-1.5 min-w-0">
+        <span class="font-mono text-micro text-textMuted truncate">
+          {#if diffData}
+            {shortHash(diffData.base_commit)} → {shortHash(diffData.commit)}
+          {:else}
+            {shortHash(selected.commit)}
+          {/if}
+        </span>
+        {#if onOpenTimeline}
+          <button
+            type="button"
+            class="gp-btn text-micro! shrink-0"
+            data-size="sm"
+            data-testid="turns-panel-open-timeline"
+            onclick={() => onOpenTimeline?.(selected?.id)}
+            title="Open Checkpoint Timeline drawer with restore controls"
+          >
+            <Maximize2 size={11} />
+            <span>Timeline</span>
+          </button>
         {/if}
-      </span>
+      </div>
+      <button
+        type="button"
+        class="gp-btn-primary text-micro! shrink-0"
+        data-size="sm"
+        data-testid="turn-checkpoint-restore"
+        disabled={restoring}
+        onclick={() => void handleRestore()}
+      >
+        <RotateCcw size={11} class={restoring ? "animate-spin" : ""} />
+        <span>{restoring ? "Restoring…" : "Restore"}</span>
+      </button>
     </div>
 
     <div class="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
@@ -208,6 +291,12 @@
         </div>
       {/if}
 
+      {#if restoreError}
+        <div class="gp-notice" data-tone="danger" role="alert" data-testid="turn-checkpoint-restore-error">
+          {restoreError}
+        </div>
+      {/if}
+
       {#if totalOmittedFiles(selected.omissions) > 0 || selected.omissions.wholesale}
         <div class="rounded border border-warn/35 bg-warn/10 px-2 py-1.5 text-micro space-y-0.5">
           <div class="flex items-center gap-1 font-medium text-text">
@@ -243,6 +332,10 @@
           emptyMessage="No textual diff recorded for this turn."
         />
       {/if}
+
+      <p class="text-micro text-textMuted leading-relaxed" data-testid="turn-checkpoint-restore-note">
+        Restoring saves an undoable snapshot before updating files.
+      </p>
     </div>
   {:else}
     <div class="shrink-0 flex items-center gap-1 px-2 py-1.5">
@@ -266,6 +359,19 @@
       >
         <RefreshCw size={11} class={loading ? "animate-spin" : ""} />
       </button>
+      {#if onOpenTimeline}
+        <button
+          type="button"
+          class="gp-btn text-micro! shrink-0"
+          data-size="sm"
+          data-testid="turns-panel-open-timeline"
+          onclick={() => onOpenTimeline?.()}
+          title="Open Checkpoint Timeline drawer"
+        >
+          <Maximize2 size={11} />
+          <span>Timeline</span>
+        </button>
+      {/if}
     </div>
 
     <div class="flex-1 min-h-0 overflow-y-auto p-1.5 space-y-1">
@@ -279,12 +385,36 @@
       {:else if filtered.length === 0}
         <div class="flex flex-col items-center justify-center gap-1.5 p-4 text-center text-micro text-textMuted">
           <RotateCcwClock size={16} />
-          <span>{listData?.entries.length ? "No turns match filter." : "No turn checkpoints recorded yet."}</span>
-          <span class="opacity-75">Agent turn snapshots appear here automatically after each turn.</span>
-          <details class="mt-1 text-micro">
-            <summary class="cursor-pointer hover:text-textPrimary">Technical details</summary>
-            <p class="mt-1 opacity-75">Stored under <code>refs/gitpulse/turns/</code>.</p>
-          </details>
+          {#if listData?.entries.length}
+            <span>No turns match filter.</span>
+          {:else if checkpointsEnabled === false}
+            <span class="font-medium text-text">Turn checkpoints are off.</span>
+            <span class="opacity-75">
+              Capture a worktree snapshot after each agent turn so you can inspect diffs and restore earlier states.
+            </span>
+            <button
+              type="button"
+              class="gp-btn-primary text-micro! mt-1"
+              data-size="sm"
+              data-testid="turn-checkpoints-enable"
+              disabled={enabling}
+              onclick={() => void enableCheckpoints()}
+            >
+              {enabling ? "Enabling…" : "Enable turn checkpoints"}
+            </button>
+            {#if enableError}
+              <div class="gp-notice mt-1 text-left w-full" data-tone="danger" role="alert">
+                {enableError}
+              </div>
+            {/if}
+          {:else}
+            <span>No turn checkpoints recorded yet.</span>
+            <span class="opacity-75">Agent turn snapshots appear here automatically after each turn.</span>
+            <details class="mt-1 text-micro">
+              <summary class="cursor-pointer hover:text-textPrimary">Technical details</summary>
+              <p class="mt-1 opacity-75">Stored under <code>refs/gitpulse/turns/</code>.</p>
+            </details>
+          {/if}
         </div>
       {:else}
         {#each filtered as entry (entry.id)}

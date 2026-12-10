@@ -7,11 +7,15 @@ import { describe, expect, it } from "vitest";
 import { GATES } from "./ci-local.mjs";
 import {
   INSTALL_HINT,
+  actionsWritePermissions,
   checkoutsPersistingCredentials,
+  concurrencyFindings,
   installActionsWithoutTool,
   hasWorkflowLevelPermissions,
   interpret,
+  parseWorkflowYaml,
   pipedDownloads,
+  topLevelPermissionFindings,
   unpinnedActions,
   workflowFiles,
   workflowPolicyFindings,
@@ -71,6 +75,106 @@ describe("check:workflows", () => {
 
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     expect(workflowsMissingPermissions(dir)).toEqual([]);
+  });
+
+  it("enforces strictly read-only top-level permissions while allowing job-level overrides", () => {
+    // Missing permissions is reported by workflowsMissingPermissions; the value
+    // validator itself stays quiet when the key is absent.
+    expect(
+      topLevelPermissionFindings("on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n"),
+    ).toEqual([]);
+
+    // Accepted: empty flow map {} and block mappings with only read / none.
+    expect(
+      topLevelPermissionFindings(
+        "on: push\npermissions: {}\njobs:\n  a:\n    permissions:\n      security-events: write\n      id-token: write\n    runs-on: ubuntu-latest\n",
+      ),
+    ).toEqual([]);
+    expect(
+      topLevelPermissionFindings(
+        "on: push\npermissions:\n  contents: read\n  statuses: none\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      ),
+    ).toEqual([]);
+
+    // Rejected: read-all, write-all, top-level write scopes, non-empty flow maps, and invalid YAML.
+    expect(
+      topLevelPermissionFindings("on: push\npermissions: read-all\njobs:\n  a:\n    runs-on: ubuntu-latest\n"),
+    ).toHaveLength(1);
+    expect(
+      topLevelPermissionFindings("on: push\npermissions: write-all\njobs:\n  a:\n    runs-on: ubuntu-latest\n"),
+    ).toHaveLength(1);
+    expect(
+      topLevelPermissionFindings(
+        "on: push\npermissions:\n  contents: read\n  actions: write\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      ),
+    ).toEqual([expect.stringContaining("top-level permissions.actions")]);
+    expect(
+      topLevelPermissionFindings(
+        "on: push\npermissions: { contents: read }\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      ),
+    ).toHaveLength(1);
+    expect(
+      topLevelPermissionFindings("on: push\npermissions:\n\tcontents: read\n"),
+    ).toEqual([expect.stringMatching(/cannot be parsed/)]);
+  });
+
+  it("refuses workflow-level and job-level actions: write or write-all while allowing actions: read, read-all, and {}", () => {
+    expect(
+      actionsWritePermissions("on: push\npermissions:\n  contents: read\n  actions: write\njobs:\n  a:\n    runs-on: ubuntu-latest\n"),
+    ).toEqual(["workflow-level `actions: write`"]);
+
+    expect(
+      actionsWritePermissions("on: push\npermissions: write-all\njobs:\n  a:\n    runs-on: ubuntu-latest\n"),
+    ).toEqual(["workflow-level `permissions: write-all`"]);
+
+    expect(
+      actionsWritePermissions(
+        "on: push\npermissions:\n  contents: read\njobs:\n  coverage:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n      actions: write\n",
+      ),
+    ).toEqual(['job "coverage" `actions: write`']);
+
+    expect(
+      actionsWritePermissions(
+        "on: push\npermissions:\n  contents: read\njobs:\n  coverage:\n    runs-on: ubuntu-latest\n    permissions: write-all\n",
+      ),
+    ).toEqual(['job "coverage" `permissions: write-all`']);
+
+    expect(
+      actionsWritePermissions(
+        "on: push\npermissions: { contents: read, actions: write }\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      ),
+    ).toEqual(["workflow-level `actions: write`"]);
+
+    expect(
+      actionsWritePermissions(
+        "on: push\npermissions: read-all\njobs:\n  analysis:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n      actions: read\n",
+      ),
+    ).toEqual([]);
+
+    expect(
+      actionsWritePermissions(
+        "on: push\npermissions: {}\njobs:\n  stale:\n    runs-on: ubuntu-latest\n    permissions:\n      issues: write\n    steps:\n      - run: echo 'actions: write'\n",
+      ),
+    ).toEqual([]);
+  });
+
+  it("runs coverage.yml with top-level contents: read only and no job-level permissions override", () => {
+    const coverage = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/coverage.yml", import.meta.url)),
+      "utf8",
+    );
+    expect(actionsWritePermissions(coverage)).toEqual([]);
+    const root = parseWorkflowYaml(coverage);
+    expect(root).toBeInstanceOf(Map);
+    const rootMap = root as Map<string, unknown>;
+    const topPermissions = rootMap.get("permissions") as Map<string, { kind: string; value: string }>;
+    expect(topPermissions).toBeInstanceOf(Map);
+    expect([...topPermissions.keys()]).toEqual(["contents"]);
+    expect(topPermissions.get("contents")?.value).toBe("read");
+    const jobs = rootMap.get("jobs") as Map<string, Map<string, unknown>>;
+    const coverageJob = jobs.get("coverage");
+    expect(coverageJob).toBeInstanceOf(Map);
+    expect(coverageJob?.has("permissions")).toBe(false);
   });
 
   it("refuses a third-party action that is not pinned to a commit", () => {
@@ -143,6 +247,51 @@ describe("check:workflows", () => {
   it("holds every workflow in this repository to every rule", () => {
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     expect(workflowPolicyFindings(dir)).toEqual([]);
+  });
+
+  it("reports missing and overly broad top-level permissions through workflowPolicyFindings", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "workflow-perms-"));
+    try {
+      writeFileSync(
+        path.join(root, "missing.yml"),
+        "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      );
+      writeFileSync(
+        path.join(root, "read-all.yml"),
+        "on: push\npermissions: read-all\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      );
+      writeFileSync(
+        path.join(root, "write-all.yml"),
+        "on: push\npermissions: write-all\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      );
+      writeFileSync(
+        path.join(root, "top-write.yml"),
+        "on: push\npermissions:\n  contents: write\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      );
+      writeFileSync(
+        path.join(root, "flow-nonempty.yml"),
+        "on: push\npermissions: { contents: read }\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      );
+      writeFileSync(
+        path.join(root, "valid-empty.yml"),
+        "on: push\npermissions: {}\njobs:\n  a:\n    permissions:\n      issues: write\n    runs-on: ubuntu-latest\n",
+      );
+      writeFileSync(
+        path.join(root, "valid-read.yml"),
+        "on: push\npermissions:\n  contents: read\n  checks: none\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      );
+
+      const findings = workflowPolicyFindings(root);
+      expect(findings.some((f) => f.startsWith("missing.yml:") && f.includes("missing"))).toBe(true);
+      expect(findings.some((f) => f.startsWith("read-all.yml:") && f.includes("read-all"))).toBe(true);
+      expect(findings.some((f) => f.startsWith("write-all.yml:") && f.includes("write-all"))).toBe(true);
+      expect(findings.some((f) => f.startsWith("top-write.yml:") && f.includes("permissions.contents"))).toBe(true);
+      expect(findings.some((f) => f.startsWith("flow-nonempty.yml:") && f.includes("{ contents: read }"))).toBe(true);
+      expect(findings.some((f) => f.startsWith("valid-empty.yml:"))).toBe(false);
+      expect(findings.some((f) => f.startsWith("valid-read.yml:"))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("finds a download piped or process-substituted into a shell, and ignores comments", () => {
@@ -317,7 +466,7 @@ describe("check:workflows", () => {
       "ci.yml": { jobs: ["rust-test-linux", "rust-test-windows", "rust-test-macos"], testStep: /- name: Rust (Unit & Integration Tests|Tests)/ },
       "coverage.yml": { jobs: ["coverage"], testStep: /- name: Generate Rust Coverage/ },
       "test-parallel.yml": { jobs: ["rust-parallel"], testStep: /cargo test --manifest-path/ },
-      "release.yml": { jobs: ["tests"], testStep: /- name: Rust Unit & Integration Tests/ },
+      "release.yml": { jobs: ["tests-rust"], testStep: /- name: Rust Unit & Integration Tests/ },
     };
     for (const [file, { jobs, testStep }] of Object.entries(suites)) {
       const text = read(file);
@@ -1292,7 +1441,7 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
 
     it("reads the workflows the gate checks, from every call site", () => {
       const { workflows, sites } = trustedWorkflowNames(releaseState);
-      expect(workflows).toEqual(["ci.yml", "coverage.yml"]);
+      expect(workflows).toEqual(["ci.yml", "coverage.yml", "e2e-desktop.yml"]);
       expect(sites.length).toBeGreaterThanOrEqual(2);
       // The `ready` and `prepare` stages must trust the same workflows. If they
       // ever differ the guard judges the union, and this says so.
@@ -1306,6 +1455,7 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
 
     it("takes the union and fails closed on a call site it cannot read", () => {
       expect(trustedWorkflowNames("function requireSuccessfulPushRun(w) {}\nfor (const w of ['a.yml']) requireSuccessfulPushRun(w);\nrequireSuccessfulPushRun('b.yml');").workflows).toEqual(["a.yml", "b.yml"]);
+      expect(trustedWorkflowNames("export const REQUIRED_WORKFLOW_JOBS = Object.freeze({\n  \"a.yml\": [],\n  \"b.yml\": [],\n});\nfunction requireSuccessfulPushRun(w) {}\nfor (const w of Object.keys(REQUIRED_WORKFLOW_JOBS)) requireSuccessfulPushRun(w);").workflows).toEqual(["a.yml", "b.yml"]);
       expect(() => trustedWorkflowNames("function requireSuccessfulPushRun(w) {}\nrequireSuccessfulPushRun(name);")).toThrow(/call site/);
       expect(() => trustedWorkflowNames("function requireSuccessfulPushRun(w) {}\nlist.forEach(requireSuccessfulPushRun);")).toThrow(/call site/);
       expect(() => trustedWorkflowNames("function requireSuccessfulPushRun(w) {}")).toThrow(/no call site/);
@@ -1333,5 +1483,153 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     const changed = text.replace(armIf, `${armIf}\n    continue-on-error: true`);
     const findings = gateFindings({ "ci.yml": changed }, RELEASE_GATE_ALLOWLIST);
     expect(findings.some((f) => f.includes('job "arm-bundle"') && f.includes("continue-on-error"))).toBe(true);
+  });
+});
+
+describe("check:workflows concurrency policy", () => {
+  it("requires a top-level concurrency mapping with a non-empty group", () => {
+    const missing = ["on: pull_request", "jobs:", "  a:", "    runs-on: ubuntu-latest"].join("\n");
+    expect(concurrencyFindings(missing)).toEqual([
+      expect.stringContaining("missing top-level `concurrency`"),
+    ]);
+
+    const shorthand = ["on: pull_request", "concurrency: my-group", "jobs:", "  a:", "    runs-on: ubuntu-latest"].join("\n");
+    expect(concurrencyFindings(shorthand)).toEqual([
+      expect.stringContaining("top-level `concurrency` must be a mapping"),
+    ]);
+
+    const missingGroup = ["on: pull_request", "concurrency:", "  cancel-in-progress: true", "jobs:", "  a:", "    runs-on: ubuntu-latest"].join("\n");
+    expect(concurrencyFindings(missingGroup)).toEqual([
+      expect.stringContaining("`concurrency.group` must be a non-empty string"),
+    ]);
+
+    const emptyGroup = ["on: pull_request", "concurrency:", '  group: ""', "  cancel-in-progress: true", "jobs:", "  a:", "    runs-on: ubuntu-latest"].join("\n");
+    expect(concurrencyFindings(emptyGroup)).toEqual([
+      expect.stringContaining("`concurrency.group` must be a non-empty string"),
+    ]);
+  });
+
+  it("rejects unconditional cancel-in-progress: true on push workflows", () => {
+    const pushMapping = [
+      "on:",
+      "  push:",
+      "    branches: [main]",
+      "  pull_request:",
+      "    branches: [main]",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.ref }}",
+      "  cancel-in-progress: true",
+      "jobs:",
+      "  a:",
+      "    runs-on: ubuntu-latest",
+    ].join("\n");
+    expect(concurrencyFindings(pushMapping)).toEqual([
+      expect.stringContaining("must not be literal `true` on a `push` workflow"),
+    ]);
+
+    for (const onLine of ["on: push", "on: [push, pull_request]", "on:\n  - push\n  - workflow_dispatch"]) {
+      const yaml = [
+        onLine,
+        "concurrency:",
+        "  group: ${{ github.workflow }}-${{ github.ref }}",
+        "  cancel-in-progress: true",
+        "jobs:",
+        "  a:",
+        "    runs-on: ubuntu-latest",
+      ].join("\n");
+      expect(concurrencyFindings(yaml), onLine).toHaveLength(1);
+    }
+
+    for (const cancelValue of ["true", "True", "'true'", "${{ true }}"]) {
+      const yaml = [
+        "on: push",
+        "concurrency:",
+        "  group: ${{ github.workflow }}-${{ github.ref }}",
+        `  cancel-in-progress: ${cancelValue}`,
+        "jobs:",
+        "  a:",
+        "    runs-on: ubuntu-latest",
+      ].join("\n");
+      expect(concurrencyFindings(yaml), cancelValue).toHaveLength(1);
+    }
+  });
+
+  it("allows pull_request-scoped cancel-in-progress and false on push workflows, and true on non-push workflows", () => {
+    const scopedPush = [
+      "on:",
+      "  push:",
+      "    branches: [main]",
+      "  pull_request:",
+      "    branches: [main]",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.ref }}",
+      "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+      "jobs:",
+      "  a:",
+      "    runs-on: ubuntu-latest",
+    ].join("\n");
+    expect(concurrencyFindings(scopedPush)).toEqual([]);
+
+    const serializedPush = [
+      "on:",
+      "  push:",
+      "    branches: [main]",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.ref }}",
+      "  cancel-in-progress: false",
+      "jobs:",
+      "  a:",
+      "    runs-on: ubuntu-latest",
+    ].join("\n");
+    expect(concurrencyFindings(serializedPush)).toEqual([]);
+
+    const prOnly = [
+      "on:",
+      "  pull_request:",
+      "    branches: [main]",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.ref }}",
+      "  cancel-in-progress: true",
+      "jobs:",
+      "  a:",
+      "    runs-on: ubuntu-latest",
+    ].join("\n");
+    expect(concurrencyFindings(prOnly)).toEqual([]);
+  });
+
+  it("requires github.event.pull_request.number in concurrency.group for pull_request_target workflows", () => {
+    const missingPrNumber = [
+      "on:",
+      "  pull_request_target:",
+      "    types: [opened, synchronize]",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.ref }}",
+      "  cancel-in-progress: true",
+      "jobs:",
+      "  a:",
+      "    runs-on: ubuntu-latest",
+    ].join("\n");
+    expect(concurrencyFindings(missingPrNumber)).toEqual([
+      expect.stringContaining("github.event.pull_request.number"),
+    ]);
+
+    const withPrNumber = [
+      "on:",
+      "  pull_request_target:",
+      "    types: [opened, synchronize]",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}",
+      "  cancel-in-progress: true",
+      "jobs:",
+      "  a:",
+      "    runs-on: ubuntu-latest",
+    ].join("\n");
+    expect(concurrencyFindings(withPrNumber)).toEqual([]);
+  });
+
+  it("passes workflowPolicyFindings for all 13 workflows in .github/workflows/", () => {
+    const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
+    expect(workflowFiles(dir)).toHaveLength(13);
+    expect(workflowPolicyFindings(dir)).toEqual([]);
   });
 });

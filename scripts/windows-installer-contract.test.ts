@@ -86,5 +86,50 @@ describe("Windows installer upgrade continuity", () => {
     expect(clearErrors).toBeGreaterThan(initRc);
     expect(execUninst).toBeGreaterThan(clearErrors);
     expect(checkNoErrors).toBeGreaterThan(execUninst);
+
+    // Pre-install must fall back to $R0 (UninstallString) when manufacturer keys
+    // are absent, and check HKLM uninstall entries for machine-wide GitPulse installs.
+    expect(hookText).toContain("StrCpy $R3 $R0");
+    expect(hookText).toContain('\\uninstall.exe');
+    expect(hookText).toContain('HKLM "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\GitPulse"');
+    expect(hookText).toContain('EnumRegKey $R4 HKLM "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall"');
+
+    // NSIS uninstall hooks must stop all auxiliary helper daemons before file removal
+    // and clean up Waylode and legacy GitPulse autostart registry keys.
+    expect(hookText).toContain("!macro NSIS_HOOK_PREUNINSTALL");
+    expect(hookText).toContain("!macro NSIS_HOOK_POSTUNINSTALL");
+    expect(hookText).toContain("wayloded.exe");
+    expect(hookText).toContain("waylode-mcp.exe");
+    expect(hookText).toContain("waylode-ptyd.exe");
+    expect(hookText).toContain(
+      'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "Waylode"',
+    );
+    expect(hookText).toContain(
+      'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run" "Waylode"',
+    );
+    expect(hookText).toContain(
+      'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "GitPulse"',
+    );
+    expect(hookText).toContain(
+      'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run" "GitPulse"',
+    );
+  });
+
+  it("configures bundle.windows.signCommand in tauri.windows.conf.json pointing to scripts/windows-sign.mjs", () => {
+    const winConfPath = path.join(REPO_ROOT, "src-tauri", "tauri.windows.conf.json");
+    const winConf = JSON.parse(readFileSync(winConfPath, "utf8")) as {
+      bundle?: { windows?: { signCommand?: { cmd?: string; args?: string[] } | string } };
+    };
+    const signCmd = winConf.bundle?.windows?.signCommand;
+    expect(signCmd).toBeDefined();
+    expect(existsSync(path.join(REPO_ROOT, "scripts", "windows-sign.mjs"))).toBe(true);
+    if (typeof signCmd === "string") {
+      expect(signCmd).toContain("windows-sign.mjs");
+      expect(signCmd).toContain("%1");
+    } else {
+      expect(signCmd?.cmd).toBe("node");
+      expect(signCmd?.args?.join(" ")).toContain("windows-sign.mjs");
+      expect(signCmd?.args).toContain("%1");
+    }
   });
 });

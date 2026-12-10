@@ -85,8 +85,8 @@ const SCREEN_SYNC_BUDGET: Duration = Duration::from_secs(2);
 const HEX_TOKEN_LEN: usize = 64;
 const FULL_TOKEN_LEN: usize = SESSION_TOKEN_PREFIX.len() + HEX_TOKEN_LEN;
 
-const CREDENTIAL_REFUSAL: &str = "invalid or expired terminal session credentials";
-const LINEAGE_REFUSAL: &str = "child terminal session is not owned by this caller";
+pub(crate) const CREDENTIAL_REFUSAL: &str = "invalid or expired terminal session credentials";
+pub(crate) const LINEAGE_REFUSAL: &str = "child terminal session is not owned by this caller";
 const MAX_RECORDED_BLOCKS: usize = 16;
 const MAX_BLOCK_CMD_BYTES: usize = 4 * 1024;
 const MAX_BLOCK_RAW_BYTES: usize = MAX_READ_BYTES * 2;
@@ -555,7 +555,7 @@ pub(crate) fn mint_session_token() -> Result<String, String> {
     Ok(out)
 }
 
-fn is_well_formed_token(token: &str) -> bool {
+pub(crate) fn is_well_formed_token(token: &str) -> bool {
     let Some(hex) = token.strip_prefix(SESSION_TOKEN_PREFIX) else {
         return false;
     };
@@ -4922,26 +4922,37 @@ fn close_child_internal(
     Ok(already_ended)
 }
 
-/// Closes a terminal session in the same trusted Git repository family during
-/// wrap-up (`waylode_terminal_close(allow_repo_session: true)` or
-/// `waylode_session_teardown`). Never closes the caller itself, respects
-/// protected sessions (`KillOutcome::SkippedProtected`), and refuses busy
-/// non-child sessions unless `force_busy` is `true`.
+/// Closes a caller-owned terminal session in the same trusted Git repository
+/// family for wrap-up (`waylode_terminal_close(allow_repo_session: true)` or
+/// `waylode_session_teardown`). Authenticates the caller via [`authorize_caller`],
+/// never closes the caller itself, refuses unowned sibling sessions, and
+/// respects protected sessions (`KillOutcome::SkippedProtected`).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn close_repo_session(
     state: &TerminalSessions,
     ui: &dyn OrchestrateUiSink,
     repo_path: &str,
     target_session_id: &str,
     caller_session_id: Option<&str>,
+    caller_token: Option<&str>,
+    external_caller_id: Option<&str>,
     force_busy: bool,
 ) -> Result<Value, String> {
     let repo_buf = canonical_trusted_repo(repo_path)?;
     let canonical_repo = repo_buf.to_string_lossy().into_owned();
+    let caller = authorize_caller(
+        &state.orchestration,
+        caller_session_id,
+        caller_token,
+        external_caller_id,
+        &canonical_repo,
+    )?;
+    let caller_key = caller.parent_key();
     if !is_session_id(target_session_id) {
         return Err("target terminal session id is invalid".into());
     }
-    if caller_session_id == Some(target_session_id) {
+    if caller_key == target_session_id {
         return Err("refusing to close the caller's own terminal session".into());
     }
     let (already_ended, is_busy, parent_key, session_repo) = {
@@ -4952,23 +4963,17 @@ pub(crate) fn close_repo_session(
         if !same_repo_family(&rec.repo_path, &canonical_repo) {
             return Err("terminal session does not belong to this repository".into());
         }
+        if rec.parent_session_id.as_deref() != Some(caller_key) {
+            return Err(LINEAGE_REFUSAL.to_string());
+        }
         let tel = rec
             .telemetry
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let ended = rec.ended || tel.ended;
-        let owned =
-            caller_session_id.is_some() && rec.parent_session_id.as_deref() == caller_session_id;
-        let busy = !ended && !owned && tel.command_running;
-        (
-            ended,
-            busy,
-            rec.parent_session_id
-                .clone()
-                .unwrap_or_else(|| caller_session_id.unwrap_or("teardown").to_owned()),
-            rec.repo_path.clone(),
-        )
+        let busy = !ended && tel.command_running;
+        (ended, busy, caller_key.to_owned(), rec.repo_path.clone())
     };
     if is_busy && !force_busy {
         return Err(format!(
@@ -4976,12 +4981,11 @@ pub(crate) fn close_repo_session(
         ));
     }
     if !already_ended {
-        let actor = caller_session_id.unwrap_or("teardown");
         match crate::terminal::kill_session_as(
             state,
             target_session_id,
             KillOrigin::AgentClose,
-            Some(actor),
+            Some(caller_key),
         )? {
             KillOutcome::Killed => {}
             KillOutcome::SkippedProtected => {
@@ -5006,20 +5010,32 @@ pub(crate) fn close_repo_session(
     }))
 }
 
-/// Closes idle or ended non-protected terminal sessions in the same trusted Git
-/// repository family (never closing `caller_session_id` itself). Used by
-/// `waylode_session_teardown(mode: "idle_repo_sessions")`.
+/// Closes idle or ended non-protected terminal sessions owned by the
+/// authenticated caller in the same trusted Git repository family (never
+/// closing or enumerating unowned sibling sessions, including in `dry_run`).
+/// Used by `waylode_session_teardown(mode: "idle_repo_sessions")`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn teardown_idle_repo_sessions(
     state: &TerminalSessions,
     ui: &dyn OrchestrateUiSink,
     repo_path: &str,
     caller_session_id: Option<&str>,
+    caller_token: Option<&str>,
+    external_caller_id: Option<&str>,
     force_busy: bool,
     dry_run: bool,
 ) -> Result<Value, String> {
     let repo_buf = canonical_trusted_repo(repo_path)?;
     let canonical_repo = repo_buf.to_string_lossy().into_owned();
+    let caller = authorize_caller(
+        &state.orchestration,
+        caller_session_id,
+        caller_token,
+        external_caller_id,
+        &canonical_repo,
+    )?;
+    let caller_key = caller.parent_key();
     let candidates: Vec<(String, bool, bool, String, String)> = {
         let inner = state.orchestration.lock();
         inner
@@ -5029,6 +5045,9 @@ pub(crate) fn teardown_idle_repo_sessions(
                 if !same_repo_family(&rec.repo_path, &canonical_repo) {
                     return None;
                 }
+                if rec.parent_session_id.as_deref() != Some(caller_key) {
+                    return None;
+                }
                 let tel = rec
                     .telemetry
                     .0
@@ -5036,19 +5055,20 @@ pub(crate) fn teardown_idle_repo_sessions(
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let ended = rec.ended || tel.ended;
                 let busy = !ended && tel.command_running;
-                let parent = rec
-                    .parent_session_id
-                    .clone()
-                    .unwrap_or_else(|| caller_session_id.unwrap_or("teardown").to_owned());
-                Some((id.clone(), ended, busy, parent, rec.repo_path.clone()))
+                Some((
+                    id.clone(),
+                    ended,
+                    busy,
+                    caller_key.to_owned(),
+                    rec.repo_path.clone(),
+                ))
             })
             .collect()
     };
     let mut closed = Vec::new();
     let mut skipped = Vec::new();
-    let actor = caller_session_id.unwrap_or("teardown");
     for (id, ended, busy, parent, session_repo) in candidates {
-        if caller_session_id == Some(id.as_str()) {
+        if caller_key == id.as_str() {
             skipped.push(json!({ "session_id": id, "reason": "caller_self" }));
             continue;
         }
@@ -5061,8 +5081,12 @@ pub(crate) fn teardown_idle_repo_sessions(
             continue;
         }
         if !ended {
-            match crate::terminal::kill_session_as(state, &id, KillOrigin::AgentClose, Some(actor))
-            {
+            match crate::terminal::kill_session_as(
+                state,
+                &id,
+                KillOrigin::AgentClose,
+                Some(caller_key),
+            ) {
                 Ok(KillOutcome::Killed) => {
                     state.orchestration.mark_ended(&id, None);
                 }
@@ -5089,6 +5113,80 @@ pub(crate) fn teardown_idle_repo_sessions(
         "closed_terminals": closed,
         "skipped_terminals": skipped,
     }))
+}
+
+/// Authorizes a managed run stop (`teardown:managed`) by authenticating the
+/// caller against `state.orchestration`, verifying that `run_item` belongs to
+/// the same trusted repository family, and checking that the authenticated
+/// caller owns the managed run.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn authorize_managed_run_teardown(
+    state: &TerminalSessions,
+    repo_path: &str,
+    run_id: &str,
+    run_item: &Value,
+    caller_session_id: Option<&str>,
+    caller_token: Option<&str>,
+    external_caller_id: Option<&str>,
+) -> Result<(), String> {
+    let repo_buf = canonical_trusted_repo(repo_path)?;
+    let canonical_repo = repo_buf.to_string_lossy().into_owned();
+    let caller = authorize_caller(
+        &state.orchestration,
+        caller_session_id,
+        caller_token,
+        external_caller_id,
+        &canonical_repo,
+    )?;
+
+    let run_cwd = run_item["cwd"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "managed run does not belong to this repository".to_string())?;
+    let run_cwd_canon = std::fs::canonicalize(run_cwd)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| run_cwd.to_owned());
+    if !same_repo_family(&run_cwd_canon, &canonical_repo) {
+        return Err("managed run does not belong to this repository".to_string());
+    }
+
+    let owner_id = run_item["owner_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let session_id = run_item["session_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let provider_thread_id = run_item["provider_thread_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let owns_run = match &caller {
+        CallerIdentity::Session { id, .. } => {
+            owner_id == Some(id.as_str())
+                || session_id == Some(id.as_str())
+                || crate::engine::agent_bus::list_reconciled_peers(&canonical_repo)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|p| {
+                        p.record.run_id.as_deref() == Some(run_id)
+                            && p.record.terminal_session_id.as_deref() == Some(id.as_str())
+                    })
+        }
+        CallerIdentity::External(ext) => mavi_thread_of_owner(ext).is_some_and(|thread| {
+            provider_thread_id.is_some_and(|pt| pt.eq_ignore_ascii_case(thread))
+                || session_id.is_some_and(|s| s.eq_ignore_ascii_case(thread))
+                || owner_id.is_some_and(|o| o.eq_ignore_ascii_case(thread))
+        }),
+    };
+
+    if !owns_run {
+        return Err("managed run is not owned by this caller".to_string());
+    }
+    Ok(())
 }
 
 /// Executes one [`OrchestrateCall`] against `state` under Option A lineage
@@ -10611,5 +10709,395 @@ pub(crate) mod tests {
         }
 
         let _ = crate::terminal::kill_session(&state, &shell.id, KillOrigin::Unspecified);
+    }
+
+    #[test]
+    fn close_repo_session_requires_auth_and_caller_ownership() {
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+
+        let parent_a = "term-99101-1";
+        let token_a = state
+            .orchestration
+            .register_test_parent(parent_a, repo_path);
+        let parent_b = "term-99101-2";
+        let token_b = state
+            .orchestration
+            .register_test_parent(parent_b, repo_path);
+
+        let child_a = "term-99101-3";
+        let child_a_tok = mint_session_token().unwrap();
+        state
+            .orchestration
+            .register_session(
+                child_a,
+                &child_a_tok,
+                repo_path,
+                repo_path,
+                "shell",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                Some(ChildSpawnMeta {
+                    parent_session_id: parent_a.into(),
+                    launcher: "shell".into(),
+                    title: None,
+                    name: None,
+                    labels: BTreeMap::new(),
+                    outlive_parent: false,
+                    pool_id: None,
+                    pool_token_hash: None,
+                }),
+            )
+            .unwrap();
+        state.orchestration.mark_ended(child_a, Some(0));
+
+        let child_b = "term-99101-4";
+        let child_b_tok = mint_session_token().unwrap();
+        state
+            .orchestration
+            .register_session(
+                child_b,
+                &child_b_tok,
+                repo_path,
+                repo_path,
+                "shell",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                Some(ChildSpawnMeta {
+                    parent_session_id: parent_b.into(),
+                    launcher: "shell".into(),
+                    title: None,
+                    name: None,
+                    labels: BTreeMap::new(),
+                    outlive_parent: false,
+                    pool_id: None,
+                    pool_token_hash: None,
+                }),
+            )
+            .unwrap();
+        state.orchestration.mark_ended(child_b, Some(0));
+
+        // Missing credentials rejected.
+        let err = close_repo_session(&state, &ui, &repo, child_a, None, None, None, false)
+            .expect_err("unauthenticated close_repo_session must fail");
+        assert_eq!(err, CREDENTIAL_REFUSAL);
+
+        // Bogus token rejected.
+        let err = close_repo_session(
+            &state,
+            &ui,
+            &repo,
+            child_a,
+            Some(parent_a),
+            Some("invalid-bogus-token"),
+            None,
+            false,
+        )
+        .expect_err("invalid token must fail");
+        assert_eq!(err, CREDENTIAL_REFUSAL);
+
+        // Mismatched token (parent_a with parent_b's token) rejected.
+        let err = close_repo_session(
+            &state,
+            &ui,
+            &repo,
+            child_a,
+            Some(parent_a),
+            Some(&token_b),
+            None,
+            false,
+        )
+        .expect_err("mismatched token must fail");
+        assert_eq!(err, CREDENTIAL_REFUSAL);
+
+        // Sibling parent_a cannot close parent_b or parent_b's child.
+        let err = close_repo_session(
+            &state,
+            &ui,
+            &repo,
+            parent_b,
+            Some(parent_a),
+            Some(&token_a),
+            None,
+            false,
+        )
+        .expect_err("cannot close sibling session");
+        assert_eq!(err, LINEAGE_REFUSAL);
+
+        let err = close_repo_session(
+            &state,
+            &ui,
+            &repo,
+            child_b,
+            Some(parent_a),
+            Some(&token_a),
+            None,
+            false,
+        )
+        .expect_err("cannot close sibling's child session");
+        assert_eq!(err, LINEAGE_REFUSAL);
+
+        // External caller cannot close unowned session.
+        let err = close_repo_session(
+            &state,
+            &ui,
+            &repo,
+            child_a,
+            None,
+            None,
+            Some("mcp-4242"),
+            false,
+        )
+        .expect_err("external caller cannot close unowned child");
+        assert_eq!(err, LINEAGE_REFUSAL);
+
+        // Positive control: authenticated parent_a can close its own child_a.
+        let ok = close_repo_session(
+            &state,
+            &ui,
+            &repo,
+            child_a,
+            Some(parent_a),
+            Some(&token_a),
+            None,
+            false,
+        )
+        .expect("parent_a closes its own child_a");
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["child_session_id"], child_a);
+    }
+
+    #[test]
+    fn teardown_idle_repo_sessions_requires_auth_and_scopes_to_owned_children() {
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+
+        let parent_a = "term-99201-1";
+        let token_a = state
+            .orchestration
+            .register_test_parent(parent_a, repo_path);
+        let parent_b = "term-99201-2";
+        let _token_b = state
+            .orchestration
+            .register_test_parent(parent_b, repo_path);
+
+        let child_a = "term-99201-3";
+        let child_a_tok = mint_session_token().unwrap();
+        state
+            .orchestration
+            .register_session(
+                child_a,
+                &child_a_tok,
+                repo_path,
+                repo_path,
+                "shell",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                Some(ChildSpawnMeta {
+                    parent_session_id: parent_a.into(),
+                    launcher: "shell".into(),
+                    title: None,
+                    name: None,
+                    labels: BTreeMap::new(),
+                    outlive_parent: false,
+                    pool_id: None,
+                    pool_token_hash: None,
+                }),
+            )
+            .unwrap();
+        state.orchestration.mark_ended(child_a, Some(0));
+
+        let child_b = "term-99201-4";
+        let child_b_tok = mint_session_token().unwrap();
+        state
+            .orchestration
+            .register_session(
+                child_b,
+                &child_b_tok,
+                repo_path,
+                repo_path,
+                "shell",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                Some(ChildSpawnMeta {
+                    parent_session_id: parent_b.into(),
+                    launcher: "shell".into(),
+                    title: None,
+                    name: None,
+                    labels: BTreeMap::new(),
+                    outlive_parent: false,
+                    pool_id: None,
+                    pool_token_hash: None,
+                }),
+            )
+            .unwrap();
+        state.orchestration.mark_ended(child_b, Some(0));
+
+        // Dry-run mode still requires valid credentials so unauthorized callers cannot enumerate siblings.
+        let err = teardown_idle_repo_sessions(
+            &state,
+            &ui,
+            &repo,
+            Some(parent_a),
+            Some("invalid-bogus-token"),
+            None,
+            false,
+            true,
+        )
+        .expect_err("dry_run must reject invalid token");
+        assert_eq!(err, CREDENTIAL_REFUSAL);
+
+        let err = teardown_idle_repo_sessions(&state, &ui, &repo, None, None, None, false, true)
+            .expect_err("dry_run must reject missing credentials");
+        assert_eq!(err, CREDENTIAL_REFUSAL);
+
+        // Authenticated parent_a in dry_run only sees its own child_a, never parent_b or child_b.
+        let dry = teardown_idle_repo_sessions(
+            &state,
+            &ui,
+            &repo,
+            Some(parent_a),
+            Some(&token_a),
+            None,
+            false,
+            true,
+        )
+        .expect("authenticated dry_run succeeds");
+        assert_eq!(dry["closed_terminals"], json!([child_a]));
+        assert_eq!(dry["skipped_terminals"], json!([]));
+
+        // Authenticated parent_a in live mode only closes its own child_a.
+        let live = teardown_idle_repo_sessions(
+            &state,
+            &ui,
+            &repo,
+            Some(parent_a),
+            Some(&token_a),
+            None,
+            false,
+            false,
+        )
+        .expect("authenticated teardown succeeds");
+        assert_eq!(live["closed_terminals"], json!([child_a]));
+        assert_eq!(live["skipped_terminals"], json!([]));
+    }
+
+    #[test]
+    fn authorize_managed_run_teardown_requires_auth_repo_match_and_ownership() {
+        let (_trusted_a, repo_a) = init_trusted_repo();
+        let (_trusted_b, repo_b) = init_trusted_repo();
+        let repo_a_path = Path::new(&repo_a);
+        let state = TerminalSessions::default();
+
+        let owner = "term-99301-1";
+        let owner_tok = state.orchestration.register_test_parent(owner, repo_a_path);
+        let sibling = "term-99301-2";
+        let sibling_tok = state
+            .orchestration
+            .register_test_parent(sibling, repo_a_path);
+
+        let thread_uuid = "33333333-3333-4333-8333-333333333333";
+        let run_in_a = json!({
+            "id": "run-1",
+            "cwd": repo_a,
+            "owner_id": owner,
+            "session_id": owner,
+            "provider_thread_id": thread_uuid,
+        });
+        let run_in_b = json!({
+            "id": "run-2",
+            "cwd": repo_b,
+            "owner_id": owner,
+            "session_id": owner,
+        });
+
+        // Missing or bogus credentials rejected.
+        assert_eq!(
+            authorize_managed_run_teardown(&state, &repo_a, "run-1", &run_in_a, None, None, None)
+                .unwrap_err(),
+            CREDENTIAL_REFUSAL
+        );
+        assert_eq!(
+            authorize_managed_run_teardown(
+                &state,
+                &repo_a,
+                "run-1",
+                &run_in_a,
+                Some(owner),
+                Some("invalid-bogus-token"),
+                None,
+            )
+            .unwrap_err(),
+            CREDENTIAL_REFUSAL
+        );
+
+        // Cross-repo managed run rejected even for valid caller.
+        let err = authorize_managed_run_teardown(
+            &state,
+            &repo_a,
+            "run-2",
+            &run_in_b,
+            Some(owner),
+            Some(&owner_tok),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("does not belong to this repository"), "{err}");
+
+        // Sibling session and plain mcp-<pid> external caller cannot stop unowned managed run.
+        let err = authorize_managed_run_teardown(
+            &state,
+            &repo_a,
+            "run-1",
+            &run_in_a,
+            Some(sibling),
+            Some(&sibling_tok),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("not owned by this caller"), "{err}");
+
+        let err = authorize_managed_run_teardown(
+            &state,
+            &repo_a,
+            "run-1",
+            &run_in_a,
+            None,
+            None,
+            Some("mcp-4242"),
+        )
+        .unwrap_err();
+        assert!(err.contains("not owned by this caller"), "{err}");
+
+        // Owner session and matching Mavi thread external caller are authorized.
+        authorize_managed_run_teardown(
+            &state,
+            &repo_a,
+            "run-1",
+            &run_in_a,
+            Some(owner),
+            Some(&owner_tok),
+            None,
+        )
+        .expect("owner session authorized");
+
+        authorize_managed_run_teardown(
+            &state,
+            &repo_a,
+            "run-1",
+            &run_in_a,
+            None,
+            None,
+            Some(&format!("ext-mavi-{thread_uuid}")),
+        )
+        .expect("owning Mavi thread authorized");
     }
 }

@@ -99,6 +99,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "analysis", label: "When a repository opens", settings: ["auto-github-alerts", "auto-coverage"] },
 
   { section: "agents", label: "Agent defaults", settings: ["agent-defaults", "agent-isolation"] },
+  { section: "agents", label: "Turn checkpoints", settings: ["turn-checkpoints", "turn-checkpoint-policy"] },
   {
     section: "agents",
     label: "Sessions and limits",
@@ -107,7 +108,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "agents", label: "Notifications", settings: ["session-alerts", "bell-asks"] },
   { section: "agents", label: "Settings files and models", settings: ["agent-setting-sources", "agent-models"] },
   { section: "agents", label: "Custom launchers", settings: ["custom-launchers"] },
-  { section: "agents", label: "Import and support", settings: ["workspace-importer", "diagnostics-bundle", "crash-reports"] },
+  { section: "agents", label: "Import and support", settings: ["workspace-importer", "diagnostics-bundle", "audit-export", "crash-reports"] },
   { section: "agents", label: "Manvi", settings: ["manvi-policy", "local-model-servers", "manvi-steward"] },
   { section: "agents", label: "On-device models", settings: ["apple-intelligence", "lappi"] },
   {

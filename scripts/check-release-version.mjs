@@ -131,6 +131,22 @@ export function msiVersion(version) {
 }
 
 /**
+ * The numeric `CFBundleVersion` a beta must carry in tauri.conf.json's
+ * `bundle.macOS.bundleVersion`, or null for a stable release, which uses the
+ * already-numeric app version directly.
+ *
+ * Apple notarization expects period-separated integers in `CFBundleVersion`
+ * rather than a `-beta.N` prerelease suffix, while `CFBundleShortVersionString`
+ * keeps the full SemVer release version. Matches {@link msiVersion}.
+ *
+ * @param {string} version
+ * @returns {string | null}
+ */
+export function macOSBundleVersion(version) {
+  return msiVersion(version);
+}
+
+/**
  * A tag this repo's release workflow can trigger on (`tags: ['v*']`), carrying
  * a stable `X.Y.Z` or beta `X.Y.Z-beta.N` version. Any other suffix is
  * rejected rather than guessed at.
@@ -164,10 +180,15 @@ export function parseTag(tag) {
  */
 export const BETA_BUNDLE_TARGETS = Object.freeze(["app", "dmg", "deb", "appimage", "nsis", "msi"]);
 
+/** The full explicit bundle target list including RPM (used alongside `bundleArgs` which omits RPM on beta Linux legs). */
+export const ALL_BUNDLE_TARGETS = Object.freeze(["app", "dmg", "deb", "appimage", "rpm", "nsis", "msi"]);
+
 /**
  * The bundle target rules the app version and `bundle.targets` must meet
- * together. Checked on every run so a beta cannot build with `"rpm"` or `"all"`,
- * and a stable release cannot accidentally ship without `.rpm`.
+ * together. Checked on every run so a beta cannot use `"all"` (while allowing
+ * either `BETA_BUNDLE_TARGETS` or `ALL_BUNDLE_TARGETS`, since release/CI Linux
+ * legs pass `--bundles deb,appimage` via `bundleArgs` on prereleases), and a
+ * stable release cannot accidentally ship without `.rpm`.
  *
  * @param {string} version the agreed app version
  * @param {string} tauriConfPath
@@ -185,23 +206,23 @@ export function checkBundleTargets(version, tauriConfPath) {
   } catch {
     return [];
   }
+  const matchesList = (/** @type {readonly string[]} */ expectedList) =>
+    Array.isArray(targets)
+    && targets.every((t) => typeof t === "string")
+    && new Set(targets).size === targets.length
+    && JSON.stringify([...targets].sort()) === JSON.stringify([...expectedList].sort());
   if (parsed.beta !== null) {
-    const expected = [...BETA_BUNDLE_TARGETS].sort();
-    const valid =
-      Array.isArray(targets)
-      && targets.every((t) => typeof t === "string")
-      && new Set(targets).size === targets.length
-      && JSON.stringify([...targets].sort()) === JSON.stringify(expected);
+    const valid = matchesList(BETA_BUNDLE_TARGETS) || matchesList(ALL_BUNDLE_TARGETS);
     if (!valid) {
       return [
-        `beta ${version} needs bundle.targets = ${JSON.stringify([...BETA_BUNDLE_TARGETS])} in src-tauri/tauri.conf.json (found ${JSON.stringify(hasTargets ? targets : null)}): RPM rejects "-" in -beta.N versions`,
+        `beta ${version} needs bundle.targets = ${JSON.stringify([...BETA_BUNDLE_TARGETS])} (or ${JSON.stringify([...ALL_BUNDLE_TARGETS])}) in src-tauri/tauri.conf.json (found ${JSON.stringify(hasTargets ? targets : null)}): RPM rejects "-" in -beta.N versions`,
       ];
     }
     return [];
   }
-  if (hasTargets && targets !== "all") {
+  if (hasTargets && targets !== "all" && !matchesList(ALL_BUNDLE_TARGETS)) {
     return [
-      `stable ${version} must set bundle.targets = "all" in src-tauri/tauri.conf.json (found ${JSON.stringify(targets)})`,
+      `stable ${version} must set bundle.targets = "all" (or include "rpm") in src-tauri/tauri.conf.json (found ${JSON.stringify(targets)})`,
     ];
   }
   return [];
@@ -241,6 +262,40 @@ export function checkMsiVersion(version, tauriConfPath) {
     violations.push(`beta ${version} needs bundle.windows.wix.version = ${JSON.stringify(expected)} in src-tauri/tauri.conf.json (found ${JSON.stringify(wix)}): the MSI bundler refuses a -beta.N version`);
   }
   return violations;
+}
+
+/**
+ * The macOS bundle version rules the app version and `bundle.macOS.bundleVersion`
+ * must meet together. Checked on every run so a beta always writes numeric
+ * period-separated integers to `CFBundleVersion` for Apple notarization, and a
+ * stable release never carries a stale beta override.
+ *
+ * @param {string} version the agreed app version
+ * @param {string} tauriConfPath
+ * @returns {string[]} violations
+ */
+export function checkMacOSBundleVersion(version, tauriConfPath) {
+  const parsed = parseReleaseVersion(version);
+  if (!parsed) return [];
+  let bundleVersion;
+  try {
+    const conf = /** @type {{ bundle?: { macOS?: { bundleVersion?: unknown } | null } }} */ (readJson(tauriConfPath));
+    bundleVersion = conf.bundle?.macOS?.bundleVersion ?? null;
+  } catch {
+    return [];
+  }
+  const expected = macOSBundleVersion(version);
+  if (expected === null && bundleVersion !== null) {
+    return [
+      `stable ${version} must not set bundle.macOS.bundleVersion (found ${JSON.stringify(bundleVersion)}); CFBundleVersion takes the app version`,
+    ];
+  }
+  if (expected !== null && bundleVersion !== expected) {
+    return [
+      `beta ${version} needs bundle.macOS.bundleVersion = ${JSON.stringify(expected)} in src-tauri/tauri.conf.json (found ${JSON.stringify(bundleVersion)}): Apple notarization requires numeric CFBundleVersion`,
+    ];
+  }
+  return [];
 }
 
 /**
@@ -683,6 +738,7 @@ export function runVersionCheck({ sources, tag }) {
         : null;
   if (msiTargetVersion !== null) {
     violations.push(...checkMsiVersion(msiTargetVersion, sources.tauriConfPath));
+    violations.push(...checkMacOSBundleVersion(msiTargetVersion, sources.tauriConfPath));
     violations.push(...checkBundleTargets(msiTargetVersion, sources.tauriConfPath));
   }
 

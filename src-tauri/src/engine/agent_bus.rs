@@ -22,6 +22,7 @@ use crate::codeintel::worktree_overlay::{
     compute_worktree_dirty_nodes_readonly, open_worktree_or_anchor_csr, DirtyNodeScan,
 };
 use crate::engine::git_cli::{resolve_git_common_dir, validate_repo, validate_repo_git_safe};
+use crate::engine::git_reader::GitReader;
 use crate::engine::object_quarantine::MergeCandidate;
 use crate::engine::worktree::{
     admit_worktree_pair_git_safe, head_branch_from_metadata, list_worktrees_lite, WorktreeInfo,
@@ -824,6 +825,13 @@ pub struct ParallelAgentRadarReport {
     pub lanes_registered: usize,
     pub csr_graph_available: bool,
     pub csr_generation: Option<u64>,
+    /// Git HEAD SHA recorded for the opened CSR graph generation, when known.
+    #[serde(default)]
+    pub csr_head_sha: Option<String>,
+    /// True when the CSR graph is available and its recorded `head_sha` differs
+    /// from the anchor repository's current `HEAD`.
+    #[serde(default)]
+    pub csr_stale: bool,
     pub claim_conflicts: Vec<ClaimConflict>,
     pub semantic_conflicts: Vec<SemanticLaneConflict>,
     pub odb_merge_conflicts: Vec<OdbPairConflict>,
@@ -7297,7 +7305,33 @@ pub fn scan_parallel_agent_radar(
 
     let csr_opt = open_worktree_or_anchor_csr(&anchor_path);
     let csr_graph_available = csr_opt.is_some();
-    let csr_generation = csr_opt.as_ref().map(|(_, g)| *g);
+    let csr_generation = csr_opt.as_ref().map(|(_, g, _)| *g);
+    let csr_head_sha = csr_opt.as_ref().and_then(|(_, _, sha)| sha.clone());
+    let anchor_head = GitReader::head_id(&anchor_path.to_string_lossy()).ok();
+    let csr_stale = if csr_graph_available {
+        match (csr_head_sha.as_deref(), anchor_head.as_deref()) {
+            (Some(csr_sha), Some(head)) => !csr_sha.eq_ignore_ascii_case(head),
+            _ => true,
+        }
+    } else {
+        false
+    };
+    if csr_stale {
+        let error = match (csr_head_sha.as_deref(), anchor_head.as_deref()) {
+            (Some(csr_sha), Some(head)) => format!(
+                "CSR graph is stale (indexed head_sha {csr_sha} != anchor HEAD {head}); semantic conflict edges may lag recent commits"
+            ),
+            (csr_sha, head) => format!(
+                "CSR graph freshness could not be verified (indexed head_sha {}, anchor HEAD {}); semantic conflict edges may lag recent commits",
+                csr_sha.unwrap_or("unknown"),
+                head.unwrap_or("unknown")
+            ),
+        };
+        scan_errors.push(RadarScanError {
+            worktree: anchor_path.to_string_lossy().into_owned(),
+            error,
+        });
+    }
 
     let OverlayScan {
         scanned: worktrees_scanned,
@@ -7312,7 +7346,7 @@ pub fn scan_parallel_agent_radar(
     truncated |= overlays_truncated;
 
     let mut semantic_conflicts = match csr_opt.as_ref() {
-        Some((csr, _)) => compute_semantic_conflicts(&overlays, csr),
+        Some((csr, _, _)) => compute_semantic_conflicts(&overlays, csr),
         None => Vec::new(),
     };
     if semantic_conflicts.len() > MAX_RADAR_CONFLICTS_PER_LAYER {
@@ -7343,6 +7377,8 @@ pub fn scan_parallel_agent_radar(
         lanes_registered: lanes.len(),
         csr_graph_available,
         csr_generation,
+        csr_head_sha,
+        csr_stale,
         claim_conflicts,
         semantic_conflicts,
         odb_merge_conflicts,
@@ -7696,6 +7732,68 @@ mod tests {
                 .iter()
                 .any(|c| c.relation == "caller_callee_1hop" && c.caller_callee_linked_nodes >= 1),
             "expected cross-file 1-hop caller/callee semantic conflict, got: {radar:?}"
+        );
+    }
+
+    #[test]
+    fn radar_reports_csr_stale_when_head_advances_past_csr_generation() {
+        let anchor_dir = seed_clean_indexed_anchor_with_csr();
+        let anchor = anchor_dir.path();
+        let initial_head = GitReader::head_id(&anchor.to_string_lossy()).expect("initial HEAD");
+
+        // Fresh: CSR generation head_sha matches anchor HEAD.
+        let fresh = scan_parallel_agent_radar(anchor.to_str().unwrap()).expect("fresh radar");
+        assert!(fresh.csr_graph_available, "{fresh:?}");
+        assert_eq!(
+            fresh.csr_head_sha.as_deref(),
+            Some(initial_head.as_str()),
+            "{fresh:?}"
+        );
+        assert!(!fresh.csr_stale, "fresh CSR must not be stale: {fresh:?}");
+        assert!(
+            !fresh
+                .scan_errors
+                .iter()
+                .any(|e| e.error.contains("CSR graph is stale")),
+            "fresh CSR must not emit stale scan error: {fresh:?}"
+        );
+
+        // Advance HEAD with a new commit without rebuilding DevMap / CSR.
+        fs::write(anchor.join("src/extra.rs"), "pub fn extra() {}\n").unwrap();
+        git(anchor, &["add", "src/extra.rs"]);
+        git(
+            anchor,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "advance head",
+            ],
+        );
+        let new_head = GitReader::head_id(&anchor.to_string_lossy()).expect("new HEAD");
+        assert_ne!(initial_head, new_head);
+
+        let stale = scan_parallel_agent_radar(anchor.to_str().unwrap()).expect("stale radar");
+        assert!(stale.csr_graph_available, "{stale:?}");
+        assert_eq!(
+            stale.csr_head_sha.as_deref(),
+            Some(initial_head.as_str()),
+            "{stale:?}"
+        );
+        assert!(
+            stale.csr_stale,
+            "advanced HEAD must mark CSR stale: {stale:?}"
+        );
+        assert!(
+            stale
+                .scan_errors
+                .iter()
+                .any(|e| e.error.contains("CSR graph is stale") && e.error.contains(&initial_head)),
+            "stale CSR must append a RadarScanError note: {stale:?}"
         );
     }
 

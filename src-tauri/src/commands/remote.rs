@@ -203,7 +203,7 @@ pub async fn cmd_push(
         let argv: Vec<&str> = std::iter::once("git")
             .chain(args.iter().map(String::as_str))
             .collect();
-        let policy = guard(&repo_path, &argv)?;
+        let policy = guard_user_initiated(&repo_path, &argv)?;
         let output = GitWriter::push_planned_with_policy(
             &repo_path,
             &args,

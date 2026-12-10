@@ -7,7 +7,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-evidence",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "c2a294b07ef9269236d23ad3ab8f0d1d08c2cb90"
       },
       "omitted": [
         "tests/",
@@ -33,7 +33,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-glob",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "c2a294b07ef9269236d23ad3ab8f0d1d08c2cb90"
       },
       "omitted": [
         "tests/",
@@ -57,7 +57,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-proc",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "c2a294b07ef9269236d23ad3ab8f0d1d08c2cb90"
       },
       "omitted": [
         "tests/",
@@ -82,7 +82,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-redact",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "c2a294b07ef9269236d23ad3ab8f0d1d08c2cb90"
       },
       "omitted": [
         "tests/",
@@ -104,7 +104,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-regress",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "c2a294b07ef9269236d23ad3ab8f0d1d08c2cb90"
       },
       "omitted": [
         "tests/",
@@ -140,7 +140,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-regress-store",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "c2a294b07ef9269236d23ad3ab8f0d1d08c2cb90"
       },
       "omitted": [
         "tests/",
@@ -167,7 +167,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-store",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "c2a294b07ef9269236d23ad3ab8f0d1d08c2cb90"
       },
       "omitted": [
         "tests/",
@@ -225,12 +225,38 @@
       }
     },
     {
+      "name": "devmap-accuracy-smoke",
+      "origin": {
+        "repo": "devcouncil",
+        "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
+        "path": "rust/devmap-accuracy-smoke",
+        "commit": "c2a294b07ef9269236d23ad3ab8f0d1d08c2cb90"
+      },
+      "omitted": [
+        "tests/",
+        "[dev-dependencies]"
+      ],
+      "rewrites": [
+        "package.version = \"0.2.5\"",
+        "package.edition = \"2021\"",
+        "package.rust-version = \"1.100\"",
+        "package.license = \"MIT OR Apache-2.0\"",
+        "package.repository = \"https://github.com/bharathvbcr/DevCouncil\"",
+        "inlined [lints] from the workspace"
+      ],
+      "files": {
+        "Cargo.toml": "7f4f5c3f13b997abc8116b2ea4e89f3c10891e49ade95e82ef61065527afda73",
+        "src/fixtures.rs": "fcb7964209ecfb1a08f61d9ecd6e21c6a15f32215fcb5da1a4799b07ad98b68c",
+        "src/lib.rs": "91bce65e394bd0ca76590e98052cd57e9a28fa2f0385525caabc818e0740258b"
+      }
+    },
+    {
       "name": "devmap-analyze",
       "origin": {
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-analyze",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "c2a294b07ef9269236d23ad3ab8f0d1d08c2cb90"
       },
       "omitted": [
         "tests/",
@@ -257,7 +283,7 @@
         "src/dead_tier.rs": "278dfcee270b4e426b8d41c992bf97efae885b3133243d90cbfccaec4389b01c",
         "src/graph_intel.rs": "1f5a9035b0d30201d8ea8cc9463e3f142b565b092db56f9204af0774f93e2612",
         "src/lib.rs": "d0f3029936e6f4c2d238cf3e232abfdbf6cb711b1c5ec7133eb4a662896780fa",
-        "src/liveness.rs": "d6f9d88ca2dc894100de14c2a3ee98a55e92f07f539c4806e3138058922c48a3",
+        "src/liveness.rs": "26026cef6b962e1c09239b95ced7c88c4915aa7689c3d271b5d289884413479b",
         "src/model.rs": "edf244ed86033a00506518da638616f4ea992dacf86053c03ad6deed4506c2ad",
         "src/pdg.rs": "9342ca003249216c754d6591df73a7ce8083ace99f0f072b554f1e48c557b45d",
         "src/pdgsrc.rs": "0c71d5d7619e287680f367665f1eaea2fc732dc097d82a2ac87f1c8731eca964",
@@ -273,7 +299,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-extract",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "c2a294b07ef9269236d23ad3ab8f0d1d08c2cb90"
       },
       "omitted": [
         "tests/",
@@ -328,10 +354,10 @@
       ],
       "files": {
         "Cargo.toml": "f801ea7af7520c59930b552a2cf7a8d25ed700b504f4c0dce3cfffdf5085c42c",
-        "build.rs": "b0714b359f5862b7cbe8b852a04b2402f85b65f1917f950d136fcca14ed0d5de",
+        "build.rs": "8bf18df2d7000dfb5e8a0bdff421b6d8f290be2cb9f35c13252e7fc3b0e61254",
         "src/agent_text.rs": "ee2b869ed4a768b3adda6816111e0fd1319a40afc1b8d986ca9e469b9d0ca901",
         "src/androidmanifest.rs": "cadc69ef58a9a5842929b72020c51141fd46f86f04e8f56f9a2c77d5b00e311d",
-        "src/cache.rs": "7b8b61657784c0ae6a8b823fb1e0e8786bdbdd2e2dd84efff0df6c1b8a9945c1",
+        "src/cache.rs": "30d1289c973c3e7031e871dba03b8a1f9524acbbd4f698a40504e4aa70ef0e18",
         "src/clonesig.rs": "fe6c8f9cdb25e8e481038568dc4b4a724ab6ca89dcb241e968b0ec6e6866a168",
         "src/cmacro.rs": "79e056c86016bbd1ac32142bd28b8dccb878688fc29953e5e59a2e7b2de05272",
         "src/deref.rs": "fc5297b11adfbbfcff8a184338467939eed2234fda0054c48407ddb0eb07fd73",
@@ -402,7 +428,7 @@
         "src/langimports/swift.rs": "7e7e09d2a5557f886724cd538e8a0abebc41a5292f4d3538f3e2ae5b56da538f",
         "src/languages.rs": "54d59dfec7c8bc468b13fcc540cb6d374000a3bcee93d046d5bb7e70d618eb90",
         "src/lean.rs": "9c1d668f89acfc7790b87f8ab46b60f80a646d849c3429427e84e56b594c94c0",
-        "src/lib.rs": "94f26af7f26c20896f7b0d4f84ff258ae25b1314d75f8441faff2e2e3a8c49af",
+        "src/lib.rs": "b6b6e56a334f600855a07c96075c5954cab495ecd5491f595be88f7012a94f9b",
         "src/literals.rs": "0819af8a5190d2643c32673b0dd11d203ffb75c13ab017f1d553a4b659e3c309",
         "src/markup.rs": "523018ecf091b703c6fa30f488d742c05957b641ab35919c97036c6a38e074a2",
         "src/model.rs": "c8302d96393b76d7aedff388dd36e52398f4c00cb389e35b0e356ad1d1c72d0b",
@@ -429,7 +455,7 @@
         "src/treesitter/calls.rs": "075b0d6dff6d58d5d31f9137d68bd5e28d61ea59170b00c0d39afb1d6ca4a653",
         "src/treesitter/cfamily.rs": "5a4fff72910de346f53add6393cde4a5578c32a9175101c9c62ece67331d61cf",
         "src/treesitter/cfg_copies.rs": "a51d769a131c21da6db711199b2c963314ad0b5ed6101e448a266292ffb130f6",
-        "src/treesitter/entry.rs": "d15f85c9f572d701b0cf056ec069ea1d42aa1e738c817204e58377d8f3ff7eff",
+        "src/treesitter/entry.rs": "287d6c1665ede29b0bf308b997b5827a923aba683ba23e21fcbab6e72c085972",
         "src/treesitter/extract_node.rs": "132ffe4e3cc835f8275ac3f3201b543e24c0f5a6f051972785e00ce8d984feca",
         "src/treesitter/java_facts.rs": "e2324e98e113643085ccf94e7a251528f43036cc979fefa9d1c1fb8919bc46aa",
         "src/treesitter/lang_helpers.rs": "59f9ed3699dbfb459be405e973552efd1e6f8949d07c4ab5b24c1a46f04e0fe9",
@@ -440,7 +466,7 @@
         "src/treesitter/scope_locals.rs": "444f81786973796e998e219d180f9efd35df9bde34377eccf3b71e97d0669668",
         "src/treesitter/tests.rs": "4b7b1120ea45c83539b5fb899528b1925ea741bae58930f7f62cb7e106059e99",
         "src/treesitter/walk.rs": "dcc9970606a1262b78afe9d8e752d50fa0d1d286d4102c1d7553da2ae59eacfe",
-        "src/treesitter.rs": "d8b8f7bba451abe486af10c305463ca3273d835fc2d7c78abca5eedf07c58e5c",
+        "src/treesitter.rs": "3ff5a0ab66f9e609b492af412066ff056f788c4245a22b4faa5a0fc6361177d0",
         "src/tsconfig.rs": "0d3cf409289df7cdd24549d343b6dc13d2153ce5f3f596088fa07f737513633e",
         "src/wiring.rs": "c60d12f6e070b64159ffde44d72d9c07d685ea8066af281ee7e4a644890bac49",
         "src/workspaces.rs": "174449981a4422638e2170efe37ddd4d00e765cd35776fc88dc263b03fa18a46"
@@ -452,7 +478,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-query",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "c2a294b07ef9269236d23ad3ab8f0d1d08c2cb90"
       },
       "omitted": [
         "tests/",
@@ -579,7 +605,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-resolve",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "c2a294b07ef9269236d23ad3ab8f0d1d08c2cb90"
       },
       "omitted": [
         "tests/",
@@ -601,7 +627,7 @@
         "src/builtins.rs": "77213866c1fbe163267cc6f9cb419bd72f95203330aa4deb312e6a5ad94b036b",
         "src/importpath.rs": "a8b321ac351589dcfe0413abdbe967fb85a98b59b8aaf1f39a6643d77f1b0c99",
         "src/lib.rs": "f955dc6e843be8d25865489b56279bc86457ffb503c086c8cd155d37de5afc8b",
-        "src/lsp.rs": "7d461f9239c31eb124fe3dfb7f843b45b5521162efcff84af65757c0857ad765",
+        "src/lsp.rs": "af1e2947cd5d90a6bac26802e7be6a6e557cb3b43ac6377ba7d81cbf8dd14947",
         "src/model.rs": "2cba134a03a161a01e1816cef3db28686e9359c4552b4aeceef3b36360d172ed",
         "src/resolver/candidates.rs": "d2c714a7b28f559dadb692b29a4c1a116b965ff9dd5e4654271d5cb1f262e552",
         "src/resolver/cpp_using.rs": "eeefa0b7fd9075608e14cf8f6a651aee36ac5e5825156377003efdc04298deec",
@@ -644,7 +670,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-store",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "c2a294b07ef9269236d23ad3ab8f0d1d08c2cb90"
       },
       "omitted": [
         "tests/",
@@ -704,12 +730,39 @@
       }
     },
     {
+      "name": "devmap-wire-budget",
+      "origin": {
+        "repo": "devcouncil",
+        "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
+        "path": "rust/devmap-wire-budget",
+        "commit": "c4edc4429d98677c7800053e700c50241121c79c"
+      },
+      "omitted": [
+        "tests/",
+        "[dev-dependencies]"
+      ],
+      "rewrites": [
+        "package.version = \"0.2.5\"",
+        "package.edition = \"2021\"",
+        "package.rust-version = \"1.100\"",
+        "package.authors = [\"DevCouncil Team\"]",
+        "package.license = \"MIT OR Apache-2.0\"",
+        "package.repository = \"https://github.com/bharathvbcr/DevCouncil\"",
+        "inlined [lints] from the workspace",
+        "dependencies.serde_json from the workspace"
+      ],
+      "files": {
+        "Cargo.toml": "c76f101c5c001d44ff3c200be17bf9da760b92085520e19ff13cfdd37620a4d7",
+        "src/lib.rs": "36381984c4ddd16a2c4589f7d4bf4d6afedd9709048efcfcad298c188ed498a8"
+      }
+    },
+    {
       "name": "markdev-highlight",
       "origin": {
         "repo": "markdev",
         "root_env": "GITPULSE_MARKDEV_ROOT",
         "path": "core/crates/markdev-highlight",
-        "commit": "793f4208984453ecdffd07e99be8a3477bf97191"
+        "commit": "039c60d0ad52b380fe24e6e1e10ace3cd73c3b5b"
       },
       "omitted": [
         "tests/",
@@ -723,8 +776,8 @@
         "dependencies.serde from the workspace"
       ],
       "files": {
-        "Cargo.toml": "621ff66ae6b1b6b8a7bdd9d80c01d068b41f11acbfaa3eebc33ffe69f8f9aba7",
-        "src/lib.rs": "280229e609fd6d6001c7fa5b268fc1beee0f3d28479188cda827027daedb1e4e"
+        "Cargo.toml": "cf883a3e3d0f3c2130beaa5428c226ef4df3821f7ae4f9a34a43a622d543c141",
+        "src/lib.rs": "b9f16edbd3c9da364911f35d1eb35a752e907346956b7f62c0054cd028cc2538"
       }
     },
     {
@@ -733,7 +786,7 @@
         "repo": "markdev",
         "root_env": "GITPULSE_MARKDEV_ROOT",
         "path": "core/crates/markdev-html",
-        "commit": "793f4208984453ecdffd07e99be8a3477bf97191"
+        "commit": "3e8c192e44a997dcd7430dfa7b638dd42f42b76d"
       },
       "omitted": [
         "tests/",
@@ -749,9 +802,18 @@
         "dependencies.serde_json from the workspace"
       ],
       "files": {
-        "Cargo.toml": "3327365dc2865967ec6737983ab055766dcdde6cc10d7c8c83dc6bbbae960882",
-        "src/lib.rs": "9602d00c3bb2fe939be53bdbd9ffacc7fe4e5de2bc2aea9ef3a400296766ccfa",
-        "src/site.rs": "b4f43c11e5d7b48d1750616b5bee727efa22bb6fd38518ab0a6d713f240a14eb"
+        "Cargo.toml": "5de99d9c7c1e7cd50ad7304b14e6243411348c7244e11c95f09909c1a5302add",
+        "src/lib.rs": "799f1c8f9c741c1a8d9ecab614acc643857a3cb115aadfe28264ca9003fa035c",
+        "src/mermaid/class_diagram.rs": "3848315ef8b14d7efc8703bd788fd2cad93199ab3849107bf2f98b2b69925427",
+        "src/mermaid/er.rs": "915adab5bebeaa72012df6a6b19ba8758576257d50a79fab9df6884daedbd31b",
+        "src/mermaid/flowchart.rs": "05f6a97c712cb4d6b1c0eb9f672482d2d96a03598b50052334e9625e80abdbee",
+        "src/mermaid/gantt.rs": "73c84bf12db43e5ba9af8160421d615353a301eb78f350707039c63f37d34d2a",
+        "src/mermaid/mod.rs": "c15b3d0eeda38c824fc27882eed358758d41dbdeb0ee9d25ef07ba474a3b5d0b",
+        "src/mermaid/sanitizer.rs": "ff4233ec1da6fb8d9d764107cb8558f69c10c0bfa58aa623646359344a43805c",
+        "src/mermaid/sequence.rs": "4e1c9ee5947c289341d13d83d1b8b350dabb102bec55aec6df62c11b68652a00",
+        "src/mermaid/state.rs": "2e5a2080fb890eedfb71ac7624483ef4e6ae2f93674ca7870afe0b402436745f",
+        "src/mermaid/svg.rs": "37137905347974125faf7dc941047faef13cbe0578f23f9fcb23b4296fb5130d",
+        "src/site.rs": "468372d43e59c77d4ce9fbdcfa31a24f136c93a5ea9cd614acf0657ba9c5d5fa"
       }
     },
     {
@@ -760,7 +822,7 @@
         "repo": "markdev",
         "root_env": "GITPULSE_MARKDEV_ROOT",
         "path": "core/crates/markdev-md",
-        "commit": "793f4208984453ecdffd07e99be8a3477bf97191"
+        "commit": "3e8c192e44a997dcd7430dfa7b638dd42f42b76d"
       },
       "omitted": [
         "tests/",
@@ -776,11 +838,12 @@
       ],
       "files": {
         "Cargo.toml": "2b66327da3cf5abe05b25eb9e55a7a8153e64f54bfbb0826115a44a4ac2bb842",
-        "src/incremental.rs": "251b970ea10a3fdc48e8d0441f63ec520fb89e926ab4ca10e03ded557b62e844",
-        "src/lib.rs": "a8bcb15dc849b99c94a6489823ba7e575f4971cdb08b76970a286b97420b9abc",
+        "src/extensions.rs": "742ba0c83ab83e91cc0db6225b8247c6def0a19ee67dffebbed11411ba5b0003",
+        "src/incremental.rs": "cd60976793624cc5f9643eba253e12211316ff73cb80389a5b3140100fd09f62",
+        "src/lib.rs": "397c1124a87ca44e10c0fc9ce838092feb286590a18d0d4f5100a05e5b0d6fb4",
         "src/model.rs": "6cf7171fa501a491155898c373d28d27c4969422f83445d69aade44df9dfdf1c",
-        "src/obsidian.rs": "995642d74f88f159c34fb102dacd28389f2e6220f9d02f0d776c055dc342f755",
-        "src/parse.rs": "45b0c73b5a07dec35b16cc23b79eb95309abf9d5b621f2683ef120dacac43026"
+        "src/obsidian.rs": "972fdefc32ca324499ddd93540f551a22319b9b994d5ef8d0c5c37afcad44e86",
+        "src/parse.rs": "eaf53dd7511025b40c14c35a4563ceeff550ab657b41dce113b6cf4b6cc4b8f5"
       }
     },
     {

@@ -344,6 +344,12 @@ fn j01_a_deferred_resume_keeps_its_cursor_and_is_read_next_pass() {
         })
         .collect();
     with_roots(Some(claude.path()), Some(codex.path()), || pair.pass());
+    // Clear saved parser_state so this test exercises the fallback prefix-replay
+    // budget deferral path (legacy cursors without parser_state).
+    rusqlite::Connection::open(ledger::ledger_path(&w1))
+        .unwrap()
+        .execute("UPDATE transcript_cursors SET parser_state = NULL", [])
+        .unwrap();
     let before: Vec<Option<u64>> = paths.iter().map(|p| offset_of(&pair, p)).collect();
     assert!(before.iter().all(|o| o.is_some()), "{before:?}");
     for path in &paths {

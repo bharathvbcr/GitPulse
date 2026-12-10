@@ -127,6 +127,7 @@
   import SessionAlertSettings from "./SessionAlertSettings.svelte";
   import AgentDefaultsSettings from "./AgentDefaultsSettings.svelte";
   import IsolationSettingsSection from "./IsolationSettingsSection.svelte";
+  import TurnCheckpointSettings from "./TurnCheckpointSettings.svelte";
   import LappiSettings from "./LappiSettings.svelte";
   import HostLoadSetting from "./HostLoadSetting.svelte";
   import IdleMemorySetting from "./IdleMemorySetting.svelte";
@@ -144,12 +145,14 @@
   import { DEFAULT_TERMINAL_SESSIONS, MAX_TERMINAL_SESSIONS } from "../terminal/sessionLimit";
   import KeepTerminalsSetting from "./KeepTerminalsSetting.svelte";
   import AgentShellReadsSetting from "./AgentShellReadsSetting.svelte";
+  import TurnCheckpointsSetting from "./TurnCheckpointsSetting.svelte";
   import AgentSettingSourcesSetting from "./AgentSettingSourcesSetting.svelte";
   import AgentModelSettings from "./AgentModelSettings.svelte";
   import GlobalCleaner from "./GlobalCleaner.svelte";
   import HygieneDefaultsPanel from "./HygieneDefaultsPanel.svelte";
   import KeybindingsSettings from "./KeybindingsSettings.svelte";
   import CustomLaunchersEditor from "./settings/CustomLaunchersEditor.svelte";
+  import AuditExportCard from "./settings/AuditExportCard.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
 
   const loadWorkspaceImporter = () => import("./settings/WorkspaceImportModal.svelte");
@@ -1558,7 +1561,7 @@
                   <div data-setting="github-avatars" hidden={!shown("github-avatars")}>
                     <SettingToggle
                       label="Show GitHub profile pictures"
-                      description="On by default. When a repository has a GitHub remote, Waylode asks GitHub through the GitHub CLI which account each commit email belongs to, and loads profile pictures from avatars.githubusercontent.com. Commits made with a GitHub noreply address load their picture directly from there. Off shows initials only and makes no requests."
+                      description="Off by default. When on and a repository has a GitHub remote, Waylode asks GitHub through the GitHub CLI which account each commit email belongs to and fetches profile pictures from avatars.githubusercontent.com through a bounded Rust loader into local blob URLs. Off shows initials only and makes no requests."
                       ariaLabel="Show GitHub profile pictures for commit authors"
                       checked={$interfaceStore.showGithubAvatars}
                       onchange={(next) => interfaceStore.setShowGithubAvatars(next)}
@@ -1685,7 +1688,7 @@
                   <div data-setting="auto-github-alerts" hidden={!shown("auto-github-alerts")}>
                     <SettingToggle
                       label="Check GitHub alerts on launch"
-                      description="On by default. When a repository opens, Waylode uses the GitHub CLI, its credentials, and the network to fetch Dependabot and code scanning alerts. Critical and high findings raise a warning. A check that did not run is listed in Health, never toasted as an all-clear."
+                      description="Off by default. When on, opening a repository uses the GitHub CLI, its credentials, and the network to fetch Dependabot and code scanning alerts. Critical and high findings raise a warning. A check that did not run is listed in Health, never toasted as an all-clear."
                       ariaLabel="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"
                       checked={$interfaceStore.autoScanGithubAlerts}
                       onchange={(next) => interfaceStore.setAutoScanGithubAlerts(next)}
@@ -1724,6 +1727,18 @@
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-isolation"])}>
                   <div data-setting="agent-isolation" hidden={!shown("agent-isolation")}>
                     <IsolationSettingsSection
+                      active={isOpen && activeSection === "agents"}
+                      repoPath={$repoStore.currentPath}
+                    />
+                  </div>
+                </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["turn-checkpoints", "turn-checkpoint-policy"])}>
+                  <h3 class="gp-label">Turn checkpoints</h3>
+                  <div data-setting="turn-checkpoints" hidden={!shown("turn-checkpoints")}>
+                    <TurnCheckpointsSetting active={isOpen && activeSection === "agents"} />
+                  </div>
+                  <div data-setting="turn-checkpoint-policy" hidden={!shown("turn-checkpoint-policy")}>
+                    <TurnCheckpointSettings
                       active={isOpen && activeSection === "agents"}
                       repoPath={$repoStore.currentPath}
                     />
@@ -1796,7 +1811,7 @@
                     <CustomLaunchersEditor active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "crash-reports"])}>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "audit-export", "crash-reports"])}>
                   <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
                     <div>
                       <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
@@ -1816,6 +1831,9 @@
                   </div>
                   <div data-setting="diagnostics-bundle" hidden={!shown("diagnostics-bundle")}>
                     <DiagnosticsBundleCard />
+                  </div>
+                  <div data-setting="audit-export" hidden={!shown("audit-export")}>
+                    <AuditExportCard />
                   </div>
                   <div data-setting="crash-reports" hidden={!shown("crash-reports")}>
                     <SettingToggle
@@ -2131,15 +2149,24 @@
               {:else if entry.id === "updates"}
                 <section
                   class="gp-card p-4 flex flex-col gap-2"
-                  hidden={!any(["update-check", "update-betas", "update-now"])}
+                  hidden={!any(["offline-mode", "update-check", "update-betas", "update-now"])}
                 >
                   <div class="flex flex-wrap items-center justify-between gap-2">
-                    <h3 class="gp-label">Releases</h3>
+                    <h3 class="gp-label">Releases &amp; Network</h3>
                     <div class="flex items-center gap-2 text-micro text-textMuted">
                       <span class="font-mono text-textPrimary" data-installed-version>v{APP_VERSION}</span>
                       <span class="px-1.5 py-0.5 rounded bg-surfaceHover capitalize">{installedBuildChannel}</span>
                       <span>Last checked: {lastCheckedLabel}</span>
                     </div>
+                  </div>
+                  <div data-setting="offline-mode" hidden={!shown("offline-mode")}>
+                    <SettingToggle
+                      label="Offline mode"
+                      description="Off by default (can also be forced at startup with WAYLODE_OFFLINE=1). When on, all outbound non-loopback network requests (GitHub CLI, forge APIs, remote relays, update checks, and remote images) fail fast without leaving your machine. Local loopback connections (127.0.0.1 / ::1) remain allowed."
+                      ariaLabel="Enable global offline mode to block outbound network requests"
+                      checked={$interfaceStore.offlineMode}
+                      onchange={(next) => interfaceStore.setOfflineMode(next)}
+                    />
                   </div>
                   <div data-setting="update-check" hidden={!shown("update-check")}>
                     <SettingToggle

@@ -1648,4 +1648,22 @@ mod tests {
         );
         assert!(out["related_tests"]["available"].is_boolean(), "{out}");
     }
+
+    #[test]
+    fn devmap_dependencies_reports_target_must_not_be_blank() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        for blank in ["", "   "] {
+            let out = ask(
+                "devmap_dependencies",
+                json!({ "repo_path": root, "target": blank }),
+            );
+            assert_eq!(out["available"], false, "{out}");
+            assert_eq!(
+                out["reason"],
+                json!("target must not be blank"),
+                "blank target {blank:?} must report target label: {out}"
+            );
+        }
+    }
 }

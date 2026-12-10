@@ -32,7 +32,7 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   # Keep in lockstep with ci.yml / coverage.yml / test-parallel.yml so preflight
   # tests the exact devmap and manvi commits CI verifies.
-  DEVMAP_REV: 50c59247868fa3ffa0a9958ffefe97ce8e29e918
+  DEVMAP_REV: c2a294b07ef9269236d23ad3ab8f0d1d08c2cb90
   MANVI_REV: 1b32e25ad3fdc3a9ceb7100a345b0fa885d6526f
 
 jobs:
@@ -74,7 +74,7 @@ jobs:
       # dependency, so a wrong version or a missing changelog section stops the
       # run in seconds, before any build or test job has started.
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -97,29 +97,48 @@ jobs:
       - name: Changelog Has Notes For This Tag
         run: bun run release:notes -- --tag "$RELEASE_TAG"
 
-  # Every repository gate and the full test suites, on the tagged commit. This
-  # job runs beside the platform builds, not in front of them: nothing it checks
-  # is an input to a build, the build jobs hold no token and can write nowhere,
-  # and `prepare`, the first job that can write to the release, needs this job.
-  # So a failure here still stops the release before anything is uploaded; what
-  # it no longer does is hold the builds back. In release run 47635513607 this
-  # work took 86 minutes and the macOS build 189, one after the other.
-  tests:
-    name: Pre-flight Tests
+  # Fail fast before any build or sharded test job starts if the tagged commit
+  # lacks green push runs for ci.yml, coverage.yml, and e2e-desktop.yml.
+  # Read-only: holds no write token and creates no draft.
+  ci-provenance:
+    name: Verify CI & E2E Provenance
     needs: [preflight]
     runs-on: ubuntu-latest
-    # Measured while these steps were part of preflight: 99m57s in run
-    # 47562712800 (2026-12-05), with the Rust Unit & Integration Tests step at
-    # 68m38s, and 85m48s in run 47635513607 (2026-12-06), with that step at
-    # 66m18s. 120 minutes left 17% headroom over the slower run; 180 leaves 80%.
-    # The limit is a ceiling, not a target.
-    timeout-minutes: 180
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_REPO: ${{ github.repository }}
+      RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
     steps:
-      # Checked out by tag name, exactly as these steps were when they were part
-      # of preflight, and then compared with the commit preflight identified, so
-      # a tag moved in between stops the job. (Checking out the commit output
-      # itself reads as an untrusted checkout to CodeQL's cache-poisoning query,
-      # the rule of alert 269; what runs here is what preflight ran before.)
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Require Green CI, Coverage, And Desktop E2E
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/release-state.mjs ready
+
+  # Fast frontend checks and repository contract gates on the tagged commit,
+  # running in parallel with the sharded Rust tests and platform builds once
+  # ci-provenance passes. Holds no token and can write nowhere.
+  tests-frontend:
+    name: Pre-flight Tests (Frontend & Contracts)
+    needs: [preflight, ci-provenance]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # Checked out by tag name and then compared with the commit preflight
+      # identified, so a tag moved in between stops the job.
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -142,6 +161,303 @@ jobs:
 
       # Bun installs and runs the package scripts; Vitest, Vite and
       # svelte-check still execute on Node through their own shebangs.
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Save Bun cache
+        if: ${{ github.event_name == 'push' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+
+      # Hosted runners build the embedded reader; validate the vendored schema
+      # before the Rust jobs build the pinned external devmap CLI.
+      - name: Vendored Schema Gate
+        run: bun run check:vendor-schema -- --allow-missing-cli
+
+      - name: Vendored Crates Unedited
+        run: bun run check:vendor-edits
+
+      - name: IPC Command Contract Gate
+        run: bun run check:ipc
+
+      - name: IPC Wire Type Contract Gate
+        run: bun run check:types
+
+      - name: Brand Assets Parity Check
+        run: bun run check:brand-assets
+
+      - name: Design Lint Gate
+        run: bun run design:gate
+
+      # Repeat local build checks on the tag; ci-provenance and prepare also require
+      # successful cross-platform CI, coverage, and desktop E2E runs for this commit.
+      - name: Frontend Svelte Check
+        run: bun run check
+
+      - name: Frontend Unit Tests (Vitest)
+        run: bun run test
+
+      - name: Frontend Timezone & DST Tests (Vitest)
+        run: bun run test:tz
+
+      - name: Frontend Vite Build
+        run: bun run build
+
+  # Sharded Linux Rust tests on the tagged commit, matching ci.yml's 3-shard
+  # nextest partitioning (`--profile ci` keeps `test-threads = 1` so sidecar
+  # and shebang fixtures do not starve on shared runners).
+  tests-rust:
+    name: Pre-flight Tests (Rust, shard ${{ matrix.shard }}/3)
+    needs: [preflight, ci-provenance]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Confirm Checkout Is The Preflight Commit
+        env:
+          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          echo "Preflight commit : $PREFLIGHT_COMMIT"
+          echo "Checked out      : $head"
+          if [ "$head" != "$PREFLIGHT_COMMIT" ]; then
+            echo "::error::The tag moved after preflight — refusing to test a different commit."
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install System Dependencies (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config xvfb xauth dbus-x11
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            src-tauri
+            crates/waylode-worktree
+            crates/waylode-gate-proxy
+            src-tauri/crates/waylode-vt
+            src-tauri/crates/waylode-protocol
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          shared-key: release-tests-${{ runner.os }}
+          # A manual dispatch runs in the default branch's cache scope while building
+          # a tagged commit; only a tag push (cache scoped to its own ref) may save.
+          save-if: ${{ github.event_name == 'push' }}
+          cache-on-failure: true
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-nextest@0.9.150
+
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Frontend Vite Build
+        run: bun run build
+
+      # The worktree-overlay and agent-bus radar tests drive the real `devmap`
+      # CLI; build from the pinned DEVMAP_REV and verify schema parity before
+      # running the Rust suite.
+      - name: Cache devmap
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/devmap
+          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Install devmap
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/devmap"
+          if [ ! -x "$root/bin/devmap" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root"
+          fi
+          echo "$root/bin" >> "$GITHUB_PATH"
+          "$root/bin/devmap" --version
+
+      - name: Installed devmap matches the vendored schema
+        run: bun run check:vendor-schema
+
+      - name: Keep the verified devmap build
+        if: ${{ github.event_name == 'push' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/devmap
+          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      # The File Explorer content-search integration tests drive the real
+      # `dcgrep` CLI, built from DevCouncil at DEVMAP_REV and cached on that SHA.
+      - name: Cache dcgrep
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/dcgrep
+          key: dcgrep-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Install dcgrep
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/dcgrep"
+          if [ ! -x "$root/bin/dcgrep" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" dc-grep --locked --root "$root"
+          fi
+          echo "$root/bin" >> "$GITHUB_PATH"
+          "$root/bin/dcgrep" health
+
+      - name: Keep the verified dcgrep build
+        if: ${{ github.event_name == 'push' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/dcgrep
+          key: dcgrep-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      # Two lib tests drive a real `manvi` under its default gate; build from
+      # pinned MANVI_REV (reusing ci.yml's cache key) so the tag-time shards do
+      # not fail with "No MANVI harness is installed".
+      - name: Cache manvi
+        id: manvi-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/manvi
+          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
+
+      - name: Check out Manvi at MANVI_REV
+        if: ${{ steps.manvi-cache.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/manvi-src/Manvi"
+          git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
+          git -C "$src" checkout --quiet "$MANVI_REV"
+
+      - name: Setup Go for Manvi
+        if: ${{ steps.manvi-cache.outputs.cache-hit != 'true' }}
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
+          cache: false
+
+      - name: Install manvi
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/manvi"
+          exe=manvi
+          if [ ! -x "$root/bin/$exe" ]; then
+            src="$RUNNER_TEMP/manvi-src/Manvi"
+            bash "$src/scripts/fetch-modules.sh"
+            CGO_ENABLED=0 go -C "$src/manvi" build -trimpath -o "$root/bin/$exe" ./cmd/manvi
+          fi
+          echo "$root/bin" >> "$GITHUB_PATH"
+          "$root/bin/$exe" --version
+
+      - name: Keep the manvi build
+        if: ${{ github.event_name == 'push' && steps.manvi-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/manvi
+          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
+
+      - name: Rust Unit & Integration Tests (nextest shard)
+        shell: bash
+        run: xvfb-run -a dbus-run-session -- cargo nextest run --manifest-path src-tauri/Cargo.toml --locked --profile ci --no-fail-fast --partition hash:${{ matrix.shard }}/3
+
+      - name: Upload this shard's report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-junit-linux-shard-${{ matrix.shard }}
+          path: src-tauri/target/nextest/ci/junit.xml
+          if-no-files-found: error
+          retention-days: 7
+
+  # Rust lint, companion crate suites, doctests, and the unpartitioned nextest
+  # list used by tests-complete to prove every listed test ran exactly once.
+  tests-rust-extras:
+    name: Pre-flight Tests (Rust lint, companion crates, doctests & list)
+    needs: [preflight, ci-provenance]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Confirm Checkout Is The Preflight Commit
+        env:
+          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          echo "Preflight commit : $PREFLIGHT_COMMIT"
+          echo "Checked out      : $head"
+          if [ "$head" != "$PREFLIGHT_COMMIT" ]; then
+            echo "::error::The tag moved after preflight — refusing to test a different commit."
+            exit 1
+          fi
+
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
@@ -175,49 +491,31 @@ jobs:
             crates/waylode-worktree
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
+            src-tauri/crates/waylode-protocol
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
-          # A manual dispatch runs in the default branch's cache scope while building
-          # a tagged commit; only a tag push (cache scoped to its own ref) may save.
+          shared-key: release-tests-${{ runner.os }}
           save-if: ${{ github.event_name == 'push' }}
           cache-on-failure: true
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-nextest@0.9.150
+
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile
 
-      # Hosted runners build the embedded reader; validate the vendored schema
-      # before building the pinned external devmap CLI below.
-      - name: Vendored Schema Gate
-        run: bun run check:vendor-schema -- --allow-missing-cli
-
-      - name: Vendored Crates Unedited
-        run: bun run check:vendor-edits
-
-      - name: IPC Command Contract Gate
-        run: bun run check:ipc
-
-      - name: IPC Wire Type Contract Gate
-        run: bun run check:types
-
-      - name: Brand Assets Parity Check
-        run: bun run check:brand-assets
-
-      # Repeat local build checks on the tag; prepare also requires successful
-      # cross-platform CI and coverage runs for this exact commit.
-      - name: Frontend Svelte Check
-        run: bun run check
-
-      - name: Frontend Unit Tests (Vitest)
-        run: bun run test
-
-      - name: Frontend Timezone & DST Tests (Vitest)
-        run: bun run test:tz
-
       - name: Frontend Vite Build
         run: bun run build
 
-      # The worktree-overlay and agent-bus radar tests drive the real `devmap`
-      # CLI; build from the pinned DEVMAP_REV and verify schema parity before
-      # running the Rust suite.
       - name: Cache devmap
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -246,49 +544,6 @@ jobs:
         with:
           path: ~/.cache/gitpulse-ci/devmap
           key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
-
-      # Two lib tests drive a real `manvi` under its default gate; build from
-      # pinned MANVI_REV (reusing ci.yml's cache key) so preflight does not fail
-      # with "No MANVI harness is installed".
-      - name: Check out Manvi at MANVI_REV
-        shell: bash
-        run: |
-          set -euo pipefail
-          src="$RUNNER_TEMP/manvi-src/Manvi"
-          git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
-          git -C "$src" checkout --quiet "$MANVI_REV"
-
-      - name: Setup Go for Manvi
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
-          cache: false
-
-      - name: Cache manvi
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
-
-      - name: Install manvi
-        shell: bash
-        run: |
-          set -euo pipefail
-          root="$HOME/.cache/gitpulse-ci/manvi"
-          exe=manvi
-          if [ ! -x "$root/bin/$exe" ]; then
-            src="$RUNNER_TEMP/manvi-src/Manvi"
-            bash "$src/scripts/fetch-modules.sh"
-            CGO_ENABLED=0 go -C "$src/manvi" build -trimpath -o "$root/bin/$exe" ./cmd/manvi
-          fi
-          echo "$root/bin" >> "$GITHUB_PATH"
-          "$root/bin/$exe" --version
-
-      - name: Keep the manvi build
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
 
       - name: Rust Cargo Format Check
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
@@ -323,20 +578,85 @@ jobs:
       - name: Terminal State Crate Tests
         run: cargo test --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --no-fail-fast -- --test-threads=1
 
-      - name: Rust Unit & Integration Tests
-        # Match ci.yml: --locked refuses a lockfile the tree would rewrite,
-        # --no-fail-fast reports every failing binary rather than stopping at
-        # the first, --nocapture keeps panic text on the job log, and
-        # --test-threads=1 keeps sidecar hello and shebang fixtures inside
-        # their deadlines. Four-way fan-out still starves them locally.
-        run: xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --nocapture --test-threads=1
+      - name: Protocol Crate Format Check
+        run: cargo fmt --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml -- --check
+
+      - name: Protocol Crate Clippy
+        run: cargo clippy --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --locked --all-targets -- -D warnings
+
+      - name: Protocol Crate Tests
+        run: cargo test --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
+      - name: Rust Doctests
+        run: xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --doc -- --test-threads=1
+
+      - name: List the whole Rust suite
+        shell: bash
+        run: cargo nextest list --manifest-path src-tauri/Cargo.toml --locked --message-format json > nextest-list.json
+
+      - name: Upload the suite list
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-nextest-list-linux
+          path: nextest-list.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # Completeness gate for the sharded tag-time tests: fails unless the 3 Rust
+  # shards between them ran every listed test exactly once. Carries no job-level
+  # `if` so a skipped gate can never appear green.
+  tests-complete:
+    name: Pre-flight Tests (All Shards Complete)
+    needs: [preflight, ci-provenance, tests-frontend, tests-rust, tests-rust-extras]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Confirm Checkout Is The Preflight Commit
+        env:
+          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          echo "Preflight commit : $PREFLIGHT_COMMIT"
+          echo "Checked out      : $head"
+          if [ "$head" != "$PREFLIGHT_COMMIT" ]; then
+            echo "::error::The tag moved after preflight — refusing to verify a different commit."
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Download the Linux suite list
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-nextest-list-linux
+          path: shards/list-linux
+
+      - name: Download the shard reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-junit-linux-shard-*
+          path: shards
+
+      - name: Every listed Linux test ran in exactly one shard
+        run: node scripts/check-shard-coverage.mjs --list shards/list-linux/nextest-list.json --shards 3 shards/release-junit-linux-shard-1/junit.xml shards/release-junit-linux-shard-2/junit.xml shards/release-junit-linux-shard-3/junit.xml
 
   prepare:
     name: Prepare Verified Draft
-    # The first job that can write to the release. It waits for the tests, and it
-    # is what every later write job needs, so nothing reaches the draft from a
-    # commit whose tests failed.
-    needs: [preflight, tests]
+    # The first job that can write to the release. It waits for ci-provenance and
+    # the sharded test completeness gate, and it is what every later write job
+    # needs, so nothing reaches the draft from a commit whose tests or E2E failed.
+    needs: [preflight, ci-provenance, tests-complete]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -352,7 +672,7 @@ jobs:
         with:
           ref: ${{ needs.preflight.outputs.commit }}
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
       - name: Require Green CI And Prepare The Draft
@@ -365,11 +685,10 @@ jobs:
     name: Build (${{ matrix.platform }})
     permissions:
       contents: read
-    # Starts as soon as the tag is identified, beside the tests. It needs
-    # neither them nor the draft: it holds no token, reads only the tagged
-    # commit, and leaves its installers as workflow artifacts. `publish` is
-    # the job that needs both this one and the tests.
-    needs: [preflight]
+    # Starts as soon as preflight and ci-provenance pass, beside the sharded tests.
+    # It holds no token, reads only the tagged commit, and leaves its installers
+    # as workflow artifacts. `publish` waits for both this one and tests-complete.
+    needs: [preflight, ci-provenance]
     strategy:
       fail-fast: false
       matrix:
@@ -383,15 +702,6 @@ jobs:
             args: ''
             limit: 90
           - platform: 'ubuntu-22.04-arm'
-            args: ''
-            limit: 90
-          - platform: 'windows-latest'
-            args: ''
-            limit: 90
-          # Native arm64 runner, not a cross build: libsqlite3-sys's bundled
-          # C build does not cross-compile to MSVC from another host. The
-          # ci.yml arm-bundle job proves both ARM legs on demand.
-          - platform: 'windows-11-arm'
             args: ''
             limit: 90
 
@@ -419,7 +729,7 @@ jobs:
       # tauri-action finds bun.lock and runs `bun tauri`, i.e. the package.json
       # tauri script; that script and the tauri CLI it starts run on Node.
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -447,8 +757,23 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
           cache-on-failure: true
 
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Save Bun cache
+        if: ${{ github.event_name == 'push' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
 
       - name: Resolve Target Triple And Sidecar Config
         id: sidecar_config
@@ -640,13 +965,6 @@ jobs:
         shell: bash
         run: node scripts/check-ptyd-release.mjs --binary src-tauri/target/release/waylode-ptyd
 
-      # Confirm the embedded RT_MANIFEST in waylode.exe carries Common Controls v6,
-      # asInvoker UAC, Windows 10/11 compatibility, and longPathAware.
-      - name: Verify Windows Manifest (waylode.exe)
-        if: ${{ startsWith(matrix.platform, 'windows-') }}
-        shell: bash
-        run: node scripts/check-windows-manifest.mjs --binary src-tauri/target/release/waylode.exe
-
       - name: Stage Release Installers
         shell: bash
         env:
@@ -683,6 +1001,277 @@ jobs:
           # have to be re-run as well.
           retention-days: 7
 
+  # Windows legs are split from the Linux matrix so ONLY Windows signing legs
+  # receive `id-token: write` for GitHub OIDC federation to Azure Trusted
+  # Signing (no .pfx or long-lived private key is stored in GitHub Secrets),
+  # and they wait for `tests-complete` so signing credentials are never used on an
+  # untested commit.
+  windows-release:
+    name: Build (${{ matrix.platform }})
+    permissions:
+      contents: read
+      id-token: write
+    needs: [preflight, ci-provenance, tests-complete]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: 'windows-latest'
+            arch: 'x64'
+            args: ''
+            limit: 90
+          # Native arm64 runner, not a cross build: libsqlite3-sys's bundled
+          # C build does not cross-compile to MSVC from another host. The
+          # ci.yml arm-bundle job proves both ARM legs on demand.
+          - platform: 'windows-11-arm'
+            arch: 'arm64'
+            args: ''
+            limit: 90
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: ${{ matrix.limit }}
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          # A manual dispatch runs in the default branch's cache scope while building
+          # a tagged commit; only a tag push (cache scoped to its own ref) may save.
+          save-if: ${{ github.event_name == 'push' }}
+          cache-on-failure: true
+
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Save Bun cache
+        if: ${{ github.event_name == 'push' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+
+      - name: Bundle Targets For This Version
+        id: bundle_args
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          args="$(node scripts/check-release-assets.mjs --bundle-args "$PLATFORM")"
+          cargo_args="$(node scripts/check-release-assets.mjs --cargo-args "$PLATFORM")"
+          echo "Extra tauri build args for $PLATFORM: ${args:-(none)}"
+          echo "Extra cargo build args for $PLATFORM: ${cargo_args:-(none)}"
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+          echo "cargo_args=$cargo_args" >> "$GITHUB_OUTPUT"
+
+      - name: Azure OIDC Login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Configure Azure Trusted Signing
+        shell: pwsh
+        env:
+          RUNNER_ARCH_DIR: ${{ matrix.arch }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT || vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT_NAME: ${{ secrets.AZURE_SIGNING_ACCOUNT_NAME || vars.AZURE_SIGNING_ACCOUNT_NAME }}
+          AZURE_SIGNING_CERT_PROFILE_NAME: ${{ secrets.AZURE_SIGNING_CERT_PROFILE_NAME || vars.AZURE_SIGNING_CERT_PROFILE_NAME }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($varName in @('AZURE_SIGNING_ENDPOINT', 'AZURE_SIGNING_ACCOUNT_NAME', 'AZURE_SIGNING_CERT_PROFILE_NAME')) {
+            if ([string]::IsNullOrWhiteSpace((Get-Item "Env:$varName" -ErrorAction SilentlyContinue).Value)) {
+              throw "Missing required Azure Trusted Signing setting: $varName"
+            }
+          }
+          $pkgDir = Join-Path $env:RUNNER_TEMP "trusted-signing"
+          $projDir = Join-Path $pkgDir "restore"
+          New-Item -ItemType Directory -Force -Path $projDir | Out-Null
+          @'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <TargetFramework>net8.0</TargetFramework>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageReference Include="Microsoft.Trusted.Signing.Client" Version="1.0.95" />
+            </ItemGroup>
+          </Project>
+          '@ | Set-Content -Path (Join-Path $projDir "restore.csproj") -Encoding utf8
+          dotnet restore (Join-Path $projDir "restore.csproj") --packages $pkgDir
+          if ($LASTEXITCODE -ne 0) { throw "dotnet restore for Microsoft.Trusted.Signing.Client failed" }
+
+          $dlib = Get-ChildItem -Path $pkgDir -Recurse -Filter "Azure.CodeSigning.Dlib.dll" |
+            Where-Object { $_.FullName -match "[\\/]bin[\\/]$($env:RUNNER_ARCH_DIR)[\\/]" } |
+            Select-Object -First 1
+          if (-not $dlib) {
+            throw "Could not locate bin/$($env:RUNNER_ARCH_DIR)/Azure.CodeSigning.Dlib.dll under $pkgDir"
+          }
+
+          $metadataPath = Join-Path $env:RUNNER_TEMP "trusted-signing-metadata.json"
+          @{
+            Endpoint               = $env:AZURE_SIGNING_ENDPOINT
+            CodeSigningAccountName = $env:AZURE_SIGNING_ACCOUNT_NAME
+            CertificateProfileName = $env:AZURE_SIGNING_CERT_PROFILE_NAME
+          } | ConvertTo-Json | Set-Content -Path $metadataPath -Encoding utf8
+
+          "AZURE_SIGNING_DLIB=$($dlib.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "AZURE_SIGNING_METADATA=$metadataPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "WAYLODE_REQUIRE_WINDOWS_SIGNING=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Configured Azure Trusted Signing dlib: $($dlib.FullName)"
+
+      - name: Build Tauri Desktop Application
+        id: tauri
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
+        with:
+          uploadUpdaterJson: false
+          uploadUpdaterSignatures: false
+          args: ${{ matrix.args }} ${{ steps.bundle_args.outputs.args }} --config ${{ steps.sidecar_config.outputs.config }} -- --locked ${{ steps.bundle_args.outputs.cargo_args }}
+
+      - name: Installer Names Match The Release Manifest
+        shell: bash
+        env:
+          ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
+        run: node scripts/check-release-assets.mjs --bundles "$ARTIFACT_PATHS" --platform "${{ matrix.platform }}"
+
+      # Confirm the embedded RT_MANIFEST in waylode.exe carries Common Controls v6,
+      # asInvoker UAC, Windows 10/11 compatibility, and longPathAware.
+      - name: Verify Windows Manifest (waylode.exe)
+        if: ${{ startsWith(matrix.platform, 'windows-') }}
+        shell: bash
+        run: node scripts/check-windows-manifest.mjs --binary src-tauri/target/release/waylode.exe
+
+      - name: Verify Windows Authenticode Signatures
+        shell: pwsh
+        env:
+          ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
+          RUNNER_ARCH_DIR: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kitsBin = "C:\Program Files (x86)\Windows Kits\10\bin"
+          $signtool = $null
+          if (Test-Path $kitsBin) {
+            $versions = Get-ChildItem -Path $kitsBin -Directory |
+              Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+              Sort-Object { [version]$_.Name } -Descending
+            foreach ($ver in $versions) {
+              foreach ($sdkArch in @($env:RUNNER_ARCH_DIR, 'x64')) {
+                $cand = Join-Path $ver.FullName "$sdkArch\signtool.exe"
+                if (Test-Path $cand) { $signtool = $cand; break }
+              }
+              if ($signtool) { break }
+            }
+          }
+          if (-not $signtool) { $signtool = "signtool.exe" }
+
+          # Unix-only binaries (waylode-ptyd) are not built on Windows legs (`--no-default-features`).
+          $binJson = node --input-type=module -e 'import { readFileSync } from "node:fs"; import { declaredBinaryNames, UNIX_ONLY_BINARIES } from "./scripts/check-release-assets.mjs"; console.log(JSON.stringify(declaredBinaryNames(readFileSync("src-tauri/Cargo.toml", "utf8")).filter((name) => !UNIX_ONLY_BINARIES.has(name))));'
+          if ($LASTEXITCODE -ne 0) { throw "Failed to read declared binaries from src-tauri/Cargo.toml" }
+          $declaredBins = $binJson | ConvertFrom-Json
+          $targets = [System.Collections.Generic.List[string]]::new()
+          foreach ($bin in $declaredBins) {
+            $targets.Add((Join-Path "src-tauri\target\release" "$bin.exe"))
+          }
+          $artifacts = ($env:ARTIFACT_PATHS | ConvertFrom-Json) | Where-Object { $_ -match '\.(msi|exe)$' }
+          if (-not $artifacts -or $artifacts.Count -eq 0) {
+            throw "No Windows installers found in ARTIFACT_PATHS"
+          }
+          foreach ($artifact in $artifacts) {
+            $targets.Add([string]$artifact)
+          }
+
+          foreach ($file in $targets) {
+            if (-not (Test-Path $file)) {
+              throw "Expected signed file is missing: $file"
+            }
+            Write-Host "Verifying Authenticode signature: $file"
+            & $signtool verify /pa /v $file
+            if ($LASTEXITCODE -ne 0) {
+              throw "signtool verify /pa /v failed for $file"
+            }
+            $sig = Get-AuthenticodeSignature -FilePath $file
+            if ($sig.Status -ne 'Valid') {
+              throw "Get-AuthenticodeSignature status for $file is $($sig.Status) ($($sig.StatusMessage))"
+            }
+            if ($null -eq $sig.TimeStamperCertificate) {
+              throw "Missing Authenticode timestamp certificate on $file"
+            }
+          }
+          Write-Host "Verified $($targets.Count) Windows executables and installers."
+
+      - name: Stage Release Installers
+        shell: bash
+        env:
+          ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+        run: |
+          node --input-type=commonjs - <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const platform = process.env.MATRIX_PLATFORM;
+          const outDir = path.join(process.env.RUNNER_TEMP, "release-assets");
+          fs.mkdirSync(outDir, { recursive: true });
+          const paths = JSON.parse(process.env.ARTIFACT_PATHS || "[]");
+          const installerRe = /\.(?:msi|exe)$/;
+          const installers = paths.filter((p) => typeof p === "string" && installerRe.test(p));
+          if (installers.length === 0) throw new Error(`No installers found in ARTIFACT_PATHS for ${platform}`);
+          for (const src of installers) {
+            fs.copyFileSync(src, path.join(outDir, path.basename(src)));
+          }
+          console.log("Staged installers:", fs.readdirSync(outDir).sort().join(", "));
+          NODE
+
+      - name: Upload Built Installers Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-assets-${{ matrix.platform }}
+          path: ${{ runner.temp }}/release-assets
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Clean Up Temporary Signing Metadata
+        if: always()
+        shell: pwsh
+        run: |
+          $metadataPath = Join-Path $env:RUNNER_TEMP "trusted-signing-metadata.json"
+          if (Test-Path $metadataPath) {
+            Remove-Item -Force -Path $metadataPath
+          }
+
   # macOS is built as three jobs, not as a leg of the matrix above. One job
   # building `--target universal-apple-darwin` compiles the two architectures
   # one after the other: 189m05s in release run 47635513607. Compiled side by
@@ -705,8 +1294,10 @@ jobs:
     name: Build Frontend (macOS)
     permissions:
       contents: read
-    needs: [preflight]
-    runs-on: macos-latest
+    needs: [preflight, ci-provenance]
+    # Pure Node/Bun Vite bundling: running on ubuntu-latest avoids macOS runner
+    # queue waits before the two macOS compile jobs can start.
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
       dist_sha256: ${{ steps.stage.outputs.sha256 }}
@@ -734,7 +1325,7 @@ jobs:
           fi
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -743,8 +1334,23 @@ jobs:
         with:
           bun-version-file: package.json
 
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Save Bun cache
+        if: ${{ github.event_name == 'push' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
 
       - name: Build The Frontend Once
         run: bun run build
@@ -781,9 +1387,9 @@ jobs:
         triple: [aarch64-apple-darwin, x86_64-apple-darwin]
     runs-on: macos-latest
     # Cold, with the release profile's single codegen unit. The slowest of the
-    # four compile jobs in the two probe runs took 116.6 minutes; 150 is 29% above
-    # it. A ceiling, not a target.
-    timeout-minutes: 150
+    # four compile jobs in the two probe runs took 116.6 minutes; 210 leaves
+    # generous headroom against runner variance. A ceiling, not a target.
+    timeout-minutes: 210
     steps:
       # By tag, then compared with the commit preflight identified: see the
       # tests job for why the commit output is not checked out directly.
@@ -808,7 +1414,7 @@ jobs:
           fi
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -837,8 +1443,23 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
           cache-on-failure: true
 
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Save Bun cache
+        if: ${{ github.event_name == 'push' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
 
       - name: Download The Frontend
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1027,10 +1648,10 @@ jobs:
     name: Build (macos-latest)
     permissions:
       contents: read
-    needs: [preflight, macos-arch]
+    needs: [preflight, ci-provenance, tests-complete, macos-arch]
     runs-on: macos-latest
-    # 1.6 and 1.7 minutes in the two probe runs: nothing is compiled here.
-    timeout-minutes: 30
+    # Bundling takes ~2 minutes; Apple notarization typically takes 3-15 minutes.
+    timeout-minutes: 45
     steps:
       # By tag, then compared with the commit preflight identified: see the
       # tests job for why the commit output is not checked out directly.
@@ -1055,7 +1676,7 @@ jobs:
           fi
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -1069,8 +1690,23 @@ jobs:
         with:
           toolchain: '1.100.0'
 
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Save Bun cache
+        if: ${{ github.event_name == 'push' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
 
       - name: Download The Binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1119,18 +1755,128 @@ jobs:
       - name: Verify Bundled devmap Matches Vendored Schema
         run: bun run check:vendor-schema -- --bin src-tauri/binaries/devmap-universal-apple-darwin
 
+      - name: Import Apple Developer ID Signing Credentials
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_P8; do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::Missing required macOS signing/notarization secret: $var"
+              exit 1
+            fi
+          done
+
+          keychain="$RUNNER_TEMP/waylode-signing.keychain-db"
+          cert_file="$RUNNER_TEMP/cert.p12"
+          api_key_file="$RUNNER_TEMP/AuthKey.p8"
+          keychain_pass=$(openssl rand -base64 32)
+
+          echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          echo "APPLE_API_KEY_PATH=$api_key_file" >> "$GITHUB_ENV"
+
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$cert_file"
+          chmod 600 "$cert_file"
+
+          security create-keychain -p "$keychain_pass" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_pass" "$keychain"
+          security import "$cert_file" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain" -T /usr/bin/codesign -T /usr/bin/security
+          rm -f "$cert_file"
+
+          existing_keychains=$(security list-keychains -d user | tr -d '"' | tr '\n' ' ')
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$keychain" $existing_keychains
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pass" "$keychain" >/dev/null
+
+          identities=$(security find-identity -v -p codesigning "$keychain")
+          echo "$identities"
+          if ! printf '%s\n' "$identities" | grep -q "Developer ID Application:"; then
+            echo "::error::Imported keychain contains no valid Developer ID Application identity."
+            exit 1
+          fi
+
+          printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$api_key_file"
+          chmod 600 "$api_key_file"
+
       # `tauri bundle` packages what is already in the target directory: it
-      # compiles nothing and needs no dist/. The extra arguments are the bundle
-      # targets for this version (see "Bundle Targets For This Version").
+      # compiles nothing and needs no dist/. `scripts/tauri.mjs` puts
+      # `scripts/bin/codesign` first on PATH so all five universal binaries in
+      # Contents/MacOS receive Hardened Runtime + secure timestamps.
       - name: Bundle Without Compiling
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
           read -r -a extra <<< "$(node scripts/check-release-assets.mjs --bundle-args macos-latest)"
           echo "Extra tauri bundle args: ${extra[*]:-(none)}"
           bun tauri bundle --target universal-apple-darwin --config src-tauri/tauri.sidecars.conf.json ${extra[@]+"${extra[@]}"}
+          version=$(node -p 'JSON.parse(require("node:fs").readFileSync("src-tauri/tauri.conf.json","utf8")).version')
+          dmg="src-tauri/target/universal-apple-darwin/release/bundle/dmg/Waylode_${version}_universal.dmg"
+          codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$dmg"
+
+      - name: Notarize And Staple macOS Artifacts
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          version=$(node -p 'JSON.parse(require("node:fs").readFileSync("src-tauri/tauri.conf.json","utf8")).version')
+          app="src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app"
+          dmg="src-tauri/target/universal-apple-darwin/release/bundle/dmg/Waylode_${version}_universal.dmg"
+          app_zip="$RUNNER_TEMP/Waylode.app.zip"
+
+          ditto -c -k --keepParent "$app" "$app_zip"
+          xcrun notarytool submit "$app_zip" \
+            --key "$APPLE_API_KEY_PATH" \
+            --key-id "$APPLE_API_KEY" \
+            --issuer "$APPLE_API_ISSUER" \
+            --wait
+          rm -f "$app_zip"
+          xcrun stapler staple "$app"
+
+          xcrun notarytool submit "$dmg" \
+            --key "$APPLE_API_KEY_PATH" \
+            --key-id "$APPLE_API_KEY" \
+            --issuer "$APPLE_API_ISSUER" \
+            --wait
+          xcrun stapler staple "$dmg"
+
+      - name: Verify macOS Signatures, Gatekeeper, And Stapled Tickets
+        run: |
+          set -euo pipefail
+          version=$(node -p 'JSON.parse(require("node:fs").readFileSync("src-tauri/tauri.conf.json","utf8")).version')
+          app="src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app"
+          dmg="src-tauri/target/universal-apple-darwin/release/bundle/dmg/Waylode_${version}_universal.dmg"
+
+          codesign --verify --deep --strict --verbose=2 "$app"
+          while IFS= read -r bin; do
+            [ -n "$bin" ] || continue
+            bin_path="$app/Contents/MacOS/$bin"
+            codesign --verify --strict --verbose=2 "$bin_path"
+            info=$(codesign -dvv "$bin_path" 2>&1)
+            printf '%s\n' "$info" | grep -q "Authority=Developer ID Application:" || { echo "::error::$bin_path is not signed with Developer ID Application"; exit 1; }
+            printf '%s\n' "$info" | grep -q "runtime" || { echo "::error::$bin_path lacks Hardened Runtime flag"; exit 1; }
+            printf '%s\n' "$info" | grep -q "Timestamp=" || { echo "::error::$bin_path lacks a secure timestamp"; exit 1; }
+          done < <(node --input-type=module -e 'import { readFileSync } from "node:fs"; import { declaredBinaryNames } from "./scripts/check-release-assets.mjs"; for (const n of declaredBinaryNames(readFileSync("src-tauri/Cargo.toml", "utf8"))) console.log(n);')
+
+          spctl --assess --type execute --verbose "$app"
+          xcrun stapler validate "$app"
+
+          codesign --verify --verbose=2 "$dmg"
+          dmg_info=$(codesign -dvv "$dmg" 2>&1)
+          printf '%s\n' "$dmg_info" | grep -q "Authority=Developer ID Application:" || { echo "::error::$dmg is not signed with Developer ID Application"; exit 1; }
+          printf '%s\n' "$dmg_info" | grep -q "Timestamp=" || { echo "::error::$dmg lacks a secure timestamp"; exit 1; }
+          spctl --assess --type open --context context:primary-signature --verbose "$dmg"
+          xcrun stapler validate "$dmg"
 
       - name: Inspect macOS Universal App Bundle
-        run: node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal
+        run: node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal --verify-signature
 
       # Prove LTO did not leak window-runtime symbols (RunObserver, tauri_runtime_wry)
       # into the release terminal daemon binary.
@@ -1167,6 +1913,15 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Clean Up Signing Keychain And Temporary Credentials
+        if: always()
+        run: |
+          set +e
+          if [ -n "${SIGNING_KEYCHAIN:-}" ] && [ -f "$SIGNING_KEYCHAIN" ]; then
+            security delete-keychain "$SIGNING_KEYCHAIN"
+          fi
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/Waylode.app.zip"
+
   # Headless Linux CLI tarballs (`waylode-mcp`, `waylode-hook`, `LICENSE`) built
   # without GTK or WebKit on ubuntu-22.04 / ubuntu-22.04-arm so the glibc floor
   # matches the desktop Linux legs. Read-only: stages its tarball as a workflow
@@ -1175,7 +1930,7 @@ jobs:
     name: Build Linux CLI (${{ matrix.arch }})
     permissions:
       contents: read
-    needs: [preflight]
+    needs: [preflight, ci-provenance]
     strategy:
       fail-fast: false
       matrix:
@@ -1277,19 +2032,17 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  publish:
-    name: Publish Draft Installers
-    needs: [preflight, tests, prepare, release, macos-bundle, cli-linux]
+  # Generate both SBOMs in a read-only job with no token so third-party SBOM
+  # actions and package installs never execute with write permissions. Runs in
+  # parallel with platform builds; `attest` downloads the artifact, validates
+  # non-empty dependency arrays, and attaches them to the draft.
+  sbom:
+    name: Generate SBOMs
+    needs: [preflight]
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Holds contents: write solely to verify the prepared draft identity and
-    # upload the already-built, immutable installer artifacts.
     permissions:
-      contents: write
-    env:
-      GH_REPO: ${{ github.repository }}
-      RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
-      RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+      contents: read
     steps:
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1299,106 +2052,7 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: 22
-
-      - name: Confirm Draft And Tag Before Uploads
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/release-state.mjs check
-
-      - name: Download Built Installers
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: release-assets-*
-          path: ${{ runner.temp }}/release-assets
-          merge-multiple: true
-
-      - name: Upload Installers To The Draft
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ASSETS_DIR: ${{ runner.temp }}/release-assets
-        run: |
-          node --input-type=module - <<'NODE'
-          import { spawnSync } from "node:child_process";
-          import { readdirSync } from "node:fs";
-          import path from "node:path";
-          import { parseTag } from "./scripts/check-release-version.mjs";
-          import { expectedInstallerNames } from "./scripts/check-release-assets.mjs";
-
-          const repo = process.env.GH_REPO;
-          const releaseId = process.env.RELEASE_ID;
-          const assetsDir = process.env.ASSETS_DIR;
-          const parsed = parseTag(process.env.RELEASE_TAG ?? "");
-          if (!parsed.ok) throw new Error(parsed.reason);
-
-          const expected = expectedInstallerNames(parsed.version);
-          const actual = readdirSync(assetsDir).sort();
-          if (JSON.stringify(actual) !== JSON.stringify(expected)) {
-            throw new Error(`Staged installer set mismatch.\nExpected: ${expected.join(", ")}\nActual:   ${actual.join(", ")}`);
-          }
-
-          const uploadPrefix = `https://uploads.github.com/repos/${repo}/releases/${releaseId}/assets`;
-          const release = JSON.parse(spawnSync("gh", ["api", `repos/${repo}/releases/${releaseId}`], { encoding: "utf8" }).stdout);
-          if (release.draft !== true || release.upload_url !== `${uploadPrefix}{?name,label}`) {
-            throw new Error(`Refusing upload: draft=${String(release.draft)} upload_url=${String(release.upload_url)}`);
-          }
-
-          for (const name of actual) {
-            const filePath = path.join(assetsDir, name);
-            let uploaded = false;
-            for (let attempt = 1; attempt <= 3; attempt += 1) {
-              const res = spawnSync("gh", [
-                "api", "--include", "--method", "POST",
-                `${uploadPrefix}?name=${encodeURIComponent(name)}`,
-                "-H", "Content-Type: application/octet-stream",
-                "--input", filePath,
-              ], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
-              const status = Number(/^HTTP\/[\d.]+ (\d{3})\b/.exec(res.stdout ?? "")?.[1] ?? 0);
-              if (res.status === 0 && status >= 200 && status < 300) {
-                console.log(`Uploaded ${name} (HTTP ${status})`);
-                uploaded = true;
-                break;
-              }
-              if (attempt === 3 || (status >= 400 && status < 500 && status !== 429)) {
-                throw new Error(`Upload failed for ${name} (attempt ${attempt}, status=${status}): ${res.stderr}`);
-              }
-              const current = JSON.parse(spawnSync("gh", ["api", `repos/${repo}/releases/${releaseId}`], { encoding: "utf8" }).stdout);
-              for (const asset of current.assets ?? []) {
-                if (asset.name === name && typeof asset.id === "number") {
-                  spawnSync("gh", ["api", "--method", "DELETE", `repos/${repo}/releases/assets/${asset.id}`], { encoding: "utf8" });
-                }
-              }
-            }
-            if (!uploaded) throw new Error(`Upload failed for ${name}`);
-          }
-          NODE
-
-  # Every installer is on the draft. Add the SHA-256 manifest and the two
-  # SBOMs, checked against GitHub's own asset digests, before finalize demands
-  # the complete set. release-state.mjs attest replaces its own earlier
-  # uploads on a rerun and never touches an installer.
-  attest:
-    name: Checksums & SBOMs
-    needs: [preflight, tests, prepare, release, cli-linux, publish]
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: write
-    env:
-      GH_REPO: ${{ github.repository }}
-      RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
-      RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
-    steps:
-      - name: Checkout Release Tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ needs.preflight.outputs.commit }}
-          fetch-tags: true
-          persist-credentials: false
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -1413,15 +2067,30 @@ jobs:
           toolchain: '1.100.0'
 
       - name: Install cargo-cyclonedx
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: cargo-cyclonedx@0.5.9
 
       # Syft reads installed node_modules only with the installed-package
       # cataloger; bun.lock alone yields the direct dependencies and misses
       # the bundled runtime. Scripts are not needed to describe packages.
+      - name: Restore Bun cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile --ignore-scripts
+
+      - name: Save Bun cache
+        if: ${{ github.event_name == 'push' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'packages/waylode-core/bun.lock', 'apps/mobile/bun.lock') }}
 
       - name: SPDX SBOM Of The Build Tree
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
@@ -1444,85 +2113,190 @@ jobs:
           git diff --exit-code -- src-tauri/Cargo.lock
           mv src-tauri/waylode.cargo.cdx.json "$RUNNER_TEMP/sbom.cargo.cdx.json"
 
-      - name: Upload Checksums And SBOMs To The Draft
+      - name: Upload SBOMs Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-sboms
+          path: |
+            ${{ runner.temp }}/sbom.spdx.json
+            ${{ runner.temp }}/sbom.cargo.cdx.json
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish Draft Installers
+    needs: [preflight, ci-provenance, tests-complete, prepare, release, windows-release, macos-bundle, cli-linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Holds contents: write solely to verify the prepared draft identity and
+    # upload the already-built, immutable installer artifacts.
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
+      RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+
+      - name: Confirm Draft And Tag Before Uploads
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_SBOM_SPDX: ${{ runner.temp }}/sbom.spdx.json
-          RELEASE_SBOM_CARGO: ${{ runner.temp }}/sbom.cargo.cdx.json
-        run: node scripts/release-state.mjs attest
+        run: node scripts/release-state.mjs check
 
-  verify:
-    name: Verify Release Completeness
-    needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, cli-linux, publish, attest]
-    # Runs even when a platform leg failed — that is precisely the case this
-    # job exists to report. Without it, `fail-fast: false` produces a draft
-    # release that looks finished while silently missing a platform.
-    if: always()
+      - name: Download Built Installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-assets-*
+          path: ${{ runner.temp }}/release-assets
+          merge-multiple: true
+
+      - name: Upload Installers To The Draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ASSETS_DIR: ${{ runner.temp }}/release-assets
+        run: node scripts/release-state.mjs publish
+
+  # Every installer is on the draft and both SBOMs were generated in the
+  # read-only `sbom` job. Add the SHA-256 manifest and the two SBOMs, checked
+  # against GitHub's own asset digests, before sign attaches the Cosign
+  # signature bundle and finalize demands the complete set. release-state.mjs
+  # attest replaces its own earlier uploads on a rerun and never touches an
+  # installer.
+  attest:
+    name: Checksums & SBOMs
+    needs: [preflight, ci-provenance, tests-complete, prepare, release, windows-release, macos-bundle, cli-linux, publish, sbom]
     runs-on: ubuntu-latest
-    # Seven bundles are downloaded and opened before the notes are written.
-    # That check has one 10-minute budget (BUNDLE_CHECK_BUDGET_MS in
-    # scripts/release-state.mjs) and refuses by name when it runs out; with
-    # 3 minutes of setup and
-    # 10 minutes for the 10 bounded gh/git calls finalize makes around it, it
-    # fits here with 2 minutes to spare (release-workflow.test.ts counts the
-    # calls). Ten minutes was sized for the metadata check.
-    timeout-minutes: 25
+    timeout-minutes: 20
     permissions:
-      # `contents: write` is the *minimum* that works here, not a convenience:
-      # the REST releases API only lists draft releases for callers with push
-      # access, so a `contents: read` token 404s on the very release this job
-      # exists to inspect and the check fails for the wrong reason. After the
-      # inventory holds, this job also writes the changelog onto the draft
-      # through a bounded API request and verifies its exact round trip.
       contents: write
+    outputs:
+      checksums_name: ${{ steps.attest.outputs.checksums_name }}
+      checksums_sha256: ${{ steps.attest.outputs.checksums_sha256 }}
+    env:
+      GH_REPO: ${{ github.repository }}
+      RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
+      RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
     steps:
-      - name: Report Build Matrix Outcome
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+
+      - name: Download SBOMs Artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-sboms
+          path: ${{ runner.temp }}/release-sboms
+
+      - name: Resolve Checksums Manifest Path
+        id: checksums-path
         run: |
           set -euo pipefail
-          echo "preflight job result: ${{ needs.preflight.result }}"
-          echo "tests job result: ${{ needs.tests.result }}"
-          echo "prepare job result: ${{ needs.prepare.result }}"
-          echo "release job aggregate result: ${{ needs.release.result }}"
-          echo "macOS frontend job result: ${{ needs.macos-frontend.result }}"
-          echo "macOS compile jobs aggregate result: ${{ needs.macos-arch.result }}"
-          echo "macOS bundle job result: ${{ needs.macos-bundle.result }}"
-          echo "Linux CLI job aggregate result: ${{ needs.cli-linux.result }}"
-          echo "publish job result: ${{ needs.publish.result }}"
-          echo "attest job result: ${{ needs.attest.result }}"
-          if [ "${{ needs.preflight.result }}" != "success" ]; then
-            echo "::error::Pre-flight checks concluded ${{ needs.preflight.result }}. No release was built for $RELEASE_TAG — do not publish it."
-            exit 1
-          fi
-          if [ "${{ needs.tests.result }}" != "success" ]; then
-            echo "::error::Pre-flight tests concluded ${{ needs.tests.result }}. This run uploaded nothing for $RELEASE_TAG — do not publish it."
-            exit 1
-          fi
-          if [ "${{ needs.prepare.result }}" != "success" ]; then
-            echo "::error::Prepare step concluded ${{ needs.prepare.result }} (CI provenance or draft creation failed). The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
-            exit 1
-          fi
-          if [ "${{ needs.release.result }}" != "success" ]; then
-            echo "::error::At least one platform failed to build or stage. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
-            exit 1
-          fi
-          if [ "${{ needs.macos-frontend.result }}" != "success" ] || [ "${{ needs.macos-arch.result }}" != "success" ] || [ "${{ needs.macos-bundle.result }}" != "success" ]; then
-            echo "::error::The macOS build did not finish (frontend ${{ needs.macos-frontend.result }}, compile ${{ needs.macos-arch.result }}, bundle ${{ needs.macos-bundle.result }}). The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
-            exit 1
-          fi
-          if [ "${{ needs.cli-linux.result }}" != "success" ]; then
-            echo "::error::The Linux CLI tarball build did not finish (${{ needs.cli-linux.result }}). The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
-            exit 1
-          fi
-          if [ "${{ needs.publish.result }}" != "success" ]; then
-            echo "::error::Draft installer upload concluded ${{ needs.publish.result }}. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
-            exit 1
-          fi
-          if [ "${{ needs.attest.result }}" != "success" ]; then
-            echo "::error::Checksums or SBOMs were not attached. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
-            exit 1
-          fi
+          echo "path=$RUNNER_TEMP/checksums/Waylode_${RELEASE_TAG#v}_SHA256SUMS.txt" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout Release Tag for Verifier
+      - name: Upload Checksums And SBOMs To The Draft
+        id: attest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_SBOM_SPDX: ${{ runner.temp }}/release-sboms/sbom.spdx.json
+          RELEASE_SBOM_CARGO: ${{ runner.temp }}/release-sboms/sbom.cargo.cdx.json
+          RELEASE_CHECKSUMS_OUT: ${{ steps.checksums-path.outputs.path }}
+          RELEASE_CHECKSUMS_OUT_DIR: ${{ runner.temp }}/checksums
+        run: node scripts/release-state.mjs attest
+
+      - name: Upload Verified Checksums Manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-checksums-manifest
+          path: ${{ steps.checksums-path.outputs.path }}
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload Checksums Manifest Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-checksums
+          path: ${{ runner.temp }}/checksums/${{ steps.attest.outputs.checksums_name }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # Isolated SLSA v1.0 provenance signing: receives only the verified
+  # SHA256SUMS.txt manifest from `attest`, holds no `contents: write`, runs no
+  # package install and no third-party SBOM generators, and mints native GitHub
+  # build provenance attestations for every installer, both SBOMs, and the
+  # manifest itself.
+  provenance:
+    name: SLSA Build Provenance
+    needs: [preflight, ci-provenance, tests-complete, prepare, release, windows-release, macos-bundle, publish, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download Verified Checksums Manifest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-checksums-manifest
+          path: ${{ runner.temp }}/checksums
+
+      - name: Locate Checksums Manifest
+        id: manifest
+        run: |
+          set -euo pipefail
+          manifest="$RUNNER_TEMP/checksums/Waylode_${RELEASE_TAG#v}_SHA256SUMS.txt"
+          if [ ! -s "$manifest" ]; then
+            echo "::error::Expected verified checksums manifest at $manifest"
+            exit 1
+          fi
+          echo "path=$manifest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest Installers And SBOMs
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: ${{ steps.manifest.outputs.path }}
+
+      - name: Attest Checksums Manifest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ steps.manifest.outputs.path }}
+
+  # Isolated keyless signing job: holds id-token: write only to mint a
+  # short-lived Sigstore Fulcio certificate for SHA256SUMS.txt, and never runs
+  # bun install or third-party SBOM generators.
+  sign:
+    name: Sign Checksums Manifest
+    needs: [preflight, ci-provenance, tests-complete, prepare, release, windows-release, publish, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
+      RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+    steps:
+      - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.preflight.outputs.commit }}
@@ -1533,15 +2307,351 @@ jobs:
         with:
           node-version: 22
 
-      # The bundle check opens MSI and NSIS installers with 7-Zip, which the
-      # ubuntu-24.04 image ships (p7zip-full, a transitional package that
-      # pulls in 7zip). Nothing is installed here: a missing tool must fail
-      # this step by name, not be papered over.
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Download Checksums Manifest Artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-checksums
+          path: ${{ runner.temp }}/checksums
+
+      - name: Verify Checksums Digest And Sign With Cosign
+        env:
+          CHECKSUMS_NAME: ${{ needs.attest.outputs.checksums_name }}
+          CHECKSUMS_SHA256: ${{ needs.attest.outputs.checksums_sha256 }}
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/checksums/$CHECKSUMS_NAME"
+          test -f "$file"
+          got=$(sha256sum "$file" | cut -d" " -f1)
+          if [ -z "$CHECKSUMS_SHA256" ] || [ "$got" != "$CHECKSUMS_SHA256" ]; then
+            echo "::error::Downloaded $CHECKSUMS_NAME digest ($got) differs from attest output ($CHECKSUMS_SHA256)."
+            exit 1
+          fi
+          cosign sign-blob --yes --bundle "$RUNNER_TEMP/checksums/$CHECKSUMS_NAME.sigstore.json" "$file"
+
+      - name: Upload Checksums Signature Bundle To The Draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_CHECKSUMS_BUNDLE: ${{ runner.temp }}/checksums/${{ needs.attest.outputs.checksums_name }}.sigstore.json
+          RELEASE_CHECKSUMS_SHA256: ${{ needs.attest.outputs.checksums_sha256 }}
+        run: node scripts/release-state.mjs sign
+
+  # Post-upload macOS verification: downloads the final draft .dmg, .app.tar.gz,
+  # and SHA256SUMS.txt directly from GitHub, checks digests, mounts the DMG
+  # read-only, extracts the app archive, and runs inspectAppBundle with
+  # `codesign --verify --deep --strict` on both bundles. Kept read-only
+  # (`contents: read`) so only `verify` updates draft release notes.
+  verify-macos:
+    name: Verify Draft macOS Installers
+    needs: [preflight, ci-provenance, tests-complete, prepare, release, windows-release, macos-frontend, macos-arch, macos-bundle, publish, attest]
+    runs-on: macos-latest
+    # Sized generously for downloads, hdiutil mount, tar extraction, and deep
+    # codesign verification (note macOS runners can also queue 12-19 minutes
+    # between jobs, see the macos-frontend note above).
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Release Tag for macOS Verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Confirm macOS Verification Tools
+        run: |
+          set -euo pipefail
+          command -v gh
+          command -v hdiutil
+          command -v codesign
+          command -v tar
+
+      - name: Download And Verify Draft macOS Installers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          RELEASE_DOWNLOAD_DIR: ${{ runner.temp }}/macos-verify
+        run: |
+          node --input-type=module - <<'NODE'
+          import { spawnSync } from "node:child_process";
+          import { createHash } from "node:crypto";
+          import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+          import path from "node:path";
+          import { parseTag } from "./scripts/check-release-version.mjs";
+          import {
+            EXPECTED_BUNDLE_IDENTIFIER,
+            PLATFORM_INSTALLERS,
+            credentialFreeEnv,
+            declaredBinaryNames,
+            inspectAppBundle,
+            supplementNames,
+          } from "./scripts/check-release-assets.mjs";
+          import { fetchReleaseAsset, verifyChecksumsManifest } from "./scripts/release-state.mjs";
+
+          const repo = process.env.GH_REPO ?? "";
+          const releaseId = process.env.RELEASE_ID ?? "";
+          const downloadDir = process.env.RELEASE_DOWNLOAD_DIR ?? "";
+          const parsed = parseTag(process.env.RELEASE_TAG ?? "");
+          if (!parsed.ok) throw new Error(parsed.reason);
+          const version = parsed.version;
+          const binaries = declaredBinaryNames(readFileSync("src-tauri/Cargo.toml", "utf8"));
+
+          const releaseRes = spawnSync("gh", ["api", `repos/${repo}/releases/${releaseId}`], {
+            encoding: "utf8",
+            maxBuffer: 4 * 1024 * 1024,
+            env: { ...process.env, GH_PROMPT_DISABLED: "1" },
+          });
+          if (releaseRes.status !== 0) {
+            throw new Error(`gh api failed to read draft release ${releaseId}: ${(releaseRes.stderr ?? "").trim()}`);
+          }
+          const release = JSON.parse(releaseRes.stdout);
+          if (release.draft !== true || String(release.id) !== releaseId) {
+            throw new Error(`Release ${releaseId} is not the expected mutable draft`);
+          }
+          const allAssets = (release.assets ?? []).map((asset) => ({
+            id: asset.id,
+            name: String(asset.name),
+            size: asset.size,
+            digest: String(asset.digest ?? "").toLowerCase(),
+          }));
+          const byName = new Map(allAssets.map((asset) => [asset.name, asset]));
+          const [dmgName, appTarName] = PLATFORM_INSTALLERS["macos-latest"](version);
+          const sumsName = supplementNames(version).checksums;
+
+          const sha256File = (file) => `sha256:${createHash("sha256").update(readFileSync(file)).digest("hex")}`;
+
+          mkdirSync(downloadDir, { recursive: true });
+          const work = mkdtempSync(path.join(downloadDir, "verify-"));
+          const mountDir = path.join(work, "dmg-mount");
+          const extractDir = path.join(work, "app-tar");
+          let mounted = false;
+
+          try {
+            const downloaded = new Map();
+            for (const name of [dmgName, appTarName, sumsName]) {
+              const asset = byName.get(name);
+              if (!asset) throw new Error(`Draft is missing ${name}`);
+              const dest = path.join(work, name);
+              fetchReleaseAsset({ repo, asset, dest });
+              const gotSize = statSync(dest).size;
+              if (gotSize !== asset.size) {
+                throw new Error(`${name} downloaded ${gotSize} bytes, expected ${asset.size}`);
+              }
+              const gotDigest = sha256File(dest);
+              if (gotDigest !== asset.digest) {
+                throw new Error(`${name} SHA-256 mismatch (${gotDigest} vs ${asset.digest})`);
+              }
+              downloaded.set(name, { path: dest, digest: gotDigest });
+            }
+
+            const sumsText = readFileSync(downloaded.get(sumsName).path, "utf8");
+            const parsedSums = verifyChecksumsManifest({ version, assets: allAssets, manifestText: sumsText });
+            for (const name of [dmgName, appTarName]) {
+              if (parsedSums.get(name) !== downloaded.get(name).digest) {
+                throw new Error(`Downloaded ${name} does not match ${sumsName}`);
+              }
+            }
+
+            const safeEnv = credentialFreeEnv(process.env);
+            mkdirSync(mountDir, { recursive: true });
+            const attach = spawnSync("hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", mountDir, downloaded.get(dmgName).path], {
+              encoding: "utf8",
+              env: safeEnv,
+            });
+            if (attach.status !== 0) {
+              throw new Error(`hdiutil attach failed for ${dmgName}: ${(attach.stderr || attach.stdout || "").trim()}`);
+            }
+            mounted = true;
+
+            mkdirSync(extractDir, { recursive: true });
+            const untar = spawnSync("tar", ["-xzf", downloaded.get(appTarName).path, "-C", extractDir], {
+              encoding: "utf8",
+              env: safeEnv,
+            });
+            if (untar.status !== 0) {
+              throw new Error(`tar extraction failed for ${appTarName}: ${(untar.stderr || untar.stdout || "").trim()}`);
+            }
+
+            for (const [label, appPath] of [
+              [dmgName, path.join(mountDir, "Waylode.app")],
+              [appTarName, path.join(extractDir, "Waylode.app")],
+            ]) {
+              const verdict = inspectAppBundle({
+                appPath,
+                binaries,
+                universal: true,
+                expectedVersion: version,
+                expectedIdentifier: EXPECTED_BUNDLE_IDENTIFIER,
+                verifySignature: true,
+              });
+              if (!verdict.ok) {
+                throw new Error(`${label} verification failed: ${verdict.violations.join("; ")}`);
+              }
+              console.log(`OK: ${label} verified (universal Mach-O, Info.plist, no source maps, codesign --verify --deep --strict)`);
+            }
+
+            for (const [name, entry] of downloaded) {
+              if (sha256File(entry.path) !== entry.digest) {
+                throw new Error(`${name} changed during verification`);
+              }
+            }
+          } finally {
+            if (mounted) {
+              const safeEnv = credentialFreeEnv(process.env);
+              const detach = spawnSync("hdiutil", ["detach", mountDir], { encoding: "utf8", env: safeEnv });
+              if (detach.status !== 0) {
+                spawnSync("hdiutil", ["detach", "-force", mountDir], { encoding: "utf8", env: safeEnv });
+              }
+            }
+            rmSync(work, { recursive: true, force: true });
+          }
+          NODE
+
+  verify:
+    name: Verify Release Completeness
+    needs: [preflight, ci-provenance, tests-frontend, tests-rust, tests-rust-extras, tests-complete, prepare, release, windows-release, macos-frontend, macos-arch, macos-bundle, cli-linux, sbom, publish, attest, provenance, sign, verify-macos]
+    # Runs even when a platform leg failed — that is precisely the case this
+    # job exists to report. Without it, `fail-fast: false` produces a draft
+    # release that looks finished while silently missing a platform.
+    if: always()
+    runs-on: ubuntu-latest
+    # Thirteen bundles on stable (eleven on beta) are downloaded and opened before
+    # the notes are written (only the macOS DMG is opened on macOS in
+    # verify-macos). That check has one 15-minute budget (BUNDLE_CHECK_BUDGET_MS
+    # in scripts/release-state.mjs) and refuses by name when it runs out; with
+    # 3 minutes of setup and
+    # 24 minutes for the 24 bounded gh/git calls finalize makes around it
+    # (tag checks, draft API calls, and fourteen `gh attestation verify` checks),
+    # it fits here with 2 minutes to spare (release-workflow.test.ts counts
+    # the calls).
+    timeout-minutes: 44
+    permissions:
+      # `contents: write` is the *minimum* that works here, not a convenience:
+      # the REST releases API only lists draft releases for callers with push
+      # access, so a `contents: read` token 404s on the very release this job
+      # exists to inspect and the check fails for the wrong reason. After the
+      # inventory holds, this job also writes the changelog onto the draft
+      # through a bounded API request and verifies its exact round trip.
+      # `attestations: read` lets `gh attestation verify` fetch SLSA provenance.
+      contents: write
+      attestations: read
+    steps:
+      - name: Report Build Matrix Outcome
+        run: |
+          set -euo pipefail
+          echo "preflight job result: ${{ needs.preflight.result }}"
+          echo "ci-provenance job result: ${{ needs.ci-provenance.result }}"
+          echo "tests-frontend job result: ${{ needs.tests-frontend.result }}"
+          echo "tests-rust job aggregate result: ${{ needs.tests-rust.result }}"
+          echo "tests-rust-extras job result: ${{ needs.tests-rust-extras.result }}"
+          echo "tests-complete job result: ${{ needs.tests-complete.result }}"
+          echo "prepare job result: ${{ needs.prepare.result }}"
+          echo "release job aggregate result: ${{ needs.release.result }}"
+          echo "windows-release job aggregate result: ${{ needs.windows-release.result }}"
+          echo "macOS frontend job result: ${{ needs.macos-frontend.result }}"
+          echo "macOS compile jobs aggregate result: ${{ needs.macos-arch.result }}"
+          echo "macOS bundle job result: ${{ needs.macos-bundle.result }}"
+          echo "Linux CLI job aggregate result: ${{ needs.cli-linux.result }}"
+          echo "sbom job result: ${{ needs.sbom.result }}"
+          echo "publish job result: ${{ needs.publish.result }}"
+          echo "attest job result: ${{ needs.attest.result }}"
+          echo "provenance job result: ${{ needs.provenance.result }}"
+          echo "sign job result: ${{ needs.sign.result }}"
+          echo "verify-macos job result: ${{ needs.verify-macos.result }}"
+          if [ "${{ needs.preflight.result }}" != "success" ]; then
+            echo "::error::Pre-flight checks concluded ${{ needs.preflight.result }}. No release was built for $RELEASE_TAG — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.ci-provenance.result }}" != "success" ]; then
+            echo "::error::CI provenance check concluded ${{ needs.ci-provenance.result }} (missing green CI, coverage, or desktop E2E push run). No release was built for $RELEASE_TAG — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.tests-frontend.result }}" != "success" ] || [ "${{ needs.tests-rust.result }}" != "success" ] || [ "${{ needs.tests-rust-extras.result }}" != "success" ] || [ "${{ needs.tests-complete.result }}" != "success" ]; then
+            echo "::error::Tag-time tests did not finish (frontend ${{ needs.tests-frontend.result }}, rust ${{ needs.tests-rust.result }}, extras ${{ needs.tests-rust-extras.result }}, complete ${{ needs.tests-complete.result }}). This run uploaded nothing for $RELEASE_TAG — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.prepare.result }}" != "success" ]; then
+            echo "::error::Prepare step concluded ${{ needs.prepare.result }} (CI provenance or draft creation failed). The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.release.result }}" != "success" ]; then
+            echo "::error::At least one Linux platform failed to build or stage. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.windows-release.result }}" != "success" ]; then
+            echo "::error::At least one Windows platform failed to build, sign, or stage. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.macos-frontend.result }}" != "success" ] || [ "${{ needs.macos-arch.result }}" != "success" ] || [ "${{ needs.macos-bundle.result }}" != "success" ]; then
+            echo "::error::The macOS build did not finish (frontend ${{ needs.macos-frontend.result }}, compile ${{ needs.macos-arch.result }}, bundle ${{ needs.macos-bundle.result }}). The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.cli-linux.result }}" != "success" ]; then
+            echo "::error::The Linux CLI tarball build did not finish (${{ needs.cli-linux.result }}). The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.sbom.result }}" != "success" ]; then
+            echo "::error::SBOM generation concluded ${{ needs.sbom.result }}. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.publish.result }}" != "success" ]; then
+            echo "::error::Draft installer upload concluded ${{ needs.publish.result }}. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.attest.result }}" != "success" ]; then
+            echo "::error::Checksums or SBOMs were not attached. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.provenance.result }}" != "success" ]; then
+            echo "::error::SLSA build provenance attestations were not issued. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.sign.result }}" != "success" ]; then
+            echo "::error::Checksums signature bundle was not attached. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.verify-macos.result }}" != "success" ]; then
+            echo "::error::Post-upload macOS draft verification concluded ${{ needs.verify-macos.result }}. The draft release for $RELEASE_TAG is NOT verified — do not publish it."
+            exit 1
+          fi
+
+      - name: Checkout Release Tag for Verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # The bundle check opens MSI and NSIS installers with 7-Zip, RPMs with
+      # rpm2cpio + cpio, and AppImages with offset-based unsquashfs. Nothing is
+      # installed here: a missing tool must fail this step by name, not be
+      # papered over.
       - name: Confirm Bundle Inspection Tools
         run: |
           set -euo pipefail
           command -v 7z
           command -v gh
+          command -v cosign
+          command -v rpm2cpio
+          command -v cpio
+          command -v unsquashfs
 
       - name: Verify Draft Assets And Apply Changelog Notes
         env:
@@ -1550,21 +2660,22 @@ jobs:
           RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
           RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
           RELEASE_DOWNLOAD_DIR: ${{ runner.temp }}/bundles
+          RELEASE_WORKFLOW_REF: ${{ github.workflow_ref }}
         run: |
           set -euo pipefail
           node scripts/release-state.mjs finalize
           # A beta ships no rpm (see "Bundle Targets For This Version").
           if [[ "$RELEASE_TAG" == *-beta.* ]]; then
             installers="All twelve installers (a beta ships no .rpm)"
-            unopened="The dmg and both AppImages are not opened."
+            opened_summary="All twelve uploaded installers were downloaded from the draft, matched to GitHub's SHA-256 and SHA256SUMS.txt, and opened across Ubuntu and macOS: both Linux CLI tarballs hold their expected executables for their architecture, and both debs, both AppImages, both MSIs, both NSIS installers, the macOS app archive, and the mounted macOS DMG each hold every [[bin]] in src-tauri/Cargo.toml for their architecture, carry no source maps, and both macOS bundles passed codesign --verify --deep --strict."
           else
             installers="All fourteen installers"
-            unopened="The dmg, both rpms and both AppImages are not opened."
+            opened_summary="All fourteen uploaded installers were downloaded from the draft, matched to GitHub's SHA-256 and SHA256SUMS.txt, and opened across Ubuntu and macOS: both Linux CLI tarballs hold their expected executables for their architecture, and both debs, both rpms, both AppImages, both MSIs, both NSIS installers, the macOS app archive, and the mounted macOS DMG each hold every [[bin]] in src-tauri/Cargo.toml for their architecture, carry no source maps, and both macOS bundles passed codesign --verify --deep --strict."
           fi
           {
             echo "### Release $RELEASE_TAG — draft verified"
             echo
-            echo "$installers, both SBOMs and the canonical SHA-256 manifest have uploaded with matching SHA-256 metadata; SHA256SUMS.txt was downloaded and verified against every asset digest, and the tag, commit, draft ID, and changelog notes agree."
-            echo "Nine installers were downloaded, matched to GitHub's SHA-256 and SHA256SUMS.txt, and opened: the macOS app archive, both debs, both Linux CLI tarballs, both MSIs and both NSIS installers each hold their expected executables for their architecture and carry no source maps. $unopened"
+            echo "$installers, both SBOMs, the canonical SHA-256 manifest, and its keyless Cosign signature bundle have uploaded with matching SHA-256 metadata; SHA256SUMS.txt was downloaded, verified against every asset digest and its Cosign bundle for the repository workflow identity, and the tag, commit, draft ID, and changelog notes agree."
+            echo "$opened_summary Every installer opened on Ubuntu, and \`SHA256SUMS.txt\`, was also cryptographically verified via \`gh attestation verify\` (SLSA build provenance pinned to \`${GH_REPO}/.github/workflows/release.yml\`)."
             echo "The release remains a **draft** for manual publication."
           } >> "$GITHUB_STEP_SUMMARY"

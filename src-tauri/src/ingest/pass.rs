@@ -49,6 +49,8 @@ const ADVANCE_BATCH: usize = 512;
 #[cfg(test)]
 thread_local! {
     pub(super) static BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(super) static ROOT_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(super) static FILE_OPENS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 // A budget for resume replays that stands in for `RESUME_PASS_BYTES` on this
@@ -75,6 +77,9 @@ struct Participant {
     /// The fingerprint stored with each offset, where there is one: what tells
     /// the file this cursor stopped in from one rewritten past that offset.
     fingerprints: HashMap<String, String>,
+    /// Serialized non-secret parser state stored with each offset, where the
+    /// source provides one (e.g., Codex `session_meta` / `turn_context`).
+    parser_states: HashMap<String, String>,
     baseline: String,
     baseline_ms: u64,
     /// Its bind and unbind rows, read once: each call is stamped with the task
@@ -280,6 +285,37 @@ impl Probe<'_> {
     }
 }
 
+/// One repository participating in a shared transcript pass.
+pub(super) struct RepoSpec<'a> {
+    pub ledger_repo: &'a str,
+    pub trigger: &'a str,
+    pub siblings: &'a [String],
+    pub resolved: bool,
+}
+
+/// Per-repository state held across a shared transcript pass.
+struct RepoState<'a> {
+    ledger_repo: &'a str,
+    resolved: bool,
+    root_set: transcript::RootSet<'a>,
+    path_set: transcript::RootSet<'a>,
+    by_path: HashMap<&'a str, usize>,
+    participants: Vec<Participant>,
+    owners: Owners,
+    gaps: Vec<String>,
+    missing_root: bool,
+    blocks_forget: bool,
+    deferred_resumes: i64,
+}
+
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a non-text panic".to_string())
+}
+
 /// Runs one pass for `trigger` and the `siblings` that share its ledger,
 /// stopped when `expired` says so.
 ///
@@ -320,32 +356,76 @@ fn ingest_family(
     resolved: bool,
     expired: &mut dyn FnMut(&CatchUp) -> bool,
 ) -> CatchUp {
-    let mut out = CatchUp::default();
-    // Before anything reads the ledger: a repository that was moved carries a
-    // ledger whose rows name its old path, which every read below refuses until
-    // the ledger is taken over (or, for another repository's ledger, never).
-    match ledger::settle_identity(ledger_repo) {
-        Ok(reanchored) => out.reanchored_from = reanchored.unwrap_or_default(),
-        Err(e) => {
-            out.add_error(format!(
-                "the ledger's repository could not be confirmed: {e}"
-            ));
-            return out;
+    let spec = RepoSpec {
+        ledger_repo,
+        trigger,
+        siblings,
+        resolved,
+    };
+    ingest_repositories(&[spec], &mut |outs| expired(&outs[0]))
+        .pop()
+        .unwrap_or_default()
+}
+
+/// Runs one shared transcript pass across multiple repositories: walks global
+/// source roots once, opens each appended transcript file once from the minimum
+/// owed offset across all participating repositories, parses each line once,
+/// routes calls to each owning repository and worktree, and commits each
+/// repository ledger independently.
+pub(super) fn ingest_repositories(
+    specs: &[RepoSpec<'_>],
+    expired: &mut dyn FnMut(&[CatchUp]) -> bool,
+) -> Vec<CatchUp> {
+    let mut outs: Vec<CatchUp> = specs.iter().map(|_| CatchUp::default()).collect();
+    if specs.is_empty() {
+        return outs;
+    }
+
+    // Confirm each repository's ledger identity independently before touching
+    // the corpus; a broken or panicking repository does not abort the rest.
+    let mut ready = vec![false; specs.len()];
+    for (idx, spec) in specs.iter().enumerate() {
+        let settled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ledger::settle_identity(spec.ledger_repo)
+        }));
+        match settled {
+            Ok(Ok(reanchored)) => {
+                outs[idx].reanchored_from = reanchored.unwrap_or_default();
+                ready[idx] = true;
+            }
+            Ok(Err(e)) => {
+                outs[idx].add_error(format!(
+                    "the ledger's repository could not be confirmed: {e}"
+                ));
+            }
+            Err(payload) => {
+                let what = panic_text(payload);
+                log::error!(
+                    target: "ingest",
+                    "transcript pass panicked settling identity for {}: {what}",
+                    spec.ledger_repo
+                );
+                outs[idx].add_error(format!("catch-up panicked: {what}"));
+            }
         }
     }
+    if !ready.iter().any(|&ok| ok) {
+        return outs;
+    }
+
     let mut active: Vec<(&'static dyn TranscriptSource, std::path::PathBuf)> = Vec::new();
     // What could not be read of a source's root, for `error`.
-    let mut gaps: Vec<String> = Vec::new();
+    let mut global_gaps: Vec<String> = Vec::new();
     // The active roots a person named by override, whose problems stay as quiet
     // as they always were; every root found by looking is told about.
     let mut explicit_roots: HashSet<std::path::PathBuf> = HashSet::new();
     // A root that is absent where it should not be: the listing is then not the
     // whole corpus, whatever the roots that are there say.
-    let mut missing_root = false;
+    let mut global_missing_root = false;
     // Whether a saved offset may be forgotten at all this pass. An optional
     // source's root problems only report: whether they hold anything back is
     // `track_roots`'s call, from what the source has held before.
-    let mut blocks_forget = false;
+    let mut global_blocks_forget = false;
     // An optional source's default root that is not there (ENOENT, nothing more)
     // is ordinary: "never installed" and "gone since the last pass" are told apart
     // by the source's marker, below.
@@ -358,9 +438,9 @@ fn ingest_family(
             // Part of the corpus could not be located: what is read is not all
             // of it, and no offset may be forgotten on that account.
             any_root = true;
-            missing_root = true;
-            blocks_forget |= !source.optional();
-            gaps.push(gap);
+            global_missing_root = true;
+            global_blocks_forget |= !source.optional();
+            global_gaps.push(gap);
         }
         located.extend(found.list.into_iter().map(|root| (source, root)));
     }
@@ -372,9 +452,9 @@ fn ingest_family(
         // A root that is not an absolute path would be read against whatever
         // directory the app happens to be in.
         if (note || !root.explicit) && !root.path.is_absolute() {
-            missing_root = true;
-            blocks_forget |= !source.optional();
-            gaps.push(format!(
+            global_missing_root = true;
+            global_blocks_forget |= !source.optional();
+            global_gaps.push(format!(
                 "the {name} transcript root {shown} is not an absolute path, so its transcripts were not read"
             ));
             continue;
@@ -390,26 +470,26 @@ fn ingest_family(
                 active.push((source, root.path));
             }
             Ok(_) => {
-                missing_root = true;
-                blocks_forget |= !source.optional();
+                global_missing_root = true;
+                global_blocks_forget |= !source.optional();
                 if note || !root.explicit {
-                    gaps.push(format!(
+                    global_gaps.push(format!(
                         "the {name} transcript root {shown} is not a directory, so its transcripts were not read"
                     ));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !below_a_file(&root.path) => {
                 if root.explicit || !source.optional() {
-                    missing_root = true;
-                    blocks_forget |= !source.optional();
+                    global_missing_root = true;
+                    global_blocks_forget |= !source.optional();
                     if root.explicit && note {
-                        gaps.push(format!(
+                        global_gaps.push(format!(
                             "the {name} transcript root {shown} does not exist, so its transcripts were not read"
                         ));
                     } else if !root.explicit && is_dangling_link(&root.path) {
                         // Something is there and leads nowhere (a volume not
                         // mounted): not a directory that was never made.
-                        gaps.push(format!(
+                        global_gaps.push(format!(
                             "the {name} transcript root {shown} is a link to a path that does not exist, so its transcripts were not read"
                         ));
                     }
@@ -419,10 +499,10 @@ fn ingest_family(
             // that is a file. Never "absent": an unreachable root is not a root
             // with nothing in it.
             Err(e) => {
-                missing_root = true;
-                blocks_forget |= !source.optional();
+                global_missing_root = true;
+                global_blocks_forget |= !source.optional();
                 if note || !root.explicit {
-                    gaps.push(format!(
+                    global_gaps.push(format!(
                         "the {name} transcript root {shown} could not be read ({}), so its transcripts were not read",
                         e.kind()
                     ));
@@ -431,43 +511,91 @@ fn ingest_family(
         }
     }
     if !any_root {
-        out.error = super::NO_TRANSCRIPT_ROOT.into();
-        return out;
+        for (idx, ok) in ready.iter().enumerate() {
+            if *ok {
+                outs[idx].error = super::NO_TRANSCRIPT_ROOT.into();
+            }
+        }
+        return outs;
     }
     if active.is_empty() {
         // No transcripts is the ordinary case for a machine that has never run
         // an agent. Not an error, unless a root was named and is not there.
-        if !gaps.is_empty() {
-            out.walk_complete = Some(false);
-            out.error = gaps.join("; ");
+        if !global_gaps.is_empty() {
+            let joined = global_gaps.join("; ");
+            for (idx, ok) in ready.iter().enumerate() {
+                if *ok {
+                    outs[idx].walk_complete = Some(false);
+                    outs[idx].error = joined.clone();
+                }
+            }
         }
-        return out;
+        return outs;
     }
 
-    // Every checkout of the family decides which of them owns a call, however
-    // many of them this pass has room to serve: a worktree left out of the
-    // pass must still keep its calls from the shallower root around it.
-    let mut roots: Vec<&str> = vec![trigger];
-    let mut seen: HashSet<&str> = HashSet::from([trigger]);
-    for sibling in siblings {
-        if seen.insert(sibling.as_str()) {
-            roots.push(sibling);
+    // Load each ready repository's participants independently.
+    let mut repos: Vec<Option<RepoState<'_>>> = (0..specs.len()).map(|_| None).collect();
+    for (idx, spec) in specs.iter().enumerate() {
+        if !ready[idx] {
+            continue;
+        }
+        let mut roots: Vec<&str> = vec![spec.trigger];
+        let mut seen: HashSet<&str> = HashSet::from([spec.trigger]);
+        for sibling in spec.siblings {
+            if seen.insert(sibling.as_str()) {
+                roots.push(sibling.as_str());
+            }
+        }
+        let paths = &roots[..roots.len().min(MAX_PARTICIPANTS)];
+        let root_set = transcript::RootSet::new(&roots);
+        let path_set = root_set.first(paths.len());
+        let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut out = std::mem::take(&mut outs[idx]);
+            let loaded = participants(spec.ledger_repo, paths, &mut out, &mut |current| {
+                // Temporarily expose the current progress for single-repo tests
+                // that inspect `&CatchUp` inside `expired`.
+                outs[idx] = current.clone();
+                expired(&outs)
+            });
+            outs[idx] = out;
+            loaded
+        }));
+        match loaded {
+            Ok(Some(loaded_participants)) => {
+                let by_path: HashMap<&str, usize> = paths
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| (*path, index))
+                    .collect();
+                repos[idx] = Some(RepoState {
+                    ledger_repo: spec.ledger_repo,
+                    resolved: spec.resolved,
+                    root_set,
+                    path_set,
+                    by_path,
+                    participants: loaded_participants,
+                    owners: Owners::default(),
+                    gaps: global_gaps.clone(),
+                    missing_root: global_missing_root,
+                    blocks_forget: global_blocks_forget,
+                    deferred_resumes: 0,
+                });
+            }
+            Ok(None) => {}
+            Err(payload) => {
+                let what = panic_text(payload);
+                log::error!(
+                    target: "ingest",
+                    "transcript pass panicked loading participants for {}: {what}",
+                    spec.ledger_repo
+                );
+                outs[idx].add_error(format!("catch-up panicked: {what}"));
+            }
         }
     }
-    let paths = &roots[..roots.len().min(MAX_PARTICIPANTS)];
-    // Prepared once for the pass: every call below is attributed by text alone.
-    let root_set = transcript::RootSet::new(&roots);
-    let path_set = root_set.first(paths.len());
-    let mut participants = match participants(ledger_repo, paths, &mut out, expired) {
-        Some(participants) => participants,
-        None => return out,
-    };
-    let by_path: HashMap<&str, usize> = paths
-        .iter()
-        .enumerate()
-        .map(|(index, path)| (*path, index))
-        .collect();
-    let mut owners = Owners::default();
+    if !repos.iter().any(Option::is_some) {
+        return outs;
+    }
 
     // Every optional source has one marker cursor per worktree, in the cursor
     // table beside the file cursors, never listed by a walk and never forgotten.
@@ -479,14 +607,16 @@ fn ingest_family(
         .map(|source| seen_key(*source))
         .collect();
 
-    // Each source is walked on its own, under its own file cap and entry
-    // budget: a source with a huge corpus cannot starve another of its listing.
+    // Each source is walked once across all participating repositories, under
+    // its own file cap and entry budget.
     let mut files: Vec<(&'static dyn TranscriptSource, std::path::PathBuf)> = Vec::new();
     let mut read_roots: Vec<(&'static dyn TranscriptSource, &std::path::Path, usize)> = Vec::new();
     let mut walk = Walk::none();
     for (source, root) in &active {
+        #[cfg(test)]
+        ROOT_WALKS.with(|walks| walks.set(walks.get() + 1));
         let mut listed_here = Vec::new();
-        let walked = super::collect_jsonl_until(root, &mut listed_here, 0, &mut || expired(&out));
+        let walked = super::collect_jsonl_until(root, &mut listed_here, 0, &mut || expired(&outs));
         let counted_unlisted =
             walked.unlisted_depth > 0 || walked.unlisted_cap > 0 || walked.unlisted_lower_bound;
         if (source.reports_unwalkable_root() || !explicit_roots.contains(root))
@@ -494,45 +624,58 @@ fn ingest_family(
             && !walked.cut
             && !counted_unlisted
         {
-            gaps.push(format!(
+            let note = format!(
                 "the {} transcript root {} could not be read in full",
                 source.name(),
                 root.display()
-            ));
+            );
+            for repo in repos.iter_mut().flatten() {
+                repo.gaps.push(note.clone());
+            }
         }
         walk.absorb(&walked);
         read_roots.push((*source, root.as_path(), listed_here.len()));
         files.extend(listed_here.into_iter().map(|path| (*source, path)));
     }
-    track_roots(
-        &mut participants,
-        &active,
-        &read_roots,
-        &mut gaps,
-        &mut missing_root,
-        &mut blocks_forget,
-    );
     let walks_complete = walk.complete;
-    walk.complete &= !missing_root;
     if active.len() > 1 {
         files = single_owner(files, &active);
     }
-    if walk.cut {
-        out.truncated = true;
+    let listed_count = i64::try_from(files.len()).unwrap_or(i64::MAX);
+    let unlisted_total = walk.unlisted_depth.saturating_add(walk.unlisted_cap);
+    for (idx, repo_opt) in repos.iter_mut().enumerate() {
+        let Some(repo) = repo_opt.as_mut() else {
+            continue;
+        };
+        track_roots(
+            &mut repo.participants,
+            &active,
+            &read_roots,
+            &mut repo.gaps,
+            &mut repo.missing_root,
+            &mut repo.blocks_forget,
+        );
+        if walk.cut {
+            outs[idx].truncated = true;
+        }
+        outs[idx].transcripts_listed = listed_count;
+        outs[idx].unlisted_depth = walk.unlisted_depth;
+        outs[idx].unlisted_cap = walk.unlisted_cap;
+        outs[idx].transcripts_unlisted = unlisted_total;
+        outs[idx].unlisted_lower_bound = walk.unlisted_lower_bound;
+        outs[idx].refused_outside_corpus = walk.refused_outside_corpus;
+        outs[idx].walk_complete = Some(walks_complete && !repo.missing_root);
     }
-    out.transcripts_listed = i64::try_from(files.len()).unwrap_or(i64::MAX);
-    out.unlisted_depth = walk.unlisted_depth;
-    out.unlisted_cap = walk.unlisted_cap;
-    out.transcripts_unlisted = walk.unlisted_depth.saturating_add(walk.unlisted_cap);
-    out.unlisted_lower_bound = walk.unlisted_lower_bound;
-    out.refused_outside_corpus = walk.refused_outside_corpus;
-    out.walk_complete = Some(walk.complete);
+
     let mut listed = markers;
     let mut resume_budget = resume_pass_budget();
-    let mut deferred_resumes = 0i64;
     for (source, path) in files {
-        if expired(&out) {
-            out.truncated = true;
+        if expired(&outs) {
+            for (idx, repo_opt) in repos.iter().enumerate() {
+                if repo_opt.is_some() {
+                    outs[idx].truncated = true;
+                }
+            }
             break;
         }
         let file_key = ledger::transcript_key(&path);
@@ -540,7 +683,11 @@ fn ingest_family(
         let meta = match std::fs::metadata(&path) {
             Ok(meta) => meta,
             Err(e) => {
-                out.note_io_failure(&path, "stat", &e);
+                for (idx, repo_opt) in repos.iter().enumerate() {
+                    if repo_opt.is_some() {
+                        outs[idx].note_io_failure(&path, "stat", &e);
+                    }
+                }
                 continue;
             }
         };
@@ -552,17 +699,25 @@ fn ingest_family(
             now: stat,
             answers: HashMap::new(),
         };
-        let owed = owed_on(
-            &participants,
-            &file_key,
-            len,
-            modified_ms,
-            source.legacy_floor(),
-            &mut probe,
-        );
-        // Nothing appended since every participant's last read. This is what
-        // keeps a corpus no agent touched from being re-read every call.
-        let Some(start) = owed.iter().map(|o| o.start).min() else {
+        let mut file_owed: Vec<(usize, Vec<Owed>, u64)> = Vec::new();
+        for (idx, repo_opt) in repos.iter().enumerate() {
+            let Some(repo) = repo_opt.as_ref() else {
+                continue;
+            };
+            let owed = owed_on(
+                &repo.participants,
+                &file_key,
+                len,
+                modified_ms,
+                source.legacy_floor(),
+                &mut probe,
+            );
+            if let Some(repo_start) = owed.iter().map(|o| o.start).min() {
+                file_owed.push((idx, owed, repo_start));
+            }
+        }
+        // Nothing appended since every participating repository's last read.
+        let Some(start) = file_owed.iter().map(|(_, _, s)| *s).min() else {
             continue;
         };
         let file = match std::fs::File::open(&path) {
@@ -570,49 +725,97 @@ fn ingest_family(
             Err(e) => {
                 // The next pass retries it (no cursor moves), but this pass did
                 // not read it, so it is unfinished, not a completed catch-up.
-                out.note_io_failure(&path, "open", &e);
+                for (repo_idx, _, _) in &file_owed {
+                    outs[*repo_idx].note_io_failure(&path, "open", &e);
+                }
                 continue;
             }
         };
+        #[cfg(test)]
+        FILE_OPENS.with(|opens| opens.set(opens.get() + 1));
         let mut reader = match LineReader::seek(file, start, len) {
             Ok(reader) => reader,
             Err(e) => {
-                out.note_io_failure(&path, "seek", &e);
+                for (repo_idx, _, _) in &file_owed {
+                    outs[*repo_idx].note_io_failure(&path, "seek", &e);
+                }
                 continue;
             }
         };
-        out.transcripts += 1;
-        let Some(mut parser) = source.open(&path, start, &mut resume_budget) else {
+        for (repo_idx, _, _) in &file_owed {
+            outs[*repo_idx].transcripts += 1;
+        }
+        // Reuse saved parser state only from a participant whose cursor stands
+        // at `start` with `Standing::Holds`; rebased or rotated cursors fall
+        // back to `CodexParser::recover` or a fresh parse from byte 0.
+        let saved_state: Option<String> = file_owed.iter().find_map(|(repo_idx, owed, _)| {
+            let repo = repos[*repo_idx].as_ref()?;
+            owed.iter().find_map(|o| {
+                (o.start == start && !o.rotated && o.from == Some(start))
+                    .then(|| {
+                        repo.participants[o.participant]
+                            .parser_states
+                            .get(&file_key)
+                    })
+                    .flatten()
+                    .cloned()
+            })
+        });
+        let Some(mut parser) =
+            source.open(&path, start, saved_state.as_deref(), &mut resume_budget)
+        else {
             // Its start cannot be replayed within this pass's budget: nothing is
             // read and no cursor moves, so the next pass tries again. Counted,
             // and the pass is cut short (truncated, with the reason) rather
             // than finished, as a deadline would leave it.
-            out.skipped_lines += 1;
-            deferred_resumes += 1;
+            for (repo_idx, _, _) in &file_owed {
+                outs[*repo_idx].skipped_lines += 1;
+                if let Some(repo) = repos[*repo_idx].as_mut() {
+                    repo.deferred_resumes += 1;
+                }
+            }
             continue;
         };
 
-        let mut drafts: Vec<Vec<ledger::Draft>> = owed.iter().map(|_| Vec::new()).collect();
+        let mut all_drafts: Vec<Vec<Vec<ledger::Draft>>> = file_owed
+            .iter()
+            .map(|(_, owed, _)| owed.iter().map(|_| Vec::new()).collect())
+            .collect();
+        let mut all_touched: Vec<HashSet<usize>> =
+            file_owed.iter().map(|_| HashSet::new()).collect();
         let mut row_file: Option<String> = None;
-        let mut touched: HashSet<usize> = HashSet::new();
         let mut consumed = 0u64;
         let mut finished = false;
+        let mut deadline_hit = false;
         loop {
-            if expired(&out) {
-                out.truncated = true;
+            if expired(&outs) {
+                deadline_hit = true;
+                for (idx, repo_opt) in repos.iter().enumerate() {
+                    if repo_opt.is_some() {
+                        outs[idx].truncated = true;
+                    }
+                }
                 break;
             }
             // The calls to place, and the line they were found on.
-            let (parsed, line_offset, digest) = match reader.next_line() {
+            let (parsed, line_offset, digest, is_finish) = match reader.next_line() {
                 Ok(Some(line)) => {
                     consumed += line.len;
                     let Some(body) = line.body else {
                         // Longer than the reader keeps: counted, never silently lost.
-                        out.skipped_lines += 1;
+                        for (repo_idx, _, repo_start) in &file_owed {
+                            if line.offset >= *repo_start {
+                                outs[*repo_idx].skipped_lines += 1;
+                            }
+                        }
                         continue;
                     };
                     let Ok(text) = std::str::from_utf8(body) else {
-                        out.skipped_lines += 1;
+                        for (repo_idx, _, repo_start) in &file_owed {
+                            if line.offset >= *repo_start {
+                                outs[*repo_idx].skipped_lines += 1;
+                            }
+                        }
                         continue;
                     };
                     let text = text.trim_end_matches('\r');
@@ -621,7 +824,7 @@ fn ingest_family(
                     }
                     let digest = ledger::ids::fnv1a64(body);
                     parser.locate(line.offset, digest);
-                    (parser.parse(text), line.offset, digest)
+                    (parser.parse(text), line.offset, digest, false)
                 }
                 Ok(None) if !finished => {
                     // The end of the file. What the parser is still holding is
@@ -632,17 +835,28 @@ fn ingest_family(
                         ledger::ids::now_millis().saturating_sub(at)
                             > transcript::PENDING_MAX_AGE_MS
                     });
-                    (parser.finish(still), start + consumed, 0)
+                    (parser.finish(still), start + consumed, 0, true)
                 }
                 Ok(None) => break,
                 Err(e) => {
                     // What was read stays read; the rest is owed to the next
                     // pass, and this one is unfinished.
-                    out.note_io_failure(&path, "read", &e);
+                    for (repo_idx, _, _) in &file_owed {
+                        outs[*repo_idx].note_io_failure(&path, "read", &e);
+                    }
                     break;
                 }
             };
-            out.skipped_lines += parsed.skipped;
+            if parsed.skipped > 0 {
+                for (repo_idx, _, repo_start) in &file_owed {
+                    if is_finish || line_offset >= *repo_start {
+                        outs[*repo_idx].skipped_lines += parsed.skipped;
+                    }
+                }
+            }
+            if parsed.calls.is_empty() {
+                continue;
+            }
             let row_file = row_file.get_or_insert_with(|| canonical_file_key(&path));
             for (ordinal, call) in parsed.calls.into_iter().enumerate() {
                 // A call written on the line of its result is still the call of
@@ -653,106 +867,117 @@ fn ingest_family(
                     ordinal,
                     digest,
                 });
-                // One owner per call, and the row is always the owner's:
-                // its path, its task. A removed worktree is found by
-                // its path alone, and only when the family is known (an
-                // unresolved one may hold live worktrees this pass
-                // cannot see). A worktree this pass has no room for
-                // owns its rows just the same. Either is "hosted": the
-                // bytes ride the transaction of the deepest root that
-                // has a slot, whose cursor keeps them exactly-once.
-                let departed = if resolved {
-                    transcript::departed_root(&call, &root_set)
-                } else {
-                    None
-                };
-                let (hosted_owner_root, live_host) = match &departed {
-                    Some(departed) => (Some((departed.root, false)), departed.host),
-                    None => match transcript::attribution_root(&call, &root_set) {
-                        Some(root) if by_path.contains_key(root) => (None, root),
-                        Some(root) => (Some((root, true)), root),
-                        None => continue,
-                    },
-                };
-                let (index, rehosted) = match by_path.get(live_host) {
-                    Some(&index) => (index, false),
-                    None => {
-                        let owner = hosted_owner_root.map_or(live_host, |(root, _)| root);
-                        match transcript::deepest_root(owner, &path_set)
-                            .and_then(|root| by_path.get(root))
-                        {
-                            Some(&index) => (index, true),
+                for (fi, (repo_idx, owed, _)) in file_owed.iter().enumerate() {
+                    let Some(repo) = repos[*repo_idx].as_mut() else {
+                        continue;
+                    };
+                    // One owner per call per repository, and the row is always
+                    // the owner's: its path, its task. A removed worktree is
+                    // found by its path alone, and only when the family is
+                    // known (an unresolved one may hold live worktrees this
+                    // pass cannot see). A worktree this pass has no room for
+                    // owns its rows just the same. Either is "hosted": the
+                    // bytes ride the transaction of the deepest root that
+                    // has a slot, whose cursor keeps them exactly-once.
+                    let departed = if repo.resolved {
+                        transcript::departed_root(&call, &repo.root_set)
+                    } else {
+                        None
+                    };
+                    let (hosted_owner_root, live_host) = match &departed {
+                        Some(departed) => (Some((departed.root, false)), departed.host),
+                        None => match transcript::attribution_root(&call, &repo.root_set) {
+                            Some(root) if repo.by_path.contains_key(root) => (None, root),
+                            Some(root) => (Some((root, true)), root),
                             None => continue,
+                        },
+                    };
+                    let (index, rehosted) = match repo.by_path.get(live_host) {
+                        Some(&index) => (index, false),
+                        None => {
+                            let owner = hosted_owner_root.map_or(live_host, |(root, _)| root);
+                            match transcript::deepest_root(owner, &repo.path_set)
+                                .and_then(|root| repo.by_path.get(root))
+                            {
+                                Some(&index) => (index, true),
+                                None => continue,
+                            }
                         }
+                    };
+                    // A host that owes nothing here has already consumed it.
+                    let Some(slot) = owed.iter().position(|o| o.participant == index) else {
+                        continue;
+                    };
+                    let owes = &owed[slot];
+                    // Bytes before a participant's own cursor are ones
+                    // it has already consumed.
+                    if origin.offset < owes.start {
+                        continue;
                     }
-                };
-                // A host that owes nothing here has already consumed it.
-                let Some(slot) = owed.iter().position(|o| o.participant == index) else {
-                    continue;
-                };
-                let owes = &owed[slot];
-                // Bytes before a participant's own cursor are ones
-                // it has already consumed.
-                if origin.offset < owes.start {
-                    continue;
-                }
-                let participant = &participants[index];
-                // Compared as instants: a transcript's own spelling may
-                // carry an offset, which does not order as text. A time
-                // that cannot be read is not skipped; a duplicate row
-                // is recoverable, a lost one is not.
-                if owes.floored
-                    && participant.baseline_ms > 0
-                    && ledger::ids::parse_event_time(&call.ts_utc)
-                        .is_some_and(|at| at <= participant.baseline_ms)
-                {
-                    continue;
-                }
-                let (worktree, history) = match hosted_owner_root {
-                    Some((root, live)) => {
-                        match hosted_owner(ledger_repo, root, live, &mut owners, &mut out) {
-                            Some(owner) => {
-                                // Consumed in a pass of its own, or
-                                // hosted by an earlier one.
-                                if consumed_by(
-                                    &owners.hosted[owner],
-                                    &file_key,
-                                    origin.offset,
-                                    len,
-                                    &mut probe,
-                                ) {
-                                    continue;
+                    let participant = &repo.participants[index];
+                    // Compared as instants: a transcript's own spelling may
+                    // carry an offset, which does not order as text. A time
+                    // that cannot be read is not skipped; a duplicate row
+                    // is recoverable, a lost one is not.
+                    if owes.floored
+                        && participant.baseline_ms > 0
+                        && ledger::ids::parse_event_time(&call.ts_utc)
+                            .is_some_and(|at| at <= participant.baseline_ms)
+                    {
+                        continue;
+                    }
+                    let (worktree, history) = match hosted_owner_root {
+                        Some((root, live)) => {
+                            match hosted_owner(
+                                repo.ledger_repo,
+                                root,
+                                live,
+                                &mut repo.owners,
+                                &mut outs[*repo_idx],
+                            ) {
+                                Some(owner) => {
+                                    // Consumed in a pass of its own, or
+                                    // hosted by an earlier one.
+                                    if consumed_by(
+                                        &repo.owners.hosted[owner],
+                                        &file_key,
+                                        origin.offset,
+                                        len,
+                                        &mut probe,
+                                    ) {
+                                        continue;
+                                    }
+                                    all_touched[fi].insert(owner);
+                                    (root, &repo.owners.hosted[owner].history)
                                 }
-                                touched.insert(owner);
-                                (root, &owners.hosted[owner].history)
-                            }
-                            // Past the bound on untrusted names: the
-                            // row is still the owner's and the host's
-                            // cursor still keeps it exactly-once, but
-                            // the owner's own cursor is not touched,
-                            // and its task is not looked up.
-                            None => {
-                                out.departed_overflow += 1;
-                                (root, &NO_HISTORY)
+                                // Past the bound on untrusted names: the
+                                // row is still the owner's and the host's
+                                // cursor still keeps it exactly-once, but
+                                // the owner's own cursor is not touched,
+                                // and its task is not looked up.
+                                None => {
+                                    outs[*repo_idx].departed_overflow += 1;
+                                    (root, &NO_HISTORY)
+                                }
                             }
                         }
-                    }
-                    None => (participant.path.as_str(), &participant.history),
-                };
-                drafts[slot].push(super::transcript_draft(
-                    &call,
-                    source.actor_id(),
-                    ledger_repo,
-                    worktree,
-                    history,
-                    ledger::TranscriptRow {
-                        file_key: row_file.clone(),
-                        offset: origin.offset,
-                        ordinal: origin.ordinal,
-                        digest: origin.digest,
-                    },
-                ));
-                out.rehosted_calls += i64::from(rehosted);
+                        None => (participant.path.as_str(), &participant.history),
+                    };
+                    all_drafts[fi][slot].push(super::transcript_draft(
+                        &call,
+                        source.actor_id(),
+                        repo.ledger_repo,
+                        worktree,
+                        history,
+                        ledger::TranscriptRow {
+                            file_key: row_file.clone(),
+                            offset: origin.offset,
+                            ordinal: origin.ordinal,
+                            digest: origin.digest,
+                        },
+                    ));
+                    outs[*repo_idx].rehosted_calls += i64::from(rehosted);
+                }
             }
         }
         #[cfg(test)]
@@ -765,158 +990,211 @@ fn ingest_family(
         let end = parser
             .held_from()
             .map_or(start + consumed, |held| held.clamp(start, start + consumed));
+        // Only persist parser state when `end` matches the parser's exact read
+        // position; if a parser holds an earlier line, its in-memory state has
+        // moved past `end`.
+        let parser_state = (end == start + consumed).then(|| parser.state()).flatten();
         // Taken from the file as it stands once the lines are read, and only
         // when a cursor is to be written at all.
         // The stat recorded with it is the one taken before the read: a file
         // written during or after the read then differs on the next pass and is
         // re-hashed, never taken for unchanged.
         let fingerprint = fingerprint_at(&path, end, stat);
-        let mut has_events = false;
-        for (owes, drafts) in owed.iter().zip(drafts) {
-            // A pass cut before it reached this participant's cursor moved
-            // nothing for it; recording `end` would send the cursor backwards.
-            if end < owes.start {
+
+        for (((repo_idx, owed, _), repo_drafts), touched) in
+            file_owed.into_iter().zip(all_drafts).zip(all_touched)
+        {
+            let Some(repo) = repos[repo_idx].as_mut() else {
                 continue;
+            };
+            let mut has_events = false;
+            for (owes, drafts) in owed.iter().zip(repo_drafts) {
+                // A pass cut before it reached this participant's cursor moved
+                // nothing for it; recording `end` would send the cursor backwards.
+                if end < owes.start {
+                    continue;
+                }
+                // A rotated cursor is rewritten even where the new file ends at the
+                // old offset, or it would read as rotated again on every pass.
+                // And a cursor held where it already stands still commits the rows
+                // found past it: they are not waited for, and the pass that reads
+                // them again finds them recorded (their identity refuses a copy).
+                let moves = owes.from != Some(end) || owes.rotated || !drafts.is_empty();
+                if moves && !(owes.from.is_none() && end == 0 && drafts.is_empty()) {
+                    has_events |= !drafts.is_empty();
+                    repo.participants[owes.participant]
+                        .pending
+                        .push(ledger::TranscriptAdvance {
+                            file_key: file_key.clone(),
+                            from: owes.from,
+                            to: end,
+                            fingerprint: fingerprint.clone(),
+                            parser_state: parser_state.clone(),
+                            drafts,
+                        });
+                }
             }
-            // A rotated cursor is rewritten even where the new file ends at the
-            // old offset, or it would read as rotated again on every pass.
-            // And a cursor held where it already stands still commits the rows
-            // found past it: they are not waited for, and the pass that reads
-            // them again finds them recorded (their identity refuses a copy).
-            let moves = owes.from != Some(end) || owes.rotated || !drafts.is_empty();
-            if moves && !(owes.from.is_none() && end == 0 && drafts.is_empty()) {
-                has_events |= !drafts.is_empty();
-                participants[owes.participant]
-                    .pending
-                    .push(ledger::TranscriptAdvance {
+            // A removed worktree moves with the root that hosted its rows, so one
+            // re-created at the same path resumes after them instead of reading
+            // them again as its own. A cursor past the file is stale: it was
+            // rewritten shorter, and is read again from the start.
+            for owner in touched {
+                let owner = &mut repo.owners.hosted[owner];
+                let current = owner.offsets.get(&file_key).copied();
+                // Or rewritten under it: its fingerprint no longer matches.
+                let rotated = probe.standing(owner, &file_key) != Standing::Holds;
+                if rotated || current.is_none_or(|current| current < end || current > len) {
+                    owner.pending.push(ledger::TranscriptAdvance {
                         file_key: file_key.clone(),
-                        from: owes.from,
+                        from: current,
                         to: end,
                         fingerprint: fingerprint.clone(),
-                        drafts,
+                        parser_state: parser_state.clone(),
+                        drafts: Vec::new(),
                     });
-            }
-        }
-        // A removed worktree moves with the root that hosted its rows, so one
-        // re-created at the same path resumes after them instead of reading
-        // them again as its own. A cursor past the file is stale: it was
-        // rewritten shorter, and is read again from the start.
-        for owner in touched {
-            let owner = &mut owners.hosted[owner];
-            let current = owner.offsets.get(&file_key).copied();
-            // Or rewritten under it: its fingerprint no longer matches.
-            let rotated = probe.standing(owner, &file_key) != Standing::Holds;
-            if rotated || current.is_none_or(|current| current < end || current > len) {
-                owner.pending.push(ledger::TranscriptAdvance {
-                    file_key: file_key.clone(),
-                    from: current,
-                    to: end,
-                    fingerprint: fingerprint.clone(),
-                    drafts: Vec::new(),
-                });
-                owner.offsets.insert(file_key.clone(), end);
-                match &fingerprint {
-                    Some(fingerprint) => {
-                        owner
-                            .fingerprints
-                            .insert(file_key.clone(), fingerprint.clone());
+                    owner.offsets.insert(file_key.clone(), end);
+                    match &fingerprint {
+                        Some(fingerprint) => {
+                            owner
+                                .fingerprints
+                                .insert(file_key.clone(), fingerprint.clone());
+                        }
+                        None => {
+                            owner.fingerprints.remove(&file_key);
+                        }
                     }
-                    None => {
-                        owner.fingerprints.remove(&file_key);
+                    match &parser_state {
+                        Some(state) => {
+                            owner.parser_states.insert(file_key.clone(), state.clone());
+                        }
+                        None => {
+                            owner.parser_states.remove(&file_key);
+                        }
                     }
                 }
             }
+            // Events are committed as soon as their transcript is read, so a
+            // deadline never discards them. Offset-only advances are batched: a
+            // first read of a corpus holding nothing for these worktrees is
+            // thousands of them.
+            let pending: usize = repo
+                .participants
+                .iter()
+                .chain(&repo.owners.hosted)
+                .map(|p| p.pending.len())
+                .sum();
+            if (has_events || pending >= ADVANCE_BATCH)
+                && !commit_guarded(
+                    repo.ledger_repo,
+                    &mut repo.participants,
+                    &mut repo.owners.hosted,
+                    &mut outs[repo_idx],
+                )
+            {
+                repos[repo_idx] = None;
+            }
         }
-        // Events are committed as soon as their transcript is read, so a
-        // deadline never discards them. Offset-only advances are batched: a
-        // first read of a corpus holding nothing for these worktrees is
-        // thousands of them.
-        let pending: usize = participants
-            .iter()
-            .chain(&owners.hosted)
-            .map(|p| p.pending.len())
-            .sum();
-        if (has_events || pending >= ADVANCE_BATCH)
-            && !commit(ledger_repo, &mut participants, &mut owners.hosted, &mut out)
-        {
-            return out;
-        }
-        if out.truncated {
+        if deadline_hit || !repos.iter().any(Option::is_some) {
             break;
         }
     }
-    if deferred_resumes > 0 {
-        out.truncated = true;
-        out.add_error(format!(
-            "catch-up truncated: {deferred_resumes} transcript(s) deferred to the next pass, \
-             their resume replay is past this pass's byte budget"
-        ));
-    }
-    if !commit(ledger_repo, &mut participants, &mut owners.hosted, &mut out) {
-        return out;
-    }
-    // Forget transcripts that are gone, but only on a pass that saw the whole
-    // corpus: a file missing from a partial listing may still exist, and
-    // forgetting its offset would replay it. Hosted owners hold cursors too,
-    // for the files this pass met them in.
-    let forgets = walks_complete && !blocks_forget && !out.truncated;
-    let mut stale = 0usize;
-    if forgets {
-        for participant in participants.into_iter().chain(owners.hosted) {
-            let gone: Vec<String> = participant
-                .offsets
-                .into_keys()
-                .filter(|key| !listed.contains(key))
-                .collect();
-            if let Err(e) = ledger::forget_transcripts(ledger_repo, &participant.path, &gone) {
-                out.add_error(format!("vanished transcripts could not be forgotten: {e}"));
-                stale += gone.len();
-            }
+
+    for (idx, repo_opt) in repos.into_iter().enumerate() {
+        let Some(mut repo) = repo_opt else {
+            continue;
+        };
+        let out = &mut outs[idx];
+        if repo.deferred_resumes > 0 {
+            out.truncated = true;
+            out.add_error(format!(
+                "catch-up truncated: {} transcript(s) deferred to the next pass, \
+                 their resume replay is past this pass's byte budget",
+                repo.deferred_resumes
+            ));
         }
-    } else {
-        stale = participants
-            .iter()
-            .chain(&owners.hosted)
-            .flat_map(|participant| participant.offsets.keys())
-            .filter(|key| !listed.contains(*key))
-            .count();
-    }
-    out.stale_cursors = i64::try_from(stale).unwrap_or(i64::MAX);
-    // Files the walk saw and did not list were not read: the pass is a floor,
-    // however it ended, and says how much it left and why. After the forget
-    // decision above, which a walk that left any behind never reaches.
-    if out.transcripts_unlisted > 0 || out.unlisted_lower_bound {
-        out.truncated = true;
-        let at_least = if out.unlisted_lower_bound {
-            "at least "
+        if !commit_guarded(
+            repo.ledger_repo,
+            &mut repo.participants,
+            &mut repo.owners.hosted,
+            out,
+        ) {
+            continue;
+        }
+        // Forget transcripts that are gone, but only on a pass that saw the whole
+        // corpus: a file missing from a partial listing may still exist, and
+        // forgetting its offset would replay it. Hosted owners hold cursors too,
+        // for the files this pass met them in.
+        let forgets = walks_complete && !repo.blocks_forget && !out.truncated;
+        let mut stale = 0usize;
+        if forgets {
+            for participant in repo.participants.into_iter().chain(repo.owners.hosted) {
+                let gone: Vec<String> = participant
+                    .offsets
+                    .into_keys()
+                    .filter(|key| !listed.contains(key))
+                    .collect();
+                let forgot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ledger::forget_transcripts(repo.ledger_repo, &participant.path, &gone)
+                }));
+                match forgot {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        out.add_error(format!("vanished transcripts could not be forgotten: {e}"));
+                        stale += gone.len();
+                    }
+                    Err(payload) => {
+                        let what = panic_text(payload);
+                        out.add_error(format!("catch-up panicked: {what}"));
+                        stale += gone.len();
+                    }
+                }
+            }
         } else {
-            ""
-        };
-        let note = format!(
-            "{} {at_least}{} file(s) unlisted and unread \
-             ({} below the depth bound, {} past the file cap), {} listed",
-            super::UNLISTED_TRUNCATION_PREFIX,
-            out.transcripts_unlisted,
-            out.unlisted_depth,
-            out.unlisted_cap,
-            out.transcripts_listed
-        );
-        out.error = if out.error.is_empty() {
-            note
-        } else {
-            format!("{}; {note}", out.error)
-        };
+            stale = repo
+                .participants
+                .iter()
+                .chain(&repo.owners.hosted)
+                .flat_map(|participant| participant.offsets.keys())
+                .filter(|key| !listed.contains(*key))
+                .count();
+        }
+        out.stale_cursors = i64::try_from(stale).unwrap_or(i64::MAX);
+        // Files the walk saw and did not list were not read: the pass is a floor,
+        // however it ended, and says how much it left and why. After the forget
+        // decision above, which a walk that left any behind never reaches.
+        if out.transcripts_unlisted > 0 || out.unlisted_lower_bound {
+            out.truncated = true;
+            let at_least = if out.unlisted_lower_bound {
+                "at least "
+            } else {
+                ""
+            };
+            let note = format!(
+                "{} {at_least}{} file(s) unlisted and unread \
+                 ({} below the depth bound, {} past the file cap), {} listed",
+                super::UNLISTED_TRUNCATION_PREFIX,
+                out.transcripts_unlisted,
+                out.unlisted_depth,
+                out.unlisted_cap,
+                out.transcripts_listed
+            );
+            out.error = if out.error.is_empty() {
+                note
+            } else {
+                format!("{}; {note}", out.error)
+            };
+        }
+        // A root that was named and could not be read is a gap in the history, and
+        // is said whether or not anything else went wrong.
+        for gap in repo.gaps {
+            out.error = if out.error.is_empty() {
+                gap
+            } else {
+                format!("{}; {gap}", out.error)
+            };
+        }
     }
-    // A root that was named and could not be read is a gap in the history, and
-    // is said whether or not anything else went wrong.
-    for gap in gaps {
-        out.error = if out.error.is_empty() {
-            gap
-        } else {
-            format!("{}; {gap}", out.error)
-        };
-    }
-    out
+    outs
 }
 
 /// How many roots a marker remembers.
@@ -1098,6 +1376,7 @@ fn track_roots(
                 from,
                 to: 1,
                 fingerprint: Some(text.clone()),
+                parser_state: None,
                 drafts: Vec::new(),
             });
         }
@@ -1220,22 +1499,24 @@ fn hosted_owner(
     if !live && owners.departed >= MAX_DEPARTED_OWNERS {
         return None;
     }
-    let (offsets, fingerprints) = match ledger::transcript_progress_many(ledger_repo, &[root]) {
-        Ok(mut progress) => progress
-            .pop()
-            .map(|p| (p.offsets, p.fingerprints))
-            .unwrap_or_default(),
-        Err(e) => {
-            out.add_error(format!(
-                "an owner's transcript progress could not be read: {e}"
-            ));
-            (HashMap::new(), HashMap::new())
-        }
-    };
+    let (offsets, fingerprints, parser_states) =
+        match ledger::transcript_progress_many(ledger_repo, &[root]) {
+            Ok(mut progress) => progress
+                .pop()
+                .map(|p| (p.offsets, p.fingerprints, p.parser_states))
+                .unwrap_or_default(),
+            Err(e) => {
+                out.add_error(format!(
+                    "an owner's transcript progress could not be read: {e}"
+                ));
+                (HashMap::new(), HashMap::new(), HashMap::new())
+            }
+        };
     owners.hosted.push(Participant {
         path: root.to_string(),
         offsets,
         fingerprints,
+        parser_states,
         baseline: String::new(),
         baseline_ms: 0,
         history: load_history(ledger_repo, root, out),
@@ -1351,6 +1632,7 @@ fn participants(
                     path: (*path).to_string(),
                     offsets: progress.offsets,
                     fingerprints: progress.fingerprints,
+                    parser_states: progress.parser_states,
                     baseline_ms: super::iso_to_millis(&baseline),
                     baseline,
                     history: load_history(ledger_repo, path, out),
@@ -1440,6 +1722,30 @@ fn below_a_file(path: &std::path::Path) -> bool {
 /// canonicalized keeps its own spelling.
 fn canonical_file_key(path: &std::path::Path) -> String {
     ledger::transcript_key(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// [`commit`] wrapped in `catch_unwind` so a panic committing one repository's
+/// ledger cannot abort other repositories in a shared pass.
+fn commit_guarded(
+    ledger_repo: &str,
+    participants: &mut [Participant],
+    hosted: &mut [Participant],
+    out: &mut CatchUp,
+) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        commit(ledger_repo, participants, hosted, out)
+    })) {
+        Ok(ok) => ok,
+        Err(payload) => {
+            let what = panic_text(payload);
+            log::error!(
+                target: "ingest",
+                "transcript commit panicked for {ledger_repo}: {what}"
+            );
+            out.add_error(format!("catch-up panicked: {what}"));
+            false
+        }
+    }
 }
 
 /// Commits every participant's `pending` advances in one transaction, emptying

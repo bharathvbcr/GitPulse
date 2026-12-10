@@ -37,7 +37,9 @@
   import { CONTEXT_UNKNOWN, type ContextRead } from "../terminal/sessionContext";
   import {
     browserIpc,
+    createSnapshotDriftRefresher,
     cropSnapshotToElementBase64,
+    hasPickSnapshotDrifted,
     isOccluded,
     lastAddress,
     normalizeAddress,
@@ -50,15 +52,19 @@
     toWindowPoints,
     unreachableMessage,
     pageEventsReady,
+    type BrowserDomEdit,
+    type BrowserEditBatchResult,
     type BrowserElementPick,
     type BrowserSnapshotPreview,
     type HistoryStep,
     type LocalServerDiscovery,
     type PageEvent,
     type PaneBounds,
+    type PickSnapshotBaseline,
   } from "../browser/browserSession";
   import {
     annotateSnapshotWithPicksBase64,
+    buildEditManifest,
     formatRichElementPrompt,
     type PickerCaptureMode,
   } from "../browser/elementPicker";
@@ -66,6 +72,7 @@
 
   let {
     tabId,
+    repoPath = null,
     onscreen = false,
     onTitle,
     initialUrl,
@@ -74,6 +81,8 @@
     onSendToAgent,
   }: {
     tabId: string;
+    /** Worktree path this browser session is bound to (`tab.checkout ?? repoPath`). */
+    repoPath?: string | null;
     /** This tab's pane is the one (or one of the split panes) on screen. */
     onscreen?: boolean;
     /** The page's title, for the tab strip. */
@@ -88,6 +97,16 @@
     onSendToAgent?: (reference: string) => void;
   } = $props();
 
+  const activeRepoPath = $derived(repoPath ?? $currentRepoPath ?? null);
+
+  function requireRepoPath(): string {
+    const target = activeRepoPath?.trim();
+    if (!target) {
+      throw new Error("Open a trusted repository before using a browser session.");
+    }
+    return target;
+  }
+
   let address = $state(lastAddress());
   let editing = $state(false);
   let loading = $state(false);
@@ -96,6 +115,8 @@
   let inspecting = $state(false);
   let pickPreview = $state.raw<BrowserSnapshotPreview | null>(null);
   let pickSnapshotVersion = $state(0);
+  let pickSyncPending = $state(false);
+  let pickSnapshotBaseline: PickSnapshotBaseline | null = null;
   let error = $state<string | null>(null);
   /** Nothing answered at the last address (`unreachable`): Reload loads it again. */
   let unreachable = $state(false);
@@ -229,12 +250,12 @@
   let discoveryError = $state<string | null>(null);
   let discoverySeq = 0;
 
-  async function refreshLocalServers(repoPath = $currentRepoPath) {
+  async function refreshLocalServers(targetRepoPath = activeRepoPath) {
     const seq = ++discoverySeq;
     discoveringServers = true;
     discoveryError = null;
     try {
-      const result = await browserIpc.discoverLocalServers(repoPath);
+      const result = await browserIpc.discoverLocalServers(targetRepoPath);
       if (!disposed && seq === discoverySeq) {
         serverDiscovery = result;
       }
@@ -257,7 +278,7 @@
   }
 
   $effect(() => {
-    const repo = $currentRepoPath;
+    const repo = activeRepoPath;
     if (!opened && onscreen && (!initialUrl || terminated)) {
       void refreshLocalServers(repo);
     }
@@ -339,7 +360,8 @@
     if (opened) {
       await pageEventsReady();
       await send(async () => {
-        await browserIpc.navigate(tabId, url);
+        const targetRepo = requireRepoPath();
+        await browserIpc.navigate(tabId, url, targetRepo);
         if (url !== "about:blank") onUrl?.(url);
       });
       return;
@@ -351,7 +373,8 @@
     const at = bounds ?? { x: 0, y: 0, width: 0, height: 0 };
     try {
       await send(async () => {
-        await browserIpc.open(tabId, url, at);
+        const targetRepo = requireRepoPath();
+        await browserIpc.open(tabId, url, at, targetRepo);
         // wry shows a new view at once; hide it again if it should not be.
         opened = true;
         sentBounds = at;
@@ -371,10 +394,18 @@
       void submit();
       return;
     }
-    if (opened) void send(() => browserIpc.go(tabId, to));
+    if (opened) {
+      void send(async () => {
+        const targetRepo = requireRepoPath();
+        await browserIpc.go(tabId, to, targetRepo);
+      });
+    }
   }
 
   function cancelPickElement() {
+    pickDriftRefresher.cancel();
+    pickSnapshotBaseline = null;
+    pickSyncPending = false;
     picking = false;
     pickPreview = null;
   }
@@ -406,6 +437,7 @@
 
   onDestroy(() => {
     disposed = true;
+    pickDriftRefresher.dispose();
     if (frame) cancelAnimationFrame(frame);
     // Behind anything still queued, so an open in flight is closed after it
     // lands; a page already closed (the tab's ×) is not closed twice.
@@ -447,7 +479,8 @@
     capturing = true;
     error = null;
     try {
-      const pngPath = await browserIpc.snapshot(tabId);
+      const targetRepo = requireRepoPath();
+      const pngPath = await browserIpc.snapshot(tabId, targetRepo);
       const formattedPath = /\s/.test(pngPath) ? `"${pngPath}"` : pngPath;
       onSendToAgent(`@${formattedPath} `);
     } catch (cause) {
@@ -467,9 +500,11 @@
     capturing = true;
     error = null;
     try {
-      const preview = await browserIpc.snapshotPreview(tabId);
+      const targetRepo = requireRepoPath();
+      const preview = await browserIpc.snapshotPreview(tabId, targetRepo);
       if (!disposed) {
         pickPreview = preview;
+        pickSnapshotBaseline = { domRevision: preview.dom_revision };
         picking = true;
       }
     } catch (cause) {
@@ -493,7 +528,34 @@
       shadowHost?: string;
     },
   ): Promise<BrowserElementPick> {
-    return browserIpc.inspectPoint(tabId, x, y, viewportWidth, viewportHeight, options);
+    const targetRepo = requireRepoPath();
+    const pick = await browserIpc.inspectPoint(tabId, x, y, viewportWidth, viewportHeight, targetRepo, options);
+    if (!disposed && picking && pickSnapshotBaseline) {
+      if (hasPickSnapshotDrifted(pickSnapshotBaseline, pick)) {
+        pickDriftRefresher.notifyDrift();
+      } else {
+        if (
+          (pickSnapshotBaseline.domRevision === undefined || pickSnapshotBaseline.domRevision === 0) &&
+          pick.dom_revision &&
+          pick.dom_revision > 0
+        ) {
+          pickSnapshotBaseline.domRevision = pick.dom_revision;
+        }
+        if (pickSnapshotBaseline.scrollX === undefined && Number.isFinite(pick.scroll_x)) {
+          pickSnapshotBaseline.scrollX = pick.scroll_x;
+        }
+        if (pickSnapshotBaseline.scrollY === undefined && Number.isFinite(pick.scroll_y)) {
+          pickSnapshotBaseline.scrollY = pick.scroll_y;
+        }
+        if (pickSnapshotBaseline.viewportWidth === undefined && Number.isFinite(pick.viewport_width)) {
+          pickSnapshotBaseline.viewportWidth = pick.viewport_width;
+        }
+        if (pickSnapshotBaseline.viewportHeight === undefined && Number.isFinite(pick.viewport_height)) {
+          pickSnapshotBaseline.viewportHeight = pick.viewport_height;
+        }
+      }
+    }
+    return pick;
   }
 
   async function refreshPickSnapshot() {
@@ -504,12 +566,14 @@
       await send(async () => {
         if (!opened || !picking) return;
         try {
+          const targetRepo = requireRepoPath();
           sentVisible = true;
           await browserIpc.setVisible(tabId, true);
           await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-          const fresh = await browserIpc.snapshotPreview(tabId);
+          const fresh = await browserIpc.snapshotPreview(tabId, targetRepo);
           if (!disposed && picking) {
             pickPreview = fresh;
+            pickSnapshotBaseline = { domRevision: fresh.dom_revision };
             pickSnapshotVersion++;
           }
         } finally {
@@ -524,13 +588,71 @@
     }
   }
 
+  const pickDriftRefresher = createSnapshotDriftRefresher({
+    debounceMs: 250,
+    cooldownMs: 1000,
+    onRefresh: refreshPickSnapshot,
+    onPendingChange: (pending) => {
+      if (!disposed) pickSyncPending = pending;
+    },
+  });
+
+  let effectiveRepoPath = $derived(repoPath ?? $currentRepoPath);
+
+  async function applyPickEdits(edits: BrowserDomEdit[]): Promise<BrowserEditBatchResult | undefined> {
+    if (!opened || !picking || capturing || inspecting) return undefined;
+    capturing = true;
+    error = null;
+    let outcome: BrowserEditBatchResult | undefined;
+    try {
+      await send(async () => {
+        if (!opened || !picking) return;
+        const result = await browserIpc.applyEditBatch(tabId, edits, requireRepoPath());
+        outcome = result;
+        if (!disposed && picking && result.snapshot) {
+          pickDriftRefresher.cancel();
+          pickPreview = result.snapshot;
+          pickSnapshotBaseline = { domRevision: result.snapshot.dom_revision };
+          pickSnapshotVersion++;
+        }
+      });
+    } finally {
+      if (!disposed) capturing = false;
+    }
+    return outcome;
+  }
+
+  async function resetPickEdits(): Promise<BrowserSnapshotPreview | undefined> {
+    if (!opened || !picking || capturing || inspecting) return undefined;
+    capturing = true;
+    error = null;
+    let fresh: BrowserSnapshotPreview | undefined;
+    try {
+      await send(async () => {
+        if (!opened || !picking) return;
+        const snapshot = await browserIpc.resetEdits(tabId, requireRepoPath());
+        fresh = snapshot;
+        if (!disposed && picking) {
+          pickDriftRefresher.cancel();
+          pickPreview = snapshot;
+          pickSnapshotBaseline = { domRevision: snapshot.dom_revision };
+          pickSnapshotVersion++;
+        }
+      });
+    } finally {
+      if (!disposed) capturing = false;
+    }
+    return fresh;
+  }
+
   async function confirmPickSend(payload: {
     picks: BrowserElementPick[];
     captureMode: PickerCaptureMode;
     note: string;
     includeStyles: boolean;
+    stagedEdits?: BrowserDomEdit[];
   }) {
-    const { picks, captureMode, note, includeStyles } = payload;
+    const { picks, captureMode, note, includeStyles, stagedEdits = [] } = payload;
     if (!onSendToAgent || picks.length === 0 || !pickPreview) return;
     const snapshot = pickPreview;
     inspecting = true;
@@ -546,9 +668,11 @@
             : await cropSnapshotToElementBase64(snapshot.data_url, picks[0]);
         if (encoded) {
           try {
+            const targetRepo = requireRepoPath();
             imagePath = await invoke<string>("cmd_terminal_save_clipboard_image", {
               tabId,
               pngBase64: encoded,
+              repoPath: targetRepo,
             });
           } catch (cause) {
             imagePath = snapshot.path;
@@ -556,14 +680,31 @@
           }
         }
       }
+      let editManifestPath: string | null = null;
+      let manifestSaveError: string | null = null;
+      if (stagedEdits.length > 0 && effectiveRepoPath) {
+        try {
+          const manifest = buildEditManifest(picks, stagedEdits, {
+            note,
+            snapshotPath: imagePath,
+          });
+          editManifestPath = await browserIpc.saveEditManifest(effectiveRepoPath, tabId, manifest);
+        } catch (cause) {
+          manifestSaveError = describeError(cause, "browser");
+        }
+      }
       const prompt = formatRichElementPrompt(imagePath, picks, {
         note,
         includeStyles,
         includeAncestors: includeStyles,
+        editManifestPath,
+        stagedEdits,
       });
       if (!disposed) {
         cancelPickElement();
-        if (cropSaveError) {
+        if (manifestSaveError) {
+          error = `Sent edits inline; couldn't write edit manifest: ${manifestSaveError}`;
+        } else if (cropSaveError) {
           error = `Attached the full snapshot; couldn't save the element screenshot: ${cropSaveError}`;
         }
         if (prompt) onSendToAgent(prompt);
@@ -778,9 +919,12 @@
         preview={pickPreview}
         busy={capturing || inspecting}
         snapshotVersion={pickSnapshotVersion}
+        syncPending={pickSyncPending}
         onInspectPoint={inspectPickPoint}
+        onApplyEdits={applyPickEdits}
+        onResetEdits={resetPickEdits}
         onConfirmSend={onSendToAgent ? confirmPickSend : undefined}
-        onRefreshSnapshot={refreshPickSnapshot}
+        onRefreshSnapshot={() => pickDriftRefresher.runManual()}
         onCancel={cancelPickElement}
       />
     {:else if onscreen && occluded}

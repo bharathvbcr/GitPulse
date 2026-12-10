@@ -415,8 +415,32 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 473 with the crash dialog's eight commands: pending, resolve, preflight,
     // post, comment, bundle, and the two safe-mode ones.
     // 474 with cmd_get_commit_signing_config (active commit-signing config read).
+    // 475 with the two turn-checkpoint settings commands:
+    // cmd_turn_checkpoint_settings and cmd_turn_checkpoint_settings_save.
+    // 478 with the per-repository checkpoint policy and selective restore:
+    // cmd_turn_checkpoint_policy, cmd_turn_checkpoint_policy_save and
+    // cmd_restore_turn_checkpoint_files.
+    // 481 with the three staged browser live-preview editor commands:
+    // cmd_browser_apply_edit_batch, cmd_browser_reset_edits, cmd_browser_save_edit_manifest.
+    // 482 with cmd_ai_pre_review.
+    // 485 with cmd_get_offline_mode, cmd_set_offline_mode, and cmd_fetch_remote_image.
+    // 499 after merging the integration lanes: the scanner over the combined
+    // crate (both lanes' commands, including ones whose count bumps were not
+    // recorded above) reports 499.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(474);
+    expect(found.size).toBe(499);
+    expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
+    expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
+    for (const editCmd of [
+      "cmd_browser_apply_edit_batch",
+      "cmd_browser_reset_edits",
+      "cmd_browser_save_edit_manifest",
+    ]) {
+      expect(found.has(editCmd)).toBe(true);
+    }
+    for (const offlineCmd of ["cmd_get_offline_mode", "cmd_set_offline_mode", "cmd_fetch_remote_image"]) {
+      expect(found.has(offlineCmd)).toBe(true);
+    }
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",

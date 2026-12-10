@@ -1,17 +1,41 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import { FETCH_REMOTE_IMAGE_COMMAND, resetRemoteImagesForTests } from "../net/remoteImage";
+import { interfaceStore } from "../stores/interfaceStore";
 import {
   findFragmentTarget,
   handleMarkdownClick,
   handleMarkdownKeydown,
   MARKDOWN_ID_PREFIX,
   prepareRenderedMarkdownFragment,
+  prepareRenderedMarkdown,
   resolveMarkdownLink,
   type MarkdownClickContext,
   type MarkdownNote,
 } from "./markdownLinks";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+
+const mockedInvoke = vi.mocked(invoke);
+let blobCounter = 0;
+
+beforeEach(() => {
+  resetRemoteImagesForTests();
+  interfaceStore.reset();
+  mockedInvoke.mockReset();
+  blobCounter = 0;
+  vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:test-md-${++blobCounter}`);
+  vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  mockedInvoke.mockImplementation(async (cmd: string) => {
+    if (cmd === FETCH_REMOTE_IMAGE_COMMAND) {
+      return { contentType: "image/png", dataBase64: "iVBORw0KGgo=" };
+    }
+    throw new Error(`unexpected command ${cmd}`);
+  });
+});
 
 const note: MarkdownNote = { repoPath: "/work/repo", path: "docs/guide/README.md" };
 
@@ -141,20 +165,28 @@ function context(overrides: Partial<MarkdownClickContext> = {}): MarkdownClickCo
 }
 
 describe("handleMarkdownClick", () => {
-  it("loads a withheld remote picture only when it is clicked, and only for network addresses", () => {
+  it("loads a withheld remote picture only when it is clicked, routed through Rust into a blob: URL", async () => {
     const attrs = { src: "#", "data-withheld-src": "https://tracker.example/p.png?u=1" };
     const picture = element(attrs, ["img[data-withheld-src]"]);
     const click = event(picture);
     handleMarkdownClick(click, context());
     expect(click.preventDefault).toHaveBeenCalled();
-    expect(attrs.src).toBe("https://tracker.example/p.png?u=1");
+    await vi.waitFor(() => expect(attrs.src).toMatch(/^blob:/));
+    expect(mockedInvoke).toHaveBeenCalledWith(FETCH_REMOTE_IMAGE_COMMAND, {
+      url: "https://tracker.example/p.png?u=1",
+      kind: "markdown",
+    });
     expect("data-withheld-src" in attrs).toBe(false);
     expect((attrs as Record<string, string>).referrerpolicy).toBe("no-referrer");
 
     // Scheme-relative would resolve against the app's own scheme: read as https.
     const relative = { src: "#", "data-withheld-src": "//cdn.example/p.png" };
     handleMarkdownClick(event(element(relative, ["img[data-withheld-src]"])), context());
-    expect(relative.src).toBe("https://cdn.example/p.png");
+    await vi.waitFor(() => expect(relative.src).toMatch(/^blob:/));
+    expect(mockedInvoke).toHaveBeenCalledWith(FETCH_REMOTE_IMAGE_COMMAND, {
+      url: "https://cdn.example/p.png",
+      kind: "markdown",
+    });
 
     for (const bad of ["javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", "", "http://plain.example/p.png", "https://", "///x"]) {
       const held = { src: "#", "data-withheld-src": bad };
@@ -163,7 +195,7 @@ describe("handleMarkdownClick", () => {
     }
 
     // An https prefix is not an address: only text that parses as an https
-    // URL reaches `src`, and it arrives as the parsed URL, not the raw text.
+    // URL reaches the fetch command, and it arrives as the parsed URL.
     for (const unparsable of ["https://exa mple.com/p.png", "https://[::1/p.png"]) {
       const held = { src: "#", "data-withheld-src": unparsable };
       handleMarkdownClick(event(element(held, ["img[data-withheld-src]"])), context());
@@ -171,16 +203,31 @@ describe("handleMarkdownClick", () => {
     }
     const spaced = { src: "#", "data-withheld-src": "https://cdn.example/a picture.png" };
     handleMarkdownClick(event(element(spaced, ["img[data-withheld-src]"])), context());
-    expect(spaced.src).toBe("https://cdn.example/a%20picture.png");
+    await vi.waitFor(() => expect(spaced.src).toMatch(/^blob:/));
+    expect(mockedInvoke).toHaveBeenCalledWith(FETCH_REMOTE_IMAGE_COMMAND, {
+      url: "https://cdn.example/a%20picture.png",
+      kind: "markdown",
+    });
   });
 
-  it("loads a withheld picture from the keyboard with Enter or Space, and ignores other keys", () => {
+  it("refuses withheld remote pictures when offlineMode is enabled and reports why", () => {
+    interfaceStore.setOfflineMode(true);
+    const attrs = { src: "#", "data-withheld-src": "https://cdn.example/offline.png" };
+    const ctx = context();
+    handleMarkdownClick(event(element(attrs, ["img[data-withheld-src]"])), ctx);
+    expect(attrs.src).toBe("#");
+    expect(attrs["data-withheld-src"]).toBe("https://cdn.example/offline.png");
+    expect(mockedInvoke).not.toHaveBeenCalled();
+    expect(ctx.report).toHaveBeenCalledWith(expect.stringContaining("offline mode"));
+  });
+
+  it("loads a withheld picture from the keyboard with Enter or Space, and ignores other keys", async () => {
     for (const key of ["Enter", " "]) {
-      const attrs = { src: "#", "data-withheld-src": "https://cdn.example/p.png", role: "button", tabindex: "0" };
+      const attrs = { src: "#", "data-withheld-src": `https://cdn.example/p-${key.trim() || "space"}.png`, role: "button", tabindex: "0" };
       const press = { key, target: element(attrs, ["img[data-withheld-src]"]), preventDefault: vi.fn() };
       handleMarkdownKeydown(press as unknown as KeyboardEvent);
       expect(press.preventDefault, key).toHaveBeenCalled();
-      expect(attrs.src, key).toBe("https://cdn.example/p.png");
+      await vi.waitFor(() => expect(attrs.src, key).toMatch(/^blob:/));
       expect("tabindex" in attrs, key).toBe(false);
     }
     const attrs = { src: "#", "data-withheld-src": "https://cdn.example/p.png" };
@@ -260,6 +307,84 @@ describe("footnote ids", () => {
     expect(source.indexOf("namespaceFootnotes(root);")).toBeLessThan(
       source.indexOf("element.id = `${MARKDOWN_ID_PREFIX}${element.id}`"),
     );
+  });
+
+  it("avoids wrapping pre blocks inside rendered mermaid-diagram figures as plain code frames", () => {
+    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "markdownLinks.ts"), "utf8");
+    expect(source).toContain('block.closest("figure.mermaid-diagram")');
+  });
+});
+
+describe("prepareRenderedMarkdown code frames", () => {
+  it("populates data-language even when <code> contains highlighted <span> children", () => {
+    const attrs = new Map<string, string>();
+    const created: { tag: string; className: string; attrs: Map<string, string>; children: unknown[] }[] = [];
+    const codeEl = {
+      className: "language-typescript",
+      innerHTML: '<span class="hl-keyword">const</span> x = <span class="hl-number">1</span>;',
+    };
+    const preEl = {
+      parentElement: null,
+      parentNode: {
+        insertBefore: vi.fn(),
+      },
+      querySelector: (selector: string) => (selector === "code" ? codeEl : null),
+    };
+    const fakeDoc = {
+      createElement: (tag: string) => {
+        if (tag === "template") {
+          return {
+            _html: "",
+            set innerHTML(value: string) {
+              this._html = value;
+            },
+            get innerHTML() {
+              const frame = created.find((el) => el.tag === "div");
+              const lang = frame?.attrs.get("data-language");
+              return lang ? `<div class="${frame?.className}" data-language="${lang}"><pre><code class="${codeEl.className}">${codeEl.innerHTML}</code></pre></div>` : this._html;
+            },
+            content: {
+              ownerDocument: null as unknown,
+              querySelectorAll: (selector: string) => (selector === "pre" ? [preEl] : []),
+            },
+          };
+        }
+        const el = {
+          tag,
+          className: "",
+          textContent: "",
+          attrs: tag === "div" ? attrs : new Map<string, string>(),
+          children: [] as unknown[],
+          setAttribute(name: string, value: string) {
+            this.attrs.set(name, value);
+          },
+          append(...nodes: unknown[]) {
+            this.children.push(...nodes);
+          },
+        };
+        created.push(el);
+        return el;
+      },
+    };
+    const template = fakeDoc.createElement("template") as { content: { ownerDocument: unknown } };
+    const docWithOwner = {
+      createElement: (tag: string) => {
+        const el = fakeDoc.createElement(tag);
+        if (tag === "template") {
+          (el as typeof template).content.ownerDocument = fakeDoc;
+        }
+        return el;
+      },
+    } as unknown as Document;
+
+    const prepared = prepareRenderedMarkdown(
+      '<pre><code class="language-typescript"><span class="hl-keyword">const</span> x = <span class="hl-number">1</span>;</code></pre>',
+      note,
+      docWithOwner,
+    );
+    expect(attrs.get("data-language")).toBe("typescript");
+    expect(prepared).toContain('data-language="typescript"');
+    expect(prepared).toContain('<span class="hl-keyword">const</span>');
   });
 });
 

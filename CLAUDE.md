@@ -100,6 +100,32 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Local verification
+
+Run the full local contributor gate before opening a pull request or committing verified work:
+
+- Full local CI gate: `bun run ci:local`
+- Frontend typecheck and unit tests: `bun run check` and `bun run test`
+- Rust format, lint, and tests:
+  - `cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check`
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings`
+  - `cargo test --manifest-path src-tauri/Cargo.toml`
+- Shell scripts: run `bun run check:shell` after editing any tracked shell script (`.sh` files, `.githooks/*`, or extensionless shell wrappers such as `scripts/bin/codesign` and `scripts/bin/lipo`); it runs `shellcheck -x` and is enforced in both CI and `bun run ci:local`.
+
+To verify the standalone `waylode-protocol` crate directly (it uses its own `Cargo.lock` and is not a `src-tauri` Cargo workspace member):
+
+```bash
+cargo fmt --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml -- --check
+cargo clippy --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --locked --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the complete verification suite, contract checks, and environment details.
+
+## Local hooks and verification
+
+`bun install` (or `bun install --frozen-lockfile`) runs the `prepare` script (`scripts/setup-githooks.mjs`), which sets `core.hooksPath` to `.githooks` automatically in local clones and worktrees (skipped when `CI` is set or `--ignore-scripts` is passed). `.githooks/pre-commit` validates commit author/committer identities first, then runs `scripts/pre-commit-checks.mjs` to execute path-scoped checks (`bun run check`, `bun run design:gate`, `bun run check:workflows`, `bun run check:ipc`, `bun run check:types`, `bun run check:release`, and `cargo fmt --manifest-path <manifest> --all -- --check`) against staged files in one pass without short-circuiting. Run `bun run ci:local` for the full local CI suite before opening a pull request. Use `git commit --no-verify` only for an intentional exception.
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.

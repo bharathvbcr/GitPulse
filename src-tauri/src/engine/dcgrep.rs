@@ -148,13 +148,31 @@ struct SearchRequest<'a> {
 }
 
 #[derive(Default, Deserialize)]
+#[allow(dead_code)]
 struct SkippedCounts {
     #[serde(default)]
-    too_large: usize,
+    too_large: u64,
     #[serde(default)]
-    unreadable: usize,
+    binary: u64,
     #[serde(default)]
-    unrepresentable_name: usize,
+    unreadable: u64,
+    #[serde(default)]
+    unrepresentable_name: u64,
+}
+
+#[derive(Default, Deserialize)]
+#[allow(dead_code)]
+struct SearchIndex {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    files_indexed: usize,
+    #[serde(default)]
+    files_filtered: u64,
+    #[serde(default)]
+    files_stale: u64,
 }
 
 #[derive(Deserialize)]
@@ -167,11 +185,16 @@ struct SearchHit {
 }
 
 #[derive(Deserialize)]
+#[allow(dead_code)]
 struct SearchReply {
     #[serde(default)]
     ok: bool,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    schema_version: Option<u32>,
+    #[serde(default)]
+    pattern: String,
     #[serde(default)]
     count: usize,
     #[serde(default)]
@@ -179,7 +202,17 @@ struct SearchReply {
     #[serde(default)]
     truncated: bool,
     #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    files_searched: u64,
+    #[serde(default)]
+    files_pruned: u64,
+    #[serde(default)]
+    index: SearchIndex,
+    #[serde(default)]
     skipped: SkippedCounts,
+    #[serde(default)]
+    ignore_rules_applied: bool,
 }
 
 struct CancelObserver<'a> {
@@ -353,7 +386,7 @@ fn is_load_deferral(err: &CommandError) -> bool {
     process::is_deferred_under_load(msg) || process::is_slot_wait_timeout(msg)
 }
 
-fn health_supports_explorer(stdout: &[u8]) -> bool {
+fn health_supports_search(stdout: &[u8]) -> bool {
     let Ok(reply) = serde_json::from_slice::<HealthReply>(stdout) else {
         return false;
     };
@@ -366,12 +399,33 @@ fn health_supports_explorer(stdout: &[u8]) -> bool {
         && caps.fixed_strings
         && caps.include_hidden
         && caps.preserve_whitespace
+        && caps.precompose_unicode
+        && caps.include_devcouncil
+        && caps.ignore_dot_ignore
+        && caps.include_git_tracked
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn health_supports_files(stdout: &[u8]) -> bool {
+    let Ok(reply) = serde_json::from_slice::<HealthReply>(stdout) else {
+        return false;
+    };
+    let Some(caps) = reply.capabilities else {
+        return false;
+    };
+    reply.ok
+        && reply.searcher == "dc-grep"
+        && reply.schema_version == 1
+        && caps.include_hidden
         && caps.include_oversized
         && caps.include_symlinks
         && caps.precompose_unicode
         && caps.include_devcouncil
         && caps.ignore_dot_ignore
-        && caps.include_git_tracked
+}
+
+fn health_supports_explorer(stdout: &[u8]) -> bool {
+    health_supports_search(stdout)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -763,6 +817,9 @@ fn search_working_tree_inner(
     if !run.success || reply.count != reply.matches.len() {
         return Ok(None);
     }
+    if reply.schema_version.is_some_and(|version| version != 1) {
+        return Ok(None);
+    }
     if reply.skipped.too_large > 0
         || reply.skipped.unreadable > 0
         || reply.skipped.unrepresentable_name > 0
@@ -936,10 +993,45 @@ mod tests {
 
     const FULL_HEALTH: &str = r#"{"ok":true,"searcher":"dc-grep","schema_version":1,"capabilities":{"fixed_strings":true,"include_hidden":true,"preserve_whitespace":true,"include_oversized":true,"include_symlinks":true,"precompose_unicode":true,"include_devcouncil":true,"ignore_dot_ignore":true,"include_git_tracked":true}}"#;
 
+    fn require_live_dcgrep_env() -> bool {
+        let is_truthy = |name: &str| {
+            std::env::var_os(name).is_some_and(|value| {
+                let text = value.to_string_lossy();
+                let trimmed = text.trim();
+                !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+            })
+        };
+        is_truthy("CI") || is_truthy("WAYLODE_REQUIRE_LIVE_DCGREP")
+    }
+
+    fn require_or_skip_live_dcgrep(test_name: &str) -> Option<String> {
+        match resolve_usable_binary() {
+            Ok(Some(bin)) => Some(bin),
+            Ok(None) => {
+                if require_live_dcgrep_env() {
+                    panic!(
+                        "{test_name}: live dcgrep binary is required when CI or \
+                         WAYLODE_REQUIRE_LIVE_DCGREP is set, but no compatible dcgrep was found"
+                    );
+                }
+                eprintln!(
+                    "SKIP {test_name}: no compatible dcgrep binary found \
+                     (set WAYLODE_REQUIRE_LIVE_DCGREP=1 to fail instead of skipping)"
+                );
+                None
+            }
+            Err(err) => panic!("{test_name}: failed to resolve dcgrep binary: {err:?}"),
+        }
+    }
+
     #[test]
     fn installed_dcgrep_handles_search_with_zero_git_grep_and_list_uses_git_ls_files() {
         let _serial = env_serial();
-        if resolve_usable_binary().ok().flatten().is_none() {
+        if require_or_skip_live_dcgrep(
+            "installed_dcgrep_handles_search_with_zero_git_grep_and_list_uses_git_ls_files",
+        )
+        .is_none()
+        {
             return;
         }
         let dir = init_repo();
@@ -999,7 +1091,9 @@ mod tests {
     #[test]
     fn dcgrep_and_git_fallback_match_across_edge_cases_and_linked_worktree() {
         let _serial = env_serial();
-        let host_bin = resolve_usable_binary().ok().flatten();
+        let host_bin = require_or_skip_live_dcgrep(
+            "dcgrep_and_git_fallback_match_across_edge_cases_and_linked_worktree",
+        );
 
         // 1. Primary repo exercising listing + content search edge cases.
         let dir = init_repo();
@@ -1422,7 +1516,9 @@ mod tests {
     #[test]
     fn revision_custom_config_and_split_index_fall_back_to_git() {
         let _serial = env_serial();
-        if resolve_usable_binary().ok().flatten().is_none() {
+        if require_or_skip_live_dcgrep("revision_custom_config_and_split_index_fall_back_to_git")
+            .is_none()
+        {
             return;
         }
         let dir = init_repo();
@@ -1497,7 +1593,11 @@ mod tests {
     #[test]
     fn cancellation_truncation_exact_limit_and_invalid_regex_behavior() {
         let _serial = env_serial();
-        if resolve_usable_binary().ok().flatten().is_none() {
+        if require_or_skip_live_dcgrep(
+            "cancellation_truncation_exact_limit_and_invalid_regex_behavior",
+        )
+        .is_none()
+        {
             return;
         }
         let dir = init_repo();
@@ -1557,7 +1657,9 @@ mod tests {
     #[test]
     fn wide_line_column_falls_back_instead_of_fabricating_one_and_crlf_end_anchor_matches() {
         let _serial = env_serial();
-        let Some(host_bin) = resolve_usable_binary().ok().flatten() else {
+        let Some(host_bin) = require_or_skip_live_dcgrep(
+            "wide_line_column_falls_back_instead_of_fabricating_one_and_crlf_end_anchor_matches",
+        ) else {
             return;
         };
         let _dc = TestDcgrepBinding::bind_test_binary(Path::new(&host_bin));
@@ -1631,7 +1733,9 @@ mod tests {
     #[test]
     fn max_matches_ceiling_with_long_lines_does_not_hit_output_cap() {
         let _serial = env_serial();
-        let Some(host_bin) = resolve_usable_binary().ok().flatten() else {
+        let Some(host_bin) = require_or_skip_live_dcgrep(
+            "max_matches_ceiling_with_long_lines_does_not_hit_output_cap",
+        ) else {
             return;
         };
         let _dc = TestDcgrepBinding::bind_test_binary(Path::new(&host_bin));
@@ -1984,9 +2088,13 @@ mod tests {
         assert!(!pattern_has_unescaped_end_anchor(r"needle\\z"));
 
         let _serial = env_serial();
-        let Some(_) = resolve_usable_binary().ok().flatten() else {
+        if require_or_skip_live_dcgrep(
+            "wide_line_with_z_anchors_falls_back_cleanly_while_escaped_z_uses_dcgrep",
+        )
+        .is_none()
+        {
             return;
-        };
+        }
         let dir = init_repo();
         let root = dir.path();
         let padding = "x".repeat(DCGREP_MAX_LINE_BYTES + 128);
@@ -2034,9 +2142,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let _serial = env_serial();
-        let Some(_) = resolve_usable_binary().ok().flatten() else {
+        if require_or_skip_live_dcgrep("chmod_zero_on_tracked_ignored_file_falls_back_to_git_grep")
+            .is_none()
+        {
             return;
-        };
+        }
         let dir = init_repo();
         let root = dir.path();
         std::fs::write(root.join(".gitignore"), "secret.txt\n").unwrap();
@@ -2082,6 +2192,239 @@ mod tests {
                     || err.message().contains("Search failed"),
                 "unexpected fallback error: {err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn health_capability_split_allows_search_without_files_only_flags() {
+        let search_only_health = br#"{"ok":true,"searcher":"dc-grep","schema_version":1,"capabilities":{"fixed_strings":true,"include_hidden":true,"preserve_whitespace":true,"include_oversized":false,"include_symlinks":false,"precompose_unicode":true,"include_devcouncil":true,"ignore_dot_ignore":true,"include_git_tracked":true}}"#;
+        assert!(health_supports_search(search_only_health));
+        assert!(health_supports_explorer(search_only_health));
+        assert!(!health_supports_files(search_only_health));
+
+        let full_health = FULL_HEALTH.as_bytes();
+        assert!(health_supports_search(full_health));
+        assert!(health_supports_files(full_health));
+    }
+
+    #[test]
+    fn live_dcgrep_requirement_fails_closed_when_env_flag_set() {
+        let _absent = TestDcgrepBinding::bind_absent_binary();
+        let _env = bind_env(&_absent._serial)
+            .remove("CI")
+            .set("WAYLODE_REQUIRE_LIVE_DCGREP", "1");
+        let panicked = std::panic::catch_unwind(|| {
+            let _ = require_or_skip_live_dcgrep("test_fail_closed");
+        });
+        assert!(
+            panicked.is_err(),
+            "missing dcgrep must panic when WAYLODE_REQUIRE_LIVE_DCGREP=1"
+        );
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct StrictHealthLimits {
+        max_results: usize,
+        max_list_results: usize,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct StrictHealthCapabilities {
+        fixed_strings: bool,
+        include_hidden: bool,
+        preserve_whitespace: bool,
+        include_oversized: bool,
+        include_symlinks: bool,
+        precompose_unicode: bool,
+        include_devcouncil: bool,
+        ignore_dot_ignore: bool,
+        include_git_tracked: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct StrictHealthReply {
+        ok: bool,
+        id: String,
+        component: String,
+        version: String,
+        searcher: String,
+        schema_version: u32,
+        engine: String,
+        index_engine: String,
+        ranked_engines: Vec<String>,
+        ranked_vocabularies: Vec<String>,
+        limits: StrictHealthLimits,
+        capabilities: StrictHealthCapabilities,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct StrictSkippedCounts {
+        too_large: u64,
+        binary: u64,
+        unreadable: u64,
+        unrepresentable_name: u64,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct StrictSearchIndex {
+        status: String,
+        reason: Option<String>,
+        files_indexed: usize,
+        files_filtered: u64,
+        files_stale: u64,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct StrictSearchHit {
+        path: String,
+        line_number: u64,
+        line: String,
+        #[serde(default)]
+        line_truncated: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct StrictSearchReply {
+        ok: bool,
+        #[serde(default)]
+        schema_version: Option<u32>,
+        pattern: String,
+        count: usize,
+        matches: Vec<StrictSearchHit>,
+        #[serde(default)]
+        truncated: bool,
+        #[serde(default)]
+        limit: Option<usize>,
+        files_searched: u64,
+        #[serde(default)]
+        files_pruned: u64,
+        index: StrictSearchIndex,
+        skipped: StrictSkippedCounts,
+        ignore_rules_applied: bool,
+    }
+
+    fn inject_unknown_json_field(raw: &[u8]) -> Vec<u8> {
+        let mut value: serde_json::Value = serde_json::from_slice(raw).expect("valid json");
+        value
+            .as_object_mut()
+            .expect("json object")
+            .insert("unmodeled_wire_field".to_string(), serde_json::json!(true));
+        serde_json::to_vec(&value).expect("serialize mutated json")
+    }
+
+    #[test]
+    fn live_dcgrep_strict_wire_round_trip_and_unknown_field_rejection() {
+        let _serial = env_serial();
+        let Some(bin) = require_or_skip_live_dcgrep(
+            "live_dcgrep_strict_wire_round_trip_and_unknown_field_rejection",
+        ) else {
+            return;
+        };
+
+        let temp = std::env::temp_dir();
+        let health_cmd =
+            process::build_capture_command(&bin, &["health"], Some(&temp), &[], None, None);
+        let health_run = process::run_bounded_capped(
+            health_cmd,
+            "dcgrep health strict test",
+            HEALTH_TIMEOUT,
+            None,
+            HEALTH_OUTPUT_CAP,
+        )
+        .expect("run dcgrep health");
+        assert!(health_run.success, "dcgrep health must succeed");
+        let health: StrictHealthReply =
+            serde_json::from_slice(&health_run.stdout).expect("strict health decode");
+        assert!(health.ok);
+        assert_eq!(health.searcher, "dc-grep");
+        assert_eq!(health.schema_version, 1);
+        assert!(
+            serde_json::from_slice::<StrictHealthReply>(&inject_unknown_json_field(
+                &health_run.stdout
+            ))
+            .is_err(),
+            "strict health decoder must reject unknown fields"
+        );
+
+        let dir = init_repo();
+        let root = dir.path();
+        std::fs::write(root.join("a.txt"), "needle_one\nneedle_two\n").unwrap();
+        std::fs::write(root.join("bin.dat"), b"needle_bin\0\x01\x02").unwrap();
+        git_in(root, &["add", "a.txt", "bin.dat"]);
+        git_in(root, &["commit", "-m", "init"]);
+
+        for max_results in [50usize, 1usize] {
+            let req = SearchRequest {
+                pattern: "needle_",
+                root: process::plain_path_text(&root.to_string_lossy()),
+                max_results,
+                include_ignored: false,
+                include_hidden: true,
+                fixed_strings: true,
+                case_insensitive: false,
+                preserve_whitespace: true,
+                precompose_unicode: cfg!(target_os = "macos"),
+                include_devcouncil: true,
+                ignore_dot_ignore: true,
+                include_git_tracked: true,
+                max_file_bytes: DCGREP_MAX_FILE_BYTES,
+                max_line_bytes: DCGREP_MAX_LINE_BYTES,
+            };
+            let body = serde_json::to_vec(&req).expect("serialize search request");
+            let search_cmd =
+                process::build_capture_command(&bin, &["search"], Some(root), &[], None, None);
+            let search_run = process::run_bounded_capped(
+                search_cmd,
+                "dcgrep search strict test",
+                SEARCH_TIMEOUT,
+                Some(&body),
+                SEARCH_OUTPUT_CAP,
+            )
+            .expect("run dcgrep search");
+            assert!(search_run.success, "dcgrep search must succeed");
+
+            let strict: StrictSearchReply = serde_json::from_slice(&search_run.stdout)
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "strict search decode failed (max_results={max_results}): {err}\nraw: {}",
+                        String::from_utf8_lossy(&search_run.stdout)
+                    )
+                });
+            assert!(strict.ok);
+            assert_eq!(strict.count, strict.matches.len());
+            if let Some(version) = strict.schema_version {
+                assert_eq!(version, 1);
+            }
+            assert!(
+                serde_json::from_slice::<StrictSearchReply>(&inject_unknown_json_field(
+                    &search_run.stdout
+                ))
+                .is_err(),
+                "strict search decoder must reject unknown fields"
+            );
+
+            // Also verify production SearchReply decodes all fields cleanly.
+            let prod: SearchReply =
+                serde_json::from_slice(&search_run.stdout).expect("prod search decode");
+            assert!(prod.ok);
+            assert_eq!(prod.pattern, "needle_");
+            assert_eq!(prod.count, strict.count);
+            assert_eq!(prod.skipped.binary, strict.skipped.binary);
+            assert_eq!(prod.index.status, strict.index.status);
         }
     }
 }

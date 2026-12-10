@@ -87,6 +87,10 @@ const MAX_INSIGHTS_HANDLERS: usize = 4;
 /// at once, counted in their own budget so blocking `Wait` calls can neither
 /// starve hooks nor block app relaunches.
 const MAX_ORCHESTRATE_HANDLERS: usize = 8;
+/// Browser read requests (`list`, `inspect`, `snapshot`) in flight at once,
+/// counted in their own budget so WebKit snapshot captures and DOM inspections
+/// can neither starve hook verdicts nor block app relaunches.
+const MAX_BROWSER_READ_HANDLERS: usize = 4;
 /// Agent A2A deliveries/kickoffs in flight at once: a share of
 /// [`MAX_GATE_HANDLERS`], bounded inside [`HANDLER_TIMEOUT`].
 const MAX_DELIVER_HANDLERS: usize = 4;
@@ -175,6 +179,55 @@ pub enum Request {
         /// The repository to read (absolute). The owner re-checks trust in it.
         repo: String,
     },
+    /// A `waylode-mcp` process asking the running desktop owner to list,
+    /// inspect, or snapshot browser panes belonging to `repo`, read-only.
+    /// Answered on the connection like [`Request::InsightsRead`], by the sink
+    /// [`Primary::attach_browser_read`] put there, under its own
+    /// [`MAX_BROWSER_READ_HANDLERS`] budget so snapshots never block hook
+    /// verdicts or relaunches. An owner that predates this request refuses the
+    /// unknown `kind`; the protocol version is deliberately not bumped for it.
+    BrowserRead {
+        /// Echoed in the answer, as for [`Request::GateCommand`].
+        id: String,
+        /// The canonical worktree root (absolute). The owner re-checks trust
+        /// and worktree pane ownership against it.
+        repo: String,
+        /// Read operation: `"list"`, `"inspect"`, or `"snapshot"`.
+        action: String,
+        /// Target browser pane id (required for `"inspect"` and `"snapshot"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane_id: Option<String>,
+        /// Optional CSS selector to inspect (`"inspect"` only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<String>,
+        /// Optional text/role/CSS query (`"inspect"` only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        /// Optional viewport x coordinate in CSS pixels (`"inspect"` only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x: Option<u32>,
+        /// Optional viewport y coordinate in CSS pixels (`"inspect"` only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        y: Option<u32>,
+        /// Viewport width in CSS pixels when `x`/`y` are given (`"inspect"` only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewport_width: Option<u32>,
+        /// Viewport height in CSS pixels when `x`/`y` are given (`"inspect"` only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewport_height: Option<u32>,
+        /// Optional hit-test/match index (`0..=32`, `"inspect"` only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stack_index: Option<u32>,
+        /// Optional ancestor steps to walk up (`0..=32`, `"inspect"` only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ancestor_depth: Option<u32>,
+        /// Optional same-origin iframe URL filter (`"inspect"` only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_url: Option<String>,
+        /// Optional shadow host selector filter (`"inspect"` only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shadow_host: Option<String>,
+    },
     /// An agent `SessionStart` hook running inside a GitPulse PTY reporting its
     /// authoritative host conversation id and optional artifact directory
     /// (such as Antigravity's `conversationId` and `artifactDirectoryPath`).
@@ -224,6 +277,10 @@ pub enum Request {
         prompt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external_caller_id: Option<String>,
     },
     /// Asks the app owner to snapshot `refs/heads`, `refs/tags`, and
     /// `git stash create` under `refs/gitpulse/ops/<n>` before a gated agent
@@ -284,6 +341,7 @@ impl Request {
             Request::GateCommand { id, .. }
             | Request::CollisionScan { id, .. }
             | Request::InsightsRead { id, .. }
+            | Request::BrowserRead { id, .. }
             | Request::TerminalOrchestrate { id, .. }
             | Request::AgentDeliver { id, .. }
             | Request::RecordGitOp { id, .. }
@@ -386,6 +444,93 @@ impl Request {
                 }
                 Ok(())
             }
+            Request::BrowserRead {
+                id,
+                repo,
+                action,
+                pane_id,
+                selector,
+                query,
+                x,
+                y,
+                viewport_width,
+                viewport_height,
+                stack_index,
+                ancestor_depth,
+                frame_url,
+                shadow_host,
+            } => {
+                if id.is_empty() || id.len() > MAX_NATIVE_ID || id.chars().any(char::is_control) {
+                    return Err(
+                        "browser read request id is empty, too long or not printable".into(),
+                    );
+                }
+                if repo.is_empty()
+                    || repo.len() > MAX_PATH_BYTES
+                    || repo.contains('\0')
+                    || !Path::new(repo).is_absolute()
+                {
+                    return Err("browser read repository must be an absolute path".into());
+                }
+                if !matches!(action.as_str(), "list" | "inspect" | "snapshot") {
+                    return Err("browser read action must be list, inspect, or snapshot".into());
+                }
+                if matches!(action.as_str(), "inspect" | "snapshot") {
+                    let Some(pid) = pane_id.as_deref() else {
+                        return Err(
+                            "browser read pane_id is required for inspect and snapshot".into()
+                        );
+                    };
+                    crate::browser::validate_id(pid)?;
+                } else if let Some(pid) = pane_id.as_deref() {
+                    crate::browser::validate_id(pid)?;
+                }
+                if let Some(sel) = selector.as_deref() {
+                    if sel.len() > 512 || sel.contains('\0') {
+                        return Err("browser read selector is too long or contains NUL".into());
+                    }
+                }
+                if let Some(q) = query.as_deref() {
+                    if q.len() > 256 || q.contains('\0') {
+                        return Err("browser read query is too long or contains NUL".into());
+                    }
+                }
+                if let Some(furl) = frame_url.as_deref() {
+                    if furl.len() > crate::browser::MAX_URL_CHARS || furl.contains('\0') {
+                        return Err("browser read frame_url is too long or contains NUL".into());
+                    }
+                }
+                if let Some(host) = shadow_host.as_deref() {
+                    if host.len() > 256 || host.contains('\0') {
+                        return Err("browser read shadow_host is too long or contains NUL".into());
+                    }
+                }
+                if stack_index.is_some_and(|v| v > 32) {
+                    return Err("browser read stack_index must be at most 32".into());
+                }
+                if ancestor_depth.is_some_and(|v| v > 32) {
+                    return Err("browser read ancestor_depth must be at most 32".into());
+                }
+                let coords = (x, y, viewport_width, viewport_height);
+                match coords {
+                    (None, None, None, None) => {}
+                    (Some(px), Some(py), Some(vw), Some(vh)) => {
+                        crate::browser::validate_inspect_point(
+                            f64::from(*px),
+                            f64::from(*py),
+                            f64::from(*vw),
+                            f64::from(*vh),
+                        )?;
+                    }
+                    _ => {
+                        return Err(
+                            "browser read coordinates require x, y, viewport_width, and viewport_height together"
+                                .into(),
+                        );
+                    }
+                }
+                Ok(())
+            }
             Request::AgentSessionMeta {
                 terminal_id,
                 agent,
@@ -460,6 +605,8 @@ impl Request {
                 branch,
                 prompt,
                 task_id,
+                caller_token,
+                external_caller_id,
             } => {
                 if id.is_empty() || id.len() > MAX_NATIVE_ID || id.chars().any(char::is_control) {
                     return Err("deliver request id is empty, too long or not printable".into());
@@ -512,6 +659,26 @@ impl Request {
                         || tid.chars().any(char::is_control)
                     {
                         return Err("deliver task_id is empty, too long or not printable".into());
+                    }
+                }
+                if let Some(tok) = caller_token.as_deref() {
+                    if tok.is_empty()
+                        || tok.len() > MAX_NATIVE_ID
+                        || tok.chars().any(char::is_control)
+                    {
+                        return Err(
+                            "deliver caller_token is empty, too long or not printable".into()
+                        );
+                    }
+                }
+                if let Some(ext) = external_caller_id.as_deref() {
+                    if ext.is_empty()
+                        || ext.len() > MAX_NATIVE_ID
+                        || ext.chars().any(char::is_control)
+                    {
+                        return Err(
+                            "deliver external_caller_id is empty, too long or not printable".into(),
+                        );
                     }
                 }
                 Ok(())
@@ -1011,6 +1178,20 @@ impl Secondary {
         self.answered(request, within)
     }
 
+    /// Asks the owner for a read-only browser pane listing, element inspection,
+    /// or viewport snapshot: the owner's reply to [`Request::BrowserRead`], on
+    /// the same terms as [`Secondary::insights`].
+    pub fn browser_read(
+        self,
+        request: &Request,
+        within: Duration,
+    ) -> Result<serde_json::Value, String> {
+        if !matches!(request, Request::BrowserRead { .. }) {
+            return Err("not a browser read request".into());
+        }
+        self.answered(request, within)
+    }
+
     /// Asks the owner to execute one Option A terminal orchestration call,
     /// waiting up to `call.reply_deadline()` and verifying the echoed `id`.
     pub fn orchestrate(
@@ -1227,6 +1408,10 @@ pub type ScanSink = GateSink;
 /// Reads for an MCP process: `repo` to the insights facets' JSON.
 pub type InsightsSink = Arc<dyn Fn(&str) -> Result<serde_json::Value, String> + Send + Sync>;
 
+/// Serves read-only browser pane queries (`list`, `inspect`, `snapshot`) for
+/// an MCP process.
+pub type BrowserReadSink = Arc<dyn Fn(&Request) -> Result<serde_json::Value, String> + Send + Sync>;
+
 /// Executes an authenticated [`crate::terminal::orchestrate::OrchestrateCall`].
 pub type OrchestrateSink = Arc<
     dyn Fn(crate::terminal::orchestrate::OrchestrateCall) -> Result<serde_json::Value, String>
@@ -1268,9 +1453,11 @@ struct Shared {
     active: AtomicUsize,
     gating: AtomicUsize,
     orchestrating: AtomicUsize,
+    browser_reading: AtomicUsize,
     gate: Mutex<Option<GateSink>>,
     collision: Mutex<Option<ScanSink>>,
     insights: Mutex<Option<InsightsSink>>,
+    browser_read: Mutex<Option<BrowserReadSink>>,
     deliver: Mutex<Option<DeliverSink>>,
     op_record: Mutex<Option<OpRecordSink>>,
     turn_checkpoint: Mutex<Option<TurnCheckpointSink>>,
@@ -1300,9 +1487,11 @@ impl Shared {
             active: AtomicUsize::new(0),
             gating: AtomicUsize::new(0),
             orchestrating: AtomicUsize::new(0),
+            browser_reading: AtomicUsize::new(0),
             gate: Mutex::new(None),
             collision: Mutex::new(None),
             insights: Mutex::new(None),
+            browser_read: Mutex::new(None),
             deliver: Mutex::new(None),
             op_record: Mutex::new(None),
             turn_checkpoint: Mutex::new(None),
@@ -1445,6 +1634,17 @@ impl Primary {
             .unwrap_or_else(PoisonError::into_inner) = Some(sink);
     }
 
+    /// Where MCP processes' read-only browser pane queries (`list`, `inspect`,
+    /// `snapshot`) are answered from now on. Until this is called a
+    /// [`Request::BrowserRead`] is refused.
+    pub fn attach_browser_read(&self, sink: BrowserReadSink) {
+        *self
+            .shared
+            .browser_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sink);
+    }
+
     /// Where Option A terminal orchestration calls are answered from now on.
     pub fn attach_terminal_orchestrate(&self, sink: OrchestrateSink) {
         *self
@@ -1561,7 +1761,8 @@ struct PoolState {
 }
 
 impl HandlerPool {
-    const MAX_WORKERS: usize = MAX_HANDLERS + MAX_GATE_HANDLERS + MAX_ORCHESTRATE_HANDLERS;
+    const MAX_WORKERS: usize =
+        MAX_HANDLERS + MAX_GATE_HANDLERS + MAX_ORCHESTRATE_HANDLERS + MAX_BROWSER_READ_HANDLERS;
 
     fn new(shared: Arc<Shared>) -> Arc<Self> {
         Arc::new(Self {
@@ -1912,6 +2113,10 @@ fn answer(stream: &mut UnixStream, shared: &Shared) -> Result<(), Ended> {
             Ended::after_ask(stream, "the insights read", true, started, reason)
         });
     }
+    if let Request::BrowserRead { id, .. } = &request {
+        return answer_browser_read(stream, shared, id, &request)
+            .map_err(|reason| Ended::after_ask(stream, "the browser read", true, started, reason));
+    }
     if let Request::TerminalOrchestrate { id, call } = request {
         return answer_orchestrate(stream, shared, &id, call).map_err(|reason| {
             Ended::after_ask(stream, "the terminal orchestration", false, started, reason)
@@ -2006,6 +2211,70 @@ fn answer_insights(
         }
         attached(&shared.insights, "the insights read")?(repo)
     })
+}
+
+/// Answers an MCP process's [`Request::BrowserRead`] on its connection under
+/// its own [`MAX_BROWSER_READ_HANDLERS`] concurrency budget so WebKit snapshot
+/// captures and DOM inspections never consume [`MAX_GATE_HANDLERS`] or block
+/// app relaunches.
+fn answer_browser_read(
+    stream: &mut UnixStream,
+    shared: &Shared,
+    id: &str,
+    request: &Request,
+) -> Result<(), String> {
+    let slot = BrowserReadSlot::take(shared);
+    let outcome = if shared.closing.load(Ordering::Acquire) {
+        Err("Waylode is quitting".to_string())
+    } else if slot.is_none() {
+        Err("the browser read is busy".to_string())
+    } else if crate::local_socket::peer_hung_up_silently(stream) {
+        return Err(ASKER_GONE.to_string());
+    } else {
+        call_while_asker_stays(stream, || {
+            attached(&shared.browser_read, "the browser read")?(request)
+        })
+    };
+    let ack = match outcome {
+        Ok(reply) => Ack {
+            accepted: true,
+            reason: None,
+            id: Some(id.to_string()),
+            reply: Some(reply),
+        },
+        Err(reason) => Ack::refused(reason),
+    };
+    let encoded = serde_json::to_vec(&ack).map_err(|error| error.to_string())?;
+    if encoded.len() >= MAX_FRAME {
+        return write_frame(
+            stream,
+            &Ack::refused(format!(
+                "the browser read: the answer is {} bytes",
+                encoded.len()
+            )),
+        );
+    }
+    write_frame(stream, &ack)
+}
+
+/// One of the [`MAX_BROWSER_READ_HANDLERS`] browser reads in flight, released
+/// on drop.
+struct BrowserReadSlot<'a>(&'a Shared);
+
+impl<'a> BrowserReadSlot<'a> {
+    fn take(shared: &'a Shared) -> Option<Self> {
+        if shared.browser_reading.fetch_add(1, Ordering::AcqRel) >= MAX_BROWSER_READ_HANDLERS {
+            shared.browser_reading.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self(shared))
+    }
+}
+
+impl Drop for BrowserReadSlot<'_> {
+    fn drop(&mut self) {
+        self.0.browser_reading.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn answer_agent_deliver(

@@ -351,6 +351,27 @@ pub async fn cmd_ai_suggest_branch_name(
     .await
 }
 
+#[tauri::command(async)]
+pub async fn cmd_ai_pre_review(
+    repo_path: String,
+    target: crate::ai::PreReviewTarget,
+    base_url: Option<String>,
+    model: Option<String>,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::ai::PreReviewResult, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        let (route, warning) = route_for(base_url, model, &workbench)?;
+        crate::ai::pre_review(&repo_path, target, route).map(|mut result| {
+            if let Some(warning) = warning {
+                result.generation.warnings.insert(0, warning);
+            }
+            result
+        })
+    })
+    .await
+}
+
 #[cfg(test)]
 mod assist_tests {
     use super::*;
@@ -405,6 +426,7 @@ mod assist_tests {
                 Err(crate::ai::ManviError {
                     code: "x".into(),
                     message: "x".into(),
+                    retryable: false,
                 })
             }),
         }

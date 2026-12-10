@@ -608,10 +608,11 @@ export function openTab(state: TabState, launcher: TabKind, launch?: string | Ta
       tab.launchName = launchLabel;
     }
   }
-  // A taken-over session is already running wherever it runs.
+  // A taken-over session is already running wherever it runs, so it needs no
+  // startDir, but still carries its checkout so future reloads recognize it.
   const startDir = task && !task.attach ? relativeStartDir(task.startDir) : null;
   if (startDir) tab.startDir = startDir;
-  if (task && !task.attach && task.checkout) tab.checkout = task.checkout;
+  if (task?.checkout) tab.checkout = task.checkout;
   return { tabs: [...state.tabs, tab], activeId: tab.id };
 }
 
@@ -880,17 +881,44 @@ const MAX_TAB_URL = 2048;
  * address, brings it forward instead (`opened: false`), so a request repeated
  * in an edit-reload loop reuses its session rather than piling up tabs.
  */
-export function openBrowserTab(state: TabState, url?: string): { state: TabState; id: string | null; opened: boolean } {
+export function openBrowserTab(
+  state: TabState,
+  url?: string,
+  checkout?: string,
+): { state: TabState; id: string | null; opened: boolean } {
   const address = url?.trim().slice(0, MAX_TAB_URL) || undefined;
+  const normalizedCheckout = checkout?.trim() || undefined;
   if (address) {
     const existing = browserTabFor(state, address);
-    if (existing) return { state: activateTab(state, existing.id), id: existing.id, opened: false };
+    if (
+      existing &&
+      (!normalizedCheckout || !existing.checkout || existing.checkout === normalizedCheckout)
+    ) {
+      const bound =
+        normalizedCheckout && !existing.checkout
+          ? {
+              ...state,
+              tabs: state.tabs.map((tab) =>
+                tab.id === existing.id ? { ...tab, checkout: normalizedCheckout } : tab,
+              ),
+            }
+          : state;
+      return { state: activateTab(bound, existing.id), id: existing.id, opened: false };
+    }
   }
   const next = openTab(state, "browser");
   const added = next.tabs.find((tab) => !state.tabs.includes(tab));
   if (!added) return { state, id: null, opened: false };
-  if (!address) return { state: next, id: added.id, opened: true };
-  return { state: setTabUrl(next, added.id, address), id: added.id, opened: true };
+  const bound = normalizedCheckout
+    ? {
+        ...next,
+        tabs: next.tabs.map((tab) =>
+          tab.id === added.id ? { ...tab, checkout: normalizedCheckout } : tab,
+        ),
+      }
+    : next;
+  if (!address) return { state: bound, id: added.id, opened: true };
+  return { state: setTabUrl(bound, added.id, address), id: added.id, opened: true };
 }
 
 /** The browser tab on `url`, if one is. */

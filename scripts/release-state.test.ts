@@ -4,18 +4,20 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { bundleSpecs, expectedAssetNames, expectedInstallerNames, supplementNames } from "./check-release-assets.mjs";
-import { compareCodePoints, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, MAX_API_PAGES, parseChecksumsManifest, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, validateSbomDocuments, verifyChecksumsManifest, type Runner } from "./release-state.mjs";
+import { compareCodePoints, COSIGN_OIDC_ISSUER, DOWNLOAD_TIMEOUT_MS, expectedWorkflowCertificateIdentity, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, MAX_API_PAGES, MAX_WIPE_PASSES, parseChecksumsManifest, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, UPLOAD_TIMEOUT_MS, validateCosignBundle, validateSbomDocuments, verifyChecksumsManifest, verifyCosignBundle, type Runner } from "./release-state.mjs";
 
 const commit = "a".repeat(40);
 const tag = "v1.2.3";
 const options = { stage: "prepare", repo: "owner/repo", tag, commit };
 const checksumsAssetName = supplementNames("1.2.3").checksums;
-const rawStubBytes = (name: string) => Buffer.from(`bytes:${name}`);
+const checksumsBundleAssetName = supplementNames("1.2.3").checksumsBundle;
+const validCosignBundleJson = '{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","verificationMaterial":{},"messageSignature":{}}';
+const rawStubBytes = (name: string) => Buffer.from(name === checksumsBundleAssetName ? validCosignBundleJson : `bytes:${name}`);
 const rawStubDigest = (name: string) => `sha256:${createHash("sha256").update(rawStubBytes(name)).digest("hex")}`;
 const canonicalSumsBytes = Buffer.from(
   formatChecksumsManifest(
     expectedAssetNames("1.2.3")
-      .filter((name) => name !== checksumsAssetName)
+      .filter((name) => name !== checksumsAssetName && name !== checksumsBundleAssetName)
       .map((name) => ({ name, digest: rawStubDigest(name) })),
   ),
   "utf8",
@@ -63,6 +65,7 @@ function fixture(change: {
   corruptUpload?: boolean;
   flakyUploads?: number;
   uploadStatus?: number;
+  failAttestation?: string | boolean;
 } = {}) {
   let release = change.release === undefined ? draft() : change.release;
   const calls: string[][] = [];
@@ -71,10 +74,18 @@ function fixture(change: {
   const residualQueue = [...(change.wipeResidualAssets ?? [])];
   let patched = false;
   let remainingUploadFailures = change.flakyUploads ?? 0;
-  const runIdToWorkflow = new Map<number, string>([[100, "ci.yml"], [101, "coverage.yml"]]);
+  const runIdToWorkflow = new Map<number, string>([[100, "ci.yml"], [101, "coverage.yml"], [102, "e2e-desktop.yml"]]);
+  const workflowToRunId = new Map<string, number>([["ci.yml", 100], ["coverage.yml", 101], ["e2e-desktop.yml", 102]]);
   const run: Runner = (program, args, input) => {
     calls.push([program, ...args]);
     if (program === "git") return {status: 0, failed: false, stdout: args[0] === "rev-parse" ? change.local ?? commit : change.remote ?? `${commit}\trefs/tags/${tag}\n`};
+    if (program === "gh" && args[0] === "attestation") {
+      const target = String(args[2] ?? "");
+      if (change.failAttestation === true || (typeof change.failAttestation === "string" && target.endsWith(change.failAttestation))) {
+        return {status: 1, failed: false, stdout: ""};
+      }
+      return {status: 0, failed: false, stdout: "Verification succeeded!\n"};
+    }
     const endpoint = args[4];
     if (change.fail && endpoint.includes(change.fail)) return {status: null, failed: true, stdout: ""};
     const respond = (value: unknown, status = 200) => ({status: status >= 400 ? 1 : 0, failed: false, stdout: `HTTP/2.0 ${status} Status\nContent-Type: application/json\r\n\r\n${JSON.stringify(value)}`});
@@ -87,7 +98,7 @@ function fixture(change: {
     if (endpoint.includes("actions/workflows/")) {
       const wfMatch = /actions\/workflows\/([^/]+)\/runs/.exec(endpoint);
       const wf = wfMatch?.[1] ?? "ci.yml";
-      const runId = wf === "coverage.yml" ? 101 : 100;
+      const runId = workflowToRunId.get(wf) ?? 100;
       const runRecord = change.ci ? {id: runId, ...change.ci} : {id: runId, head_sha: commit, event: "push", status: "completed", conclusion: "success"};
       return respond({workflow_runs: [runRecord]});
     }
@@ -128,12 +139,12 @@ function fixture(change: {
         release = {...release, assets: [...assets, {id: 1900 + assets.length, name, size: 0, state: "starter", digest: null}]};
         return respond({message: "Bad Gateway"}, 502);
       }
-      const payload = readFileSync(source, "utf8");
-      const hash = createHash("sha256").update(change.corruptUpload ? `${payload}!` : payload, "utf8").digest("hex");
+      const payload = readFileSync(source);
+      const hash = createHash("sha256").update(change.corruptUpload ? Buffer.concat([payload, Buffer.from("!")]) : payload).digest("hex");
       const assets = release && Array.isArray(release.assets) ? release.assets : [];
-      const asset = {id: 1000 + assets.length, name, size: Buffer.byteLength(payload), state: "uploaded", digest: `sha256:${hash}`};
+      const asset = {id: 1000 + assets.length, name, size: payload.length, state: "uploaded", digest: `sha256:${hash}`};
       release = {...release, assets: [...assets, asset]};
-      uploadedBytes.set(name, Buffer.from(payload, "utf8"));
+      uploadedBytes.set(name, payload);
       return respond(asset, 201);
     }
     if (args[3] === "POST") { release = {...draft(), ...JSON.parse(input ?? "{}")}; return change.uncertainPost ? {status: null, failed: true, stdout: ""} : respond(release, 201); }
@@ -174,18 +185,24 @@ afterAll(() => { for (const dir of scratch) rmSync(dir, {recursive: true, force:
  * exactly one thing. `fetched` and `inspected` record what ran.
  */
 type Verdict = {ok: boolean; invalid: boolean; violations: string[]; opened: string[]; coverage: string};
-function bundleDeps(fault: {corrupt?: string; short?: string; fail?: string; order?: string[]; swapDuringInspect?: boolean; verdict?: Verdict; bytesOverride?: Map<string, Buffer>} = {}) {
+function bundleDeps(fault: {corrupt?: string; short?: string; fail?: string; badSignature?: boolean; order?: string[]; swapDuringInspect?: boolean; verdict?: Verdict; bytesOverride?: Map<string, Buffer>} = {}) {
   const downloadDir = path.join(mkdtempSync(path.join(tmpdir(), "waylode-release-state-")), "bundles");
   scratch.push(path.dirname(downloadDir));
   const fetched: string[] = [];
+  const verifiedSignatures: Array<{blobPath: string; bundlePath: string; certificateIdentity: string; certificateOidcIssuer: string}> = [];
   const inspected: {binaries: string[]; files: Record<string, string | undefined>}[] = [];
   return {
-    downloadDir, binaries, fetched, inspected,
+    downloadDir, binaries, fetched, verifiedSignatures, inspected,
     fetchAsset: ({asset, dest}: {asset: {name: string}; dest: string}) => {
       fetched.push(asset.name);
       if (fault.fail === asset.name) throw new Error("download refused");
       const bytes = fault.bytesOverride?.get(asset.name) ?? stubBytes(asset.name);
       writeFileSync(dest, fault.corrupt === asset.name ? Buffer.from(bytes.toString().toUpperCase()) : fault.short === asset.name ? bytes.subarray(1) : bytes);
+    },
+    verifySignature: (request: {blobPath: string; bundlePath: string; certificateIdentity: string; certificateOidcIssuer: string}) => {
+      verifiedSignatures.push(request);
+      fault.order?.push("verify-signature");
+      if (fault.badSignature) throw new Error(`Cosign signature verification failed for ${path.basename(request.blobPath)}: invalid signature`);
     },
     inspect: (request: {binaries: string[]; files: Record<string, string | undefined>}) => {
       inspected.push(request);
@@ -197,11 +214,11 @@ function bundleDeps(fault: {corrupt?: string; short?: string; fail?: string; ord
 }
 
 describe("remote release lifecycle", () => {
-  it("creates a draft only after successful CI and coverage for the pinned commit", () => {
+  it("creates a draft only after successful CI, coverage, and desktop E2E for the pinned commit", () => {
     const {run, calls} = fixture({release: null});
     expect(runReleaseStage(options, run).release_id).toBe("42");
     expect(calls.filter(call => call.includes("POST"))).toHaveLength(1);
-    expect(calls.filter(call => call.some(arg => arg.includes("actions/workflows/")))).toHaveLength(2);
+    expect(calls.filter(call => call.some(arg => arg.includes("actions/workflows/")))).toHaveLength(3);
   });
   it("drafts a beta tag as a GitHub pre-release and refuses a stable draft left for it", () => {
     // Publishing the draft must never make a beta the repository's Latest release.
@@ -445,6 +462,32 @@ describe("remote release lifecycle", () => {
     expect(() => runReleaseStage({...options, stage: "ready"}, runSkipped)).toThrow(/required job "Rust Tests \(every OS shard ran\)" did not succeed/);
     expect(callsSkipped.some(call => call.some(arg => arg.includes("/releases")))).toBe(false);
   });
+  it("refuses missing or failed e2e-desktop.yml Linux WebKitGTK or Windows WebView2 jobs in both ready and prepare", () => {
+    for (const stage of ["ready", "prepare"] as const) {
+      const {run: baseRun} = fixture({release: null});
+      const noE2eRun: Runner = (program, args, input) => {
+        if (program === "gh" && String(args[4] ?? "").includes("actions/workflows/e2e-desktop.yml/runs")) {
+          return {status: 0, failed: false, stdout: 'HTTP/2.0 200 Status\nContent-Type: application/json\r\n\r\n{"workflow_runs":[]}'};
+        }
+        return baseRun(program, args, input);
+      };
+      expect(() => runReleaseStage({...options, stage}, noE2eRun)).toThrow(/e2e-desktop\.yml has no push run/);
+
+      const linuxFailed = defaultJobsFor("e2e-desktop.yml").map(job =>
+        job.name === "Desktop E2E & Native WebKitGTK (ubuntu-22.04, X11 + Wayland)" ? {...job, conclusion: "failure"} : job
+      );
+      const linuxFix = fixture({release: null, ciJobs: {"e2e-desktop.yml": {jobs: linuxFailed}}});
+      expect(() => runReleaseStage({...options, stage}, linuxFix.run)).toThrow(/Desktop E2E & Native WebKitGTK \(ubuntu-22\.04, X11 \+ Wayland\).*did not succeed/);
+      expect(linuxFix.calls.some(call => call.some(arg => arg.includes("/releases")))).toBe(false);
+
+      const windowsMissing = defaultJobsFor("e2e-desktop.yml").filter(job =>
+        job.name !== "Desktop E2E & Native WebView2 (windows-latest)"
+      );
+      const winFix = fixture({release: null, ciJobs: {"e2e-desktop.yml": {jobs: windowsMissing}}});
+      expect(() => runReleaseStage({...options, stage}, winFix.run)).toThrow(/missing required job "Desktop E2E & Native WebView2 \(windows-latest\)"/);
+      expect(winFix.calls.some(call => call.some(arg => arg.includes("/releases")))).toBe(false);
+    }
+  });
   it("wipes leftover assets across multiple passes when inline asset lists span pages and fails closed if assets persist", () => {
     const pass1 = {
       ...draft(),
@@ -517,12 +560,12 @@ describe("remote release lifecycle", () => {
     const overflow = fixture({release: null, ciJobPages: {"ci.yml": infinitePages}});
     expect(() => runReleaseStage({...options, stage: "ready"}, overflow.run)).toThrow(/job list was truncated/);
   });
-  it("ready checks CI without requiring the tag to already point here or mutating a draft", () => {
+  it("ready checks CI, coverage, and desktop E2E without requiring the tag to already point here or mutating a draft", () => {
     const {run, calls} = fixture();
     expect(runReleaseStage({...options, stage: "ready"}, run)).toEqual({release_id: "", commit, tag, stage: "ready"});
     expect(calls.some(call => call[0] === "git" && call.includes("ls-remote"))).toBe(false);
     expect(calls.some(call => call.includes("POST") || call.includes("PATCH") || call.includes("DELETE"))).toBe(false);
-    expect(calls.filter(call => call.some(arg => arg.includes("actions/workflows/")))).toHaveLength(2);
+    expect(calls.filter(call => call.some(arg => arg.includes("actions/workflows/")))).toHaveLength(3);
   });
   it("ready refuses before GitHub when the checkout is not the preflight commit", () => {
     const {run, calls} = fixture({local: "c".repeat(40)});
@@ -562,17 +605,64 @@ describe("remote release lifecycle", () => {
   it("round trips large notes without environment variables and leaves a draft", () => {
     expect(runReleaseStage(finalize, fixture().run).stage).toBe("finalize");
   });
-  it("downloads and opens every bundled installer plus SHA256SUMS.txt before the notes are written, and reports what was not opened", () => {
+  it("downloads and opens every bundled installer plus SHA256SUMS.txt and its Cosign bundle before the notes are written, and reports what was not opened", () => {
     const order: string[] = [];
-    const {run} = fixture();
+    const {run, calls} = fixture();
     const spy: Runner = (program, args, input) => { if (args[3] === "PATCH") order.push("patch"); return run(program, args, input); };
     const deps = bundleDeps({order});
     const result = runReleaseStage({...finalize, ...deps}, spy);
-    expect(deps.fetched.sort()).toEqual([...bundleSpecs("1.2.3").map(spec => spec.asset), checksumsAssetName].sort());
-    expect(order).toEqual(["inspect", "patch"]);
+    expect(deps.fetched.sort()).toEqual([...bundleSpecs("1.2.3").map(spec => spec.asset), checksumsAssetName, checksumsBundleAssetName].sort());
+    expect(deps.verifiedSignatures).toHaveLength(1);
+    expect(deps.verifiedSignatures[0].certificateIdentity).toBe("https://github.com/owner/repo/.github/workflows/release.yml@refs/tags/v1.2.3");
+    expect(deps.verifiedSignatures[0].certificateOidcIssuer).toBe(COSIGN_OIDC_ISSUER);
+    expect(order).toEqual(["verify-signature", "inspect", "patch"]);
     expect(deps.inspected[0].binaries).toEqual(binaries);
     expect(result.bundles).toBe("opened 9 of 14 installers; AppImage, dmg and rpm are not opened");
     expect(existsSync(deps.downloadDir) && readdirSync(deps.downloadDir)).toEqual([]);
+    const attestationCalls = calls.filter(call => call[0] === "gh" && call[1] === "attestation" && call[2] === "verify");
+    expect(attestationCalls).toHaveLength(bundleSpecs("1.2.3").length + 1);
+    for (const call of attestationCalls) {
+      expect(call).toContain("--repo");
+      expect(call).toContain("owner/repo");
+      expect(call).toContain("--signer-workflow");
+      expect(call).toContain("owner/repo/.github/workflows/release.yml");
+    }
+    const attestedNames = attestationCalls.map(call => path.basename(call[3])).sort();
+    expect(attestedNames).toEqual([...bundleSpecs("1.2.3").map(spec => spec.asset), checksumsAssetName].sort());
+  });
+  it("refuses the release and writes no notes when SLSA provenance verification fails for an installer or SHA256SUMS.txt", () => {
+    for (const target of ["Waylode_1.2.3_amd64.deb", checksumsAssetName]) {
+      const {run, patches} = fixture({failAttestation: target});
+      const deps = bundleDeps();
+      expect(() => runReleaseStage({...finalize, ...deps}, run)).toThrow(new RegExp(`SLSA provenance verification failed for ${target.replace(/\./g, "\\.")}`));
+      expect(deps.inspected).toHaveLength(0);
+      expect(patches).toHaveLength(0);
+    }
+  });
+  it("refuses an invalid Cosign signature or corrupted signature bundle before inspecting installers or writing notes", () => {
+    const badSigFix = fixture();
+    const badSigDeps = bundleDeps({badSignature: true});
+    expect(() => runReleaseStage({...finalize, ...badSigDeps}, badSigFix.run)).toThrow(/Cosign signature verification failed/);
+    expect(badSigDeps.inspected).toHaveLength(0);
+    expect(badSigFix.patches).toHaveLength(0);
+
+    const corruptBundleFix = fixture();
+    const corruptBundleDeps = bundleDeps({corrupt: checksumsBundleAssetName});
+    expect(() => runReleaseStage({...finalize, ...corruptBundleDeps}, corruptBundleFix.run)).toThrow(/Checksums signature bundle .* does not match GitHub's SHA-256/);
+    expect(corruptBundleDeps.verifiedSignatures).toHaveLength(0);
+    expect(corruptBundleDeps.inspected).toHaveLength(0);
+    expect(corruptBundleFix.patches).toHaveLength(0);
+  });
+  it("validates expectedWorkflowCertificateIdentity for tag pushes and workflow_dispatch and refuses foreign workflows", () => {
+    expect(expectedWorkflowCertificateIdentity("owner/repo", "v1.2.3")).toBe(
+      "https://github.com/owner/repo/.github/workflows/release.yml@refs/tags/v1.2.3",
+    );
+    expect(expectedWorkflowCertificateIdentity("owner/repo", "v1.2.3", "owner/repo/.github/workflows/release.yml@refs/heads/main")).toBe(
+      "https://github.com/owner/repo/.github/workflows/release.yml@refs/heads/main",
+    );
+    expect(() => expectedWorkflowCertificateIdentity("owner/repo", "v1.2.3", "evil/repo/.github/workflows/release.yml@refs/tags/v1.2.3")).toThrow(/Invalid release workflow ref/);
+    expect(() => expectedWorkflowCertificateIdentity("owner/repo", "v1.2.3", "owner/repo/.github/workflows/ci.yml@refs/tags/v1.2.3")).toThrow(/Invalid release workflow ref/);
+    expect(() => expectedWorkflowCertificateIdentity("owner/repo", "v1.2.3", "owner/repo/.github/workflows/release.yml@refs/pull/1/merge")).toThrow(/Invalid release workflow git ref/);
   });
   it("refuses stale or tampered SHA256SUMS.txt metadata before downloading any installer, and refuses corrupted SHA256SUMS.txt bytes on download", () => {
     // 1. Metadata mismatch (stale SHA256SUMS.txt on draft) fails fast with 0 downloads and 0 patches.
@@ -618,7 +708,7 @@ describe("remote release lifecycle", () => {
       },
     };
     const request = {...finalize, ...slow, now: () => clock, bundleBudgetMs: 700_000};
-    expect(() => runReleaseStage(request, run)).toThrow("bundle check budget exhausted after 4 of 9 bundles");
+    expect(() => runReleaseStage(request, run)).toThrow("bundle check budget exhausted after 4 of 13 bundles");
     // 700 s: three full 120 s caps, then the 4th gets the 100 s left, and the 5th starts with none.
     expect(timeouts).toEqual([120_000, 120_000, 120_000, 100_000]);
     expect(patches).toHaveLength(0);
@@ -631,7 +721,7 @@ describe("remote release lifecycle", () => {
     const deps = bundleDeps();
     const killed = {...deps, fetchAsset: () => { clock += 130_000; throw new Error("Download of x failed: spawnSync gh ETIMEDOUT"); }};
     expect(() => runReleaseStage({...finalize, ...killed, now: () => clock, bundleBudgetMs: 130_000}, run))
-      .toThrow("bundle check budget exhausted after 0 of 9 bundles");
+      .toThrow("bundle check budget exhausted after 0 of 13 bundles");
   });
   it("hands the same budget to the inspection, and surfaces its exhaustion as a refusal", () => {
     let clock = 0;
@@ -810,8 +900,144 @@ describe("remote release lifecycle", () => {
   });
 });
 
+describe("publish stage", () => {
+  const installerNames = expectedInstallerNames("1.2.3");
+  const uploads = (calls: string[][]) => calls.filter(call => String(call[5] ?? "").startsWith("https://uploads.github.com/"));
+
+  function stageInstallers(names = installerNames) {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-publish-assets-"));
+    scratch.push(dir);
+    for (const name of names) {
+      writeFileSync(path.join(dir, name), rawStubBytes(name));
+    }
+    return dir;
+  }
+
+  function emptyDraft(assets: unknown[] = []) {
+    return { ...draft(), assets };
+  }
+
+  it("uploads every staged installer with UPLOAD_TIMEOUT_MS, verifies digests, and confirms the draft", () => {
+    const assetsDir = stageInstallers();
+    const { run, calls } = fixture({ release: emptyDraft() });
+    const uploadTimeouts: Array<number | undefined> = [];
+    const spy: Runner = (program, args, input, timeoutMs) => {
+      if (String(args[4] ?? "").startsWith("https://uploads.github.com/")) {
+        uploadTimeouts.push(timeoutMs);
+      }
+      return run(program, args, input, timeoutMs);
+    };
+    const result = runReleaseStage({ stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir }, spy);
+    expect(result).toEqual({ release_id: "42", commit, tag, stage: "publish" });
+    const posted = uploads(calls).map(call => decodeURIComponent(call[5].split("?name=")[1]));
+    expect(posted).toEqual([...installerNames].sort(compareCodePoints));
+    expect(UPLOAD_TIMEOUT_MS).toBe(DOWNLOAD_TIMEOUT_MS);
+    expect(uploadTimeouts).toHaveLength(installerNames.length);
+    expect(uploadTimeouts.every(timeout => timeout === UPLOAD_TIMEOUT_MS)).toBe(true);
+    for (const call of uploads(calls)) {
+      expect(call).toContain("Content-Type: application/octet-stream");
+    }
+  });
+
+  it("refuses missing ASSETS_DIR or mismatched staged installer set before touching GitHub", () => {
+    const empty = fixture({ release: emptyDraft() });
+    expect(() => runReleaseStage({ stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42" }, empty.run)).toThrow(/ASSETS_DIR/);
+    expect(empty.calls).toHaveLength(0);
+
+    const partialDir = stageInstallers(installerNames.slice(1));
+    const partial = fixture({ release: emptyDraft() });
+    expect(() => runReleaseStage({ stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir: partialDir }, partial.run)).toThrow(/Staged installer set mismatch/);
+    expect(uploads(partial.calls)).toHaveLength(0);
+    expect(partial.calls.filter(call => call.includes("DELETE"))).toHaveLength(0);
+  });
+
+  it("deletes leftover draft installers (including starter partials and multi-pass leftovers) before uploading so reruns do not hit 422", () => {
+    const assetsDir = stageInstallers();
+    const firstPass = [
+      { id: 701, name: installerNames[0], size: 10, state: "uploaded", digest: rawStubDigest(installerNames[0]) },
+      { id: 702, name: installerNames[1], size: 0, state: "starter", digest: null },
+    ];
+    const secondPass = [
+      { id: 703, name: installerNames[2], size: 10, state: "uploaded", digest: rawStubDigest(installerNames[2]) },
+    ];
+    const { run, calls } = fixture({ release: emptyDraft(firstPass), wipeResidualAssets: [secondPass] });
+    expect(runReleaseStage({ stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir }, run).release_id).toBe("42");
+    const deleted = calls.filter(call => call.includes("DELETE")).map(call => call[5]);
+    expect(deleted).toEqual([
+      "repos/owner/repo/releases/assets/701",
+      "repos/owner/repo/releases/assets/702",
+      "repos/owner/repo/releases/assets/703",
+    ]);
+    expect(uploads(calls)).toHaveLength(installerNames.length);
+  });
+
+  it("fails if leftover draft installers persist past MAX_WIPE_PASSES", () => {
+    const assetsDir = stageInstallers();
+    const persistent = Array.from({ length: MAX_WIPE_PASSES }, (_, idx) => [
+      { id: 800 + idx, name: installerNames[0], size: 10, state: "uploaded", digest: rawStubDigest(installerNames[0]) },
+    ]);
+    const { run, calls } = fixture({
+      release: emptyDraft([{ id: 799, name: installerNames[0], size: 10, state: "uploaded", digest: rawStubDigest(installerNames[0]) }]),
+      wipeResidualAssets: persistent,
+    });
+    expect(() => runReleaseStage({ stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir }, run)).toThrow(/leftover installer assets after wipe/);
+    expect(uploads(calls)).toHaveLength(0);
+  });
+
+  it("retries HTTP 408, 429, 5xx, and signal/timeout failures after wiping partial assets, and fails fast on 422", () => {
+    const assetsDir = stageInstallers();
+
+    // HTTP 502 transient retry
+    const flaky502 = fixture({ release: emptyDraft(), flakyUploads: 2 });
+    expect(runReleaseStage({ stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir }, flaky502.run).release_id).toBe("42");
+    expect(uploads(flaky502.calls)).toHaveLength(installerNames.length + 2);
+
+    // HTTP 408 timeout with failed: true (signal/timeout after status line)
+    let remaining408 = 2;
+    const flaky408 = fixture({ release: emptyDraft() });
+    const run408: Runner = (program, args, input, timeoutMs) => {
+      if (String(args[4] ?? "").startsWith("https://uploads.github.com/") && remaining408 > 0) {
+        remaining408 -= 1;
+        flaky408.calls.push([program, ...args]);
+        return { status: null, failed: true, stdout: 'HTTP/2.0 408 Request Timeout\r\nContent-Type: application/json\r\n\r\n{"message":"Request Timeout"}' };
+      }
+      return flaky408.run(program, args, input, timeoutMs);
+    };
+    expect(runReleaseStage({ stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir }, run408).release_id).toBe("42");
+    expect(uploads(flaky408.calls)).toHaveLength(installerNames.length + 2);
+
+    // Signal / CLI timeout with no response body (incomplete response)
+    const killed = fixture({ release: emptyDraft() });
+    const runKilled: Runner = (program, args, input, timeoutMs) => {
+      if (String(args[4] ?? "").startsWith("https://uploads.github.com/")) {
+        killed.calls.push([program, ...args]);
+        return { status: null, failed: true, stdout: "" };
+      }
+      return killed.run(program, args, input, timeoutMs);
+    };
+    expect(() => runReleaseStage({ stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir }, runKilled)).toThrow(/incomplete response/);
+    expect(uploads(killed.calls)).toHaveLength(3);
+
+    // Permanent 422 fails fast without retrying
+    const perm = fixture({ release: emptyDraft(), uploadStatus: 422 });
+    expect(() => runReleaseStage({ stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir }, perm.run)).toThrow(/HTTP 422/);
+    expect(uploads(perm.calls)).toHaveLength(1);
+  });
+
+  it("rejects when GitHub returns a SHA-256 digest that disagrees with the local installer", () => {
+    const assetsDir = stageInstallers();
+    const { run, calls } = fixture({ release: emptyDraft(), corruptUpload: true });
+    expect(() => runReleaseStage({ stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42", assetsDir }, run)).toThrow(/does not match its local SHA-256/);
+    // Fails fast on the first mismatched installer rather than uploading the rest.
+    expect(uploads(calls)).toHaveLength(1);
+  });
+});
+
 describe("attest stage", () => {
-  const sboms = {spdx: '{"spdxVersion":"SPDX-2.3"}', cargo: '{"bomFormat":"CycloneDX"}'};
+  const sboms = {
+    spdx: '{"spdxVersion":"SPDX-2.3","packages":[{"name":"waylode"}]}',
+    cargo: '{"bomFormat":"CycloneDX","components":[{"name":"waylode"}]}',
+  };
   const attest = {stage: "attest", repo: "owner/repo", tag, commit, releaseId: "42", sboms};
   const names = supplementNames("1.2.3");
   const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
@@ -831,6 +1057,22 @@ describe("attest stage", () => {
 
     const sumsCall = calls.find(call => String(call[5] ?? "").endsWith(encodeURIComponent(names.checksums)));
     expect(sumsCall).toContain("Content-Type: text/plain");
+  });
+
+  it("writes the verified SHA256SUMS.txt to checksumsOut only after GitHub upload confirmation", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-checksums-out-"));
+    scratch.push(dir);
+    const outFile = path.join(dir, "nested", names.checksums);
+    const {run, uploadedBytes} = fixture({release: installersOnly()});
+    expect(runReleaseStage({...attest, checksumsOut: outFile}, run).release_id).toBe("42");
+    expect(existsSync(outFile)).toBe(true);
+    expect(readFileSync(outFile, "utf8")).toBe(uploadedBytes.get(names.checksums)?.toString("utf8"));
+
+    // Must not write the file when GitHub upload confirmation fails.
+    const failedFile = path.join(dir, "failed", names.checksums);
+    const corrupt = fixture({release: installersOnly(), corruptUpload: true});
+    expect(() => runReleaseStage({...attest, checksumsOut: failedFile}, corrupt.run)).toThrow(/does not match its local SHA-256/);
+    expect(existsSync(failedFile)).toBe(false);
   });
 
   it("hands each supplement to gh as a file holding the exact bytes, never over stdin, and removes it", () => {
@@ -950,9 +1192,11 @@ describe("attest stage", () => {
     // Reversed line order fails canonical format check.
     const reversed = `${canonicalSumsBytes.toString("utf8").trimEnd().split("\n").reverse().join("\n")}\n`;
     expect(() => verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: reversed})).toThrow(/canonical sorted format/);
-    // Self-reference to SHA256SUMS.txt fails exact coverage check.
+    // Self-reference to SHA256SUMS.txt or its signature bundle fails exact coverage check.
     const withSelf = `${canonicalSumsBytes.toString("utf8")}${hexA}  ${checksumsAssetName}\n`;
     expect(() => verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: withSelf})).toThrow(/coverage is not exact/);
+    const withBundle = `${canonicalSumsBytes.toString("utf8")}${hexA}  ${checksumsBundleAssetName}\n`;
+    expect(() => verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: withBundle})).toThrow(/coverage is not exact/);
   });
 
   it("refuses duplicate installer names, zero-byte installers, or non-uploaded installer states before uploading any supplement", () => {
@@ -1059,9 +1303,13 @@ describe("attest stage", () => {
   it.each([
     ["non-JSON SPDX", {spdx: "not-json", cargo: sboms.cargo}, /Invalid SPDX SBOM/],
     ["SPDX missing spdxVersion", {spdx: '{"name":"gitpulse"}', cargo: sboms.cargo}, /spdxVersion/],
+    ["SPDX missing packages", {spdx: '{"spdxVersion":"SPDX-2.3"}', cargo: sboms.cargo}, /packages must be an array with at least one entry/],
+    ["SPDX empty packages", {spdx: '{"spdxVersion":"SPDX-2.3","packages":[]}', cargo: sboms.cargo}, /packages must be an array with at least one entry/],
     ["SPDX non-array packages", {spdx: '{"spdxVersion":"SPDX-2.3","packages":"bad"}', cargo: sboms.cargo}, /packages must be an array/],
     ["non-JSON CycloneDX", {spdx: sboms.spdx, cargo: "<html>502</html>"}, /Invalid CycloneDX SBOM/],
     ["CycloneDX with wrong bomFormat", {spdx: sboms.spdx, cargo: '{"bomFormat":"SPDX"}'}, /CycloneDX/],
+    ["CycloneDX missing components", {spdx: sboms.spdx, cargo: '{"bomFormat":"CycloneDX"}'}, /components must be an array with at least one entry/],
+    ["CycloneDX empty components", {spdx: sboms.spdx, cargo: '{"bomFormat":"CycloneDX","components":[]}'}, /components must be an array with at least one entry/],
     ["CycloneDX non-array components", {spdx: sboms.spdx, cargo: '{"bomFormat":"CycloneDX","components":{}}'}, /components must be an array/],
   ])("refuses structurally invalid SBOM (%s) before reaching GitHub", (_label, badSboms, expected) => {
     const {run, calls} = fixture({release: installersOnly()});
@@ -1070,12 +1318,143 @@ describe("attest stage", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("leaves finalize an exact inventory of installers plus supplements", () => {
+  it("leaves finalize an exact inventory of installers plus supplements after attest and sign", () => {
     const {run, uploadedBytes} = fixture({release: installersOnly()});
     const finalizing = {...attest, stage: "finalize", notes: "notes", ...bundleDeps({bytesOverride: uploadedBytes})};
     expect(() => runReleaseStage(finalizing, run)).toThrow(/missing: Waylode_1\.2\.3_SHA256SUMS\.txt/);
-    runReleaseStage(attest, run);
+    const attested = runReleaseStage(attest, run);
+    expect(attested.checksums_name).toBe(names.checksums);
+    expect(attested.checksums_sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(() => runReleaseStage(finalizing, run)).toThrow(/missing: Waylode_1\.2\.3_SHA256SUMS\.txt\.sigstore\.json/);
+    const signed = runReleaseStage({
+      stage: "sign", repo: "owner/repo", tag, commit, releaseId: "42",
+      checksumsBundle: validCosignBundleJson,
+      checksumsSha256: attested.checksums_sha256,
+    }, run);
+    expect(signed.release_id).toBe("42");
     expect(runReleaseStage(finalizing, run).release_id).toBe("42");
+  });
+});
+
+describe("sign stage", () => {
+  const names = supplementNames("1.2.3");
+  const uploads = (calls: string[][]) => calls.filter(call => String(call[5] ?? "").startsWith("https://uploads.github.com/"));
+  function preSignDraft(extra: Array<Record<string, unknown>> = []) {
+    const release = draft();
+    return {
+      ...release,
+      assets: [
+        ...release.assets.filter(asset => asset.name !== names.checksumsBundle),
+        ...extra,
+      ],
+    };
+  }
+  const sumsSha = createHash("sha256").update(canonicalSumsBytes).digest("hex");
+  const signOpts = {
+    stage: "sign", repo: "owner/repo", tag, commit, releaseId: "42",
+    checksumsBundle: validCosignBundleJson,
+    checksumsSha256: sumsSha,
+  };
+
+  it("uploads the Cosign signature bundle and verifies the complete draft asset set", () => {
+    const {run, calls} = fixture({release: preSignDraft()});
+    expect(runReleaseStage(signOpts, run).release_id).toBe("42");
+    const posted = uploads(calls).map(call => decodeURIComponent(call[5].split("?name=")[1]));
+    expect(posted).toEqual([names.checksumsBundle]);
+    expect(uploads(calls)[0]).toContain("Content-Type: application/vnd.dev.sigstore.bundle+json");
+  });
+
+  it("replaces a leftover signature bundle on rerun without touching installers, SBOMs, or SHA256SUMS.txt", () => {
+    const {run, calls} = fixture({
+      release: preSignDraft([{id: 950, name: names.checksumsBundle, size: 0, state: "starter", digest: null}]),
+    });
+    expect(runReleaseStage(signOpts, run).release_id).toBe("42");
+    const deleted = calls.filter(call => call.includes("DELETE")).map(call => call[5]);
+    expect(deleted).toEqual(["repos/owner/repo/releases/assets/950"]);
+    expect(uploads(calls)).toHaveLength(1);
+  });
+
+  it("refuses a checksumsSha256 mismatch before uploading the signature bundle", () => {
+    const {run, calls} = fixture({release: preSignDraft()});
+    expect(() => runReleaseStage({...signOpts, checksumsSha256: "f".repeat(64)}, run)).toThrow(/differs from signed manifest digest/);
+    expect(uploads(calls)).toHaveLength(0);
+  });
+
+  it.each([
+    ["empty string", "", /Missing, empty or oversized Cosign signature bundle/],
+    ["invalid JSON", "not-json", /Invalid Cosign signature bundle: expected a JSON object/],
+    ["missing mediaType", '{"verificationMaterial":{}}', /missing non-empty mediaType/],
+  ])("refuses an invalid Cosign bundle (%s) before reaching GitHub", (_label, badBundle, expected) => {
+    const {run, calls} = fixture({release: preSignDraft()});
+    expect(() => validateCosignBundle(badBundle)).toThrow(expected);
+    expect(() => runReleaseStage({...signOpts, checksumsBundle: badBundle}, run)).toThrow(expected);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("fails when GitHub's digest of the uploaded bundle differs from the local SHA-256", () => {
+    const {run} = fixture({release: preSignDraft(), corruptUpload: true});
+    expect(() => runReleaseStage(signOpts, run)).toThrow(/does not match its local SHA-256/);
+  });
+});
+
+describe.skipIf(process.platform === "win32")("verifyCosignBundle with real subprocess execution", () => {
+  it("invokes cosign verify-blob with exact bundle, identity, and OIDC issuer flags and surfaces failures", () => {
+    const work = mkdtempSync(path.join(tmpdir(), "waylode-fake-cosign-"));
+    scratch.push(work);
+    const bin = path.join(work, "bin");
+    mkdirSync(bin, {recursive: true});
+    const argsLog = path.join(work, "args.txt");
+    const cosignBin = path.join(bin, "cosign");
+    writeFileSync(cosignBin, [
+      "#!/bin/bash",
+      `printf '%s\\n' "$@" > "${argsLog}"`,
+      'if [ "$FAKE_COSIGN_FAIL" = "1" ]; then',
+      '  echo "Error: invalid signature" >&2',
+      "  exit 1",
+      "fi",
+      'echo "Verified OK"',
+      "",
+    ].join("\n"), {mode: 0o755});
+    const blobPath = path.join(work, checksumsAssetName);
+    const bundlePath = path.join(work, checksumsBundleAssetName);
+    writeFileSync(blobPath, canonicalSumsBytes);
+    writeFileSync(bundlePath, validCosignBundleJson);
+
+    const prevPath = process.env.PATH;
+    const prevFail = process.env.FAKE_COSIGN_FAIL;
+    process.env.PATH = `${bin}${path.delimiter}${process.env.PATH ?? ""}`;
+    try {
+      delete process.env.FAKE_COSIGN_FAIL;
+      const identity = "https://github.com/owner/repo/.github/workflows/release.yml@refs/tags/v1.2.3";
+      verifyCosignBundle({
+        blobPath,
+        bundlePath,
+        certificateIdentity: identity,
+        certificateOidcIssuer: COSIGN_OIDC_ISSUER,
+      });
+      expect(readFileSync(argsLog, "utf8").trim().split("\n")).toEqual([
+        "verify-blob",
+        "--bundle",
+        bundlePath,
+        "--certificate-identity",
+        identity,
+        "--certificate-oidc-issuer",
+        COSIGN_OIDC_ISSUER,
+        blobPath,
+      ]);
+
+      process.env.FAKE_COSIGN_FAIL = "1";
+      expect(() => verifyCosignBundle({
+        blobPath,
+        bundlePath,
+        certificateIdentity: identity,
+        certificateOidcIssuer: COSIGN_OIDC_ISSUER,
+      })).toThrow(/Cosign signature verification failed .* invalid signature/);
+    } finally {
+      process.env.PATH = prevPath;
+      if (prevFail === undefined) delete process.env.FAKE_COSIGN_FAIL;
+      else process.env.FAKE_COSIGN_FAIL = prevFail;
+    }
   });
 });
 

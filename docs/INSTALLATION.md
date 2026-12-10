@@ -366,8 +366,44 @@ bundler has no separate RPM version override; `.rpm` installers ship on stable
 ## Verifying downloads
 
 Every release attaches `Waylode_<version>_SHA256SUMS.txt` listing the SHA-256
-digest of every installer and SBOM. Download the checksums file beside your
-installer and verify before opening:
+digest of every installer and SBOM, along with a keyless Sigstore Cosign
+signature bundle `Waylode_<version>_SHA256SUMS.txt.sigstore.json`, and issues
+GitHub SLSA v1.0 build provenance attestations for every installer, both SBOMs,
+and `Waylode_<version>_SHA256SUMS.txt` from `.github/workflows/release.yml`.
+
+### Cryptographic build provenance (recommended)
+
+With the [GitHub CLI](https://cli.github.com/) (`gh`), verify that a downloaded
+installer (or `Waylode_<version>_SHA256SUMS.txt`) was built by the official
+Waylode release workflow:
+
+```sh
+gh attestation verify Waylode_<version>_universal.dmg \
+  --repo bharathvbcr/GitPulse \
+  --signer-workflow bharathvbcr/GitPulse/.github/workflows/release.yml
+```
+
+Replace `Waylode_<version>_universal.dmg` with the installer filename you
+downloaded (or `Waylode_<version>_SHA256SUMS.txt`).
+
+### Cosign signature of the checksums manifest
+
+Verify that `Waylode_<version>_SHA256SUMS.txt` was produced by this
+repository's release workflow using
+[Cosign](https://docs.sigstore.dev/cosign/system_config/installation/):
+
+```sh
+cosign verify-blob \
+  --bundle Waylode_<version>_SHA256SUMS.txt.sigstore.json \
+  --certificate-identity "https://github.com/bharathvbcr/GitPulse/.github/workflows/release.yml@refs/tags/v<version>" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  Waylode_<version>_SHA256SUMS.txt
+```
+
+### SHA-256 checksums
+
+Then download `Waylode_<version>_SHA256SUMS.txt` beside your installer and
+verify its SHA-256 digest before opening:
 
 - **macOS:**
   ```sh
@@ -420,8 +456,7 @@ The short path, after installing its prerequisites, is:
 ```sh
 git clone https://github.com/bharathvbcr/GitPulse.git
 cd GitPulse
-bun install --frozen-lockfile
-git config core.hooksPath .githooks
+bun install --frozen-lockfile   # installs deps and configures core.hooksPath to .githooks
 bun run tauri dev
 ```
 

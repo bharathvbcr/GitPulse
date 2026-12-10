@@ -1,9 +1,13 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { get } from "svelte/store";
 import {
+  AUTO_SCAN_GITHUB_ALERTS_REV,
   BELL_ASKS_FOR_READER_REV,
+  SHOW_GITHUB_AVATARS_REV,
   interfaceStore,
+  migrateAutoScanGithubAlerts,
   migrateBellAsksForReader,
+  migrateShowGithubAvatars,
 } from "../interfaceStore";
 import { memoryStorage } from "../../repos/persist";
 import { asksForReader } from "../../terminal/sessionActivity";
@@ -142,12 +146,13 @@ describe("interfaceStore", () => {
     expect(get(interfaceStore).showGraphAvatars).toBe(true);
   });
 
-  it("shows GitHub profile pictures by default and persists the opt-out", () => {
-    expect(get(interfaceStore).showGithubAvatars).toBe(true);
-    interfaceStore.setShowGithubAvatars(false);
+  it("leaves GitHub profile pictures opt-in by default and persists opt-in", () => {
     expect(get(interfaceStore).showGithubAvatars).toBe(false);
-    interfaceStore.reset();
+    expect(get(interfaceStore).showGithubAvatarsRev).toBe(SHOW_GITHUB_AVATARS_REV);
+    interfaceStore.setShowGithubAvatars(true);
     expect(get(interfaceStore).showGithubAvatars).toBe(true);
+    interfaceStore.reset();
+    expect(get(interfaceStore).showGithubAvatars).toBe(false);
   });
 
   it("customizes graph width without changing the other interface prefs", () => {
@@ -208,13 +213,23 @@ describe("interfaceStore", () => {
     expect(get(interfaceStore).autoRunCoverage).toBe(false);
   });
 
-  it("checks GitHub alerts on launch by default", () => {
+  it("leaves GitHub launch alert scans opt-in by default and persists opt-in", () => {
     interfaceStore.reset();
-    expect(get(interfaceStore).autoScanGithubAlerts).toBe(true);
-    interfaceStore.setAutoScanGithubAlerts(false);
     expect(get(interfaceStore).autoScanGithubAlerts).toBe(false);
-    interfaceStore.reset();
+    expect(get(interfaceStore).autoScanGithubAlertsRev).toBe(AUTO_SCAN_GITHUB_ALERTS_REV);
+    interfaceStore.setAutoScanGithubAlerts(true);
     expect(get(interfaceStore).autoScanGithubAlerts).toBe(true);
+    interfaceStore.reset();
+    expect(get(interfaceStore).autoScanGithubAlerts).toBe(false);
+  });
+
+  it("manages global offlineMode preference (default false)", () => {
+    interfaceStore.reset();
+    expect(get(interfaceStore).offlineMode).toBe(false);
+    interfaceStore.setOfflineMode(true);
+    expect(get(interfaceStore).offlineMode).toBe(true);
+    interfaceStore.reset();
+    expect(get(interfaceStore).offlineMode).toBe(false);
   });
 
   it("starts with the Fleet dashboard closed", () => {
@@ -352,11 +367,22 @@ describe("interfaceStore", () => {
     }
   });
 
-  it("honours an explicit stored false for GitHub launch scans", async () => {
+  it("reconciles stored showGithubAvatars and autoScanGithubAlerts once against opt-in revisions", async () => {
+    for (const rev of [undefined, 0, "1", Number.NaN, -1, null]) {
+      expect(migrateShowGithubAvatars(true, rev)).toBe(false);
+      expect(migrateAutoScanGithubAlerts(true, rev)).toBe(false);
+    }
+    expect(migrateShowGithubAvatars(true, SHOW_GITHUB_AVATARS_REV)).toBe(true);
+    expect(migrateAutoScanGithubAlerts(true, AUTO_SCAN_GITHUB_ALERTS_REV)).toBe(true);
+    for (const bad of [false, "true", 1, "yes", "no", 0, {}, [], null, undefined]) {
+      expect(migrateShowGithubAvatars(bad, SHOW_GITHUB_AVATARS_REV)).toBe(false);
+      expect(migrateAutoScanGithubAlerts(bad, AUTO_SCAN_GITHUB_ALERTS_REV)).toBe(false);
+    }
+
     const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
-    const load = async (stored: unknown) => {
+    const load = async (stored: Record<string, unknown>) => {
       const storage = memoryStorage({
-        gitpulse_interface_prefs: JSON.stringify({ autoScanGithubAlerts: stored }),
+        gitpulse_interface_prefs: JSON.stringify(stored),
       });
       Object.defineProperty(globalThis, "window", {
         value: { localStorage: storage },
@@ -364,15 +390,36 @@ describe("interfaceStore", () => {
         writable: true,
       });
       vi.resetModules();
-      return get((await import("../interfaceStore")).interfaceStore).autoScanGithubAlerts;
+      return get((await import("../interfaceStore")).interfaceStore);
     };
     try {
-      expect(await load(false)).toBe(false);
-      expect(await load(true)).toBe(true);
-      // Missing or corrupt values follow the default (on), not coverage's
-      // fail-closed-off rule: turning this off is opt-out, not opt-in.
-      expect(await load(undefined)).toBe(true);
-      expect(await load("no")).toBe(true);
+      // Unmigrated pre-revision true resets to false once.
+      const unmigrated = await load({
+        showGithubAvatars: true,
+        autoScanGithubAlerts: true,
+      });
+      expect(unmigrated.showGithubAvatars).toBe(false);
+      expect(unmigrated.autoScanGithubAlerts).toBe(false);
+
+      // Explicit opt-ins at the current revision persist.
+      const optedIn = await load({
+        showGithubAvatars: true,
+        showGithubAvatarsRev: SHOW_GITHUB_AVATARS_REV,
+        autoScanGithubAlerts: true,
+        autoScanGithubAlertsRev: AUTO_SCAN_GITHUB_ALERTS_REV,
+      });
+      expect(optedIn.showGithubAvatars).toBe(true);
+      expect(optedIn.autoScanGithubAlerts).toBe(true);
+
+      // Missing or corrupt values fail closed to false.
+      const corrupt = await load({
+        showGithubAvatars: "yes",
+        autoScanGithubAlerts: "yes",
+        offlineMode: "yes",
+      });
+      expect(corrupt.showGithubAvatars).toBe(false);
+      expect(corrupt.autoScanGithubAlerts).toBe(false);
+      expect(corrupt.offlineMode).toBe(false);
     } finally {
       if (restore) Object.defineProperty(globalThis, "window", restore);
       else delete (globalThis as { window?: unknown }).window;
@@ -1513,6 +1560,53 @@ describe("interfaceStore schema versioning and forward compatibility", () => {
       expect(saved.futureSetting).toEqual({ enabled: true });
       expect(saved).not.toHaveProperty("showWalkthroughButton");
     } finally {
+      if (restore) Object.defineProperty(globalThis, "window", restore);
+      else Reflect.deleteProperty(globalThis, "window");
+      vi.resetModules();
+    }
+  });
+
+  it("defaults includeBetaUpdates from APP_VERSION when unset while preserving explicit false opt-outs", async () => {
+    const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const loadWith = async (version: string, stored?: Record<string, unknown>) => {
+      const storage = memoryStorage(
+        stored ? { gitpulse_interface_prefs: JSON.stringify(stored) } : {},
+      );
+      Object.defineProperty(globalThis, "window", {
+        value: { localStorage: storage },
+        configurable: true,
+        writable: true,
+      });
+      vi.resetModules();
+      vi.doMock("../../diagnostics/diagnostics", async (importOriginal) => {
+        const orig = await importOriginal<typeof import("../../diagnostics/diagnostics")>();
+        return { ...orig, APP_VERSION: version };
+      });
+      const mod = await import("../interfaceStore");
+      return { store: mod.interfaceStore, storage };
+    };
+    try {
+      // Beta build with no stored prefs infers includeBetaUpdates: true while
+      // keeping checkForUpdates opt-in (false).
+      const betaFresh = await loadWith("0.2.0-beta.2");
+      expect(get(betaFresh.store).includeBetaUpdates).toBe(true);
+      expect(get(betaFresh.store).checkForUpdates).toBe(false);
+
+      // Beta build with stored prefs missing includeBetaUpdates also infers true.
+      const betaUnset = await loadWith("0.2.0-beta.2", { checkForUpdates: true });
+      expect(get(betaUnset.store).includeBetaUpdates).toBe(true);
+
+      // Explicit false opt-out on a beta build is preserved across reloads.
+      const betaOptOut = await loadWith("0.2.0-beta.2", { includeBetaUpdates: false });
+      expect(get(betaOptOut.store).includeBetaUpdates).toBe(false);
+
+      // Stable build defaults includeBetaUpdates to false when unset, but honours explicit true.
+      const stableFresh = await loadWith("1.0.0");
+      expect(get(stableFresh.store).includeBetaUpdates).toBe(false);
+      const stableOptIn = await loadWith("1.0.0", { includeBetaUpdates: true });
+      expect(get(stableOptIn.store).includeBetaUpdates).toBe(true);
+    } finally {
+      vi.doUnmock("../../diagnostics/diagnostics");
       if (restore) Object.defineProperty(globalThis, "window", restore);
       else Reflect.deleteProperty(globalThis, "window");
       vi.resetModules();

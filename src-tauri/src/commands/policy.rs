@@ -32,6 +32,17 @@ pub(super) fn guard(
     crate::harness::guard_command(repo_path, argv)
 }
 
+/// [`guard`] for a human-initiated desktop UI push (`cmd_push`), passing
+/// explicit user-initiated context so `command.remote_push` does not block
+/// human UI pushes while `command.force_push` remains strictly enforced.
+pub(super) fn guard_user_initiated(
+    repo_path: &str,
+    argv: &[&str],
+) -> Result<crate::harness::PolicyVerdict, String> {
+    crate::engine::process::mark_user_action(repo_path);
+    crate::harness::guard_command_user_initiated(repo_path, argv)
+}
+
 /// [`guard`] for a file write the user clicked: a save, a discard, a conflict
 /// resolution, a move or a cleanup. The harness's file check resolves the
 /// worktree's task binding with git, so the promotion comes first: as a
@@ -347,6 +358,163 @@ pub async fn cmd_list_capability_grants(
     .await
 }
 
+/// Generates a redacted local ledger audit export payload with SHA-256 digest (`audit_export`).
+/// Runs completely offline in Waylode Primary without sign-in or network calls.
+#[tauri::command(async)]
+pub async fn cmd_audit_export_generate(
+    req: crate::ledger::audit_export::AuditExportRequest,
+) -> Result<crate::ledger::audit_export::AuditExportReport, IpcError> {
+    off_thread(move || crate::ledger::audit_export::build_audit_export(&req)).await
+}
+
+/// Execution-policy manifest rules loaded from `policy-bundles.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivePolicyBundleSpec {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub allowed_commands: Vec<String>,
+    #[serde(default)]
+    pub forbidden_changes: Vec<String>,
+    #[serde(default)]
+    pub sample_commands: Vec<String>,
+    #[serde(default)]
+    pub sample_paths: Vec<String>,
+}
+
+/// Signer & org metadata assembled from `policy-bundle-state.json` and
+/// `remote-control.json` (when present).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ActiveBundleSignerMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_approval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+}
+
+/// Read-only snapshot rendered by `PolicyActivity.svelte`'s active bundle rule
+/// inspector drawer. Usable in Primary Free without sign-in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivePolicyBundleInspector {
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<ActivePolicyBundleSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer: Option<ActiveBundleSignerMeta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StoredBundleDiskFile {
+    #[serde(default)]
+    active: Option<ActivePolicyBundleSpec>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BundleStateVersionRecord {
+    version: i64,
+    sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BundleAntiRollbackDiskFile {
+    #[serde(default)]
+    spaces: std::collections::BTreeMap<String, BundleStateVersionRecord>,
+}
+
+pub(crate) fn read_active_policy_bundle_in_dir(
+    config_dir: Option<&std::path::Path>,
+) -> ActivePolicyBundleInspector {
+    use sha2::{Digest as _, Sha256};
+    let Some(dir) = config_dir else {
+        return ActivePolicyBundleInspector {
+            active: false,
+            sha256: None,
+            bundle: None,
+            signer: None,
+        };
+    };
+
+    let bundle = std::fs::read(dir.join("policy-bundles.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<StoredBundleDiskFile>(&bytes).ok())
+        .and_then(|file| file.active);
+
+    let sha256 = bundle.as_ref().and_then(|spec| {
+        serde_json::to_vec(spec).ok().map(|encoded| {
+            let digest = Sha256::digest(&encoded);
+            digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        })
+    });
+
+    let mut signer = ActiveBundleSignerMeta::default();
+    let mut has_signer = false;
+
+    if let Ok(state_bytes) = std::fs::read(dir.join("policy-bundle-state.json")) {
+        if let Ok(state) = serde_json::from_slice::<BundleAntiRollbackDiskFile>(&state_bytes) {
+            if let Some((space_id, rec)) = state.spaces.into_iter().next() {
+                signer.space_id = Some(space_id);
+                signer.bundle_version = Some(rec.version);
+                signer.state_sha256 = Some(rec.sha256);
+                has_signer = true;
+            }
+        }
+    }
+
+    if let Ok(remote_cfg) = crate::remote::config::RemoteControlConfig::load_from_dir(dir) {
+        if let Some(org_bundle) = remote_cfg.org_policy_bundle {
+            signer.org_id = Some(org_bundle.org_id);
+            signer.key_id = Some(org_bundle.key_id);
+            signer.remote_approval = Some(
+                match org_bundle.remote_approval {
+                    crate::remote::config::RemoteApprovalPolicy::Allow => "allow",
+                    crate::remote::config::RemoteApprovalPolicy::StepUp => "step_up",
+                    crate::remote::config::RemoteApprovalPolicy::Deny => "deny",
+                }
+                .to_string(),
+            );
+            signer.relay_url = org_bundle.relay_url;
+            signer.expires_at = Some(org_bundle.expires_at);
+            has_signer = true;
+        }
+    }
+
+    ActivePolicyBundleInspector {
+        active: bundle.is_some() || has_signer,
+        sha256,
+        bundle,
+        signer: if has_signer { Some(signer) } else { None },
+    }
+}
+
+/// Returns the active loaded policy bundle rules and signer metadata for the
+/// `PolicyActivity.svelte` inspector drawer.
+#[tauri::command(async)]
+pub async fn cmd_active_policy_bundle() -> Result<ActivePolicyBundleInspector, IpcError> {
+    off_thread(|| {
+        let dir = crate::tool_config::default_config_dir();
+        Ok::<_, CommandError>(read_active_policy_bundle_in_dir(dir.as_deref()))
+    })
+    .await
+}
+
 #[cfg(test)]
 mod policy_command_tests {
     use crate::procguard::LockedSpawn;
@@ -393,5 +561,38 @@ mod policy_command_tests {
 
         assert!(crate::grants::revoke_grant(repo, &created.id).unwrap());
         assert!(crate::grants::list_active_grants(repo).unwrap().is_empty());
+    }
+
+    #[test]
+    fn active_policy_bundle_inspector_reads_manifest_and_signer_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = super::read_active_policy_bundle_in_dir(Some(dir.path()));
+        assert!(!empty.active);
+        assert!(empty.bundle.is_none());
+
+        std::fs::write(
+            dir.path().join("policy-bundles.json"),
+            r#"{"active":{"id":"org-sec","name":"Org Security","version":"2.0.0","allowed_commands":["git status"],"forbidden_changes":[".env*"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("policy-bundle-state.json"),
+            r#"{"spaces":{"sp_1":{"version":7,"sha256":"abcdef"}}}"#,
+        )
+        .unwrap();
+
+        let snap = super::read_active_policy_bundle_in_dir(Some(dir.path()));
+        assert!(snap.active);
+        assert_eq!(snap.bundle.as_ref().unwrap().id, "org-sec");
+        assert_eq!(
+            snap.bundle.as_ref().unwrap().forbidden_changes,
+            vec![".env*"]
+        );
+        assert!(snap.sha256.as_ref().unwrap().len() == 64);
+        assert_eq!(
+            snap.signer.as_ref().unwrap().space_id.as_deref(),
+            Some("sp_1")
+        );
+        assert_eq!(snap.signer.as_ref().unwrap().bundle_version, Some(7));
     }
 }

@@ -2,7 +2,7 @@
 /** One owner for remote release identity, CI provenance, and draft finalization. */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,14 +13,14 @@ import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-/** @typedef {(program: string, args: string[], input?: string) => {status: number | null, stdout: string, failed: boolean}} Runner */
+/** @typedef {(program: string, args: string[], input?: string, timeoutMs?: number) => {status: number | null, stdout: string, failed: boolean}} Runner */
 /** Every `gh` and `git` call a stage makes through `runCommand` is killed after this long. */
 export const COMMAND_TIMEOUT_MS = 60_000;
 
 /** @type {Runner} */
-export function runCommand(program, args, input) {
+export function runCommand(program, args, input, timeoutMs = COMMAND_TIMEOUT_MS) {
   const result = spawnSync(program, args, {
-    input, encoding: "utf8", timeout: COMMAND_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024,
+    input, encoding: "utf8", timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024,
     env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" },
   });
   return { status: result.status, stdout: result.stdout ?? "", failed: !!result.error || !!result.signal };
@@ -28,6 +28,8 @@ export function runCommand(program, args, input) {
 
 /** One installer download may take this long and be this large; both bound the verify job. */
 export const DOWNLOAD_TIMEOUT_MS = 120_000;
+/** Per-upload timeout for binary installers in publish, matching the download bound. */
+export const UPLOAD_TIMEOUT_MS = DOWNLOAD_TIMEOUT_MS;
 export const MAX_ASSET_BYTES = 512 * 1024 * 1024;
 /** Bounded transient retry count for idempotent GET asset downloads inside verify. */
 export const MAX_DOWNLOAD_ATTEMPTS = 3;
@@ -41,9 +43,10 @@ export const MAX_WIPE_PASSES = 5;
 /**
  * Exact push-run job names that `prepare` and `ready` require to have completed
  * with `conclusion: "success"` before a release draft can be created or resumed.
- * Kept in lockstep with `.github/workflows/ci.yml` and `.github/workflows/coverage.yml`
- * via `scripts/ci-shards-contract.test.ts`, so a skipped shard, missing completeness
- * gate, or unrun platform check cannot slip past a green workflow-level conclusion.
+ * Kept in lockstep with `.github/workflows/ci.yml`, `.github/workflows/coverage.yml`,
+ * and `.github/workflows/e2e-desktop.yml` via `scripts/ci-shards-contract.test.ts`,
+ * so a skipped shard, missing completeness gate, or unrun platform check cannot
+ * slip past a green workflow-level conclusion.
  *
  * @type {Readonly<Record<string, readonly string[]>>}
  */
@@ -72,9 +75,14 @@ export const REQUIRED_WORKFLOW_JOBS = Object.freeze({
     "Rust Tests (every OS shard ran)",
     "Gusset engine (Linux)",
     "No commit authored as a test fixture",
+    "Design Lint",
   ]),
   "coverage.yml": Object.freeze([
     "Generate Code Coverage Reports",
+  ]),
+  "e2e-desktop.yml": Object.freeze([
+    "Desktop E2E & Native WebKitGTK (ubuntu-22.04, X11 + Wayland)",
+    "Desktop E2E & Native WebView2 (windows-latest)",
   ]),
 });
 
@@ -104,29 +112,112 @@ export function isPermanentDownloadFailure(detail, errorCode) {
 }
 
 /**
- * One deadline for the whole bundle check (seven downloads plus every 7z
- * call). Each call gets min(its own cap, what is left), so the check refuses by
- * name instead of the job being killed. release.yml's verify job has
- * `timeout-minutes: 25` (1500 s), and around this check the job spends, at
- * worst:
+ * One deadline for the whole bundle check (thirteen downloads on stable —
+ * eleven on beta — plus every 7z, rpm2cpio/cpio and unsquashfs call). Each call gets
+ * min(its own cap, what is left), so the check refuses by name instead of the
+ * job being killed. release.yml's verify job has `timeout-minutes: 44`
+ * (2640 s), and around this check the job spends, at worst:
  *   3 min  checkout, setup-node and the tool check;
- *   10 min the ten bounded `gh`/`git` calls finalize makes outside the check,
- *          each capped at COMMAND_TIMEOUT_MS (60 s) by `runCommand`: three tag
- *          checks (each a `git rev-parse` and a `git ls-remote`) and four
- *          GitHub API calls (the draft read, the read before the PATCH, the
- *          PATCH and the confirming read).
- * 10 min + 3 min + 10 min = 23 min, which leaves 2 min of margin inside 25.
+ *   24 min the twenty-four bounded `gh`/`git` calls finalize makes outside the
+ *          download/7z budget, each capped at COMMAND_TIMEOUT_MS (60 s) by
+ *          `runCommand`: three tag checks (each a `git rev-parse` and a
+ *          `git ls-remote`), four GitHub API calls (the draft read, the read
+ *          before the PATCH, the PATCH and the confirming read), and fourteen
+ *          `gh attestation verify` calls (thirteen downloaded bundles on stable
+ *          plus `SHA256SUMS.txt`).
+ * 15 min + 3 min + 24 min = 42 min, which leaves 2 min of margin inside 44.
  * Hashing and gunzip are CPU work of a few seconds and are not drawn from it.
  * release-workflow.test.ts counts those calls by running finalize against a
  * fake runner and re-derives this sum from the workflow file, so adding a
  * call fails it until the budget or this comment is revisited.
  */
-export const BUNDLE_CHECK_BUDGET_MS = 10 * 60 * 1000;
+export const BUNDLE_CHECK_BUDGET_MS = 15 * 60 * 1000;
+
+/** GitHub Actions OIDC issuer required for keyless Cosign verification. */
+export const COSIGN_OIDC_ISSUER = "https://token.actions.githubusercontent.com";
+/** Per-call timeout cap for `cosign verify-blob` inside the bundle check budget. */
+export const VERIFY_SIGNATURE_TIMEOUT_MS = 60_000;
+/** Upper bound on a Sigstore bundle JSON file (real bundles are a few KB). */
+export const MAX_COSIGN_BUNDLE_BYTES = 1 * 1024 * 1024;
 
 /**
  * @typedef {{id: number, name: string, size: number, digest: string}} DraftAsset
  * @typedef {(request: {repo: string, asset: DraftAsset, dest: string, timeoutMs?: number}) => void} AssetFetcher
+ * @typedef {(request: {blobPath: string, bundlePath: string, certificateIdentity: string, certificateOidcIssuer: string, timeoutMs?: number}) => void} SignatureVerifier
  */
+
+/**
+ * Computes the exact Fulcio certificate identity URI for this repository's
+ * release workflow. On a tag push `workflowRef` is
+ * `<repo>/.github/workflows/release.yml@refs/tags/<tag>`; on a manual
+ * `workflow_dispatch` it is `<repo>/.github/workflows/release.yml@refs/heads/<branch>`.
+ * Rejects any ref that does not belong to this repository's `release.yml`.
+ *
+ * @param {string} repo
+ * @param {string} tag
+ * @param {string | undefined} [workflowRef]
+ * @returns {string}
+ */
+export function expectedWorkflowCertificateIdentity(repo, tag, workflowRef) {
+  const ref = workflowRef && workflowRef.trim() !== ""
+    ? workflowRef.trim()
+    : `${repo}/.github/workflows/release.yml@refs/tags/${tag}`;
+  const prefix = `${repo}/.github/workflows/release.yml@`;
+  if (!ref.startsWith(prefix)) {
+    throw new Error(`Invalid release workflow ref ${JSON.stringify(ref)} for ${repo}`);
+  }
+  const gitRef = ref.slice(prefix.length);
+  if (!/^refs\/(?:tags|heads)\/\S+$/.test(gitRef)) {
+    throw new Error(`Invalid release workflow git ref ${JSON.stringify(gitRef)}`);
+  }
+  return `https://github.com/${ref}`;
+}
+
+/**
+ * Verifies a keyless Sigstore Cosign `.sigstore.json` bundle against `blobPath`
+ * for the exact workflow certificate identity and GitHub Actions OIDC issuer.
+ *
+ * @type {SignatureVerifier}
+ */
+export function verifyCosignBundle({ blobPath, bundlePath, certificateIdentity, certificateOidcIssuer, timeoutMs = VERIFY_SIGNATURE_TIMEOUT_MS }) {
+  const result = spawnSync("cosign", [
+    "verify-blob",
+    "--bundle", bundlePath,
+    "--certificate-identity", certificateIdentity,
+    "--certificate-oidc-issuer", certificateOidcIssuer,
+    blobPath,
+  ], {
+    encoding: "utf8",
+    timeout: Math.min(timeoutMs, VERIFY_SIGNATURE_TIMEOUT_MS),
+    maxBuffer: 1024 * 1024,
+    env: { ...process.env },
+  });
+  if (result.error || result.signal || result.status !== 0) {
+    const detail = result.error?.message ?? result.signal ?? (result.stderr || result.stdout || "").trim().slice(0, 300);
+    throw new Error(`Cosign signature verification failed for ${path.basename(blobPath)}: ${detail || "unknown error"}`);
+  }
+}
+
+/**
+ * Validates a Cosign `.sigstore.json` bundle payload before uploading it to a
+ * release draft so a missing, empty, oversized, or non-JSON file fails fast.
+ *
+ * @param {string | undefined} bundleText
+ */
+export function validateCosignBundle(bundleText) {
+  if (typeof bundleText !== "string" || bundleText.length === 0 || Buffer.byteLength(bundleText, "utf8") > MAX_COSIGN_BUNDLE_BYTES) {
+    throw new Error("Missing, empty or oversized Cosign signature bundle");
+  }
+  let doc;
+  try {
+    doc = record(JSON.parse(bundleText));
+  } catch {
+    throw new Error("Invalid Cosign signature bundle: expected a JSON object");
+  }
+  if (typeof doc.mediaType !== "string" || doc.mediaType.trim() === "") {
+    throw new Error("Invalid Cosign signature bundle: missing non-empty mediaType");
+  }
+}
 
 /**
  * Streams one draft asset's bytes to `dest` through `gh api`, by asset ID:
@@ -197,8 +288,8 @@ export function validateSbomDocuments(sboms) {
   if (typeof spdxDoc.spdxVersion !== "string" || spdxDoc.spdxVersion.trim() === "") {
     throw new Error("Invalid SPDX SBOM: missing non-empty spdxVersion");
   }
-  if (spdxDoc.packages !== undefined && !Array.isArray(spdxDoc.packages)) {
-    throw new Error("Invalid SPDX SBOM: packages must be an array");
+  if (!Array.isArray(spdxDoc.packages) || spdxDoc.packages.length === 0) {
+    throw new Error("Invalid SPDX SBOM: packages must be an array with at least one entry");
   }
   let cargoDoc;
   try {
@@ -209,8 +300,8 @@ export function validateSbomDocuments(sboms) {
   if (cargoDoc.bomFormat !== "CycloneDX") {
     throw new Error(`Invalid CycloneDX SBOM: expected bomFormat "CycloneDX", got ${JSON.stringify(cargoDoc.bomFormat)}`);
   }
-  if (cargoDoc.components !== undefined && !Array.isArray(cargoDoc.components)) {
-    throw new Error("Invalid CycloneDX SBOM: components must be an array");
+  if (!Array.isArray(cargoDoc.components) || cargoDoc.components.length === 0) {
+    throw new Error("Invalid CycloneDX SBOM: components must be an array with at least one entry");
   }
 }
 
@@ -299,8 +390,9 @@ export function parseChecksumsManifest(text) {
 /**
  * Verifies that `manifestText` is a canonical, complete `SHA256SUMS.txt`
  * covering every expected installer and both SBOMs for `version` (and never
- * itself or any unknown file), matching every asset's GitHub SHA-256 digest
- * and exact byte-for-byte reproducible formatting.
+ * itself, its `.sigstore.json` signature bundle, or any unknown file),
+ * matching every asset's GitHub SHA-256 digest and exact byte-for-byte
+ * reproducible formatting.
  *
  * @param {{ version: string, assets: Array<{ name: string, digest: string }>, manifestText: string }} input
  * @returns {Map<string, string>}
@@ -348,19 +440,23 @@ function record(value) {
 
 /**
  * `sboms` carries the two SBOM documents the attest stage uploads, as text.
- * `finalize` downloads the bundled installers into `downloadDir` and opens them
- * for every name in `binaries`; it refuses to run without either. `fetchAsset`
- * and `inspect` are the download and the inspection, injectable so a test needs
- * neither the network nor 7-Zip.
+ * `checksumsBundle` carries the keyless Cosign `.sigstore.json` bundle the
+ * sign stage uploads, as text. `finalize` downloads the bundled installers,
+ * `SHA256SUMS.txt`, and its `.sigstore.json` bundle into `downloadDir`,
+ * verifies the Cosign signature against the workflow OIDC identity, and opens
+ * the installers for every name in `binaries`; it refuses to run without
+ * either. `fetchAsset`, `verifySignature`, and `inspect` are injectable so a
+ * test needs neither the network, Cosign, nor 7-Zip.
  *
  * @param {{stage: string, repo: string, tag: string, commit: string, releaseId?: string, notes?: string, sboms?: {spdx: string, cargo: string},
- *   downloadDir?: string, binaries?: string[], fetchAsset?: AssetFetcher, inspect?: typeof inspectBundleContents,
+ *   checksumsOut?: string, checksumsOutDir?: string, checksumsBundle?: string, checksumsSha256?: string, workflowRef?: string,
+ *   assetsDir?: string, downloadDir?: string, binaries?: string[], fetchAsset?: AssetFetcher, verifySignature?: SignatureVerifier, inspect?: typeof inspectBundleContents,
  *   now?: () => number, bundleBudgetMs?: number}} options
  * @param {Runner} [run]
  */
 export function runReleaseStage(options, run = runCommand) {
-  const { stage, repo, tag, commit, releaseId, notes, sboms, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
-  if (!["prepare", "check", "attest", "finalize", "ready"].includes(stage)) throw new Error("Expected prepare, check, attest, finalize, or ready");
+  const { stage, repo, tag, commit, releaseId, notes, sboms, checksumsOut, checksumsOutDir, checksumsBundle, checksumsSha256, workflowRef, assetsDir, downloadDir, binaries, fetchAsset = fetchReleaseAsset, verifySignature = verifyCosignBundle, inspect = inspectBundleContents, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
+  if (!["prepare", "check", "publish", "attest", "sign", "finalize", "ready"].includes(stage)) throw new Error("Expected prepare, check, publish, attest, sign, finalize, or ready");
   if (!/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(repo)) throw new Error("Invalid repository");
   const parsed = parseTag(tag);
   if (!parsed.ok) throw new Error(parsed.reason);
@@ -370,10 +466,18 @@ export function runReleaseStage(options, run = runCommand) {
   const prerelease = parsed.prerelease;
   if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error("Expected the full preflight commit SHA");
   if (stage !== "prepare" && stage !== "ready" && !/^[1-9]\d*$/.test(releaseId ?? "")) throw new Error("Expected the prepared release ID");
+  if (stage === "publish" && (typeof assetsDir !== "string" || assetsDir === "")) throw new Error("publish needs ASSETS_DIR to upload installers");
   if (stage === "finalize" && (!notes || Buffer.byteLength(notes) > 125_000)) throw new Error("Missing or oversized release notes");
   if (stage === "finalize" && (typeof downloadDir !== "string" || downloadDir === "")) throw new Error("finalize needs RELEASE_DOWNLOAD_DIR to open the bundles");
   if (stage === "finalize" && (!Array.isArray(binaries) || binaries.length === 0)) throw new Error("finalize needs the declared [[bin]] names to look for");
   if (stage === "attest") validateSbomDocuments(sboms);
+  if (stage === "sign") {
+    validateCosignBundle(checksumsBundle);
+    if (checksumsSha256 !== undefined && !/^[a-f0-9]{64}$/i.test(checksumsSha256)) {
+      throw new Error("Invalid expected SHA-256 digest for SHA256SUMS manifest");
+    }
+  }
+  const certificateIdentity = stage === "finalize" ? expectedWorkflowCertificateIdentity(repo, tag, workflowRef) : "";
   const base = `repos/${repo}`;
   /** @param {string} endpoint @param {string} [method] @param {Record<string, unknown>} [body] @param {boolean} [allowMissing] */
   function api(endpoint, method = "GET", body, allowMissing = false) {
@@ -382,12 +486,47 @@ export function runReleaseStage(options, run = runCommand) {
     return response(result, method, endpoint, allowMissing);
   }
   /**
-   * Uploads one supplement asset through the draft's own `upload_url`, which
-   * must name this repository's prepared release on GitHub's upload host.
-   * Retries transient 5xx/429/incomplete upload failures up to
-   * `MAX_UPLOAD_ATTEMPTS` after wiping any partial (`state: "starter"`) copy of
-   * `name` from the draft. Never retries permanent 4xx errors and never touches
-   * any asset other than `name`.
+   * Uploads one asset from an existing file on disk through the draft's own
+   * `upload_url`, which must name this repository's prepared release on
+   * GitHub's upload host. Retries transient 5xx/429/408/incomplete upload
+   * failures up to `MAX_UPLOAD_ATTEMPTS` after wiping any partial
+   * (`state: "starter"`) copy of `name` from the draft. Never retries
+   * permanent 4xx errors and never touches any asset other than `name`.
+   *
+   * @param {Record<string, unknown>} release @param {string} name @param {string} filePath @param {string} contentType @param {number} [timeoutMs]
+   */
+  function uploadFile(release, name, filePath, contentType, timeoutMs = COMMAND_TIMEOUT_MS) {
+    const prefix = `https://uploads.github.com/${base}/releases/${releaseId}/assets`;
+    let current = release;
+    for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt += 1) {
+      const template = typeof current.upload_url === "string" ? current.upload_url : "";
+      if (template !== `${prefix}{?name,label}`) throw new Error("Draft upload URL is missing or names another release");
+      try {
+        const result = run("gh", ["api", "--include", "--method", "POST", `${prefix}?name=${encodeURIComponent(name)}`,
+          "-H", `Content-Type: ${contentType}`, "--input", filePath], undefined, timeoutMs);
+        return record(response(result, "POST", `upload ${name}`, false));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (attempt >= MAX_UPLOAD_ATTEMPTS || !isTransientUploadError(message)) throw error;
+        current = checkDraft(record(api(`releases/${releaseId}`)));
+        const rawAssets = Array.isArray(current.assets) ? current.assets : [];
+        let deleted = false;
+        for (const raw of rawAssets) {
+          const metadata = record(raw);
+          if (String(metadata.name ?? "") !== name) continue;
+          if (typeof metadata.id !== "number" || !Number.isSafeInteger(metadata.id) || metadata.id <= 0) {
+            throw new Error("Release asset ID is missing or invalid");
+          }
+          api(`releases/assets/${metadata.id}`, "DELETE", undefined, true);
+          deleted = true;
+        }
+        if (deleted) current = checkDraft(record(api(`releases/${releaseId}`)));
+      }
+    }
+    throw new Error(`GitHub POST upload ${name}: exceeded retry attempts`);
+  }
+  /**
+   * Uploads one text supplement asset through `uploadFile`.
    *
    * The body goes to `gh` as a file, never over stdin. `gh api --input -` sends
    * a piped body without a Content-Length, and the upload host answers that
@@ -400,38 +539,11 @@ export function runReleaseStage(options, run = runCommand) {
    * @param {Record<string, unknown>} release @param {string} name @param {string} content @param {string} contentType
    */
   function upload(release, name, content, contentType) {
-    const prefix = `https://uploads.github.com/${base}/releases/${releaseId}/assets`;
     const bodyDir = mkdtempSync(path.join(tmpdir(), "waylode-release-upload-"));
     try {
       const bodyFile = path.join(bodyDir, "body");
       writeFileSync(bodyFile, content, { encoding: "utf8", mode: 0o600 });
-      let current = release;
-      for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt += 1) {
-        const template = typeof current.upload_url === "string" ? current.upload_url : "";
-        if (template !== `${prefix}{?name,label}`) throw new Error("Draft upload URL is missing or names another release");
-        try {
-          const result = run("gh", ["api", "--include", "--method", "POST", `${prefix}?name=${encodeURIComponent(name)}`,
-            "-H", `Content-Type: ${contentType}`, "--input", bodyFile]);
-          return record(response(result, "POST", `upload ${name}`, false));
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (attempt >= MAX_UPLOAD_ATTEMPTS || !isTransientUploadError(message)) throw error;
-          current = checkDraft(record(api(`releases/${releaseId}`)));
-          const rawAssets = Array.isArray(current.assets) ? current.assets : [];
-          let deleted = false;
-          for (const raw of rawAssets) {
-            const metadata = record(raw);
-            if (String(metadata.name ?? "") !== name) continue;
-            if (typeof metadata.id !== "number" || !Number.isSafeInteger(metadata.id) || metadata.id <= 0) {
-              throw new Error("Release asset ID is missing or invalid");
-            }
-            api(`releases/assets/${metadata.id}`, "DELETE", undefined, true);
-            deleted = true;
-          }
-          if (deleted) current = checkDraft(record(api(`releases/${releaseId}`)));
-        }
-      }
-      throw new Error(`GitHub POST upload ${name}: exceeded retry attempts`);
+      return uploadFile(release, name, bodyFile, contentType);
     } finally {
       rmSync(bodyDir, { recursive: true, force: true });
     }
@@ -580,7 +692,7 @@ export function runReleaseStage(options, run = runCommand) {
   }
   if (stage === "ready") {
     checkCheckout();
-    for (const workflow of ["ci.yml", "coverage.yml"]) requireSuccessfulPushRun(workflow);
+    for (const workflow of Object.keys(REQUIRED_WORKFLOW_JOBS)) requireSuccessfulPushRun(workflow);
     return { release_id: "", commit, tag, stage };
   }
   const tagIdentity = checkTag();
@@ -644,8 +756,10 @@ export function runReleaseStage(options, run = runCommand) {
   }
   /**
    * Proves the draft's `SHA256SUMS.txt` asset metadata (byte size and GitHub
-   * SHA-256 digest) equals the exact canonical manifest derived from all other
-   * assets on the draft before spending bandwidth downloading installers.
+   * SHA-256 digest) equals the exact canonical manifest derived from all
+   * installers and SBOMs on the draft (excluding both `SHA256SUMS.txt` itself
+   * and its `.sigstore.json` signature bundle) before spending bandwidth
+   * downloading installers.
    *
    * @param {Record<string, unknown>} release
    */
@@ -654,26 +768,30 @@ export function runReleaseStage(options, run = runCommand) {
     const allAssets = assetDigests(release);
     const sumsAsset = allAssets.find(asset => asset.name === names.checksums);
     if (!sumsAsset) throw new Error(`Checksums manifest ${names.checksums} is not on the draft`);
-    const covered = allAssets.filter(asset => asset.name !== names.checksums);
+    const bundleAsset = allAssets.find(asset => asset.name === names.checksumsBundle) ?? null;
+    const covered = allAssets.filter(asset => asset.name !== names.checksums && asset.name !== names.checksumsBundle);
     const expectedSums = formatChecksumsManifest(covered.map(asset => ({ name: asset.name, digest: asset.digest })));
     const expectedBytes = Buffer.byteLength(expectedSums, "utf8");
     const expectedDigest = `sha256:${createHash("sha256").update(expectedSums, "utf8").digest("hex")}`;
     if (sumsAsset.size !== expectedBytes || sumsAsset.digest !== expectedDigest) {
       throw new Error(`SHA256SUMS manifest ${names.checksums} does not match the current draft assets (expected ${expectedDigest}/${expectedBytes}B, got ${sumsAsset.digest}/${String(sumsAsset.size)}B)`);
     }
-    return { sumsAsset, allAssets };
+    return { sumsAsset, bundleAsset, allAssets };
   }
   /**
-   * Downloads each bundled installer and `SHA256SUMS.txt` by asset ID, proves
-   * the bytes are the ones GitHub holds (size and SHA-256 from the draft's
-   * metadata) before opening them, verifies `SHA256SUMS.txt` parses cleanly and
-   * agrees with every draft asset and downloaded installer, requires every
-   * declared binary inside each bundle, and proves the files did not change
-   * while being read. Returns the coverage statement.
+   * Downloads each bundled installer, `SHA256SUMS.txt`, and its Cosign
+   * `.sigstore.json` bundle by asset ID, proves the bytes are the ones GitHub
+   * holds (size and SHA-256 from the draft's metadata) before opening them,
+   * verifies `SHA256SUMS.txt` parses cleanly and agrees with every draft asset
+   * and downloaded installer, verifies the Cosign bundle against the repository
+   * workflow OIDC identity, requires every declared binary inside each bundle,
+   * and proves the files did not change while being read. Returns the coverage
+   * statement.
    * @param {Record<string, unknown>} release
    */
   function checkBundleContents(release) {
-    const { sumsAsset, allAssets } = verifyChecksumsMetadata(release);
+    const { sumsAsset, bundleAsset, allAssets } = verifyChecksumsMetadata(release);
+    if (!bundleAsset) throw new Error(`Checksums signature bundle ${supplementNames(releaseVersion).checksumsBundle} is not on the draft`);
     const byName = new Map(allAssets.map(asset => [asset.name, asset]));
     mkdirSync(String(downloadDir), {recursive: true});
     const work = mkdtempSync(path.join(String(downloadDir), "bundles-"));
@@ -695,6 +813,10 @@ export function runReleaseStage(options, run = runCommand) {
       const sumsSize = sumsAsset.size;
       if (typeof sumsSize !== "number" || !Number.isSafeInteger(sumsSize) || sumsSize <= 0 || sumsSize > MAX_ASSET_BYTES) {
         throw new Error(`SHA256SUMS manifest ${sumsAsset.name} has a size outside 1..${MAX_ASSET_BYTES}`);
+      }
+      const bundleSize = bundleAsset.size;
+      if (typeof bundleSize !== "number" || !Number.isSafeInteger(bundleSize) || bundleSize <= 0 || bundleSize > MAX_COSIGN_BUNDLE_BYTES) {
+        throw new Error(`Checksums signature bundle ${bundleAsset.name} has a size outside 1..${MAX_COSIGN_BUNDLE_BYTES}`);
       }
       const budget = createBudget({totalMs: bundleBudgetMs, now});
       for (const [done, {spec, id, size, digest}] of wanted.entries()) {
@@ -752,12 +874,78 @@ export function runReleaseStage(options, run = runCommand) {
           throw new Error(`Downloaded bundle ${name} does not match ${sumsAsset.name}`);
         }
       }
+      // Verify cryptographic SLSA build provenance for every downloaded installer
+      // and the checksums manifest, pinning both the repository and the release
+      // workflow that signed the attestation.
+      const signerWorkflow = `${repo}/.github/workflows/release.yml`;
+      /** @param {string} filePath @param {string} assetName */
+      const verifyAttestation = (filePath, assetName) => {
+        const verified = run("gh", [
+          "attestation", "verify", filePath,
+          "--repo", repo,
+          "--signer-workflow", signerWorkflow,
+        ]);
+        if (verified.failed || verified.status !== 0) {
+          throw new Error(`SLSA provenance verification failed for ${assetName}`);
+        }
+      };
+      for (const [name, file] of Object.entries(files)) {
+        verifyAttestation(file, name);
+      }
+      verifyAttestation(sumsDest, sumsAsset.name);
+      // Download the Cosign signature bundle and verify SHA256SUMS.txt against
+      // the repository's release workflow OIDC identity before opening bundles.
+      const bundleDest = path.join(work, bundleAsset.name);
+      /** @type {number} */
+      let bundleTimeoutMs;
+      try {
+        bundleTimeoutMs = budget.callTimeout(DOWNLOAD_TIMEOUT_MS);
+      } catch (error) {
+        if (error instanceof BudgetExhausted) throw new Error("bundle check budget exhausted before Cosign bundle download");
+        throw error;
+      }
+      try {
+        fetchAsset({repo, asset: {id: bundleAsset.id, name: bundleAsset.name, size: bundleSize, digest: bundleAsset.digest}, dest: bundleDest, timeoutMs: bundleTimeoutMs});
+      } catch (error) {
+        try { budget.callTimeout(1); } catch (exhausted) {
+          if (exhausted instanceof BudgetExhausted) throw new Error("bundle check budget exhausted before Cosign bundle download");
+          throw exhausted;
+        }
+        throw error;
+      }
+      const bundleGot = statSync(bundleDest).size;
+      if (bundleGot !== bundleSize) throw new Error(`Checksums signature bundle ${bundleAsset.name} downloaded ${bundleGot} bytes, expected ${bundleSize}`);
+      if (`sha256:${sha256File(bundleDest)}` !== bundleAsset.digest) throw new Error(`Checksums signature bundle ${bundleAsset.name} does not match GitHub's SHA-256`);
+      /** @type {number} */
+      let verifyTimeoutMs;
+      try {
+        verifyTimeoutMs = budget.callTimeout(VERIFY_SIGNATURE_TIMEOUT_MS);
+      } catch (error) {
+        if (error instanceof BudgetExhausted) throw new Error("bundle check budget exhausted before Cosign signature verification");
+        throw error;
+      }
+      try {
+        verifySignature({
+          blobPath: sumsDest,
+          bundlePath: bundleDest,
+          certificateIdentity,
+          certificateOidcIssuer: COSIGN_OIDC_ISSUER,
+          timeoutMs: verifyTimeoutMs,
+        });
+      } catch (error) {
+        try { budget.callTimeout(1); } catch (exhausted) {
+          if (exhausted instanceof BudgetExhausted) throw new Error("bundle check budget exhausted before Cosign signature verification");
+          throw exhausted;
+        }
+        throw error;
+      }
       const result = inspect({version: releaseVersion, binaries: binaries ?? [], files, workDir: work, budget});
       if (!result.ok) throw new Error(`Bundle contents are wrong: ${result.violations.join("; ")} (${result.coverage})`);
       for (const [name, file] of Object.entries(files)) {
         if (`sha256:${sha256File(file)}` !== digests[name]) throw new Error(`Bundle ${name} changed while it was being inspected`);
       }
       if (`sha256:${sha256File(sumsDest)}` !== sumsAsset.digest) throw new Error(`SHA256SUMS manifest ${sumsAsset.name} changed while bundles were being inspected`);
+      if (`sha256:${sha256File(bundleDest)}` !== bundleAsset.digest) throw new Error(`Checksums signature bundle ${bundleAsset.name} changed while bundles were being inspected`);
       return result.coverage;
     } finally {
       rmSync(work, {recursive: true, force: true});
@@ -812,7 +1000,7 @@ export function runReleaseStage(options, run = runCommand) {
   if (stage === "prepare") {
     // The newest run must have completed successfully, including every matrix
     // leg. An older successful attempt cannot hide a newer failure/cancellation.
-    for (const workflow of ["ci.yml", "coverage.yml"]) requireSuccessfulPushRun(workflow);
+    for (const workflow of Object.keys(REQUIRED_WORKFLOW_JOBS)) requireSuccessfulPushRun(workflow);
     release = findExistingDraft();
     if (!release) {
       // Do not automatically retry a POST whose outcome is unknown. A rerun
@@ -861,12 +1049,76 @@ export function runReleaseStage(options, run = runCommand) {
     release = record(api(`releases/${releaseId}`));
   }
   release = checkDraft(release);
+  if (stage === "publish") {
+    const expected = expectedInstallerNames(releaseVersion).sort(compareCodePoints);
+    const actual = readdirSync(String(assetsDir)).sort(compareCodePoints);
+    if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+      throw new Error(`Staged installer set mismatch.\nExpected: ${expected.join(", ")}\nActual:   ${actual.join(", ")}`);
+    }
+    /** @type {Map<string, {filePath: string, digest: string}>} */
+    const staged = new Map();
+    for (const name of expected) {
+      const filePath = path.join(String(assetsDir), name);
+      const stat = statSync(filePath);
+      if (!stat.isFile() || stat.size <= 0) {
+        throw new Error(`Staged installer ${name} must be a non-empty regular file`);
+      }
+      staged.set(name, { filePath, digest: `sha256:${sha256File(filePath)}` });
+    }
+    // A rerun of publish after a transient failure finds leftover installers
+    // (including partial state="starter" uploads with null digests). Wipe any
+    // pre-existing draft asset matching a staged installer across bounded
+    // passes before uploading so reruns never fail with HTTP 422.
+    const stagedNames = new Set(expected);
+    for (let pass = 0; pass < MAX_WIPE_PASSES; pass += 1) {
+      if (!Array.isArray(release.assets)) throw new Error("Missing asset metadata");
+      /** @type {number[]} */
+      const leftoverIds = [];
+      for (const raw of release.assets) {
+        const metadata = record(raw);
+        if (!stagedNames.has(String(metadata.name ?? ""))) continue;
+        if (typeof metadata.id !== "number" || !Number.isSafeInteger(metadata.id) || metadata.id <= 0) {
+          throw new Error("Release asset ID is missing or invalid");
+        }
+        leftoverIds.push(metadata.id);
+      }
+      if (leftoverIds.length === 0) break;
+      for (const id of leftoverIds) api(`releases/assets/${id}`, "DELETE", undefined, true);
+      release = checkDraft(record(api(`releases/${releaseId}`)));
+    }
+    if (Array.isArray(release.assets) && release.assets.some(raw => stagedNames.has(String(record(raw).name ?? "")))) {
+      throw new Error("Draft still has leftover installer assets after wipe");
+    }
+    for (const [name, { filePath, digest }] of staged) {
+      const uploadedAsset = uploadFile(release, name, filePath, "application/octet-stream", UPLOAD_TIMEOUT_MS);
+      const returnedDigest = typeof uploadedAsset.digest === "string" ? uploadedAsset.digest.toLowerCase() : "";
+      if (!/^sha256:[a-f0-9]{64}$/.test(returnedDigest)) {
+        throw new Error(`Uploaded ${name} is missing a valid SHA-256 digest from GitHub`);
+      }
+      if (returnedDigest !== digest) {
+        throw new Error(`Uploaded ${name} does not match its local SHA-256 (expected ${digest}, got ${returnedDigest})`);
+      }
+    }
+    const confirmed = checkDraft(record(api(`releases/${releaseId}`)));
+    const uploaded = new Map(assetDigests(confirmed).map(asset => [asset.name, asset.digest]));
+    for (const [name, { digest }] of staged) {
+      if (uploaded.get(name) !== digest) {
+        throw new Error(`Uploaded ${name} does not match its local SHA-256 on the draft`);
+      }
+    }
+    checkTag();
+  }
+  /** @type {string | undefined} */
+  let checksumsName;
+  /** @type {string | undefined} */
+  let checksumsSha256Out;
   if (stage === "attest") {
     const version = parsed.version;
     const names = supplementNames(version);
     const supplements = new Set(Object.values(names));
     // A rerun of this stage finds its own earlier uploads — including partial
-    // `state: "starter"` uploads with null digests left by an interrupted run.
+    // `state: "starter"` uploads with null digests left by an interrupted run,
+    // and any stale signature bundle from an earlier `sign` run.
     // Inspect raw assets by name/id before demanding installer digests so a
     // rerun always recovers cleanly without ever deleting an installer.
     if (!Array.isArray(release.assets)) throw new Error("Missing asset metadata");
@@ -914,19 +1166,87 @@ export function runReleaseStage(options, run = runCommand) {
       ...installers.map(asset => ({ name: asset.name, digest: asset.digest })),
       ...[...local].map(([name, hash]) => ({ name, digest: `sha256:${hash}` })),
     ]);
-    local.set(names.checksums, sha256(sums));
+    const sumsHash = sha256(sums);
+    local.set(names.checksums, sumsHash);
     upload(release, names.spdx, sboms?.spdx ?? "", "application/spdx+json");
     upload(release, names.cargo, sboms?.cargo ?? "", "application/vnd.cyclonedx+json");
     upload(release, names.checksums, sums, "text/plain");
     const confirmed = checkDraft(record(api(`releases/${releaseId}`)));
-    // The full set, installers and supplements, must now be exact.
-    assetSnapshot(confirmed);
-    const uploaded = new Map(assetDigests(confirmed).map(asset => [asset.name, asset.digest]));
+    // The pre-sign set (installers + SBOMs + SHA256SUMS.txt) must now be exact.
+    const confirmedAssets = assetDigests(confirmed);
+    const expectedAttest = [...wanted, names.spdx, names.cargo, names.checksums].sort(compareCodePoints);
+    const actualAttest = confirmedAssets.map(asset => asset.name).sort(compareCodePoints);
+    const seenConfirmed = new Set();
+    for (const asset of confirmedAssets) {
+      if (seenConfirmed.has(asset.name)) throw new Error(`Duplicate asset after attestation: ${asset.name}`);
+      seenConfirmed.add(asset.name);
+      if (asset.state !== "uploaded" || typeof asset.size !== "number" || !Number.isSafeInteger(asset.size) || asset.size <= 0) {
+        throw new Error(`Uploaded asset ${asset.name} is incomplete after attestation`);
+      }
+    }
+    if (JSON.stringify(actualAttest) !== JSON.stringify(expectedAttest)) {
+      const missingAttest = expectedAttest.filter(name => !seenConfirmed.has(name));
+      const unexpectedAttest = actualAttest.filter(name => !expectedAttest.includes(name));
+      throw new Error(`Post-attest asset set is not exact (missing: ${missingAttest.join(", ") || "none"}; unexpected: ${unexpectedAttest.join(", ") || "none"})`);
+    }
+    const uploaded = new Map(confirmedAssets.map(asset => [asset.name, asset.digest]));
     for (const asset of installers) {
       if (uploaded.get(asset.name) !== asset.digest) throw new Error(`Installer ${asset.name} changed during attestation`);
     }
     for (const [name, hash] of local) {
       if (uploaded.get(name) !== `sha256:${hash}`) throw new Error(`Uploaded ${name} does not match its local SHA-256`);
+    }
+    if (checksumsOutDir) {
+      mkdirSync(checksumsOutDir, { recursive: true });
+      writeFileSync(path.join(checksumsOutDir, names.checksums), sums, { encoding: "utf8", mode: 0o600 });
+    }
+    checksumsName = names.checksums;
+    checksumsSha256Out = sumsHash;
+    checkTag();
+    if (typeof checksumsOut === "string" && checksumsOut.length > 0) {
+      mkdirSync(path.dirname(checksumsOut), { recursive: true });
+      writeFileSync(checksumsOut, sums, "utf8");
+    }
+  }
+  if (stage === "sign") {
+    const version = parsed.version;
+    const names = supplementNames(version);
+    if (!Array.isArray(release.assets)) throw new Error("Missing asset metadata");
+    /** @type {number[]} */
+    const leftoverBundleIds = [];
+    for (const raw of release.assets) {
+      const metadata = record(raw);
+      if (String(metadata.name ?? "") !== names.checksumsBundle) continue;
+      if (typeof metadata.id !== "number" || !Number.isSafeInteger(metadata.id) || metadata.id <= 0) {
+        throw new Error("Release asset ID is missing or invalid");
+      }
+      leftoverBundleIds.push(metadata.id);
+    }
+    for (const id of leftoverBundleIds) api(`releases/assets/${id}`, "DELETE", undefined, true);
+    if (leftoverBundleIds.length > 0) release = checkDraft(record(api(`releases/${releaseId}`)));
+    const { sumsAsset, allAssets: preSignAssets } = verifyChecksumsMetadata(release);
+    const expectedPreSign = [...expectedInstallerNames(version), names.spdx, names.cargo, names.checksums].sort(compareCodePoints);
+    const actualPreSign = preSignAssets.map(asset => asset.name).sort(compareCodePoints);
+    if (JSON.stringify(actualPreSign) !== JSON.stringify(expectedPreSign)) {
+      const missingPre = expectedPreSign.filter(name => !actualPreSign.includes(name));
+      const unexpectedPre = actualPreSign.filter(name => !expectedPreSign.includes(name));
+      throw new Error(`Pre-sign asset set is not exact (missing: ${missingPre.join(", ") || "none"}; unexpected: ${unexpectedPre.join(", ") || "none"})`);
+    }
+    if (checksumsSha256 !== undefined && sumsAsset.digest !== `sha256:${checksumsSha256.toLowerCase()}`) {
+      throw new Error(`Draft ${names.checksums} digest (${sumsAsset.digest}) differs from signed manifest digest (sha256:${checksumsSha256.toLowerCase()})`);
+    }
+    const bundleText = checksumsBundle ?? "";
+    const bundleHash = createHash("sha256").update(bundleText, "utf8").digest("hex");
+    upload(release, names.checksumsBundle, bundleText, "application/vnd.dev.sigstore.bundle+json");
+    const confirmed = checkDraft(record(api(`releases/${releaseId}`)));
+    // The complete set (installers, SBOMs, SHA256SUMS.txt, and signature bundle) must now be exact.
+    assetSnapshot(confirmed);
+    const uploaded = new Map(assetDigests(confirmed).map(asset => [asset.name, asset.digest]));
+    for (const asset of preSignAssets) {
+      if (uploaded.get(asset.name) !== asset.digest) throw new Error(`Asset ${asset.name} changed during signing`);
+    }
+    if (uploaded.get(names.checksumsBundle) !== `sha256:${bundleHash}`) {
+      throw new Error(`Uploaded ${names.checksumsBundle} does not match its local SHA-256`);
     }
     checkTag();
   }
@@ -951,7 +1271,12 @@ export function runReleaseStage(options, run = runCommand) {
     if (assetSnapshot(confirmed) !== assets) throw new Error("Release assets changed during finalization");
     checkTag();
   }
-  return { release_id: String(release.id), commit, tag, stage, ...(coverage ? { bundles: coverage } : {}) };
+  return {
+    release_id: String(release.id), commit, tag, stage,
+    ...(checksumsName ? { checksums_name: checksumsName } : {}),
+    ...(checksumsSha256Out ? { checksums_sha256: checksumsSha256Out } : {}),
+    ...(coverage ? { bundles: coverage } : {}),
+  };
 }
 
 /**
@@ -1008,12 +1333,12 @@ export function resolveReleaseContext(env = process.env, run = runCommand) {
 export function main(argv = process.argv.slice(2)) {
   if (wantsHelp(argv)) {
     console.log(formatUsage({name: "release-state", summary: "Verify remote release provenance and manage its draft lifecycle.",
-      flags: [{flag: "prepare|check|attest|finalize|ready", description: "stage to run; uses GH_REPO, RELEASE_TAG, RELEASE_COMMIT and RELEASE_ID. attest also reads the SBOM files named by RELEASE_SBOM_SPDX and RELEASE_SBOM_CARGO. finalize also downloads the bundled installers into RELEASE_DOWNLOAD_DIR and opens them (needs gh and 7z). ready checks CI without mutating the draft or requiring the tag to already point here"}],
+      flags: [{flag: "prepare|check|publish|attest|sign|finalize|ready", description: "stage to run; uses GH_REPO, RELEASE_TAG, RELEASE_COMMIT and RELEASE_ID. publish uploads staged installers from ASSETS_DIR. attest also reads the SBOM files named by RELEASE_SBOM_SPDX and RELEASE_SBOM_CARGO, optionally writes the verified SHA256SUMS.txt to the file RELEASE_CHECKSUMS_OUT, and optionally writes it into the directory RELEASE_CHECKSUMS_OUT_DIR. sign uploads the Cosign bundle at RELEASE_CHECKSUMS_BUNDLE (optionally checking RELEASE_CHECKSUMS_SHA256). finalize also downloads the bundled installers, SHA256SUMS.txt, and its Cosign bundle into RELEASE_DOWNLOAD_DIR, verifies SLSA provenance via gh attestation verify, verifies the Cosign signature for RELEASE_WORKFLOW_REF, and opens the bundles (needs gh, cosign, and 7z). ready checks CI without mutating the draft or requiring the tag to already point here"}],
       exits: "0 stage verified; 1 release refused or verification unavailable"}));
     return 0;
   }
   try {
-    if (argv.length !== 1) throw new Error("Usage: release-state.mjs prepare|check|attest|finalize|ready (RELEASE_TAG, RELEASE_COMMIT, GH_REPO, RELEASE_ID)");
+    if (argv.length !== 1) throw new Error("Usage: release-state.mjs prepare|check|publish|attest|sign|finalize|ready (RELEASE_TAG, RELEASE_COMMIT, GH_REPO, RELEASE_ID)");
     const {repo, commit, tag} = resolveReleaseContext();
     let notes;
     if (argv[0] === "finalize") {
@@ -1032,9 +1357,25 @@ export function main(argv = process.argv.slice(2)) {
       if (!spdx || !cargo) throw new Error("attest needs RELEASE_SBOM_SPDX and RELEASE_SBOM_CARGO");
       sboms = {spdx: readFileSync(spdx, "utf8"), cargo: readFileSync(cargo, "utf8")};
     }
+    let checksumsBundle;
+    if (argv[0] === "sign") {
+      const bundleFile = process.env.RELEASE_CHECKSUMS_BUNDLE;
+      if (!bundleFile) throw new Error("sign needs RELEASE_CHECKSUMS_BUNDLE");
+      checksumsBundle = readFileSync(bundleFile, "utf8");
+    }
     const result = runReleaseStage({stage: argv[0], repo, tag,
-      commit, releaseId: process.env.RELEASE_ID, notes, sboms, binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR});
-    if (process.env.GITHUB_OUTPUT && result.release_id) appendFileSync(process.env.GITHUB_OUTPUT, `release_id=${result.release_id}\n`);
+      commit, releaseId: process.env.RELEASE_ID, notes, sboms,
+      checksumsOut: process.env.RELEASE_CHECKSUMS_OUT,
+      checksumsOutDir: process.env.RELEASE_CHECKSUMS_OUT_DIR,
+      checksumsBundle,
+      checksumsSha256: process.env.RELEASE_CHECKSUMS_SHA256,
+      workflowRef: process.env.RELEASE_WORKFLOW_REF,
+      binaries, assetsDir: process.env.ASSETS_DIR, downloadDir: process.env.RELEASE_DOWNLOAD_DIR});
+    if (process.env.GITHUB_OUTPUT) {
+      if (result.release_id) appendFileSync(process.env.GITHUB_OUTPUT, `release_id=${result.release_id}\n`);
+      if (result.checksums_name) appendFileSync(process.env.GITHUB_OUTPUT, `checksums_name=${result.checksums_name}\n`);
+      if (result.checksums_sha256) appendFileSync(process.env.GITHUB_OUTPUT, `checksums_sha256=${result.checksums_sha256}\n`);
+    }
     console.log(JSON.stringify(result));
     return 0;
   } catch (error) {

@@ -113,11 +113,13 @@ pub const MANVI_PROVIDER_AUTH: &str = "E_PROVIDER_AUTH";
 /// What the user reads when the provider refused the key Manvi sent.
 pub const REJECTED_KEY_MESSAGE: &str = "Anthropic rejected the API key Manvi used: it is wrong, revoked or disabled. Replace the Claude key in Waylode settings, or fix the account in ~/.anthropic-accounts when you use one.";
 
-/// A failed `work.assist.complete` call: the worker's code and message.
+/// A failed `work.assist.complete` call: the worker's code, message, and
+/// wire `retryable` flag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManviError {
     pub code: String,
     pub message: String,
+    pub retryable: bool,
 }
 
 impl ManviError {
@@ -258,6 +260,7 @@ pub enum Feature {
     /// instead of inheriting dependency-plan estimates.
     CoverageReport,
     SessionSummary,
+    PreReview,
 }
 
 impl Feature {
@@ -269,18 +272,42 @@ impl Feature {
             Feature::HealthFix => "health-fix",
             Feature::CoverageReport => "coverage-report",
             Feature::SessionSummary => "session-summary",
+            Feature::PreReview => "pre-review",
         }
     }
 
     fn max_output_tokens(self) -> i64 {
         match self {
-            Feature::HealthFix | Feature::CoverageReport => MAX_ADVISORY_OUTPUT_TOKENS,
+            Feature::HealthFix | Feature::CoverageReport | Feature::PreReview => {
+                MAX_ADVISORY_OUTPUT_TOKENS
+            }
             Feature::CommitMessage
             | Feature::ExplainCommit
             | Feature::BranchName
             | Feature::SessionSummary => MAX_OUTPUT_TOKENS,
         }
     }
+}
+
+/// What diff source an on-demand pre-review inspects.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PreReviewTarget {
+    WorkingTree,
+    CommitId { commit_id: String },
+    RawPatch { patch: String },
+}
+
+/// Structured result of an on-demand AI pre-review pass.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreReviewResult {
+    pub findings: Vec<prompt::PreReviewFinding>,
+    pub generation: AiGeneration,
+    pub skipped_files: usize,
+    pub skipped_file_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_warning: Option<String>,
+    pub downgraded_count: usize,
 }
 
 /// Upper bound on tracked calibration sessions. Session ids pair a feature
@@ -1896,6 +1923,85 @@ pub fn coverage_report(
     })
 }
 
+/// Runs an on-demand structured pre-review pass over a working-tree diff,
+/// commit diff, or raw unified patch (such as a GitHub pull request diff).
+pub fn pre_review(
+    repo_path: &str,
+    target: PreReviewTarget,
+    route: impl Into<Route>,
+) -> Result<PreReviewResult, CommandError> {
+    let (diff_text, source_truncation_reason) = match target {
+        PreReviewTarget::WorkingTree => (working_diff(repo_path)?, None),
+        PreReviewTarget::CommitId { commit_id } => {
+            let diff = GitReader::get_commit_diff(repo_path, &commit_id)?;
+            (diff.text, diff.truncation_reason)
+        }
+        PreReviewTarget::RawPatch { patch } => (patch, None),
+    };
+
+    if diff_text.trim().is_empty() {
+        return Err("There are no diff changes to pre-review.".into());
+    }
+
+    let route: Route = route.into();
+    let captured_omitted = Arc::new(Mutex::new((0usize, Vec::<String>::new())));
+    let captured_omitted_ref = Arc::clone(&captured_omitted);
+
+    let mut generation = run_advisory_with_empty_retry("pre-review", |retry| {
+        run(Feature::PreReview, repo_path, route.clone(), |budget| {
+            let budgeted = prompt::budget_diff(&diff_text, budget);
+            let skipped_names = if budgeted.truncated {
+                prompt::omitted_diff_file_names(&diff_text, budget)
+            } else {
+                Vec::new()
+            };
+            if let Ok(mut guard) = captured_omitted_ref.lock() {
+                *guard = (budgeted.omitted_files, skipped_names);
+            }
+            let mut system = prompt::pre_review_system();
+            append_visible_answer_retry(&mut system, retry);
+            Ok(Turn {
+                system,
+                user: prompt::pre_review_user(&budgeted.text),
+                diff: budgeted,
+            })
+        })
+    })?;
+
+    if let Some(reason) = source_truncation_reason {
+        generation.warnings.push(format!(
+            "This diff {reason}, so the pre-review covers only the part that was read."
+        ));
+    }
+
+    let parsed = prompt::parse_pre_review_findings(&generation.text);
+    if let Some(ref warn) = parsed.parse_warning {
+        generation.warnings.push(warn.clone());
+    }
+
+    let (findings, downgraded_count) =
+        prompt::validate_pre_review_findings(parsed.findings, &diff_text);
+    if downgraded_count > 0 {
+        generation.warnings.push(format!(
+            "{downgraded_count} finding(s) had an unverified file or line anchor and were downgraded to file-level or general notes."
+        ));
+    }
+
+    let (skipped_files, skipped_file_names) = captured_omitted
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    Ok(PreReviewResult {
+        findings,
+        generation,
+        skipped_files,
+        skipped_file_names,
+        parse_warning: parsed.parse_warning,
+        downgraded_count,
+    })
+}
+
 /// Some thinking-capable local models occasionally spend a complete turn in
 /// reasoning and return no visible answer. Never promote chain-of-thought into
 /// user-facing text; retry exactly once with an explicit visible-answer
@@ -3220,5 +3326,110 @@ mod tests {
             requests.try_recv().is_err(),
             "staged secret must never be transmitted to the model"
         );
+    }
+
+    #[test]
+    fn pre_review_feature_has_expected_slug_and_advisory_token_cap() {
+        assert_eq!(Feature::PreReview.slug(), "pre-review");
+        assert_eq!(
+            Feature::PreReview.max_output_tokens(),
+            MAX_ADVISORY_OUTPUT_TOKENS
+        );
+    }
+
+    #[test]
+    fn pre_review_validates_findings_and_handles_malformed_json_gracefully() {
+        let patch = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,2 +1,3 @@
+ fn ok() {}
++fn risky() { unwrap(); }
+ fn done() {}
+";
+        let valid_route = ManviRoute {
+            model: "fake-model".to_string(),
+            provider: "local",
+            destination: "local via Manvi".to_string(),
+            complete: Arc::new(|params| {
+                if params.get("dry_run") == Some(&Value::Bool(true)) {
+                    return Ok(serde_json::json!({
+                        "ok": true,
+                        "provider": "local",
+                        "model": "fake-model",
+                        "context_window": 32768,
+                        "max_output_tokens": 4096
+                    }));
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "provider": "local",
+                    "model": "fake-model",
+                    "context_window": 32768,
+                    "max_output_tokens": 4096,
+                    "text": "<think>checking</think>{\"findings\":[{\"file_path\":\"src/lib.rs\",\"start_line\":2,\"end_line\":2,\"side\":\"new\",\"severity\":\"high\",\"category\":\"bug\",\"title\":\"Unwrap can panic\",\"body\":\"Avoid unwrap in production code.\"}]}",
+                    "input_tokens": 50,
+                    "output_tokens": 40
+                }))
+            }),
+        };
+
+        let result = pre_review(
+            "/tmp/fake-repo",
+            PreReviewTarget::RawPatch {
+                patch: patch.to_string(),
+            },
+            valid_route,
+        )
+        .expect("pre_review should succeed");
+        assert!(result.parse_warning.is_none());
+        assert_eq!(result.downgraded_count, 0);
+        assert_eq!(result.findings.len(), 1);
+        assert_eq!(result.findings[0].file_path, "src/lib.rs");
+        assert_eq!(result.findings[0].start_line, Some(2));
+        assert_eq!(
+            result.findings[0].anchor_status,
+            prompt::PreReviewAnchorStatus::Line
+        );
+
+        let malformed_route = ManviRoute {
+            model: "fake-model".to_string(),
+            provider: "local",
+            destination: "local via Manvi".to_string(),
+            complete: Arc::new(|params| {
+                if params.get("dry_run") == Some(&Value::Bool(true)) {
+                    return Ok(serde_json::json!({
+                        "ok": true,
+                        "provider": "local",
+                        "model": "fake-model",
+                        "context_window": 32768,
+                        "max_output_tokens": 4096
+                    }));
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "provider": "local",
+                    "model": "fake-model",
+                    "context_window": 32768,
+                    "max_output_tokens": 4096,
+                    "text": "Not valid JSON at all",
+                    "input_tokens": 50,
+                    "output_tokens": 10
+                }))
+            }),
+        };
+
+        let fallback = pre_review(
+            "/tmp/fake-repo",
+            PreReviewTarget::RawPatch {
+                patch: patch.to_string(),
+            },
+            malformed_route,
+        )
+        .expect("malformed JSON should fall back gracefully");
+        assert!(fallback.findings.is_empty());
+        assert!(fallback.parse_warning.is_some());
+        assert!(!fallback.generation.warnings.is_empty());
     }
 }

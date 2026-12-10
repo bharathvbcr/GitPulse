@@ -17,10 +17,14 @@
 //! `contracts/verdict.cases.json` holds the 65 generated cases all three
 //! products are held to.
 
+use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use super::policy_bundles::{
+    resolve_active_bundle_in_dir, ActiveBundleResolution, PolicyBundleSpec,
+};
 use super::protocol::{RawDecision, OP_POLICY_CHECK_COMMAND, OP_POLICY_CHECK_FILE};
 use super::sidecar::{self, HarnessError, Lane, DEFAULT_CALL_TIMEOUT};
 
@@ -349,9 +353,10 @@ pub fn check_command(root: &str, command: &str, scope: Option<&HostScope>) -> Po
 /// refuse: a declared command that force-pushes is still refused, because those
 /// rungs run before the allowlist and carry Severity Hard.
 ///
-/// `enforce_allowlist` is deliberately left false. Turning it on would make
-/// "not in the list" a refusal, and this host's list is a statement of intent
-/// rather than a complete inventory of what a repository may legitimately run.
+/// `enforce_allowlist` is deliberately set to `false` when a task scope is
+/// attached. Turning it on would make "not in the list" a refusal, and this
+/// host's list is a statement of intent rather than a complete inventory of
+/// what a repository may legitimately run.
 pub fn check_command_allowing(
     root: &str,
     command: &str,
@@ -359,6 +364,115 @@ pub fn check_command_allowing(
     allowed: &[String],
 ) -> PolicyVerdict {
     check_command_on(Lane::Shared, root, command, scope, allowed)
+}
+
+/// Merges an active policy bundle into a caller's [`HostScope`] without ever
+/// widening an existing task scope:
+/// - `forbidden_changes` is unioned into any existing scope, or constructs a
+///   bundle-backed scope with `planned_files: ["**"]` so `manvi serve` enforces
+///   the bundle's `forbidden_changes` without falsely blocking unrelated files
+///   in an unbound repository as `scope.unplanned`.
+/// - `allowed_commands` (for command checks) is attached only when non-empty and
+///   neither an existing `HostScope` nor a caller allowlist is already present,
+///   so an existing stricter task or caller allowlist is never widened.
+fn merge_bundle_into_scope(
+    root: &str,
+    scope: Option<&HostScope>,
+    bundle: Option<&PolicyBundleSpec>,
+    for_command: bool,
+    caller_has_allowed: bool,
+) -> Option<HostScope> {
+    let Some(bundle) = bundle else {
+        return scope.cloned();
+    };
+    let has_forbidden = !bundle.forbidden_changes.is_empty();
+    let apply_allowed = for_command
+        && scope.is_none()
+        && !caller_has_allowed
+        && !bundle.allowed_commands.is_empty();
+    if !has_forbidden && !apply_allowed {
+        return scope.cloned();
+    }
+    match scope {
+        Some(existing) => {
+            let mut merged = existing.clone();
+            for pattern in &bundle.forbidden_changes {
+                if !merged.forbidden_changes.iter().any(|p| p == pattern) {
+                    merged.forbidden_changes.push(pattern.clone());
+                }
+            }
+            Some(merged)
+        }
+        None => Some(HostScope {
+            task_id: format!("bundle:{}", bundle.id.trim()),
+            planned_files: vec!["**".to_string()],
+            forbidden_changes: bundle.forbidden_changes.clone(),
+            worktree: root.to_string(),
+            allowed_commands: if apply_allowed {
+                bundle.allowed_commands.clone()
+            } else {
+                Vec::new()
+            },
+        }),
+    }
+}
+
+fn org_policy_error_verdict(target: &str, reason: &str) -> PolicyVerdict {
+    PolicyVerdict {
+        status: PolicyStatus::Blocked,
+        checked: true,
+        target: target.to_string(),
+        rule: "org_policy.invalid".to_string(),
+        severity: "hard".to_string(),
+        reason: format!("Organization policy verification failed (fail-closed): {reason}"),
+        demoted: String::new(),
+        grant_id: String::new(),
+        granted_by: String::new(),
+        widened: String::new(),
+        degraded: Vec::new(),
+        task_id: String::new(),
+        detail: "GitPulse refuses tool execution fail-closed when an enrolled organization policy bundle is missing, tampered, expired, revoked, or rolled back.".to_string(),
+        detail_code: "org_policy_invalid".to_string(),
+    }
+}
+
+/// Resolved scope and allowlist-enforcement flag for `policy.check.command`.
+fn resolve_command_scope_in_dir(
+    root: &str,
+    scope: Option<&HostScope>,
+    allowed: &[String],
+    config_dir: Option<&Path>,
+) -> Result<(Option<HostScope>, bool), String> {
+    match resolve_active_bundle_in_dir(config_dir) {
+        ActiveBundleResolution::None => Ok((scope.cloned(), false)),
+        ActiveBundleResolution::OrgError(err) => Err(err),
+        ActiveBundleResolution::Active { spec, .. } => {
+            let enforce_allowlist = !spec.allowed_commands.is_empty();
+            let merged =
+                merge_bundle_into_scope(root, scope, Some(&spec), true, !allowed.is_empty());
+            Ok((merged, enforce_allowlist))
+        }
+    }
+}
+
+/// Resolved scope for `policy.check.file`; returns `Err` when an enrolled org
+/// bundle fails verification so callers fail closed.
+fn resolve_file_scope_in_dir(
+    root: &str,
+    scope: Option<&HostScope>,
+    config_dir: Option<&Path>,
+) -> Result<Option<HostScope>, String> {
+    match resolve_active_bundle_in_dir(config_dir) {
+        ActiveBundleResolution::None => Ok(scope.cloned()),
+        ActiveBundleResolution::OrgError(err) => Err(err),
+        ActiveBundleResolution::Active { spec, .. } => Ok(merge_bundle_into_scope(
+            root,
+            scope,
+            Some(&spec),
+            false,
+            false,
+        )),
+    }
 }
 
 /// [`check_command_allowing`] asked of `lane`'s sidecar. The hook lane has a
@@ -371,21 +485,71 @@ pub(crate) fn check_command_on(
     scope: Option<&HostScope>,
     allowed: &[String],
 ) -> PolicyVerdict {
+    check_command_on_with_origin(lane, root, command, scope, allowed, false)
+}
+
+pub(crate) fn check_command_user_initiated(
+    root: &str,
+    command: &str,
+    scope: Option<&HostScope>,
+    allowed: &[String],
+) -> PolicyVerdict {
+    check_command_on_with_origin(Lane::Shared, root, command, scope, allowed, true)
+}
+
+/// Clears a soft `command.remote_push` refusal for an explicit human-initiated
+/// desktop UI push while keeping `command.force_push` and every hard rule
+/// strictly enforced.
+pub(crate) fn apply_user_initiated_push_override(verdict: &mut PolicyVerdict) {
+    if verdict.blocks() && verdict.rule == "command.remote_push" && verdict.severity == "soft" {
+        verdict.status = PolicyStatus::Demoted;
+        if verdict.demoted.is_empty() {
+            verdict.demoted = "user_initiated: desktop UI push".to_string();
+        }
+    }
+}
+
+fn check_command_on_with_origin(
+    lane: Lane,
+    root: &str,
+    command: &str,
+    scope: Option<&HostScope>,
+    allowed: &[String],
+    user_initiated: bool,
+) -> PolicyVerdict {
     let timeout = match lane {
         Lane::Shared => POLICY_TIMEOUT,
         Lane::Hook => HOOK_LANE_TIMEOUT,
     };
+    let config_dir = crate::insights::spend::effective_config_dir();
+    let (effective_scope, enforce_allowlist) =
+        match resolve_command_scope_in_dir(root, scope, allowed, config_dir.as_deref()) {
+            Ok(pair) => pair,
+            Err(err) => return org_policy_error_verdict(command, &err),
+        };
     let mut params = serde_json::json!({ "command": command, "root": root });
-    if let Some(scope) = scope {
-        params["scope"] = serde_json::to_value(scope).unwrap_or(serde_json::Value::Null);
+    if let Some(effective) = effective_scope {
+        params["scope"] = serde_json::to_value(effective).unwrap_or(serde_json::Value::Null);
+        // Scoped commands are not allowlist-enforced by default; an active org
+        // policy bundle with `allowed_commands` turns enforcement on below.
+        params["enforce_allowlist"] = serde_json::Value::Bool(false);
     }
     if !allowed.is_empty() {
         params["allowed_commands"] =
             serde_json::to_value(allowed).unwrap_or(serde_json::Value::Null);
     }
+    if enforce_allowlist {
+        params["enforce_allowlist"] = serde_json::Value::Bool(true);
+    }
+    if user_initiated {
+        params["user_initiated"] = serde_json::Value::Bool(true);
+    }
     match sidecar::call_policy_on::<RawDecision>(lane, OP_POLICY_CHECK_COMMAND, params, timeout) {
         Ok(d) => {
             let mut verdict = PolicyVerdict::from_decision(command, d);
+            if user_initiated {
+                apply_user_initiated_push_override(&mut verdict);
+            }
             let wd = scope.map(|s| s.worktree.as_str()).filter(|w| !w.is_empty());
             apply_capability_grant(root, command, wd, &mut verdict);
             verdict
@@ -425,9 +589,14 @@ pub(crate) fn apply_capability_grant(
 /// harness rather than guessed at here. Like [`check_command`], the verdict is
 /// retried once on a fresh connection before being reported unchecked.
 pub fn check_file(root: &str, path: &str, op: &str, scope: Option<&HostScope>) -> PolicyVerdict {
+    let config_dir = crate::insights::spend::effective_config_dir();
+    let effective_scope = match resolve_file_scope_in_dir(root, scope, config_dir.as_deref()) {
+        Ok(s) => s,
+        Err(err) => return org_policy_error_verdict(path, &err),
+    };
     let mut params = serde_json::json!({ "root": root, "path": path, "op": op });
-    if let Some(scope) = scope {
-        params["scope"] = serde_json::to_value(scope).unwrap_or(serde_json::Value::Null);
+    if let Some(effective) = effective_scope {
+        params["scope"] = serde_json::to_value(effective).unwrap_or(serde_json::Value::Null);
     }
     match sidecar::call_policy::<RawDecision>(OP_POLICY_CHECK_FILE, params, POLICY_TIMEOUT) {
         Ok(d) => PolicyVerdict::from_decision(path, d),
@@ -1171,6 +1340,151 @@ mod contract_tests {
         assert_eq!(
             PolicyVerdict::from_decision("t", denied).status,
             PolicyStatus::Blocked
+        );
+    }
+
+    #[test]
+    fn user_initiated_push_override_clears_remote_push_but_never_force_push() {
+        let mut remote_push = PolicyVerdict::from_decision(
+            "git push origin feat/ok",
+            RawDecision {
+                action: "deny".into(),
+                rule: "command.remote_push".into(),
+                severity: "soft".into(),
+                reason: "Remote git pushes require explicit authorization.".into(),
+                target: "git push origin feat/ok".into(),
+                task_id: String::new(),
+                demoted: String::new(),
+                grant_id: String::new(),
+                granted_by: String::new(),
+                widened: String::new(),
+                degraded: Vec::new(),
+            },
+        );
+        assert!(remote_push.blocks());
+        apply_user_initiated_push_override(&mut remote_push);
+        assert!(!remote_push.blocks());
+        assert_eq!(remote_push.status, PolicyStatus::Demoted);
+        assert!(!remote_push.demoted.is_empty());
+
+        let mut force_push = PolicyVerdict::from_decision(
+            "git push --force origin main",
+            RawDecision {
+                action: "deny".into(),
+                rule: "command.force_push".into(),
+                severity: "hard".into(),
+                reason: "Force pushes are not allowed.".into(),
+                target: "git push --force origin main".into(),
+                task_id: String::new(),
+                demoted: String::new(),
+                grant_id: String::new(),
+                granted_by: String::new(),
+                widened: String::new(),
+                degraded: Vec::new(),
+            },
+        );
+        apply_user_initiated_push_override(&mut force_push);
+        assert!(force_push.blocks());
+        assert_eq!(force_push.status, PolicyStatus::Blocked);
+        assert_eq!(force_push.rule, "command.force_push");
+    }
+
+    #[test]
+    fn capability_grant_clears_soft_remote_push_to_granted() {
+        let repo = crate::test_support::git_repo();
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let grant = crate::grants::create_grant(
+            &repo_str,
+            crate::grants::CreateGrantRequest {
+                ttl_secs: 300,
+                path_globs: vec!["**".into()],
+                argv_prefixes: vec!["git push origin feat/ok".into()],
+                reason: "reviewed branch ready to push".into(),
+                granted_by: Some("reviewer".into()),
+            },
+        )
+        .expect("create capability grant");
+
+        let mut verdict = PolicyVerdict::from_decision(
+            "git push origin feat/ok",
+            RawDecision {
+                action: "deny".into(),
+                rule: "command.remote_push".into(),
+                severity: "soft".into(),
+                reason: "Remote git pushes require explicit authorization.".into(),
+                target: "git push origin feat/ok".into(),
+                task_id: String::new(),
+                demoted: String::new(),
+                grant_id: String::new(),
+                granted_by: String::new(),
+                widened: String::new(),
+                degraded: Vec::new(),
+            },
+        );
+        let matched = apply_capability_grant(&repo_str, "git push origin feat/ok", None, &mut verdict);
+        assert!(matched.is_some());
+        assert_eq!(verdict.status, PolicyStatus::Granted);
+        assert_eq!(verdict.grant_id, grant.id);
+        assert_eq!(verdict.granted_by, "reviewer");
+    }
+
+    #[test]
+    fn merge_bundle_never_widens_existing_scope_and_enforces_allowlist() {
+        let bundle = PolicyBundleSpec {
+            id: "corp-default".into(),
+            name: "Corp Default".into(),
+            version: "1.0.0".into(),
+            forbidden_changes: vec![".env*".into(), "infra/**".into()],
+            allowed_commands: vec!["cargo test*".into()],
+            sample_commands: vec![],
+            sample_paths: vec![],
+        };
+
+        // Unbound repo gets bundle scope with wildcard planned_files and bundle allowlist.
+        let unbound = merge_bundle_into_scope("/repo", None, Some(&bundle), true, false)
+            .expect("bundle scope should be constructed");
+        assert_eq!(unbound.task_id, "bundle:corp-default");
+        assert_eq!(unbound.planned_files, vec!["**"]);
+        assert_eq!(unbound.forbidden_changes, vec![".env*", "infra/**"]);
+        assert_eq!(unbound.allowed_commands, vec!["cargo test*"]);
+
+        // Existing task scope is never widened: planned_files and allowed_commands stay intact,
+        // while bundle forbidden_changes are unioned in.
+        let task_scope = HostScope {
+            task_id: "TASK-1".into(),
+            planned_files: vec!["src/lib.rs".into()],
+            forbidden_changes: vec!["Cargo.lock".into()],
+            worktree: "/repo".into(),
+            allowed_commands: vec!["git status".into()],
+        };
+        let merged =
+            merge_bundle_into_scope("/repo", Some(&task_scope), Some(&bundle), true, false)
+                .expect("merged scope");
+        assert_eq!(merged.task_id, "TASK-1");
+        assert_eq!(merged.planned_files, vec!["src/lib.rs"]);
+        assert_eq!(merged.allowed_commands, vec!["git status"]);
+        assert_eq!(
+            merged.forbidden_changes,
+            vec!["Cargo.lock", ".env*", "infra/**"]
+        );
+
+        // resolve_command_scope_in_dir sets enforce_allowlist=true when bundle has allowed_commands.
+        let dir = tempfile::tempdir().unwrap();
+        let stored = serde_json::json!({
+            "active": bundle,
+        });
+        std::fs::write(
+            dir.path()
+                .join(crate::harness::policy_bundles::BUNDLES_FILE),
+            serde_json::to_vec(&stored).unwrap(),
+        )
+        .unwrap();
+        let (resolved_scope, enforce_allowlist) =
+            resolve_command_scope_in_dir("/repo", None, &[], Some(dir.path())).unwrap();
+        assert!(enforce_allowlist);
+        assert_eq!(
+            resolved_scope.unwrap().allowed_commands,
+            vec!["cargo test*"]
         );
     }
 }

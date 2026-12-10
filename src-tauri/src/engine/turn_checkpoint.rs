@@ -620,9 +620,8 @@ fn list_tips(repo: &Path, prefix: &str) -> Result<Vec<Tip>, String> {
     Ok(tips)
 }
 
-/// The tree and first parent of a commit.
-fn commit_tree_and_parent(repo: &Path, oid: &str) -> Result<(String, Option<String>), String> {
-    let text = run_ok(repo, &["cat-file", "commit", oid])?;
+/// Extracts the tree and first parent headers from raw `git cat-file commit` output.
+fn parse_commit_tree_and_parent(oid: &str, text: &str) -> Result<(String, Option<String>), String> {
     let mut tree = None;
     let mut parent = None;
     for line in text.lines() {
@@ -637,6 +636,12 @@ fn commit_tree_and_parent(repo: &Path, oid: &str) -> Result<(String, Option<Stri
     }
     let tree = tree.ok_or_else(|| format!("commit {oid} has no tree"))?;
     Ok((tree, parent))
+}
+
+/// The tree and first parent of a commit.
+fn commit_tree_and_parent(repo: &Path, oid: &str) -> Result<(String, Option<String>), String> {
+    let text = run_ok(repo, &["cat-file", "commit", oid])?;
+    parse_commit_tree_and_parent(oid, &text)
 }
 
 // ── sanitizing ────────────────────────────────────────────────────────────────
@@ -1333,20 +1338,46 @@ fn numstat(repo: &Path, base: &str, to: &str) -> Result<(usize, u64, u64, bool),
 
 /// Lists up to `limit` of this worktree's checkpoints, newest first.
 pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckpointList, String> {
+    list_turn_checkpoints_since_by_key(repo_path, limit, |_| None)
+}
+
+/// Lists up to `limit` of this worktree's checkpoints newer than the per-line
+/// millisecond watermark returned by `after_stamp_for_key`, newest first.
+///
+/// Keying the watermark by the resolved worktree line (`line.key`) lets callers
+/// such as FTS5 provenance sync skip already-indexed checkpoints without
+/// spawning `git cat-file` or `git diff --numstat` subprocesses, while still
+/// keeping each returned checkpoint's true predecessor in the full `limit`
+/// window as its `numstat` baseline and isolating watermarks across branch
+/// switches.
+pub fn list_turn_checkpoints_since_by_key<F>(
+    repo_path: &str,
+    limit: usize,
+    after_stamp_for_key: F,
+) -> Result<TurnCheckpointList, String>
+where
+    F: FnOnce(&str) -> Option<u64>,
+{
     let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
     let line = resolve_line(&repo)?;
     let prefix = format!("{TURN_REF_PREFIX}{}/", line.key);
     let tips = list_tips(&repo, &prefix)?;
     let total = tips.len();
     let limit = limit.clamp(1, MAX_LIST_LIMIT);
+    let after_stamp_ms = after_stamp_for_key(&line.key);
     // Newest first; one more than `limit` so the last listed has a baseline.
     let window: Vec<&Tip> = tips.iter().rev().take(limit + 1).collect();
     let mut entries = Vec::new();
     for (position, tip) in window.iter().take(limit).enumerate() {
+        if let Some(after) = after_stamp_ms {
+            if tip.stamp_ms <= after {
+                break;
+            }
+        }
         let contents = run_ok(&repo, &["cat-file", "commit", &tip.oid])?;
         let body = contents.split_once("\n\n").map_or("", |(_, body)| body);
         let parsed = parse_message(body);
-        let (tree, parent) = commit_tree_and_parent(&repo, &tip.oid)?;
+        let (tree, parent) = parse_commit_tree_and_parent(&tip.oid, &contents)?;
         let base = match window.get(position + 1) {
             Some(previous) => previous.oid.clone(),
             None => match &parent {
@@ -1481,6 +1512,21 @@ pub struct TurnCheckpointRestore {
     pub op_snapshot_ref: String,
     pub op_snapshot_seq: u64,
     pub forced: bool,
+}
+
+/// Result of restoring selected repository-relative paths from a turn checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpointFilesRestore {
+    pub checkpoint_ref: String,
+    pub commit: String,
+    pub tree: String,
+    pub branch: Option<String>,
+    pub head_before: Option<String>,
+    pub head_after: Option<String>,
+    pub op_snapshot_ref: String,
+    pub op_snapshot_seq: u64,
+    pub forced: bool,
+    pub restored_paths: Vec<String>,
 }
 
 fn validate_turn_checkpoint_ref(checkpoint_ref: &str) -> Result<(), String> {
@@ -1682,20 +1728,300 @@ pub fn restore_turn_checkpoint(
     })
 }
 
+/// Validates a single repository-relative path for selective restore, rejecting
+/// absolute paths, `..` traversal, `.git` internals, backslashes, control bytes,
+/// and symlinks whose target escapes `worktree_canon`.
+fn validate_restore_rel_path(worktree_canon: &Path, raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("restore path cannot be empty".into());
+    }
+    if raw.len() > 4096 {
+        return Err("restore path exceeds 4096 bytes".into());
+    }
+    if raw.chars().any(char::is_control) || raw.contains('\\') {
+        return Err(format!("invalid restore path: {raw:?}"));
+    }
+    if raw.starts_with('/') || raw.ends_with('/') {
+        return Err(format!(
+            "restore path must be a relative file path: {raw:?}"
+        ));
+    }
+
+    let rel = Path::new(raw);
+    let mut components = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(part) => {
+                let Some(s) = part.to_str() else {
+                    return Err(format!("restore path is not valid UTF-8: {raw:?}"));
+                };
+                if s.is_empty() {
+                    return Err(format!("invalid empty path segment in {raw:?}"));
+                }
+                components.push(s);
+            }
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_)
+            | std::path::Component::CurDir => {
+                return Err(format!(
+                    "restore path escapes or normalizes outside repository root: {raw:?}"
+                ));
+            }
+        }
+    }
+    if components.is_empty() {
+        return Err("restore path cannot be empty".into());
+    }
+    if components[0].eq_ignore_ascii_case(".git") {
+        return Err(format!(
+            "cannot restore files inside .git metadata directory: {raw:?}"
+        ));
+    }
+
+    // Verify no existing ancestor or target symlink resolves outside `worktree_canon`.
+    let mut cursor = worktree_canon.to_path_buf();
+    for part in &components {
+        cursor.push(part);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let resolved = std::fs::canonicalize(&cursor).map_err(|_| {
+                        format!("restore path symlink target cannot be verified: {raw:?}")
+                    })?;
+                    if !resolved.starts_with(worktree_canon) {
+                        return Err(format!(
+                            "restore path escapes repository worktree via symlink: {raw:?}"
+                        ));
+                    }
+                } else {
+                    let resolved = std::fs::canonicalize(&cursor)
+                        .map_err(|e| format!("failed to verify restore path {raw:?}: {e}"))?;
+                    if !resolved.starts_with(worktree_canon) {
+                        return Err(format!(
+                            "restore path resolves outside repository worktree: {raw:?}"
+                        ));
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(format!("failed to inspect restore path {raw:?}: {err}"));
+            }
+        }
+    }
+
+    Ok(components.join("/"))
+}
+
+fn path_exists_in_tree(repo: &Path, tree: &str, rel_path: &str) -> Result<bool, String> {
+    let finished = run(repo, &["ls-tree", "-z", tree, "--", rel_path])?;
+    if !finished.success {
+        return Err(format!("git ls-tree failed: {}", stderr_text(&finished)));
+    }
+    Ok(!finished.stdout.is_empty())
+}
+
+fn path_exists_in_index(worktree: &Path, rel_path: &str) -> Result<bool, String> {
+    let finished = run(worktree, &["ls-files", "--error-unmatch", "--", rel_path])?;
+    Ok(finished.success)
+}
+
+/// Restores only the selected repository-relative `paths` from `checkpoint_ref`
+/// into `worktree_path` (updating index and working tree) while keeping `HEAD`
+/// attached to its branch and leaving all other files untouched.
+///
+/// Validates every path against `worktree_path` boundaries and records a
+/// pre-restore op snapshot under `refs/gitpulse/ops/*` before mutating.
+pub fn restore_turn_checkpoint_files(
+    repo: &Path,
+    worktree_path: &Path,
+    checkpoint_ref: &str,
+    paths: &[String],
+    force: bool,
+) -> Result<TurnCheckpointFilesRestore, String> {
+    validate_turn_checkpoint_ref(checkpoint_ref)?;
+    if paths.is_empty() {
+        return Err("select at least one file to restore".into());
+    }
+
+    let repo_str = repo
+        .to_str()
+        .ok_or_else(|| "repository path is not valid UTF-8".to_string())?;
+    let wt_str = worktree_path
+        .to_str()
+        .ok_or_else(|| "worktree path is not valid UTF-8".to_string())?;
+    let repo_canon = validate_repo(repo_str).map_err(|e| e.message().to_string())?;
+    let wt_canon = validate_repo(wt_str).map_err(|e| e.message().to_string())?;
+    if !wt_canon.join(".git").exists() {
+        return Err("cannot restore checkpoint into a bare repository".into());
+    }
+    let repo_common = resolve_git_common_dir(&repo_canon).map_err(|e| e.message().to_string())?;
+    let wt_common = resolve_git_common_dir(&wt_canon).map_err(|e| e.message().to_string())?;
+    if repo_common != wt_common {
+        return Err("worktree does not belong to the specified repository".into());
+    }
+
+    let mut clean_paths: Vec<String> = Vec::with_capacity(paths.len());
+    let mut seen = std::collections::HashSet::new();
+    for raw in paths {
+        let validated = validate_restore_rel_path(&wt_canon, raw)?;
+        if seen.insert(validated.clone()) {
+            clean_paths.push(validated);
+        }
+    }
+
+    // Preflight checks before recording an op snapshot.
+    let preflight_commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
+    let (preflight_tree, _) = commit_tree_and_parent(&repo_canon, &preflight_commit)?;
+    validate_oid(&preflight_tree).map_err(|e| e.message().to_string())?;
+    ensure_no_parked_op(&wt_canon)?;
+    if !force && working_tree_has_user_changes(&wt_canon)? {
+        return Err(
+            "working tree has uncommitted changes; pass force=true to overwrite them".into(),
+        );
+    }
+    for rel in &clean_paths {
+        let in_tree = path_exists_in_tree(&repo_canon, &preflight_tree, rel)?;
+        if !in_tree {
+            let in_index = path_exists_in_index(&wt_canon, rel)?;
+            let on_disk = wt_canon.join(rel).symlink_metadata().is_ok();
+            if !in_index && !on_disk {
+                return Err(format!(
+                    "path '{rel}' does not exist in checkpoint or working tree"
+                ));
+            }
+        }
+    }
+
+    let wt_canon_str = wt_canon
+        .to_str()
+        .ok_or_else(|| "worktree path is not valid UTF-8".to_string())?;
+    let op_snapshot = GitWriter::record_op_snapshot_with_limits(
+        wt_canon_str,
+        "turn_checkpoint.restore_files",
+        None,
+        None,
+        crate::ledger::ids::now_millis(),
+        MAX_OPS,
+        OP_EXPIRY_SECS,
+    )
+    .map_err(|e| e.message().to_string())?;
+
+    let lock = repo_mutation_lock(&repo_canon);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    ensure_no_parked_op(&wt_canon)?;
+    if !force && working_tree_has_user_changes(&wt_canon)? {
+        return Err(
+            "working tree became dirty before restore; pass force=true to overwrite".into(),
+        );
+    }
+    let commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
+    let (tree, _) = commit_tree_and_parent(&repo_canon, &commit)?;
+    validate_oid(&tree).map_err(|e| e.message().to_string())?;
+
+    let branch_before = resolve_branch(&wt_canon)?;
+    let head_before = resolve_head(&wt_canon)?;
+
+    let mut checkout_paths: Vec<String> = Vec::new();
+    let mut remove_paths: Vec<String> = Vec::new();
+    for rel in &clean_paths {
+        if path_exists_in_tree(&repo_canon, &tree, rel)? {
+            checkout_paths.push(rel.clone());
+        } else {
+            remove_paths.push(rel.clone());
+        }
+    }
+
+    if !checkout_paths.is_empty() {
+        let mut args: Vec<&str> = Vec::with_capacity(checkout_paths.len() + 3);
+        args.push("checkout");
+        args.push(&tree);
+        args.push("--");
+        for rel in &checkout_paths {
+            args.push(rel.as_str());
+        }
+        run_ok(&wt_canon, &args)?;
+    }
+
+    if !remove_paths.is_empty() {
+        let mut args: Vec<&str> = Vec::with_capacity(remove_paths.len() + 4);
+        args.push("rm");
+        args.push("-f");
+        args.push("--ignore-unmatch");
+        args.push("--");
+        for rel in &remove_paths {
+            args.push(rel.as_str());
+        }
+        run_ok(&wt_canon, &args)?;
+        for rel in &remove_paths {
+            let target = wt_canon.join(rel);
+            if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                if meta.is_file() || meta.file_type().is_symlink() {
+                    std::fs::remove_file(&target)
+                        .map_err(|e| format!("failed to remove {rel}: {e}"))?;
+                }
+            }
+        }
+    }
+
+    let branch_after = resolve_branch(&wt_canon)?;
+    let head_after = resolve_head(&wt_canon)?;
+    if branch_after != branch_before {
+        return Err(format!(
+            "HEAD branch attachment changed unexpectedly during restore ({branch_before:?} -> {branch_after:?})"
+        ));
+    }
+
+    Ok(TurnCheckpointFilesRestore {
+        checkpoint_ref: checkpoint_ref.to_string(),
+        commit,
+        tree,
+        branch: branch_after,
+        head_before,
+        head_after,
+        op_snapshot_ref: op_snapshot.op_ref,
+        op_snapshot_seq: op_snapshot.seq,
+        forced: force,
+        restored_paths: clean_paths,
+    })
+}
+
+/// Resolves whether turn checkpoints are enabled for `cwd` given `settings`:
+/// per-repository override keyed by canonical common Git dir first, global
+/// default second. When no per-repository overrides are configured, returns
+/// `settings.enabled` immediately without spawning Git.
+pub fn turn_checkpoint_enabled_for_cwd(
+    cwd: &Path,
+    settings: &crate::tool_config::TurnCheckpointSettings,
+) -> bool {
+    if settings.repos.is_empty() {
+        return settings.enabled;
+    }
+    let common_dir = crate::engine::find_git_root(cwd)
+        .and_then(|root| resolve_git_common_dir(&root).ok())
+        .and_then(|dir| dir.to_str().map(str::to_string));
+    settings.effective_for(common_dir.as_deref())
+}
+
 // ── the app-side handler ──────────────────────────────────────────────────────
 
 /// Handles [`crate::desktop::instance::Request::RecordTurnCheckpoint`] inside
 /// the primary desktop process. The app owns the decision, not the hook: with
-/// `turn_checkpoints.enabled` off or unreadable the answer is `skipped`, and no
-/// git process runs, no ref is written and no ledger row is appended (the row
-/// needs the repository's address, which reads Git). Otherwise every attempt
-/// writes one ledger row naming its outcome; the reply carries the same result.
+/// turn checkpoints off for this repository (per-repo override first, global
+/// default second), the answer is `skipped`, and no worktree hashing runs, no
+/// ref is written and no ledger row is appended. Otherwise every attempt writes
+/// one ledger row naming its outcome; the reply carries the same result.
 #[cfg(target_os = "macos")]
 pub fn serve_turn_checkpoint(
     request: &crate::desktop::instance::Request,
 ) -> Result<serde_json::Value, String> {
-    serve_turn_checkpoint_with(request, &|| {
-        crate::tool_config::turn_checkpoint_settings().enabled
+    let settings = crate::tool_config::turn_checkpoint_settings();
+    serve_turn_checkpoint_with(request, &|cwd| {
+        turn_checkpoint_enabled_for_cwd(cwd, &settings)
     })
 }
 
@@ -1703,7 +2029,7 @@ pub fn serve_turn_checkpoint(
 #[cfg(target_os = "macos")]
 pub(crate) fn serve_turn_checkpoint_with(
     request: &crate::desktop::instance::Request,
-    enabled: &dyn Fn() -> bool,
+    enabled: &dyn Fn(&Path) -> bool,
 ) -> Result<serde_json::Value, String> {
     let crate::desktop::instance::Request::RecordTurnCheckpoint {
         cwd,
@@ -1716,11 +2042,11 @@ pub(crate) fn serve_turn_checkpoint_with(
         return Err("not a turn-checkpoint request".into());
     };
     let event = TurnEvent::parse(event).ok_or("unknown turn checkpoint event")?;
-    if !enabled() {
+    if !enabled(Path::new(cwd)) {
         return serde_json::to_value(CaptureResult::bare(
             CaptureOutcome::Skipped,
             event,
-            Some("turn checkpoints are off: turn_checkpoints.enabled is not set".into()),
+            Some("turn checkpoints are off for this repository".into()),
         ))
         .map_err(|e| e.to_string());
     }

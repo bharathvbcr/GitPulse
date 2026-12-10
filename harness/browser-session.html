@@ -342,12 +342,30 @@ import { adoptOutput } from "./tauriMocks";
   addEventListener("unhandledrejection", e => { errors.push(String(e.reason)); show(); });
   try { localStorage.removeItem("gitpulse.browser.lastAddress"); } catch {}
 
+  let appliedEdits = [];
+  const savedManifests = [];
   mockIPC(async (cmd, args) => {
     if (cmd.startsWith("cmd_browser_")) {
       calls.push({ cmd, args: structuredClone(args) }); show();
       if (cmd === "cmd_browser_open" && openFails) { const why = openFails; openFails = null; throw why; }
       if (cmd === "cmd_browser_snapshot_preview") return { path: "/tmp/fixture-preview.png", data_url: fixturePng };
       if (cmd === "cmd_browser_inspect_point") return makeMockPick(args);
+      if (cmd === "cmd_browser_apply_edit_batch") {
+        appliedEdits = structuredClone(args?.edits ?? []);
+        return {
+          applied: appliedEdits.length,
+          rejected: [],
+          snapshot: { path: "/tmp/fixture-preview-edited.png", data_url: fixturePng },
+        };
+      }
+      if (cmd === "cmd_browser_reset_edits") {
+        appliedEdits = [];
+        return { path: "/tmp/fixture-preview-reset.png", data_url: fixturePng };
+      }
+      if (cmd === "cmd_browser_save_edit_manifest") {
+        savedManifests.push(structuredClone(args));
+        return `/fixture/GitPulse/.gitpulse/browser-edits/browser-edit-manifest-${savedManifests.length}.json`;
+      }
       return null;
     }
     switch (cmd) {
@@ -812,6 +830,89 @@ import { adoptOutput } from "./tauriMocks";
 
       byText("[role=tab]", "My App").click();
       await wait(() => lastVisible() === true, "My App tab back in front after sending");
+
+      // ---- staged live-preview editor ---------------------------------------
+      const commitField = async (input, value) => {
+        input.value = value;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+        await tick();
+      };
+      session().querySelector('[data-testid="browser-pick-element"]').click();
+      await wait(() => overlay(), "picker re-opened for live edits");
+      const editRect = overlay().getBoundingClientRect();
+      overlay().dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: editRect.left + 140, clientY: editRect.top + 135 }));
+      await wait(() => overlay().querySelector('[data-testid="browser-edit-text"]'), "editable text input in Info tab");
+
+      const applyCountBefore = of("cmd_browser_apply_edit_batch").length;
+      await commitField(overlay().querySelector('[data-testid="browser-edit-text"]'), "Ship now");
+      await wait(() => of("cmd_browser_apply_edit_batch").length > applyCountBefore, "text edit batch applied");
+      await wait(() => overlay().querySelectorAll('[data-testid="browser-edit-undo"]').length === 1, "one staged edit pill");
+      check("Editing text in Info tab applies a live edit batch and renders a staged edit pill", () =>
+        overlay().querySelector('[data-testid="browser-edit-staged-strip"]')?.textContent.includes("Ship now") &&
+        appliedEdits.some((e) => e.kind === "text" && e.value === "Ship now"),
+      );
+
+      overlay().querySelector('[data-testid="browser-pick-tab-styles"]').click();
+      await wait(() => overlay().querySelector('[data-testid="browser-edit-style-font-size"]'), "editable font-size input in Styles tab");
+      const applyBeforeStyle = of("cmd_browser_apply_edit_batch").length;
+      await commitField(overlay().querySelector('[data-testid="browser-edit-style-font-size"]'), "16px");
+      await wait(() => of("cmd_browser_apply_edit_batch").length > applyBeforeStyle, "style edit batch applied");
+      await wait(() => overlay().querySelectorAll('[data-testid="browser-edit-undo"]').length === 2, "two staged edit pills");
+      check("Editing font-size in Styles tab adds a second staged edit", () =>
+        appliedEdits.some((e) => e.kind === "style" && e.property === "font-size" && e.value === "16px"),
+      );
+
+      overlay().querySelector('[data-testid="browser-pick-tab-box"]').click();
+      await wait(() => overlay().querySelector('[data-testid="browser-edit-box-padding-left"]'), "editable padding-left input in Box tab");
+      const applyBeforeBox = of("cmd_browser_apply_edit_batch").length;
+      await commitField(overlay().querySelector('[data-testid="browser-edit-box-padding-left"]'), "20");
+      await wait(() => of("cmd_browser_apply_edit_batch").length > applyBeforeBox, "box edit batch applied");
+      await wait(() => overlay().querySelectorAll('[data-testid="browser-edit-undo"]').length === 3, "three staged edit pills");
+      check("Editing padding-left in Box tab stages a normalized px style edit", () =>
+        appliedEdits.some((e) => e.kind === "style" && e.property === "padding-left" && e.value === "20px"),
+      );
+
+      const applyBeforeUndo = of("cmd_browser_apply_edit_batch").length;
+      overlay().querySelector('[data-testid="browser-edit-undo"]').click();
+      await wait(() => of("cmd_browser_apply_edit_batch").length > applyBeforeUndo, "per-edit undo re-applied batch");
+      await wait(() => overlay().querySelectorAll('[data-testid="browser-edit-undo"]').length === 2, "two pills after undo");
+      check("Per-edit undo removes only that edit and re-applies the remaining staged batch", () =>
+        appliedEdits.length === 2 && !appliedEdits.some((e) => e.kind === "text"),
+      );
+
+      const resetCountBefore = of("cmd_browser_reset_edits").length;
+      overlay().querySelector('[data-testid="browser-edit-reset"]').click();
+      await wait(() => of("cmd_browser_reset_edits").length > resetCountBefore, "reset edits IPC called");
+      await wait(() => !overlay().querySelector('[data-testid="browser-edit-staged-strip"]'), "staged strip cleared on reset");
+      check("Reset clears all staged edits and calls cmd_browser_reset_edits", () => appliedEdits.length === 0);
+
+      // Re-stage an edit and send to agent to verify manifest handoff
+      overlay().querySelector('[data-testid="browser-pick-tab-info"]').click();
+      await wait(() => overlay().querySelector('[data-testid="browser-edit-text"]'), "Info tab text input ready");
+      const applyBeforeHandoff = of("cmd_browser_apply_edit_batch").length;
+      await commitField(overlay().querySelector('[data-testid="browser-edit-text"]'), "Launch now");
+      await wait(() => of("cmd_browser_apply_edit_batch").length > applyBeforeHandoff, "handoff edit applied");
+      await wait(() => overlay().querySelectorAll('[data-testid="browser-edit-undo"]').length === 1, "handoff staged pill rendered");
+      check("Send CTA updates to Send Edits to Agent when edits are staged", () =>
+        overlay().querySelector('[data-testid="browser-pick-send"]')?.textContent.includes("Send Edits to Agent"),
+      );
+      const writesBeforeEditSend = terminalWrites.length;
+      const manifestsBeforeSend = savedManifests.length;
+      overlay().querySelector('[data-testid="browser-pick-send"]').click();
+      await wait(() => terminalWrites.length > writesBeforeEditSend, "send edits to agent terminal write");
+      await wait(() => !document.querySelector('[data-testid="browser-pick-overlay"]'), "picker closed after edit handoff");
+      const editSentPayload = terminalWrites.slice(writesBeforeEditSend).map((w) => w.data).join("");
+      check("Send Edits to Agent saves a worktree JSON manifest and embeds it in a single-line prompt", () =>
+        savedManifests.length === manifestsBeforeSend + 1 &&
+        savedManifests.at(-1)?.manifest?.edits?.some((e) => e.kind === "text" && e.value === "Launch now") &&
+        editSentPayload.includes("@/fixture/GitPulse/.gitpulse/browser-edits/browser-edit-manifest-") &&
+        editSentPayload.includes("Launch now") &&
+        !/[\r\n]/.test(editSentPayload),
+      );
+
+      byText("[role=tab]", "My App").click();
+      await wait(() => lastVisible() === true, "My App tab back in front after edit handoff");
 
       // ---- closing ------------------------------------------------------------
       byLabel("Close My App").click();

@@ -379,24 +379,239 @@ fn guarded_cycle(
     }
 }
 
-fn run_cycle(repo: &str, cycle: u64) -> CycleReport {
-    let started = Instant::now();
+#[cfg(test)]
+static TEST_SCHEDULED_DEVMAP_REFRESHES: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::OnceLock::new();
 
-    // Validated before anything is opened. `ledger::status` *creates*
-    // `.devcouncil/ledger.sqlite` as a side effect of answering, so calling it
-    // on a path that is not a repository leaves a ledger in a directory that
-    // will never have anything to record — and then reports `recording: true`
-    // for it. The daemon takes paths straight from an operator's command line,
-    // so unlike the app it cannot assume they were already checked.
-    let address = validate_repo(repo).and_then(|canonical| {
-        waylode_lib::ledger::bindings::repository_address(&canonical.to_string_lossy())
-            .map_err(|error| error.to_string().into())
-    });
-    let address = match address {
-        Ok(address) => address,
-        Err(reason) => {
-            return CycleReport {
-                repo: repo.to_string(),
+#[cfg(test)]
+fn scheduled_devmap_refresh_count(repo_path: &str) -> usize {
+    let target =
+        std::fs::canonicalize(repo_path).unwrap_or_else(|_| std::path::PathBuf::from(repo_path));
+    let lock = TEST_SCHEDULED_DEVMAP_REFRESHES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .filter(|p| {
+            p.as_str() == repo_path
+                || std::fs::canonicalize(p).unwrap_or_else(|_| std::path::PathBuf::from(p))
+                    == target
+        })
+        .count()
+}
+
+static IN_FLIGHT_DEVMAP_REFRESHES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+struct InFlightRefreshGuard(String);
+
+impl Drop for InFlightRefreshGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = IN_FLIGHT_DEVMAP_REFRESHES.get() {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.0);
+        }
+    }
+}
+
+/// Schedules a non-blocking `devmap::live::start_refresh(&repo_path, repo_changed)`
+/// on a detached background thread so `wayloded` keeps DevMap fresh in headless
+/// sessions without delaying the catch-up cycle, piling up threads, or failing
+/// when `devmap` is absent.
+fn schedule_devmap_refresh(repo_path: &str, repo_changed: bool) {
+    let repo = repo_path.to_string();
+    #[cfg(test)]
+    {
+        let lock =
+            TEST_SCHEDULED_DEVMAP_REFRESHES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(repo.clone());
+    }
+    let inflight = IN_FLIGHT_DEVMAP_REFRESHES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    {
+        let mut guard = inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(repo.clone()) {
+            return;
+        }
+    }
+    let spawn_repo = repo.clone();
+    if let Err(err) = std::thread::Builder::new()
+        .name("wayloded-devmap-refresh".into())
+        .spawn(move || {
+            let _guard = InFlightRefreshGuard(spawn_repo.clone());
+            let outcome = waylode_lib::devmap::live::start_refresh(&spawn_repo, repo_changed);
+            if let Some(reason) = outcome.reason.as_deref() {
+                log::warn!(
+                    "wayloded devmap refresh for {spawn_repo} finished with {:?}: {reason}",
+                    outcome.decision
+                );
+            }
+        })
+    {
+        let mut guard = inflight.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&repo);
+        log::warn!("wayloded failed to spawn devmap refresh thread for {repo}: {err}");
+    }
+}
+
+#[cfg(test)]
+fn run_cycle(repo: &str, cycle: u64) -> CycleReport {
+    run_cycles(&[repo.to_string()], cycle)
+        .pop()
+        .expect("one report for one repository")
+}
+
+/// Runs one daemon cycle across all configured repositories: validates each
+/// repository independently, runs one shared transcript pass (with per-repo
+/// reflog replay, commits, and retention pruning), and builds one
+/// [`CycleReport`] per repository with panic isolation.
+fn run_cycles(repos: &[String], cycle: u64) -> Vec<CycleReport> {
+    let mut reports: Vec<Option<CycleReport>> = (0..repos.len()).map(|_| None).collect();
+    let mut valid: Vec<(
+        usize,
+        waylode_lib::ledger::bindings::BindingAddress,
+        Instant,
+    )> = Vec::new();
+
+    for (idx, repo) in repos.iter().enumerate() {
+        let started = Instant::now();
+        // Validated before anything is opened. `ledger::status` *creates*
+        // `.devcouncil/ledger.sqlite` as a side effect of answering, so calling
+        // it on a path that is not a repository leaves a ledger in a directory
+        // that will never have anything to record — and then reports
+        // `recording: true` for it.
+        let validated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            validate_repo(repo).and_then(|canonical| {
+                waylode_lib::ledger::bindings::repository_address(&canonical.to_string_lossy())
+                    .map_err(|error| error.to_string().into())
+            })
+        }));
+        match validated {
+            Ok(Ok(address)) => valid.push((idx, address, started)),
+            Ok(Err(reason)) => {
+                reports[idx] = Some(CycleReport {
+                    repo: repo.to_string(),
+                    cycle,
+                    recorded: 0,
+                    transcripts: 0,
+                    skipped_lines: 0,
+                    transcripts_listed: 0,
+                    transcripts_unlisted: 0,
+                    walk_complete: None,
+                    rehosted_calls: 0,
+                    departed_overflow: 0,
+                    family_unresolved: false,
+                    family_unresolved_cycles: 0,
+                    reanchored_from: Vec::new(),
+                    reflog_entries: 0,
+                    failed_records: 0,
+                    reflog_pending: 0,
+                    truncated: false,
+                    pruned: 0,
+                    recording: false,
+                    error: reason.into_message(),
+                    elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                });
+            }
+            Err(payload) => {
+                let what = payload
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "a non-text panic".to_string());
+                log::error!(target: "wayloded", "catch-up for {repo} panicked: {what}");
+                reports[idx] = Some(CycleReport {
+                    repo: repo.to_string(),
+                    cycle,
+                    recorded: 0,
+                    transcripts: 0,
+                    skipped_lines: 0,
+                    transcripts_listed: 0,
+                    transcripts_unlisted: 0,
+                    walk_complete: None,
+                    rehosted_calls: 0,
+                    departed_overflow: 0,
+                    family_unresolved: false,
+                    family_unresolved_cycles: 0,
+                    reanchored_from: Vec::new(),
+                    reflog_entries: 0,
+                    failed_records: 0,
+                    reflog_pending: 0,
+                    truncated: false,
+                    pruned: 0,
+                    recording: false,
+                    error: format!("catch-up panicked: {what}"),
+                    elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                });
+            }
+        }
+    }
+
+    if !valid.is_empty() {
+        let pairs: Vec<(&str, &str)> = valid
+            .iter()
+            .map(|(_, address, _)| (address.anchor.as_str(), address.worktree.as_str()))
+            .collect();
+        let caught_all = ingest::catch_up_many(&pairs);
+        for ((idx, address, started), caught) in valid.into_iter().zip(caught_all) {
+            let repo = &repos[idx];
+            let report = guarded_cycle(repo, cycle, |repo, cycle| {
+                // If catch-up itself panicked for this repository, do not touch
+                // the ledger or claim `recording: true`.
+                let (recording, status_error) = if caught.error.starts_with("catch-up panicked:") {
+                    (false, String::new())
+                } else {
+                    // After the catch-up, not before: catching up is what opens
+                    // (and so can create or fail to open) the ledger, so a
+                    // status read first described the state the cycle was about
+                    // to change.
+                    let status = ledger::status(&address.anchor);
+                    (status.recording, status.error)
+                };
+                // Keep DevMap fresh in headless sessions without blocking the
+                // daemon cycle: pass `repo_changed = caught.recorded > 0` so
+                // quiet polling cycles still probe and rebuild stale indexes
+                // without forcing unnecessary rebuilds on fresh indexes.
+                schedule_devmap_refresh(&address.worktree, caught.recorded > 0);
+                CycleReport {
+                    repo: repo.to_string(),
+                    cycle,
+                    recorded: caught.recorded,
+                    transcripts: caught.transcripts,
+                    transcripts_listed: caught.transcripts_listed,
+                    transcripts_unlisted: caught.transcripts_unlisted,
+                    walk_complete: caught.walk_complete,
+                    skipped_lines: caught.skipped_lines,
+                    rehosted_calls: caught.rehosted_calls,
+                    departed_overflow: caught.departed_overflow,
+                    family_unresolved: caught.family_unresolved,
+                    family_unresolved_cycles: caught.family_unresolved_cycles,
+                    reanchored_from: caught.reanchored_from,
+                    reflog_entries: caught.reflog_entries,
+                    failed_records: caught.failed_records,
+                    reflog_pending: caught.reflog_pending,
+                    truncated: caught.truncated,
+                    pruned: caught.pruned,
+                    recording,
+                    error: if caught.error.is_empty() {
+                        status_error
+                    } else {
+                        caught.error
+                    },
+                    elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                }
+            });
+            reports[idx] = Some(report);
+        }
+    }
+
+    reports
+        .into_iter()
+        .enumerate()
+        .map(|(idx, report)| {
+            report.unwrap_or_else(|| CycleReport {
+                repo: repos[idx].clone(),
                 cycle,
                 recorded: 0,
                 transcripts: 0,
@@ -415,44 +630,11 @@ fn run_cycle(repo: &str, cycle: u64) -> CycleReport {
                 truncated: false,
                 pruned: 0,
                 recording: false,
-                error: reason.into_message(),
-                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            };
-        }
-    };
-
-    // After the catch-up, not before: catching up is what opens (and so can
-    // create or fail to open) the ledger, so a status read first described the
-    // state the cycle was about to change.
-    let caught = ingest::catch_up_into(&address.anchor, &address.worktree);
-    let status = ledger::status(&address.anchor);
-    CycleReport {
-        repo: repo.to_string(),
-        cycle,
-        recorded: caught.recorded,
-        transcripts: caught.transcripts,
-        transcripts_listed: caught.transcripts_listed,
-        transcripts_unlisted: caught.transcripts_unlisted,
-        walk_complete: caught.walk_complete,
-        skipped_lines: caught.skipped_lines,
-        rehosted_calls: caught.rehosted_calls,
-        departed_overflow: caught.departed_overflow,
-        family_unresolved: caught.family_unresolved,
-        family_unresolved_cycles: caught.family_unresolved_cycles,
-        reanchored_from: caught.reanchored_from,
-        reflog_entries: caught.reflog_entries,
-        failed_records: caught.failed_records,
-        reflog_pending: caught.reflog_pending,
-        truncated: caught.truncated,
-        pruned: caught.pruned,
-        recording: status.recording,
-        error: if caught.error.is_empty() {
-            status.error
-        } else {
-            caught.error
-        },
-        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-    }
+                error: "catch-up produced no report".into(),
+                elapsed_ms: 0,
+            })
+        })
+        .collect()
 }
 
 fn main() {
@@ -540,8 +722,7 @@ fn main() {
             let mut cycle = 0u64;
             loop {
                 cycle += 1;
-                for repo in &config.repos {
-                    let report = guarded_cycle(repo, cycle, run_cycle);
+                for report in run_cycles(&config.repos, cycle) {
                     match serde_json::to_string(&report) {
                         Ok(line) => write_output(format!("{line}\n").as_bytes()),
                         // Serialising our own struct cannot fail, but a panic
@@ -1079,6 +1260,183 @@ mod tests {
             state_json.contains("trust_anchor_unavailable")
                 || state_json.contains("keychain_locked"),
             "expected trust_anchor_unavailable or keychain_locked, got {state_json}"
+        );
+    }
+
+    #[test]
+    fn run_cycles_handles_multiple_repositories_and_isolates_invalid_entries() {
+        let corpus = tempfile::tempdir().expect("claude corpus");
+        let codex = tempfile::tempdir().expect("codex corpus");
+        let repo1 = tempfile::tempdir().expect("repo1");
+        let repo2 = tempfile::tempdir().expect("repo2");
+        let not_a_repo = tempfile::tempdir().expect("not a repo");
+
+        for dir in [&repo1, &repo2] {
+            let git = |args: &[&str]| {
+                let out = std::process::Command::new("git")
+                    .args([
+                        "-c",
+                        "user.name=T",
+                        "-c",
+                        "user.email=t@e.com",
+                        "-c",
+                        "commit.gpgsign=false",
+                    ])
+                    .args(args)
+                    .current_dir(dir.path())
+                    .output_locked()
+                    .expect("git");
+                assert!(out.status.success(), "git {args:?}: {out:?}");
+            };
+            git(&["init", "-b", "main"]);
+            let p = dir.path().to_str().unwrap();
+            let view = waylode_lib::repository_trust::inspect(p).unwrap();
+            waylode_lib::repository_trust::grant(p, &view.identity, false).unwrap();
+            git(&["commit", "--allow-empty", "-m", "init"]);
+        }
+
+        let r1 = repo1
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let r2 = repo2
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let bad = not_a_repo.path().to_string_lossy().into_owned();
+
+        let rollout_dir = codex.path().join("2026").join("09").join("01");
+        std::fs::create_dir_all(&rollout_dir).unwrap();
+        let rollout = rollout_dir.join("rollout-2026-09-01T12-00-00-MULTI.jsonl");
+        let lines = [
+            serde_json::json!({
+                "timestamp": "2026-09-01T12:00:00.000Z",
+                "ordinal": 0,
+                "type": "session_meta",
+                "payload": { "id": "MULTI", "cwd": &r1, "cli_version": "0.149.1" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2026-09-01T12:00:01.000Z",
+                "ordinal": 1,
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "call_id": "c1",
+                    "arguments": serde_json::json!({ "cmd": "cargo check", "workdir": &r1 }).to_string()
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2026-09-01T12:00:02.000Z",
+                "ordinal": 2,
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "call_id": "c2",
+                    "arguments": serde_json::json!({ "cmd": "cargo test", "workdir": &r2 }).to_string()
+                }
+            })
+            .to_string(),
+        ];
+        std::fs::write(&rollout, lines.join("\n") + "\n").unwrap();
+
+        let reports = {
+            let serial = crate::test_env::env_serial();
+            let _env = crate::test_env::bind_env(&serial)
+                .set("GITPULSE_TRANSCRIPT_ROOT", corpus.path())
+                .set("GITPULSE_CODEX_TRANSCRIPT_ROOT", codex.path());
+            run_cycles(&[r1.clone(), bad.clone(), r2.clone()], 1)
+        };
+
+        assert_eq!(reports.len(), 3, "one report per configured repo");
+        for report in &reports {
+            let line = serde_json::to_string(report).expect("valid NDJSON");
+            assert!(!line.contains('\n'));
+        }
+        assert_eq!(reports[0].repo, r1);
+        assert!(reports[0].recording, "{:?}", reports[0]);
+        assert!(reports[0].error.is_empty(), "{:?}", reports[0]);
+        assert!(
+            reports[0].recorded >= 2,
+            "reflog + codex call: {:?}",
+            reports[0]
+        );
+
+        assert_eq!(reports[1].repo, bad);
+        assert!(!reports[1].recording);
+        assert!(reports[1].error.contains("Not a Git repository"));
+        assert!(!not_a_repo.path().join(".devcouncil").exists());
+
+        assert_eq!(reports[2].repo, r2);
+        assert!(reports[2].recording, "{:?}", reports[2]);
+        assert!(reports[2].error.is_empty(), "{:?}", reports[2]);
+        assert!(
+            reports[2].recorded >= 2,
+            "reflog + codex call: {:?}",
+            reports[2]
+        );
+    }
+
+    #[test]
+    fn run_cycle_schedules_devmap_refresh_off_thread_and_succeeds_without_devmap_cli() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(repo)
+            .status()
+            .expect("git init");
+        assert!(status.success());
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        let status = std::process::Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(repo)
+            .status()
+            .expect("git add");
+        assert!(status.success());
+        let status = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ])
+            .current_dir(repo)
+            .status()
+            .expect("git commit");
+        assert!(status.success());
+
+        let repo_str = repo.to_string_lossy().into_owned();
+        let view = waylode_lib::repository_trust::inspect(&repo_str).unwrap();
+        waylode_lib::repository_trust::grant(&repo_str, &view.identity, false).unwrap();
+        let before = scheduled_devmap_refresh_count(&repo_str);
+        let started = Instant::now();
+        let report = run_cycle(&repo_str, 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "run_cycle must not block on devmap refresh: elapsed {:?}",
+            started.elapsed()
+        );
+        assert!(
+            report.error.is_empty(),
+            "run_cycle must succeed even when devmap CLI is absent: {report:?}"
+        );
+        let after = scheduled_devmap_refresh_count(&repo_str);
+        assert_eq!(
+            after,
+            before + 1,
+            "run_cycle must schedule devmap::live::start_refresh once for {repo_str}"
         );
     }
 }

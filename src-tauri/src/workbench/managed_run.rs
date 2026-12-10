@@ -106,7 +106,6 @@ fn saved(state: &WorkbenchState, id: &str) -> Result<Value, WorkbenchError> {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Prepared {
     protocol_version: u32,
     id: String,
@@ -114,6 +113,12 @@ struct Prepared {
     session_id: String,
     process_id: u32,
     phase: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    harness_digest: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    harness_recovery: Option<String>,
 }
 
 pub(super) fn launch(state: &WorkbenchState, input: &str) -> Result<Value, WorkbenchError> {
@@ -447,9 +452,10 @@ pub(crate) fn continue_params_queued(id: &str, request_id: &str, message: &str) 
     params
 }
 
-/// Manvi's refusals that a retry can cure and that wrote nothing: a turn is
-/// still in flight, or follow-ups came too fast.
-const RETRYABLE: [&str; 2] = ["E_TURN_IN_FLIGHT", "E_CONTINUE_RATE"];
+/// Fallback retryable table for older Manvi builds that do not advertise
+/// `canonical_errors: true` at handshake. Canonical servers carry the
+/// authoritative `retryable` flag on the wire.
+const LEGACY_RETRYABLE: [&str; 2] = ["E_TURN_IN_FLIGHT", "E_CONTINUE_RATE"];
 
 /// What an unresolved delivery is said to be, whether Manvi reported it as an
 /// error (`E_CONTINUE_UNRESOLVED`) or as the run's state.
@@ -493,6 +499,7 @@ const FOLLOW_UP_STATES: [&str; 6] = [
 /// a timeout — stays an error: it is not evidence about the run.
 pub(crate) fn follow_up_answer(
     outcome: Result<Value, WorkbenchError>,
+    canonical_errors: bool,
 ) -> Result<Value, WorkbenchError> {
     match outcome {
         Ok(result) => {
@@ -534,7 +541,7 @@ pub(crate) fn follow_up_answer(
             "state": "unsupported",
             "cause": "not_prepared",
             "reason": format!("This run cannot take follow-ups: {}", error.message),
-            "retryable": false,
+            "retryable": if canonical_errors { error.retryable } else { false },
         })),
         // Manvi did not learn the outcome in time. Not a refusal: the message
         // may have been written. Asking again with the same request id returns
@@ -544,7 +551,7 @@ pub(crate) fn follow_up_answer(
             "state": "pending",
             "code": error.code,
             "reason": "Manvi has not yet said whether this follow-up reached the agent, so it may have. Pressing Confirm again with the same request id asks Manvi again and never sends it twice.",
-            "retryable": true,
+            "retryable": if canonical_errors { error.retryable } else { true },
         })),
         // The delivery cannot be told from a lost one; Manvi will not resend it.
         Err(error) if error.code == "E_CONTINUE_UNRESOLVED" => Ok(json!({
@@ -552,28 +559,39 @@ pub(crate) fn follow_up_answer(
             "state": "unresolved",
             "code": error.code,
             "reason": UNRESOLVED_REASON,
-            "retryable": false,
+            "retryable": if canonical_errors { error.retryable } else { false },
         })),
         Err(error) if WROTE_NOTHING.contains(&error.code.as_str()) => Ok(json!({
             "ok": false,
             "state": "refused",
             "code": error.code,
             "reason": error.message,
-            "retryable": RETRYABLE.contains(&error.code.as_str()),
+            "retryable": if canonical_errors {
+                error.retryable
+            } else {
+                LEGACY_RETRYABLE.contains(&error.code.as_str())
+            },
         })),
-        // An `E_` code this build does not know. Manvi documents which codes
+        // A wire refusal this build does not know. Manvi documents which codes
         // write nothing; this is not one of them, so it is not called "nothing
-        // was sent".
-        Err(error) if error.code.starts_with("E_") => Ok(json!({
-            "ok": false,
-            "state": "unconfirmed",
-            "code": error.code,
-            "reason": format!(
-                "Manvi answered with an error Waylode does not recognise ({}): {}. If a follow-up was being sent, it is not known whether it reached the agent.",
-                error.code, error.message
-            ),
-            "retryable": false,
-        })),
+        // was sent". Canonical servers identify wire refusals via `from_wire`
+        // without branching on the `E_` prefix; older servers retain the
+        // `E_` prefix fallback.
+        Err(error)
+            if (canonical_errors && error.from_wire)
+                || (!canonical_errors && error.code.starts_with("E_")) =>
+        {
+            Ok(json!({
+                "ok": false,
+                "state": "unconfirmed",
+                "code": error.code,
+                "reason": format!(
+                    "Manvi answered with an error Waylode does not recognise ({}): {}. If a follow-up was being sent, it is not known whether it reached the agent.",
+                    error.code, error.message
+                ),
+                "retryable": false,
+            }))
+        }
         Err(error) => Err(error),
     }
 }
@@ -623,7 +641,8 @@ pub(super) fn follow_up_with(
             "This managed attempt has no running process to send a follow-up to.",
         ));
     }
-    follow_up_answer(call(OP_CONTINUE, continue_params(id, request_id, message)))
+    let outcome = call(OP_CONTINUE, continue_params(id, request_id, message));
+    follow_up_answer(outcome, state.worker_canonical_errors())
 }
 
 /// Delivers an A2A peer message to a live managed run when it is parked between
@@ -666,9 +685,9 @@ pub(crate) fn deliver_peer_follow_up(
             "This managed attempt has no running process to send a follow-up to.",
         ));
     }
-    follow_up_answer(
-        state.worker_call_current(OP_CONTINUE, continue_params_queued(id, request_id, message)),
-    )
+    let outcome =
+        state.worker_call_current(OP_CONTINUE, continue_params_queued(id, request_id, message));
+    follow_up_answer(outcome, state.worker_canonical_errors())
 }
 
 #[cfg(test)]
@@ -1258,24 +1277,35 @@ mod tests {
         Err(WorkbenchError::new(code, "Manvi said no"))
     }
 
+    fn wire_refused(code: &str, retryable: bool) -> Result<Value, WorkbenchError> {
+        Err(WorkbenchError::from_wire(code, "Manvi said no", retryable))
+    }
+
     #[test]
     fn manvi_answers_become_results_the_panel_can_read() {
-        let delivered = follow_up_answer(Ok(json!({
-            "state": "delivered", "request_id": "r1", "turn": 2, "max_turns": 3, "idle_deadline": 1_700_000_600_i64,
-            "future_field": "ignored",
-        })))
+        let delivered = follow_up_answer(
+            Ok(json!({
+                "state": "delivered", "request_id": "r1", "turn": 2, "max_turns": 3, "idle_deadline": 1_700_000_600_i64,
+                "future_field": "ignored",
+            })),
+            true,
+        )
         .unwrap();
         assert_eq!(
             delivered,
             json!({"ok": true, "state": "delivered", "request_id": "r1", "turn": 2, "max_turns": 3, "idle_deadline": 1_700_000_600_i64})
         );
-        let parked =
-            follow_up_answer(Ok(json!({"state": "parked", "turn": 1, "max_turns": 3}))).unwrap();
+        let parked = follow_up_answer(
+            Ok(json!({"state": "parked", "turn": 1, "max_turns": 3})),
+            true,
+        )
+        .unwrap();
         assert_eq!(parked["state"], "parked");
         assert!(parked.get("request_id").is_none() && parked.get("idle_deadline").is_none());
         for state in ["running", "unresolved", "ended"] {
             let answer =
-                follow_up_answer(Ok(json!({"state": state, "turn": 0, "max_turns": 1}))).unwrap();
+                follow_up_answer(Ok(json!({"state": state, "turn": 0, "max_turns": 1})), true)
+                    .unwrap();
             assert_eq!(answer["ok"], true, "{state}");
         }
     }
@@ -1290,7 +1320,7 @@ mod tests {
             json!({"state": "flying", "turn": 1, "max_turns": 2}),
             json!(null),
         ] {
-            let error = follow_up_answer(Ok(bad.clone())).expect_err(&bad.to_string());
+            let error = follow_up_answer(Ok(bad.clone()), true).expect_err(&bad.to_string());
             assert_eq!(error.code, "protocol_error", "{bad}");
         }
     }
@@ -1300,7 +1330,7 @@ mod tests {
     /// `unsupported_operation`; that is a fact about Manvi, not a failed run.
     #[test]
     fn a_manvi_without_the_op_is_a_truthful_unsupported_state_and_not_an_error() {
-        let answer = follow_up_answer(refused("unsupported_operation")).unwrap();
+        let answer = follow_up_answer(refused("unsupported_operation"), false).unwrap();
         assert_eq!(answer["ok"], false);
         assert_eq!(answer["state"], "unsupported");
         assert_eq!(answer["cause"], "manvi_too_old");
@@ -1310,7 +1340,7 @@ mod tests {
             .unwrap()
             .contains("Manvi version cannot take follow-ups"));
         // A run prepared without `max_continuations` is a different truth.
-        let unprepared = follow_up_answer(refused("E_CONTINUE_UNSUPPORTED")).unwrap();
+        let unprepared = follow_up_answer(refused("E_CONTINUE_UNSUPPORTED"), false).unwrap();
         assert_eq!(unprepared["state"], "unsupported");
         assert_eq!(unprepared["cause"], "not_prepared");
         assert_ne!(unprepared["reason"], answer["reason"]);
@@ -1319,7 +1349,7 @@ mod tests {
     #[test]
     fn only_the_two_curable_refusals_are_retryable_and_all_say_nothing_was_written() {
         for code in ["E_TURN_IN_FLIGHT", "E_CONTINUE_RATE"] {
-            let answer = follow_up_answer(refused(code)).unwrap();
+            let answer = follow_up_answer(refused(code), false).unwrap();
             assert_eq!(
                 (answer["state"].as_str(), answer["retryable"].clone()),
                 (Some("refused"), json!(true)),
@@ -1333,7 +1363,7 @@ mod tests {
             "E_CONTINUE_LIMIT",
             "E_BAD_REQUEST",
         ] {
-            let answer = follow_up_answer(refused(code)).unwrap();
+            let answer = follow_up_answer(refused(code), false).unwrap();
             assert_eq!(
                 (answer["state"].as_str(), answer["retryable"].clone()),
                 (Some("refused"), json!(false)),
@@ -1342,13 +1372,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn canonical_server_trusts_wire_retryable_and_avoids_prefix_branching() {
+        // Canonical server marks a transient E_DEPENDENCY retryable: true;
+        // Waylode trusts the wire flag instead of the legacy RETRYABLE table.
+        let transient_dep = follow_up_answer(wire_refused("E_DEPENDENCY", true), true).unwrap();
+        assert_eq!(transient_dep["state"], "refused");
+        assert_eq!(transient_dep["code"], "E_DEPENDENCY");
+        assert_eq!(transient_dep["retryable"], true);
+
+        // And respects wire retryable: false even for codes in LEGACY_RETRYABLE.
+        let non_retryable_turn =
+            follow_up_answer(wire_refused("E_TURN_IN_FLIGHT", false), true).unwrap();
+        assert_eq!(non_retryable_turn["state"], "refused");
+        assert_eq!(non_retryable_turn["retryable"], false);
+
+        // Unrecognised wire error from a canonical server is classified via
+        // `from_wire` (not `E_` prefix) as `unconfirmed`, preserving the
+        // WROTE_NOTHING safety boundary.
+        let unknown_wire = follow_up_answer(wire_refused("E_SOMETHING_NEW", true), true).unwrap();
+        assert_eq!(unknown_wire["state"], "unconfirmed");
+        assert_eq!(unknown_wire["retryable"], false);
+        assert_eq!(unknown_wire["code"], "E_SOMETHING_NEW");
+
+        // A local non-wire error (even if its code happened to start with E_)
+        // stays Err in canonical mode because `from_wire` is false.
+        let local_err = follow_up_answer(refused("E_LOCAL_ONLY"), true).unwrap_err();
+        assert_eq!(local_err.code, "E_LOCAL_ONLY");
+    }
+
     /// `E_CONTINUE_PENDING` is "the wait for the outcome ran out": the message
     /// may have been written. It is not a refusal, so it is not `refused` (the
     /// state the panel reads as "nothing was sent"), and it can be asked again
     /// with the same request id.
     #[test]
     fn a_pending_outcome_is_not_a_refusal_and_can_be_asked_again() {
-        let answer = follow_up_answer(refused("E_CONTINUE_PENDING")).unwrap();
+        let answer = follow_up_answer(refused("E_CONTINUE_PENDING"), false).unwrap();
         assert_eq!(answer["ok"], false);
         assert_eq!(answer["state"], "pending");
         assert_eq!(answer["retryable"], true);
@@ -1366,7 +1425,7 @@ mod tests {
     /// "not a refusal". It will not be resent, so it is not retryable either.
     #[test]
     fn an_unresolved_delivery_is_not_a_refusal_and_is_never_retried() {
-        let answer = follow_up_answer(refused("E_CONTINUE_UNRESOLVED")).unwrap();
+        let answer = follow_up_answer(refused("E_CONTINUE_UNRESOLVED"), false).unwrap();
         assert_eq!(answer["ok"], false);
         assert_eq!(answer["state"], "unresolved");
         assert_eq!(answer["retryable"], false);
@@ -1379,7 +1438,7 @@ mod tests {
     /// writing nothing, so it is not reported as "refused".
     #[test]
     fn an_unrecognised_code_is_unconfirmed_and_not_a_refusal() {
-        let answer = follow_up_answer(refused("E_SOMETHING_NEW")).unwrap();
+        let answer = follow_up_answer(refused("E_SOMETHING_NEW"), false).unwrap();
         assert_eq!(answer["state"], "unconfirmed");
         assert_eq!(answer["retryable"], false);
         assert_eq!(answer["code"], "E_SOMETHING_NEW");
@@ -1411,8 +1470,10 @@ mod tests {
             "not_installed",
             "protocol_error",
         ] {
-            let error = follow_up_answer(refused(code)).expect_err(code);
+            let error = follow_up_answer(refused(code), false).expect_err(code);
             assert_eq!(error.code, code);
+            let canonical_err = follow_up_answer(refused(code), true).expect_err(code);
+            assert_eq!(canonical_err.code, code);
         }
     }
 
@@ -2071,5 +2132,43 @@ rl.on("line", (line) => {
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    #[test]
+    fn prepared_deserializes_harness_fields_and_unknown_fields() {
+        let with_recovery: Prepared = serde_json::from_value(json!({
+            "protocol_version": 2,
+            "id": "run-1",
+            "owner_id": "owner-1",
+            "session_id": "session-1",
+            "process_id": 4242,
+            "phase": "awaiting_activation",
+            "harness_digest": "sha256:abc123",
+            "harness_recovery": "cleared stale harness block from previous crashed run",
+            "future_additive_field": {"nested": true}
+        }))
+        .expect("Prepared must accept harness_digest, harness_recovery, and unknown fields");
+        assert_eq!(with_recovery.protocol_version, 2);
+        assert_eq!(with_recovery.id, "run-1");
+        assert_eq!(
+            with_recovery.harness_digest.as_deref(),
+            Some("sha256:abc123")
+        );
+        assert_eq!(
+            with_recovery.harness_recovery.as_deref(),
+            Some("cleared stale harness block from previous crashed run")
+        );
+
+        let minimal: Prepared = serde_json::from_value(json!({
+            "protocol_version": 2,
+            "id": "run-2",
+            "owner_id": "owner-2",
+            "session_id": "session-2",
+            "process_id": 4243,
+            "phase": "awaiting_activation"
+        }))
+        .expect("Prepared must still accept responses without optional harness fields");
+        assert_eq!(minimal.harness_digest, None);
+        assert_eq!(minimal.harness_recovery, None);
     }
 }

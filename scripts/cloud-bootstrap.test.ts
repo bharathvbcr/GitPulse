@@ -669,11 +669,11 @@ describe("supply-chain pins (OpenSSF Scorecard: PinnedDependencies, BinaryArtifa
     const curls = setupSh.split("\n").filter((line) => /^\s*curl\s+-/.test(line));
     expect(curls).toHaveLength(1); // the body of fetch_pinned, nothing else
     expect(setupSh).toMatch(/echo "\$2  \$DOWNLOAD_DIR\/\$3" \| sha256sum -c -/);
-    const digests = [...setupSh.matchAll(/^\s*(?:ACTIONLINT|BUN)_SHA256=(\S+)$/gm)].map((m) => m[1]);
-    expect(digests).toHaveLength(4); // two tools x two architectures
+    const digests = [...setupSh.matchAll(/^\s*(?:ACTIONLINT|SHELLCHECK|BUN)_SHA256=(\S+)$/gm)].map((m) => m[1]);
+    expect(digests).toHaveLength(6); // three tools x two architectures
     for (const digest of digests) expect(digest).toMatch(/^[0-9a-f]{64}$/);
     const fetches = setupSh.split("\n").filter((line) => /^\s*fetch_pinned\s+"/.test(line));
-    expect(fetches).toHaveLength(2);
+    expect(fetches).toHaveLength(3);
   });
 
   it("the devcontainer installs the bun version package.json names", () => {
