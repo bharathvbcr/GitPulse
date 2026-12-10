@@ -587,6 +587,6 @@ mod recall_tests;
 #[cfg(test)]
 mod staged_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 mod worktree_tests;

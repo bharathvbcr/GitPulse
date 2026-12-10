@@ -1137,6 +1137,7 @@ impl LandQueueRegistry {
         })?;
         let mut quarantine = QuarantineSession::open(repo, Instant::now() + DEFAULT_TIMEOUT)?;
         let mut cur = tip.to_string();
+        let mut scanned_clean_oids: Vec<String> = vec![tip.to_string()];
         let mut members: Vec<usize> = Vec::new();
         let mut member_count_before: HashMap<usize, usize> = HashMap::new();
         let mut landed_as: HashMap<String, String> = HashMap::new();
@@ -1209,6 +1210,25 @@ impl LandQueueRegistry {
                 ));
                 continue;
             }
+
+            if let Err(err) = crate::leak_scan::range::guard_land(
+                repo,
+                target_branch,
+                &req.source_oid,
+                &scanned_clean_oids,
+            ) {
+                steps.push((
+                    orig_idx,
+                    StepResult::Fail {
+                        err: LandError::Rejected {
+                            message: err.into_message(),
+                        },
+                        tip_independent: true,
+                    },
+                ));
+                continue;
+            }
+            scanned_clean_oids.push(req.source_oid.clone());
 
             let fast_forward = quarantine.is_ancestor(&cur, &req.source_oid)?;
             if req.squash || !fast_forward {
@@ -4517,5 +4537,104 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
         assert!(err.to_string().contains("symlink"), "{err:?}");
+    }
+
+    #[test]
+    fn batch_landing_rejects_secret_bearing_lane_while_landing_clean_sibling() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        let token = crate::leak_scan::tests::github_pat();
+        let dirty_oid = make_branch_commit(
+            repo,
+            "lane-secret",
+            "secrets.env",
+            &format!("TOKEN={token}\n"),
+            &base,
+        );
+        let clean_oid = make_branch_commit(repo, "lane-clean", "clean.txt", "all good\n", &base);
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let results = registry.submit_batch(vec![
+            LandRequest::new(repo.to_path_buf(), "lane-secret", "main", &dirty_oid),
+            LandRequest::new(repo.to_path_buf(), "lane-clean", "main", &clean_oid),
+        ]);
+        assert_eq!(results.len(), 2);
+
+        let err = results[0]
+            .as_ref()
+            .expect_err("secret-bearing lane must be rejected");
+        let LandError::Rejected { message } = err else {
+            panic!("expected LandError::Rejected, got {err:?}");
+        };
+        assert!(
+            message.contains("Landing blocked by the secret scan"),
+            "{message}"
+        );
+        assert!(message.contains("secrets.env:1"), "{message}");
+        assert!(
+            !message.contains(&token),
+            "refusal must never leak raw secret: {message}"
+        );
+
+        let landed = results[1]
+            .as_ref()
+            .expect("clean sibling lane must still land");
+        assert_eq!(landed.branch, "lane-clean");
+        assert_ne!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+        assert!(repo.join("clean.txt").exists());
+        assert!(!repo.join("secrets.env").exists());
+    }
+
+    #[test]
+    fn merge_tree_prepare_rejects_secret_bearing_branch_before_ff_or_commit_tree() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let aws = crate::leak_scan::tests::aws_key_id();
+        let secret_oid = make_branch_commit(
+            repo,
+            "lane-ff-secret",
+            "aws.env",
+            &format!("AWS_ACCESS_KEY_ID={aws}\n"),
+            &base,
+        );
+
+        let mut allow_gate = |_: &[&str]| Ok(());
+        // Fast-forward case (squash = false)
+        let ff_err = crate::engine::merge_tree::prepare_with_message(
+            repo,
+            "lane-ff-secret",
+            "main",
+            &base,
+            &secret_oid,
+            false,
+            None,
+            &mut allow_gate,
+        )
+        .expect_err("fast-forward prepare must reject secret-bearing branch");
+        let IntegrateFailure::Refused { message } = ff_err else {
+            panic!("expected IntegrateFailure::Refused, got {ff_err:?}");
+        };
+        assert!(
+            message.contains("Landing blocked by the secret scan"),
+            "{message}"
+        );
+        assert!(!message.contains(&aws), "{message}");
+
+        // Squash / commit-tree case (squash = true)
+        let sq_err = crate::engine::merge_tree::prepare_with_message(
+            repo,
+            "lane-ff-secret",
+            "main",
+            &base,
+            &secret_oid,
+            true,
+            None,
+            &mut allow_gate,
+        )
+        .expect_err("squash prepare must reject secret-bearing branch");
+        assert!(matches!(sq_err, IntegrateFailure::Refused { .. }));
     }
 }

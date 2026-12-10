@@ -324,6 +324,9 @@ pub enum Gate {
     /// A push of the commits the remote does not have
     /// ([`super::range::guard_push`]).
     Push,
+    /// Landing commits from a branch onto a target branch
+    /// ([`super::range::guard_land`]).
+    Land,
 }
 
 impl Gate {
@@ -342,6 +345,13 @@ impl Gate {
                 unread: "The commits this push would send could not be scanned",
                 remedy: "Each of these is in a commit the push would send, and a later commit that deletes it does not take it out of history: rewrite the commits that added it (an interactive rebase, for example) before pushing.",
                 inputs: "input the push would send",
+            },
+            Self::Land => GateWording {
+                name: "land",
+                stopped: "Landing blocked by the secret scan. Nothing was merged.",
+                unread: "The commits this branch would land could not be scanned",
+                remedy: "Each of these is in a commit the branch would land: remove or rewrite the credential on the branch before landing.",
+                inputs: "input the branch would land",
             },
         }
     }
