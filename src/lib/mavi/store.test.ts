@@ -875,4 +875,32 @@ describe("maviStore panes and shared context", () => {
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
   });
+
+  it("queues outgoing sends and blocks #flushQueue while summary.reconnecting is true, then flushes on reconnect", async () => {
+    const store = await freshStore();
+    const key = await store.create({
+      target: { kind: "ssh", host: "devbox", dir: "~/app" },
+      mode: "ask",
+      firstMessage: "initial",
+    });
+    expect(host.sent).toHaveLength(1);
+
+    // SSH transport drops: host moves phase to idle with reconnecting: true.
+    host.status!(summary("s1", { phase: "idle", reconnecting: true, last_activity_ms: 100 }));
+    await store.send(key, "hold until reconnected");
+    expect(host.sent).toHaveLength(1);
+    expect(store.queues[key]).toEqual(["hold until reconnected"]);
+
+    // Subsequent status updates while still reconnecting must NOT flush the queue.
+    host.status!(summary("s1", { phase: "idle", reconnecting: true, last_activity_ms: 110 }));
+    await Promise.resolve();
+    expect(host.sent).toHaveLength(1);
+    expect(store.queues[key]).toEqual(["hold until reconnected"]);
+
+    // Once reconnected (reconnecting: false), #flushQueue delivers the queued turn.
+    host.status!(summary("s1", { phase: "idle", reconnecting: false, last_activity_ms: 120 }));
+    await vi.waitFor(() => expect(host.sent).toHaveLength(2));
+    expect(host.sent.at(-1)).toMatchObject({ id: "s1", text: "hold until reconnected" });
+    expect(store.queues[key]).toEqual([]);
+  });
 });

@@ -34,4 +34,25 @@ describe("maviQuitRisks", () => {
     const [risk] = maviQuitRisks([record("a")], () => ({ phase: "working" }), () => 2);
     expect(risk!.label).toBe("Mavi: T a (2 queued messages, kept as a draft)");
   });
+
+  it("returns no quit risks when Mavi threads are hosted by waylode-ptyd", () => {
+    const risks = maviQuitRisks(
+      [record("a", { conversationId: "x" }), record("b")],
+      () => ({ phase: "working" }),
+      () => 1,
+      { hosted: true },
+    );
+    expect(risks).toEqual([]);
+  });
+
+  it("still reports active-turn risks when hosted is false (in-process Windows)", () => {
+    const risks = maviQuitRisks(
+      [record("a")],
+      () => ({ phase: "approval" }),
+      () => 0,
+      { hosted: false },
+    );
+    expect(risks).toHaveLength(1);
+    expect(risks[0]!.label).toBe("Mavi: T a");
+  });
 });

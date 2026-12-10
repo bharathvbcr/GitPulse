@@ -65,7 +65,6 @@ pub mod local_socket;
 pub mod logging;
 pub mod lru_map;
 pub mod markdown;
-#[cfg(feature = "gui")]
 pub mod mavi;
 pub mod mcp;
 // Declarative mods are a desktop customization surface: the watcher emits to the
@@ -345,7 +344,6 @@ pub fn run() {
         .manage(crate::watcher::WatcherState::default())
         .manage(desktop::DesktopState::default())
         .manage(workbench::WorkbenchState::default())
-        .manage(mavi::MaviState::default())
         .manage(mods::ModsState::load_default())
         .setup(|app| {
             use tauri::Manager as _;
@@ -376,6 +374,17 @@ pub fn run() {
             // opens the migrated `terminal-sessions.v1.jsonl` rather than
             // caching an empty ledger from before migration.
             app.manage(crate::terminal::TerminalSessions::from_settings());
+            #[cfg(unix)]
+            {
+                let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
+                let host = terminals.host_client().clone();
+                host.set_mavi_emit(mavi::tauri_emit(app.handle().clone()));
+                app.manage(mavi::MaviState::hosted(host));
+            }
+            #[cfg(not(unix))]
+            {
+                app.manage(mavi::MaviState::default());
+            }
             // This launch owns the app now: read how the last one ended, then
             // mark this one as running (cleared by `teardown::run`).
             logging::crash::begin_session();
@@ -1153,7 +1162,11 @@ pub fn run() {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
                 teardown::run(&app.state::<terminal::TerminalSessions>());
-                // No Mavi agent outlives the app that shows it.
+                // On non-Unix platforms, Mavi sessions run in-process and must
+                // end with the app. On Unix, Mavi sessions live inside
+                // `waylode-ptyd` and detach so active turns and SSH threads
+                // survive GUI restarts.
+                #[cfg(not(unix))]
                 mavi::stop_all(&app.state::<mavi::MaviState>());
             }
             desktop::handle_run_event(app, &event);

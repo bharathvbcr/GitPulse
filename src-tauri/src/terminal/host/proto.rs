@@ -25,7 +25,9 @@ use std::io::{self, Read, Write};
 /// so its sessions cannot say "waiting on you": it is another protocol's host.
 /// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
 /// isolation postures (`Native` / `Contained` / `Container`).
-pub const PROTOCOL: u32 = 6;
+/// 7 added unified Mavi session hosting (`mavi_*` requests and `mavi_event` /
+/// `mavi_status` host frames).
+pub const PROTOCOL: u32 = 7;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -157,6 +159,47 @@ pub enum Request {
     /// Returns orchestration lineage, session token hashes (RAM-only), telemetry,
     /// and `AgentSessionMeta` for live sessions held by `gitpulse-ptyd`.
     OrchestrationSnapshot,
+    /// Starts a Mavi session (Claude, Codex, ACP, or SSH) inside `waylode-ptyd`.
+    MaviStart {
+        request: crate::mavi::StartRequest,
+    },
+    /// Sends a user turn with optional attachments to a hosted Mavi session.
+    MaviSend {
+        session: String,
+        text: String,
+        #[serde(default)]
+        attachments: Vec<crate::mavi::MaviAttachmentInput>,
+    },
+    /// Answers an open permission request on a hosted Mavi session.
+    MaviAnswer {
+        session: String,
+        request_id: String,
+        decision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    /// Interrupts the running turn on a hosted Mavi session.
+    MaviInterrupt {
+        session: String,
+    },
+    /// Switches the permission mode on a live hosted Mavi session.
+    MaviSetMode {
+        session: String,
+        mode: String,
+        #[serde(default)]
+        acknowledged: bool,
+    },
+    /// Stops a hosted Mavi session.
+    MaviStop {
+        session: String,
+    },
+    /// Lists all hosted Mavi sessions (live and recently ended).
+    MaviList,
+    /// Reads one bounded chunk of replay entries after `after` for a hosted Mavi session.
+    MaviEvents {
+        session: String,
+        after: u64,
+    },
 }
 
 /// A request with the id its reply will carry.
@@ -198,6 +241,15 @@ pub enum HostFrame {
     },
     Exit {
         ended: WireEnded,
+    },
+    /// A bounded batch of Mavi timeline entries for session `id`.
+    MaviEvent {
+        id: String,
+        entries: Vec<crate::mavi::session::MaviEntry>,
+    },
+    /// Updated summary for a hosted Mavi session.
+    MaviStatus {
+        summary: crate::mavi::session::MaviSummary,
     },
 }
 
@@ -520,7 +572,7 @@ mod tests {
     /// named for the protocol.
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
-        assert_eq!(PROTOCOL, 6);
+        assert_eq!(PROTOCOL, 7);
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)
@@ -798,5 +850,107 @@ mod tests {
         .unwrap();
         let back_iso: Envelope = serde_json::from_str(&wire_iso).unwrap();
         assert_eq!(back_iso.request, Request::Spawn { request: req_iso });
+    }
+
+    #[test]
+    fn protocol_seven_mavi_frames_round_trip() {
+        use crate::mavi::session::{MaviBackend, MaviEntry, MaviPhase, MaviSummary, MaviTarget};
+        use crate::mavi::{MaviAttachmentInput, StartRequest};
+
+        assert_eq!(PROTOCOL, 7);
+        assert!(super::super::legacy::has_compat(6));
+
+        let start_req: StartRequest = serde_json::from_value(serde_json::json!({
+            "repoPath": "/tmp/repo",
+            "mode": "ask",
+            "backend": "claude"
+        }))
+        .unwrap();
+        let requests = vec![
+            Request::MaviStart { request: start_req },
+            Request::MaviSend {
+                session: "mavi-1".into(),
+                text: "hello".into(),
+                attachments: vec![MaviAttachmentInput {
+                    path: Some("/tmp/a.txt".into()),
+                    name: "a.txt".into(),
+                    kind: "file".into(),
+                    mime_type: Some("text/plain".into()),
+                    data_base64: None,
+                    size_bytes: Some(5),
+                }],
+            },
+            Request::MaviAnswer {
+                session: "mavi-1".into(),
+                request_id: "req-1".into(),
+                decision: "allow".into(),
+                message: Some("ok".into()),
+            },
+            Request::MaviInterrupt {
+                session: "mavi-1".into(),
+            },
+            Request::MaviSetMode {
+                session: "mavi-1".into(),
+                mode: "edit".into(),
+                acknowledged: false,
+            },
+            Request::MaviStop {
+                session: "mavi-1".into(),
+            },
+            Request::MaviList,
+            Request::MaviEvents {
+                session: "mavi-1".into(),
+                after: 42,
+            },
+        ];
+        for (idx, req) in requests.into_iter().enumerate() {
+            let env = Envelope {
+                id: idx as u64 + 1,
+                request: req.clone(),
+            };
+            let wire = serde_json::to_string(&env).unwrap();
+            let back: Envelope = serde_json::from_str(&wire).unwrap();
+            assert_eq!(back.request, req);
+        }
+
+        let summary = MaviSummary {
+            id: "mavi-1".into(),
+            backend: MaviBackend::Claude,
+            target: MaviTarget::Ssh {
+                host: "devbox".into(),
+                dir: "~/app".into(),
+            },
+            mode: "ask".into(),
+            model: None,
+            phase: MaviPhase::Idle,
+            conversation_id: Some("conv-1".into()),
+            pending: 0,
+            turns: 1,
+            cost_usd: 0.01,
+            touched: vec!["src/main.rs".into()],
+            background_tasks: 0,
+            started_at_ms: 100,
+            last_activity_ms: 200,
+            exit: None,
+            exit_ok: false,
+            last_turn: Some("interrupted".into()),
+            reconnecting: true,
+        };
+        let frames = vec![
+            HostFrame::MaviEvent {
+                id: "mavi-1".into(),
+                entries: vec![MaviEntry {
+                    seq: 1,
+                    line: "{\"type\":\"mavi_reconnecting\",\"attempt\":1,\"max\":3}".into(),
+                    at_ms: 1234,
+                }],
+            },
+            HostFrame::MaviStatus { summary },
+        ];
+        for frame in frames {
+            let wire = serde_json::to_string(&frame).unwrap();
+            let back: HostFrame = serde_json::from_str(&wire).unwrap();
+            assert_eq!(back, frame);
+        }
     }
 }

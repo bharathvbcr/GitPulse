@@ -463,3 +463,58 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("mavi_reconnecting and mavi_reconnected", () => {
+  it("voids open approval cards, interrupts running tools, stops streaming, and renders reconnect notices", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "deploy", turn: 1 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "message_start", message: { id: "m1" } },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "Working" } },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "control_request",
+        request_id: "req-ssh-1",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "Bash",
+          tool_use_id: "tool-ssh-1",
+          input: { command: "ls" },
+        },
+      }),
+    );
+    expect(openApprovals(state)).toHaveLength(1);
+
+    applyLine(state, JSON.stringify({ type: "mavi_reconnecting", attempt: 1, max: 3 }));
+    expect(openApprovals(state)).toHaveLength(0);
+    const tool = state.items.find((i) => i.kind === "tool");
+    expect(tool && tool.kind === "tool" ? tool.approval?.state : null).toBe("void");
+    expect(tool && tool.kind === "tool" ? tool.status : null).toBe("interrupted");
+    const assistant = state.items.find((i) => i.kind === "assistant");
+    expect(assistant && assistant.kind === "assistant" ? assistant.streaming : null).toBe(false);
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "warn",
+      text: "SSH connection dropped. Reconnecting (attempt 1/3)…",
+    });
+
+    applyLine(state, JSON.stringify({ type: "mavi_reconnected", attempt: 2 }));
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "SSH connection restored after 2 attempts.",
+    });
+  });
+});

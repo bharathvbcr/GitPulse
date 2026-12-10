@@ -446,7 +446,9 @@ class MaviStore {
       }
       // Status lines arrive often; storage is written only when a record moved.
       if (changed) this.#persist();
-      if (summary.phase === "idle" || summary.phase === "ready") void this.#flushQueue(record.key);
+      if ((summary.phase === "idle" || summary.phase === "ready") && !summary.reconnecting) {
+        void this.#flushQueue(record.key);
+      }
       if (summary.phase === "ended") this.#returnQueue(record.key);
     }
   }
@@ -744,7 +746,7 @@ class MaviStore {
     if (!record?.sessionId) throw new Error("Resume this thread before sending.");
     const items = [...(attachments ?? [])];
     const summary = this.summaries[record.sessionId];
-    if (summary && (summary.phase === "working" || summary.phase === "approval")) {
+    if (summary && (summary.phase === "working" || summary.phase === "approval" || summary.reconnecting)) {
       this.queues[key] = [...(this.queues[key] ?? []), text];
       this.queuedAttachments[key] = [...(this.queuedAttachments[key] ?? []), items];
       this.#saveUnsent();
@@ -839,6 +841,8 @@ class MaviStore {
     const queue = this.queues[key];
     const record = this.record(key);
     if (!queue?.length || !record?.sessionId) return;
+    const summary = this.summaries[record.sessionId];
+    if (summary?.reconnecting) return;
     const queuedAtts = this.queuedAttachments[key] ?? [];
     this.#flushing.add(key);
     try {

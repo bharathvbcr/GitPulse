@@ -30,14 +30,18 @@ pub mod codex;
 pub mod history;
 pub mod session;
 pub mod ssh;
+#[cfg(feature = "gui")]
 pub mod summary;
 pub(crate) mod wire;
 pub(crate) mod worktree;
 
 pub use wire::{MaviAttachmentInfo, MaviAttachmentInput};
 
+#[cfg(feature = "gui")]
 use crate::commands::off_thread;
-use crate::ipc_error::{CommandError, IpcError};
+use crate::ipc_error::CommandError;
+#[cfg(feature = "gui")]
+use crate::ipc_error::IpcError;
 use serde::{Deserialize, Serialize};
 pub use session::MaviBackend;
 use session::{MaviSummary, MaviTarget, Session};
@@ -47,6 +51,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+#[cfg(feature = "gui")]
 use tauri::State;
 
 /// The most threads alive at once.
@@ -76,13 +81,24 @@ const CLAUDE_STRUCTURED: [&str; 10] = [
     "stdio",
 ];
 
+/// Owns the live and recently ended Mavi [`Session`] instances.
+///
+/// Runs inside `waylode-ptyd` on Unix (so threads outlive GUI restarts) and
+/// in-process inside [`MaviState`] on non-Unix platforms and in unit tests.
 #[derive(Default, Clone)]
-pub struct MaviState {
+pub struct MaviEngine {
     sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
     counter: Arc<AtomicU64>,
     /// Worktrees and conversations a start in progress has claimed, so two
     /// quick starts (a double click) cannot both pass the checks.
     starting: Arc<Mutex<std::collections::HashSet<String>>>,
+}
+
+#[derive(Default, Clone)]
+pub struct MaviState {
+    engine: MaviEngine,
+    #[cfg(unix)]
+    host: Option<crate::terminal::host::client::HostClient>,
 }
 
 /// Releases a start's claims however the start ends.
@@ -100,8 +116,8 @@ impl Drop for Claim {
     }
 }
 
-impl MaviState {
-    fn get(&self, id: &str) -> Result<Arc<Session>, CommandError> {
+impl MaviEngine {
+    pub(crate) fn get(&self, id: &str) -> Result<Arc<Session>, CommandError> {
         self.sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -110,7 +126,7 @@ impl MaviState {
             .ok_or_else(|| CommandError::plain("That Mavi thread is not running in this window."))
     }
 
-    fn all(&self) -> Vec<Arc<Session>> {
+    pub(crate) fn all(&self) -> Vec<Arc<Session>> {
         self.sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -118,30 +134,280 @@ impl MaviState {
             .cloned()
             .collect()
     }
+
+    pub(crate) fn live_count(&self) -> usize {
+        self.all().into_iter().filter(|s| s.is_live()).count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&self, session: Arc<Session>) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session.id.clone(), session);
+    }
+
+    pub(crate) fn start(
+        &self,
+        request: StartRequest,
+        emit: session::Emit,
+    ) -> Result<MaviSummary, CommandError> {
+        start_in_engine(self, request, emit)
+    }
+
+    pub(crate) fn send(
+        &self,
+        id: &str,
+        text: &str,
+        attachments: &[MaviAttachmentInput],
+    ) -> Result<u64, CommandError> {
+        Ok(self.get(id)?.send_with_attachments(text, attachments)?)
+    }
+
+    pub(crate) fn answer(
+        &self,
+        id: &str,
+        request_id: &str,
+        decision: &str,
+        message: Option<&str>,
+    ) -> Result<(), CommandError> {
+        let decision = wire::Decision::parse(decision)
+            .ok_or_else(|| CommandError::plain("Answer allow or deny."))?;
+        if message.is_some_and(|m| m.len() > wire::MAX_TEXT_BYTES) {
+            return Err(CommandError::plain("The note is too long."));
+        }
+        Ok(self.get(id)?.answer(request_id, decision, message)?)
+    }
+
+    pub(crate) fn interrupt(&self, id: &str) -> Result<(), CommandError> {
+        Ok(self.get(id)?.interrupt()?)
+    }
+
+    pub(crate) fn set_mode(
+        &self,
+        id: &str,
+        mode: &str,
+        acknowledged: bool,
+    ) -> Result<MaviSummary, CommandError> {
+        let trimmed = mode.trim().to_owned();
+        let session = self.get(id)?;
+        check_mode_for(&session.target, &trimmed)?;
+        let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
+            &trimmed,
+            acknowledged,
+        )?;
+        Ok(session.set_mode(trimmed, wire_mode)?)
+    }
+
+    pub(crate) fn stop(&self, id: &str) -> Result<(), CommandError> {
+        self.get(id)?.stop();
+        Ok(())
+    }
+
+    pub(crate) fn list(&self) -> Vec<MaviSummary> {
+        let mut all: Vec<MaviSummary> = self.all().iter().map(|s| s.summary()).collect();
+        all.sort_by_key(|s| std::cmp::Reverse(s.started_at_ms));
+        all
+    }
+
+    pub(crate) fn events(&self, id: &str, after: u64) -> Result<MaviReplay, CommandError> {
+        let session = self.get(id)?;
+        let (entries, next_seq) = session.replay(after);
+        Ok(MaviReplay {
+            entries,
+            next_seq,
+            summary: session.summary(),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn events_chunk(
+        &self,
+        id: &str,
+        after: u64,
+        max_bytes: usize,
+    ) -> Result<MaviReplayChunk, CommandError> {
+        let session = self.get(id)?;
+        let (entries, next_seq, has_more) = session.replay_chunk(after, max_bytes);
+        Ok(MaviReplayChunk {
+            entries,
+            next_seq,
+            summary: session.summary(),
+            has_more,
+        })
+    }
+
+    pub(crate) fn stop_all(&self) {
+        let live: Vec<Arc<Session>> = self.all().into_iter().filter(|s| !s.has_exited()).collect();
+        for session in &live {
+            session.stop();
+        }
+        let deadline = std::time::Instant::now() + session::STOP_GRACE;
+        while std::time::Instant::now() < deadline && live.iter().any(|s| !s.has_exited()) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for session in &live {
+            session.kill_now();
+        }
+    }
 }
 
-/// Stops every agent. Called when the app exits, so no agent outlives it:
-/// the grace period is waited here (a detached thread would not outlive the
-/// app), then whatever is left is killed.
+impl MaviState {
+    #[cfg(unix)]
+    pub fn hosted(host: crate::terminal::host::client::HostClient) -> Self {
+        Self {
+            engine: MaviEngine::default(),
+            host: Some(host),
+        }
+    }
+
+    pub fn is_hosted(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.host.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn start(
+        &self,
+        request: StartRequest,
+        emit: session::Emit,
+    ) -> Result<MaviSummary, CommandError> {
+        #[cfg(unix)]
+        if let Some(host) = &self.host {
+            host.set_mavi_emit(emit);
+            return host.mavi_start(request).map_err(CommandError::plain);
+        }
+        self.engine.start(request, emit)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn send(
+        &self,
+        id: &str,
+        text: &str,
+        attachments: &[MaviAttachmentInput],
+    ) -> Result<u64, CommandError> {
+        #[cfg(unix)]
+        if let Some(host) = &self.host {
+            return host
+                .mavi_send(id, text, attachments.to_vec())
+                .map_err(CommandError::plain);
+        }
+        self.engine.send(id, text, attachments)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn answer(
+        &self,
+        id: &str,
+        request_id: &str,
+        decision: &str,
+        message: Option<&str>,
+    ) -> Result<(), CommandError> {
+        #[cfg(unix)]
+        if let Some(host) = &self.host {
+            return host
+                .mavi_answer(id, request_id, decision, message.map(str::to_owned))
+                .map_err(CommandError::plain);
+        }
+        self.engine.answer(id, request_id, decision, message)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn interrupt(&self, id: &str) -> Result<(), CommandError> {
+        #[cfg(unix)]
+        if let Some(host) = &self.host {
+            return host.mavi_interrupt(id).map_err(CommandError::plain);
+        }
+        self.engine.interrupt(id)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_mode(
+        &self,
+        id: &str,
+        mode: &str,
+        acknowledged: bool,
+    ) -> Result<MaviSummary, CommandError> {
+        #[cfg(unix)]
+        if let Some(host) = &self.host {
+            return host
+                .mavi_set_mode(id, mode, acknowledged)
+                .map_err(CommandError::plain);
+        }
+        self.engine.set_mode(id, mode, acknowledged)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn stop(&self, id: &str) -> Result<(), CommandError> {
+        #[cfg(unix)]
+        if let Some(host) = &self.host {
+            return host.mavi_stop(id).map_err(CommandError::plain);
+        }
+        self.engine.stop(id)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn list(&self) -> Result<Vec<MaviSummary>, CommandError> {
+        #[cfg(unix)]
+        if let Some(host) = &self.host {
+            return host.mavi_list().map_err(CommandError::plain);
+        }
+        Ok(self.engine.list())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn events(&self, id: &str, after: u64) -> Result<MaviReplay, CommandError> {
+        #[cfg(unix)]
+        if let Some(host) = &self.host {
+            return host.mavi_events(id, after).map_err(CommandError::plain);
+        }
+        self.engine.events(id, after)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn target_for(&self, id: &str) -> Result<MaviTarget, CommandError> {
+        #[cfg(unix)]
+        if let Some(host) = &self.host {
+            let summaries = host.mavi_list().map_err(CommandError::plain)?;
+            return summaries
+                .into_iter()
+                .find(|s| s.id == id)
+                .map(|s| s.target)
+                .ok_or_else(|| {
+                    CommandError::plain("That Mavi thread is not running in this window.")
+                });
+        }
+        Ok(self.engine.get(id)?.target.clone())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn replay_and_summary(
+        &self,
+        id: &str,
+    ) -> Result<(Vec<session::MaviEntry>, MaviSummary), CommandError> {
+        let replay = self.events(id, 0)?;
+        Ok((replay.entries, replay.summary))
+    }
+}
+
+/// Stops every in-process agent. Called when the app exits on platforms that
+/// host Mavi threads inside the GUI process (non-Unix). When hosted by
+/// `waylode-ptyd`, quitting the GUI detaches instead of terminating sessions.
 pub fn stop_all(state: &MaviState) {
-    let live: Vec<Arc<Session>> = state
-        .all()
-        .into_iter()
-        .filter(|s| !s.has_exited())
-        .collect();
-    for session in &live {
-        session.stop();
+    if state.is_hosted() {
+        return;
     }
-    let deadline = std::time::Instant::now() + session::STOP_GRACE;
-    while std::time::Instant::now() < deadline && live.iter().any(|s| !s.has_exited()) {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    for session in &live {
-        session.kill_now();
-    }
+    state.engine.stop_all();
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct StartRequest {
     /// Local: the repository or worktree to run in.
@@ -359,8 +625,8 @@ fn worktree_root(repo_path: &str) -> Result<PathBuf, String> {
     Ok(root.to_path_buf())
 }
 
-fn start(
-    state: &MaviState,
+fn start_in_engine(
+    state: &MaviEngine,
     request: StartRequest,
     emit: session::Emit,
 ) -> Result<MaviSummary, CommandError> {
@@ -654,7 +920,8 @@ fn earlier_turns(
     }
 }
 
-fn tauri_emit(app: tauri::AppHandle) -> session::Emit {
+#[cfg(feature = "gui")]
+pub(crate) fn tauri_emit(app: tauri::AppHandle) -> session::Emit {
     use tauri::Emitter;
     Arc::new(move |name, payload| {
         let _ = app.emit(name, payload);
@@ -662,6 +929,7 @@ fn tauri_emit(app: tauri::AppHandle) -> session::Emit {
 }
 
 /// Starts a Mavi thread's agent.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_mavi_start(
     app: tauri::AppHandle,
@@ -670,10 +938,11 @@ pub async fn cmd_mavi_start(
 ) -> Result<MaviSummary, IpcError> {
     let state = state.inner().clone();
     let emit = tauri_emit(app);
-    off_thread(move || start(&state, request, emit)).await
+    off_thread(move || state.start(request, emit)).await
 }
 
 /// Sends one user turn; returns the sequence number of its timeline line.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_mavi_send(
     state: tauri::State<'_, MaviState>,
@@ -683,10 +952,11 @@ pub async fn cmd_mavi_send(
 ) -> Result<u64, IpcError> {
     let state = state.inner().clone();
     let attachments = attachments.unwrap_or_default();
-    off_thread(move || Ok(state.get(&id)?.send_with_attachments(&text, &attachments)?)).await
+    off_thread(move || state.send(&id, &text, &attachments)).await
 }
 
 /// Opens the native multi-file picker and inspects the selected files/folders.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_mavi_pick_files(
     default_dir: Option<String>,
@@ -716,6 +986,7 @@ pub async fn cmd_mavi_pick_files(
 
 /// Inspects local paths and returns attachment metadata (with bounded base64
 /// preview data URLs for valid images <= 5 MiB).
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_mavi_inspect_attachments(
     paths: Vec<String>,
@@ -724,6 +995,7 @@ pub async fn cmd_mavi_inspect_attachments(
 }
 
 /// Answers one permission request with `allow` or `deny`.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_mavi_answer(
     state: tauri::State<'_, MaviState>,
@@ -733,33 +1005,22 @@ pub async fn cmd_mavi_answer(
     message: Option<String>,
 ) -> Result<(), IpcError> {
     let state = state.inner().clone();
-    off_thread(move || {
-        let decision = wire::Decision::parse(&decision)
-            .ok_or_else(|| CommandError::plain("Answer allow or deny."))?;
-        if message
-            .as_ref()
-            .is_some_and(|m| m.len() > wire::MAX_TEXT_BYTES)
-        {
-            return Err(CommandError::plain("The note is too long."));
-        }
-        Ok(state
-            .get(&id)?
-            .answer(&request_id, decision, message.as_deref())?)
-    })
-    .await
+    off_thread(move || state.answer(&id, &request_id, &decision, message.as_deref())).await
 }
 
 /// Interrupts the running turn.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_mavi_interrupt(
     state: tauri::State<'_, MaviState>,
     id: String,
 ) -> Result<(), IpcError> {
     let state = state.inner().clone();
-    off_thread(move || Ok(state.get(&id)?.interrupt()?)).await
+    off_thread(move || state.interrupt(&id)).await
 }
 
 /// Changes a running thread's permission mode live over the control stream.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_mavi_set_mode(
     state: tauri::State<'_, MaviState>,
@@ -768,53 +1029,45 @@ pub async fn cmd_mavi_set_mode(
     acknowledged: Option<bool>,
 ) -> Result<MaviSummary, IpcError> {
     let state = state.inner().clone();
-    off_thread(move || {
-        let trimmed = mode.trim().to_owned();
-        let session = state.get(&id)?;
-        check_mode_for(&session.target, &trimmed)?;
-        let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
-            &trimmed,
-            acknowledged.unwrap_or(false),
-        )?;
-        Ok(session.set_mode(trimmed, wire_mode)?)
-    })
-    .await
+    off_thread(move || state.set_mode(&id, &mode, acknowledged.unwrap_or(false))).await
 }
 
 /// Ends a thread's agent.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_mavi_stop(state: tauri::State<'_, MaviState>, id: String) -> Result<(), IpcError> {
     let state = state.inner().clone();
-    off_thread(move || {
-        state.get(&id)?.stop();
-        Ok(())
-    })
-    .await
+    off_thread(move || state.stop(&id)).await
 }
 
 /// Every thread this window's host knows, live or ended.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_mavi_list(
     state: tauri::State<'_, MaviState>,
 ) -> Result<Vec<MaviSummary>, IpcError> {
     let state = state.inner().clone();
-    off_thread(move || {
-        let mut all: Vec<MaviSummary> = state.all().iter().map(|s| s.summary()).collect();
-        all.sort_by_key(|s| std::cmp::Reverse(s.started_at_ms));
-        Ok(all)
-    })
-    .await
+    off_thread(move || state.list()).await
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MaviReplay {
-    entries: Vec<session::MaviEntry>,
-    next_seq: u64,
-    summary: MaviSummary,
+    pub entries: Vec<session::MaviEntry>,
+    pub next_seq: u64,
+    pub summary: MaviSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MaviReplayChunk {
+    pub entries: Vec<session::MaviEntry>,
+    pub next_seq: u64,
+    pub summary: MaviSummary,
+    pub has_more: bool,
 }
 
 /// The kept timeline lines after `after`, for a page that mounts or reloads
 /// while a thread runs.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_mavi_events(
     state: tauri::State<'_, MaviState>,
@@ -822,18 +1075,10 @@ pub async fn cmd_mavi_events(
     after: u64,
 ) -> Result<MaviReplay, IpcError> {
     let state = state.inner().clone();
-    off_thread(move || {
-        let session = state.get(&id)?;
-        let (entries, next_seq) = session.replay(after);
-        Ok(MaviReplay {
-            entries,
-            next_seq,
-            summary: session.summary(),
-        })
-    })
-    .await
+    off_thread(move || state.events(&id, after)).await
 }
 
+#[cfg(feature = "gui")]
 #[derive(Serialize)]
 pub struct MaviFileDiff {
     patch: String,
@@ -841,6 +1086,7 @@ pub struct MaviFileDiff {
 }
 
 /// One file's patch against `HEAD` in a thread's worktree, local or remote.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_mavi_file_diff(
     state: tauri::State<'_, MaviState>,
@@ -849,8 +1095,8 @@ pub async fn cmd_mavi_file_diff(
 ) -> Result<MaviFileDiff, IpcError> {
     let state = state.inner().clone();
     off_thread(move || {
-        let session = state.get(&id)?;
-        match &session.target {
+        let target = state.target_for(&id)?;
+        match &target {
             MaviTarget::Local { root } => {
                 let root = PathBuf::from(root);
                 let path = relative_to(&root, &path);
@@ -887,6 +1133,7 @@ pub async fn cmd_mavi_file_diff(
 
 /// A path the page holds (absolute, from a tool call, or relative, from the
 /// turn's fingerprint) as a path relative to the worktree root.
+#[allow(dead_code)]
 fn relative_to(root: &Path, path: &str) -> String {
     worktree::relative_text(&root.to_string_lossy(), path).unwrap_or_else(|| path.to_owned())
 }
@@ -894,6 +1141,7 @@ fn relative_to(root: &Path, path: &str) -> String {
 /// Whether a conversation can be resumed in `repo_path`: its transcript is
 /// saved for that checkout, for another directory, or not at all. Asked before
 /// a terminal tab is ended to move its conversation here.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_mavi_conversation_check(
     repo_path: String,
@@ -913,18 +1161,21 @@ pub async fn cmd_mavi_conversation_check(
 }
 
 /// The concrete hosts in `~/.ssh/config`.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_mavi_ssh_hosts() -> Result<Vec<String>, IpcError> {
     off_thread(move || Ok(ssh::list_hosts())).await
 }
 
 /// Whether Mavi can run in `dir` on `host`, as a typed answer.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_mavi_ssh_probe(host: String, dir: String) -> Result<ssh::MaviProbe, IpcError> {
     off_thread(move || Ok(ssh::probe(&host, &dir))).await
 }
 
 /// Summarizes a Mavi thread's session work with a small model.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_mavi_summarize(
     state: State<'_, MaviState>,
@@ -1096,7 +1347,7 @@ mod tests {
     #[test]
     fn mavi_ssh_refuses_unattended_modes() {
         let emit: session::Emit = Arc::new(|_, _| {});
-        let state = MaviState::default();
+        let state = MaviEngine::default();
         for mode in [
             "auto_review",
             "preapproved",
@@ -1109,7 +1360,7 @@ mod tests {
                 let mut req = request(mode, acknowledged);
                 req.host = Some("devbox".into());
                 req.dir = Some("~/repo".into());
-                let err = start(&state, req, emit.clone()).expect_err(mode);
+                let err = state.start(req, emit.clone()).expect_err(mode);
                 assert_eq!(
                     err.message(),
                     SSH_UNGATED_REFUSAL,

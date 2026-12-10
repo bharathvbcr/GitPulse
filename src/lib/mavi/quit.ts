@@ -1,12 +1,14 @@
 /**
  * Mavi threads the quit question must name.
  *
- * A Mavi agent always ends with the app (`mavi::stop_all`), even when the
- * terminal host keeps terminal agents running, so these are listed whatever
- * the terminal backend is. Only threads in the middle of a turn are at risk:
- * an idle thread loses nothing but its process, and resumes from its
- * conversation. Messages queued behind a running turn are named too: the
- * quit does not send them, and they come back as the thread's draft.
+ * When Mavi threads run inside `waylode-ptyd` (`hosted: true`), quitting the
+ * GUI detaches instead of stopping them, so no active-turn quit warning is
+ * needed. When Mavi threads run in-process (`hosted: false`, e.g. Windows),
+ * quitting ends them via `mavi::stop_all`, so threads in the middle of a turn
+ * are listed. Only threads in the middle of a turn are at risk: an idle thread
+ * loses nothing but its process, and resumes from its conversation. Messages
+ * queued behind a running turn are named too: the quit does not send them, and
+ * they come back as the thread's draft.
  */
 import type { MaviSummary } from "./types";
 import type { ThreadRecord } from "./threads";
@@ -18,11 +20,18 @@ export interface MaviAtRisk {
   resumable: boolean;
 }
 
+export interface MaviQuitRiskOptions {
+  /** True when Mavi sessions are hosted by `waylode-ptyd` and survive GUI exit. */
+  hosted?: boolean;
+}
+
 export function maviQuitRisks(
   records: readonly ThreadRecord[],
   summaryOf: (record: ThreadRecord) => Pick<MaviSummary, "phase"> | null,
   queuedOf: (record: ThreadRecord) => number = () => 0,
+  options: MaviQuitRiskOptions = {},
 ): MaviAtRisk[] {
+  if (options.hosted) return [];
   return records
     .filter((record) => {
       const phase = summaryOf(record)?.phase;

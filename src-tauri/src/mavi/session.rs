@@ -73,14 +73,14 @@ pub enum MaviBackend {
 }
 
 /// Where the agent runs.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum MaviTarget {
     Local { root: String },
     Ssh { host: String, dir: String },
 }
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MaviPhase {
     /// Launched; no turn has been sent yet.
@@ -95,7 +95,7 @@ pub enum MaviPhase {
 
 /// What the rail, the Live pulse strip and a reloaded page read without
 /// replaying a thread.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MaviSummary {
     pub id: String,
     #[serde(default)]
@@ -121,9 +121,12 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// True while a transient SSH transport reconnect is in progress.
+    #[serde(default)]
+    pub reconnecting: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MaviEntry {
     pub seq: u64,
     pub line: String,
@@ -729,6 +732,7 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            reconnecting: core.reconnecting,
         }
     }
 
@@ -746,6 +750,54 @@ impl Session {
             .cloned()
             .collect();
         (entries, core.next_seq)
+    }
+
+    /// Entries after `after`, oldest first, bounded to `max_bytes` of serialized
+    /// JSON so a single host protocol frame never exceeds the wire header limit.
+    /// Returns `(entries, next_seq, has_more)`.
+    #[allow(dead_code)]
+    pub(crate) fn replay_chunk(&self, after: u64, max_bytes: usize) -> (Vec<MaviEntry>, u64, bool) {
+        let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+        let mut entries = Vec::new();
+        let mut used = 0usize;
+        let mut has_more = false;
+        let mut last_seq = after;
+        for entry in core.ring.iter().filter(|e| e.seq > after) {
+            let encoded = serde_json::to_string(entry)
+                .map(|s| s.len() + 1)
+                .unwrap_or_else(|_| entry.line.len().saturating_add(96));
+            if !entries.is_empty() && used.saturating_add(encoded) > max_bytes {
+                has_more = true;
+                break;
+            }
+            if encoded > max_bytes {
+                let marker = MaviEntry {
+                    seq: entry.seq,
+                    line: wire::synthetic(
+                        "mavi_truncated",
+                        json!({
+                            "seq": entry.seq,
+                            "bytes": entry.line.len(),
+                            "reason": "frame_limit",
+                        }),
+                    ),
+                    at_ms: entry.at_ms,
+                };
+                used = used.saturating_add(marker.line.len().saturating_add(64));
+                last_seq = marker.seq;
+                entries.push(marker);
+                continue;
+            }
+            used = used.saturating_add(encoded);
+            last_seq = entry.seq;
+            entries.push(entry.clone());
+        }
+        let next_seq = if has_more {
+            last_seq.saturating_add(1)
+        } else {
+            core.next_seq
+        };
+        (entries, next_seq, has_more)
     }
 
     fn push(core: &mut Core, line: String, keep: bool) -> MaviEntry {
@@ -902,6 +954,9 @@ impl Session {
         let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
         let turn = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.reconnecting {
+                return Err("Reconnecting SSH session; try again in a moment.".into());
+            }
             if matches!(
                 core.phase,
                 MaviPhase::Working | MaviPhase::Approval | MaviPhase::Ended
@@ -2233,6 +2288,16 @@ read hold
         wait_for(&seen, |s| {
             lines_of(s).iter().any(|l| l["type"] == "mavi_reconnected")
         });
+        assert!(
+            seen.lock().unwrap().iter().any(|(n, v)| {
+                *n == STATUS_EVENT && v["reconnecting"] == serde_json::Value::Bool(true)
+            }),
+            "MaviSummary.reconnecting must be emitted as true during reconnect"
+        );
+        assert!(
+            !session.summary().reconnecting,
+            "MaviSummary.reconnecting must clear to false after reconnect"
+        );
         assert_ne!(
             session.summary().phase,
             MaviPhase::Ended,
