@@ -2448,7 +2448,7 @@
            of a separate warning word beside it: same disclosure, one chip. -->
       <span class="gp-chip shrink-0" data-kind="label" data-tone="accent" title={impactEdgesTitle}>
         {hedgedCount(impactEdges, Boolean(impactWalkIncomplete), "caller")}
-        <span class="opacity-70">· this file</span>
+        <span class="text-faint">· this file</span>
       </span>
     {/if}
     {#if currentFilePath && impactAvailable}
@@ -2925,7 +2925,7 @@
             <span class="min-w-0 truncate font-medium text-textPrimary/80">{currentSection.path}</span>
           {/if}
           {#if currentHunk}
-            <span class="shrink-0 font-mono opacity-70">{currentHunk.header}</span>
+            <span class="shrink-0 font-mono text-faint">{currentHunk.header}</span>
             {#if currentHunkSymbol}
               <span class="min-w-0 truncate font-mono text-accent">{currentHunkSymbol}</span>
               {#if currentHunkCounts}
@@ -2945,10 +2945,10 @@
                 aria-label="Find suspects for {currentHunkSymbol}"
               >suspects</button>
             {:else if currentHunk.heading}
-              <span class="min-w-0 truncate font-mono opacity-60">{currentHunk.heading}</span>
+              <span class="min-w-0 truncate font-mono text-faint">{currentHunk.heading}</span>
             {/if}
           {/if}
-          <span class="ml-auto shrink-0 font-mono tabular-nums opacity-70">
+          <span class="ml-auto shrink-0 font-mono tabular-nums text-faint">
             {churnSummary(currentSection.additions, currentSection.deletions)}
           </span>
         </div>
@@ -3265,7 +3265,7 @@
        cannot be present on some rows and missing on others. -->
   <span class="gp-diff-text min-w-0 {wrapping ? 'whitespace-pre-wrap wrap-break-word' : 'whitespace-pre'}"
     >{#each rowSpans(line, index) as span}<!-- Justified: Cmd/Ctrl+click navigates to symbol definition without adding thousands of tab stops. --><!-- svelte-ignore a11y_no_static_element_interactions --><!-- svelte-ignore a11y_click_events_have_key_events --><span
-        class="{span.match && activeMatch?.lineIndex === index
+        class="{span.match
           ? ''
           : span.changed
             ? 'text-textPrimary'
@@ -3273,12 +3273,12 @@
               ? tokenClass(span.token)
               : ''} {span.changed
           ? line.type === 'del'
-            ? 'rounded-sm bg-danger/25 ring-1 ring-danger/40 font-semibold'
-            : 'rounded-sm bg-ok/25 ring-1 ring-ok/40 font-semibold'
+            ? 'gp-diff-word-del rounded-sm bg-danger/25 ring-1 ring-danger/40 font-semibold'
+            : 'gp-diff-word-add rounded-sm bg-ok/25 ring-1 ring-ok/40 font-semibold'
           : ''} {span.match
           ? activeMatch?.lineIndex === index
             ? 'rounded-sm bg-warn text-onWarn'
-            : 'rounded-sm bg-warn/30'
+            : 'rounded-sm bg-warn/30 text-textPrimary'
           : ''} {span.token === 'variable' || span.token === 'property' || span.token === 'type' || span.token === 'function' ? 'hover:underline decoration-accent/50' : ''}"
         onclick={(e) => handleDiffTokenClick(e, line, span.text)}>{span.text}</span
       >{/each}</span
@@ -3366,11 +3366,11 @@
           </button>
         {/if}
         <span
-          class="shrink-0 text-right text-micro tabular-nums text-faint"
+          class="shrink-0 text-right text-micro tabular-nums text-textMuted"
           style="width: {gutterDigits}ch">{line.oldNo ?? ""}</span
         >
         <span
-          class="shrink-0 text-right text-micro tabular-nums text-faint"
+          class="shrink-0 text-right text-micro tabular-nums text-textMuted"
           style="width: {gutterDigits}ch">{line.newNo ?? ""}</span
         >
         <span
@@ -3539,7 +3539,7 @@
         </button>
       {/if}
       <span
-        class="shrink-0 text-right text-micro tabular-nums text-faint"
+        class="shrink-0 text-right text-micro tabular-nums text-textMuted"
         style="width: {gutterDigits}ch"
         >{(side === "old" ? line?.oldNo : line?.newNo) ?? ""}</span
       >

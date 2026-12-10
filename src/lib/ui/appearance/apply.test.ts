@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { get, writable } from "svelte/store";
+import { writable } from "svelte/store";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   APPEARANCE_DEFAULTS,
@@ -10,7 +10,6 @@ import {
   SHIPPED_FIELD,
   WALLPAPER_INTENSITY_RANGE,
   backdropDim,
-  appearanceNotes,
   installAppearance,
   nearestPreset,
   planAppearance,
@@ -69,6 +68,7 @@ describe("planAppearance: defaults", () => {
     expect(plan.transparencyReduced).toBe(false);
     expect(plan.attributes).toEqual({
       "data-density": "comfortable",
+      "data-contrast": null,
       "data-radius-scale": null,
       "data-float-blur": null,
       "data-backdrop": null,
@@ -97,6 +97,13 @@ describe("planAppearance: float blur", () => {
 });
 
 describe("planAppearance: material intensity", () => {
+  it("lets the light theme sit at the shipped alphas when its measured floor is 0", () => {
+    const plan = planAppearance(prefs({ materialIntensity: both(0) }), macLight);
+    expect(MATERIAL_FLOOR.light).toBe(0);
+    expect(plan.vars["--gp-material"]).toBeUndefined();
+    expect(plan.notes).toEqual([]);
+  });
+
   it("never draws thinner than the measured floor, and says so when a theme needs one", () => {
     const exported = exportTheme({
       name: "Dim Dark",
@@ -141,6 +148,8 @@ describe("material intensity is stored per appearance", () => {
     const stored = prefs({ materialIntensity: { light: 0, dark: 0.6 } });
     expect(planAppearance(stored, macLight).vars["--gp-material"]).toBeUndefined();
     expect(MATERIAL_FLOOR.light).toBe(0);
+    const tuned = prefs({ materialIntensity: { light: 0.25, dark: 0.6 } });
+    expect(planAppearance(tuned, macLight).vars["--gp-material"]).toBe("0.25");
     expect(planAppearance(stored, mac).vars["--gp-material"]).toBe("0.6");
   });
 
@@ -438,6 +447,8 @@ describe("installAppearance", () => {
     theme.set("light");
     expect(root.values.get("--gp-material")).toBe("0.4");
     expect(get(appearanceNotes)).toEqual([]);
+    store.set(prefs({ contrastPreference: "more" }));
+    expect(root.attributes.get("data-contrast")).toBe("more");
     store.set(prefs({ reduceTransparency: true }));
     // The reader's choice reaches the bridge, which owns the attribute on the real document.
     const probe = new FakeRoot();

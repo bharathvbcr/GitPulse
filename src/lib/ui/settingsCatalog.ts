@@ -227,6 +227,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "dark light system appearance colour color scheme night mode",
   },
   {
+    id: "contrast",
+    section: "appearance",
+    label: "Contrast",
+    keywords: "high contrast prefers-contrast accessibility readability borders wcag auto standard more",
+  },
+  {
     id: "theme-gallery",
     section: "appearance",
     label: "Theme presets",
@@ -818,6 +824,7 @@ export const SECTION_RESET_FIELDS: Partial<
     "fieldHue",
     "reduceMotion",
     "reduceTransparency",
+    "contrastPreference",
     "backdrop",
     "wallpaperIntensity",
     "wallpaperMotion",

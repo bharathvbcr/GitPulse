@@ -29,7 +29,7 @@ export interface SettingsGroup {
 }
 
 export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
-  { section: "appearance", label: "Theme and wallpaper", settings: ["theme", "theme-gallery", "wallpaper", "theme-file"] },
+  { section: "appearance", label: "Theme and wallpaper", settings: ["theme", "contrast", "theme-gallery", "wallpaper", "theme-file"] },
   { section: "appearance", label: "Brand mark", settings: ["appearance.logoStyle", "appearance.logoPalette"] },
   { section: "appearance", label: "Colors", settings: ["accent"] },
   { section: "appearance", label: "Type", settings: ["ui-scale", "font-ui", "font-mono"] },

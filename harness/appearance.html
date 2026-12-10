@@ -219,6 +219,19 @@
     applyTransparency("standard");
     await setValue(blur, 34); await setValue(material, 0);
 
+    // --- contrast preference ------------------------------------------------
+    await press($('[data-setting="contrast"]'), "More");
+    check("More contrast stamps html[data-contrast=more] and elevates --c-text-muted", () =>
+      root.getAttribute("data-contrast") === "more" &&
+      cs(root).getPropertyValue("--c-text-muted").trim() === "194 203 226");
+    await press($('[data-setting="contrast"]'), "Standard");
+    check("Standard contrast stamps html[data-contrast=standard] and restores shipped --c-text-muted", () =>
+      root.getAttribute("data-contrast") === "standard" &&
+      cs(root).getPropertyValue("--c-text-muted").trim() === "148 161 190");
+    await press($('[data-setting="contrast"]'), "Auto");
+    check("Auto contrast clears data-contrast so OS prefers-contrast can apply", () =>
+      !root.hasAttribute("data-contrast") && get(interfaceStore).contrastPreference === "auto");
+
     // --- theme presets and the wallpaper ---------------------------------------
     // The wallpaper is drawn on body, beneath the shell veil, and only there:
     // that placement is what keeps the material model's any-desktop proof true.
@@ -544,8 +557,8 @@
 
     // --- reset, gating -------------------------------------------------------
     await press(page, "Reset appearance");
-    check("Reset appearance restores every default", () => { const p = get(interfaceStore); return p.density === "comfortable" && p.radiusScale === 1 && p.floatBlur === 34 && p.fieldLevel === "vivid" && p.customAccent === "" && !p.reduceTransparency && p.customTheme === null; });
-    check("and leaves the document clean", () => root.style.getPropertyValue("--gp-material") === "" && !root.hasAttribute("data-float-blur") && !root.hasAttribute("data-radius-scale"));
+    check("Reset appearance restores every default", () => { const p = get(interfaceStore); return p.density === "comfortable" && p.radiusScale === 1 && p.floatBlur === 34 && p.fieldLevel === "vivid" && p.customAccent === "" && !p.reduceTransparency && p.contrastPreference === "auto" && p.customTheme === null; });
+    check("and leaves the document clean", () => root.style.getPropertyValue("--gp-material") === "" && !root.hasAttribute("data-float-blur") && !root.hasAttribute("data-radius-scale") && !root.hasAttribute("data-contrast"));
     resetHostPlatformForTests({ os: "windows", dock_hiding: false, browser_sessions: false, native_material: false, liquid_glass: false, high_refresh: false });
     interfaceStore.setFloatBlur(0); interfaceStore.setMaterialIntensity("dark", 1); await settle();
     check("without the capability the Material group explains itself instead of showing dead sliders", () => $("[data-material-unavailable]") && !$("[data-group='material']").hidden);
